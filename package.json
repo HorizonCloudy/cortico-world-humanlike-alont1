@@ -1,0 +1,57 @@
+{
+  "name": "cortico-world-humanlike-alont1",
+  "version": "0.7.7",
+  "type": "module",
+  "description": "全平台模块化人味 World（DeepSeek / 弱 RP 深度去鱼八股 + 强模型零束缚 + 可视化人味养成台）：支持 QQ/Discord/Telegram/微信/飞书/Console，私聊撒娇不降温、水群短脆去 AI 味",
+  "license": "MIT",
+  "author": "ALonT1",
+  "keywords": [
+    "cortico-world",
+    "cortico"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.ts",
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "describe": "describe.json",
+    "webUiClient": "dist/console.js",
+    "tags": [
+      "im",
+      "qq",
+      "internet",
+      "companion",
+      "memory",
+      "internal-state",
+      "sensitive-data",
+      "high-cost"
+    ]
+  },
+  "files": [
+    "src",
+    "dist",
+    "describe.json",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "pretest": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify",
+    "test": "tsx --test test/*.test.ts",
+    "build:console": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify",
+    "describe:local": "tsx scripts/describe.ts",
+    "prepack": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify && tsx scripts/describe.ts"
+  },
+  "devDependencies": {
+    "@types/jsdom": "^30.0.0",
+    "@types/node": "^22.10.0",
+    "cortico": "^0.2.16",
+    "esbuild": "^0.28.2",
+    "jsdom": "^31.0.1",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

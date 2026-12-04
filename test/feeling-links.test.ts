@@ -1,0 +1,327 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+
+import {
+  HUMANLIKE_DEFAULTS,
+  HUMANLIKE_MODULES_DEFAULTS,
+} from '../src/config.ts'
+import {
+  FEELING_MODULE_DEFAULTS,
+  type FeelingModuleConfig,
+} from '../src/modules/feeling/config.ts'
+import { FeelingModule, TONE_TO_LIFE, TONE_TO_PULSE } from '../src/modules/feeling/world.ts'
+import { AffinityWorld } from '../src/modules/affinity/world.ts'
+import { AFFINITY_DEFAULTS } from '../src/modules/affinity/config.ts'
+import { TONE_OF } from '../src/modules/life/content.ts'
+import { PulseWorld } from '../src/modules/pulse/world.ts'
+import { RhythmScheduler } from '../src/rhythm.ts'
+import { HumanlikeWorld } from '../src/world.ts'
+
+function scratch(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), 'humanlike-links-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+function feelingCfg(over: Partial<FeelingModuleConfig> = {}): FeelingModuleConfig {
+  return { ...FEELING_MODULE_DEFAULTS, ...over }
+}
+
+function worldCfg(modules: Partial<typeof HUMANLIKE_MODULES_DEFAULTS>, feeling: Partial<FeelingModuleConfig> = {}) {
+  return {
+    ...HUMANLIKE_DEFAULTS,
+    modules: {
+      affinity: false, learn: false, life: false, clock: false, together: false,
+      mind: false, real: false, pulse: false, voice: false, feeling: false,
+      ...modules,
+    },
+    feeling: feelingCfg(feeling),
+  }
+}
+
+type Studio = (method: string, args?: unknown[]) => Promise<unknown>
+function studioOf(w: HumanlikeWorld): Studio {
+  return (method, args = []) =>
+    (w as unknown as { invokeStudio: (m: string, a: unknown[]) => Promise<unknown> }).invokeStudio(method, args)
+}
+
+function readLinks(dir: string): Array<{ kind: string; detail: string }> {
+  return JSON.parse(readFileSync(join(dir, 'feeling-links.json'), 'utf8')).entries
+}
+
+test('联动日志：模型、交情、情绪余波三条来源都落盘', async (t) => {
+  const dir = scratch(t)
+  const mod = new FeelingModule({ cfg: feelingCfg(), dataDir: dir })
+  await mod.tools().find((tool) => tool.name === 'humanlike_feeling_feel')!
+    .handler({ changes: { joy: 0.3 }, why: '被夸了' }, {} as never)
+  await mod.feelFromAffinity(2, '被哄好了')
+  await mod.feelFromPersonEmotion({ kind: 'upset', intensity: 4, favored: true, who: '1001' })
+  await mod.stop()
+
+  const kinds = readLinks(dir).map((entry) => entry.kind)
+  assert.ok(kinds.includes('model→feeling'), kinds.join(','))
+  assert.ok(kinds.includes('affinity→feeling'), kinds.join(','))
+  assert.ok(kinds.includes('emotion→feeling'), kinds.join(','))
+  const upset = readLinks(dir).find((entry) => entry.kind === 'emotion→feeling')!
+  assert.match(upset.detail, /最亲近/)
+  assert.match(upset.detail, /sadness/)
+})
+
+test('精力桥接：心慌掉电、关掉桥接就归零', async (t) => {
+  const dir = scratch(t)
+  const pulse = new PulseWorld({ dataDir: dir, timezone: 'Asia/Shanghai' })
+  const mod = new FeelingModule({ cfg: feelingCfg(), dataDir: dir, pulse })
+  const baseline = pulse.currentEnergy().percent
+
+  await mod.feel({ changes: { fear: 0.5, anger: 0.4 } })
+  await mod.refreshBridge()
+  const points = mod.energyPointsCached()
+  assert.ok(points < 0, `points=${points}`)
+
+  pulse.setEnergyBiasProvider(() => mod.energyPointsCached())
+  assert.ok(pulse.currentEnergy().percent < baseline, `${pulse.currentEnergy().percent} vs ${baseline}`)
+
+  const mod2 = new FeelingModule({ cfg: feelingCfg({ energyBridge: false }), dataDir: scratch(t), pulse })
+  await mod2.feel({ changes: { fear: 0.5, anger: 0.4 } })
+  await mod2.refreshBridge()
+  assert.equal(mod2.energyPointsCached(), 0)
+  pulse.setEnergyBiasProvider(() => mod2.energyPointsCached())
+  assert.equal(pulse.currentEnergy().percent, baseline)
+  await mod.stop()
+  await mod2.stop()
+})
+
+test('语气桥接：映射到 life 的心情词，平常与关掉时交回 pulse', async (t) => {
+  const dir = scratch(t)
+  const mod = new FeelingModule({ cfg: feelingCfg(), dataDir: dir })
+  assert.equal(mod.lifeTone(), null, '没有快照时不该硬给语气')
+
+  await mod.feel({ changes: { fear: 0.5, anger: 0.4 } })
+  await mod.refreshBridge()
+  assert.equal(mod.lifeTone(), '有点焦虑')
+
+  const off = new FeelingModule({ cfg: feelingCfg({ lifeBridge: false }), dataDir: scratch(t) })
+  await off.feel({ changes: { fear: 0.5, anger: 0.4 } })
+  await off.refreshBridge()
+  assert.equal(off.lifeTone(), null)
+  await mod.stop()
+  await off.stop()
+})
+
+test('语气桥接：life 写进前缀的说话语气跟着内在情绪走', async (t) => {
+  const w = new HumanlikeWorld({
+    cfg: worldCfg({ life: true, feeling: true }),
+    dataDir: scratch(t),
+    timezone: 'Asia/Shanghai',
+  })
+  const feel = w.tools().find((tool) => tool.name === 'humanlike_feeling')!
+  await feel.handler({ action: 'feel', changes: { fear: 0.5, anger: 0.4 } }, {} as never)
+  const sections = (await w.envPromptVars())['humanlike.sections']
+  assert.match(sections, /说话语气：心里有点毛躁，说话没那么笃定/)
+})
+
+test('交情权重：她高兴时加分被放大，关掉就按原值', async (t) => {
+  const make = (dir: string, bias: boolean) => new HumanlikeWorld({
+    cfg: worldCfg({ affinity: true, feeling: true }, { affinityBias: bias }),
+    dataDir: dir,
+    timezone: 'Asia/Shanghai',
+  })
+  const on = make(scratch(t), true)
+  const off = make(scratch(t), false)
+  for (const w of [on, off]) {
+    const feel = w.tools().find((tool) => tool.name === 'humanlike_feeling')!
+    await feel.handler({ action: 'feel', changes: { joy: 0.6 } }, {} as never)
+    const adjust = w.tools().find((tool) => tool.name === 'humanlike_affinity')!
+    await adjust.handler({ action: 'adjust', account: '2002', delta: 2, reason: '帮了忙' }, {} as never)
+  }
+  const scoreOf = async (w: HumanlikeWorld): Promise<number> => {
+    const overview = await studioOf(w)('overview') as { affinity: { people: Array<{ id: string; score: number }> } }
+    return overview.affinity.people.find((p) => p.id === '2002')?.score ?? -1
+  }
+  const boosted = await scoreOf(on)
+  const plain = await scoreOf(off)
+  assert.ok(boosted > plain, `boosted=${boosted} plain=${plain}`)
+  assert.equal(plain, 2)
+
+  const links = (await studioOf(on)('overview') as { feeling: { links: Array<{ kind: string }> } }).feeling.links
+  assert.ok(links.some((entry) => entry.kind === 'feeling→affinity'))
+})
+
+test('情绪余波也拨轴：面板手动记一条就动一下，关掉不动', async (t) => {
+  const on = new HumanlikeWorld({
+    cfg: worldCfg({ affinity: true, feeling: true }),
+    dataDir: scratch(t),
+    timezone: 'Asia/Shanghai',
+  })
+  const off = new HumanlikeWorld({
+    cfg: worldCfg({ affinity: true, feeling: true }, { personEmotionBridge: false }),
+    dataDir: scratch(t),
+    timezone: 'Asia/Shanghai',
+  })
+  for (const w of [on, off]) {
+    await studioOf(w)('addPersonEmotion', [{ account: '3003', kind: 'upset', intensity: 5, reason: '说了重话' }])
+  }
+  const sadnessOf = async (w: HumanlikeWorld): Promise<number> => {
+    const overview = await studioOf(w)('overview') as { feeling: { axes: Array<{ k: string; v: number; base: number }> } }
+    const axis = overview.feeling.axes.find((a) => a.k === 'sadness')!
+    return axis.v - axis.base
+  }
+  assert.ok(await sadnessOf(on) > 0.2, `on=${await sadnessOf(on)}`)
+  assert.equal(await sadnessOf(off), 0)
+})
+
+test('节律闸门：情绪低落把主动推送间隔拉长，到点提醒不受影响', (t) => {
+  const base = Date.parse('2026-12-03T12:00:00Z')
+  const make = (dir: string, pushFactor: number) => {
+    const rhythm = new RhythmScheduler({
+      dataDir: dir,
+      timezone: 'Asia/Shanghai',
+      config: { quietFrom: 0, quietTo: 0, dailyPushes: 0, pushGapSec: 600 },
+      now: () => base,
+      resumeGapMs: 24 * 3_600_000,
+    })
+    rhythm.setPulseStateProvider(() => ({ pushFactor }))
+    return rhythm
+  }
+  const normal = make(scratch(t), 1)
+  const low = make(scratch(t), 0.35)
+
+  for (const rhythm of [normal, low]) {
+    const first = rhythm.reserve({ now: base })
+    assert.equal(first.allowed, true)
+    first.commit()
+  }
+  assert.equal(normal.reserve({ now: base + 700_000 }).allowed, true)
+  const blocked = low.reserve({ now: base + 700_000 })
+  assert.equal(blocked.allowed, false)
+  assert.equal(blocked.reason, 'minimum-gap')
+  assert.equal(low.reserve({ now: base + 700_000, urgent: true }).allowed, true)
+})
+
+test('养成台：内在情绪带联动状态与日志，可清空', async (t) => {
+  const w = new HumanlikeWorld({
+    cfg: worldCfg({ pulse: true, feeling: true }),
+    dataDir: scratch(t),
+    timezone: 'Asia/Shanghai',
+  })
+  const invoke = studioOf(w)
+  await invoke('feelingAction', [{ action: 'feel', changes: { joy: 0.4 }, why: '被夸了' }])
+  const overview = await invoke('overview') as {
+    feeling: {
+      bridge: { tone: string; energyPoints: number; affinityWeight: number; rhythmFactor: number; enabled: Record<string, boolean> }
+      links: Array<{ kind: string; detail: string }>
+      hist: unknown[]
+    }
+  }
+  assert.equal(typeof overview.feeling.bridge.tone, 'string')
+  assert.equal(overview.feeling.bridge.enabled.lifeBridge, true)
+  assert.ok(overview.feeling.links.some((entry) => entry.kind === 'studio→feeling'))
+  assert.ok(Array.isArray(overview.feeling.hist))
+
+  await invoke('feelingAction', [{ action: 'clearLinks' }])
+  const after = await invoke('overview') as typeof overview
+  assert.equal(after.feeling.links.length, 0)
+})
+
+test('备份带上联动日志，导入后能读回', async (t) => {
+  const dir = scratch(t)
+  const w = new HumanlikeWorld({
+    cfg: worldCfg({ feeling: true }),
+    dataDir: dir,
+    timezone: 'Asia/Shanghai',
+  })
+  const invoke = studioOf(w)
+  await invoke('feelingAction', [{ action: 'feel', changes: { joy: 0.3 } }])
+  await new Promise((resolve) => setTimeout(resolve, 600))
+  const backup = await invoke('exportBackup') as { files: Record<string, unknown> }
+  assert.ok('feelingLinks' in backup.files)
+  assert.ok(backup.files.feeling && typeof backup.files.feeling === 'object')
+  assert.ok(backup.files.feelingLinks && typeof backup.files.feelingLinks === 'object')
+
+  const target = scratch(t)
+  const w2 = new HumanlikeWorld({
+    cfg: worldCfg({ feeling: true }),
+    dataDir: target,
+    timezone: 'Asia/Shanghai',
+  })
+  await studioOf(w2)('importBackup', [{ backup }])
+  const overview = await studioOf(w2)('overview') as { feeling: { links: Array<{ kind: string }> } }
+  assert.ok(overview.feeling.links.length > 0)
+})
+
+test('映射表守护：TONE_TO_PULSE 与 TONE_TO_LIFE 全部命中 life TONE_OF 键', () => {
+  for (const [k, v] of Object.entries(TONE_TO_PULSE)) {
+    assert.ok(v in TONE_OF, `TONE_TO_PULSE[${k}]=${v} 未命中 life/content.ts TONE_OF`)
+  }
+  for (const [k, v] of Object.entries(TONE_TO_LIFE)) {
+    assert.ok(v in TONE_OF, `TONE_TO_LIFE[${k}]=${v} 未命中 life/content.ts TONE_OF`)
+  }
+})
+
+test('affinity flushPending 不丢弃 300ms 内缓冲改动，且同账号 10 分钟内只取一次权重', async (t) => {
+  const dir = scratch(t)
+  let weightCalls = 0
+  const aff = new AffinityWorld({
+    cfg: AFFINITY_DEFAULTS,
+    dataDir: dir,
+    timezone: 'Asia/Shanghai',
+    scoreWeight: () => {
+      weightCalls += 1
+      return 1.25
+    },
+  })
+  const adj = aff.tools().find((x) => x.name === 'humanlike_affinity_adjust')!
+  await adj.handler({ account: 'u_debounce', delta: 1, reason: '第一次' }, {} as never)
+  await adj.handler({ account: 'u_debounce', delta: 1, reason: '第二次紧接着' }, {} as never)
+  assert.equal(weightCalls, 1)
+
+  aff.flushPending()
+  const raw = JSON.parse(readFileSync(join(dir, 'affinity.json'), 'utf8')) as { people: Record<string, { score: number }> }
+  assert.equal(raw.people.u_debounce?.score, 2.3)
+  await aff.stop()
+})
+
+test('前缀缓存节流：lifeTone 同极性 5 分钟内保持稳定，跨极性立刻切换', async (t) => {
+  const dir = scratch(t)
+  const mod = new FeelingModule({ cfg: feelingCfg(), dataDir: dir })
+  await mod.feel({ changes: { joy: 0.7 } })
+  await mod.refreshBridge()
+  const first = mod.lifeTone()
+  assert.ok(first)
+
+  await mod.feel({ changes: { joy: -0.2, calmness: 0.5 } })
+  await mod.refreshBridge()
+  assert.equal(mod.lifeTone(), first)
+
+  await mod.feel({ changes: { joy: -0.6, fear: 0.8, anger: 0.6 } })
+  await mod.refreshBridge()
+  assert.notEqual(mod.lifeTone(), first)
+  await mod.stop()
+})
+
+test('0.7.7 内部再联动：humanlike_feedback 联动 feeling 日志，voice 口癖过载提示', async (t) => {
+  const dir = scratch(t)
+  const w = new HumanlikeWorld({
+    cfg: worldCfg({ feeling: true, voice: true }),
+    dataDir: dir,
+    timezone: 'Asia/Shanghai',
+  })
+  const fb = w.tools().find((x) => x.name === 'humanlike_feedback')!
+  assert.ok(fb)
+  await fb.handler({ accepted: false }, {} as never)
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  const ov = await studioOf(w)('overview') as { feeling: { links: Array<{ kind: string }> } }
+  assert.ok(ov.feeling.links.some((l) => l.kind === 'rhythm→feeling'))
+
+  const voice = w.tools().find((x) => x.name === 'humanlike_voice')!
+  const packRes = String(await voice.handler({
+    action: 'feed',
+    scene: 'default',
+    text: '哈这也太离谱了\n哈真的假的啊\n哈我也刚看到\n哈笑死我了\n哈行吧算你赢\n哈那明天再说',
+  }, {} as never))
+  assert.ok(packRes.includes('占比偏高'))
+  await w.stop()
+})
