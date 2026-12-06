@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-humanlike-alont1",
-  "version": "0.7.7",
+  "version": "0.7.8",
   "type": "module",
   "description": "全平台模块化人味 World（DeepSeek / 弱 RP 深度去鱼八股 + 强模型零束缚 + 可视化人味养成台）：支持 QQ/Discord/Telegram/微信/飞书/Console，私聊撒娇不降温、水群短脆去 AI 味",
   "license": "MIT",

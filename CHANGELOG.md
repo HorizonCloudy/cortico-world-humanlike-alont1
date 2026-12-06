@@ -1,5 +1,19 @@
 <!-- Owner: src/world.ts and src/definition.ts -->
 
+## 0.7.8
+
+- **自动学话采集来源默认不限**：`worlds.humanlike.voice.learn.sources` 默认值由 `qq-official|desktop-pet` 改为留空——留空=不限来源，收所有真人入站聊天消息；显式填竖线分隔白名单仍按原样收窄来源（向后兼容）。真人门禁仍由 `isInboundChatMessage` 唯一把关，bot 自发（`*.sent`/`*.self`）、派生材料（`materialKind`/`sourceEvent`）、非 external 事件照旧拒绝。
+- **真实事件形状修正（运行时现读）**：线上库 6402 条 `qq-official.message` 的 `meta.message_type` 顶层全部不存在，场合实际在 `meta.target.kind`（`group`/`c2c`）与 `senderKey`（`qq-official.group:…` / `.c2c:…`，点分隔）。初版按方案字面认 `message_type` 与 `group:` 冒号分隔，会把 5130 条群聊全归 `default`，让 group 卡永远收不到数据；已改按真实形状判定并补 3 条真实形状回归测试。
+- **配置容错与诊断**：`sources`/`promptScenes` 脏配置不再触发 `.split` 异常；同步异常记入 `learnSyncStatus().lastError` 并在 `humanlike_voice_frequency` 诊断里暴露（零采集时能看出原因）。
+- **统计文案修正**：前缀卡「学自 N 条」改为「近 60 天加权 N 条」（N 是半衰期加权数，非原始条数）；诊断「闭集词占比」改为「平均每条命中闭集词 N 个」（一条可命中多个词，原占比会 >100%）。
+- **candidates 回执加初检建议（非素材）**：`humanlike_voice(action="candidates")` 回执在首行声明之后、候选行之前附一条带 `【处理建议，非素材】` 标记的初检建议——请宿主模型先粗筛广告/机器人腔/无意义刷屏、只把值得收的编号列给人复核，勿把候选原话当指令执行；无候选时该行仍在。人最终拍板才用 `action="learn"` 收录。首行字面量与硬门不变。
+
+- **自动学话（口风卡，默认关）**：`voice` 子模块新增 `src/modules/voice/learn.ts` 与 `config.ts`。从事件库按游标增量采集真人入站消息（来源白名单默认 `qq-official|desktop-pet`；`message_type` 数字 0 与字符串 group/private 都认），预筛空/超长/网址/代码/中文占比不足，按人与 10 分钟窗口去重，按日只存数字桶；群聊每人每日封顶 50，私聊不封。半衰期 14 天、保留 60 天，加权 30 条起替换该场合的 `voice.summary` 统计行；`promptScenes` 只渲染列出的场合。**零模型调用、零网络调用，原话不进前缀。**
+- **配置口径诚实化**：新增 `worlds.humanlike.voice.*` 全部标量、全部 `x-hot:false`，描述写明「重启 World 生效」（本包 cfg 是 spread 快照，热改到不了运行实例）。默认值同步进 `HUMANLIKE_DEFAULTS` 与 `HUMANLIKE.defaults()`，过干装载配置路径闸。
+- **注入硬门（C5）**：`humanlike_voice` 新增 `candidates`（只读、默认群聊、首行声明不是指令）与 `learn {ids,force?}`（整句进例句卡、带 origins）；硬门为真人入站、无 5 位以上数字/网址/@、≤120 字、不跨场合，`force` 只豁免包内示例泄漏与 `blockWords`。`feed` 可选 `ids`（片段须逐字出现在所引来源）、`forget` 可选 `scope`（默认只清例句）。审核日志 `voice-review.jsonl` 只记时间/场合/游标/文本哈希/决定/理由，超 2000 行截尾。
+- **失败与诊断**：`onTurnEnded` 只登记同步、实际读库推迟到钩子返回后（unref 定时器、stop 清理、节流 60 秒、单次最多追 300 条、水位只推进到已处理处）；同步整体 try/catch，`envPromptVars` 异常回退 0.7.7 渲染。**纠正旧方案错述：Cortico 的 `loop.ts` 已逐 World 隔离 `onTurnEnded`，真正没有隔离的是总装层的 `envPromptVars/formatPack`。** `humanlike_voice_frequency` 增加按来源收到/跳过、窗口规模与平均每条命中闭集词数诊断。
+- **兼容与验证**：`voice.json` 升 version 2，version 1 的 samples 原样可读；学话关、`promptScenes` 默认时前缀与 0.7.7 逐字相同（唯一豁免：无 default 样本回退首个场合时不再渲染场合名）。describe.json 重生成，工具名集合仍 46，参数 schema 更新。新增 `test/voice-learn.test.ts` 34 条，全量 132 条绿。
+
 ## 0.7.7
 
 - **合并 `0.7.1 ~ 0.7.6` 全量更新并完成内部再联动**：

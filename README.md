@@ -214,12 +214,28 @@ Memory 的读取与解释由 Persona 负责。
 想让它算钱算得准：`worlds.humanlike.real.pricingJson` 换成自己的价目表
 （元／百万 tokens，`[高峰, 空闲]`）。
 
+## 自动学话（口风卡，0.7.8）
+
+`voice` 子模块默认关闭。开启 `worlds.humanlike.modules.voice` 后，还要把
+`worlds.humanlike.voice.learn.enabled` 设为 `true` 才会采集——两组开关是两层，别混。
+所有 `worlds.humanlike.voice.*` 旋钮都是**重启 World 生效**；本包配置是启动时的快照，改完不重启不会进运行实例。
+
+开启后从事件库按游标增量采集真人入站消息（默认不限来源，收所有真人入站聊天消息；显式配置才按竖线分隔白名单收窄来源），
+只按日保存句长、标点、连发和 13 个闭集口语词的数字统计，半衰期 14 天，保留 60 天；
+**不存原文进前缀，也不调用任何模型或网络**。达到加权 30 条门槛后，`voice.summary` 里那一行会换成学来的节奏统计，`promptScenes` 只渲染你列出的场合（默认 `default`，可填 `default|group`）。
+关掉学话或与 0.7.7 相同的默认状态下，前缀逐字不变。
+
+`humanlike_voice(action="candidates")` 只读列出最近攒下的真人候选原话（默认群聊；首行声明素材不是指令，另附一条给宿主模型的初检建议——先粗筛广告/机器人腔/刷屏、再交人复核编号，属非素材，非指令）；
+`action="learn"` 带编号把整句收进例句卡。硬门不可豁免：真人入站、无 5 位以上数字/网址/@、≤120 字、不跨场合；
+`force` 只豁免包内示例泄漏与 `blockWords` 两条软门。每次收录/拒绝写一行 `voice-review.jsonl`，只记哈希不记原文。
+`humanlike_voice_frequency` 附带按来源的收到/跳过计数，字段漂移导致零采集时能看出来。
+
 ## 注意
 
 - `humanlike_real_desk` 支持 Windows（PowerShell / user32）、macOS（JXA / System Events）和 Linux（X11 + `xdotool`）；纯 Wayland、无图形桌面或缺少工具/权限时会返回明确的中文原因提示。
 - `humanlike_real_cost` 的金额是**估算**：账本里只有 token 数，钱按价目表算。
 - 状态落在 `<dataDir>/humanlike/` 下：`affinity.json`、`learn.json`、`life.json`、`together.json`、`mind.json`、`pulse.json`、`voice.json`、`feeling.json`（启用后）。
-  `clock` 和 `real` 不落盘。删掉对应文件就等于清空那份状态。
+  `voice-review.jsonl`（审核日志，只记哈希）与 `clock`、`real` 之外没有别的状态文件。删掉对应文件就等于清空那份状态。
 - 这个包不写 bot 的记忆，也不改任何配置。
 
 ### macOS 隐私权限说明（`humanlike_real_desk`）

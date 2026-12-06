@@ -13,6 +13,7 @@ import { TOGETHER_CONFIG_GROUP, TOGETHER_DEFAULTS, type TogetherConfigSection } 
 import { MIND_CONFIG_GROUP, MIND_DEFAULTS, type MindConfigSection } from './modules/mind/config.ts'
 import { REAL_CONFIG_GROUP, REAL_DEFAULTS, type RealConfigSection } from './modules/real/config.ts'
 import { FEELING_MODULE_CONFIG_GROUP, FEELING_MODULE_DEFAULTS, type FeelingModuleConfig } from './modules/feeling/config.ts'
+import { VOICE_CONFIG_GROUP, VOICE_DEFAULTS, type VoiceConfigSection } from './modules/voice/config.ts'
 
 export const MODULE_NAMES = ['affinity', 'learn', 'life', 'clock', 'together', 'mind', 'real', 'pulse', 'voice', 'feeling'] as const
 export type HumanlikeModuleName = (typeof MODULE_NAMES)[number]
@@ -77,6 +78,8 @@ export interface HumanlikeConfigSection {
   real: RealConfigSection
   /** 她自己的八轴情绪（复用 cortico-world-feeling 的引擎）。 */
   feeling: FeelingModuleConfig
+  /** 口风参照与自动学话（与 modules.voice 开关是两层：这个开关只决定 voice 子模块是否加载）。 */
+  voice: VoiceConfigSection
 }
 
 export const HUMANLIKE_DEFAULTS: HumanlikeConfigSection = {
@@ -95,6 +98,7 @@ export const HUMANLIKE_DEFAULTS: HumanlikeConfigSection = {
   mind: { ...MIND_DEFAULTS },
   real: { ...REAL_DEFAULTS },
   feeling: { ...FEELING_MODULE_DEFAULTS },
+  voice: { ...VOICE_DEFAULTS, learn: { ...VOICE_DEFAULTS.learn } },
 }
 
 /** 规范化子模块开关：优先套用非 custom 的场景预设，否则按 modules.* 或默认值。 */
@@ -288,4 +292,5 @@ export const HUMANLIKE_CONFIG_GROUPS: readonly ConfigGroup[] = [
   rebaseGroup(LEARN_CONFIG_GROUP, 'learn'),
   rebaseGroup(CLOCK_CONFIG_GROUP, 'clock'),
   rebaseGroup(REAL_CONFIG_GROUP, 'real'),
+  rebaseGroup(VOICE_CONFIG_GROUP, 'voice'),
 ]

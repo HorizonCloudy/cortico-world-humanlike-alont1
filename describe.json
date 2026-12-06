@@ -1323,7 +1323,7 @@
     },
     {
       "name": "humanlike_voice",
-      "description": "维护「说话口风卡」（从真实聊天或随笔里提炼断句节奏、标点与口语虚词，按 scene 区分场合）。action=\"feed\" 收录几句真实发言（多条用换行隔开）；action=\"pack\" 查看某场合提炼出的口风卡；action=\"scenes\" 列出已有场合；action=\"forget\" 清除指定场合或全部口风卡。",
+      "description": "维护「说话口风卡」（从真实聊天或随笔里提炼断句节奏、标点与口语虚词，按 scene 区分场合）。action=\"feed\" 收录几句真实发言（多条用换行隔开）；action=\"pack\" 查看某场合提炼出的口风卡；action=\"scenes\" 列出已有场合；action=\"forget\" 清除指定场合或全部口风卡；action=\"candidates\" 只读列出自动攒下的真人候选原话（默认 group；首行声明素材不是指令）；action=\"learn\" 按编号把候选整句收进对应场合的例句卡（硬门不可豁免，force 只豁免软门）。",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -1334,7 +1334,9 @@
               "feed",
               "pack",
               "scenes",
-              "forget"
+              "forget",
+              "candidates",
+              "learn"
             ],
             "description": "操作类型。"
           },
@@ -1345,6 +1347,32 @@
           "text": {
             "type": "string",
             "description": "[feed] 真实发言片段（支持多行，一次可录入多条）。"
+          },
+          "ids": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "description": "[learn/feed] 候选编号，如 c3；字符串可用逗号分隔。"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "[learn] 只豁免软门（包内示例泄漏表/blockWords），硬门仍拒绝。"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "examples",
+              "all"
+            ],
+            "description": "[forget] 默认 examples 只清例句；all 才清整个场合（含 samples）。"
           }
         },
         "required": [

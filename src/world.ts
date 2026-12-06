@@ -280,6 +280,11 @@ export class HumanlikeWorld implements World {
       mind: { ...HUMANLIKE_DEFAULTS.mind, ...raw?.mind },
       real: { ...HUMANLIKE_DEFAULTS.real, ...raw?.real },
       feeling: { ...HUMANLIKE_DEFAULTS.feeling, ...raw?.feeling },
+      voice: {
+        ...HUMANLIKE_DEFAULTS.voice,
+        ...raw?.voice,
+        learn: { ...HUMANLIKE_DEFAULTS.voice.learn, ...raw?.voice?.learn },
+      },
     }
     this.cfg = cfg
     const { dataDir, timezone } = options
@@ -381,7 +386,11 @@ export class HumanlikeWorld implements World {
     if (enabled.learn) modules.push({ id: 'learn', label: '学过的东西', world: new LearnWorld({ cfg: cfg.learn, dataDir: moduleDataDir, timezone }) })
     if (enabled.clock) modules.push({ id: 'clock', label: '时间感', world: new ClockWorld({ cfg: cfg.clock, timezone, rhythm: this.rhythm }) })
     if (enabled.real) modules.push({ id: 'real', label: '看得见的', world: new RealWorld({ cfg: cfg.real, dataDir, timezone, botDir: options.botDir, consolePort: options.consolePort }) })
-    if (enabled.voice) modules.push({ id: 'voice', label: '口风参照', world: new VoiceWorld({ dataDir: moduleDataDir }) })
+    if (enabled.voice) modules.push({
+      id: 'voice',
+      label: '口风参照',
+      world: new VoiceWorld({ dataDir: moduleDataDir, timezone, cfg: cfg.voice }),
+    })
     this.modules = modules
     if (pulseMod) {
       pulseMod.setEnergyBiasProvider(feelingMod

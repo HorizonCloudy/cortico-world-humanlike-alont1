@@ -48,6 +48,7 @@ export const HUMANLIKE: WorldDefinition<HumanlikeConfigSection> = withWorldPanel
     mind: { ...HUMANLIKE_DEFAULTS.mind },
     real: { ...HUMANLIKE_DEFAULTS.real },
     feeling: { ...HUMANLIKE_DEFAULTS.feeling },
+    voice: { ...HUMANLIKE_DEFAULTS.voice, learn: { ...HUMANLIKE_DEFAULTS.voice.learn } },
   }),
   /**
    * 仅检查已启用模块的配置；未启用的模块不阻塞启动。
