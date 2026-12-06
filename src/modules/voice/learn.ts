@@ -132,21 +132,28 @@ function stripAtCodes(s: string): string {
  * 旧逻辑只认 meta.message_type 与 /^(?:group|channel):/，导致群聊全落 default、
  * group 卡永远无数据；这里按真实形状重排优先级，老合成形状仍兼容。
  */
+/** 平台 kind 字符串 → 场合；target.kind 与 message_type 两条路径共用，不认识返回 null。 */
+function sceneOfKind(kind: string): 'group' | 'default' | null {
+  if (kind === 'group' || kind === 'channel') return 'group'
+  if (kind === 'private' || kind === 'c2c' || kind === 'dms') return 'default'
+  return null
+}
+
 function sceneOf(source: string, meta: Record<string, unknown>, senderKey: unknown): string {
   // 1) 真实事件：meta.target.kind
   const target = meta.target
   if (target && typeof target === 'object') {
-    const kind = String((target as Record<string, unknown>).kind ?? '').trim().toLowerCase()
-    if (kind === 'group' || kind === 'channel') return 'group'
-    if (kind === 'private' || kind === 'c2c' || kind === 'dms') return 'default'
+    const scene = sceneOfKind(String((target as Record<string, unknown>).kind ?? '').trim().toLowerCase())
+    if (scene) return scene
   }
   // 2) 老形状/合成夹具：meta.message_type 数字 0/1 与字符串
   const raw = meta.message_type
   let kind = ''
   if (typeof raw === 'number') kind = raw === 0 ? 'private' : raw === 1 ? 'group' : ''
   else if (typeof raw === 'string') kind = raw.trim().toLowerCase()
-  if (kind === 'group' || kind === 'channel') return 'group'
-  if (kind === 'private' || kind === 'c2c' || kind === 'dms' || kind === '0') return 'default'
+  const scene = sceneOfKind(kind)
+  if (scene) return scene
+  if (kind === '0') return 'default'
   if (source === 'desktop-pet') return 'default'
   // 3) senderKey 兜底：real 'qq-official.group:…' / 老 'group:…' 都认。
   const key = String(senderKey ?? '')
