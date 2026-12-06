@@ -55,6 +55,8 @@ export class AgencyEngine {
   private readonly writer: DebouncedJsonWriter
   private data: AgencyData = { version: 1, ideas: [], pocket: [], recentTopics: [], topicWeights: {}, closure: {} }
   private nextId = 1
+  private lastInboundChannel = ''
+  private readonly groupColdStreaks = new Map<string, number>()
 
   constructor(
     dataDir: string,
@@ -249,6 +251,8 @@ export class AgencyEngine {
       this.data.lastSharedTopic = undefined
     }
     const key = String(channel || 'default')
+    this.lastInboundChannel = key
+    if (key.includes('group')) this.groupColdStreaks.set(key, 0)
     const cur = this.data.closure[key] ?? { lastAt: 0, turns: 0, closedAt: 0 }
     if (cur.lastAt > 0 && at - cur.lastAt >= CLOSURE_IDLE_MS) {
       cur.closedAt = cur.lastAt + CLOSURE_IDLE_MS
@@ -273,6 +277,19 @@ export class AgencyEngine {
   /** 检查最近是否有刚自然收尾的对话（用于自由时间轻度消化，30 分钟内有效）。 */
   hasRecentClosure(now = this.now()): boolean {
     return Object.values(this.data.closure).some((c) => c.closedAt > 0 && now - c.closedAt <= 30 * 60_000)
+  }
+
+  /** 记录一轮发出状态：若在群聊连续发出而无人接话，递增该群冷场计数。 */
+  recordOutboundRound(hasText: boolean): void {
+    if (!hasText || !this.lastInboundChannel.includes('group')) return
+    const cur = this.groupColdStreaks.get(this.lastInboundChannel) ?? 0
+    this.groupColdStreaks.set(this.lastInboundChannel, cur + 1)
+  }
+
+  /** 当前活跃群聊是否连续多轮发出后无人接话。 */
+  isGroupCold(threshold = 2): boolean {
+    if (!this.lastInboundChannel.includes('group')) return false
+    return (this.groupColdStreaks.get(this.lastInboundChannel) ?? 0) >= threshold
   }
 
   /** 检查是否到了每周整理内务的时间（默认 7 天一次）。 */

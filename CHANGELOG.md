@@ -1,5 +1,14 @@
 <!-- Owner: src/world.ts and src/definition.ts -->
 
+## 0.7.9
+
+- **前缀 KV Cache 命中率优化**：重排 `src/ENV_PROMPT.md`，将静态高复用片段 `{{humanlike.rpBoost}}` 置于动态模块段 `{{humanlike.sections}}` 之前；同时在 `HumanlikeWorld.envPromptVars()` 中按低变化频次到高变化频次固定排序各模块渲染输出（`voice → learn → together → affinity → real → clock → mind → pulse → life → feeling`），减少每轮前缀缓存失效。
+- **轻量内部事件总线（`src/bus.ts`）**：引入强类型零依赖 `HumanlikeBus`，将 `AffinityWorld`（`moodImpact` / `emotionAdded`）与 `humanlike_feedback`（`rhythm:feedback`）向 `feeling` / `pulse` 的跨模块联动从 `world.ts` 胶水代码中解耦。
+- **主动联系效用排序（`life` ↔ `utility.ts`）**：`LifeWorld.pickReachTarget()` 筛选非偏爱联系人时，结合 `computeUtility` 效用分与沉默小时数对候选人加权排序，优先选择真正适合开口的对象。
+- **群聊连续冷场收敛冷却（`AgencyEngine` + `OutputTap`）**：追踪最后入站渠道与群聊连续冷场轮数（bot 发言后无人接话累计 >= 2 轮），在群聊提示词注入温和收敛提醒，待群内重新有人发言后自动清零。
+- **Studio 控制台「口风与自动学话」卡片**：`overview` 暴露 `voice` 快照（学话开关、来源收到/跳过计数、各场合样本/归纳摘要、待审核候选队列），控制台状态页新增一键开关自动学话、立即同步、收进口风卡与丢弃候选按钮（对应后端 `voiceAction`）。
+- **代码去重与仓库补齐（合入 PR #3 by @HorizonCloudy）**：`affinity` 四处重复 `qq` 参数描述收敛为 `QQ_PARAM_DESC` 常量（保留兼容字段 `legacyQueryCount` 以满足宿主历史迁移测试）；`voice/learn.ts` 抽共用 `sceneOfKind()` 映射函数；同步补齐 `scripts/describe.ts` 与 `.github/workflows/ci.yml`。
+
 ## 0.7.8
 
 - **自动学话采集来源默认不限**：`worlds.humanlike.voice.learn.sources` 默认值由 `qq-official|desktop-pet` 改为留空——留空=不限来源，收所有真人入站聊天消息；显式填竖线分隔白名单仍按原样收窄来源（向后兼容）。真人门禁仍由 `isInboundChatMessage` 唯一把关，bot 自发（`*.sent`/`*.self`）、派生材料（`materialKind`/`sourceEvent`）、非 external 事件照旧拒绝。

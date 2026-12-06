@@ -4,6 +4,6 @@
 
 接话时先接住对方此刻的情绪和话头，别急着翻记录报结论；真人说话有废话、会跑题、有时干脆不接话——这样才像在场。
 
-{{humanlike.sections}}
-
 {{humanlike.rpBoost}}
+
+{{humanlike.sections}}

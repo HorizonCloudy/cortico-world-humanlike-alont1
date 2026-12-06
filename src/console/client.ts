@@ -94,6 +94,15 @@ interface OverviewData {
     links: FeelingLinkView[]
     bridge: FeelingBridgeView
   }
+  voice?: null | {
+    learnEnabled: boolean
+    cursor: number
+    lastError: string
+    received: Record<string, number>
+    skipped: Record<string, number>
+    scenes: Array<{ scene: string; samples: number; learnedLine: string; candidateCount: number }>
+    candidates: Array<{ scene: string; id: string; text: string; source: string; at: number }>
+  }
   custom: {
     rpBoostMode: 'append' | 'replace' | 'off'
     customPrompt: string
@@ -869,6 +878,68 @@ function mountStudio(ctx: ConsolePanelContext): void {
 
       quick.append(moodCard, obsCard, noteCard)
       box.appendChild(quick)
+    }
+
+    if (state.voice) {
+      const v = state.voice
+      const vCard = el('div', 'hl-card')
+      const vHead = el('div', 'hl-row')
+      vHead.style.justifyContent = 'space-between'
+      vHead.append(el('h4', '', `口风与自动学话（${v.learnEnabled ? '已开启' : '未开启'}）`))
+      const vBtns = el('div', 'hl-row')
+      const toggleBtn = el('button', 'hl-btn', v.learnEnabled ? '关闭自动学话' : '开启自动学话')
+      toggleBtn.type = 'button'
+      toggleBtn.onclick = () => { void act('voiceAction', { action: 'toggleLearn', enabled: !v.learnEnabled }) }
+      const syncBtn = el('button', 'hl-btn primary', '立即同步')
+      syncBtn.type = 'button'
+      syncBtn.onclick = () => { void act('voiceAction', { action: 'syncNow' }) }
+      vBtns.append(toggleBtn, syncBtn)
+      vHead.appendChild(vBtns)
+      vCard.appendChild(vHead)
+
+      const sources = [...new Set([...Object.keys(v.received), ...Object.keys(v.skipped)])]
+      const srcLine = sources.length
+        ? sources.map((s) => `${s}：收到 ${v.received[s] ?? 0} / 跳过 ${v.skipped[s] ?? 0}`).join('；')
+        : '暂无来源统计'
+      const syncMeta = v.cursor > 0 ? `已追至事件游标 #${v.cursor}` : '尚未同步事件'
+      vCard.appendChild(el('div', 'hl-muted', `${srcLine} · ${syncMeta}${v.lastError ? ` · 异常：${v.lastError}` : ''}`))
+
+      if (v.scenes.length) {
+        const sList = el('div', 'hl-list')
+        for (const s of v.scenes) {
+          const row = el('div', 'hl-item')
+          const title = el('strong', '', `${s.scene}（${s.samples} 句示例 / ${s.candidateCount} 条待审）`)
+          const desc = el('div', 'hl-muted', s.learnedLine || '尚未攒够自动归纳门槛')
+          row.append(title, desc)
+          sList.appendChild(row)
+        }
+        vCard.appendChild(sList)
+      } else {
+        vCard.appendChild(el('div', 'hl-muted', '暂无口风场合记录。'))
+      }
+
+      vCard.appendChild(el('div', 'hl-count', `待审核学话候选（${v.candidates.length} 条）`))
+      if (v.candidates.length) {
+        const cList = el('div', 'hl-list')
+        for (const c of v.candidates) {
+          const row = el('div', 'hl-item')
+          const text = el('div', '', `[${c.scene}/${c.source}] ${c.text}`)
+          const acts = el('div', 'hl-row')
+          const okBtn = el('button', 'hl-btn primary', '收进口风卡')
+          okBtn.type = 'button'
+          okBtn.onclick = () => { void act('voiceAction', { action: 'acceptCandidate', id: c.id, scene: c.scene }) }
+          const dropBtn = el('button', 'hl-btn danger', '丢弃')
+          dropBtn.type = 'button'
+          dropBtn.onclick = () => { void act('voiceAction', { action: 'dropCandidate', id: c.id }) }
+          acts.append(okBtn, dropBtn)
+          row.append(text, acts)
+          cList.appendChild(row)
+        }
+        vCard.appendChild(cList)
+      } else {
+        vCard.appendChild(el('div', 'hl-muted', '暂无待审核学话候选。'))
+      }
+      box.appendChild(vCard)
     }
 
     // 数据一键导出 / 导入备份卡片

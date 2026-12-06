@@ -661,8 +661,20 @@ export class LifeWorld implements World {
         if (silentHours < 6) continue;                 // 刚聊过就别去烦
         cands.push({ qq: id, score, silentHours, isFavored: false });
       }
-      // 交情越深、静得越久，越值得主动；但加一点随机，别总是同一个人
-      cands.sort((a, b) => (b.score * b.silentHours) - (a.score * a.silentHours));
+      // 结合开口效用分、交情深度与静默时长做软加权排序（避免只看单一维度）
+      const maxScore = Math.max(1, this.opts.affinityCfg?.maxScore ?? 100);
+      const silences = this.rhythm?.status().silences ?? 0;
+      const rankOf = (t: ReachTarget): number => {
+        const u = computeUtility({
+          source: 'contact',
+          salience: Math.min(1, 0.35 + Math.min(t.silentHours, 72) / 120),
+          closeness: Math.max(0.1, Math.min(1, t.score / maxScore)),
+          minutesSinceUser: Math.round(t.silentHours * 60),
+          unanswered: silences,
+        });
+        return (u.score + 1) * (t.score * Math.min(t.silentHours, 168));
+      };
+      cands.sort((a, b) => rankOf(b) - rankOf(a));
       const top = cands.slice(0, 3);
       if (!top.length) return null;
       if (automatic && (cfg.reachChance <= 0 || Math.random() >= cfg.reachChance)) return null;

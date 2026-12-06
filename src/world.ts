@@ -49,6 +49,7 @@ import { FeelingModule, rewriteFeelingNudge } from './modules/feeling/world.ts'
 import { DECLINE_MULTIPLIER_CAP, RhythmScheduler } from './rhythm.ts'
 import { CrossWorldAggregator } from './cross-world.ts'
 import { AgencyEngine } from './agency.ts'
+import { HumanlikeBus } from './bus.ts'
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url))
 
@@ -254,6 +255,7 @@ export class HumanlikeWorld implements World {
   private readonly rhythm: RhythmScheduler
   private readonly crossWorld: CrossWorldAggregator
   private readonly agency: AgencyEngine
+  private readonly bus = new HumanlikeBus()
   private readonly recentReplies: string[] = []
   private roundTextBuf = ''
   private plainTextStreak = 0
@@ -316,6 +318,37 @@ export class HumanlikeWorld implements World {
     let lastEnergyPoints = 0
     let lastRhythmFactor = 1
     let lastAffinityWeight = 1
+    // 通过内部事件总线解耦跨模块软联动
+    if (feelingMod) {
+      this.bus.on('affinity:moodImpact', ({ delta, reason }) => {
+        void feelingMod.feelFromAffinity(delta, reason).catch((error) => {
+          this.host?.log.warn(`人味：交情波动拨情绪失败 ${String(error)}`)
+        })
+      })
+      this.bus.on('affinity:emotionAdded', (input) => {
+        void feelingMod.feelFromPersonEmotion(input).catch((error) => {
+          this.host?.log.warn(`人味：情绪余波拨轴失败 ${String(error)}`)
+        })
+      })
+      this.bus.on('rhythm:feedback', ({ accepted }) => {
+        void feelingMod.feel(
+          {
+            changes: accepted ? { joy: 0.08 } : { sadness: 0.12 },
+            why: accepted ? '主动找人被接住啦' : '刚才找人被嫌吵了，先收敛一点',
+          },
+          'rhythm→feeling',
+        ).catch(() => undefined)
+      })
+    } else if (pulseMod) {
+      this.bus.on('affinity:moodImpact', ({ delta, reason }) => {
+        const mood = delta > 0 ? '开心' : (delta <= -2 ? '委屈' : '有点烦')
+        pulseMod.shiftMood(mood, reason, Math.abs(delta) >= 2 ? 3 : 2, 60)
+      })
+      this.bus.on('rhythm:feedback', ({ accepted }) => {
+        if (!accepted) pulseMod.shiftMood('有点小失落', '刚才找人被嫌吵了', 1, 30)
+      })
+    }
+
     const modules: Module[] = []
     if (enabled.affinity) {
       modules.push({
@@ -325,18 +358,9 @@ export class HumanlikeWorld implements World {
           cfg: cfg.affinity,
           dataDir: moduleDataDir,
           timezone,
-          onMoodImpact: feelingMod
-            ? (delta, reason) => {
-                void feelingMod.feelFromAffinity(delta, reason).catch((error) => {
-                  this.host?.log.warn(`人味：交情波动拨情绪失败 ${String(error)}`)
-                })
-              }
-            : pulseMod
-              ? (delta, reason) => {
-                  const mood = delta > 0 ? '开心' : (delta <= -2 ? '委屈' : '有点烦')
-                  pulseMod.shiftMood(mood, reason, Math.abs(delta) >= 2 ? 3 : 2, 60)
-                }
-              : undefined,
+          onMoodImpact: (delta, reason, isFavored) => {
+            this.bus.emit('affinity:moodImpact', { delta, reason, isFavored })
+          },
           scoreWeight: feelingMod
             ? async (delta) => {
                 const weight = await feelingMod.affinityWeight(delta)
@@ -347,13 +371,9 @@ export class HumanlikeWorld implements World {
                 return weight
               }
             : undefined,
-          onEmotionAdded: feelingMod
-            ? (input) => {
-                void feelingMod.feelFromPersonEmotion(input).catch((error) => {
-                  this.host?.log.warn(`人味：情绪余波拨轴失败 ${String(error)}`)
-                })
-              }
-            : undefined,
+          onEmotionAdded: (input) => {
+            this.bus.emit('affinity:emotionAdded', input)
+          },
         }),
       })
     }
@@ -486,19 +506,7 @@ export class HumanlikeWorld implements World {
       handler: async (args) => {
         const accepted = args.accepted === true
         this.rhythm.registerFeedback(accepted)
-        const feelingMod = this.modules.find((m) => m.id === 'feeling')?.world as FeelingModule | undefined
-        const pulseMod = this.modules.find((m) => m.id === 'pulse')?.world as PulseWorld | undefined
-        if (feelingMod) {
-          void feelingMod.feel(
-            {
-              changes: accepted ? { joy: 0.08 } : { sadness: 0.12 },
-              why: accepted ? '主动找人被接住啦' : '刚才找人被嫌吵了，先收敛一点',
-            },
-            'rhythm→feeling',
-          ).catch(() => undefined)
-        } else if (!accepted && pulseMod) {
-          pulseMod.shiftMood('有点小失落', '刚才找人被嫌吵了', 1, 30)
-        }
+        this.bus.emit('rhythm:feedback', { accepted })
         if (accepted) return '已记下：接受了这次提醒，主动间隔恢复正常。'
         const backoff = Math.round(this.rhythm.status().backoff * 100) / 100
         return `已记下：这次被婉拒，主动提醒间隔拉长到 ×${backoff}（自动封顶 ×${DECLINE_MULTIPLIER_CAP}）。`
@@ -656,7 +664,12 @@ export class HumanlikeWorld implements World {
     // 先让内在情绪刷一次快照：life 的语气行、pulse 的精力条读的都是它的同步缓存。
     const feeling = this.modules.find((m) => m.id === 'feeling')?.world as FeelingModule | undefined
     if (feeling) await feeling.refreshBridge()
-    for (const mod of this.modules) {
+    // 缓存友好排序：低频稳定段在前（voice/learn/together/affinity/real/clock），高频实时状态在后（mind/pulse/life/feeling）
+    const SECTION_ORDER: Record<HumanlikeModuleName, number> = {
+      voice: 1, learn: 2, together: 3, affinity: 4, real: 5, clock: 6, mind: 7, pulse: 8, life: 9, feeling: 10,
+    }
+    const orderedModules = [...this.modules].sort((a, b) => (SECTION_ORDER[a.id] ?? 99) - (SECTION_ORDER[b.id] ?? 99))
+    for (const mod of orderedModules) {
       const part = await mod.world.envPromptVars()
       if (part) Object.assign(vars, part)
       const rendered = this.renderModuleSection(mod.id, part ?? {})
@@ -1063,6 +1076,9 @@ export class HumanlikeWorld implements World {
     if (voiceMod?.hasCopiedSample(latest)) {
       return '## 腔调纠偏（动态检测）\n上一句和参考例句太接近了，按那种自然节奏用自己的话重新接，别直接套原句。'
     }
+    if (this.agency.isGroupCold(2)) {
+      return '## 群聊收敛（动态检测）\n刚才在群里连着接话但没人继续聊，接下来没被 @ 或没特别顺口的梗就先安静看戏，别刷屏。'
+    }
     if (this.plainTextStreak >= 6) {
       return '## 节奏微调（表情包节律）\n已经连续几轮纯文字了，如果当前语境合拍且情绪到位，可以顺手丢个贴脸的表情包；不合适就继续纯文字，别硬塞。'
     }
@@ -1115,6 +1131,7 @@ export class HumanlikeWorld implements World {
           this.plainTextStreak += 1
         }
         if (cleaned.length >= 2) {
+          this.agency.recordOutboundRound(true)
           // 若开启 rpBoost 且存在真实换行，保留 1 个换行标记供 styleFatigueHint 下轮纠偏
           const stored = raw.includes('\n') ? raw.slice(0, 80) : cleaned.slice(0, 80)
           this.recentReplies.push(stored)
@@ -1180,6 +1197,7 @@ export class HumanlikeWorld implements World {
         affinity: affinityMod?.studioSnapshot() ?? null,
         pulse: pulseMod?.studioSnapshot() ?? null,
         feeling: feelingMod ? await feelingMod.studioSnapshot() : null,
+        voice: voiceMod?.studioSnapshot() ?? null,
         rhythm: { ...this.rhythm.status(), auditTail: this.rhythm.auditTail(12) },
         custom: this.custom.get(),
       }
@@ -1419,6 +1437,33 @@ export class HumanlikeWorld implements World {
         return { message: '已清空联动日志。' }
       }
       throw new Error('feelingAction 只支持 now、feel、clearLinks')
+    }
+    if (method === 'voiceAction') {
+      if (!voiceMod) throw new Error('口风（voice）模块未启用')
+      const action = String(payload.action ?? '')
+      if (action === 'toggleLearn') {
+        const enabled = Boolean(payload.enabled)
+        voiceMod.setLearnEnabled(enabled)
+        return { message: enabled ? '已开启自动学话。' : '已关闭自动学话。' }
+      }
+      if (action === 'syncNow') {
+        const res = await voiceMod.flushLearnSync()
+        return { message: res }
+      }
+      if (action === 'acceptCandidate') {
+        const id = String(payload.id ?? '').trim()
+        if (!id) throw new Error('请提供候选 ID')
+        const scene = typeof payload.scene === 'string' && payload.scene.trim() ? payload.scene.trim() : undefined
+        const msg = voiceMod.acceptCandidates([id], true, scene)
+        return { message: msg }
+      }
+      if (action === 'dropCandidate') {
+        const id = String(payload.id ?? '').trim()
+        if (!id) throw new Error('请提供候选 ID')
+        const ok = voiceMod.dropCandidate(id)
+        return { message: ok ? '已丢弃该候选句。' : '未找到对应候选句。' }
+      }
+      throw new Error('voiceAction 只支持 toggleLearn、syncNow、acceptCandidate、dropCandidate')
     }
     if (method === 'listCorrupt') {
       // 只列 <dataDir>/humanlike/ 下解析失败被隔离的 .corrupt- 备份；仅供人工核对，不自动恢复。
