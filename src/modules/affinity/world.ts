@@ -100,6 +100,9 @@ function nextTier(score: number, tiers: readonly Tier[] = DEFAULT_TIERS): { tier
 
 const INTERNAL_SOURCES = new Set(['humanlike', 'clock', 'mind', 'life', 'together', 'affinity', 'learn', 'real', 'pulse', 'voice']);
 
+/** qq 参数的兼容说明：四个工具声明共用，避免文案漂移。 */
+const QQ_PARAM_DESC = '兼容旧参数：对方的 QQ 号（有 account 时可不填）。';
+
 /** 通用跨平台账号标识归一化：支持 QQ 号、Discord/Telegram/微信/飞书/Console 等任意平台 ID。 */
 export function normalizeAccountId(raw: unknown): string | null {
   if (typeof raw === 'number') {
@@ -748,7 +751,7 @@ export class AffinityWorld implements World {
         additionalProperties: false,
         properties: {
           account: { type: 'string', description: `对方的账号标识（支持各平台 ID、QQ 号等）。${this.favoredHint()}` },
-          qq: { type: 'integer', description: `兼容旧参数：对方的 QQ 号（有 account 时可不填）。${this.favoredHint()}` },
+          qq: { type: 'integer', description: `${QQ_PARAM_DESC}${this.favoredHint()}` },
           groupId: { type: 'string', description: '可选：当前所在群号或频道 ID，填了会一并带上该群的氛围卡，省一次工具调用。' },
         },
       },
@@ -787,7 +790,7 @@ export class AffinityWorld implements World {
         additionalProperties: false,
         properties: {
           account: { type: 'string', description: '对方的账号标识（支持各平台 ID、QQ 号等）。' },
-          qq: { type: 'integer', description: '兼容旧参数：对方的 QQ 号（有 account 时可不填）。' },
+          qq: { type: 'integer', description: QQ_PARAM_DESC },
           delta: { type: 'number', description: '变化量，正数涨、负数跌。一次不要超过 ±3；仅改印象标签时可填 0。' },
           reason: { type: 'string', description: '为什么变。一句话。他看不到，是给你自己以后看的。' },
           addTag: { type: 'string', description: '可选：给对方加一个简短印象/圈子标签（如：爱钓鱼、打瓦搭子、夜猫子，最多 12 字）。' },
@@ -1014,7 +1017,7 @@ export function affinityToolDecls(cfg: AffinityConfigSection, favoredId: number 
       additionalProperties: false,
       properties: {
         account: { type: 'string', description: `对方的账号标识（支持各平台 ID、QQ 号等）。${favoredHint}` },
-        qq: { type: 'integer', description: `兼容旧参数：对方的 QQ 号（有 account 时可不填）。${favoredHint}` },
+        qq: { type: 'integer', description: `${QQ_PARAM_DESC}${favoredHint}` },
         groupId: { type: 'string', description: '可选：当前所在群号或频道 ID，填了会一并带上该群的氛围卡，省一次工具调用。' },
       },
     },
@@ -1033,7 +1036,7 @@ export function affinityToolDecls(cfg: AffinityConfigSection, favoredId: number 
       additionalProperties: false,
       properties: {
         account: { type: 'string', description: '对方的账号标识（支持各平台 ID、QQ 号等）。' },
-        qq: { type: 'integer', description: '兼容旧参数：对方的 QQ 号（有 account 时可不填）。' },
+        qq: { type: 'integer', description: QQ_PARAM_DESC },
         delta: { type: 'number', description: '变化量，正数涨、负数跌。一次不要超过 ±3；仅改印象标签时可填 0。' },
         reason: { type: 'string', description: '为什么变。一句话。他看不到，是给你自己以后看的。' },
         addTag: { type: 'string', description: '可选：给对方加一个简短印象/圈子标签（如：爱钓鱼、打瓦搭子、夜猫子，最多 12 字）。' },

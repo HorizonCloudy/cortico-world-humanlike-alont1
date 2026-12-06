@@ -382,7 +382,7 @@ export class VoiceWorld implements World {
   }
 
   /** 把筛选后的候选整句收进例句卡；软门可由 force 豁免，硬门不可豁免。 */
-  private acceptCandidates(ids: readonly string[], force: boolean, requestedScene?: string): string {
+  acceptCandidates(ids: readonly string[], force: boolean, requestedScene?: string): string {
     const learn = this.data.learn
     if (!learn) return '还没有自动攒下的候选，先开着学话等几条真人消息。'
     const sources = pipeList(this.cfg.learn.sources)
@@ -638,6 +638,64 @@ export class VoiceWorld implements World {
         return `未知 action: ${action}`
       },
     }, frequencyTool]
+  }
+
+  /** 从待审核学话候选中丢弃指定条目。 */
+  dropCandidate(id: string): boolean {
+    const clean = id.trim()
+    if (!clean || !this.data.learn) return false
+    let removed = false
+    for (const st of Object.values(this.data.learn.scenes)) {
+      const before = st.candidates.length
+      st.candidates = st.candidates.filter((c) => c.id !== clean)
+      if (st.candidates.length !== before) removed = true
+    }
+    if (removed) this.save()
+    return removed
+  }
+
+  /** 提供给 Studio 控制台状态页的口风与自动学话快照。 */
+  studioSnapshot() {
+    const learn = this.data.learn
+    const opts = {
+      halfLifeDays: Math.max(1, Math.min(365, this.cfg.learn.halfLifeDays)),
+      keepDays: Math.max(7, Math.min(365, this.cfg.learn.keepDays)),
+      minMessages: Math.max(5, Math.min(5000, this.cfg.learn.minMessages)),
+      timezone: this.timezone,
+      now: this.now(),
+    }
+    const allScenes = [...new Set([
+      ...Object.keys(this.data.scenes),
+      ...Object.keys(learn?.scenes ?? {}),
+    ])]
+    const scenes = allScenes.map((scene) => {
+      const pack = this.data.scenes[scene]
+      const st = learn?.scenes[scene]
+      return {
+        scene,
+        samples: pack?.samples.length ?? 0,
+        learnedLine: st ? renderLearnLine(scene, st, opts) : '',
+        candidateCount: st?.candidates.length ?? 0,
+      }
+    })
+    const candidates: Array<{ scene: string; id: string; text: string; source: string; at: number }> = []
+    if (learn) {
+      for (const [scene, st] of Object.entries(learn.scenes)) {
+        for (const c of st.candidates) {
+          candidates.push({ scene, id: c.id, text: c.text, source: c.source, at: c.ts })
+        }
+      }
+    }
+    candidates.sort((a, b) => b.at - a.at)
+    return {
+      learnEnabled: this.cfg.learn.enabled,
+      cursor: this.learnSyncStatus().cursor,
+      lastError: this.lastError,
+      received: { ...(learn?.received ?? {}) },
+      skipped: { ...(learn?.skipped ?? {}) },
+      scenes,
+      candidates: candidates.slice(0, 20),
+    }
   }
 
   webUi(_language: Language = 'zh'): WorldWebUiDecl {

@@ -19,6 +19,8 @@ import { TONE_OF } from '../src/modules/life/content.ts'
 import { PulseWorld } from '../src/modules/pulse/world.ts'
 import { RhythmScheduler } from '../src/rhythm.ts'
 import { HumanlikeWorld } from '../src/world.ts'
+import { HumanlikeBus } from '../src/bus.ts'
+import { AgencyEngine } from '../src/agency.ts'
 
 function scratch(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), 'humanlike-links-'))
@@ -323,5 +325,61 @@ test('0.7.7 内部再联动：humanlike_feedback 联动 feeling 日志，voice �
     text: '哈这也太离谱了\n哈真的假的啊\n哈我也刚看到\n哈笑死我了\n哈行吧算你赢\n哈那明天再说',
   }, {} as never))
   assert.ok(packRes.includes('占比偏高'))
+  await w.stop()
+})
+
+test('0.7.9 ENV_PROMPT 前缀缓存顺序：rpBoost 在 sections 之前', () => {
+  const promptPath = join(import.meta.dirname, '..', 'src', 'ENV_PROMPT.md')
+  const raw = readFileSync(promptPath, 'utf8')
+  const rpIdx = raw.indexOf('{{humanlike.rpBoost}}')
+  const secIdx = raw.indexOf('{{humanlike.sections}}')
+  assert.ok(rpIdx >= 0 && secIdx >= 0)
+  assert.ok(rpIdx < secIdx, '静态 rpBoost 必须位于动态 sections 之前以提升 KV Cache 命中率')
+})
+
+test('0.7.9 HumanlikeBus 事件总线解耦传递 moodImpact 与 rhythmFeedback', () => {
+  const bus = new HumanlikeBus()
+  const events: string[] = []
+  const off1 = bus.on('affinity:moodImpact', (p) => events.push(`mood:${p.reason}:${p.delta}`))
+  const off2 = bus.on('rhythm:feedback', (p) => events.push(`fb:${p.accepted}`))
+  bus.emit('affinity:moodImpact', { delta: -1, reason: '冷淡', isFavored: false })
+  bus.emit('rhythm:feedback', { accepted: true })
+  off1()
+  off2()
+  bus.emit('rhythm:feedback', { accepted: false })
+  assert.deepEqual(events, ['mood:冷淡:-1', 'fb:true'])
+})
+
+test('0.7.9 AgencyEngine 群聊连续冷场收敛冷却与入站重置', (t) => {
+  const dir = scratch(t)
+  let now = 1_000_000
+  const agency = new AgencyEngine(dir, () => now)
+  agency.touchChannel('qq-official.group:12345', '大家好')
+  assert.equal(agency.isGroupCold(2), false)
+  agency.recordOutboundRound(true)
+  assert.equal(agency.isGroupCold(2), false)
+  agency.recordOutboundRound(true)
+  assert.equal(agency.isGroupCold(2), true)
+  // 群里有人再次说话后重置冷场计数
+  now += 5000
+  agency.touchChannel('qq-official.group:12345', '有人吗')
+  assert.equal(agency.isGroupCold(2), false)
+})
+
+test('0.7.9 Studio overview.voice 与 voiceAction 开关控制', async (t) => {
+  const dir = scratch(t)
+  const w = new HumanlikeWorld({
+    cfg: worldCfg({ voice: true }),
+    dataDir: dir,
+    timezone: 'Asia/Shanghai',
+  })
+  const invoke = studioOf(w)
+  const ov1 = await invoke('overview') as { voice: { learnEnabled: boolean } | null }
+  assert.ok(ov1.voice)
+  assert.equal(ov1.voice.learnEnabled, false)
+
+  await invoke('voiceAction', [{ action: 'toggleLearn', enabled: true }])
+  const ov2 = await invoke('overview') as { voice: { learnEnabled: boolean } | null }
+  assert.equal(ov2.voice?.learnEnabled, true)
   await w.stop()
 })
