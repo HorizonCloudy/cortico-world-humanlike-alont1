@@ -15,6 +15,7 @@ import {
 import { FeelingModule, TONE_TO_LIFE, TONE_TO_PULSE } from '../src/modules/feeling/world.ts'
 import { AffinityWorld } from '../src/modules/affinity/world.ts'
 import { AFFINITY_DEFAULTS } from '../src/modules/affinity/config.ts'
+import type { LifeWorld } from '../src/modules/life/world.ts'
 import { TONE_OF } from '../src/modules/life/content.ts'
 import { PulseWorld } from '../src/modules/pulse/world.ts'
 import { RhythmScheduler } from '../src/rhythm.ts'
@@ -119,10 +120,17 @@ test('语气桥接：life 写进前缀的说话语气跟着内在情绪走', asy
     dataDir: scratch(t),
     timezone: 'Asia/Shanghai',
   })
+  const life = w['modules'].find(m => m.id === 'life')!.world as LifeWorld
+  Object.assign(life.tick(), { activity: '看漫画', energy: 0.9, activityUntil: Date.now() + 60_000 })
   const feel = w.tools().find((tool) => tool.name === 'humanlike_feeling')!
   await feel.handler({ action: 'feel', changes: { fear: 0.5, anger: 0.4 } }, {} as never)
   const sections = (await w.envPromptVars())['humanlike.sections']
   assert.match(sections, /说话语气：心里有点毛躁，说话没那么笃定/)
+  life.tick().activity = '睡着了'
+  const sleeping = (await w.envPromptVars())['humanlike.sections']
+  assert.match(sleeping, /被吵醒/)
+  assert.doesNotMatch(sleeping, /精神不错|说话语气：心里有点毛躁/)
+  await w.stop()
 })
 
 test('交情权重：她高兴时加分被放大，关掉就按原值', async (t) => {

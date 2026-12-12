@@ -113,6 +113,15 @@ export const HUMANLIKE: WorldDefinition<HumanlikeConfigSection> = withWorldPanel
     })(),
     events: [
       {
+        type: 'humanlike.style',
+        description: {
+          zh: '新预设在已发送的 QQ 回复出现套话时，随同会话下一批来信附上一句固定提醒。',
+          en: 'A short style tip for a confirmed QQ reply, carried by the next incoming batch in the same chat.',
+        },
+        trigger: 'piggyback',
+        tags: ['snapshot'],
+      },
+      {
         type: 'clock.period',
         description: { zh: '报出当前时段。', en: 'Announces the current time period.' },
         trigger: 'piggyback',

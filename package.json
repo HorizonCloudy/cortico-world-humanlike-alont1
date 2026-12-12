@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-humanlike-alont1",
-  "version": "0.9.7",
+  "version": "0.10.0-rc.1",
   "type": "module",
   "description": "Cortico 人味扩展，管理角色的兴趣、作息、交情、情绪与共同经历，提供可配置的聊天语感、主动联系和养成台。",
   "license": "MIT",
@@ -37,12 +37,14 @@
     "dist",
     "skills",
     "describe.json",
+    "docs/scenes.png",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "demo": "tsx scripts/demo.ts",
     "pretest": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify",
     "test": "tsx --test test/*.test.ts",
     "build:console": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify",

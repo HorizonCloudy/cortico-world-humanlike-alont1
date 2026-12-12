@@ -1,0 +1,294 @@
+import { test, type TestContext } from 'node:test'
+import assert from 'node:assert/strict'
+import { setTimeout as wait } from 'node:timers/promises'
+import { mkdtempSync, readdirSync, rmSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { coerceGroupValues } from 'cortico/core/config-schema.ts'
+import { JSDOM } from 'jsdom'
+import { RhythmScheduler } from '../src/rhythm.ts'
+import { HumanlikeWorld } from '../src/world.ts'
+import {
+  HUMANLIKE_CONFIG_GROUPS,
+  HUMANLIKE_DEFAULTS,
+  resolveEnabledModules,
+  resolveRpBoost,
+} from '../src/config.ts'
+import {
+  effects,
+  active,
+  PRESETS,
+  SCENES,
+  MODULE_NAMES,
+  selectedModules,
+  type HumanlikePreset,
+  type Footprint,
+} from '../src/scenes.ts'
+import client from '../src/console/client.ts'
+import { changes } from '../src/console/scenes.ts'
+
+function create(t: TestContext, preset: HumanlikePreset = 'custom', risky = false) {
+  const cfg = structuredClone(HUMANLIKE_DEFAULTS)
+  cfg.enabled = true
+  cfg.preset = preset
+  if (risky) {
+    cfg.modules = active(MODULE_NAMES)
+    cfg.voice.learn.enabled = true
+    cfg.life.reachOut = true
+    cfg.feeling.nudgeAfterHours = 1
+  }
+  const before = structuredClone(cfg)
+  const dir = mkdtempSync(join(tmpdir(), 'humanlike-scene-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const w = new HumanlikeWorld({ cfg, dataDir: dir, timezone: 'Asia/Shanghai' })
+  const invoke = w.webUi().invoke!
+  const read = () => invoke('studio', 'footprint', []) as Promise<Footprint>
+  return { cfg, before, dir, w, invoke, read }
+}
+test('新旧场景均走宿主配置组，保存预设不抹掉独立开关', () => {
+  const group = HUMANLIKE_CONFIG_GROUPS.find((g) => g.id === 'world:humanlike')!
+  for (const preset of PRESETS) {
+    const patch = { 'worlds.humanlike.preset': preset }
+    assert.deepEqual(coerceGroupValues(group, patch), { values: patch })
+    assert.deepEqual(resolveEnabledModules({ preset }), selectedModules(preset))
+  }
+  assert.ok('error' in coerceGroupValues(group, { 'worlds.humanlike.preset': 'wat' }))
+  assert.deepEqual(
+    resolveEnabledModules({ preset: 'companion' }),
+    resolveEnabledModules({ preset: 'strong_model' }),
+  )
+  assert.equal(resolveRpBoost({ preset: 'strong_model' }), false)
+  assert.equal(resolveEnabledModules({ preset: 'group' }).learn, true)
+  assert.equal(resolveEnabledModules(HUMANLIKE_DEFAULTS).learn, false)
+  const from = { preset: 'custom' as const, custom: active(['voice', 'pulse']) }
+  assert.deepEqual(changes(from, { preset: 'light_chat', custom: active([]) }), {
+    'worlds.humanlike.preset': 'light_chat',
+  })
+  assert.deepEqual(changes(from, { ...from, custom: active(['pulse']) }), {
+    'worlds.humanlike.modules.voice': false,
+  })
+})
+test('显式选预设不会继承自动学话、外网查词、本机观察，安静场景也不会继承旧的唤醒设置', async (t) => {
+  for (const preset of SCENES.filter((p) => p !== 'custom')) {
+    const { w, cfg, before, read, invoke } = create(t, preset, true)
+    const bill = await read()
+    assert.equal(bill.preset, preset)
+    assert.deepEqual(bill.custom, before.modules)
+    assert.deepEqual(cfg, before)
+    const risk = effects(preset, bill.prefs, bill.live)
+    assert.equal(risk.collect, false)
+    assert.equal(risk.web, false)
+    assert.equal(risk.local, false)
+    assert.deepEqual(risk.wake, preset === 'autonomous' ? ['mind', 'life', 'feeling'] : [])
+    assert.ok(!w.tools().some((t) => /learn|real/.test(t.name)))
+    const { cfg: effective } = w as unknown as { cfg: typeof cfg }
+    assert.equal(effective.voice.learn.enabled, false)
+    assert.equal(effective.life.reachOut, preset === 'autonomous')
+    assert.equal(effective.feeling.nudgeAfterHours, preset === 'autonomous' ? 1 : 0)
+    if (preset === 'roleplay') {
+      await assert.rejects(
+        invoke('studio', 'voiceAction', [{ action: 'toggleLearn', enabled: true }]),
+        /自定义/,
+      )
+      assert.match((await w.envPromptVars())['humanlike.rpBoost'], /旁白/)
+    }
+  }
+})
+test('轻量闲聊没有工具，仍能打开养成台、检查套话和切换自定义规则', async (t) => {
+  const { w, read, invoke } = create(t, 'light_chat')
+  assert.deepEqual(w.tools(), [])
+  assert.deepEqual((await read()).total.tools, { count: 0, bytes: 0, approxTokens: 0 })
+  const snapshot = (await invoke('studio', 'overview', [])) as any
+  assert.deepEqual(snapshot.enabledModules, [])
+  assert.equal(snapshot.sceneConsole, true)
+  assert.match((await w.envPromptVars())['humanlike.rpBoost'], /挑一句/)
+  const tap = w.outputTap()!
+  tap.onEvent?.({ type: 'text', text: '我会稳稳地接住你的情绪。' } as never)
+  tap.onRoundEnd?.()
+  assert.equal(((await invoke('studio', 'overview', [])) as any).aiClicheHits, 1)
+  await invoke('studio', 'saveCustomPrompt', [
+    { rpBoostMode: 'replace', customPrompt: '仅供本地演练的橙花茶' },
+  ])
+  assert.match((await w.envPromptVars())['humanlike.rpBoost'], /橙花茶/)
+  assert.doesNotMatch(JSON.stringify(await read()), /橙花茶|接住你的情绪|promptMode/)
+})
+test('开销分项来自同一份预览与实际工具，空档预览不建档', async (t) => {
+  for (const p of PRESETS) {
+    const { w, read, dir } = create(t, p, true)
+    const info = await read()
+    assert.equal(
+      info.total.prefix.bytes,
+      Object.values(info.rows).reduce((n, r) => n + r.prefix.bytes, 0),
+    )
+    const tools = w.tools()
+    const bytes = tools.reduce(
+      (n, { name, description, parameters }) =>
+        n + Buffer.byteLength(JSON.stringify({ name, description, parameters })),
+      0,
+    )
+    assert.equal(info.total.tools.bytes, bytes)
+    assert.equal(info.total.tools.count, tools.length)
+    assert.equal(
+      info.total.tools.bytes,
+      Object.values(info.rows).reduce((n, r) => n + r.tools.bytes, 0),
+    )
+    for (const k of MODULE_NAMES)
+      if (!info.live[k]) assert.equal(info.rows[k].tools.bytes + info.rows[k].prefix.bytes, 0)
+    assert.deepEqual(readdirSync(dir), [])
+  }
+})
+test('看面板不会消耗跨天重置与长时间离线后的第一次恢复', (t) => {
+  const { dir } = create(t, 'light_chat')
+  let now = Date.parse('2026-01-01T23:30:00+08:00')
+  const rhythm = new RhythmScheduler({
+    dataDir: dir,
+    timezone: 'Asia/Shanghai',
+    now: () => now,
+    resumeGapMs: 3600000,
+    config: { quietFrom: 2, quietTo: 7, dailyPushes: 1, pushGapSec: 30 },
+  })
+  const push = rhythm.reserve({ expectReply: false })
+  assert.ok(push.allowed)
+  push.commit()
+  rhythm.flush()
+  assert.equal(rhythm.status().pushesToday, 1)
+  const before = readFileSync(join(dir, 'rhythm.json'), 'utf8')
+  now += 65 * 60_000
+  const preview = rhythm.status()
+  assert.equal(preview.pushesToday, 0)
+  assert.equal(preview.lastPushAt, 0)
+  assert.equal(preview.reason, 'resume-cooldown')
+  rhythm.flush()
+  assert.equal(readFileSync(join(dir, 'rhythm.json'), 'utf8'), before)
+  assert.equal(rhythm.observe(), true)
+  assert.equal(rhythm.observe(), false)
+  rhythm.flush()
+})
+test('跨过延迟写入窗口，预览不建档、不改旧档，正式挂载仍能持久化', async (t) => {
+  const preview = async (invoke: ReturnType<typeof create>['invoke']) => {
+    for (const view of ['overview', 'previewPrompt', 'footprint']) await invoke('studio', view, [])
+  }
+  const blank = PRESETS.map((preset) => create(t, preset, true))
+  for (const { invoke } of blank) await preview(invoke)
+
+  const { w, cfg, dir } = create(t, 'daily')
+  const log = { child: () => log, info() {}, debug() {}, warn() {} }
+  try {
+    await w.start({ log, pushEvent: assert.fail } as never)
+    await w.envPromptVars()
+  } finally {
+    await w.stop()
+  }
+  const files = () =>
+    readdirSync(join(dir, 'humanlike'))
+      .sort()
+      .map((name) => {
+        const path = join(dir, 'humanlike', name)
+        return { name, inode: statSync(path).ino, content: readFileSync(path, 'utf8') }
+      })
+  const before = files()
+  for (const name of ['life.json', 'rhythm.json', 'feeling.json']) {
+    assert.ok(
+      before.some((f) => f.name === name),
+      name,
+    )
+  }
+  const reopened = new HumanlikeWorld({ cfg, dataDir: dir, timezone: 'Asia/Shanghai' })
+  await preview(reopened.webUi().invoke!)
+  await wait(850)
+  for (const { dir } of blank) assert.deepEqual(readdirSync(dir), [])
+  assert.deepEqual(files(), before)
+})
+test('面板写入最小差异，异常可重试，重复点击或退出不追加保存', async (t) => {
+  const { invoke } = create(t)
+  const dom = new JSDOM('<!doctype html><html><body><main></main></body></html>')
+  const win = dom.window
+  const root = win.document.querySelector('main')!
+  win.scrollTo = () => {}
+  const ac = new win.AbortController()
+  const prior = new Map<string, unknown>()
+  for (const key of ['document', 'window', 'HTMLElement', 'Node']) {
+    const globals = globalThis as any
+    prior.set(key, globals[key])
+    globals[key] = (win as any)[key]
+  }
+  t.after(() => {
+    ac.abort()
+    win.close()
+    for (const [k, v] of prior)
+      if (v === undefined) delete (globalThis as any)[k]
+      else (globalThis as any)[k] = v
+  })
+  const writes: unknown[] = []
+  let fail = true
+  const el = win.document.createElement('div')
+  const body = win.document.createElement('div')
+  el.append(body)
+  client.panels.studio.mount({
+    root,
+    signal: ac.signal,
+    invoke: (method: string, args: unknown[] = []) => invoke('studio', method, args),
+    ui: { sheet: () => ({ el, body }) },
+    setConfig: async (group: string, values: unknown) => {
+      writes.push([group, values])
+      if (fail) throw Error('disk')
+      return 'ok'
+    },
+  } as never)
+  const tick = () => new Promise((resolve) => setImmediate(resolve))
+  await tick()
+  const btn = (id: string) => root.querySelector<HTMLButtonElement>('[data-test="' + id + '"]')!
+  btn('p-roleplay').click()
+  assert.deepEqual(writes, [])
+  btn('save').click()
+  btn('save').click()
+  await tick()
+  assert.equal(writes.length, 1)
+  assert.match(root.querySelector('.hls-flag')!.textContent, /失败/)
+  fail = false
+  btn('save').click()
+  await tick()
+  assert.deepEqual(writes.at(-1), ['world:humanlike', { 'worlds.humanlike.preset': 'roleplay' }])
+  assert.match(root.querySelector('.hls-notice')!.textContent, /当前仍是自定义/)
+  const undo = [...root.querySelectorAll('button')].find((e) => e.textContent === '撤销本次保存')
+  assert.ok(undo)
+  undo.click()
+  await tick()
+  assert.deepEqual(writes.at(-1), ['world:humanlike', { 'worlds.humanlike.preset': 'custom' }])
+  btn('toggle-learn').click()
+  btn('save').click()
+  await tick()
+  assert.deepEqual(writes.at(-1), ['world:humanlike', { 'worlds.humanlike.modules.learn': true }])
+  assert.doesNotMatch(JSON.stringify(writes), /enabled|api|token|secret|cfg/)
+  ac.abort()
+  assert.equal(root.childElementCount, 0)
+  assert.equal(win.document.querySelectorAll('.hl-combo-list').length, 0)
+})
+
+test('打开场景、预览和量开销都不联网，旧群聊预设仅在查词工具被调用后发送查询词', async (t) => {
+  const urls: URL[] = []
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+    urls.push(new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url))
+    return new Response('{}', { status: 200 })
+  })
+  for (const preset of PRESETS) {
+    const { w, read, invoke } = create(t, preset)
+    const info = await read()
+    await invoke('studio', 'overview', [])
+    await invoke('studio', 'previewPrompt', [])
+    const search = w.tools().find((tool) => tool.name === 'humanlike_learn')
+    assert.equal(Boolean(search), preset === 'group')
+    assert.equal(effects(preset, info.prefs, info.live).web, preset === 'group')
+  }
+  const { w } = create(t, 'group')
+  const tool = w.tools().find((tool) => tool.name === 'humanlike_learn')!
+  await tool.handler({ action: 'search', query: '' }, {} as never)
+  assert.equal(urls.length, 0)
+  await tool.handler({ action: 'search', query: '云朵汽水' }, {} as never)
+  assert.deepEqual(urls.map((url) => url.hostname).sort(), [
+    'api.bilibili.com',
+    'tieba.baidu.com',
+    'zh.moegirl.org.cn',
+  ])
+  for (const url of urls) assert.ok(decodeURIComponent(url.href).includes('云朵汽水'))
+})

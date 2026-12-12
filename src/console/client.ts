@@ -1,4 +1,6 @@
-import { a11yPass, el, ensureStyles, GATE_REASON_TEXT, gateTimeText, skeletonCard } from './ui-helpers.ts'
+import { guided, isPreset, PRESET_TITLE, type Footprint } from '../scenes.ts'
+import { SceneEditor } from './scenes.ts'
+import { mountSelectDropdowns, a11yPass, el, ensureStyles, GATE_REASON_TEXT, gateTimeText, skeletonCard } from './ui-helpers.ts'
 import { renderGroupRolesCard, renderInsightsCards, type InsightsOverviewSlice } from './insights-card.ts'
 // 人味扩展可视化养成台（浏览器端 ESM bundle，由 esbuild 打包至 dist/console.js）。
 // 自包含类型与轻量样式，完全适配 Cortico 宿主控制台明暗主题。
@@ -23,6 +25,7 @@ interface ConsolePanelContext {
   root: HTMLElement
   signal: AbortSignal
   invoke<T = unknown>(method: string, args?: unknown[]): Promise<T>
+  setConfig?(groupId: string, values: Record<string, string | boolean>): Promise<string>
   own<T>(d: T): T
   ui: ConsoleUi
 }
@@ -37,6 +40,7 @@ interface CustomModule {
 }
 
 interface OverviewData extends InsightsOverviewSlice {
+  sceneConsole?: boolean
   preset: string
   rpBoostBuiltin: boolean
   compactTools: boolean
@@ -152,11 +156,14 @@ interface FeelingBridgeView {
 }
 
 function mountStudio(ctx: ConsolePanelContext): void {
+  const signal = ctx.signal ?? new AbortController().signal
+  if (signal.aborted) return
   ensureStyles()
+  mountSelectDropdowns(ctx.root,signal)
   const sheet = ctx.ui.sheet({
     title: '人味养成台',
     en: 'Humanlike Studio',
-    desc: '傻瓜式可视化管理：查看精力/心境、编辑关系称呼与重要日子、编写老用户专属提示词与自定义模块（保存后点右上角「重载前缀」立即生效，不碰你原有的 CONSTITUTION 与记忆）。',
+    desc: '先挑一种聊天方式，再慢慢调口风、关系和日常。',
   })
   ctx.root.innerHTML = ''
   ctx.root.appendChild(sheet.el)
@@ -177,8 +184,18 @@ function mountStudio(ctx: ConsolePanelContext): void {
   let lastClick: HTMLElement | null = null
   document.addEventListener('click', (ev) => { lastClick = ev.target as HTMLElement }, true)
 
-  type TabId = 'status' | 'relations' | 'custom' | 'preview' | 'recovery'
-  let activeTab: TabId = 'status'
+  type TabId = 'scenes' | 'status' | 'relations' | 'custom' | 'preview' | 'recovery'
+  let activeTab: TabId = 'scenes'
+  let editor: SceneEditor | undefined
+  let footprintError = false
+  let request = 0
+  signal.addEventListener('abort', () => {
+    request++
+    editor=undefined
+    state=null
+    previewCache=null
+    ctx.root.replaceChildren()
+  }, {once:true})
   let state: OverviewData | null = null
   let loading = true
   let loadError: string | null = null
@@ -190,16 +207,16 @@ function mountStudio(ctx: ConsolePanelContext): void {
 
   const MODULE_TEMPLATES: ReadonlyArray<{ label: string; title: string; scope: 'all' | 'private' | 'group'; content: string }> = [
     {
-      label: '严禁鱼八股补丁',
-      title: '严禁鱼八股与判词腔',
+      label: '少点鱼八股',
+      title: '随口聊两句',
       scope: 'all',
-      content: '日常聊天绝不用「记下了」「这条我认」「这页翻过去了」「这格那格」「现读」「对账」等账本或跑团黑话，不写两行总结升华体，直接说正常人话。',
+      content: '朋友说刚买的鞋踩进了水坑，你会心疼鞋、笑他挑的路，还是问他袜子湿透了没？挑你真正在意的那一点接就好。',
     },
     {
       label: '水群短脆防刷屏',
       title: '水群短脆分寸',
       scope: 'group',
-      content: '一批群消息只挑最顺口的一处接 6~18 字短句，最多 1 个逗号；绝不跟其他 Bot 来回互聊超过 1 轮，无人接话或被嫌吵立刻安静看戏。',
+      content: '群里消息多，挑最想接的那句就好。聊得起劲可以多说两句，大家换了话题就随他们去。',
     },
     {
       label: '温柔陪伴口吻',
@@ -231,15 +248,31 @@ function mountStudio(ctx: ConsolePanelContext): void {
   }
 
   async function refresh(): Promise<void> {
+    const attempt=++request
+    if(signal.aborted)return
     try {
-      state = await ctx.invoke<OverviewData>('overview')
+      const snapshot = await ctx.invoke<OverviewData>('overview')
+      if(signal.aborted||attempt!==request)return
+      state=snapshot
       loadError = null
+      if (snapshot.sceneConsole) {
+        try {
+          const bill=await ctx.invoke<Footprint>('footprint')
+          if(signal.aborted||attempt!==request)return
+          if(editor)editor.update(bill)
+          else editor=new SceneEditor(bill,signal,ctx.setConfig ? (values)=>ctx.setConfig!('world:humanlike',values):undefined)
+          footprintError=false
+        }catch{
+          if(signal.aborted||attempt!==request)return
+          footprintError=true
+        }
+      } else if(activeTab==='scenes')activeTab='status'
     } catch (err) {
+      if(signal.aborted||attempt!==request)return
       loadError = String(err)
       notify(`加载失败：${loadError}`, true)
     } finally {
-      loading = false
-      render()
+      if(!signal.aborted&&attempt===request){loading = false;render()}
     }
   }
 
@@ -313,6 +346,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
   }
 
   const tabs: Array<{ id: TabId; label: string }> = [
+    { id: 'scenes', label: '场景与开销' },
     { id: 'status', label: '状态与快捷' },
     { id: 'relations', label: '关系 / 日子 / 群氛围' },
     { id: 'custom', label: '自定义提示词 & 模块' },
@@ -458,7 +492,8 @@ function mountStudio(ctx: ConsolePanelContext): void {
 
   function renderTabs(): void {
     tabbar.textContent = ''
-    tabs.forEach((t, index) => {
+    const visible=state&&!state.sceneConsole?tabs.slice(1):tabs
+    visible.forEach((t, index) => {
       const b = el('button', `hl-tab${activeTab === t.id ? ' active' : ''}`, t.label)
       b.type = 'button'
       b.id = `hl-tab-${t.id}`
@@ -473,12 +508,12 @@ function mountStudio(ctx: ConsolePanelContext): void {
       b.onkeydown = (ev) => {
         const map: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 }
         let next = -1
-        if (ev.key in map) next = (index + map[ev.key] + tabs.length) % tabs.length
+        if (ev.key in map) next = (index + map[ev.key] + visible.length) % visible.length
         else if (ev.key === 'Home') next = 0
-        else if (ev.key === 'End') next = tabs.length - 1
+        else if (ev.key === 'End') next = visible.length - 1
         if (next < 0) return
         ev.preventDefault()
-        activeTab = tabs[next].id
+        activeTab = visible[next].id
         render()
         tabbar.querySelector<HTMLButtonElement>(`#hl-tab-${activeTab}`)?.focus()
       }
@@ -505,7 +540,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
 
     const c1 = el('div', 'hl-card')
     c1.append(el('h4', '', '当前运行配置'))
-    c1.append(el('div', '', `场景预设：${state.preset} · 作息包：${state.lifeProfile}`))
+    c1.append(el('div', '', `场景预设：${isPreset(state.preset)?PRESET_TITLE[state.preset]:state.preset} · 作息包：${state.lifeProfile}`))
     c1.append(el('div', 'hl-muted', `内置 rpBoost：${state.rpBoostBuiltin ? '开启' : '关闭'} · 兼容模式：${state.custom.rpBoostMode}`))
     c1.append(el('div', 'hl-muted', `工具面：${state.compactTools ? '紧凑合并（省 token）' : '独立展开'}`))
     if (state.lifeSummary) {
@@ -772,7 +807,8 @@ function mountStudio(ctx: ConsolePanelContext): void {
       const syncBtn = el('button', 'hl-btn primary', '立即同步')
       syncBtn.type = 'button'
       syncBtn.onclick = () => { void act('voiceAction', { action: 'syncNow' }) }
-      vBtns.append(toggleBtn, syncBtn)
+      if(guided(state.preset))vBtns.append(el('span','hl-muted','使用已收录的口风。要自动学话，请改用自定义场景。'))
+      else vBtns.append(toggleBtn, syncBtn)
       vHead.appendChild(vBtns)
       vCard.appendChild(vHead)
 
@@ -1452,6 +1488,14 @@ function mountStudio(ctx: ConsolePanelContext): void {
       stage.append(box)
     } else if (loading && !state) {
       stage.append(skeletonCard(3), skeletonCard(3))
+    } else if (activeTab === 'scenes') {
+      if (footprintError||!editor) {
+        const message=el('div','hl-empty','暂时读不到场景开销。其他页面仍可用。')
+        message.setAttribute('role','alert')
+        const retry=el('button','hl-btn','重新读取')
+        retry.type='button';retry.onclick=()=>void refresh()
+        stage.append(message,retry)
+      }else stage.append(editor.render())
     } else if (activeTab === 'status') stage.appendChild(renderStatusTab())
     else if (activeTab === 'relations') stage.appendChild(renderRelationsTab())
     else if (activeTab === 'custom') stage.appendChild(renderCustomTab())

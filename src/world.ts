@@ -1,3 +1,5 @@
+import { measureFootprint, preferences } from './footprint.ts'
+import { minimal, quietScene, guided, type Preferences, type CostKey } from './scenes.ts'
 import { composePrompt, measurePrompt } from './prompt.ts'
 import { RoomSense } from './room.ts'
 import { ChatObserver, chatSpeaker, chatText } from './chat-events.ts'
@@ -8,6 +10,7 @@ import { ChatObserver, chatSpeaker, chatText } from './chat-events.ts'
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { StyleCue } from './style-cue.ts'
 import { OutputHygiene } from './hygiene.ts'
 import { dispatchStudioRpc } from './studio.ts'
 import { sanitizeIntent } from './store-util.ts'
@@ -164,10 +167,12 @@ export class HumanlikeWorld implements World {
     this.bus.emit('life:reached', { target: account, isFavored: account === privatePocketAccount(String(this.cfg.life.favoredId)) })
   })
   private readonly hygiene: OutputHygiene
+  private readonly preferences: Preferences
   private host: WorldHost | null = null
   private migration: MigrationResult | null = null
   private readonly room = new RoomSense()
   private observer: ChatObserver | null = null
+  private styleCue?: StyleCue
 
   private get builtinActive(): boolean {
     return this.custom.builtinActive(resolveRpBoost(this.cfg), this.cfg.customPrompt)
@@ -199,6 +204,13 @@ export class HumanlikeWorld implements World {
         learn: { ...HUMANLIKE_DEFAULTS.voice.learn, ...raw?.voice?.learn },
       },
     }
+    this.preferences = preferences(cfg)
+    // Guard only this instance. Restoring custom restores the user's exact preferences.
+    if (quietScene(cfg.preset)) {
+      cfg.life.reachOut = false
+      cfg.feeling.nudgeAfterHours = 0
+    }
+    if (guided(cfg.preset)) cfg.voice.learn.enabled = false
     this.cfg = cfg
     const { dataDir, timezone } = options
     this.dataDir = dataDir
@@ -207,6 +219,7 @@ export class HumanlikeWorld implements World {
     if (this.cfg.migrateLegacyData === true) this.migration = migrateLegacyData(dataDir)
     this.custom = new CustomStore(moduleDataDir)
     this.rhythm = new RhythmScheduler({
+      deferInitialWrite: true,
       dataDir: moduleDataDir,
       timezone,
       config: {
@@ -376,17 +389,18 @@ export class HumanlikeWorld implements World {
     const voiceModRef = modules.find((m) => m.id === 'voice')?.world as VoiceWorld | undefined
     this.hygiene = new OutputHygiene({
       isRpBoostOn: () => this.builtinActive,
-      sceneMode: () => this.agency.activeSceneMode(),
-      isGroupCold: (threshold) => this.agency.isGroupCold(threshold),
+      sceneMode: () => minimal(this.cfg.preset) ? 'private' : this.agency.activeSceneMode(),
+      isGroupCold: (threshold) => !minimal(this.cfg.preset) && this.agency.isGroupCold(threshold),
       hasCopiedSample: (reply) => voiceModRef?.hasCopiedSample(reply) ?? false,
       recordOutboundRound: (hasText) => {
+        if (minimal(this.cfg.preset)) return
         // QQ 工具调用可能失败、被禁言或发往另一群，等对应会话的受理事件再计数。
         const channel = this.agency.currentChannel()
         if (!hasText || !channel || (this.observer && /^(?:group|private):[0-9]+$/.test(channel))) return
         this.agency.recordOutboundRound(true, channel)
         this.room.record({ channel, isBot: true })
       },
-      onFootprint: (kind, summary) => this.bus.emit('action:footprint', { kind, summary }),
+      onFootprint: (kind, summary) => { if (!minimal(this.cfg.preset)) this.bus.emit('action:footprint', { kind, summary }) },
     })
     if (pulseMod) {
       pulseMod.setEnergyBiasProvider(feelingMod
@@ -419,6 +433,10 @@ export class HumanlikeWorld implements World {
   // ── World 契约 ──────────────────────────────────────────────────────────
 
   tools(): ToolDef[] {
+    return this.toolset()
+  }
+
+  private toolset(owners?: Map<string, CostKey>): ToolDef[] {
     const out: ToolDef[] = []
     const seen = new Map<string, string>()
     const compact = this.cfg.compactTools !== false
@@ -427,15 +445,18 @@ export class HumanlikeWorld implements World {
       for (const tool of modTools) {
         const owner = seen.get(tool.name)
         if (owner) throw new Error(`工具名「${tool.name}」在「${owner}」和「${label}」里各有一个，合并后重名`)
+        owners?.set(tool.name, id)
         seen.set(tool.name, label)
         out.push(tool)
       }
     }
-    const doctor = this.doctorTool()
-    if (!seen.has(doctor.name)) out.push(doctor)
-    const agency = this.agencyTool()
-    if (!seen.has(agency.name)) out.push(agency)
-    if (!seen.has(HUMANLIKE_FEEDBACK_TOOL_DECL.name)) out.push(this.feedbackTool())
+    if (!minimal(this.cfg.preset)) {
+      const doctor = this.doctorTool()
+      if (!seen.has(doctor.name)) out.push(doctor)
+      const agency = this.agencyTool()
+      if (!seen.has(agency.name)) out.push(agency)
+      if (!seen.has(HUMANLIKE_FEEDBACK_TOOL_DECL.name)) out.push(this.feedbackTool())
+    }
     // 统一 wrap 每个 handler：只在「宿主已发起完整调用且 handler 失败」时落一条脱敏 intent 日志。
     // 本 wrap 位于 panel-runtime 计数器内层（其 wrapper 在 attachPanel 里再包一层），不重复计数。
     return out.map((tool) => {
@@ -605,13 +626,13 @@ export class HumanlikeWorld implements World {
     // 精力和作息依赖情绪桥的同一次快照。挂载后所有频道共享前缀，直到交接才刷新。
     const feeling = this.modules.find(m => m.id === 'feeling')?.world as FeelingModule | undefined
     if (feeling) await feeling.refreshBridge()
-    const channel = this.observer ? '' : this.agency.currentChannel()
+    const channel = this.observer || minimal(this.cfg.preset) ? '' : this.agency.currentChannel()
     const scene = channel ? this.agency.activeSceneMode() : 'shared'
     return composePrompt({
-      modules: this.modules, cfg: this.cfg, custom: this.custom, scene,
+      modules: this.modules, cfg: this.cfg, custom: this.custom, scene, preview,
       context: () => ({
-        agency: scene === 'group' ? '' : this.agency.toPromptSection(undefined, !this.observer && !preview),
-        style: !this.observer && this.builtinActive ? this.styleFatigueHint() : '',
+        agency: scene === 'group' || minimal(this.cfg.preset) ? '' : this.agency.toPromptSection(undefined, !this.observer && !preview),
+        style: !this.observer && !this.styleCue && this.builtinActive ? this.styleFatigueHint() : '',
         relationships: this.relationshipContext(channel, scene === 'group'),
         room: scene === 'group' ? this.room.renderGroupCue(channel) : '',
       }),
@@ -641,8 +662,12 @@ export class HumanlikeWorld implements World {
       })
     }
     this.host = host
+    if (!minimal(this.cfg.preset)) this.rhythm.observe()
     this.receipts.clear()
-    this.observer = new ChatObserver(host, (event) => this.observeChat(event))
+    this.observer = minimal(this.cfg.preset) ? null : new ChatObserver(host, (event) => this.observeChat(event))
+    if (guided(this.cfg.preset) && typeof host.pushDeferred === 'function' && typeof host.drainPendingEvents === 'function') {
+      this.styleCue = new StyleCue(host, () => this.builtinActive && (minimal(this.cfg.preset) || this.agency.activeSceneMode() !== 'work'))
+    }
     const started: World[] = []
     try {
       const pulseMod = this.modules.find((m) => m.id === 'pulse')?.world as PulseWorld | undefined
@@ -717,6 +742,8 @@ export class HumanlikeWorld implements World {
           host.log.warn(`人味：启动回滚失败 ${String(stopError)}`)
         }
       }
+      this.styleCue?.stop()
+      this.styleCue = undefined
       this.observer?.stop()
       this.observer = null
       this.host = null
@@ -741,10 +768,12 @@ export class HumanlikeWorld implements World {
   }
 
   onRunPhase(phase: RunPhase): void {
+    this.styleCue?.phase(phase)
     if (phase.state === 'model' || phase.state === 'idle') this.observer?.schedule()
   }
 
   private observeChat(event: EventEnvelope): void {
+    if (minimal(this.cfg.preset)) return
     this.receipts.observe(event)
     const meta = event.meta ?? {}
     const channel = String(event.senderKey ?? '').trim()
@@ -776,6 +805,8 @@ export class HumanlikeWorld implements World {
 
   async stop(): Promise<void> {
     const host = this.host
+    this.styleCue?.stop()
+    this.styleCue = undefined
     this.observer?.stop()
     this.receipts.clear()
     this.observer = null
@@ -820,8 +851,8 @@ export class HumanlikeWorld implements World {
       {
         id: 'studio',
         title: '人味养成台',
-        description: '傻瓜式可视化养成台：管理精力心境、称呼雷点、重要日子、群氛围、自定义提示词与自定义模块。',
-        getMethods: ['overview', 'previewPrompt'],
+        description: '选择聊天场景，核对每项开销，也可以管理关系、口风和共同经历。',
+        getMethods: ['overview', 'previewPrompt', 'footprint'],
         order: 10,
       } as WorldPanelDecl,
     ]
@@ -847,7 +878,6 @@ export class HumanlikeWorld implements World {
       }
     }
 
-    const anyInvoke = this.modules.some(({ world }) => typeof world.webUi === 'function')
     const anyStream = decls.some((decl) => typeof decl.stream === 'function')
 
     const decl: WorldWebUiDecl = {
@@ -867,9 +897,8 @@ export class HumanlikeWorld implements World {
     if (lamps.length) decl.lamps = lamps
     if (badges.length) decl.badges = badges
     if (panels.length) decl.panels = panels
-    if (anyInvoke) {
-      decl.invoke = (panel, method, args) => this.invoke(panel, method, args)
-    }
+    // Studio still owns its settings, previews and backup actions with zero modules.
+    decl.invoke = (panel, method, args) => this.invoke(panel, method, args)
     if (anyStream) {
       decl.stream = (panel, socket) => this.stream(panel, socket)
     }
@@ -891,6 +920,7 @@ export class HumanlikeWorld implements World {
   }
 
   onHandoffEnded(): void {
+    this.styleCue?.reset()
     for (const { world } of this.modules) world.onHandoffEnded?.()
   }
 
@@ -919,7 +949,19 @@ export class HumanlikeWorld implements World {
     throw new Error(`没有哪个模块认领面板「${panel}」`)
   }
 
-  private invokeStudio(method: string, args: unknown[]): Promise<unknown> {
+  /** A host adapter can account for the exact tool declarations it registers. */
+  async footprint(declarations?: readonly Pick<ToolDef, 'name' | 'description' | 'parameters'>[]) {
+    const owners = new Map<string, CostKey>()
+    const tools = this.toolset(owners)
+    const report = await this.promptReport()
+    const prefs = { ...this.preferences }
+    const voice = this.modules.find(m => m.id === 'voice')?.world as VoiceWorld | undefined
+    if (voice && !guided(this.cfg.preset)) prefs.collect = voice.studioSnapshot().learnEnabled
+    return measureFootprint(this.cfg, prefs, this.builtinActive, report, declarations ?? tools, owners)
+  }
+
+  private async invokeStudio(method: string, args: unknown[]): Promise<unknown> {
+    if (method === 'footprint') return this.footprint()
     return dispatchStudioRpc({
       cfg: this.cfg,
       moduleDataDir: this.moduleDataDir,

@@ -129,6 +129,7 @@ export class RhythmScheduler {
     timezone: string
     config: RhythmConfig
     now?: () => number
+    deferInitialWrite?: boolean
     resumeGapMs?: number
     resumeCooldownMs?: number
   }) {
@@ -136,7 +137,7 @@ export class RhythmScheduler {
     this.auditFile = join(options.dataDir, 'rhythm-audit.jsonl')
     this.load()
     this.writer = createDebouncedJsonWriter(this.file, 250, 1)
-    this.observe(this.now())
+    if (!options.deferInitialWrite) this.observe(this.now())
   }
 
   private load(): void {
@@ -335,28 +336,36 @@ export class RhythmScheduler {
     }
   }
 
-  /** Returns true once a long sleep/restart is detected; timestamps are advanced, no event is emitted. */
-  observe(now = this.now()): boolean {
-    let resumed = false
-    const threshold = this.options.resumeGapMs ?? RESUME_GAP_MS
-    if (this.lastObservedAt > 0 && now - this.lastObservedAt > threshold) {
-      this.resumeCooldownUntil = Math.max(this.resumeCooldownUntil, now + (this.options.resumeCooldownMs ?? RESUME_COOLDOWN_MS))
-      resumed = true
-    }
-    this.lastObservedAt = now
-    this.data.lastObservedAt = now
+  /** 预览跨天和休眠只看此刻的结果，不把一次面板查询记作运行。 */
+  private projection(now: number) {
+    const resumed = this.lastObservedAt > 0 && now - this.lastObservedAt > (this.options.resumeGapMs ?? RESUME_GAP_MS)
     const day = dayAt(now, this.options.timezone)
-    if (this.data.day !== day) {
-      this.data.day = day
-      this.data.pushesToday = 0
-      this.data.lastPushAt = 0
+    return {
+      resumed, day,
+      pushesToday: day === this.data.day ? this.data.pushesToday : 0,
+      lastPushAt: day === this.data.day ? this.data.lastPushAt : 0,
+      resumeCooldownUntil: resumed
+        ? Math.max(this.resumeCooldownUntil, now + (this.options.resumeCooldownMs ?? RESUME_COOLDOWN_MS))
+        : this.resumeCooldownUntil,
     }
-    this.writer.schedule(this.data)
-    return resumed
   }
 
-  private gate(now: number, urgent: boolean, naturalShare: boolean, peek = false, channel?: string): { allowed: boolean; reason: string; energyPercent: number | null } {
-    const resumed = this.observe(now)
+  /** Returns true once a long sleep/restart is detected; timestamps are advanced, no event is emitted. */
+  observe(now = this.now()): boolean {
+    const projected = this.projection(now)
+    this.lastObservedAt = now
+    this.data.lastObservedAt = now
+    this.resumeCooldownUntil = projected.resumeCooldownUntil
+    this.data.day = projected.day
+    this.data.pushesToday = projected.pushesToday
+    this.data.lastPushAt = projected.lastPushAt
+    this.writer.schedule(this.data)
+    return projected.resumed
+  }
+
+  private gate(now: number, urgent: boolean, naturalShare: boolean, peek?: ReturnType<RhythmScheduler['projection']>, channel?: string): { allowed: boolean; reason: string; energyPercent: number | null } {
+    const resumed = peek ? peek.resumed : this.observe(now)
+    const counters = peek ?? this.data
     const energy = this.pulseProvider?.().energyPercent
     const energyPercent = Number.isFinite(energy) ? Number(energy) : null
     const ch = channel ? this.data.channels?.[canonicalRhythmChannel(channel)] : undefined
@@ -371,7 +380,7 @@ export class RhythmScheduler {
       return block('quiet-hours')
     }
     const dailyLimit = Math.max(0, this.options.config.dailyPushes)
-    if (dailyLimit > 0 && this.data.pushesToday + this.reservations.size >= dailyLimit) {
+    if (dailyLimit > 0 && counters.pushesToday + this.reservations.size >= dailyLimit) {
       return block('daily-limit')
     }
     const pendingAt = channel ? ch?.pendingAt : this.data.pendingAt
@@ -411,7 +420,7 @@ export class RhythmScheduler {
     const declineFactor = urgent ? 1 : backoffMultiplier(declines)
     const minGap = baseGap * multiplier * declineFactor / moodFactor
     const latestReservation = Math.max(0, ...this.reservations.values())
-    const previous = Math.max(this.data.lastPushAt, latestReservation)
+    const previous = Math.max(counters.lastPushAt, latestReservation)
     if (minGap > 0 && previous > 0 && now - previous < minGap) return block('minimum-gap')
     if (!peek) this.audit('allowed', true)
     return { allowed: true, reason: 'allowed', energyPercent }
@@ -423,7 +432,7 @@ export class RhythmScheduler {
     const naturalShare = options.naturalShare === true
     const channel = options.channel
     const expectReply = options.expectReply !== false
-    const result = this.gate(now, urgent, naturalShare, false, channel)
+    const result = this.gate(now, urgent, naturalShare, undefined, channel)
     if (!result.allowed) return { ...result, commit() {}, cancel() {} }
     const id = this.nextReservation++
     this.reservations.set(id, now)
@@ -452,18 +461,19 @@ export class RhythmScheduler {
   }
 
   status(now = this.now()): RhythmStatus {
-    const result = this.gate(now, false, false, true)
+    const projected = this.projection(now)
+    const result = this.gate(now, false, false, projected)
     return {
-      day: dayAt(now, this.options.timezone),
-      pushesToday: this.data.pushesToday,
+      day: projected.day,
+      pushesToday: projected.pushesToday,
       dailyLimit: Math.max(0, this.options.config.dailyPushes),
       minimumGapSec: Math.max(0, this.options.config.pushGapSec),
       quietFrom: this.options.config.quietFrom,
       quietTo: this.options.config.quietTo,
       quietNow: isQuietTime(now, this.options.timezone, this.options.config.quietFrom, this.options.config.quietTo),
-      lastPushAt: this.data.lastPushAt,
+      lastPushAt: projected.lastPushAt,
       energyPercent: result.energyPercent,
-      resumeCooldownUntil: this.resumeCooldownUntil,
+      resumeCooldownUntil: projected.resumeCooldownUntil,
       allowed: result.allowed,
       reason: result.reason,
       hushed: this.data.hushed === true,

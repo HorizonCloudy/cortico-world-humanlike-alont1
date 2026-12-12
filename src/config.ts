@@ -10,37 +10,8 @@ import { REAL_CONFIG_GROUP, REAL_DEFAULTS, type RealConfigSection } from './modu
 import { FEELING_MODULE_CONFIG_GROUP, FEELING_MODULE_DEFAULTS, type FeelingModuleConfig } from './modules/feeling/config.ts'
 import { VOICE_CONFIG_GROUP, VOICE_DEFAULTS, type VoiceConfigSection } from './modules/voice/config.ts'
 
-export const MODULE_NAMES = ['affinity', 'learn', 'life', 'clock', 'together', 'mind', 'real', 'pulse', 'voice', 'feeling'] as const
-export type HumanlikeModuleName = (typeof MODULE_NAMES)[number]
-
-/** 开箱场景预设：custom=按下方独立开关；companion=私聊养崽/对象；group=水群乐子人；strong_model=强模型精简版。 */
-export type HumanlikePreset = 'custom' | 'companion' | 'group' | 'strong_model'
-
-export interface HumanlikeModulesConfig {
-  affinity: boolean
-  learn: boolean
-  life: boolean
-  clock: boolean
-  together: boolean
-  mind: boolean
-  real: boolean
-  pulse: boolean
-  voice: boolean
-  feeling: boolean
-}
-
-export const HUMANLIKE_MODULES_DEFAULTS: HumanlikeModulesConfig = {
-  affinity: true,
-  learn: false,
-  life: true,
-  clock: false,
-  together: true,
-  mind: true,
-  real: false,
-  pulse: true,
-  voice: false,
-  feeling: false,
-}
+import { PRESETS, MODULE_NAMES, HUMANLIKE_MODULES_DEFAULTS, selectedModules, guided, type HumanlikePreset, type HumanlikeModulesConfig } from './scenes.ts'
+export { MODULE_NAMES, HUMANLIKE_MODULES_DEFAULTS, type HumanlikeModuleName, type HumanlikeModulesConfig, type HumanlikePreset } from './scenes.ts'
 
 export interface HumanlikeConfigSection {
   enabled: boolean
@@ -98,32 +69,13 @@ export const HUMANLIKE_DEFAULTS: HumanlikeConfigSection = {
 
 /** 规范化子模块开关：优先套用非 custom 的场景预设，否则按 modules.* 或默认值。 */
 export function resolveEnabledModules(cfg: Partial<HumanlikeConfigSection> | undefined): HumanlikeModulesConfig {
-  // companion 与 strong_model 的模块开关逐字相同（差别只在 rpBoost，由 resolveRpBoost 单独处理）。
-  if (cfg?.preset === 'companion' || cfg?.preset === 'strong_model') {
-    return { affinity: true, learn: false, life: true, clock: false, together: true, mind: true, real: false, pulse: true, voice: false, feeling: false }
-  }
-  if (cfg?.preset === 'group') {
-    return { affinity: true, learn: true, life: true, clock: false, together: false, mind: false, real: false, pulse: true, voice: false, feeling: false }
-  }
-  const raw = cfg?.modules
-  return {
-    affinity: typeof raw?.affinity === 'boolean' ? raw.affinity : HUMANLIKE_MODULES_DEFAULTS.affinity,
-    learn: typeof raw?.learn === 'boolean' ? raw.learn : HUMANLIKE_MODULES_DEFAULTS.learn,
-    life: typeof raw?.life === 'boolean' ? raw.life : HUMANLIKE_MODULES_DEFAULTS.life,
-    clock: typeof raw?.clock === 'boolean' ? raw.clock : HUMANLIKE_MODULES_DEFAULTS.clock,
-    together: typeof raw?.together === 'boolean' ? raw.together : HUMANLIKE_MODULES_DEFAULTS.together,
-    mind: typeof raw?.mind === 'boolean' ? raw.mind : HUMANLIKE_MODULES_DEFAULTS.mind,
-    real: typeof raw?.real === 'boolean' ? raw.real : HUMANLIKE_MODULES_DEFAULTS.real,
-    pulse: typeof raw?.pulse === 'boolean' ? raw.pulse : HUMANLIKE_MODULES_DEFAULTS.pulse,
-    voice: typeof raw?.voice === 'boolean' ? raw.voice : HUMANLIKE_MODULES_DEFAULTS.voice,
-    feeling: typeof raw?.feeling === 'boolean' ? raw.feeling : HUMANLIKE_MODULES_DEFAULTS.feeling,
-  }
+  return selectedModules(cfg?.preset ?? 'custom', cfg?.modules)
 }
 
 /** 根据 preset 解析是否启用 rpBoost（strong_model 预设默认关闭，避免与强模型详细人设重复）。 */
 export function resolveRpBoost(cfg: Partial<HumanlikeConfigSection> | undefined): boolean {
   if (cfg?.preset === 'strong_model') return false
-  if (cfg?.preset === 'companion' || cfg?.preset === 'group') return true
+  if (guided(cfg?.preset) || cfg?.preset === 'companion' || cfg?.preset === 'group') return true
   return cfg?.rpBoost !== false
 }
 
@@ -156,10 +108,10 @@ const HUMANLIKE_ROOT_GROUP: ConfigGroup = {
     properties: {
       'worlds.humanlike.preset': {
         type: 'string',
-        enum: ['custom', 'companion', 'group', 'strong_model'],
+        enum: [...PRESETS],
         title: '开箱场景预设',
         'x-hot': false,
-        description: 'custom 按独立开关配置。companion 适合私聊，group 适合群聊，两者开启语感参考。strong_model 沿用 companion 的模块并关闭语感参考。更改后请重启人味 World。',
+        description: 'light_chat 轻量闲聊，roleplay 角色扮演，daily 日常陪伴，autonomous 自主生活（可能主动唤醒）。custom 使用自己的模块开关。原有 companion、group、strong_model 保留。养成台可预览开销，保存后重新挂载并重载前缀。',
       },
       'worlds.humanlike.rpBoost': {
         type: 'boolean',
@@ -213,7 +165,7 @@ const HUMANLIKE_ROOT_GROUP: ConfigGroup = {
         type: 'boolean',
         title: '启用：联网学梗（learn）',
         'x-hot': false,
-        description: '查网络词/游戏梗并记用法。默认关闭（避免与人册/MemoryStudio/联网工具重叠），需要时开启。',
+        description: '查词时将查询词发往 B 站、贴吧和萌娘百科。自定义默认关闭，旧版群聊预设会启用。',
       },
       'worlds.humanlike.modules.clock': {
         type: 'boolean',

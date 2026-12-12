@@ -163,9 +163,6 @@ export class LifeWorld implements World {
     this.crossWorld = opts.crossWorld
     this.state = this.load() ?? this.fresh();
     this.tick();
-    // 首次也要落一次盘：fresh() 刚生成的状态在活动间隔内不会「有变化」，
-    // 不主动写的话 life.json 会一直不存在，重启就重置成另一个状态。
-    this.markDirty();
   }
 
   private now(): Date {
@@ -199,7 +196,7 @@ export class LifeWorld implements World {
     this.state.lastFavoredReachAt = this.lastFavoredReachAt ?? undefined
     this.state.lastReachAttemptAt = this.lastReachAttemptAt ?? undefined
     this.state.lastFavoredReachAttemptAt = this.lastFavoredReachAttemptAt ?? undefined
-    this.writer.schedule(this.state)
+    if (this.host) this.writer.schedule(this.state)
   }
 
   private flush(): void {
@@ -379,7 +376,7 @@ export class LifeWorld implements World {
     const s = this.state;
     // 睡着的时候「随便聊」撑不住——先看是不是在睡
     if (/睡死|睡着了|午睡|入眠|赖床/.test(s.activity)) {
-      return '你本来在睡。被吵醒了，反应慢半拍、含含糊糊，话很短（一两个字，或者直接说想睡）。别热情，也别长篇大论';
+      return '刚被吵醒，反应慢半拍。困得睁不开眼，含糊地应一声也好。';
     }
     // 真实情绪（内在情绪 / 心境余韵）优先于模拟心情；映射不到就回落到模拟心情。
     const mood = this.opts.moodOverride?.() || s.mood;
@@ -391,9 +388,9 @@ export class LifeWorld implements World {
   }
 
   /** 写进系统前缀的一段。 */
-  toPromptBlock(): string {
-    const s = this.tick();
-    const energyLabel = s.energy < ENERGY_LOW ? '犯困没电' : s.energy > ENERGY_HIGH ? '精神不错' : '状态正常';
+  toPromptBlock(preview = false): string {
+    const s = preview ? this.state : this.tick();
+    const energyLabel = /睡死|睡着了|午睡|入眠|赖床/.test(s.activity) ? '睡意还没散' : s.energy < ENERGY_LOW ? '犯困没电' : s.energy > ENERGY_HIGH ? '精神不错' : '状态正常';
     return [
       `- 当前状态：${energyLabel}。`,
       `- 说话语气：${this.tone()}`,
@@ -402,9 +399,17 @@ export class LifeWorld implements World {
 
   // ── World 契约 ──────────────────────────────────────────────────────────
 
-  async envPromptVars(): Promise<Record<string, string>> {
-    const block = this.toPromptBlock()
-    if (Date.now() - this.state.updatedAt > 5 * 60_000) this.markDirty()
+  previewPromptVars(): Promise<Record<string, string>> {
+    return this.promptVars(true)
+  }
+
+  envPromptVars(): Promise<Record<string, string>> {
+    return this.promptVars(false)
+  }
+
+  private async promptVars(preview: boolean): Promise<Record<string, string>> {
+    const block = this.toPromptBlock(preview)
+    if (!preview && Date.now() - this.state.updatedAt > 5 * 60_000) this.markDirty()
     const trace = await this.crossWorld?.today(this.host)
     const crossWorldLine = trace?.available && trace.timeline.length ? `\n${trace.lifeSummary}` : ''
     return { 'life.block': `${block}${crossWorldLine}` }
@@ -525,6 +530,8 @@ export class LifeWorld implements World {
     this.privateTurns.clear();
     this.heardCursor = undefined;
     this.tick();
+    // 只有正式挂载才保存初始状态。单纯构造、预览或估算开销无需建档。
+    this.markDirty();
     // 她自己往前走，不靠消息触发
     this.timer = setInterval(() => {
       try { this.tick(); } catch (e) { host.log.warn(`生活状态推进失败: ${String(e)}`); }

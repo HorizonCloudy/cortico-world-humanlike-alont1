@@ -72,8 +72,15 @@ test('每次预览与自检分别只读每个模块一次，分段和渲染字�
   const w = create(t)
   const counts = new Map<string, number>()
   for (const {id, world} of w['modules']) {
-    const read = world.envPromptVars.bind(world)
-    world.envPromptVars = () => { counts.set(id, 1 + (counts.get(id) ?? 0)); return read() }
+    const record = () => counts.set(id, 1 + (counts.get(id) ?? 0))
+    if ('previewPromptVars' in world && typeof world.previewPromptVars === 'function') {
+      const preview = world.previewPromptVars.bind(world)
+      world.previewPromptVars = () => { record(); return preview() }
+      world.envPromptVars = () => assert.fail('预览和自检不能推进作息')
+    } else {
+      const read = world.envPromptVars.bind(world)
+      world.envPromptVars = () => { record(); return read() }
+    }
   }
   const result = await w.webUi().invoke!('studio', 'previewPrompt', []) as {
     text: string; bytes: number; breakdown: Array<{ bytes: number }>

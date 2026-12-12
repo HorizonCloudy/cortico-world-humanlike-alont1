@@ -8,12 +8,13 @@ import { rewriteCompactToolRefs } from './compact-tools.ts'
 type Scene = 'shared' | 'group' | 'work' | 'private'
 type Vars = Record<string, string>
 interface Section { name: string; label: string; text: string }
-interface Source { id: HumanlikeModuleName; label: string; world: Pick<World,'envPromptVars'> }
+interface Source { id: HumanlikeModuleName; label: string; world: Pick<World,'envPromptVars'> & { previewPromptVars?: () => Promise<Vars> } }
 interface Options {
   modules: readonly Source[]
   cfg: HumanlikeConfigSection
   custom: CustomStore
   scene: Scene
+  preview?: boolean
   context: () => { agency?: string; room?: string; relationships?: string; style?: string }
 }
 const order: readonly HumanlikeModuleName[] = [
@@ -23,6 +24,15 @@ const omitted: Record<Scene, readonly HumanlikeModuleName[]> = {
   shared: [], private: [], group: ['together','mind','feeling','pulse','real'], work: ['pulse','feeling'],
 }
 
+const LIGHT = [
+  '## 闲聊',
+  '挑一句你真想接的，自然地回。对方只想吐槽，陪他吐槽也行。认真问事就把事讲清楚。',
+].join('\n')
+const ROLE = [
+  '## 接戏',
+  '从你站的地方看这场戏。眼前的动作和听见的话都能接，藏在旁白里的心事等对方自己说。',
+  '你也有自己的脾气、习惯和没做完的事，带着它们开口。',
+].join('\n')
 const BOOST = [
   '## 聊天语感参考',
   '亲疏和称呼照你们平时的来。想黏人、想斗嘴，或今天就想安静一会儿，都随你。',
@@ -72,14 +82,15 @@ function moduleText(id: HumanlikeModuleName, v: Vars, axes: boolean): string {
   }
 }
 
-export async function composePrompt({ modules, cfg, custom, scene, context }: Options) {
+export async function composePrompt({ modules, cfg, custom, scene, context, preview }: Options) {
   const vars: Vars = {}
   const sections: Section[] = []
   const add = (name: string, label: string, text?: string) => {
     if (text?.trim()) sections.push({ name, label, text: text.trim() })
   }
   const axes = cfg.feeling.promptMode !== 'coexist' && modules.some(m => m.id === 'feeling')
-  const boost = custom.renderRpBoost(BOOST, resolveRpBoost(cfg), cfg.customPrompt)
+  const style = cfg.preset === 'light_chat' ? LIGHT : cfg.preset === 'roleplay' ? ROLE : BOOST
+  const boost = custom.renderRpBoost(style, resolveRpBoost(cfg), cfg.customPrompt)
   const scope = scene === 'shared' ? undefined : scene === 'group' ? 'group' : 'private'
   const customSections = custom.renderEnabledModules(scope).join('\n\n')
   // 固定规则排在变化的状态之前，避免高频状态破坏前缀缓存。
@@ -87,7 +98,9 @@ export async function composePrompt({ modules, cfg, custom, scene, context }: Op
   for (const id of order) {
     const mod = modules.find(m => m.id === id)
     if (!mod || omitted[scene].includes(id)) continue
-    const values = await mod.world.envPromptVars() ?? {}
+    const values = preview && mod.world.previewPromptVars
+      ? await mod.world.previewPromptVars()
+      : await mod.world.envPromptVars() ?? {}
     Object.assign(vars, values)
     const text = moduleText(id, values, axes)
     add(id, mod.label, cfg.compactTools === false ? text : rewriteCompactToolRefs(text))

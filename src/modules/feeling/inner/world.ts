@@ -684,10 +684,11 @@ export class FeelingWorld implements World {
     this.host = host;
     this.load();
     // 刚启动先落一个采样点，再每 5 分钟一个——面板关着也在记，否则曲线会断成一节一节。
+    this.pruneNotes(Date.now());
     this.sample(Date.now());
     if (this.sampleTimer) clearInterval(this.sampleTimer);
     this.sampleTimer = setInterval(() => {
-      try { this.sample(Date.now()); } catch (e) { this.host?.log.debug(`情绪采样失败: ${String(e)}`); }
+      try { this.pruneNotes(Date.now()); this.sample(Date.now()); } catch (e) { this.host?.log.debug(`情绪采样失败: ${String(e)}`); }
     }, SAMPLE_MS);
     this.sampleTimer.unref?.();
     // 刚启动先等一分钟：免得她刚醒就被催。
@@ -805,7 +806,12 @@ export class FeelingWorld implements World {
 
   // ── 面板数据 ────────────────────────────────────────────────────────────
 
-  private panelState(nowMs: number, withHistory: boolean): Record<string, unknown> {
+  /** 外层面板和开销预览只读取，定时器负责采样和清理。 */
+  readSnapshot() {
+    return this.panelState(Date.now(), true);
+  }
+
+  private panelState(nowMs: number, withHistory: boolean) {
     const rows = this.rows(nowMs);
     const pad = this.padOf(rows);
     const rum = this.rumination(nowMs);

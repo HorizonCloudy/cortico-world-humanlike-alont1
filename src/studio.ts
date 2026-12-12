@@ -1,3 +1,4 @@
+import { guided } from './scenes.ts'
 import type { World } from 'cortico/core/types.ts'
 
 import {
@@ -68,8 +69,9 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
   }
 
   if (method === 'overview') {
-    const lifeVars = lifeMod ? await lifeMod.envPromptVars() : {}
+    const lifeVars = lifeMod ? await lifeMod.previewPromptVars() : {}
     return {
+      sceneConsole: true,
       preset: ctx.cfg.preset ?? 'custom',
       rpBoostBuiltin: ctx.custom.builtinActive(resolveRpBoost(ctx.cfg), ctx.cfg.customPrompt),
       compactTools: ctx.cfg.compactTools !== false,
@@ -278,7 +280,8 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     const action = String(payload.action ?? '')
     if (action === 'toggleLearn') {
       const enabled = Boolean(payload.enabled)
-      voiceMod.setLearnEnabled(enabled)
+      if (guided(ctx.cfg.preset) && enabled) throw new Error('当前场景只用已收录的口风。要自动学话，请在自定义场景单独开启。')
+      await voiceMod.setLearnEnabled(enabled)
       return { message: enabled ? '已开启自动学话。' : '已关闭自动学话。' }
     }
     if (action === 'syncNow') return { message: await voiceMod.flushLearnSync() }
