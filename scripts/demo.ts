@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
+import { mock } from 'node:test'
 import { HumanlikeWorld } from '../src/world.ts'
 import { HUMANLIKE_DEFAULTS } from '../src/config.ts'
 import { MODULE_NAMES, PRESETS, active, type Footprint, type HumanlikePreset } from '../src/scenes.ts'
@@ -36,13 +37,18 @@ async function measure(preset: HumanlikePreset, mask?: number) {
   return bill
 }
 let initial: Footprint
+// 只固定离线试算的时刻和抽样值，避免不同开关组合抽到不同的活动或心情。
 try {
+  mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-13T12:00:00+08:00') })
+  mock.method(Math, 'random', () => 0.5)
   for (const preset of PRESETS) await measure(preset)
   for (let i = 0; i < 2 ** MODULE_NAMES.length; i++) await measure('custom', i)
   initial = await measure('light_chat')
   await wait(750) // 跨过作息、节奏和情绪的延迟写入窗口
   assert.deepEqual(readdirSync(dataDir), [])
 } finally {
+  mock.timers.reset()
+  mock.restoreAll()
   rmSync(dataDir, { recursive: true, force: true })
 }
 
@@ -112,7 +118,7 @@ section{padding:clamp(12px,2.6vw,28px);border-radius:19px;background:var(--sheet
 </style></head><body><main><header><div><div class=tag>CORTICO　/　WORLD　${version}</div><h1>人味养成台</h1></div><button type=button id=reset>重置试用</button></header>
 <section><div class=demo><b>离线试用 · 空档样本</b><span id=msg role=status>点「保存场景」模拟重新挂载。不会改变你的配置，也不会联网。</span></div>
 <div id=scene></div><noscript>请在浏览器中打开，允许本地脚本运行。</noscript></section>
-<footer>样本来自空档案下的 1,024 种组合和内置场景，使用默认精简工具。你的实际开销以养成台的当前预览为准。</footer>
+<footer>用同一个正午的空档案样本试算 1,024 种组合和内置场景，使用默认精简工具。你的实际开销以养成台的当前预览为准。</footer>
 </main><script>${js}</script></body></html>`
 mkdirSync(dir, { recursive: true })
 const dest = join(dir, name + '-' + version + '-demo.html')

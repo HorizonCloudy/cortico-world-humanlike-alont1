@@ -37,6 +37,19 @@ sha256sum "$out"/*.tgz
 npm run check:layout -- /path/to/playwright-core/index.mjs /path/to/chromium
 ```
 
+## 离线演示复查
+
+在仓库根目录运行两次演示生成器，核对不同系统时区下的文件相同。生成器只在试算时固定时间和初始状态，正式实例仍使用真实时间与日常活动。
+
+~~~bash
+demo_dir=$(mktemp -d)
+TZ=Asia/Shanghai npm run demo -- "$demo_dir/first"
+TZ=UTC npm run demo -- "$demo_dir/second"
+diff -qr "$demo_dir/first" "$demo_dir/second"
+~~~
+
+在浏览器打开离线页，切换日常陪伴、自主生活和自定义场景，核对同一组开关重复选择后数值一致。
+
 ## 出包前记录
 
 在桌面和窄屏复查本次改动，用上一版本的模拟存档验证升级。记录候选包版本、校验值、已测操作和未验证项。发现错配先复现并补测试，修完重新打包。npm 与 GitHub Release 使用同一份已验收的文件，记录对应的源码提交。
