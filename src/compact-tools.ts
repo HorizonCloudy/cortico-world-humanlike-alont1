@@ -26,14 +26,13 @@ export const COMPACT_MODULE_SPECS: Partial<Record<HumanlikeModuleName, CompactMo
   },
   life: {
     name: 'humanlike_life',
-    description: '生活作息与状态管理工具（action=now/set/event/tick/reach/utility）。utility 只估算主动搭话是否合适。',
+    description: '生活作息与状态管理工具（action=now/set/event/tick/reach）。',
     actions: {
       now: { tool: 'humanlike_life_now' },
       set: { tool: 'humanlike_life_set' },
       event: { tool: 'humanlike_life_event' },
       tick: { tool: 'humanlike_life_tick' },
       reach: { tool: 'humanlike_life_reach' },
-      utility: { tool: 'humanlike_life_utility' },
     },
   },
   together: {
@@ -82,10 +81,8 @@ export function buildCompactModuleToolDecls(rawTools: Array<Omit<ToolDef, 'handl
   const out: Array<Omit<ToolDef, 'handler'>> = []
   for (const spec of Object.values(COMPACT_MODULE_SPECS)) {
     if (!spec) continue
-    const available = Object.keys(spec.actions).filter(action => byName.has(spec.actions[action].tool))
-    if (!available.length) continue
     const props: Record<string, unknown> = {
-      action: { type: 'string', enum: available, description: '要执行的操作类型。' },
+      action: { type: 'string', enum: Object.keys(spec.actions), description: '要执行的操作类型。' },
     }
     let hasWrite = false
     for (const entry of Object.values(spec.actions)) {
@@ -137,11 +134,8 @@ export function compactModuleTools(modId: HumanlikeModuleName, rawTools: ToolDef
   const spec = COMPACT_MODULE_SPECS[modId]
   if (!spec) return rawTools
   const byName = new Map(rawTools.map((t) => [t.name, t]))
-  const decl = buildCompactModuleToolDecls(rawTools).find((d) => d.name === spec.name)
+  const [decl] = buildCompactModuleToolDecls(rawTools).filter((d) => d.name === spec.name)
   if (!decl) return rawTools
-  const mapped = new Set(Object.values(spec.actions).map(entry => entry.tool))
-  // 新增独立工具尚未登记 action 时仍然可用。
-  const independent = rawTools.filter(tool => !mapped.has(tool.name))
   return [{
     ...decl,
     handler: async (args, context) => {
@@ -157,5 +151,5 @@ export function compactModuleTools(modId: HumanlikeModuleName, rawTools: ToolDef
       }
       return res
     },
-  }, ...independent]
+  }]
 }

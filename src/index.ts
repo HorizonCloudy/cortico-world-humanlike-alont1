@@ -7,6 +7,8 @@ export {
   type HumanlikeConfigSection,
 } from './config.ts'
 export { HumanlikeWorld, type HumanlikeWorldOptions } from './world.ts'
+export { MemoryWorld, MEMORY_TOOL_DECL, type MemoryWorldOptions } from './modules/memory/world.ts'
+export { MEMORY_CONFIG_GROUP, MEMORY_DEFAULTS, type MemoryConfigSection } from './modules/memory/config.ts'
 export { FeelingModule, feelingToolDecls } from './modules/feeling/world.ts'
 export {
   FEELING_MODULE_DEFAULTS,
