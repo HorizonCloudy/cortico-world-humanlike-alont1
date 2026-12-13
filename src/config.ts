@@ -1,4 +1,9 @@
-/** worlds.humanlike 配置。预设选模块，rpBoost 控制内置语感参考。 */
+/**
+ * 人味 World 的配置段：worlds.humanlike。
+ *
+ * v0.3.0：支持 7 个子模块独立开关（未启用的模块不启动定时器、不注册工具、不占前缀），
+ * 并提供面向弱 RP / 轻快模型（如 DeepSeek 4.1 Flash）的人设中立表达强化开关 `rpBoost`。
+ */
 import type { ConfigGroup, ConfigProperty } from 'cortico/core/types.ts'
 import { AFFINITY_CONFIG_GROUP, AFFINITY_DEFAULTS, type AffinityConfigSection } from './modules/affinity/config.ts'
 import { LEARN_CONFIG_GROUP, LEARN_DEFAULTS, type LearnConfigSection } from './modules/learn/config.ts'
@@ -9,9 +14,41 @@ import { MIND_CONFIG_GROUP, MIND_DEFAULTS, type MindConfigSection } from './modu
 import { REAL_CONFIG_GROUP, REAL_DEFAULTS, type RealConfigSection } from './modules/real/config.ts'
 import { FEELING_MODULE_CONFIG_GROUP, FEELING_MODULE_DEFAULTS, type FeelingModuleConfig } from './modules/feeling/config.ts'
 import { VOICE_CONFIG_GROUP, VOICE_DEFAULTS, type VoiceConfigSection } from './modules/voice/config.ts'
+import { CORPUS_CONFIG_GROUP, CORPUS_DEFAULTS, type CorpusConfigSection } from './modules/corpus/config.ts'
 
-import { PRESETS, MODULE_NAMES, HUMANLIKE_MODULES_DEFAULTS, selectedModules, guided, type HumanlikePreset, type HumanlikeModulesConfig } from './scenes.ts'
-export { MODULE_NAMES, HUMANLIKE_MODULES_DEFAULTS, type HumanlikeModuleName, type HumanlikeModulesConfig, type HumanlikePreset } from './scenes.ts'
+export const MODULE_NAMES = ['affinity', 'learn', 'life', 'clock', 'together', 'mind', 'real', 'pulse', 'voice', 'feeling', 'corpus'] as const
+export type HumanlikeModuleName = (typeof MODULE_NAMES)[number]
+
+/** 开箱场景预设：custom=按下方独立开关；companion=私聊养崽/对象；group=水群乐子人；strong_model=强模型精简版。 */
+export type HumanlikePreset = 'custom' | 'companion' | 'group' | 'strong_model'
+
+export interface HumanlikeModulesConfig {
+  affinity: boolean
+  learn: boolean
+  life: boolean
+  clock: boolean
+  together: boolean
+  mind: boolean
+  real: boolean
+  pulse: boolean
+  voice: boolean
+  feeling: boolean
+  corpus: boolean
+}
+
+export const HUMANLIKE_MODULES_DEFAULTS: HumanlikeModulesConfig = {
+  affinity: true,
+  learn: false,
+  life: true,
+  clock: false,
+  together: true,
+  mind: true,
+  real: false,
+  pulse: true,
+  voice: false,
+  feeling: false,
+  corpus: false,
+}
 
 export interface HumanlikeConfigSection {
   enabled: boolean
@@ -19,13 +56,13 @@ export interface HumanlikeConfigSection {
   preset?: HumanlikePreset
   /** 仅从旧版人味升级时，由操作者显式选择复制根目录旧文件。 */
   migrateLegacyData: boolean
-  /** 内置语感参考。 */
+  /** 面向弱 RP / 轻快模型（如 ds4.1flash）的人设中立人味强化段，去除客服腔与日志体。 */
   rpBoost: boolean
   /** 精简工具模式：把同类脉冲工具合并为 action 家族工具，减少工具表体积。 */
   compactTools: boolean
   /** 老用户可选补充提示词（也可以在「人味养成台」WebUI 里可视化编辑并切换追加/替代模式）。 */
   customPrompt?: string
-  /** 各子模块的独立开关；关闭的模块不启定时器、不暴露工具、不占前缀。 */
+  /** 七个子模块的独立开关；关闭的模块不启定时器、不暴露工具、不占前缀。 */
   modules: HumanlikeModulesConfig
 
   /** 情绪与交情（好感账、情绪块）。 */
@@ -46,6 +83,8 @@ export interface HumanlikeConfigSection {
   feeling: FeelingModuleConfig
   /** 口风参照与自动学话（与 modules.voice 开关是两层：这个开关只决定 voice 子模块是否加载）。 */
   voice: VoiceConfigSection
+  /** 语料与提示词导入（本地/在线/FFA 工坊）。 */
+  corpus: CorpusConfigSection
 }
 
 export const HUMANLIKE_DEFAULTS: HumanlikeConfigSection = {
@@ -65,17 +104,48 @@ export const HUMANLIKE_DEFAULTS: HumanlikeConfigSection = {
   real: { ...REAL_DEFAULTS },
   feeling: { ...FEELING_MODULE_DEFAULTS },
   voice: { ...VOICE_DEFAULTS, learn: { ...VOICE_DEFAULTS.learn } },
+  corpus: {
+    ...CORPUS_DEFAULTS,
+    import: { ...CORPUS_DEFAULTS.import },
+    chunk: { ...CORPUS_DEFAULTS.chunk },
+    retrieval: { ...CORPUS_DEFAULTS.retrieval },
+    style: { ...CORPUS_DEFAULTS.style },
+    mine: { ...CORPUS_DEFAULTS.mine },
+    prompt: { ...CORPUS_DEFAULTS.prompt },
+    privacy: { ...CORPUS_DEFAULTS.privacy },
+    ffa: { ...CORPUS_DEFAULTS.ffa },
+  },
 }
 
 /** 规范化子模块开关：优先套用非 custom 的场景预设，否则按 modules.* 或默认值。 */
 export function resolveEnabledModules(cfg: Partial<HumanlikeConfigSection> | undefined): HumanlikeModulesConfig {
-  return selectedModules(cfg?.preset ?? 'custom', cfg?.modules)
+  // companion 与 strong_model 的模块开关逐字相同（差别只在 rpBoost，由 resolveRpBoost 单独处理）。
+  if (cfg?.preset === 'companion' || cfg?.preset === 'strong_model') {
+    return { affinity: true, learn: false, life: true, clock: false, together: true, mind: true, real: false, pulse: true, voice: false, feeling: false, corpus: false }
+  }
+  if (cfg?.preset === 'group') {
+    return { affinity: true, learn: true, life: true, clock: false, together: false, mind: false, real: false, pulse: true, voice: false, feeling: false, corpus: false }
+  }
+  const raw = cfg?.modules
+  return {
+    affinity: typeof raw?.affinity === 'boolean' ? raw.affinity : HUMANLIKE_MODULES_DEFAULTS.affinity,
+    learn: typeof raw?.learn === 'boolean' ? raw.learn : HUMANLIKE_MODULES_DEFAULTS.learn,
+    life: typeof raw?.life === 'boolean' ? raw.life : HUMANLIKE_MODULES_DEFAULTS.life,
+    clock: typeof raw?.clock === 'boolean' ? raw.clock : HUMANLIKE_MODULES_DEFAULTS.clock,
+    together: typeof raw?.together === 'boolean' ? raw.together : HUMANLIKE_MODULES_DEFAULTS.together,
+    mind: typeof raw?.mind === 'boolean' ? raw.mind : HUMANLIKE_MODULES_DEFAULTS.mind,
+    real: typeof raw?.real === 'boolean' ? raw.real : HUMANLIKE_MODULES_DEFAULTS.real,
+    pulse: typeof raw?.pulse === 'boolean' ? raw.pulse : HUMANLIKE_MODULES_DEFAULTS.pulse,
+    voice: typeof raw?.voice === 'boolean' ? raw.voice : HUMANLIKE_MODULES_DEFAULTS.voice,
+    feeling: typeof raw?.feeling === 'boolean' ? raw.feeling : HUMANLIKE_MODULES_DEFAULTS.feeling,
+    corpus: typeof raw?.corpus === 'boolean' ? raw.corpus : HUMANLIKE_MODULES_DEFAULTS.corpus,
+  }
 }
 
 /** 根据 preset 解析是否启用 rpBoost（strong_model 预设默认关闭，避免与强模型详细人设重复）。 */
 export function resolveRpBoost(cfg: Partial<HumanlikeConfigSection> | undefined): boolean {
   if (cfg?.preset === 'strong_model') return false
-  if (guided(cfg?.preset) || cfg?.preset === 'companion' || cfg?.preset === 'group') return true
+  if (cfg?.preset === 'companion' || cfg?.preset === 'group') return true
   return cfg?.rpBoost !== false
 }
 
@@ -108,28 +178,28 @@ const HUMANLIKE_ROOT_GROUP: ConfigGroup = {
     properties: {
       'worlds.humanlike.preset': {
         type: 'string',
-        enum: [...PRESETS],
+        enum: ['custom', 'companion', 'group', 'strong_model'],
         title: '开箱场景预设',
         'x-hot': false,
-        description: 'light_chat 轻量闲聊，roleplay 角色扮演，daily 日常陪伴，autonomous 自主生活（可能主动唤醒）。custom 使用自己的模块开关。原有 companion、group、strong_model 保留。养成台可预览开销，保存后重新挂载并重载前缀。',
+        description: '新手一键选择：custom=按下方独立开关；companion=私聊养崽/对象（开启情绪陪伴与 rpBoost）；group=水群乐子人（开交情/学梗/作息/心境）；strong_model=强模型精简版（Gemini/Claude 等，自动关 rpBoost）。修改后需重启人味 World。',
       },
       'worlds.humanlike.rpBoost': {
         type: 'boolean',
-        title: '聊天语感参考',
-        'x-hot': false,
-        description: '在 custom 预设中可开启。用几句话区分闲聊接梗、陪伴和认真提问，具体口吻交给角色。更改后请重启人味 World。',
+        title: '弱 RP 模型人味强化（去客服腔 / 情绪价值双轨）',
+        'x-hot': true,
+        description: '默认开启。用人设中立的简短正反对照帮轻快/弱 RP 模型（如 DeepSeek 4.1 Flash）戒掉客服腔和日志体，并区分群聊短句与私聊情绪陪伴，绝不塞入特定角色口癖或动作。重载前缀后生效。',
       },
       'worlds.humanlike.compactTools': {
         type: 'boolean',
-        title: '精简工具模式',
+        title: '精简工具模式（合并子模块家族工具）',
         'x-hot': false,
-        description: '默认把同类工具合并到一个入口，用 action 选择操作。关闭后使用独立工具名。更改后请重启人味 World。',
+        description: '默认开启。将交情/作息/一起/惦记/学梗/心境各自的多工具合并为单一多动作入口，显著减少工具表体积与模型工具幻觉；关闭则展开为独立工具名。修改后需重启人味 World。',
       },
       'worlds.humanlike.customPrompt': {
         type: 'string',
-        title: '自定义补充提示词',
-        'x-hot': false,
-        description: '养成台中保存的提示词优先，留空时使用这里的文字。更改此配置后请重启人味 World。',
+        title: '老用户自定义补充提示词（可选）',
+        'x-hot': true,
+        description: '如果你已经养了一段时间、有自己的记忆与聊天规则，可以在这里填补充约束，或直接打开「人味养成台」可视化面板管理自定义提示词与自定义模块。',
       },
       'worlds.humanlike.modules.affinity': {
         type: 'boolean',
@@ -159,13 +229,13 @@ const HUMANLIKE_ROOT_GROUP: ConfigGroup = {
         type: 'boolean',
         title: '启用：心境余韵与内心碎碎念（pulse）',
         'x-hot': false,
-        description: '心情随时间回落。短期碎碎念会进入模型上下文，24 小时后淡忘。默认开启。',
+        description: '情绪按时间自然衰减（避免秒切失忆）+ 仅自己可见的短期内心小纸条（24h 自动淡忘）。默认开启，零定时器，对弱 RP 模型友好。',
       },
       'worlds.humanlike.modules.learn': {
         type: 'boolean',
         title: '启用：联网学梗（learn）',
         'x-hot': false,
-        description: '查词时将查询词发往 B 站、贴吧和萌娘百科。自定义默认关闭，旧版群聊预设会启用。',
+        description: '查网络词/游戏梗并记用法。默认关闭（避免与人册/MemoryStudio/联网工具重叠），需要时开启。',
       },
       'worlds.humanlike.modules.clock': {
         type: 'boolean',
@@ -183,13 +253,19 @@ const HUMANLIKE_ROOT_GROUP: ConfigGroup = {
         type: 'boolean',
         title: '启用：口风参照（voice）',
         'x-hot': false,
-        description: '口风卡与自动学话默认关闭。开启自动学话后，默认会在本地保存待审原话。将 voice.learn.bufferCap 设为 0 可只统计。',
+        description: '从真实聊天片段里提炼句长、短句占比、标点习惯与口语虚词，生成「口风卡」并在回复贴近参考原句时提醒用自己的话改写。默认关闭，需要时开启。',
       },
       'worlds.humanlike.modules.feeling': {
         type: 'boolean',
         title: '启用：内在情绪（feeling）',
         'x-hot': false,
         description: '她自己的八轴情绪，按半衰期自己涨落，带反刍与心情好加速；只影响说话调子，不给任何人打分。默认关闭；开启后与 pulse、affinity 的提示词按「心情提示词怎么排」自动仲裁。',
+      },
+      'worlds.humanlike.modules.corpus': {
+        type: 'boolean',
+        title: '启用：语料与提示词导入（corpus）',
+        'x-hot': false,
+        description: '导入聊天记录、文档、角色卡、世界书与提示词；本地切块与关键词检索，按需注入前缀。默认关闭。',
       },
       'worlds.humanlike.migrateLegacyData': {
         type: 'boolean',
@@ -228,7 +304,7 @@ function rebaseGroup(group: ConfigGroup, module: string): ConfigGroup {
   }
 }
 
-/** 控制台按声明顺序渲染：总闸与子模块开关在前，随后是各模块细项。 */
+/** 控制台按声明顺序渲染：总闸与子模块开关在前，随后是七个模块细项。 */
 export const HUMANLIKE_CONFIG_GROUPS: readonly ConfigGroup[] = [
   HUMANLIKE_ROOT_GROUP,
   rebaseGroup(AFFINITY_CONFIG_GROUP, 'affinity'),
@@ -240,4 +316,5 @@ export const HUMANLIKE_CONFIG_GROUPS: readonly ConfigGroup[] = [
   rebaseGroup(CLOCK_CONFIG_GROUP, 'clock'),
   rebaseGroup(REAL_CONFIG_GROUP, 'real'),
   rebaseGroup(VOICE_CONFIG_GROUP, 'voice'),
+  rebaseGroup(CORPUS_CONFIG_GROUP, 'corpus'),
 ]

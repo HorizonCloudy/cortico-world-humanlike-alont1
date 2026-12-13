@@ -1,7 +1,5 @@
-import { guided, isPreset, PRESET_TITLE, type Footprint } from '../scenes.ts'
-import { SceneEditor } from './scenes.ts'
-import { mountSelectDropdowns, a11yPass, el, ensureStyles, GATE_REASON_TEXT, gateTimeText, skeletonCard } from './ui-helpers.ts'
-import { renderGroupRolesCard, renderInsightsCards, type InsightsOverviewSlice } from './insights-card.ts'
+import { a11yPass, el, ensureStyles, GATE_REASON_TEXT, gateTimeText, mountSelectDropdowns, skeletonCard } from './ui-helpers.ts'
+import { renderGroupRolesCard, renderInsightsCards } from './insights-card.ts'
 // 人味扩展可视化养成台（浏览器端 ESM bundle，由 esbuild 打包至 dist/console.js）。
 // 自包含类型与轻量样式，完全适配 Cortico 宿主控制台明暗主题。
 
@@ -25,7 +23,6 @@ interface ConsolePanelContext {
   root: HTMLElement
   signal: AbortSignal
   invoke<T = unknown>(method: string, args?: unknown[]): Promise<T>
-  setConfig?(groupId: string, values: Record<string, string | boolean>): Promise<string>
   own<T>(d: T): T
   ui: ConsoleUi
 }
@@ -39,15 +36,16 @@ interface CustomModule {
   updatedAt: string
 }
 
-interface OverviewData extends InsightsOverviewSlice {
-  sceneConsole?: boolean
+interface OverviewData {
   preset: string
-  supportsStyleCue?: boolean
   rpBoostBuiltin: boolean
   compactTools: boolean
   lifeProfile: string
   lifeSummary: string
   enabledModules: Array<{ id: string; label: string }>
+  aiClicheHits?: number
+  recentClicheHits?: Array<{ at: string; kind: string; excerpt: string }>
+  agency?: { preferences?: string[]; footprints?: Array<{ kind: string; summary: string; at: number }> }
   affinity: null | {
     favoredId: string | null
     people: Array<{
@@ -102,21 +100,53 @@ interface OverviewData extends InsightsOverviewSlice {
     bridge: FeelingBridgeView
   }
   voice?: null | {
-    statsOnly?: boolean
     learnEnabled: boolean
+    minMessages: number
     cursor: number
     lastError: string
     received: Record<string, number>
     skipped: Record<string, number>
-    scenes: Array<{ scene: string; samples: number; learnedLine: string; candidateCount: number }>
+    scenes: Array<{ scene: string; samples: number; learnedLine: string; candidateCount: number; weightedCount: number }>
     candidates: Array<{ scene: string; id: string; text: string; source: string; at: number }>
   }
+  corpus?: null | CorpusView
   custom: {
     rpBoostMode: 'append' | 'replace' | 'off'
-    repeatStyle?: boolean
     customPrompt: string
     modules: CustomModule[]
   }
+}
+
+interface CorpusView {
+  sources: number
+  docs: number
+  chars: number
+  prompts: number
+  lorebook: number
+  terms: number
+  approvedTerms: number
+  styleLine: string
+  recentDocs: Array<{ id: string; title: string; chars: number; at: number; tags: string[] }>
+  promptList: Array<{ id: string; title: string; kind: string; enabled: boolean; scope: string; vars: string[] }>
+  topTerms: Array<{ term: string; count: number; status: string; meaning: string }>
+}
+
+interface CorpusSearchRow {
+  id: string
+  title: string
+  text: string
+  score: number
+}
+
+interface FfaRow {
+  item: string
+  version: string
+  title: string
+  format: string
+  bytes: number
+  sha256: string
+  visibility: string
+  publishedAt: number
 }
 
 interface PreviewData {
@@ -158,14 +188,12 @@ interface FeelingBridgeView {
 }
 
 function mountStudio(ctx: ConsolePanelContext): void {
-  const signal = ctx.signal ?? new AbortController().signal
-  if (signal.aborted) return
   ensureStyles()
-  mountSelectDropdowns(ctx.root,signal)
+  mountSelectDropdowns(ctx.root, ctx.signal)
   const sheet = ctx.ui.sheet({
     title: '人味养成台',
     en: 'Humanlike Studio',
-    desc: '先挑一种聊天方式，再慢慢调口风、关系和日常。',
+    desc: '傻瓜式可视化管理：查看精力/心境、编辑关系称呼与重要日子、编写老用户专属提示词与自定义模块（保存后点右上角「重载前缀」立即生效，不碰你原有的 CONSTITUTION 与记忆）。',
   })
   ctx.root.innerHTML = ''
   ctx.root.appendChild(sheet.el)
@@ -186,18 +214,8 @@ function mountStudio(ctx: ConsolePanelContext): void {
   let lastClick: HTMLElement | null = null
   document.addEventListener('click', (ev) => { lastClick = ev.target as HTMLElement }, true)
 
-  type TabId = 'scenes' | 'status' | 'relations' | 'custom' | 'preview' | 'recovery'
-  let activeTab: TabId = 'scenes'
-  let editor: SceneEditor | undefined
-  let footprintError = false
-  let request = 0
-  signal.addEventListener('abort', () => {
-    request++
-    editor=undefined
-    state=null
-    previewCache=null
-    ctx.root.replaceChildren()
-  }, {once:true})
+  type TabId = 'status' | 'relations' | 'custom' | 'corpus' | 'preview' | 'recovery'
+  let activeTab: TabId = 'status'
   let state: OverviewData | null = null
   let loading = true
   let loadError: string | null = null
@@ -207,30 +225,35 @@ function mountStudio(ctx: ConsolePanelContext): void {
   let previewCache: (PreviewData & { at: number }) | null = null
   const PREVIEW_TTL_MS = 60_000
 
-  const MODULE_TEMPLATES: ReadonlyArray<{ title: string; scope: 'all' | 'private' | 'group'; content: string }> = [
+  const MODULE_TEMPLATES: ReadonlyArray<{ label: string; title: string; scope: 'all' | 'private' | 'group'; content: string }> = [
     {
-      title: '少点鱼八股',
+      label: '严禁鱼八股补丁',
+      title: '严禁鱼八股与判词腔',
       scope: 'all',
-      content: '闲聊时，挑你真正在意的细节，照自己的脾气接话。少复述对方的话，省掉记账式的表态、整齐的排比和收尾的总结。真有好奇的再问。',
+      content: '日常聊天绝不用「记下了」「这条我认」「这页翻过去了」「这格那格」「现读」「对账」等账本或跑团黑话，不写两行总结升华体，直接说正常人话。',
     },
     {
-      title: '水群短脆防刷屏',
+      label: '水群短脆防刷屏',
+      title: '水群短脆分寸',
       scope: 'group',
-      content: '群里消息多，挑最想接的那句就好。聊得起劲可以多说两句，大家换了话题就随他们去。',
+      content: '一批群消息只挑最顺口的一处接 6~18 字短句，最多 1 个逗号；绝不跟其他 Bot 来回互聊超过 1 轮，无人接话或被嫌吵立刻安静看戏。',
     },
     {
-      title: '温柔陪伴口吻',
+      label: '温柔陪伴口吻',
+      title: '私聊温柔陪伴',
       scope: 'private',
       content: '对方累了、丧了或生病时，软和安静地站他这边接住就好，不查岗追问、不讲大道理，偶尔顺嘴念叨吃饭睡觉但绝不用催促说教的硬口气。',
     },
     {
-      title: '傲娇护短崽',
+      label: '傲娇护短崽',
+      title: '傲娇护短风格',
       scope: 'all',
       content: '嘴硬心软、反应快，不写括号动作也不装乖；私聊可以带点小别扭和黏人，群里遇挑衅直接轻怼回去，不陪笑也不讲大道理。',
     },
   ]
 
-  function notify(msg: string, isErr = false): void {
+  function notify(rawMsg: string | undefined, isErr = false): void {
+    const msg = rawMsg?.trim() || (isErr ? '操作失败（没有返回错误信息）' : '操作已完成')
     toast.textContent = ''
     toast.setAttribute('role', isErr ? 'alert' : 'status')
     toast.className = `hl-toast show${isErr ? ' err' : ''}`
@@ -246,33 +269,15 @@ function mountStudio(ctx: ConsolePanelContext): void {
   }
 
   async function refresh(): Promise<void> {
-    const attempt=++request
-    if(signal.aborted)return
-    // 保存或手动刷新后，下一次打开预览要读取最新前缀。
-    previewCache = null
     try {
-      const snapshot = await ctx.invoke<OverviewData>('overview')
-      if(signal.aborted||attempt!==request)return
-      state=snapshot
+      state = await ctx.invoke<OverviewData>('overview')
       loadError = null
-      if (snapshot.sceneConsole) {
-        try {
-          const bill=await ctx.invoke<Footprint>('footprint')
-          if(signal.aborted||attempt!==request)return
-          if(editor)editor.update(bill)
-          else editor=new SceneEditor(bill,signal,ctx.setConfig ? (values)=>ctx.setConfig!('world:humanlike',values):undefined)
-          footprintError=false
-        }catch{
-          if(signal.aborted||attempt!==request)return
-          footprintError=true
-        }
-      } else if(activeTab==='scenes')activeTab='status'
     } catch (err) {
-      if(signal.aborted||attempt!==request)return
       loadError = String(err)
       notify(`加载失败：${loadError}`, true)
     } finally {
-      if(!signal.aborted&&attempt===request){loading = false;render()}
+      loading = false
+      render()
     }
   }
 
@@ -346,10 +351,10 @@ function mountStudio(ctx: ConsolePanelContext): void {
   }
 
   const tabs: Array<{ id: TabId; label: string }> = [
-    { id: 'scenes', label: '场景与开销' },
     { id: 'status', label: '状态与快捷' },
     { id: 'relations', label: '关系 / 日子 / 群氛围' },
     { id: 'custom', label: '自定义提示词 & 模块' },
+    { id: 'corpus', label: '语料与提示词' },
     { id: 'preview', label: '实时前缀预览' },
     { id: 'recovery', label: '故障备份 · 救回' },
   ]
@@ -492,8 +497,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
 
   function renderTabs(): void {
     tabbar.textContent = ''
-    const visible=state&&!state.sceneConsole?tabs.slice(1):tabs
-    visible.forEach((t, index) => {
+    tabs.forEach((t, index) => {
       const b = el('button', `hl-tab${activeTab === t.id ? ' active' : ''}`, t.label)
       b.type = 'button'
       b.id = `hl-tab-${t.id}`
@@ -508,12 +512,12 @@ function mountStudio(ctx: ConsolePanelContext): void {
       b.onkeydown = (ev) => {
         const map: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 }
         let next = -1
-        if (ev.key in map) next = (index + map[ev.key] + visible.length) % visible.length
+        if (ev.key in map) next = (index + map[ev.key] + tabs.length) % tabs.length
         else if (ev.key === 'Home') next = 0
-        else if (ev.key === 'End') next = visible.length - 1
+        else if (ev.key === 'End') next = tabs.length - 1
         if (next < 0) return
         ev.preventDefault()
-        activeTab = visible[next].id
+        activeTab = tabs[next].id
         render()
         tabbar.querySelector<HTMLButtonElement>(`#hl-tab-${activeTab}`)?.focus()
       }
@@ -540,7 +544,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
 
     const c1 = el('div', 'hl-card')
     c1.append(el('h4', '', '当前运行配置'))
-    c1.append(el('div', '', `场景预设：${isPreset(state.preset)?PRESET_TITLE[state.preset]:state.preset} · 作息包：${state.lifeProfile}`))
+    c1.append(el('div', '', `场景预设：${state.preset} · 作息包：${state.lifeProfile}`))
     c1.append(el('div', 'hl-muted', `内置 rpBoost：${state.rpBoostBuiltin ? '开启' : '关闭'} · 兼容模式：${state.custom.rpBoostMode}`))
     c1.append(el('div', 'hl-muted', `工具面：${state.compactTools ? '紧凑合并（省 token）' : '独立展开'}`))
     if (state.lifeSummary) {
@@ -792,8 +796,6 @@ function mountStudio(ctx: ConsolePanelContext): void {
       box.appendChild(quick)
     }
 
-    box.append(...renderInsightsCards(state, act, confirmAction))
-
     if (state.voice) {
       const v = state.voice
       const vCard = el('div', 'hl-card')
@@ -807,8 +809,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
       const syncBtn = el('button', 'hl-btn primary', '立即同步')
       syncBtn.type = 'button'
       syncBtn.onclick = () => { void act('voiceAction', { action: 'syncNow' }) }
-      if(guided(state.preset))vBtns.append(el('span','hl-muted','使用已收录的口风。要自动学话，请改用自定义场景。'))
-      else vBtns.append(toggleBtn, syncBtn)
+      vBtns.append(toggleBtn, syncBtn)
       vHead.appendChild(vBtns)
       vCard.appendChild(vHead)
 
@@ -818,13 +819,15 @@ function mountStudio(ctx: ConsolePanelContext): void {
         : '暂无来源统计'
       const syncMeta = v.cursor > 0 ? `已追至事件游标 #${v.cursor}` : '尚未同步事件'
       vCard.appendChild(el('div', 'hl-muted', `${srcLine} · ${syncMeta}${v.lastError ? ` · 异常：${v.lastError}` : ''}`))
+      vCard.appendChild(el('div', 'hl-muted', `自动归纳门槛：${v.minMessages} 条加权真人消息（在 World 设置 →「口风参照 · 自动学话」→「学话卡起步门槛」调整，重启 World 生效）`))
 
       if (v.scenes.length) {
         const sList = el('div', 'hl-list')
         for (const s of v.scenes) {
           const row = el('div', 'hl-item')
           const title = el('strong', '', `${s.scene}（${s.samples} 句示例 / ${s.candidateCount} 条待审）`)
-          const desc = el('div', 'hl-muted', s.learnedLine || '尚未攒够自动归纳门槛')
+          const desc = el('div', 'hl-muted', s.learnedLine
+            || `尚未攒够自动归纳门槛：已攒 ${s.weightedCount} / ${v.minMessages} 条（加权）`)
           row.append(title, desc)
           sList.appendChild(row)
         }
@@ -833,10 +836,8 @@ function mountStudio(ctx: ConsolePanelContext): void {
         vCard.appendChild(el('div', 'hl-muted', '暂无口风场合记录。'))
       }
 
-      if (v.statsOnly) {
-        vCard.appendChild(el('div', 'hl-muted', '仅统计模式已开启。新消息不留待审原话，已收录的例句仍保留。'))
-      } else vCard.appendChild(el('div', 'hl-count', `待审核学话候选（${v.candidates.length} 条）`))
-      if (!v.statsOnly && v.candidates.length) {
+      vCard.appendChild(el('div', 'hl-count', `待审核学话候选（${v.candidates.length} 条）`))
+      if (v.candidates.length) {
         const cList = el('div', 'hl-list')
         for (const c of v.candidates) {
           const row = el('div', 'hl-item')
@@ -853,7 +854,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
           cList.appendChild(row)
         }
         vCard.appendChild(cList)
-      } else if (!v.statsOnly) {
+      } else {
         vCard.appendChild(el('div', 'hl-muted', '暂无待审核学话候选。'))
       }
       box.appendChild(vCard)
@@ -907,6 +908,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
     bkCard.append(bkRow)
     box.appendChild(bkCard)
 
+    for (const c of renderInsightsCards(state, act)) box.append(c)
     return box
   }
 
@@ -917,18 +919,17 @@ function mountStudio(ctx: ConsolePanelContext): void {
     // 1. 人物关系档案编辑
     const pCard = el('div', 'hl-card')
     const personTitle = el('h4', '', '新增人物')
-    pCard.append(personTitle, el('div', 'hl-muted',
-      'QQ群聊请填发言人的 QQ 号。已建档的人发来消息时自动核对，点「同步聊天」可立即核对。首次从今天算起，重复同步不加分。'))
+    pCard.append(personTitle)
     let personMode: 'add' | 'edit' = 'add'
     let editPersonId = ''
     const accIn = el('input', 'hl-input')
-    accIn.placeholder = '个人 QQ 号或其他平台账号'
+    accIn.placeholder = '账号标识（QQ号 / Discord ID / @telegram / wxid_ / console）'
     const callIn = el('input', 'hl-input')
-    callIn.placeholder = '平时怎么称呼（留空清除）'
+    callIn.placeholder = '平时怎么称呼他（如：老哥、宝宝；留空清除）'
     const tagsIn = el('input', 'hl-input')
-    tagsIn.placeholder = '印象标签，用逗号分隔'
+    tagsIn.placeholder = '印象标签，逗号分隔（如：熬夜写代码, 打瓦搭子）'
     const avoidIn = el('input', 'hl-input')
-    avoidIn.placeholder = '别提的事（留空清除）'
+    avoidIn.placeholder = '雷点/别提的事（如：讨厌香菜；留空清除）'
     const saveP = el('button', 'hl-btn primary', '新增此人')
     saveP.type = 'button'
     const cancelP = el('button', 'hl-btn', '取消编辑')
@@ -993,6 +994,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
       const account = personMode === 'edit' ? editPersonId : accIn.value
       if (!account) { notify('请先填账号', true); return }
       await act('updatePersonProfile', { account, callAs: callIn.value, tagsText: tagsIn.value, avoid: avoidIn.value })
+      resetPersonForm()
     }
     cancelP.onclick = resetPersonForm
     deleteP.onclick = () => {
@@ -1007,7 +1009,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
     pCard.append(pForm, pActions, emotionsBox)
 
     const searchIn = el('input', 'hl-input')
-    searchIn.placeholder = '搜索账号、称呼、标签或雷点'
+    searchIn.placeholder = `搜索人物（按账号 / 称呼 / 标签 / 雷点过滤，当前共 ${(state.affinity?.people ?? []).length} 人）…`
     searchIn.value = peopleQuery
     const pList = el('div', 'hl-list')
     const pCount = el('div', 'hl-count')
@@ -1024,7 +1026,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
       for (const p of shown) {
         const item = el('div', 'hl-item')
         const left = el('div')
-        left.append(el('div', '', `${p.isFavored ? '★ ' : ''}${p.id} · ${p.score}分（${p.tier}） · ${p.msgs} 句${p.callAs ? ` · 称呼「${p.callAs}」` : ''}${p.gap ? ` · ${p.gap}` : ''}`))
+        left.append(el('div', '', `${p.isFavored ? '★ ' : ''}${p.id} · ${p.score}分（${p.tier}）${p.callAs ? ` · 称呼「${p.callAs}」` : ''}${p.gap ? ` · ${p.gap}` : ''}`))
         const meta = [p.tags.length ? `标签：${p.tags.join('、')}` : '', p.avoid ? `雷点：${p.avoid}` : ''].filter(Boolean).join(' ｜ ')
         if (meta) left.append(el('div', 'hl-muted', meta))
         const emotions = p.emotions ?? []
@@ -1032,30 +1034,6 @@ function mountStudio(ctx: ConsolePanelContext): void {
           ? `情绪：${emotions.map((emo) => `${emo.kind === 'happy' ? '开心' : '不快'} ${Math.round(emo.intensity * 100)}%`).join('、')}`
           : '情绪：平稳'))
         const acts = el('div', 'hl-row')
-        const syncBtn = el('button', 'hl-btn', '同步聊天')
-        syncBtn.type = 'button'
-        syncBtn.setAttribute('aria-label', `同步 ${p.id} 的聊天句数和好感`)
-        syncBtn.title = '按该账号核对新消息，首次从今天开始。只给当天新计入的互动加分。'
-        syncBtn.onclick = async () => {
-          const before = state
-          syncBtn.disabled = true
-          syncBtn.textContent = '同步中…'
-          try {
-            const r = await ctx.invoke<{ message: string; affinity: OverviewData['affinity'] }>(
-              'syncPersonMessages', [{ account: p.id }])
-            if (signal.aborted || state !== before || !state) return
-            state.affinity = r.affinity
-            previewCache = null
-            renderPeopleList()
-            notify(r.message)
-          } catch (error) {
-            if (!signal.aborted) notify(`同步失败：${String(error)}`, true)
-          } finally {
-            syncBtn.disabled = false
-            syncBtn.textContent = '同步聊天'
-          }
-        }
-        acts.append(syncBtn)
         if (!p.isFavored) {
           const plus = el('button', 'hl-btn', '+1')
           plus.type = 'button'
@@ -1069,7 +1047,8 @@ function mountStudio(ctx: ConsolePanelContext): void {
           scoreIn.type = 'number'
           scoreIn.value = String(p.score)
           scoreIn.setAttribute('aria-label', `${p.id} 的分数`)
-          acts.classList.add('hl-person-actions')
+          scoreIn.style.width = '64px'
+          scoreIn.style.flex = '0 0 64px'
           const setBtn = el('button', 'hl-btn', '设分')
           setBtn.type = 'button'
           setBtn.onclick = () => { void act('setPersonScore', { account: p.id, score: Number(scoreIn.value) }) }
@@ -1115,8 +1094,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
     searchIn.oninput = () => { peopleQuery = searchIn.value; peopleLimit = 30; renderPeopleList() }
     renderPeopleList()
     pCard.append(searchIn, pCount, pList, pMore)
-    if (state.affinity) box.appendChild(pCard)
-    else box.append(el('div', 'hl-card', '当前场景没开交情。到「场景与开销」选择日常陪伴、自主生活，或在自定义场景勾选「关系与称呼」，就能记录群友和私聊的好感。'))
+    box.appendChild(pCard)
 
     // 2. 重要日子本
     const mCard = el('div', 'hl-card')
@@ -1158,7 +1136,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
     }
     if (!mList.children.length) mList.append(el('div', 'hl-muted', '还没有记下重要日子。'))
     mCard.append(mList)
-    if (state.pulse) box.appendChild(mCard)
+    box.appendChild(mCard)
 
     // 3. 群聊氛围卡
     const gCard = el('div', 'hl-card')
@@ -1242,8 +1220,9 @@ function mountStudio(ctx: ConsolePanelContext): void {
       row.append(rowActs)
       gCard.appendChild(row)
     }
+    box.appendChild(gCard)
+
     if (state.affinity) {
-      box.appendChild(gCard)
       const roleGroups = state.affinity.groups.map((g) => ({ groupId: g.id, vibe: g.vibe, roles: g.roles }))
       box.append(renderGroupRolesCard(roleGroups, act))
     }
@@ -1256,14 +1235,13 @@ function mountStudio(ctx: ConsolePanelContext): void {
 
     // 老用户自定义提示词卡片
     const pCard = el('div', 'hl-card')
-    pCard.append(el('h4', '', '聊天语感与自定义提示词'))
-    pCard.append(el('div', 'hl-muted', '这里不改写原有人设和记忆。留空时读取配置中的补充提示词，替代模式没有自定义内容时沿用预设。'))
+    pCard.append(el('h4', '', '老用户自定义提示词（不改写原有 CONSTITUTION / 记忆）'))
+    pCard.append(el('div', 'hl-muted', '适合已经养了一段时间、有自己聊天规则的用户：可选择保留内置 rpBoost 并追加，或完全用你的自定义提示词替代。'))
     const modeSel = el('select', 'hl-select')
-    modeSel.setAttribute('aria-label', '内置语感与自定义提示词的组合方式')
     for (const [val, txt] of [
-      ['append', '保留内置语感，追加自定义提示词'],
-      ['replace', '用自定义提示词替代内置语感'],
-      ['off', '关闭内置语感，保留自定义规则'],
+      ['append', '追加模式：保留内置 rpBoost，并在下方追加我的自定义提示词'],
+      ['replace', '替代模式：完全用我的自定义提示词替代内置 rpBoost'],
+      ['off', '纯净模式：关闭内置 rpBoost，仅注入我的自定义提示词与自定义模块'],
     ] as const) {
       const opt = el('option', '', txt)
       opt.value = val
@@ -1274,22 +1252,11 @@ function mountStudio(ctx: ConsolePanelContext): void {
     promptTa.placeholder = '在这里写你自己的补充规则、口吻要求或兼容说明（最多 3000 字）…'
     promptTa.value = state.custom.customPrompt
     const saveRow = el('div', 'hl-row')
-    const repeat = el('input')
-    repeat.type = 'checkbox'
-    repeat.checked = state.custom.repeatStyle === true
-    repeat.setAttribute('aria-label', '同类套话反复出现再提醒')
-    const repeatLabel = el('label', 'hl-row')
-    repeatLabel.append(repeat, el('span', '', '同类套话反复出现再提醒'))
-    const repeatInfo = el('div', 'hl-muted',
-      '支持内置 QQ 和有发送回执的 QQ Better。开启后，同一模型在同一会话近期至少三次出现同类套话才提醒。只计本次运行，校准不保存原句。')
     const savePromptBtn = el('button', 'hl-btn primary', '保存提示词设置')
     savePromptBtn.type = 'button'
     savePromptBtn.onclick = async () => {
       try {
-        await ctx.invoke('saveCustomPrompt', [{
-          rpBoostMode: modeSel.value, customPrompt: promptTa.value,
-          ...(repeatLabel.parentElement ? { repeatStyle: repeat.checked } : {}),
-        }])
+        await ctx.invoke('saveCustomPrompt', [{ rpBoostMode: modeSel.value, customPrompt: promptTa.value }])
         notify('已保存自定义提示词（点控制台「重载前缀」即可生效）')
         await refresh()
       } catch (e) { notify(String(e), true) }
@@ -1297,12 +1264,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
     const countLabel = el('span', 'hl-muted', `${promptTa.value.length} / 3000 字`)
     promptTa.oninput = () => { countLabel.textContent = `${promptTa.value.length} / 3000 字` }
     saveRow.append(savePromptBtn, countLabel)
-    pCard.append(modeSel, promptTa)
-    if (state.supportsStyleCue) {
-      pCard.append(repeatLabel, repeatInfo)
-      if (!state.rpBoostBuiltin) pCard.append(el('div', 'hl-muted', '内置语感当前未启用，提醒暂不生效。'))
-    }
-    pCard.append(saveRow)
+    pCard.append(modeSel, promptTa, saveRow)
     box.appendChild(pCard)
 
     // 自定义模块管理
@@ -1311,7 +1273,6 @@ function mountStudio(ctx: ConsolePanelContext): void {
     const titleIn = el('input', 'hl-input')
     titleIn.placeholder = '模块标题（如：家规与底线、专属暗语、群聊规则）'
     const scopeSel = el('select', 'hl-select')
-    scopeSel.setAttribute('aria-label', '模块适用范围')
     for (const [val, txt] of [['all', '全部场景'], ['private', '仅私聊提醒'], ['group', '仅群聊提醒']] as const) {
       const opt = el('option', '', txt)
       opt.value = val
@@ -1329,22 +1290,17 @@ function mountStudio(ctx: ConsolePanelContext): void {
     const saveModBtn = el('button', 'hl-btn primary', editingMod ? '保存修改' : '+ 新增自定义模块')
     saveModBtn.type = 'button'
     saveModBtn.onclick = async () => {
-      saveModBtn.disabled = true
       try {
         await ctx.invoke('upsertCustomModule', [{
-          id: editingMod?.id,
+          id: editingModuleId ?? undefined,
           title: titleIn.value,
           scope: scopeSel.value,
           content: contentTa.value,
         }])
         editingModuleId = null
-        notify(editingMod?.enabled === false ? '修改已保存，模块仍处于停用状态' : '自定义模块已保存（重载前缀后生效）')
+        notify('自定义模块已保存（重载前缀后生效）')
         await refresh()
-      } catch (e) {
-        notify(String(e), true)
-      } finally {
-        saveModBtn.disabled = false
-      }
+      } catch (e) { notify(String(e), true) }
     }
     modBtnRow.appendChild(saveModBtn)
     if (editingMod) {
@@ -1358,13 +1314,14 @@ function mountStudio(ctx: ConsolePanelContext): void {
     const tplRow = el('div', 'hl-row')
     tplRow.append(el('span', 'hl-muted', '一键填入模板：'))
     for (const tpl of MODULE_TEMPLATES) {
-      const tb = el('button', 'hl-btn', tpl.title)
+      const tb = el('button', 'hl-btn', tpl.label)
       tb.type = 'button'
       tb.onclick = () => {
+        editingModuleId = null
         titleIn.value = tpl.title
         scopeSel.value = tpl.scope
         contentTa.value = tpl.content
-        notify(`已填入「${tpl.title}」，确认后点「${saveModBtn.textContent}」`)
+        notify(`已填入「${tpl.label}」模板，可按需微调后点击保存`)
       }
       tplRow.appendChild(tb)
     }
@@ -1408,6 +1365,289 @@ function mountStudio(ctx: ConsolePanelContext): void {
     return box
   }
 
+  function renderCorpusTab(): HTMLElement {
+    const box = el('div', 'hl-wrap')
+    if (!state) return el('div', 'hl-muted', '加载中…')
+    const corpus = state.corpus
+    if (!corpus) {
+      box.append(el('div', 'hl-empty', '语料与提示词模块未启用：在 World 配置里打开「启用：语料与提示词导入（corpus）」后重启。'))
+      return box
+    }
+    const call = <T,>(payload: Record<string, unknown>): Promise<T> => ctx.invoke<T>('corpusAction', [payload])
+    const mutate = async (payload: Record<string, unknown>): Promise<void> => {
+      try {
+        const r = await call<{ message: string }>(payload)
+        notify(r.message)
+        await refresh()
+      } catch (e) { notify(String(e), true) }
+    }
+    const toastResult = (r: { message?: string; warnings?: string[]; ok?: boolean }): void => {
+      const extra = r.warnings?.length ? `（${r.warnings.join('；')}）` : ''
+      notify(`${r.message ?? '完成'}${extra}`, r.ok === false)
+    }
+    const toBase64 = (bytes: Uint8Array): string => {
+      let binary = ''
+      const step = 0x8000
+      for (let i = 0; i < bytes.length; i += step) binary += String.fromCharCode(...bytes.subarray(i, i + step))
+      return btoa(binary)
+    }
+    const downloadJson = (data: unknown, prefix: string): void => {
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${prefix}-${new Date().toISOString().slice(0, 10)}.json`
+      a.click()
+      URL.revokeObjectURL(url)
+    }
+
+    // 1. 状态
+    const sCard = el('div', 'hl-card')
+    const sHead = el('div', 'hl-row')
+    sHead.style.justifyContent = 'space-between'
+    sHead.append(el('h4', '', '语料与提示词'))
+    const sBtns = el('div', 'hl-row')
+    const mineBtn = el('button', 'hl-btn', '挖梗词')
+    mineBtn.type = 'button'
+    mineBtn.onclick = async () => {
+      try { const r = await call<{ message: string }>({ action: 'mine' }); notify(r.message); await refresh() } catch (e) { notify(String(e), true) }
+    }
+    const expBtn = el('button', 'hl-btn', '导出 JSON')
+    expBtn.type = 'button'
+    expBtn.onclick = async () => {
+      try { downloadJson(await call<Record<string, unknown>>({ action: 'export' }), 'humanlike-corpus') } catch (e) { notify(String(e), true) }
+    }
+    sBtns.append(mineBtn, expBtn)
+    sHead.append(sBtns)
+    sCard.append(sHead)
+    sCard.append(el('div', '', `语料 ${corpus.docs} 篇 / ${corpus.chars} 字 · 提示词 ${corpus.prompts} 条 · 世界书 ${corpus.lorebook} 条 · 梗词 ${corpus.terms}（已确认 ${corpus.approvedTerms}）`))
+    if (corpus.styleLine) sCard.append(el('div', 'hl-muted', corpus.styleLine))
+    box.append(sCard)
+
+    // 2. 导入
+    const iCard = el('div', 'hl-card')
+    iCard.append(el('h4', '', '导入'))
+    const kindSel = select([['auto', '自动识别'], ['corpus', '语料'], ['prompt', '提示词'], ['card', '角色卡'], ['lorebook', '世界书']], 'auto')
+    kindSel.setAttribute('aria-label', '导入类型')
+    iCard.append(kindSel)
+
+    const urlRow = el('div', 'hl-row')
+    const urlIn = el('input', 'hl-input')
+    urlIn.placeholder = 'https://…（GitHub blob 自动转 raw；HF datasets/resolve 直链也行）'
+    const urlBtn = el('button', 'hl-btn primary', '从网址导入')
+    urlBtn.type = 'button'
+    urlBtn.onclick = async () => {
+      if (!urlIn.value.trim()) { notify('先填网址', true); return }
+      urlBtn.disabled = true
+      try {
+        toastResult(await call({ action: 'importUrl', url: urlIn.value.trim(), kind: kindSel.value }))
+        await refresh()
+      } catch (e) { notify(String(e), true) } finally { urlBtn.disabled = false }
+    }
+    urlRow.append(urlIn, urlBtn)
+    iCard.append(urlRow)
+
+    const fileRow = el('div', 'hl-row')
+    const fileIn = document.createElement('input')
+    fileIn.type = 'file'
+    fileIn.multiple = true
+    fileIn.accept = '.txt,.md,.json,.jsonl,.csv,.tsv,.png'
+    fileIn.style.display = 'none'
+    const fileBtn = el('button', 'hl-btn', '导入本地文件')
+    fileBtn.type = 'button'
+    fileBtn.onclick = () => fileIn.click()
+    fileIn.onchange = async () => {
+      for (const file of [...(fileIn.files ?? [])]) {
+        try {
+          const bytes = new Uint8Array(await file.arrayBuffer())
+          toastResult(await call({ action: 'importFile', base64: toBase64(bytes), name: file.name, mime: file.type, kind: kindSel.value }))
+        } catch (e) { notify(`${file.name}：${String(e)}`, true) }
+      }
+      fileIn.value = ''
+      await refresh()
+    }
+    fileRow.append(fileBtn, fileIn)
+    iCard.append(fileRow)
+
+    const pasteIn = el('textarea', 'hl-textarea')
+    pasteIn.placeholder = '粘贴文本、聊天记录、提示词或 JSON…'
+    const titleIn = el('input', 'hl-input')
+    titleIn.placeholder = '标题（可空）'
+    const pasteBtn = el('button', 'hl-btn primary', '导入粘贴内容')
+    pasteBtn.type = 'button'
+    pasteBtn.onclick = async () => {
+      if (!pasteIn.value.trim()) { notify('先粘贴内容', true); return }
+      try {
+        toastResult(await call({ action: 'importPaste', text: pasteIn.value, title: titleIn.value || '粘贴文本', kind: kindSel.value }))
+        pasteIn.value = ''
+        await refresh()
+      } catch (e) { notify(String(e), true) }
+    }
+    iCard.append(pasteIn, titleIn, pasteBtn)
+    box.append(iCard)
+
+    // 3. FFA 工坊
+    const fCard = el('div', 'hl-card')
+    fCard.append(el('h4', '', 'FFA 工坊'))
+    fCard.append(el('div', 'hl-muted', '用部署里的 FFA 服务凭据列出可下载版本；密钥只在本机，不进日志。'))
+    const fRow = el('div', 'hl-row')
+    const listBtn = el('button', 'hl-btn primary', '列出可下载版本')
+    listBtn.type = 'button'
+    const usageBtn = el('button', 'hl-btn', '查看用量')
+    usageBtn.type = 'button'
+    const usageBox = el('div', 'hl-muted')
+    const fList = el('div', 'hl-list')
+    listBtn.onclick = async () => {
+      fList.textContent = ''
+      fList.append(el('div', 'hl-muted', '读取中…'))
+      try {
+        const rows = await call<FfaRow[]>({ action: 'ffaList' })
+        fList.textContent = ''
+        if (!rows.length) { fList.append(el('div', 'hl-muted', '没有可下载的公开版本。')); return }
+        for (const row of rows) {
+          const item = el('div', 'hl-item')
+          const left = el('div')
+          left.append(el('div', '', `${row.title || row.item} · ${row.version}`))
+          left.append(el('div', 'hl-muted', `${row.format || '?'} · ${row.bytes} B${row.publishedAt ? ` · ${new Date(row.publishedAt).toLocaleDateString()}` : ''}`))
+          const imp = el('button', 'hl-btn primary', '导入')
+          imp.type = 'button'
+          imp.onclick = async () => {
+            imp.disabled = true
+            try { toastResult(await call({ action: 'ffaImport', item: row.item, version: row.version, kind: kindSel.value })); await refresh() } catch (e) { notify(String(e), true) } finally { imp.disabled = false }
+          }
+          item.append(left, imp)
+          fList.append(item)
+        }
+      } catch (e) {
+        fList.textContent = ''
+        fList.append(el('div', 'hl-empty', `读取失败：${String(e)}`))
+      }
+    }
+    usageBtn.onclick = async () => {
+      try { usageBox.textContent = JSON.stringify(await call<Record<string, unknown>>({ action: 'ffaUsage' })) } catch (e) { usageBox.textContent = String(e) }
+    }
+    fRow.append(listBtn, usageBtn)
+    fCard.append(fRow, fList, usageBox)
+    box.append(fCard)
+
+    // 4. 已导入文档
+    const dCard = el('div', 'hl-card')
+    dCard.append(el('h4', '', `已导入语料（${corpus.docs}）`))
+    const dList = el('div', 'hl-list')
+    for (const doc of corpus.recentDocs) {
+      const item = el('div', 'hl-item')
+      const left = el('div')
+      left.append(el('div', '', doc.title))
+      left.append(el('div', 'hl-muted', `${doc.chars} 字 · ${new Date(doc.at).toLocaleString()}${doc.tags.length ? ` · ${doc.tags.join('、')}` : ''}`))
+      const del = el('button', 'hl-btn danger', '删除')
+      del.type = 'button'
+      del.onclick = () => { if (confirmAction(`删除语料「${doc.title}」？`)) void mutate({ action: 'deleteDoc', id: doc.id }) }
+      item.append(left, del)
+      dList.append(item)
+    }
+    if (!corpus.recentDocs.length) dList.append(el('div', 'hl-muted', '还没有导入语料。'))
+    dCard.append(dList)
+    box.append(dCard)
+
+    // 5. 检索
+    const qCard = el('div', 'hl-card')
+    qCard.append(el('h4', '', '语料检索'))
+    const qRow = el('div', 'hl-row')
+    const qIn = el('input', 'hl-input')
+    qIn.placeholder = '搜一段话…'
+    const qBtn = el('button', 'hl-btn primary', '搜索')
+    qBtn.type = 'button'
+    const qList = el('div', 'hl-list')
+    const runSearch = async (): Promise<void> => {
+      qList.textContent = ''
+      try {
+        const rows = await call<CorpusSearchRow[]>({ action: 'search', query: qIn.value, k: 8 })
+        if (!rows.length) { qList.append(el('div', 'hl-muted', '没有搜到。')); return }
+        for (const row of rows) {
+          const item = el('div', 'hl-item')
+          const left = el('div')
+          left.append(el('div', '', `《${row.title}》`))
+          left.append(el('div', 'hl-muted', row.text.slice(0, 160)))
+          item.append(left, el('span', 'hl-tag', row.score.toFixed(2)))
+          qList.append(item)
+        }
+      } catch (e) { qList.append(el('div', 'hl-empty', String(e))) }
+    }
+    qBtn.onclick = () => void runSearch()
+    qIn.onkeydown = (ev) => { if (ev.key === 'Enter') void runSearch() }
+    qRow.append(qIn, qBtn)
+    qCard.append(qRow, qList)
+    box.append(qCard)
+
+    // 6. 提示词库
+    const pCard = el('div', 'hl-card')
+    pCard.append(el('h4', '', `提示词库（${corpus.prompts}）`))
+    const pList = el('div', 'hl-list')
+    for (const entry of corpus.promptList) {
+      const item = el('div', 'hl-item')
+      const left = el('div')
+      left.append(el('div', '', `${entry.enabled ? '● ' : '○ '}${entry.title}（${entry.kind}）`))
+      if (entry.vars.length) left.append(el('div', 'hl-muted', `变量：${entry.vars.join('、')}`))
+      const acts = el('div', 'hl-row')
+      const scopeSel = select([['all', '全场景'], ['private', '仅私聊'], ['group', '仅群聊']], entry.scope)
+      scopeSel.setAttribute('aria-label', `${entry.title} 的作用范围`)
+      scopeSel.onchange = () => void mutate({ action: 'updatePrompt', id: entry.id, scope: scopeSel.value })
+      const tog = el('button', 'hl-btn', entry.enabled ? '停用' : '启用')
+      tog.type = 'button'
+      tog.onclick = () => void mutate({ action: 'togglePrompt', id: entry.id, enabled: !entry.enabled })
+      const ed = el('button', 'hl-btn', '编辑')
+      ed.type = 'button'
+      ed.onclick = async () => {
+        try {
+          const full = (await call<Array<{ id: string; text: string }>>({ action: 'prompts' })).find((row) => row.id === entry.id)
+          const ta = el('textarea', 'hl-textarea')
+          ta.value = full?.text ?? ''
+          const save = el('button', 'hl-btn primary', '保存')
+          save.type = 'button'
+          save.onclick = () => void mutate({ action: 'updatePrompt', id: entry.id, text: ta.value })
+          item.replaceChildren(ta, save)
+        } catch (e) { notify(String(e), true) }
+      }
+      const del = el('button', 'hl-btn danger', '删除')
+      del.type = 'button'
+      del.onclick = () => { if (confirmAction(`删除提示词「${entry.title}」？`)) void mutate({ action: 'deletePrompt', id: entry.id }) }
+      acts.append(scopeSel, tog, ed, del)
+      item.append(left, acts)
+      pList.append(item)
+    }
+    if (!corpus.promptList.length) pList.append(el('div', 'hl-muted', '还没有导入提示词。'))
+    pCard.append(pList)
+    box.append(pCard)
+
+    // 7. 梗词
+    const tCard = el('div', 'hl-card')
+    tCard.append(el('h4', '', `梗词 / 黑话（${corpus.terms}）`))
+    const tList = el('div', 'hl-list')
+    for (const term of corpus.topTerms) {
+      const item = el('div', 'hl-item')
+      const left = el('div')
+      left.append(el('div', '', `${term.term} · ${term.count} 次 · ${term.status}`))
+      const acts = el('div', 'hl-row')
+      const meaningIn = el('input', 'hl-input')
+      meaningIn.value = term.meaning
+      meaningIn.placeholder = '释义'
+      meaningIn.style.flex = '1 1 140px'
+      const ok = el('button', 'hl-btn primary', '确认')
+      ok.type = 'button'
+      ok.onclick = () => void mutate({ action: 'setTerm', term: term.term, status: 'approved', meaning: meaningIn.value })
+      const no = el('button', 'hl-btn danger', '拒绝')
+      no.type = 'button'
+      no.onclick = () => void mutate({ action: 'setTerm', term: term.term, status: 'rejected' })
+      acts.append(meaningIn, ok, no)
+      item.append(left, acts)
+      tList.append(item)
+    }
+    if (!corpus.topTerms.length) tList.append(el('div', 'hl-muted', '还没有梗词候选：导入语料后点「挖梗词」。'))
+    tCard.append(tList)
+    box.append(tCard)
+    return box
+  }
+
   function renderPreviewTab(): HTMLElement {
     const box = el('div', 'hl-card')
     const head = el('h4', '', '实时系统前缀预览（所见即所得）')
@@ -1434,7 +1674,6 @@ function mountStudio(ctx: ConsolePanelContext): void {
     const loadPreview = async (): Promise<void> => {
       try {
         const r = await ctx.invoke<PreviewData>('previewPrompt')
-        if (signal.aborted || !stage.contains(pre)) return
         previewCache = { ...r, at: Date.now() }
         stats.textContent = `总体积：${r.bytes} 字节（约 ${r.approxTokens} tokens）`
         bdRow.textContent = ''
@@ -1444,7 +1683,6 @@ function mountStudio(ctx: ConsolePanelContext): void {
         renderWarnings(r.warnings)
         pre.textContent = r.text
       } catch (e) {
-        if (signal.aborted || !stage.contains(pre)) return
         notify(`预览失败：${String(e)}`, true)
       }
     }
@@ -1536,17 +1774,10 @@ function mountStudio(ctx: ConsolePanelContext): void {
       stage.append(box)
     } else if (loading && !state) {
       stage.append(skeletonCard(3), skeletonCard(3))
-    } else if (activeTab === 'scenes') {
-      if (footprintError||!editor) {
-        const message=el('div','hl-empty','暂时读不到场景开销。其他页面仍可用。')
-        message.setAttribute('role','alert')
-        const retry=el('button','hl-btn','重新读取')
-        retry.type='button';retry.onclick=()=>void refresh()
-        stage.append(message,retry)
-      }else stage.append(editor.render())
     } else if (activeTab === 'status') stage.appendChild(renderStatusTab())
     else if (activeTab === 'relations') stage.appendChild(renderRelationsTab())
     else if (activeTab === 'custom') stage.appendChild(renderCustomTab())
+    else if (activeTab === 'corpus') stage.appendChild(renderCorpusTab())
     else if (activeTab === 'recovery') stage.appendChild(renderRecoveryTab())
     else stage.appendChild(renderPreviewTab())
     a11yPass(stage)

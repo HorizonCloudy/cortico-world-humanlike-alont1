@@ -24,8 +24,6 @@ export interface CustomModule {
 export interface CustomStoreData {
   version: 1
   rpBoostMode: RpBoostMode
-  /** 仅在同一模型、同一会话多次出现同类套话时才提醒。旧档默认逐轮。 */
-  repeatStyle?: boolean
   customPrompt: string
   modules: CustomModule[]
 }
@@ -60,12 +58,7 @@ export class CustomStore {
     return structuredClone(this.data)
   }
 
-  get repeatStyle(): boolean {
-    return this.data.repeatStyle === true
-  }
-
-  setPrompt(patch: { rpBoostMode?: RpBoostMode; customPrompt?: string; repeatStyle?: boolean }): CustomStoreData {
-    if (patch.repeatStyle !== undefined) this.data.repeatStyle = patch.repeatStyle === true
+  setPrompt(patch: { rpBoostMode?: RpBoostMode; customPrompt?: string }): CustomStoreData {
     if (patch.rpBoostMode !== undefined) this.data.rpBoostMode = normalizeMode(patch.rpBoostMode)
     if (patch.customPrompt !== undefined) {
       this.data.customPrompt = String(patch.customPrompt ?? '').trim().slice(0, MAX_PROMPT_CHARS)
@@ -132,26 +125,20 @@ export class CustomStore {
     return true
   }
 
-  builtinActive(enabled: boolean, configCustomPrompt?: string): boolean {
-    if (!enabled || this.data.rpBoostMode === 'off') return false
-    return this.data.rpBoostMode !== 'replace' || !(this.data.customPrompt || configCustomPrompt?.trim())
-  }
-
   /** 按 rpBoostMode 合成最终的人味表达强化段（兼顾老用户原有记忆与规则）。 */
   renderRpBoost(builtinRpBoost: string, builtinEnabled: boolean, configCustomPrompt?: string): string {
     const userPrompt = this.data.customPrompt || String(configCustomPrompt ?? '').trim().slice(0, MAX_PROMPT_CHARS)
     const mode = this.data.rpBoostMode
-    const active = this.builtinActive(builtinEnabled, configCustomPrompt)
     if (mode === 'off') {
       return userPrompt ? `## 自定义人味提示词\n\n${userPrompt}` : ''
     }
     if (mode === 'replace') {
       if (userPrompt) return `## 自定义人味提示词（已替代默认 rpBoost）\n\n${userPrompt}`
-      return active ? builtinRpBoost : ''
+      return builtinEnabled ? builtinRpBoost : ''
     }
     // append
     const parts: string[] = []
-    if (active) parts.push(builtinRpBoost)
+    if (builtinEnabled) parts.push(builtinRpBoost)
     if (userPrompt) parts.push(`## 自定义补充提示词（优先兼顾你原有的记忆与规则）\n\n${userPrompt}`)
     return parts.join('\n\n')
   }
@@ -189,7 +176,6 @@ export class CustomStore {
     this.data = {
       version: 1,
       rpBoostMode: normalizeMode(obj.rpBoostMode),
-      ...(typeof obj.repeatStyle === 'boolean' ? { repeatStyle: obj.repeatStyle } : {}),
       customPrompt: typeof obj.customPrompt === 'string' ? obj.customPrompt.slice(0, MAX_PROMPT_CHARS) : '',
       modules: Array.isArray(obj.modules)
         ? obj.modules

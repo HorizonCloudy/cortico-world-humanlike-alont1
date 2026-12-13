@@ -1,11 +1,11 @@
-import { guided } from './scenes.ts'
+import { readFileSync } from 'node:fs'
 import type { World } from 'cortico/core/types.ts'
 
 import {
   exportWorldBackup,
   importWorldBackup,
   listCorruptBackups,
-  recoverForStudio,
+  recoverCorruptBackup,
   type BackupContext,
 } from './backup.ts'
 import type { AgencyEngine } from './agency.ts'
@@ -24,12 +24,14 @@ import type { MindWorld } from './modules/mind/world.ts'
 import type { PulseWorld } from './modules/pulse/world.ts'
 import type { TogetherWorld } from './modules/together/world.ts'
 import type { VoiceWorld } from './modules/voice/world.ts'
+import type { CorpusWorld } from './modules/corpus/world.ts'
 
-import type { PromptReport } from './prompt.ts'
+const APPROX_BYTES_PER_TOKEN = 2.2
 
 export interface StudioContext {
   cfg: HumanlikeConfigSection
   moduleDataDir: string
+  envPromptFile: string
   modules: ReadonlyArray<{ id: HumanlikeModuleName; world: World; label: string }>
   custom: CustomStore
   rhythm: RhythmScheduler
@@ -38,7 +40,8 @@ export interface StudioContext {
   aiClicheHits: () => number
   recentClicheHits: () => ClicheHitRecord[]
   clearRecentClicheHits: () => void
-  promptReport: () => Promise<PromptReport>
+  envPromptVars: () => Promise<Record<string, string>>
+  renderModuleSection: (id: HumanlikeModuleName, vars: Record<string, string>) => string
 }
 
 export { auditPromptHealth, PROMPT_TARGET_CHARS }
@@ -55,6 +58,7 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
   const togetherMod = findMod<TogetherWorld>('together')
   const mindMod = findMod<MindWorld>('mind')
   const voiceMod = findMod<VoiceWorld>('voice')
+  const corpusMod = findMod<CorpusWorld>('corpus')
 
   /** 破坏性操作留一笔授权账：动作、对象、结果，不记聊天原文。 */
   const withConsent = <T>(action: string, detail: string, run: () => T): T => {
@@ -69,12 +73,10 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
   }
 
   if (method === 'overview') {
-    const lifeVars = lifeMod ? await lifeMod.previewPromptVars() : {}
+    const lifeVars = lifeMod ? await lifeMod.envPromptVars() : {}
     return {
-      sceneConsole: true,
       preset: ctx.cfg.preset ?? 'custom',
-      supportsStyleCue: resolveRpBoost(ctx.cfg),
-      rpBoostBuiltin: ctx.custom.builtinActive(resolveRpBoost(ctx.cfg), ctx.cfg.customPrompt),
+      rpBoostBuiltin: resolveRpBoost(ctx.cfg),
       compactTools: ctx.cfg.compactTools !== false,
       lifeProfile: ctx.cfg.life?.profile ?? 'default',
       lifeSummary: lifeVars['life.block'] ?? '',
@@ -83,28 +85,43 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
       pulse: pulseMod?.studioSnapshot() ?? null,
       feeling: feelingMod ? await feelingMod.studioSnapshot() : null,
       voice: voiceMod?.studioSnapshot() ?? null,
+      corpus: corpusMod?.studioSnapshot() ?? null,
       aiClicheHits: ctx.aiClicheHits(),
       recentClicheHits: ctx.recentClicheHits(),
-      agency: { ...ctx.agency.snapshot(), interests: ctx.agency.interestCards() },
+      agency: ctx.agency.snapshot(),
       sceneMode: ctx.agency.activeSceneMode(),
       rhythm: { ...ctx.rhythm.status(), auditTail: ctx.rhythm.auditTail(12) },
       custom: ctx.custom.get(),
     }
   }
   if (method === 'previewPrompt') {
-    const { text, bytes, approxTokens, customSections, segments } = await ctx.promptReport()
-    const breakdown = segments.map(({ label, bytes, approxTokens }) => ({ label, bytes, approxTokens }))
+    const vars = await ctx.envPromptVars()
+    let tpl = readFileSync(ctx.envPromptFile, 'utf8')
+    for (const [k, val] of Object.entries(vars)) tpl = tpl.replaceAll(`{{${k}}}`, val)
+    const text = tpl.trim()
+    const bytes = Buffer.byteLength(text, 'utf8')
+    const breakdown: Array<{ label: string; bytes: number; approxTokens: number }> = []
+    const rpBytes = Buffer.byteLength(vars['humanlike.rpBoost'] ?? '', 'utf8')
+    if (rpBytes > 0) breakdown.push({ label: 'rpBoost / 自定义提示词', bytes: rpBytes, approxTokens: Math.round(rpBytes / APPROX_BYTES_PER_TOKEN) })
+    for (const mod of ctx.modules) {
+      const part = await mod.world.envPromptVars()
+      const sec = ctx.renderModuleSection(mod.id, part ?? {})
+      const b = Buffer.byteLength(sec, 'utf8')
+      if (b > 0) breakdown.push({ label: mod.label, bytes: b, approxTokens: Math.round(b / APPROX_BYTES_PER_TOKEN) })
+    }
+    const customSecs = ctx.custom.renderEnabledModules().join('\n\n')
+    const cBytes = Buffer.byteLength(customSecs, 'utf8')
+    if (cBytes > 0) breakdown.push({ label: '自定义模块', bytes: cBytes, approxTokens: Math.round(cBytes / APPROX_BYTES_PER_TOKEN) })
     const warnings = auditPromptHealth({
       customPrompt: ctx.custom.get().customPrompt || String(ctx.cfg.customPrompt ?? ''),
-      customSections,
+      customSections: customSecs,
       enabledIds: ctx.modules.map((m) => m.id),
     })
-    return { text, bytes, approxTokens, breakdown, warnings }
+    return { text, bytes, approxTokens: Math.round(bytes / APPROX_BYTES_PER_TOKEN), breakdown, warnings }
   }
   if (method === 'saveCustomPrompt') {
     return ctx.custom.setPrompt({
       rpBoostMode: payload.rpBoostMode as RpBoostMode | undefined,
-      repeatStyle: typeof payload.repeatStyle === 'boolean' ? payload.repeatStyle : undefined,
       customPrompt: typeof payload.customPrompt === 'string' ? payload.customPrompt : undefined,
     })
   }
@@ -126,11 +143,6 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     const ok = ctx.custom.deleteModule(String(payload.id ?? ''))
     if (!ok) throw new Error('未找到对应的自定义模块')
     return { ok: true }
-  }
-  if (method === 'syncPersonMessages') {
-    if (!affinityMod) throw new Error('交情模块（affinity）未启用')
-    const message = await affinityMod.syncPerson(String(payload.account ?? ''))
-    return { message, affinity: affinityMod.studioSnapshot() }
   }
   if (method === 'updatePersonProfile') {
     if (!affinityMod) throw new Error('交情模块（affinity）未启用')
@@ -208,9 +220,7 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     if (!pulseMod) throw new Error('心境脉冲模块（pulse）未启用')
     return { message: pulseMod.deleteObsession(String(payload.id ?? '')) }
   }
-  const statsOnly = ctx.cfg.voice?.learn?.bufferCap === 0
   const backupCtx = (): BackupContext => ({
-    omitVoiceCandidates: statsOnly,
     moduleDataDir: ctx.moduleDataDir,
     feeling: feelingMod,
     entries: [
@@ -222,13 +232,12 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
       { key: 'together', file: 'together.json', enabled: !!togetherMod, target: togetherMod },
       { key: 'mind', file: 'mind.json', enabled: !!mindMod, target: mindMod },
       { key: 'voice', file: 'voice.json', enabled: !!voiceMod, target: voiceMod },
+      { key: 'corpusMeta', file: 'corpus/meta.json', enabled: !!corpusMod, target: corpusMod },
       { key: 'agency', file: 'agency.json', target: ctx.agency },
       { key: 'rhythm', file: 'rhythm.json', target: ctx.rhythm },
     ],
   })
-  if (method === 'exportBackup') {
-    return exportWorldBackup(ctx.moduleDataDir, backupCtx())
-  }
+  if (method === 'exportBackup') return exportWorldBackup(ctx.moduleDataDir)
   if (method === 'importBackup') {
     try {
       const result = await importWorldBackup(backupCtx(), payload)
@@ -287,13 +296,19 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     const action = String(payload.action ?? '')
     if (action === 'toggleLearn') {
       const enabled = Boolean(payload.enabled)
-      if (guided(ctx.cfg.preset) && enabled) throw new Error('当前场景只用已收录的口风。要自动学话，请在自定义场景单独开启。')
       await voiceMod.setLearnEnabled(enabled)
       return { message: enabled ? '已开启自动学话。' : '已关闭自动学话。' }
     }
-    if (action === 'syncNow') return { message: await voiceMod.flushLearnSync() }
+    if (action === 'syncNow') {
+      const r = await voiceMod.flushLearnSync()
+      if (!r.enabled) throw new Error('自动学话还没开启：先点「开启自动学话」再同步。')
+      if (r.error) throw new Error(`同步失败：${r.error}`)
+      const head = r.processed > 0
+        ? `已同步 ${r.processed} 条事件，新收 ${r.ingested} 条真人消息`
+        : '已是最新，没有新事件'
+      return { message: `${head}（事件游标 #${r.cursor}）。` }
+    }
     if (action === 'acceptCandidate') {
-      if (statsOnly) return { message: '当前仅统计口风，没有可收录的候选原话。' }
       const id = String(payload.id ?? '').trim()
       if (!id) throw new Error('请提供候选 ID')
       const scene = typeof payload.scene === 'string' && payload.scene.trim() ? payload.scene.trim() : undefined
@@ -308,21 +323,39 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     }
     throw new Error('voiceAction 只支持 toggleLearn、syncNow、acceptCandidate、dropCandidate')
   }
-  if (method === 'addInterest') {
-    if (typeof payload.topic !== 'string' || !payload.topic.trim()) throw new Error('请填想琢磨的话题。')
-    ctx.agency.addIdea(payload.topic, typeof payload.why === 'string' ? payload.why : undefined)
-    return { message: '记下了，有空再琢磨。' }
-  }
-  if (method === 'pauseInterest' || method === 'resumeInterest' || method === 'dropInterest') {
-    const id = String(payload.id ?? '')
-    if (!ctx.agency.interestCards().some(i => i.id === id)) throw new Error('这个话题已结束或过期。')
-    if (method === 'dropInterest') {
-      withConsent(method, id, () => ctx.agency.drop(id))
-      return { message: '已删除话题、进展和对应的待分享内容。' }
+  if (method === 'corpusAction') {
+    if (!corpusMod) throw new Error('语料（corpus）模块未启用')
+    const action = String(payload.action ?? '')
+    const kinds = ['auto', 'corpus', 'prompt', 'card', 'lorebook'] as const
+    const kind = kinds.find((entry) => entry === payload.kind) ?? 'auto'
+    const bytesOf = (): Uint8Array => new Uint8Array(Buffer.from(String(payload.base64 ?? ''), 'base64'))
+    const nameOf = (): string => String(payload.name ?? 'upload.txt')
+    if (action === 'preview') return corpusMod.preview({ bytes: bytesOf(), name: nameOf(), mime: typeof payload.mime === 'string' ? payload.mime : undefined, kind })
+    if (action === 'importFile') return corpusMod.importBytes({ bytes: bytesOf(), name: nameOf(), mime: typeof payload.mime === 'string' ? payload.mime : undefined, kind })
+    if (action === 'importUrl') return corpusMod.importUrl(String(payload.url ?? ''), kind)
+    if (action === 'importPaste') return corpusMod.importPaste(String(payload.text ?? ''), String(payload.title ?? '粘贴文本'), kind === 'prompt' ? 'prompt' : 'auto')
+    if (action === 'ffaList') return corpusMod.ffaEntries(Number.isSafeInteger(payload.offset) ? Number(payload.offset) : 0)
+    if (action === 'ffaUsage') return corpusMod.ffaUsage()
+    if (action === 'ffaImport') return corpusMod.ffaImport(String(payload.item ?? ''), String(payload.version ?? ''), kind)
+    if (action === 'docs') return corpusMod.listDocs(Number.isSafeInteger(payload.limit) ? Number(payload.limit) : 50)
+    if (action === 'doc') return corpusMod.getDoc(String(payload.id ?? '')) ?? null
+    if (action === 'deleteDoc') return { message: corpusMod.deleteDoc(String(payload.id ?? '')) ? '已删除该文档。' : '没有找到该文档。' }
+    if (action === 'deleteSource') return { message: corpusMod.deleteSource(String(payload.id ?? '')) ? '已删除该来源及其文档。' : '没有找到该来源。' }
+    if (action === 'prompts') return corpusMod.listPrompts()
+    if (action === 'togglePrompt') return { message: corpusMod.togglePrompt(String(payload.id ?? ''), payload.enabled === true) ? '已更新提示词开关。' : '没有找到该提示词。' }
+    if (action === 'updatePrompt') {
+      return { message: corpusMod.updatePrompt(String(payload.id ?? ''), { ...(typeof payload.title === 'string' ? { title: payload.title } : {}), ...(typeof payload.text === 'string' ? { text: payload.text } : {}), ...(typeof payload.scope === 'string' ? { scope: payload.scope as 'all' | 'private' | 'group' } : {}) }) ? '已保存提示词。' : '没有找到该提示词。' }
     }
-    const pause = method === 'pauseInterest'
-    ctx.agency.pauseInterest(id, pause)
-    return { message: pause ? '已搁置一天。' : '已恢复，仍按原来的节奏继续。' }
+    if (action === 'deletePrompt') return { message: corpusMod.deletePrompt(String(payload.id ?? '')) ? '已删除该提示词。' : '没有找到该提示词。' }
+    if (action === 'lorebook') return corpusMod.listLorebook()
+    if (action === 'toggleLorebook') return { message: corpusMod.toggleLorebook(String(payload.id ?? ''), payload.enabled === true) ? '已更新世界书条目。' : '没有找到该条目。' }
+    if (action === 'deleteLorebook') return { message: corpusMod.deleteLorebook(String(payload.id ?? '')) ? '已删除该世界书条目。' : '没有找到该条目。' }
+    if (action === 'search') return corpusMod.search(String(payload.query ?? ''), Number.isSafeInteger(payload.k) ? Number(payload.k) : 5)
+    if (action === 'mine') return { message: `已挖掘 ${corpusMod.mineLexicon()} 个梗词候选。` }
+    if (action === 'terms') return corpusMod.listTerms(typeof payload.status === 'string' ? payload.status as 'candidate' | 'approved' | 'rejected' : undefined)
+    if (action === 'setTerm') return { message: corpusMod.setTerm(String(payload.term ?? ''), { ...(typeof payload.status === 'string' ? { status: payload.status as 'candidate' | 'approved' | 'rejected' } : {}), ...(typeof payload.meaning === 'string' ? { meaning: payload.meaning } : {}) }) ? '已更新词条。' : '没有找到该词条。' }
+    if (action === 'export') return corpusMod.exportData(payload.kind === 'docs' || payload.kind === 'prompts' || payload.kind === 'lexicon' ? payload.kind : 'all')
+    throw new Error('corpusAction 只支持 preview/importFile/importUrl/importPaste/ffaList/ffaImport/ffaUsage/docs/doc/deleteDoc/deleteSource/prompts/togglePrompt/updatePrompt/deletePrompt/lorebook/toggleLorebook/deleteLorebook/search/mine/terms/setTerm/export')
   }
   if (method === 'removePreference') {
     const ok = ctx.agency.removePreference(String(payload.topic ?? ''))
@@ -345,6 +378,6 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     return { message: affinityMod.removeGroupRole(String(payload.groupId ?? ''), String(payload.member ?? '')) }
   }
   if (method === 'listCorrupt') return listCorruptBackups(ctx.moduleDataDir)
-  if (method === 'recoverCorrupt') return recoverForStudio(backupCtx(), payload)
+  if (method === 'recoverCorrupt') return recoverCorruptBackup(backupCtx(), payload)
   throw new Error(`人味养成台不支持方法：${method}`)
 }
