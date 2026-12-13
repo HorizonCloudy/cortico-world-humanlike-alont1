@@ -205,28 +205,24 @@ function mountStudio(ctx: ConsolePanelContext): void {
   let previewCache: (PreviewData & { at: number }) | null = null
   const PREVIEW_TTL_MS = 60_000
 
-  const MODULE_TEMPLATES: ReadonlyArray<{ label: string; title: string; scope: 'all' | 'private' | 'group'; content: string }> = [
+  const MODULE_TEMPLATES: ReadonlyArray<{ title: string; scope: 'all' | 'private' | 'group'; content: string }> = [
     {
-      label: '少点鱼八股',
-      title: '随口聊两句',
+      title: '少点鱼八股',
       scope: 'all',
-      content: '朋友说刚买的鞋踩进了水坑，你会心疼鞋、笑他挑的路，还是问他袜子湿透了没？挑你真正在意的那一点接就好。',
+      content: '闲聊时，挑你真正在意的细节，照自己的脾气接话。少复述对方的话，省掉记账式的表态、整齐的排比和收尾的总结。真有好奇的再问。',
     },
     {
-      label: '水群短脆防刷屏',
-      title: '水群短脆分寸',
+      title: '水群短脆防刷屏',
       scope: 'group',
       content: '群里消息多，挑最想接的那句就好。聊得起劲可以多说两句，大家换了话题就随他们去。',
     },
     {
-      label: '温柔陪伴口吻',
-      title: '私聊温柔陪伴',
+      title: '温柔陪伴口吻',
       scope: 'private',
       content: '对方累了、丧了或生病时，软和安静地站他这边接住就好，不查岗追问、不讲大道理，偶尔顺嘴念叨吃饭睡觉但绝不用催促说教的硬口气。',
     },
     {
-      label: '傲娇护短崽',
-      title: '傲娇护短风格',
+      title: '傲娇护短崽',
       scope: 'all',
       content: '嘴硬心软、反应快，不写括号动作也不装乖；私聊可以带点小别扭和黏人，群里遇挑衅直接轻怼回去，不陪笑也不讲大道理。',
     },
@@ -250,6 +246,8 @@ function mountStudio(ctx: ConsolePanelContext): void {
   async function refresh(): Promise<void> {
     const attempt=++request
     if(signal.aborted)return
+    // 保存或手动刷新后，下一次打开预览要读取最新前缀。
+    previewCache = null
     try {
       const snapshot = await ctx.invoke<OverviewData>('overview')
       if(signal.aborted||attempt!==request)return
@@ -1270,6 +1268,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
     const titleIn = el('input', 'hl-input')
     titleIn.placeholder = '模块标题（如：家规与底线、专属暗语、群聊规则）'
     const scopeSel = el('select', 'hl-select')
+    scopeSel.setAttribute('aria-label', '模块适用范围')
     for (const [val, txt] of [['all', '全部场景'], ['private', '仅私聊提醒'], ['group', '仅群聊提醒']] as const) {
       const opt = el('option', '', txt)
       opt.value = val
@@ -1287,17 +1286,22 @@ function mountStudio(ctx: ConsolePanelContext): void {
     const saveModBtn = el('button', 'hl-btn primary', editingMod ? '保存修改' : '+ 新增自定义模块')
     saveModBtn.type = 'button'
     saveModBtn.onclick = async () => {
+      saveModBtn.disabled = true
       try {
         await ctx.invoke('upsertCustomModule', [{
-          id: editingModuleId ?? undefined,
+          id: editingMod?.id,
           title: titleIn.value,
           scope: scopeSel.value,
           content: contentTa.value,
         }])
         editingModuleId = null
-        notify('自定义模块已保存（重载前缀后生效）')
+        notify(editingMod?.enabled === false ? '修改已保存，模块仍处于停用状态' : '自定义模块已保存（重载前缀后生效）')
         await refresh()
-      } catch (e) { notify(String(e), true) }
+      } catch (e) {
+        notify(String(e), true)
+      } finally {
+        saveModBtn.disabled = false
+      }
     }
     modBtnRow.appendChild(saveModBtn)
     if (editingMod) {
@@ -1311,14 +1315,13 @@ function mountStudio(ctx: ConsolePanelContext): void {
     const tplRow = el('div', 'hl-row')
     tplRow.append(el('span', 'hl-muted', '一键填入模板：'))
     for (const tpl of MODULE_TEMPLATES) {
-      const tb = el('button', 'hl-btn', tpl.label)
+      const tb = el('button', 'hl-btn', tpl.title)
       tb.type = 'button'
       tb.onclick = () => {
-        editingModuleId = null
         titleIn.value = tpl.title
         scopeSel.value = tpl.scope
         contentTa.value = tpl.content
-        notify(`已填入「${tpl.label}」模板，可按需微调后点击保存`)
+        notify(`已填入「${tpl.title}」，确认后点「${saveModBtn.textContent}」`)
       }
       tplRow.appendChild(tb)
     }
@@ -1388,6 +1391,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
     const loadPreview = async (): Promise<void> => {
       try {
         const r = await ctx.invoke<PreviewData>('previewPrompt')
+        if (signal.aborted || !stage.contains(pre)) return
         previewCache = { ...r, at: Date.now() }
         stats.textContent = `总体积：${r.bytes} 字节（约 ${r.approxTokens} tokens）`
         bdRow.textContent = ''
@@ -1397,6 +1401,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
         renderWarnings(r.warnings)
         pre.textContent = r.text
       } catch (e) {
+        if (signal.aborted || !stage.contains(pre)) return
         notify(`预览失败：${String(e)}`, true)
       }
     }

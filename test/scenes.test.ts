@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { coerceGroupValues } from 'cortico/core/config-schema.ts'
 import { JSDOM } from 'jsdom'
+import type { CustomStoreData } from '../src/custom-store.ts'
 import { RhythmScheduler } from '../src/rhythm.ts'
 import { HumanlikeWorld } from '../src/world.ts'
 import {
@@ -199,8 +200,12 @@ test('跨过延迟写入窗口，预览不建档、不改旧档，正式挂载�
   for (const { dir } of blank) assert.deepEqual(readdirSync(dir), [])
   assert.deepEqual(files(), before)
 })
-test('面板写入最小差异，异常可重试，重复点击或退出不追加保存', async (t) => {
-  const { invoke } = create(t)
+
+async function mountStudio(
+  t: TestContext,
+  invoke: ReturnType<typeof create>['invoke'],
+  setConfig?: (group: string, values: unknown) => Promise<string>,
+) {
   const dom = new JSDOM('<!doctype html><html><body><main></main></body></html>')
   const win = dom.window
   const root = win.document.querySelector('main')!
@@ -219,8 +224,6 @@ test('面板写入最小差异，异常可重试，重复点击或退出不追�
       if (v === undefined) delete (globalThis as any)[k]
       else (globalThis as any)[k] = v
   })
-  const writes: unknown[] = []
-  let fail = true
   const el = win.document.createElement('div')
   const body = win.document.createElement('div')
   el.append(body)
@@ -229,14 +232,27 @@ test('面板写入最小差异，异常可重试，重复点击或退出不追�
     signal: ac.signal,
     invoke: (method: string, args: unknown[] = []) => invoke('studio', method, args),
     ui: { sheet: () => ({ el, body }) },
-    setConfig: async (group: string, values: unknown) => {
-      writes.push([group, values])
-      if (fail) throw Error('disk')
-      return 'ok'
-    },
+    setConfig,
   } as never)
-  const tick = () => new Promise((resolve) => setImmediate(resolve))
+  const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
+  const button = (label: string) => {
+    const item = [...root.querySelectorAll('button')].find((b) => b.textContent === label)
+    assert.ok(item, label)
+    return item
+  }
   await tick()
+  return { root, win, ac, tick, button }
+}
+
+test('面板写入最小差异，异常可重试，重复点击或退出不追加保存', async (t) => {
+  const { invoke } = create(t)
+  const writes: unknown[] = []
+  let fail = true
+  const { root, win, ac, tick } = await mountStudio(t, invoke, async (group, values) => {
+    writes.push([group, values])
+    if (fail) throw Error('disk')
+    return 'ok'
+  })
   const btn = (id: string) => root.querySelector<HTMLButtonElement>('[data-test="' + id + '"]')!
   btn('p-roleplay').click()
   assert.deepEqual(writes, [])
@@ -263,6 +279,104 @@ test('面板写入最小差异，异常可重试，重复点击或退出不追�
   ac.abort()
   assert.equal(root.childElementCount, 0)
   assert.equal(win.document.querySelectorAll('.hl-combo-list').length, 0)
+})
+
+test('四个模板按按钮名填入标题和对应范围，点击模板不会写入', async (t) => {
+  const { invoke, dir } = create(t, 'light_chat')
+  const { root, button } = await mountStudio(t, invoke)
+  button('自定义提示词 & 模块').click()
+  const title = root.querySelector<HTMLInputElement>('.hl-grid input')!
+  const scope = root.querySelector<HTMLSelectElement>('.hl-grid select')!
+  const content = root.querySelector<HTMLTextAreaElement>('textarea[placeholder*="模块"]')!
+  for (const [name, scene, pattern] of [
+    ['水群短脆防刷屏', 'group', /群里/],
+    ['温柔陪伴口吻', 'private', /陪伴|安静/],
+    ['傲娇护短崽', 'all', /嘴硬心软/],
+    ['少点鱼八股', 'all', /套话|复述|排比/],
+  ] as const) {
+    button(name).click()
+    assert.equal(title.value, name)
+    assert.equal(scope.value, scene)
+    assert.match(content.value, pattern)
+    assert.ok(root.querySelector('.hl-toast')!.textContent.includes(name))
+  }
+  assert.doesNotMatch(content.value, /水坑|袜子/)
+  assert.deepEqual(readdirSync(dir), [])
+})
+
+test('旧模块套模板可取消，保存修改沿用原编号和停用状态', async (t) => {
+  const { invoke } = create(t, 'light_chat')
+  const read = async () => (await invoke('studio', 'overview', []) as { custom: CustomStoreData }).custom
+  await invoke('studio', 'upsertCustomModule', [{
+    title: '随口聊两句', content: '自己改过的内容', scope: 'private', enabled: false,
+  }])
+  const before = await read()
+  const { root, button, tick } = await mountStudio(t, invoke)
+  button('自定义提示词 & 模块').click()
+  button('编辑').click()
+  button('少点鱼八股').click()
+  button('取消编辑').click()
+  assert.deepEqual(await read(), before)
+  button('编辑').click()
+  button('少点鱼八股').click()
+  root.querySelector<HTMLInputElement>('.hl-grid input')!.value = '我的口吻'
+  button('保存修改').click()
+  await tick()
+  const { modules } = await read()
+  assert.equal(modules.length, 1)
+  assert.equal(modules[0].id, before.modules[0].id)
+  assert.equal(modules[0].enabled, false)
+  assert.equal(modules[0].title, '我的口吻')
+  assert.equal(modules[0].scope, 'all')
+  assert.match(modules[0].content, /复述|套话|排比/)
+})
+
+test('从实时预览返回后新增模板，立即预览能读到保存的标题和正文', async (t) => {
+  const { invoke } = create(t, 'light_chat')
+  const { root, button, tick } = await mountStudio(t, invoke)
+  const preview = async () => {
+    button('实时前缀预览').click()
+    await tick()
+    return root.querySelector('.hl-pre')!.textContent
+  }
+  assert.doesNotMatch(await preview(), /## 少点鱼八股/)
+  button('自定义提示词 & 模块').click()
+  button('少点鱼八股').click()
+  const content = root.querySelector<HTMLTextAreaElement>('textarea[placeholder*="模块"]')!.value
+  const add = button('+ 新增自定义模块')
+  add.click()
+  add.click()
+  await tick()
+  const saved = (await invoke('studio', 'overview', []) as { custom: CustomStoreData }).custom.modules
+  assert.equal(saved.length, 1)
+  assert.ok((await preview()).includes('## ' + saved[0].title + '\n' + content))
+  assert.equal(saved[0].title, '少点鱼八股')
+})
+
+test('模块已满时新增失败会保留草稿，仍能套模板更新原条目', async (t) => {
+  const { invoke } = create(t, 'light_chat')
+  for (let i = 0; i < 12; i++) {
+    await invoke('studio', 'upsertCustomModule', [{ title: '原模块' + i, content: '原文' + i }])
+  }
+  const read = async () => (await invoke('studio', 'overview', []) as { custom: CustomStoreData }).custom.modules
+  const before = await read()
+  const { root, button, tick } = await mountStudio(t, invoke)
+  button('自定义提示词 & 模块').click()
+  button('少点鱼八股').click()
+  button('+ 新增自定义模块').click()
+  await tick()
+  assert.match(root.querySelector('.hl-toast.err')!.textContent, /最多支持 12 个/)
+  assert.equal(button('+ 新增自定义模块').disabled, false)
+  assert.equal(root.querySelector<HTMLInputElement>('.hl-grid input')!.value, '少点鱼八股')
+  assert.deepEqual(await read(), before)
+  button('编辑').click()
+  button('少点鱼八股').click()
+  button('保存修改').click()
+  await tick()
+  const after = await read()
+  assert.equal(after[0].id, before[0].id)
+  assert.equal(after[0].title, '少点鱼八股')
+  assert.deepEqual(after.slice(1), before.slice(1))
 })
 
 test('打开场景、预览和量开销都不联网，旧群聊预设仅在查词工具被调用后发送查询词', async (t) => {
