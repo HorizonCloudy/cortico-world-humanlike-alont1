@@ -87,8 +87,7 @@ export class RoomSense {
     }
     if (!isBot) {
       win.lastInboundAt = Math.max(win.lastInboundAt, at)
-      // 明确传入空身份时清掉上一位，避免把匿名来信套到上一位的交情上。
-      if (ev.senderId !== undefined) win.lastSpeaker = senderId
+      if (senderId) win.lastSpeaker = senderId
     }
     if (mentionedBot) {
       win.lastMentionAt = Math.max(win.lastMentionAt, at)

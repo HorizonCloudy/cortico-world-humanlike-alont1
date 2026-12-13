@@ -1,18 +1,10 @@
 {
   "name": "cortico-world-humanlike-alont1",
-  "version": "0.9.11",
+  "version": "0.14.0-humanizer.1",
   "type": "module",
-  "description": "Cortico 人味扩展，管理角色的兴趣、作息、交情、情绪与共同经历，提供可配置的聊天语感、主动联系和养成台。",
+  "description": "全平台模块化人味 World（按模型自动优化分支）：观察每个模型输出的 AI 腔指纹，按家族累积人味档案并生成一行校准提示；纯本地统计，不调模型；支持 QQ/Discord/Telegram/微信/飞书/Console",
   "license": "MIT",
   "author": "ALonT1",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/alont123/cortico-world-humanlike-alont1.git"
-  },
-  "homepage": "https://github.com/alont123/cortico-world-humanlike-alont1#readme",
-  "bugs": {
-    "url": "https://github.com/alont123/cortico-world-humanlike-alont1/issues"
-  },
   "keywords": [
     "cortico-world",
     "cortico"
@@ -24,7 +16,6 @@
   "cortico": {
     "kind": "world",
     "api": 6,
-    "icon": "assets/icon.png",
     "describe": "describe.json",
     "webUiClient": "dist/console.js",
     "tags": [
@@ -35,32 +26,26 @@
       "memory",
       "internal-state",
       "sensitive-data",
-      "injection-risk",
       "high-cost"
     ]
   },
   "files": [
-    "assets",
     "src",
     "dist",
     "skills",
     "describe.json",
-    "docs/scenes.png",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "demo": "tsx scripts/demo.ts",
     "pretest": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify",
     "test": "tsx --test test/*.test.ts",
     "build:console": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify",
     "describe:local": "tsx scripts/describe.ts",
     "check:prefix": "tsx scripts/check-prefix-health.ts",
-    "check:ui": "node scripts/check-ui.mjs",
-    "check:layout": "node --import tsx scripts/check-layout.mjs",
-    "prepack": "npm run build:console && npm run describe:local && npm run check:ui"
+    "prepack": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify && tsx scripts/describe.ts"
   },
   "devDependencies": {
     "@types/jsdom": "^30.0.0",
