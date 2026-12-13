@@ -10,7 +10,9 @@
  *   打扰成本 = 基础 + 忙/夜/刚聊/刚主动/未回应/重复，再按来源历史回复率缩放
  *   放行 = score ≥ 阈值 且 未回应 < 2 且 不重复 且 不在休息时段
  *
- * 用于普通候选排序、可选的 utilityGate 判断和只读诊断。
+ * 在本包里只用于**解释**「为什么开口 / 为什么没开口」：审计日志与只读诊断工具。
+ * 不改变 life 模块现有的推送决策（rhythm 硬闸 + score × silentHours 排序），
+ * 以免污染正在进行的 momentsInPrompt A/B 对照。
  */
 
 export interface UtilityInput {
