@@ -5,6 +5,7 @@
  * 零模型调用、零网络调用；日桶里只有数字，原话只留在待审阅候选里，绝不进前缀。
  */
 import { createHash } from 'node:crypto'
+import { qqMessages } from '../../qq-messages.ts'
 import { chatSpeaker, chatText } from '../../chat-events.ts'
 import { isInboundChatMessage } from '../affinity/world.ts'
 import { FREQUENCY_WORDS } from './frequency.ts'
@@ -210,6 +211,12 @@ export function adaptEvent(
   if (!Number.isSafeInteger(cursor) || cursor < 0) return null
   const ts = Date.parse(String(event.ts ?? ''))
   if (!Number.isFinite(ts)) return null
+  const lines = qqMessages(event)
+  if (lines && !lines.length) return null
+  // Final 的展示文本可能夹着别人的历史和引用。只有单一身份且有独立正文才学。
+  if (lines && (source === 'qqbot' || source === 'qq-final' || source === 'qq-better')
+    && (typeof event.meta?.messageText !== 'string' || lines.some(line => line.account !== lines[0]?.account)
+      || (Array.isArray(event.meta.messages) && event.meta.messageTextBasis !== 'aggregated-normalized-messages'))) return null
   const rawText = chatText(event)
   // QQ 的图片说明和文件名是渠道标记，不代表用户的句长与口气。
   const text = ['qq-official', 'qqbot', 'qq'].includes(source)
@@ -217,7 +224,7 @@ export function adaptEvent(
     : normalizeText(rawText)
   if (!text) return null
   const meta = event.meta && typeof event.meta === 'object' ? event.meta : {}
-  const id = chatSpeaker(meta) || event.senderKey || source
+  const id = lines?.[0]?.account || chatSpeaker(meta) || event.senderKey || source
   const speakerHash = createHash('sha1').update(String(id)).digest('hex').slice(0, 8)
   const scene = sceneOf(source, meta, event.senderKey)
   const groupId = scene === 'group' ? extractGroupId(meta, event.senderKey) : undefined

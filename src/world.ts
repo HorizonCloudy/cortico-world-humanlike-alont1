@@ -3,6 +3,7 @@ import { minimal, quietScene, guided, type Preferences, type CostKey } from './s
 import { composePrompt, measurePrompt } from './prompt.ts'
 import { RoomSense } from './room.ts'
 import { ChatObserver, chatSpeaker, chatText } from './chat-events.ts'
+import { qqMessages } from './qq-messages.ts'
 /**
  * 人味 World：按子模块开关动态挂载，未启用的模块不启定时器、不注册工具、不占前缀。
  * 持久状态收在 `<dataDir>/humanlike/` 下，避免与独立安装的同名 World 冲突。
@@ -654,6 +655,25 @@ export class HumanlikeWorld implements World {
     return lines.length ? '## 群内角色印象\n' + lines.join('\n') : ''
   }
 
+  private configureStyleCue(): void {
+    const host = this.host
+    const enabled = guided(this.cfg.preset) || (this.custom.repeatStyle && this.builtinActive)
+    if (!host || !enabled || typeof host.pushDeferred !== 'function' || typeof host.drainPendingEvents !== 'function') {
+      this.styleCue?.stop()
+      this.styleCue = undefined
+      return
+    }
+    if (this.styleCue) {
+      this.styleCue.clearCalibration()
+      return
+    }
+    this.styleCue = new StyleCue(
+      host,
+      () => this.builtinActive && (minimal(this.cfg.preset) || this.agency.activeSceneMode() !== 'work'),
+      () => this.custom.repeatStyle,
+    )
+  }
+
   async start(host: WorldHost): Promise<void> {
     if (this.migration && this.migration.migrated.length > 0) {
       host.log.info('人味：已从旧版迁移数据', {
@@ -665,9 +685,7 @@ export class HumanlikeWorld implements World {
     if (!minimal(this.cfg.preset)) this.rhythm.observe()
     this.receipts.clear()
     this.observer = minimal(this.cfg.preset) ? null : new ChatObserver(host, (event) => this.observeChat(event))
-    if (guided(this.cfg.preset) && typeof host.pushDeferred === 'function' && typeof host.drainPendingEvents === 'function') {
-      this.styleCue = new StyleCue(host, () => this.builtinActive && (minimal(this.cfg.preset) || this.agency.activeSceneMode() !== 'work'))
-    }
+    this.configureStyleCue()
     const started: World[] = []
     try {
       const pulseMod = this.modules.find((m) => m.id === 'pulse')?.world as PulseWorld | undefined
@@ -776,23 +794,37 @@ export class HumanlikeWorld implements World {
     if (minimal(this.cfg.preset)) return
     this.receipts.observe(event)
     const meta = event.meta ?? {}
-    const channel = String(event.senderKey ?? '').trim()
-    if (!channel || ['__proto__', 'constructor', 'prototype'].includes(channel)) return
+    const route = String(event.senderKey ?? '').trim()
+    if (!route || ['__proto__', 'constructor', 'prototype'].includes(route)) return
     const at = Date.parse(event.ts)
     const time = Number.isFinite(at) ? Math.min(Date.now(), at) : Date.now()
     if (event.source === 'qqbot' && event.type === 'qq.sent') {
       if (event.origin === 'external' && meta.direction === 'outbound' && meta.delivery === 'accepted'
-        && (meta.segmentIndex ?? 1) === 1 && /^group:[0-9]+$/.test(channel)) {
-        this.agency.recordOutboundRound(true, channel)
-        this.room.record({ channel, isBot: true, at: time })
+        && (meta.segmentIndex ?? 1) === 1 && /^group:[0-9]+$/.test(route)) {
+        this.agency.recordOutboundRound(true, route)
+        this.room.record({ channel: route, isBot: true, at: time })
       }
       return
     }
     if (!isInboundChatMessage(event)) return
+    const messages = qqMessages(event)
+    if (messages && !messages.length && Array.isArray(meta.messages)) return
+    // 内置 QQ 的群聊 senderKey 仍是发言人账号。房间状态须跟随群会话。
+    const room = messages?.[0]?.room
+    const channel = room?.startsWith('group:') && /^\d+$/.test(route) ? room : route
     const text = chatText(event)
     this.agency.touchChannel(channel, text, time)
     const mentionedBot = meta.atMe === true || meta.mentioned === true || (meta.atMe == null && /@你/.test(text))
-    this.room.record({ channel, senderId: chatSpeaker(meta), isBot: false, mentionedBot, at: time })
+    if (messages?.length) {
+      const affinity = this.modules.find(m => m.id === 'affinity')?.world as AffinityWorld | undefined
+      affinity?.observePeople(messages.map(message => message.account))
+      for (const message of messages) {
+        this.room.record({ channel, senderId: message.account, isBot: false,
+          mentionedBot: message.atMe || mentionedBot, at: time })
+      }
+    } else {
+      this.room.record({ channel, senderId: messages ? '' : chatSpeaker(meta), isBot: false, mentionedBot, at: time })
+    }
     this.rhythm.registerUserTurn(time, channel)
   }
 
@@ -962,7 +994,7 @@ export class HumanlikeWorld implements World {
 
   private async invokeStudio(method: string, args: unknown[]): Promise<unknown> {
     if (method === 'footprint') return this.footprint()
-    return dispatchStudioRpc({
+    const result = await dispatchStudioRpc({
       cfg: this.cfg,
       moduleDataDir: this.moduleDataDir,
       modules: this.modules,
@@ -975,6 +1007,8 @@ export class HumanlikeWorld implements World {
       clearRecentClicheHits: () => this.hygiene.clearRecentHits(),
       promptReport: () => this.promptReport(),
     }, method, args)
+    if (method === 'saveCustomPrompt' || method === 'importBackup') this.configureStyleCue()
+    return result
   }
 
   private stream(panel: string, socket: WorldStreamSocket): void {

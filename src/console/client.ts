@@ -42,6 +42,7 @@ interface CustomModule {
 interface OverviewData extends InsightsOverviewSlice {
   sceneConsole?: boolean
   preset: string
+  supportsStyleCue?: boolean
   rpBoostBuiltin: boolean
   compactTools: boolean
   lifeProfile: string
@@ -112,6 +113,7 @@ interface OverviewData extends InsightsOverviewSlice {
   }
   custom: {
     rpBoostMode: 'append' | 'replace' | 'off'
+    repeatStyle?: boolean
     customPrompt: string
     modules: CustomModule[]
   }
@@ -915,17 +917,18 @@ function mountStudio(ctx: ConsolePanelContext): void {
     // 1. 人物关系档案编辑
     const pCard = el('div', 'hl-card')
     const personTitle = el('h4', '', '新增人物')
-    pCard.append(personTitle)
+    pCard.append(personTitle, el('div', 'hl-muted',
+      'QQ群聊请填发言人的 QQ 号。已建档的人发来消息时自动核对，点「同步聊天」可立即核对。首次从今天算起，重复同步不加分。'))
     let personMode: 'add' | 'edit' = 'add'
     let editPersonId = ''
     const accIn = el('input', 'hl-input')
-    accIn.placeholder = '账号标识（QQ号 / Discord ID / @telegram / wxid_ / console）'
+    accIn.placeholder = '个人 QQ 号或其他平台账号'
     const callIn = el('input', 'hl-input')
-    callIn.placeholder = '平时怎么称呼他（如：老哥、宝宝；留空清除）'
+    callIn.placeholder = '平时怎么称呼（留空清除）'
     const tagsIn = el('input', 'hl-input')
-    tagsIn.placeholder = '印象标签，逗号分隔（如：熬夜写代码, 打瓦搭子）'
+    tagsIn.placeholder = '印象标签，用逗号分隔'
     const avoidIn = el('input', 'hl-input')
-    avoidIn.placeholder = '雷点/别提的事（如：讨厌香菜；留空清除）'
+    avoidIn.placeholder = '别提的事（留空清除）'
     const saveP = el('button', 'hl-btn primary', '新增此人')
     saveP.type = 'button'
     const cancelP = el('button', 'hl-btn', '取消编辑')
@@ -990,7 +993,6 @@ function mountStudio(ctx: ConsolePanelContext): void {
       const account = personMode === 'edit' ? editPersonId : accIn.value
       if (!account) { notify('请先填账号', true); return }
       await act('updatePersonProfile', { account, callAs: callIn.value, tagsText: tagsIn.value, avoid: avoidIn.value })
-      resetPersonForm()
     }
     cancelP.onclick = resetPersonForm
     deleteP.onclick = () => {
@@ -1005,7 +1007,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
     pCard.append(pForm, pActions, emotionsBox)
 
     const searchIn = el('input', 'hl-input')
-    searchIn.placeholder = `搜索人物（按账号 / 称呼 / 标签 / 雷点过滤，当前共 ${(state.affinity?.people ?? []).length} 人）…`
+    searchIn.placeholder = '搜索账号、称呼、标签或雷点'
     searchIn.value = peopleQuery
     const pList = el('div', 'hl-list')
     const pCount = el('div', 'hl-count')
@@ -1022,7 +1024,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
       for (const p of shown) {
         const item = el('div', 'hl-item')
         const left = el('div')
-        left.append(el('div', '', `${p.isFavored ? '★ ' : ''}${p.id} · ${p.score}分（${p.tier}）${p.callAs ? ` · 称呼「${p.callAs}」` : ''}${p.gap ? ` · ${p.gap}` : ''}`))
+        left.append(el('div', '', `${p.isFavored ? '★ ' : ''}${p.id} · ${p.score}分（${p.tier}） · ${p.msgs} 句${p.callAs ? ` · 称呼「${p.callAs}」` : ''}${p.gap ? ` · ${p.gap}` : ''}`))
         const meta = [p.tags.length ? `标签：${p.tags.join('、')}` : '', p.avoid ? `雷点：${p.avoid}` : ''].filter(Boolean).join(' ｜ ')
         if (meta) left.append(el('div', 'hl-muted', meta))
         const emotions = p.emotions ?? []
@@ -1030,6 +1032,30 @@ function mountStudio(ctx: ConsolePanelContext): void {
           ? `情绪：${emotions.map((emo) => `${emo.kind === 'happy' ? '开心' : '不快'} ${Math.round(emo.intensity * 100)}%`).join('、')}`
           : '情绪：平稳'))
         const acts = el('div', 'hl-row')
+        const syncBtn = el('button', 'hl-btn', '同步聊天')
+        syncBtn.type = 'button'
+        syncBtn.setAttribute('aria-label', `同步 ${p.id} 的聊天句数和好感`)
+        syncBtn.title = '按该账号核对新消息，首次从今天开始。只给当天新计入的互动加分。'
+        syncBtn.onclick = async () => {
+          const before = state
+          syncBtn.disabled = true
+          syncBtn.textContent = '同步中…'
+          try {
+            const r = await ctx.invoke<{ message: string; affinity: OverviewData['affinity'] }>(
+              'syncPersonMessages', [{ account: p.id }])
+            if (signal.aborted || state !== before || !state) return
+            state.affinity = r.affinity
+            previewCache = null
+            renderPeopleList()
+            notify(r.message)
+          } catch (error) {
+            if (!signal.aborted) notify(`同步失败：${String(error)}`, true)
+          } finally {
+            syncBtn.disabled = false
+            syncBtn.textContent = '同步聊天'
+          }
+        }
+        acts.append(syncBtn)
         if (!p.isFavored) {
           const plus = el('button', 'hl-btn', '+1')
           plus.type = 'button'
@@ -1043,7 +1069,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
           scoreIn.type = 'number'
           scoreIn.value = String(p.score)
           scoreIn.setAttribute('aria-label', `${p.id} 的分数`)
-          scoreIn.style.width = '64px'
+          acts.classList.add('hl-person-actions')
           const setBtn = el('button', 'hl-btn', '设分')
           setBtn.type = 'button'
           setBtn.onclick = () => { void act('setPersonScore', { account: p.id, score: Number(scoreIn.value) }) }
@@ -1089,7 +1115,8 @@ function mountStudio(ctx: ConsolePanelContext): void {
     searchIn.oninput = () => { peopleQuery = searchIn.value; peopleLimit = 30; renderPeopleList() }
     renderPeopleList()
     pCard.append(searchIn, pCount, pList, pMore)
-    box.appendChild(pCard)
+    if (state.affinity) box.appendChild(pCard)
+    else box.append(el('div', 'hl-card', '当前场景没开交情。到「场景与开销」选择日常陪伴、自主生活，或在自定义场景勾选「关系与称呼」，就能记录群友和私聊的好感。'))
 
     // 2. 重要日子本
     const mCard = el('div', 'hl-card')
@@ -1131,7 +1158,7 @@ function mountStudio(ctx: ConsolePanelContext): void {
     }
     if (!mList.children.length) mList.append(el('div', 'hl-muted', '还没有记下重要日子。'))
     mCard.append(mList)
-    box.appendChild(mCard)
+    if (state.pulse) box.appendChild(mCard)
 
     // 3. 群聊氛围卡
     const gCard = el('div', 'hl-card')
@@ -1215,9 +1242,8 @@ function mountStudio(ctx: ConsolePanelContext): void {
       row.append(rowActs)
       gCard.appendChild(row)
     }
-    box.appendChild(gCard)
-
     if (state.affinity) {
+      box.appendChild(gCard)
       const roleGroups = state.affinity.groups.map((g) => ({ groupId: g.id, vibe: g.vibe, roles: g.roles }))
       box.append(renderGroupRolesCard(roleGroups, act))
     }
@@ -1230,13 +1256,14 @@ function mountStudio(ctx: ConsolePanelContext): void {
 
     // 老用户自定义提示词卡片
     const pCard = el('div', 'hl-card')
-    pCard.append(el('h4', '', '老用户自定义提示词（不改写原有 CONSTITUTION / 记忆）'))
-    pCard.append(el('div', 'hl-muted', '这里仅调整聊天语感参考。留空时会读取配置中的补充提示词。替代模式没有可用的自定义内容时会沿用预设。'))
+    pCard.append(el('h4', '', '聊天语感与自定义提示词'))
+    pCard.append(el('div', 'hl-muted', '这里不改写原有人设和记忆。留空时读取配置中的补充提示词，替代模式没有自定义内容时沿用预设。'))
     const modeSel = el('select', 'hl-select')
+    modeSel.setAttribute('aria-label', '内置语感与自定义提示词的组合方式')
     for (const [val, txt] of [
-      ['append', '追加模式：保留内置 rpBoost，并在下方追加我的自定义提示词'],
-      ['replace', '替代模式：完全用我的自定义提示词替代内置 rpBoost'],
-      ['off', '关闭内置语感参考，保留自定义规则、通用说明和已启用的状态'],
+      ['append', '保留内置语感，追加自定义提示词'],
+      ['replace', '用自定义提示词替代内置语感'],
+      ['off', '关闭内置语感，保留自定义规则'],
     ] as const) {
       const opt = el('option', '', txt)
       opt.value = val
@@ -1247,11 +1274,22 @@ function mountStudio(ctx: ConsolePanelContext): void {
     promptTa.placeholder = '在这里写你自己的补充规则、口吻要求或兼容说明（最多 3000 字）…'
     promptTa.value = state.custom.customPrompt
     const saveRow = el('div', 'hl-row')
+    const repeat = el('input')
+    repeat.type = 'checkbox'
+    repeat.checked = state.custom.repeatStyle === true
+    repeat.setAttribute('aria-label', '同类套话反复出现再提醒')
+    const repeatLabel = el('label', 'hl-row')
+    repeatLabel.append(repeat, el('span', '', '同类套话反复出现再提醒'))
+    const repeatInfo = el('div', 'hl-muted',
+      '支持内置 QQ 和有发送回执的 QQ Better。开启后，同一模型在同一会话近期至少三次出现同类套话才提醒。只计本次运行，校准不保存原句。')
     const savePromptBtn = el('button', 'hl-btn primary', '保存提示词设置')
     savePromptBtn.type = 'button'
     savePromptBtn.onclick = async () => {
       try {
-        await ctx.invoke('saveCustomPrompt', [{ rpBoostMode: modeSel.value, customPrompt: promptTa.value }])
+        await ctx.invoke('saveCustomPrompt', [{
+          rpBoostMode: modeSel.value, customPrompt: promptTa.value,
+          ...(repeatLabel.parentElement ? { repeatStyle: repeat.checked } : {}),
+        }])
         notify('已保存自定义提示词（点控制台「重载前缀」即可生效）')
         await refresh()
       } catch (e) { notify(String(e), true) }
@@ -1259,7 +1297,12 @@ function mountStudio(ctx: ConsolePanelContext): void {
     const countLabel = el('span', 'hl-muted', `${promptTa.value.length} / 3000 字`)
     promptTa.oninput = () => { countLabel.textContent = `${promptTa.value.length} / 3000 字` }
     saveRow.append(savePromptBtn, countLabel)
-    pCard.append(modeSel, promptTa, saveRow)
+    pCard.append(modeSel, promptTa)
+    if (state.supportsStyleCue) {
+      pCard.append(repeatLabel, repeatInfo)
+      if (!state.rpBoostBuiltin) pCard.append(el('div', 'hl-muted', '内置语感当前未启用，提醒暂不生效。'))
+    }
+    pCard.append(saveRow)
     box.appendChild(pCard)
 
     // 自定义模块管理

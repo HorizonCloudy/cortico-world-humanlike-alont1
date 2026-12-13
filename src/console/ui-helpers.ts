@@ -76,7 +76,8 @@ export function ensureStyles(): void {
     .hl-btn:disabled { opacity: .55; cursor: progress; }
     .hl-btn.armed { background: var(--danger, #e55353); color: var(--on-accent, #fff); border-color: transparent; }
     .hl-btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
-    .hl-item > .hl-row { flex: 0 0 auto; justify-content: flex-end; }
+    .hl-item > .hl-row { flex: 0 0 auto; justify-content: flex-end; max-width: 100%; }
+    .hl-person-actions > .hl-input { flex: 0 0 74px; width: 74px; }
     .hl-item > div:first-child { min-width: 0; flex: 1 1 220px; overflow-wrap: anywhere; }
     .hl-empty { padding: 14px 10px; text-align: center; border: 1px dashed var(--border, rgba(128,128,128,.3)); border-radius: 8px; font-size: 12px; opacity: .75; }
     .hl-count { font-size: 11px; opacity: .7; }
@@ -111,6 +112,9 @@ export function ensureStyles(): void {
     @media (max-width: 720px) {
       .hl-grid { grid-template-columns: 1fr; }
       .hl-item { flex-direction: column; align-items: stretch; }
+      .hl-item > div:first-child { flex: 0 0 auto; }
+      .hl-person-actions { display: grid; grid-template-columns: minmax(84px, 1.45fr) 1fr 1fr; }
+      .hl-person-actions > .hl-input { width: 100%; }
       .hl-item > .hl-row { justify-content: flex-start; }
       .hl-item > .hl-row > .hl-btn { flex: 1 1 auto; }
     }

@@ -17,6 +17,7 @@ import type { EventEnvelope, ToolDef, World, WorldWebUiDecl, WorldHost } from 'c
 import type { Language } from 'cortico/core/language.ts'
 import { nowIso } from 'cortico/core/util.ts';
 import { chatSpeaker, chatText } from '../../chat-events.ts';
+import { qqMessages } from '../../qq-messages.ts';
 import { LIFE_CONFIG_GROUP, type LifeConfigSection } from './config.ts';
 import { createDebouncedJsonWriter, readJsonSafe, type DebouncedJsonWriter } from '../../store-util.ts'
 import type { RhythmScheduler } from '../../rhythm.ts'
@@ -101,15 +102,11 @@ function privateTurnId(event: EventEnvelope): string | null {
   }
   if (ROOM_KEY.test(String(meta.message_type))) return null;
   if (event.source === 'qqbot' || event.source === 'qq') {
-    if (String(meta.message_type) === '1' || Number(meta.group_id) > 0) return null;
-    const conv = meta.conv as { kind?: unknown; id?: unknown } | undefined;
-    // 仅有发言人字段不能证明是私聊，群消息同样会携带发言人信息。
-    if (!event.senderKey && !/^(?:0|private|c2c|dm)$/i.test(String(conv?.kind ?? meta.message_type))) return null;
-    const sender = chatSpeaker(meta);
-    const id = privateId(event.senderKey ?? sender);
-    if (!id || !QQ_ID.test(id) || (sender && sender !== id)) return null;
-    if (conv?.id !== undefined && String(conv.id) !== id) return null;
-    return id;
+    // 群里认得出这个人，不能由此推断对方发过私聊，或取消上次私聊的勿扰。
+    const messages = qqMessages(event);
+    const first = messages?.[0];
+    if (!first || !QQ_ID.test(first.account) || first.room !== 'private:' + first.account) return null;
+    return first.account;
   }
   return privateId(meta.user_id ?? event.senderKey ?? chatSpeaker(meta));
 }

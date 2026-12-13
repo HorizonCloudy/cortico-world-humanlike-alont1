@@ -175,7 +175,7 @@ test('口风数字跨重启保留，候选原话清空，关闭期间的消息�
   t.after(()=>rmSync(dataDir,{recursive:true,force:true}))
   const store = new JsonlEventStore({ dataDir, run:'r-20261212-000000-0002', timezone })
   const push = (n:number) => {
-    const {cursor,...body} = msg(n, 10000+n, '晒晒太阳'+n, 'private:12345')
+    const {cursor,...body} = msg(n, 10000+n, '晒晒太阳'+n, 'private:'+(10000+n))
     store.append(body)
   }
   const open = async () => {
@@ -258,7 +258,9 @@ test('交情统计同时读取原始账号和 QQ 私聊键，不重复加分也�
   const store = new JsonlEventStore({ dataDir, run: 'r-20261212-000000-0002', timezone })
   await world.start({store} as unknown as WorldHost)
   const append = (channel: string) => {
-    const { cursor, ...body } = msg(0, 12345, '聊天', channel)
+    // 这里测试群号同号而发言人不同。本人恰巧在同号群发言时，另有按本人计数的用例。
+    const { cursor, ...body } = msg(0, channel.startsWith('group:') ? 22222 : 12345, '聊天', channel)
+    if (channel === '12345') body.meta = { user_id: 12345 }
     store.append({ ...body, ts: new Date().toISOString() })
   }
   const tool = world.tools().find(t => t.name === 'humanlike_affinity')!

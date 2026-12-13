@@ -1,3 +1,5 @@
+import { JsonlEventStore } from 'cortico/core/event-store.ts'
+import type { WorldHost, EventRangeQuery } from 'cortico/core/types.ts'
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -452,4 +454,128 @@ test('打开场景、预览和量开销都不联网，旧群聊预设仅在查�
     'zh.moegirl.org.cn',
   ])
   for (const url of urls) assert.ok(decodeURIComponent(url.href).includes('云朵汽水'))
+})
+
+test('发布面板按行同步群聊，双击不重复，保留输入和其他人的档案，读失败还能重试', async t => {
+  const { dir, cfg } = create(t)
+  cfg.modules = active(['affinity'])
+  const w = new HumanlikeWorld({ cfg, dataDir: dir, timezone: 'Asia/Shanghai' })
+  const invoke = w.webUi().invoke!
+  const store = new JsonlEventStore({ dataDir: dir, run: 'r-20261213-070000-0001', timezone: 'Asia/Shanghai' })
+  let busy = false
+  let reads = 0
+  const host = { store: {
+    latestCursor: () => store.latestCursor(),
+    range: (q: EventRangeQuery) => { if (busy) throw Error('稍后重试'); reads++; return store.range(q) },
+  } } as unknown as WorldHost
+  await w.start(host)
+  const add = (user: number) => store.append({
+    origin:'external',source:'qqbot',type:'qq.message',senderKey:'group:55555',
+    ts:new Date().toISOString(),text:'同名群友',meta:{conv:'group:55555',user,channel:'qq'},
+  })
+  add(12345); add(12345); add(23456); add(34567)
+  for (const account of ['12345', '23456']) {
+    await invoke('studio', 'updatePersonProfile', [{ account, callAs: '同名' }])
+  }
+  const { root, button, tick } = await mountStudio(t, invoke)
+  try {
+    button('关系 / 日子 / 群氛围').click()
+    const sync = (account: string) => {
+      const btn = root.querySelector<HTMLButtonElement>(`button[aria-label="同步 ${account} 的聊天句数和好感"]`)
+      assert.equal(btn?.textContent, '同步聊天')
+      return btn!
+    }
+    const form = root.querySelector<HTMLInputElement>('input[placeholder^="平时怎么称呼"]')!
+    form.value = '未保存的昵称'
+    const records = async () => ((await invoke('studio','overview',[])) as any).affinity.people
+      .map((v: any) => [v.id, v.msgs, v.score, v.callAs]).sort()
+    reads = 0
+    const first = sync('12345')
+    first.click()
+    assert.equal(first.disabled, true)
+    first.click()
+    await tick()
+    assert.equal(reads, 1)
+    assert.equal(form.isConnected, true)
+    assert.equal(form.value, '未保存的昵称')
+    assert.match(sync('12345').closest('.hl-item')!.textContent!, /0\.8分.*2 句/)
+    assert.deepEqual(await records(), [['12345', 2, 0.8, '同名'], ['23456', 0, 0, '同名']])
+    sync('12345').click()
+    await tick()
+    assert.equal(reads, 1)
+    add(23456)
+    busy = true
+    sync('23456').click()
+    await tick()
+    assert.match(root.textContent!, /同步失败/)
+    assert.equal(sync('23456').disabled, false)
+    busy = false
+    sync('23456').click()
+    await tick()
+    assert.deepEqual(await records(), [['12345', 2, 0.8, '同名'], ['23456', 2, 0.8, '同名']])
+    await assert.rejects(invoke('studio','syncPersonMessages',[{account:'group:55555'}]), /个人账号/)
+    await assert.rejects(invoke('studio','syncPersonMessages',[{account:'34567'}]), /建档/)
+    // 真实阶段观察只给已经建档的人同步，且与按钮共用游标。
+    add(23456); add(34567)
+    w.onRunPhase({ state:'idle', running:[],enteredAt:new Date().toISOString() })
+    await tick(); await tick()
+    assert.deepEqual(await records(), [['12345', 2, 0.8, '同名'], ['23456', 3, 1.2, '同名']])
+  } finally { await w.stop() }
+})
+
+test('未挂载关系模块显示准确入口，不给出无效按钮', async t => {
+  const { invoke } = create(t, 'light_chat')
+  const { root, button } = await mountStudio(t, invoke)
+  button('关系 / 日子 / 群氛围').click()
+  assert.match(root.textContent!, /场景与开销.*关系与称呼/)
+  assert.doesNotMatch(root.textContent!, /新增此人|同步聊天|新增群氛围|重要日子本/)
+})
+
+test('「同类套话反复出现再提醒」实际点击、保存、重启、旧版保存和取消，不改提示词', async t => {
+  const { dir, cfg, invoke } = create(t, 'custom')
+  const { root, button, tick } = await mountStudio(t, invoke)
+  const read = async (call: typeof invoke) => ((await call('studio','overview',[])) as { custom: CustomStoreData }).custom
+  const input = () => root.querySelector<HTMLInputElement>('input[aria-label="同类套话反复出现再提醒"]')!
+  button('自定义提示词 & 模块').click()
+  assert.equal(input().checked, false)
+  input().click()
+  assert.equal((await read(invoke)).repeatStyle, undefined)
+  button('保存提示词设置').click()
+  await tick()
+  assert.equal(input().checked, true)
+  const fresh = new HumanlikeWorld({ cfg, dataDir: dir, timezone: 'Asia/Shanghai' })
+  const call = fresh.webUi().invoke!
+  assert.equal((await read(call)).repeatStyle, true)
+  await call('studio','saveCustomPrompt',[{ customPrompt: '一块桂花糕' }])
+  assert.equal((await read(call)).repeatStyle, true)
+  const loaded = await mountStudio(t, call)
+  loaded.button('自定义提示词 & 模块').click()
+  const checkbox = loaded.root.querySelector<HTMLInputElement>('input[aria-label="同类套话反复出现再提醒"]')!
+  assert.equal(checkbox.checked,true)
+  checkbox.click()
+  loaded.button('保存提示词设置').click()
+  await loaded.tick()
+  assert.equal((await read(call)).repeatStyle,false)
+  assert.equal((await read(call)).customPrompt,'一块桂花糕')
+  await fresh.stop()
+})
+
+test('关系页按账号和称呼能找到排名四十之后的人，不用逐页展开', async t => {
+  const { invoke, w } = create(t)
+  for (let i=1; i<=48; i++) {
+    await invoke('studio','updatePersonProfile',[{account:String(30000+i),callAs:'成员'+i}])
+  }
+  const { root, button, win }=await mountStudio(t,invoke)
+  button('关系 / 日子 / 群氛围').click()
+  const search=root.querySelector<HTMLInputElement>('input[placeholder^="搜索账号"]')!
+  assert.equal(root.querySelectorAll('button[aria-label^="同步 "]').length,30)
+  for (const query of ['30048', '成员48']) {
+    search.value=query
+    search.dispatchEvent(new win.Event('input',{bubbles:true}))
+    const result=root.querySelectorAll('button[aria-label^="同步 "]')
+    assert.equal(result.length,1)
+    assert.equal(result[0].getAttribute('aria-label'),'同步 30048 的聊天句数和好感')
+    assert.match(root.textContent!,/匹配 1 人 \/ 共 48 人/)
+  }
+  await w.stop()
 })

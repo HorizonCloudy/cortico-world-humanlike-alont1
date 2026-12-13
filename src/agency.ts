@@ -4,6 +4,7 @@ export { privatePocketAccount, type SharePocketItem } from './interest-book.ts'
 export type { AgencyIdea } from './interests.ts'
 import { join } from 'node:path'
 import { normalizeChannelKey } from './room.ts'
+import { isWorkRequest } from './scenes.ts'
 import { createDebouncedJsonWriter, readJsonSafe, type DebouncedJsonWriter } from './store-util.ts'
 
 export const TOPIC_REPEAT_MS = 6 * 3600_000
@@ -297,14 +298,7 @@ export class AgencyEngine {
     if (isGroupChannel(this.lastInboundChannel)) {
       return 'group'
     }
-    const t = this.lastInboundText
-    if (/(?:PR\s*#?\d+|typecheck|npm\s+run|单元测试|CI\b|堆栈|diff|commit)/i.test(t)) {
-      return 'work'
-    }
-    if (t.length >= 10 && /(?:源码|报错|issue|重构|架构)/i.test(t)) {
-      return 'work'
-    }
-    return 'private'
+    return isWorkRequest(this.lastInboundText) ? 'work' : 'private'
   }
 
   /** 检查是否到了每周整理内务的时间（默认 7 天一次）。 */

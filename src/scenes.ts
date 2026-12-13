@@ -29,6 +29,10 @@ export const PRESET_TITLE: Record<HumanlikePreset, string> = {
 }
 export const isPreset = (s: unknown): s is HumanlikePreset =>
   typeof s === 'string' && (PRESETS as readonly string[]).includes(s)
+export function isWorkRequest(text: string): boolean {
+  return /(?:PR\s*#?\d+|typecheck|npm\s+run|单元测试|CI\b|堆栈|diff|commit)/i.test(text)
+    || (text.length >= 10 && /(?:源码|报错|issue|重构|架构)/i.test(text))
+}
 export const minimal = (p?: string) => p === 'light_chat' || p === 'roleplay'
 export const quietScene = (p?: string) => minimal(p) || p === 'daily'
 export const guided = (p?: string) => quietScene(p) || p === 'autonomous'

@@ -75,6 +75,10 @@ test('同号群、派生材料、出站、归档和冲突账号都不能覆盖�
   for (const patch of [
     { senderKey: 'group:12345', meta: { user_id: 12345, conv: { kind: 'group', id } } },
     { senderKey: id, meta: { message_type: 'group', user_id: 12345 } },
+    { senderKey: id, meta: { conv: 'group:77777', channel: 'qq', user: 12345, senderPrivate: 'private:12345' } },
+    { senderKey: dm, meta: { conv: 'group:77777', channel: 'qq', user: 12345 } },
+    { senderKey: dm, meta: { conv: 'private:12345', user: 12345, senderPrivate: 'private:22222' } },
+    { senderKey: dm, meta: { conv: 'private:12345', user: 12345, user_id: 22222, senderId: 12345 } },
     { meta: { user: 67890 } }, { meta: { conv: { kind: 'private', id: '67890' } } },
     { meta: { direction: 'outbound' } }, { meta: { self: true } }, { meta: { sourceEvent: 3 } },
     { contextDelivery: 'archive-only' as const }, { ephemeral: true as const }, { type: 'qq.sent' },

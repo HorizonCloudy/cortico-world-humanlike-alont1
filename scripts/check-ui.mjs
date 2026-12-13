@@ -5,7 +5,8 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
-const tests = ['test/console.test.ts', 'test/interests-ui097.test.ts', 'test/scenes.test.ts']
+const tests = ['test/console.test.ts', 'test/interests-ui097.test.ts', 'test/scenes.test.ts',
+  'test/qq-affinity.test.ts', 'test/style-cue.test.ts']
 const manifest = (dir) => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
 const run = (cwd) => execFileSync(process.execPath, ['--import', 'tsx', '--test', ...tests], { cwd, stdio: 'inherit' })
 

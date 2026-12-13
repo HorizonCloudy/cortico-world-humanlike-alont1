@@ -3,7 +3,11 @@ import type { EventEnvelope, WorldHost } from 'cortico/core/types.ts'
 /** QQ Better 的 text 是给模型看的完整信封，messageText 才是这位发言人写的内容。 */
 export function chatText(event: { text?: unknown; meta?: Record<string, unknown> }): string {
   const text = event.meta?.messageText
-  return typeof text === 'string' ? text : typeof event.text === 'string' ? event.text : ''
+  if (typeof text === 'string') return text
+  // Final 群聊信封可能附带历史、其他人的引文或投递说明，不能据此判断本人的口气。
+  if (typeof event.meta?.conv === 'string' && event.meta.conv.startsWith('group:')
+    && (event.meta.channel === 'qq' || event.meta.senderPrivate || event.meta.messages)) return ''
+  return typeof event.text === 'string' ? event.text : ''
 }
 
 export function chatSpeaker(meta: Record<string, unknown> = {}): string {

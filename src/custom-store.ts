@@ -24,6 +24,8 @@ export interface CustomModule {
 export interface CustomStoreData {
   version: 1
   rpBoostMode: RpBoostMode
+  /** 仅在同一模型、同一会话多次出现同类套话时才提醒。旧档默认逐轮。 */
+  repeatStyle?: boolean
   customPrompt: string
   modules: CustomModule[]
 }
@@ -58,7 +60,12 @@ export class CustomStore {
     return structuredClone(this.data)
   }
 
-  setPrompt(patch: { rpBoostMode?: RpBoostMode; customPrompt?: string }): CustomStoreData {
+  get repeatStyle(): boolean {
+    return this.data.repeatStyle === true
+  }
+
+  setPrompt(patch: { rpBoostMode?: RpBoostMode; customPrompt?: string; repeatStyle?: boolean }): CustomStoreData {
+    if (patch.repeatStyle !== undefined) this.data.repeatStyle = patch.repeatStyle === true
     if (patch.rpBoostMode !== undefined) this.data.rpBoostMode = normalizeMode(patch.rpBoostMode)
     if (patch.customPrompt !== undefined) {
       this.data.customPrompt = String(patch.customPrompt ?? '').trim().slice(0, MAX_PROMPT_CHARS)
@@ -182,6 +189,7 @@ export class CustomStore {
     this.data = {
       version: 1,
       rpBoostMode: normalizeMode(obj.rpBoostMode),
+      ...(typeof obj.repeatStyle === 'boolean' ? { repeatStyle: obj.repeatStyle } : {}),
       customPrompt: typeof obj.customPrompt === 'string' ? obj.customPrompt.slice(0, MAX_PROMPT_CHARS) : '',
       modules: Array.isArray(obj.modules)
         ? obj.modules

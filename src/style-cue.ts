@@ -1,5 +1,8 @@
 import type { EventEnvelope, RunPhase, WorldHost } from 'cortico/core/types.ts'
 import { detectAiCliche } from './hygiene.ts'
+import { RepeatStyle, type StyleSample } from './repeat-style.ts'
+import { isWorkRequest } from './scenes.ts'
+import { chatText } from './chat-events.ts'
 
 const WINDOW = 96
 const MAX_AGE = 30 * 60_000
@@ -26,8 +29,8 @@ function sent(e: EventEnvelope) {
   )
 }
 
-/** Only a fixed style tip leaves this inspection. Never quote the conversation or a nickname. */
-export function nextStyle(events: readonly EventEnvelope[]): string | null {
+/** 会话只有一个，且确实收到了下一轮来信，才检查已受理的上一条。 */
+function incoming(events: readonly EventEnvelope[]) {
   const fresh = events.filter(
     (e) => e.origin === 'external' && !e.ephemeral && e.contextDelivery !== 'archive-only' && !sent(e),
   )
@@ -46,13 +49,26 @@ export function nextStyle(events: readonly EventEnvelope[]): string | null {
     )
   )
     return null
+  return { first, fresh, key, chat: JSON.stringify([first.run, key]) }
+}
+
+function sample(
+  events: readonly EventEnvelope[],
+  batch: NonNullable<ReturnType<typeof incoming>>,
+): StyleSample | null {
+  const { first, key, chat } = batch
   const reply = [...events]
     .reverse()
     .find((e) => !e.ephemeral && e.origin === 'external' && sent(e) && e.run === first.run && room(e) === key)
   if (!reply || reply.cursor >= first.cursor) return null
   if (events.some((e) => e.type === 'qq.recall' && e.run === first.run && room(e) === key)) return null
   const age = Date.parse(first.ts) - Date.parse(reply.ts)
-  if (!Number.isFinite(age) || age < 0 || age > MAX_AGE) return null
+  // Better 的 OneBot 消息时间只有整秒，平台受理回执精确到毫秒。
+  const sameSecond =
+    first.source === 'qqbot' &&
+    first.meta?.messageTs === first.ts &&
+    Date.parse(first.ts) === Math.floor(Date.parse(reply.ts) / 1000) * 1000
+  if (!Number.isFinite(age) || (age < 0 && !sameSecond) || age > MAX_AGE) return null
   let body: string
   if (reply.source === 'qq') {
     const head = /^(?:#(-?\d{1,22}) )?\[(私聊|群「[^\r\n]{1,160}」) \d\d?:\d\d\] 你: /u.exec(reply.text)
@@ -60,11 +76,33 @@ export function nextStyle(events: readonly EventEnvelope[]): string | null {
     if (reply.meta?.message_id != null && head[1] !== String(reply.meta.message_id)) return null
     body = reply.text.slice(head[0].length)
   } else {
-    if (typeof reply.meta?.messageText !== 'string') return null
-    body = reply.meta.messageText
+    // Accepted QQ Better receipts carry the delivered body in meta.text.
+    // Earlier adapters can use messageText. The event's display text includes the envelope.
+    const delivered = reply.meta?.text
+    const normalized = reply.meta?.messageText
+    if (delivered != null && normalized != null && delivered !== normalized) return null
+    const text = delivered ?? normalized
+    if (typeof text !== 'string') return null
+    body = text
   }
+  if (!body.trim()) return null
   const tip = detectAiCliche(body.trim().slice(0, 80), { rpOn: true, workMode: false })
-  return tip ? '〔本轮语感〕' + tip.replace(/^## 聊天语感\n/, '') : null
+  return {
+    chat,
+    at: Date.parse(reply.ts),
+    tip: tip ? '〔本轮语感〕' + tip.replace(/^## 聊天语感\n/, '') : null,
+  }
+}
+
+/** 保留 0.9.10 的默认行为。可选的校准只统计固定提示种类，不留原句。 */
+export function nextStyle(events: readonly EventEnvelope[], repeat?: RepeatStyle, model = ''): string | null {
+  const batch = incoming(events)
+  if (!batch || (repeat && batch.fresh.some((e) => isWorkRequest(chatText(e))))) {
+    repeat?.disconnect()
+    return null
+  }
+  const previous = sample(events, batch)
+  return repeat ? repeat.observe(model, batch.chat, previous) : (previous?.tip ?? null)
 }
 
 /** A single waiting renderer rides the next real batch. It never starts a model turn. */
@@ -75,10 +113,13 @@ export class StyleCue {
   private batch?: { end: number; interleaved: boolean }
   private stopped = false
   private warned = false
+  private readonly repeat = new RepeatStyle()
+  private selectedModel = ''
 
   constructor(
     private readonly host: WorldHost,
     private readonly enabled: () => boolean,
+    private readonly repeatOnly: () => boolean = () => false,
   ) {
     this.reset()
   }
@@ -88,7 +129,22 @@ export class StyleCue {
     this.warned = true
   }
 
+  clearCalibration() {
+    this.repeat.clear()
+    this.selectedModel = ''
+  }
+
+  private model(): string {
+    try {
+      const value = this.host.modelFacts?.model()
+      return typeof value === 'string' ? value.trim() : ''
+    } catch {
+      return ''
+    }
+  }
+
   reset() {
+    this.clearCalibration()
     this.epoch++
     this.pending = false
     this.batch = undefined
@@ -104,6 +160,11 @@ export class StyleCue {
   phase(phase: RunPhase) {
     if (this.stopped) return
     try {
+      if (phase.state === 'model' && this.repeatOnly()) {
+        const model = this.model()
+        if (!this.enabled() || model !== this.selectedModel) this.repeat.disconnect()
+        this.selectedModel = model
+      }
       if (phase.state === 'delivering') {
         this.batch = { end: this.host.store.latestCursor(), interleaved: phase.round !== undefined }
       } else {
@@ -122,6 +183,7 @@ export class StyleCue {
   }
 
   stop() {
+    this.clearCalibration()
     this.stopped = true
     this.epoch++
     this.batch = undefined
@@ -144,7 +206,10 @@ export class StyleCue {
           this.cursor = batch?.end ?? -1
           try {
             this.arm()
-            if (!batch || from < 1 || batch.end < from || batch.interleaved || !this.enabled()) return null
+            if (!batch || from < 1 || batch.end < from || batch.interleaved || !this.enabled()) {
+              this.repeat.disconnect()
+              return null
+            }
             const active = this.epoch
             // Another batch may have been archived already. Never consume pending events.
             let high = batch.end
@@ -154,9 +219,16 @@ export class StyleCue {
             })
             if (active !== this.epoch || this.stopped || !this.enabled()) return null
             this.cursor = high
-            if (high < from || high - from >= WINDOW) return null
-            return nextStyle(this.host.store.range({ fromCursor: from, toCursor: high, limit: WINDOW }))
+            if (high < from || high - from >= WINDOW) {
+              this.repeat.disconnect()
+              return null
+            }
+            const events = this.host.store.range({ fromCursor: from, toCursor: high, limit: WINDOW })
+            if (!this.repeatOnly()) return nextStyle(events)
+            this.selectedModel = this.model()
+            return nextStyle(events, this.repeat, this.selectedModel)
           } catch {
+            this.repeat.disconnect()
             this.warn()
             return null
           }

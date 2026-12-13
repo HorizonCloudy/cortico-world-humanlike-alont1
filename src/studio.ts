@@ -73,6 +73,7 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     return {
       sceneConsole: true,
       preset: ctx.cfg.preset ?? 'custom',
+      supportsStyleCue: resolveRpBoost(ctx.cfg),
       rpBoostBuiltin: ctx.custom.builtinActive(resolveRpBoost(ctx.cfg), ctx.cfg.customPrompt),
       compactTools: ctx.cfg.compactTools !== false,
       lifeProfile: ctx.cfg.life?.profile ?? 'default',
@@ -103,6 +104,7 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
   if (method === 'saveCustomPrompt') {
     return ctx.custom.setPrompt({
       rpBoostMode: payload.rpBoostMode as RpBoostMode | undefined,
+      repeatStyle: typeof payload.repeatStyle === 'boolean' ? payload.repeatStyle : undefined,
       customPrompt: typeof payload.customPrompt === 'string' ? payload.customPrompt : undefined,
     })
   }
@@ -124,6 +126,11 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     const ok = ctx.custom.deleteModule(String(payload.id ?? ''))
     if (!ok) throw new Error('未找到对应的自定义模块')
     return { ok: true }
+  }
+  if (method === 'syncPersonMessages') {
+    if (!affinityMod) throw new Error('交情模块（affinity）未启用')
+    const message = await affinityMod.syncPerson(String(payload.account ?? ''))
+    return { message, affinity: affinityMod.studioSnapshot() }
   }
   if (method === 'updatePersonProfile') {
     if (!affinityMod) throw new Error('交情模块（affinity）未启用')
