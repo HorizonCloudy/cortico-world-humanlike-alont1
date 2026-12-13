@@ -1,16 +1,28 @@
-import { chooseIdea, comparable, type AgencyIdea, type InterestCard } from './interests.ts'
-import { InterestBook, loadInterestState, privatePocketAccount, type InterestState, type SharePocketItem } from './interest-book.ts'
-export { privatePocketAccount, type SharePocketItem } from './interest-book.ts'
-export type { AgencyIdea } from './interests.ts'
 import { join } from 'node:path'
 import { normalizeChannelKey } from './room.ts'
-import { isWorkRequest } from './scenes.ts'
 import { createDebouncedJsonWriter, readJsonSafe, type DebouncedJsonWriter } from './store-util.ts'
 
 export const TOPIC_REPEAT_MS = 6 * 3600_000
 const CLOSURE_IDLE_MS = 20 * 60_000
 const TIDY_INTERVAL_MS = 7 * 24 * 3600_000
 const CLOSING_RE = /(?:晚安|拜拜|bye+|先这样|回头聊|明天见|睡了|先睡了|下线|溜了|吃饭去了|先忙了)/i
+
+export interface AgencyIdea {
+  id: string
+  topic: string
+  why?: string
+  createdAt: number
+  expiresAt: number
+}
+
+export interface SharePocketItem {
+  id: string
+  topic: string
+  content: string
+  target?: string
+  createdAt: number
+  expiresAt: number
+}
 
 export interface ClosureState {
   lastAt: number
@@ -19,14 +31,13 @@ export interface ClosureState {
   reason?: 'explicit-farewell' | 'idle'
 }
 
-interface SharedTopic { topic: string; at: number; target?: string; ideaId?: string }
-
-interface AgencyData extends InterestState {
+interface AgencyData {
   version: 1
+  ideas: AgencyIdea[]
+  pocket: SharePocketItem[]
   recentTopics: Array<{ key: string; topic: string; at: number }>
   topicWeights?: Record<string, number>
-  lastSharedTopic?: SharedTopic
-  sharedByRecipient?: Record<string, SharedTopic>
+  lastSharedTopic?: { topic: string; at: number }
   lastTidyAt?: number
   closure: Record<string, ClosureState>
   overnightEcho?: { day: string; note: string; consumed?: boolean }
@@ -43,20 +54,12 @@ export function topicKey(text: string): string {
     .slice(0, 16)
 }
 
-/** topicKey 会去掉标点，故 dm: 前缀不会与通用话题键冲突。 */
-function feedbackKey(topic: string, target?: string): string {
-  const key = topicKey(topic)
-  if (!key || target === undefined) return key
-  const account = privatePocketAccount(target)
-  return account ? `dm:${account}:${key}` : ''
-}
-
 /** 自主性引擎：念头孵化器 + 待分享口袋 + 6 小时防复读 + 对话收尾消化。 */
 export class AgencyEngine {
   private readonly file: string
   private readonly writer: DebouncedJsonWriter
   private data: AgencyData = { version: 1, ideas: [], pocket: [], recentTopics: [], topicWeights: {}, closure: {} }
-  private book!: InterestBook
+  private nextId = 1
   private lastInboundChannel = ''
   private lastInboundText = ''
   private readonly groupColdStreaks = new Map<string, number>()
@@ -77,7 +80,8 @@ export class AgencyEngine {
     const raw = readJsonSafe<Partial<AgencyData>>(this.file, () => ({}), 'agency.json')
     this.data = {
       version: 1,
-      ...loadInterestState(raw),
+      ideas: Array.isArray(raw.ideas) ? raw.ideas.filter((x): x is AgencyIdea => Boolean(x && typeof x.topic === 'string')) : [],
+      pocket: Array.isArray(raw.pocket) ? raw.pocket.filter((x): x is SharePocketItem => Boolean(x && typeof x.content === 'string')) : [],
       recentTopics: Array.isArray(raw.recentTopics) ? raw.recentTopics.filter((x) => Boolean(x && typeof x.key === 'string')) : [],
       topicWeights: raw.topicWeights && typeof raw.topicWeights === 'object' ? raw.topicWeights : {},
       lastSharedTopic: raw.lastSharedTopic && typeof raw.lastSharedTopic.topic === 'string' ? raw.lastSharedTopic : undefined,
@@ -94,16 +98,6 @@ export class AgencyEngine {
         : [],
       groupColdStreaks: raw.groupColdStreaks && typeof raw.groupColdStreaks === 'object' ? { ...raw.groupColdStreaks } : {},
     }
-    // 旧版只保留最后一条；按收件人恢复尚在反馈窗口的私聊，避免下一条群消息覆盖。
-    const pending = this.data.sharedByRecipient = {} as Record<string, SharedTopic>
-    const old = this.data.lastSharedTopic
-    if (old?.target !== undefined || old?.ideaId) this.data.lastSharedTopic = undefined
-    const shares = [...Object.values(raw.sharedByRecipient ?? {}), old]
-    for (const item of shares) {
-      const account = privatePocketAccount(item?.target)
-      if (account && item && typeof item.topic === 'string' && Number.isFinite(item.at)) pending[account] = item
-    }
-    this.book = new InterestBook(this.data, this.now, () => this.save())
     this.groupColdStreaks.clear()
     for (const [k, v] of Object.entries(this.data.groupColdStreaks ?? {})) {
       if (Number.isFinite(v) && v > 0) this.groupColdStreaks.set(normalizeChannelKey(k), Math.floor(v))
@@ -121,12 +115,14 @@ export class AgencyEngine {
     this.prune()
   }
 
+  private genId(prefix: string): string {
+    return `${prefix}_${this.now().toString(36)}_${this.nextId++}`
+  }
+
   private prune(now = this.now()): boolean {
     const before = this.data.ideas.length + this.data.pocket.length + this.data.recentTopics.length
-    this.book.prune(now)
-    for (const [account, item] of Object.entries(this.data.sharedByRecipient ?? {})) {
-      if (now - item.at > 30 * 60_000) delete this.data.sharedByRecipient![account]
-    }
+    this.data.ideas = this.data.ideas.filter((x) => x.expiresAt > now).slice(-20)
+    this.data.pocket = this.data.pocket.filter((x) => x.expiresAt > now).slice(-8)
     this.data.recentTopics = this.data.recentTopics.filter((x) => now - x.at < TOPIC_REPEAT_MS).slice(-30)
     return before !== this.data.ideas.length + this.data.pocket.length + this.data.recentTopics.length
   }
@@ -146,94 +142,134 @@ export class AgencyEngine {
     return this.data.recentTopics.some((item) => item.key === key && now - item.at < TOPIC_REPEAT_MS)
   }
 
-  markTopicShared(topic: string, now = this.now(), target?: string, ideaId?: string): void {
+  markTopicShared(topic: string, now = this.now()): void {
     const key = topicKey(topic)
     if (!key) return
     this.prune(now)
     this.data.recentTopics = this.data.recentTopics.filter((item) => item.key !== key)
     this.data.recentTopics.push({ key, topic: topic.slice(0, 40), at: now })
-    const account = privatePocketAccount(target)
-    const entry = { topic: topic.slice(0, 40), at: now, ...(target ? { target } : {}), ...(ideaId ? { ideaId } : {}) }
-    if (account) (this.data.sharedByRecipient ??= {})[account] = entry
-    else if (!target && !ideaId) this.data.lastSharedTopic = entry
+    this.data.lastSharedTopic = { topic: topic.slice(0, 40), at: now }
     this.save()
   }
 
   /** 根据对方后续反应微调话题默契权重（-3 到 +5）。 */
-  recordTopicFeedback(topic: string, positive: boolean, target?: string): number {
-    const key = feedbackKey(topic, target)
+  recordTopicFeedback(topic: string, positive: boolean): number {
+    const key = topicKey(topic)
     if (!key) return 0
     this.data.topicWeights ??= {}
-    const cur = this.topicWeight(topic, target)
+    const cur = this.data.topicWeights[key] ?? 0
     const next = Math.max(-3, Math.min(5, cur + (positive ? 1 : -1)))
     this.data.topicWeights[key] = next
     this.save()
     return next
   }
 
-  topicWeight(topic: string, target?: string): number {
-    const key = feedbackKey(topic, target)
-    const value = this.data.topicWeights?.[key]
-    return key && Number.isFinite(value) ? Number(value) : 0
+  topicWeight(topic: string): number {
+    const key = topicKey(topic)
+    return key ? (this.data.topicWeights?.[key] ?? 0) : 0
   }
 
-  addIdea(topic: string, why?: string, ttlHours = 168) { return this.book.addIdea(topic, why, ttlHours) }
-  resolveIdea(id?: string) { return this.book.resolveIdea(id) }
-  addPocket(topic: string, content: string, target?: string, ttlHours = 24) {
-    return this.book.addPocket(topic, content, target, ttlHours)
+  addIdea(topic: string, why?: string, ttlHours = 168): AgencyIdea {
+    const clean = topic.trim().slice(0, 60)
+    if (!clean) throw new Error('topic 不能为空')
+    const now = this.now()
+    this.prune(now)
+    const existing = this.data.ideas.find((x) => topicKey(x.topic) === topicKey(clean))
+    if (existing) {
+      if (why?.trim()) existing.why = why.trim().slice(0, 100)
+      existing.expiresAt = now + Math.max(1, ttlHours) * 3600_000
+      this.save()
+      return existing
+    }
+    const item: AgencyIdea = {
+      id: this.genId('idea'),
+      topic: clean,
+      ...(why?.trim() ? { why: why.trim().slice(0, 100) } : {}),
+      createdAt: now,
+      expiresAt: now + Math.max(1, ttlHours) * 3600_000,
+    }
+    this.data.ideas.push(item)
+    this.prune(now)
+    this.save()
+    return item
   }
-  drop(id: string) { return this.book.drop(id) }
-  freeTimePlan(seed?: string, now = this.now()) {
-    return this.book.freeTimePlan(seed || this.data.preferences?.[0], now)
+
+  resolveIdea(id?: string): AgencyIdea | null {
+    const now = this.now()
+    this.prune(now)
+    const idx = id ? this.data.ideas.findIndex((x) => x.id === id) : 0
+    if (idx < 0 || idx >= this.data.ideas.length) return null
+    const [removed] = this.data.ideas.splice(idx, 1)
+    this.save()
+    return removed ?? null
   }
-  settleFreeTime(key: string, now = this.now()) { this.book.settleFreeTime(key, now) }
-  pickIdeaForFreeTime() { return this.book.pickIdeaForFreeTime() }
-  pauseInterest(id: string, paused: boolean) { return this.book.pauseInterest(id, paused) }
-  recordProgress(id: string, input: Record<string, unknown>, target?: string) {
-    return this.book.recordProgress(id, input, target)
+
+  addPocket(topic: string, content: string, target?: string, ttlHours = 24): SharePocketItem {
+    const cleanTopic = topic.trim().slice(0, 40)
+    const cleanContent = content.trim().slice(0, 160)
+    if (!cleanTopic || !cleanContent) throw new Error('topic 与 content 不能为空')
+    const now = this.now()
+    this.prune(now)
+    const item: SharePocketItem = {
+      id: this.genId('pkt'),
+      topic: cleanTopic,
+      content: cleanContent,
+      ...(target?.trim() ? { target: target.trim().slice(0, 40) } : {}),
+      createdAt: now,
+      expiresAt: now + Math.max(1, ttlHours) * 3600_000,
+    }
+    this.data.pocket.push(item)
+    this.prune(now)
+    this.save()
+    return item
   }
-  markOffered(id: string, now = this.now()) { this.book.markOffered(id, now) }
-  pocketById(id: string) { return this.book.pocketById(id) }
-  interestCards(): InterestCard[] { return this.book.interestCards() }
 
   markPocketShared(id?: string): SharePocketItem | null {
     const now = this.now()
     this.prune(now)
-    // 旧调用可省略 id，但不能误删排在前面的定向口袋。
-    const idx = this.data.pocket.findIndex((x) => id ? x.id === id : x.target === undefined && this.book.canShare(x, now))
+    const idx = id ? this.data.pocket.findIndex((x) => x.id === id) : 0
     if (idx < 0 || idx >= this.data.pocket.length) return null
     const [removed] = this.data.pocket.splice(idx, 1)
-    if (removed && topicKey(removed.topic)) this.markTopicShared(removed.topic, now, removed.target, removed.ideaId)
+    if (removed) this.markTopicShared(removed.topic, now)
     else this.save()
     return removed ?? null
   }
 
-  /** 优先挑留给当前私聊对象的小事。没有明确收件人的共享前缀只能看到通用条目。 */
-  pickShareable(now = this.now(), target?: string): SharePocketItem | null {
+  drop(id: string): boolean {
+    const ideasBefore = this.data.ideas.length
+    const pocketBefore = this.data.pocket.length
+    this.data.ideas = this.data.ideas.filter((x) => x.id !== id)
+    this.data.pocket = this.data.pocket.filter((x) => x.id !== id)
+    const changed = this.data.ideas.length !== ideasBefore || this.data.pocket.length !== pocketBefore
+    if (changed) this.save()
+    return changed
+  }
+
+  /** 为自由时间挑选一条尚未探索的念头（按默契权重优先）。 */
+  pickIdeaForFreeTime(): AgencyIdea | null {
+    this.prune()
+    if (!this.data.ideas.length) return null
+    return [...this.data.ideas].sort((a, b) => this.topicWeight(b.topic) - this.topicWeight(a.topic))[0] ?? null
+  }
+
+  /** 为主动搭话挑选一条未过期且 6 小时内未重复的待分享小事（按默契权重优先）。 */
+  pickShareable(now = this.now()): SharePocketItem | null {
     this.prune(now)
-    const candidates = this.data.pocket.filter(item => this.book.canShare(item, now, target)
-      && !this.data.recentTopics.some(t => t.key === topicKey(item.topic)))
-    return candidates.sort((a, b) =>
-      Number(Boolean(b.target)) - Number(Boolean(a.target)) || this.topicWeight(b.topic, b.target) - this.topicWeight(a.topic, a.target)
-    )[0] ?? null
+    const candidates = this.data.pocket.filter((item) => !this.isTopicRepeated(item.topic, now))
+    if (!candidates.length) return null
+    return [...candidates].sort((a, b) => this.topicWeight(b.topic) - this.topicWeight(a.topic))[0] ?? null
   }
 
   /** 记录通道消息并判断是否自然收尾，同时顺带更新最近分享话题的互动反馈。 */
   touchChannel(channel: string, text: string, at = this.now()): { closed: boolean; reason?: 'explicit-farewell' | 'idle' } {
     const clean = text.trim()
-    const account = privatePocketAccount(channel)
-    const personal = account ? this.data.sharedByRecipient?.[account] : undefined
-    const recentShare = personal ?? this.data.lastSharedTopic
-    if (recentShare && at >= recentShare.at && at - recentShare.at <= 30 * 60_000 && clean) {
-      // 不感兴趣和临时忙分开处理。只保留自己的探索，不再把这条兴趣排给对方。
-      const stopTopic = /^(?:我)?(?:真的?|完全|以后)?(?:对这个(?:话题)?(?:没兴趣|不感兴趣)|不想(?:再)?(?:听|聊)(?:这个|这事|这个话题)|(?:别|不要)(?:再)?(?:跟我)?(?:提|说|聊)(?:这个|这事|这个话题))(?:了|啦|啊|吧)?[。！!~～]*$/u.test(clean)
-      if (stopTopic && recentShare.ideaId) this.book.keepPrivate(recentShare.ideaId)
-      const cold = stopTopic || /^(?:哦+|嗯+|行吧?|好吧?|忙|知道了|ok|\.|。|…+)$/i.test(clean)
+    const recentShare = this.data.lastSharedTopic
+    if (recentShare && at - recentShare.at <= 30 * 60_000 && clean) {
+      const cold = /^(?:哦+|嗯+|行吧?|好吧?|忙|知道了|ok|\.|。|…+)$/i.test(clean)
       const warm = clean.length >= 12 || /[？?！!]/.test(clean) || /(?:哈哈|233|666|牛逼?|绝了|笑死|草|确实|真的假的|卧槽|离谱)/i.test(clean)
-      if (cold) this.recordTopicFeedback(recentShare.topic, false, recentShare.target)
-      else if (warm) this.recordTopicFeedback(recentShare.topic, true, recentShare.target)
-      if (personal && account) delete this.data.sharedByRecipient![account]
-      else this.data.lastSharedTopic = undefined
+      if (cold) this.recordTopicFeedback(recentShare.topic, false)
+      else if (warm) this.recordTopicFeedback(recentShare.topic, true)
+      this.data.lastSharedTopic = undefined
     }
     const key = String(channel || 'default')
     const normKey = normalizeChannelKey(key)
@@ -298,7 +334,14 @@ export class AgencyEngine {
     if (isGroupChannel(this.lastInboundChannel)) {
       return 'group'
     }
-    return isWorkRequest(this.lastInboundText) ? 'work' : 'private'
+    const t = this.lastInboundText
+    if (/(?:PR\s*#?\d+|typecheck|npm\s+run|单元测试|CI\b|堆栈|diff|commit)/i.test(t)) {
+      return 'work'
+    }
+    if (t.length >= 10 && /(?:源码|报错|issue|重构|架构)/i.test(t)) {
+      return 'work'
+    }
+    return 'private'
   }
 
   /** 检查是否到了每周整理内务的时间（默认 7 天一次）。 */
@@ -311,7 +354,7 @@ export class AgencyEngine {
   distillHotTopics(limit = 5): Array<{ topic: string; weight: number }> {
     const weights = this.data.topicWeights ?? {}
     return Object.entries(weights)
-      .filter(([key, w]) => !key.startsWith('dm:') && w >= 2 && !this.book.isPrivateTopic(key))
+      .filter(([, w]) => w >= 2)
       .sort((a, b) => b[1] - a[1])
       .slice(0, limit)
       .map(([topic, weight]) => ({ topic, weight }))
@@ -327,7 +370,7 @@ export class AgencyEngine {
     const dedupedReversed: AgencyIdea[] = []
     for (let i = this.data.ideas.length - 1; i >= 0; i -= 1) {
       const idea = this.data.ideas[i]!
-      const key = comparable(idea.topic) || idea.id
+      const key = topicKey(idea.topic) || idea.id
       if (seenIdeaKeys.has(key)) continue
       seenIdeaKeys.add(key)
       dedupedReversed.push(idea)
@@ -354,18 +397,6 @@ export class AgencyEngine {
     }
   }
 
-  /** 可从群聊调用的工具只给数量及非定向条目，详细笔记留在本机面板。 */
-  modelStatus() {
-    const state = this.snapshot()
-    return {
-      ideas: state.ideas.map(i => ({ id: i.id, progressCount: i.steps?.length ?? 0 })),
-      pocket: state.pocket.filter(p => this.book.canShare(p, this.now())),
-      privateCount: state.pocket.filter(p => p.target).length,
-      recentTopicsCount: state.recentTopicsCount,
-      preferences: state.preferences.filter(t => !this.book.isPrivateTopic(t)),
-    }
-  }
-
   snapshot(): {
     ideas: AgencyIdea[]
     pocket: SharePocketItem[]
@@ -377,8 +408,8 @@ export class AgencyEngine {
     this.prune()
     const now = this.now()
     return {
-      ideas: this.data.ideas.map(i => ({ ...i, ...(i.steps ? { steps: i.steps.map(s => ({ ...s })) } : {}) })),
-      pocket: this.data.pocket.map(p => ({ ...p })),
+      ideas: [...this.data.ideas],
+      pocket: [...this.data.pocket],
       recentTopicsCount: this.data.recentTopics.length,
       hotTopics: this.distillHotTopics(5),
       preferences: [...(this.data.preferences ?? [])],
@@ -453,48 +484,55 @@ export class AgencyEngine {
   }
 
   /** 自由时间自主行动建议：有未探索念头就去查并存口袋，否则围绕长期偏好自找乐子或记短碎碎念。 */
-  freeTimeSuggestion(now = this.now(), pulseRef: string | null = 'humanlike_pulse(action="note")'): string {
+  freeTimeSuggestion(now = this.now()): string {
     this.prune(now)
-    const idea = chooseIdea(this.data.ideas, now)
+    const idea = this.data.ideas[0]
     if (idea) {
-      if (this.book.isPrivateTopic(idea.topic)) return this.book.freeTimePlan(undefined, now).hint
-      return `又想起「${idea.topic}」。有值得聊的发现，可以用 humanlike_agency(action="pocket") 留着。`
+      return `手头留着个想翻翻的念头「${idea.topic}」——可以趁现在查一下，有意思的话顺手存进待分享口袋（humanlike_agency action="stash"），没兴致就先放着。`
     }
     const pref = (this.data.preferences ?? [])[0]
-    const note = pulseRef ? `（${pulseRef}）` : ''
     if (pref) {
-      return `也可以围绕你最近偏爱的「${pref}」随便翻点新东西，或把今天印象最深的小事记成一句短碎碎念${note}。`
+      return `也可以围绕你最近偏爱的「${pref}」随便翻点新东西，或把今天印象最深的小事记成一句短碎碎念（humanlike_pulse action="note"）。`
     }
-    return `也可以把今天印象最深的一件小事记成一句短碎碎念${note}，或者什么都不做直接发呆。`
+    return '也可以把今天印象最深的一件小事记成一句短碎碎念（humanlike_pulse action="note"），或者什么都不做直接发呆。'
   }
 
-  /** 只有可供当前对象分享的内容才提供开口由头。 */
-  desireToSpeak(now = this.now(), target?: string): { boost: number; cue: string; pocketId?: string } {
-    const share = this.pickShareable(now, target)
+  /** 表达欲与开口动机：有热乎分享物或未消化隔夜余温时，给主动搭话提供真实由头与轻微加权。 */
+  desireToSpeak(now = this.now()): { boost: number; cue: string } {
+    this.prune(now)
+    const share = this.pickShareable(now)
     if (share) {
       return {
         boost: 0.25,
-        pocketId: share.id,
-        cue: `想聊聊「${share.topic}」：${share.content}`,
+        cue: `手头攒着个想分享的小发现「${share.topic}」：${share.content}`,
       }
     }
-    // 隔夜心情没有可靠的收件人，只供本地单场景预览。
+    const echo = this.data.overnightEcho
+    if (echo && !echo.consumed) {
+      const today = localDayKey(now, this.timezone)
+      if (echo.day < today) {
+        return {
+          boost: 0.15,
+          cue: `还留着一点昨晚的余温：${echo.note}`,
+        }
+      }
+    }
     return { boost: 0, cue: '' }
   }
 
   /** 前缀注入（仅在真有未探索念头、待分享口袋、隔夜余温、足迹或偏好时才占 1-3 行，平时零占位）。 */
-  toPromptSection(now = this.now(), includeIdeas = true): string {
+  toPromptSection(now = this.now()): string {
     this.prune(now)
-    if (includeIdeas && this.isTidyDue(now)) this.tidyAndDistillPreferences(now)
+    if (this.isTidyDue(now)) this.tidyAndDistillPreferences(now)
     const shareable = this.pickShareable(now)
-    const idea = includeIdeas && this.data.ideas.find(i => !this.book.isPrivateTopic(i.topic) && !i.steps?.length && !(i.pausedUntil && i.pausedUntil > now) && !i.lastOfferedAt)
-    const echo = includeIdeas ? this.consumeOvernightEcho(now) : ''
-    const footprints = includeIdeas ? (this.data.footprints ?? []).filter((f) => now - f.at <= 12 * 3_600_000).slice(-3) : []
-    const prefs = (this.data.preferences ?? []).filter(t => !this.book.isPrivateTopic(t)).slice(0, 3)
+    const idea = this.data.ideas[0]
+    const echo = this.consumeOvernightEcho(now)
+    const footprints = (this.data.footprints ?? []).filter((f) => now - f.at <= 12 * 3_600_000).slice(-3)
+    const prefs = (this.data.preferences ?? []).slice(0, 3)
     if (!shareable && !idea && !echo && !footprints.length && !prefs.length) return ''
-    const lines: string[] = ['## 心里惦记的事']
+    const lines: string[] = ['## 念头与待分享口袋（仅供参考，找自然时机再用，不要硬塞）']
     if (echo) {
-      lines.push(`- 昨晚还留着的一点余温：${echo}`)
+      lines.push(`- 昨晚还留着的一点余温（刚醒来顺口记得即可，不硬提）：${echo}`)
     }
     if (footprints.length) {
       lines.push(`- 今天刚干过的小事：${footprints.map((f) => f.summary).join('；')}`)
@@ -503,10 +541,10 @@ export class AgencyEngine {
       lines.push(`- 近期慢慢养成的偏爱话题：${prefs.join(' / ')}`)
     }
     if (shareable) {
-      lines.push(`- 攒着想找机会聊的一件事「${shareable.topic}」——${shareable.content}（只在确实聊到后用 humanlike_agency(action="shared", id="${shareable.id}") 划掉）`)
+      lines.push(`- 攒着想找机会聊的一件事（id=${shareable.id}）：「${shareable.topic}」——${shareable.content}（聊完可调 humanlike_agency action="shared" 划掉）`)
     }
     if (idea) {
-      lines.push(`- 心里还留着个想自己翻翻看的问题（id=${idea.id}）：「${idea.topic}」${idea.why ? `（${idea.why}）` : ''}（有新想法可用 humanlike_agency 的 progress 记下）`)
+      lines.push(`- 心里还留着个想自己翻翻看的问题（id=${idea.id}）：「${idea.topic}」${idea.why ? `（${idea.why}）` : ''}（空闲时有兴趣再去查，查完调 action="resolve_idea"）`)
     }
     return lines.join('\n')
   }

@@ -13,11 +13,9 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { EventEnvelope, ToolDef, World, WorldWebUiDecl, WorldHost } from 'cortico/core/types.ts';
+import type { ToolDef, World, WorldWebUiDecl, WorldHost } from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts'
 import { nowIso } from 'cortico/core/util.ts';
-import { chatSpeaker, chatText } from '../../chat-events.ts';
-import { qqMessages } from '../../qq-messages.ts';
 import { LIFE_CONFIG_GROUP, type LifeConfigSection } from './config.ts';
 import { createDebouncedJsonWriter, readJsonSafe, type DebouncedJsonWriter } from '../../store-util.ts'
 import type { RhythmScheduler } from '../../rhythm.ts'
@@ -29,7 +27,7 @@ import {
   TONE_OF, TONE_FALLBACK, energyModifier,
   type Weighted, type EventChain,
 } from './content.ts';
-import { computeUtility, type UtilityResult } from './utility.ts';
+import { computeUtility } from './utility.ts';
 
 /** 环境提示词模板。role=envPrompt 的声明缺了就不进系统前缀，所以必须在 console() 里报出来。 */
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
@@ -82,49 +80,6 @@ function pick(list: readonly Weighted[], exclude?: string): string {
 const minutes = (n: number): number => n * 60_000;
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 
-interface PrivateTurn { at: number; pauseUntil: number; source: string }
-
-const ROOM_KEY = /(?:^|[.:])(?:group|guild|channel|room|discuss)(?:[.:]|$)/i;
-const QQ_ID = /^[1-9]\d{4,11}$/;
-
-/** 私聊键和裸账号查同一个对象。群号即使和账号相同也不能成为收件人。 */
-function privateId(raw: unknown): string | null {
-  const key = normalizeAccountId(raw);
-  if (!key || ROOM_KEY.test(key)) return null;
-  return normalizeAccountId(key.replace(/^(?:qq(?:bot)?[.:])?(?:private|c2c|dm)[.:]/i, ''));
-}
-
-function privateTurnId(event: EventEnvelope): string | null {
-  if (!isInboundChatMessage(event) || ROOM_KEY.test(event.senderKey ?? '')) return null;
-  const meta = event.meta ?? {};
-  for (const value of [meta.conv, meta.target]) {
-    if (value && typeof value === 'object' && ROOM_KEY.test(String((value as { kind?: unknown }).kind))) return null;
-  }
-  if (ROOM_KEY.test(String(meta.message_type))) return null;
-  if (event.source === 'qqbot' || event.source === 'qq') {
-    // 群里认得出这个人，不能由此推断对方发过私聊，或取消上次私聊的勿扰。
-    const messages = qqMessages(event);
-    const first = messages?.[0];
-    if (!first || !QQ_ID.test(first.account) || first.room !== 'private:' + first.account) return null;
-    return first.account;
-  }
-  return privateId(meta.user_id ?? event.senderKey ?? chatSpeaker(meta));
-}
-
-/** 只认本人明确的收尾，避免把“她说晚安”“先忙完了”之类误判为勿扰。 */
-function pauseMs(text: string): number {
-  const parts = text.replace(/\[(?:图片|表情|动图)[^\]]*\]/g, '')
-    .split(/[，,。！!~～.…\n]/u).map(s => s.trim()).filter(Boolean);
-  let last = parts.pop() ?? '';
-  if (/^(?:回头聊|晚点再聊|明天见|明天聊|拜拜|宝宝|宝贝)[啦哈哦啊呀]*$/u.test(last)) last = parts.pop() ?? '';
-  if (/^那?我?先?去?忙(?:一?会儿?)?[了啦哈哦啊]*$/u.test(last)) return minutes(120);
-  if (/^(?:先|现在|暂时)?(?:不要|别)再?来?(?:打扰|烦|吵|找|联系)我?[了啦哈哦啊]*$/u.test(last)
-    || /^(?:(?:宝宝|宝贝|那)?(?:晚安)+(?:宝宝|宝贝)?|那?我?要?先?去?睡觉?了)[啦哈哦啊呀]*$/u.test(last)) {
-    return minutes(480);
-  }
-  return 0;
-}
-
 export class LifeWorld implements World {
   readonly id = 'life';
   private state: LifeState;
@@ -138,10 +93,10 @@ export class LifeWorld implements World {
   private lastFavoredReachAt: number | null = null;
   private lastReachAttemptAt: number | null = null;
   private lastFavoredReachAttemptAt: number | null = null;
+  /** 上次跟那个人说上话是什么时候（从好感度账本读，不只看主动搭话） */
   private lastFavoredHeardAt: number | null = null;
-  /** 只在内存保留最新私聊的时间、收尾截止时间及平台，不保存聊天原文。 */
-  private readonly privateTurns = new Map<string, Map<string, PrivateTurn>>();
-  private heardCursor?: number;
+  private readonly heardAt = new Map<string, number>();
+  private readonly heardSource = new Map<string, string>();
   private pendingReach: Promise<void> = Promise.resolve();
   private reaching = false;
   private dirty = false;
@@ -152,7 +107,7 @@ export class LifeWorld implements World {
   /** 好感度账本，用来挑"想找谁" */
   private readonly affinityFile: string;
 
-  constructor(private readonly opts: { cfg: LifeConfigSection; dataDir: string; timezone: string; affinityCfg?: AffinityConfigSection; rhythm?: RhythmScheduler; crossWorld?: CrossWorldAggregator; moodOverride?: () => string | null; onReachOut?: (info: { target: string; isFavored: boolean }) => void; desireProvider?: (target?: string) => { boost: number; cue: string; pocketId?: string }; isOthersTalking?: () => boolean }) {
+  constructor(private readonly opts: { cfg: LifeConfigSection; dataDir: string; timezone: string; affinityCfg?: AffinityConfigSection; rhythm?: RhythmScheduler; crossWorld?: CrossWorldAggregator; moodOverride?: () => string | null; onReachOut?: (info: { target: string; isFavored: boolean }) => void; desireProvider?: () => { boost: number; cue: string }; isOthersTalking?: () => boolean }) {
     this.file = join(opts.dataDir, 'life.json');
     this.affinityFile = join(opts.dataDir, 'affinity.json');
     this.writer = createDebouncedJsonWriter(this.file, 500, 1)
@@ -160,6 +115,9 @@ export class LifeWorld implements World {
     this.crossWorld = opts.crossWorld
     this.state = this.load() ?? this.fresh();
     this.tick();
+    // 首次也要落一次盘：fresh() 刚生成的状态在活动间隔内不会「有变化」，
+    // 不主动写的话 life.json 会一直不存在，重启就重置成另一个状态。
+    this.markDirty();
   }
 
   private now(): Date {
@@ -193,7 +151,7 @@ export class LifeWorld implements World {
     this.state.lastFavoredReachAt = this.lastFavoredReachAt ?? undefined
     this.state.lastReachAttemptAt = this.lastReachAttemptAt ?? undefined
     this.state.lastFavoredReachAttemptAt = this.lastFavoredReachAttemptAt ?? undefined
-    if (this.host) this.writer.schedule(this.state)
+    this.writer.schedule(this.state)
   }
 
   private flush(): void {
@@ -373,7 +331,7 @@ export class LifeWorld implements World {
     const s = this.state;
     // 睡着的时候「随便聊」撑不住——先看是不是在睡
     if (/睡死|睡着了|午睡|入眠|赖床/.test(s.activity)) {
-      return '刚被吵醒，反应慢半拍。困得睁不开眼，含糊地应一声也好。';
+      return '你本来在睡。被吵醒了，反应慢半拍、含含糊糊，话很短（一两个字，或者直接说想睡）。别热情，也别长篇大论';
     }
     // 真实情绪（内在情绪 / 心境余韵）优先于模拟心情；映射不到就回落到模拟心情。
     const mood = this.opts.moodOverride?.() || s.mood;
@@ -385,28 +343,20 @@ export class LifeWorld implements World {
   }
 
   /** 写进系统前缀的一段。 */
-  toPromptBlock(preview = false): string {
-    const s = preview ? this.state : this.tick();
-    const energyLabel = /睡死|睡着了|午睡|入眠|赖床/.test(s.activity) ? '睡意还没散' : s.energy < ENERGY_LOW ? '犯困没电' : s.energy > ENERGY_HIGH ? '精神不错' : '状态正常';
+  toPromptBlock(): string {
+    const s = this.tick();
+    const energyLabel = s.energy < ENERGY_LOW ? '犯困没电' : s.energy > ENERGY_HIGH ? '精神不错' : '状态正常';
     return [
-      `- 当前状态：${energyLabel}。`,
+      `- 当前状态：${energyLabel}，今天记了 ${s.events.length} 件小事（记录不是指令）。`,
       `- 说话语气：${this.tone()}`,
     ].join('\n');
   }
 
   // ── World 契约 ──────────────────────────────────────────────────────────
 
-  previewPromptVars(): Promise<Record<string, string>> {
-    return this.promptVars(true)
-  }
-
-  envPromptVars(): Promise<Record<string, string>> {
-    return this.promptVars(false)
-  }
-
-  private async promptVars(preview: boolean): Promise<Record<string, string>> {
-    const block = this.toPromptBlock(preview)
-    if (!preview && Date.now() - this.state.updatedAt > 5 * 60_000) this.markDirty()
+  async envPromptVars(): Promise<Record<string, string>> {
+    const block = this.toPromptBlock()
+    if (Date.now() - this.state.updatedAt > 5 * 60_000) this.markDirty()
     const trace = await this.crossWorld?.today(this.host)
     const crossWorldLine = trace?.available && trace.timeline.length ? `\n${trace.lifeSummary}` : ''
     return { 'life.block': `${block}${crossWorldLine}` }
@@ -416,10 +366,30 @@ export class LifeWorld implements World {
     return [this.nowTool(), this.setTool(), this.addEventTool(), this.tickTool(), this.reachTool(), this.utilityTool()];
   }
 
-  /** 只读诊断，解释由头和打扰成本，不单独触发推送。 */
+  /**
+   * 只读诊断：算一条由头此刻开口的效用，只解释，不改变推送决策。
+   *
+   * 并入自 `cortico-world-private-companion`（yaya-super，MIT）的效用模型，
+   * 只用来回答「为什么该开口 / 为什么被拦住」。真正发不发仍由 rhythm 硬闸与
+   * 现有 reach 概率决定——A/B 正在测 momentsInPrompt，不能在这里改行为。
+   */
   private utilityTool(): ToolDef {
     return {
-      ...LIFE_UTILITY_DECL,
+      name: 'humanlike_life_utility',
+      description:
+        '算一下「现在值不值得主动开口」：由头值 − 打扰成本。只给你一个解释，'
+        + '不会真的发消息、也不会改变任何状态。想不通为什么没找人、或拿不准该不该开口时用。',
+      tags: ['read'],
+      parameters: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          source: { type: 'string', description: '由头从哪来，如 thread（惦记的事）、memory（想起的事）、contact（想找的人）、social（群聊）、body（状态）、agenda（日程）。' },
+          salience: { type: 'number', description: '这条由头本身有多显著（0~1）。不填按 0.5 算。' },
+          minutesSinceUser: { type: 'number', description: '距对方上次说话多少分钟。不填用记录里的最近一次。' },
+          busy: { type: 'boolean', description: '对方现在忙吗？忙只加打扰成本，不硬性拦住。' },
+          unanswered: { type: 'integer', description: '连续几次主动没被回应。2 次及以上会拦住。' },
+        },
+      },
       handler: async (args) => {
         const s = this.state;
         const source = String(args.source ?? 'contact').trim() || 'contact';
@@ -431,10 +401,7 @@ export class LifeWorld implements World {
           minutesSinceUser = Math.max(0, args.minutesSinceUser);
         } else {
           const favoredAt = this.lastFavoredHeardAt ?? 0;
-          let anyAt = favoredAt;
-          for (const bySource of this.privateTurns.values()) {
-            for (const { at } of bySource.values()) anyAt = Math.max(anyAt, at);
-          }
+          const anyAt = Math.max(favoredAt, ...this.heardAt.values(), 0);
           if (anyAt > 0) minutesSinceUser = Math.max(0, (Date.now() - anyAt) / 60_000);
         }
         const hoursSinceProactive = this.lastReachAt
@@ -460,10 +427,14 @@ export class LifeWorld implements World {
   }
 
   private reachSendHint(id: string): string {
-    const src = this.lastPrivateTurn(id)?.source;
-    if (src === 'qq') return `使用已启用的 QQ 工具私聊 private:${id}（不可用就略过，不要改发到群里或其他平台）`;
-    if (src) return `使用当前 ${src} 渠道的发送工具联系 ${id}`;
-    return `在确认私聊对象和渠道后联系 ${id}，不确定就略过`;
+    const src = this.heardSource.get(id);
+    if (src && !['qq', 'qqbot'].includes(src)) {
+      return `使用当前 ${src} 渠道的发送工具联系 ${id}`;
+    }
+    if ((src && ['qq', 'qqbot'].includes(src)) || (!src && /^[1-9]\d{4,11}$/.test(id))) {
+      return `使用当前已启用的渠道发送工具联系 ${id}（若为 QQ 渠道，收件人 private:${id}）`;
+    }
+    return `使用当前已启用的渠道发送工具联系 ${id}`;
   }
 
   /** 手动起个念（也用来自查：忽然想找谁说句话）。 */
@@ -472,7 +443,7 @@ export class LifeWorld implements World {
       name: 'humanlike_life_reach',
       description:
         '忽然想找某个人说句话。想不起该找谁时用它，它会按交情和"多久没聊"给你一个对象。'
-        + '真有具体的事才联系，没话想说就跳过，别编造经历。',
+        + '拿到之后用当前已启用的渠道发送工具说点具体的——别问"在吗"。',
       tags: ['read'],
       parameters: { type: 'object', additionalProperties: false, properties: {} },
       handler: async () => {
@@ -483,7 +454,7 @@ export class LifeWorld implements World {
             ? `${Math.round(t.silentHours)} 小时`
             : `${Math.round(t.silentHours / 24)} 天`;
           return `可选对象 ${t.qq}：${this.relationship(t)}；${Number.isFinite(t.silentHours) ? `距记录中的上次交流 ${hours}` : '未记录上次交流时间'}。\n`
-            + `要说就${this.reachSendHint(t.qq)}。没话想说就跳过，别编造经历。`;
+            + `要说就${this.reachSendHint(t.qq)}。说点具体的，别问"在吗"。`;
         }
         return '没有符合当前交情和交流间隔条件的对象。';
       },
@@ -524,11 +495,7 @@ export class LifeWorld implements World {
 
   async start(host: WorldHost): Promise<void> {
     this.host = host;
-    this.privateTurns.clear();
-    this.heardCursor = undefined;
     this.tick();
-    // 只有正式挂载才保存初始状态。单纯构造、预览或估算开销无需建档。
-    this.markDirty();
     // 她自己往前走，不靠消息触发
     this.timer = setInterval(() => {
       try { this.tick(); } catch (e) { host.log.warn(`生活状态推进失败: ${String(e)}`); }
@@ -578,67 +545,55 @@ export class LifeWorld implements World {
     return true;
   }
 
-  private lastPrivateTurn(id: string): PrivateTurn | undefined {
-    const turns = this.privateTurns.get(id);
-    return turns?.size === 1 ? turns.values().next().value : undefined;
-  }
-
-  private canReach(id: string, now: number): boolean {
-    // 同一个裸账号近期出现在两个平台时不猜收件人。不同渠道不能相互解除勿扰。
-    const turns = this.privateTurns.get(id);
-    return (!turns || turns.size === 1) && (this.lastPrivateTurn(id)?.pauseUntil ?? 0) <= now;
-  }
-
-  /** 首次读一个有界窗口，随后按游标增量读取。普通候选至少静默六小时，来源证据需保留得更久。 */
+  /**
+   * 距上次跟那个人说上话有多久。从好感度账本读——「说过话」不只是「我主动找过他」，
+   * 他来找她、她回过去，同样算。读不到就当作很久没聊。
+   */
   private async refreshHeardAt(): Promise<boolean> {
-    const now = Date.now();
-    const favored = this.favoredKey();
-    const host = this.host;
-    if (host?.store?.range) {
-      try {
-        const from = now - minutes(Math.max(24 * 60, this.opts.cfg.reachFavoredGapMinutes));
-        const latest = host.store.latestCursor?.();
-        const bounded = Number.isSafeInteger(latest) && latest >= 0;
-        const reset = this.heardCursor === undefined || !bounded || latest < this.heardCursor;
-        const events = !reset && latest === this.heardCursor ? [] : await host.store.range({
-          origin: 'external',
-          ...(reset ? { fromTs: new Date(from).toISOString() } : { fromCursor: this.heardCursor! + 1 }),
-          ...(bounded ? { toCursor: latest } : {}),
-        });
-        if (this.host !== host) return false;
-        if (reset) this.privateTurns.clear();
-        for (const [id, bySource] of this.privateTurns) {
-          for (const [source, turn] of bySource) if (turn.at < from) bySource.delete(source);
-          if (!bySource.size) this.privateTurns.delete(id);
-        }
-        for (const event of events) {
-          const id = privateTurnId(event);
-          if (!id) continue;
-          const at = Date.parse(event.ts);
-          if (!Number.isFinite(at) || at > now || at < from) continue;
-          const source = event.source === 'qqbot' ? 'qq' : event.source;
-          const bySource = this.privateTurns.get(id) ?? new Map<string, PrivateTurn>();
-          if (at < (bySource.get(source)?.at ?? 0)) continue;
-          bySource.set(source, { at, source, pauseUntil: at + pauseMs(chatText(event)) });
-          this.privateTurns.set(id, bySource);
-        }
-        this.heardCursor = bounded ? latest : undefined;
-      } catch (error) {
-        host.log.warn(`主动搭话的消息时间查询失败: ${String(error)}`);
-        return false;
-      }
-    }
-    // 真实私聊优先，避免群内互动写入的 lastAt 盖过真实私聊的收尾时间。
-    this.lastFavoredHeardAt = this.lastPrivateTurn(favored)?.at ?? null;
-    if (!this.lastFavoredHeardAt && favored && existsSync(this.affinityFile)) {
-      try {
+    try {
+      if (existsSync(this.affinityFile)) {
         const j = JSON.parse(readFileSync(this.affinityFile, 'utf8')) as { people?: Record<string, { lastAt?: string }> };
-        const rec = j.people?.[favored] ?? j.people?.[`private:${favored}`];
+        const rec = j.people?.[this.favoredKey()];
         const at = rec?.lastAt ? Date.parse(rec.lastAt) : 0;
-        if (at > 0 && at <= now) this.lastFavoredHeardAt = at;
-      } catch { /* 账本暂不可读，不将它视为已确认的私聊来源。 */ }
+        if (at > (this.lastFavoredHeardAt ?? 0)) this.lastFavoredHeardAt = at;
+      }
+    } catch { /* 原始消息时间仍可从宿主事件库读取。 */ }
+    const host = this.host;
+    if (!host?.store?.range) return true;
+    try {
+      const now = Date.now();
+      const from = now - minutes(Math.max(360, this.opts.cfg.reachFavoredGapMinutes));
+      const events = await host.store.range({ origin: 'external', fromTs: new Date(from).toISOString() });
+      if (this.host !== host) return false;
+      for (const [id, at] of this.heardAt) {
+        if (at < from) {
+          this.heardAt.delete(id);
+          this.heardSource.delete(id);
+        }
+      }
+      for (const event of events) {
+        const rawSender = event.meta?.user_id !== undefined
+          ? event.meta.user_id
+          : String(event.senderKey ?? '').startsWith('private:')
+            ? String(event.senderKey).slice(8)
+            : event.senderKey;
+        const id = normalizeAccountId(rawSender);
+        if (!id || !isInboundChatMessage(event)) continue;
+        const at = Date.parse(event.ts);
+        if (!Number.isFinite(at) || at > now || at < from) continue;
+        const prev = this.heardAt.get(id) ?? 0;
+        if (at >= prev) {
+          this.heardAt.set(id, at);
+          if (event.source) this.heardSource.set(id, event.source);
+        }
+      }
+      const favoredAt = this.heardAt.get(this.favoredKey()) ?? 0;
+      if (favoredAt > (this.lastFavoredHeardAt ?? 0)) this.lastFavoredHeardAt = favoredAt;
+      return true;
+    } catch (error) {
+      host.log.warn(`主动搭话的消息时间查询失败: ${String(error)}`);
+      return false;
     }
-    return true;
   }
 
   /**
@@ -656,7 +611,7 @@ export class LifeWorld implements World {
    * 少了这层，`0` 会被当成一个真账号，去给账号 0 发消息。
    */
   private favoredKey(): string {
-    return privateId(this.opts.cfg.favoredId) ?? '';
+    return normalizeAccountId(this.opts.cfg.favoredId) ?? '';
   }
 
   private pickReachTarget(automatic = false): ReachTarget | null {
@@ -668,7 +623,7 @@ export class LifeWorld implements World {
       // 先看那个人：他不需要交情门槛，隔够久就行。
       // 用「上次跟他说话」算，而不是「上次主动找他」——她刚回过他消息，
       // 却又被推到"好久没理他了"的念头，那种前后矛盾最出戏。
-      if (cfg.reachFavored && favored !== '' && this.canReach(favored, now)) {
+      if (cfg.reachFavored && favored !== '') {
         const last = Math.max(this.lastFavoredHeardAt ?? 0, this.lastFavoredReachAt ?? 0,
           automatic ? this.lastFavoredReachAttemptAt ?? 0 : 0);
         const silentHours = this.lastFavoredHeardAt ? (now - this.lastFavoredHeardAt) / 3_600_000 : Number.POSITIVE_INFINITY;
@@ -698,11 +653,11 @@ export class LifeWorld implements World {
       };
       const cands: ReachTarget[] = [];
       for (const [rawId, rec] of Object.entries(j.people ?? {})) {
-        const id = privateId(rawId);
-        if (!id || id === favored || !this.canReach(id, now)) continue;
+        const id = normalizeAccountId(rawId);
+        if (!id || id === favored) continue;
         const score = Number(rec?.score ?? 0);
         if (score < cfg.reachMinScore) continue;
-        const last = this.lastPrivateTurn(id)?.at ?? (rec?.lastAt ? Date.parse(rec.lastAt) || 0 : 0);
+        const last = Math.max(rec?.lastAt ? Date.parse(rec.lastAt) || 0 : 0, this.heardAt.get(id) ?? 0);
         if (!last) continue;
         const silentHours = (now - last) / 3_600_000;
         if (silentHours < 6) continue;                 // 刚聊过就别去烦
@@ -756,9 +711,7 @@ export class LifeWorld implements World {
     const gap = Number.isFinite(target.silentHours)
       ? `距记录中的上次交流 ${Math.round(target.silentHours * 60)} 分钟`
       : '未记录上次交流时间';
-    // 只有确认过的 QQ 私聊能拿到该账号的定向口袋。未确认时仍可使用通用线索。
-    const recipient = this.lastPrivateTurn(target.qq)?.source === 'qq' ? target.qq : undefined;
-    const desire = this.opts.desireProvider?.(recipient) ?? { boost: 0, cue: '' };
+    const desire = this.opts.desireProvider?.() ?? { boost: 0, cue: '' };
     if (this.opts.cfg.utilityGate === true) {
       const util = computeUtility({
         source: desire.cue ? 'memory' : 'contact',
@@ -772,9 +725,8 @@ export class LifeWorld implements World {
     }
     const text = `主动搭话检查选中 ${target.qq}：${this.relationship(target)}；${gap}。`
       + (desire.cue ? `\n当前表达动机：${desire.cue}（顺口可以聊这个，不想提就随你）。` : '')
-      + (desire.pocketId ? `只在确实聊到后用 humanlike_agency(action="shared", id="${desire.pocketId}") 划掉。` : '')
-      + `真有想说的再${this.reachSendHint(target.qq)}。没合适的话就安静跳过，不编造做过的事。`;
-    const reservation = this.rhythm?.reserve({ naturalShare: this.rhythm.naturalShareAllowed(), channel: target.qq, expectReply: !recipient })
+      + `可以自行决定是否${this.reachSendHint(target.qq)}。`;
+    const reservation = this.rhythm?.reserve({ naturalShare: this.rhythm.naturalShareAllowed(), channel: target.qq })
     if (reservation && !reservation.allowed) return
 
     const prevLastReachAt = this.lastReachAt;
@@ -792,7 +744,7 @@ export class LifeWorld implements World {
         origin: 'internal',
         senderKey: target.qq,
         text,
-        meta: { targetAccount: target.qq, score: target.score, ...(recipient ? { targetQQ: recipient, qqRecipient: recipient } : {}), ...(desire.pocketId ? { pocketId: desire.pocketId } : {}) },
+        meta: { targetAccount: target.qq, targetQQ: target.qq, score: target.score },
       }, { trigger: 'flush' });
       reservation?.commit()
       this.opts.onReachOut?.({ target: target.qq, isFavored: target.isFavored })
@@ -898,31 +850,13 @@ export class LifeWorld implements World {
   }
 }
 
-const LIFE_UTILITY_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'humanlike_life_utility',
-  description:
-    '算一下「现在值不值得主动开口」：由头值 − 打扰成本。只给你一个解释，'
-    + '不会真的发消息、也不会改变任何状态。想不通为什么没找人、或拿不准该不该开口时用。',
-  tags: ['read'],
-  parameters: {
-    type: 'object', additionalProperties: false,
-    properties: {
-      source: { type: 'string', description: '由头从哪来，如 thread（惦记的事）、memory（想起的事）、contact（想找的人）、social（群聊）、body（状态）、agenda（日程）。' },
-      salience: { type: 'number', description: '这条由头本身有多显著（0~1）。不填按 0.5 算。' },
-      minutesSinceUser: { type: 'number', description: '距对方上次说话多少分钟。不填用记录里的最近一次。' },
-      busy: { type: 'boolean', description: '对方现在忙吗？忙只加打扰成本，不硬性拦住。' },
-      unanswered: { type: 'integer', description: '连续几次主动没被回应。2 次及以上会拦住。' },
-    },
-  },
-};
-
 /** 全部工具的声明;自描述要列出 tools() 能返回的每一个。 */
 export const LIFE_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   {
     name: 'humanlike_life_reach',
     description:
       '忽然想找某个人说句话。想不起该找谁时用它，它会按交情和"多久没聊"给你一个对象。'
-      + '真有具体的事才联系，没话想说就跳过，别编造经历。',
+      + '拿到之后用当前已启用的渠道发送工具说点具体的——别问"在吗"。',
     tags: ['read'],
     parameters: { type: 'object', additionalProperties: false, properties: {} },
   },
@@ -962,5 +896,21 @@ export const LIFE_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     tags: ['write'],
     parameters: { type: 'object', additionalProperties: false, properties: {} },
   },
-  LIFE_UTILITY_DECL,
+  {
+    name: 'humanlike_life_utility',
+    description:
+      '算一下「现在值不值得主动开口」：由头值 − 打扰成本。只给你一个解释，'
+      + '不会真的发消息、也不会改变任何状态。想不通为什么没找人、或拿不准该不该开口时用。',
+    tags: ['read'],
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        source: { type: 'string', description: '由头从哪来，如 thread（惦记的事）、memory（想起的事）、contact（想找的人）、social（群聊）、body（状态）、agenda（日程）。' },
+        salience: { type: 'number', description: '这条由头本身有多显著（0~1）。不填按 0.5 算。' },
+        minutesSinceUser: { type: 'number', description: '距对方上次说话多少分钟。不填用记录里的最近一次。' },
+        busy: { type: 'boolean', description: '对方现在忙吗？忙只加打扰成本，不硬性拦住。' },
+        unanswered: { type: 'integer', description: '连续几次主动没被回应。2 次及以上会拦住。' },
+      },
+    },
+  },
 ];
