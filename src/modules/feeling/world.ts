@@ -429,6 +429,12 @@ export class FeelingModule implements World {
     return text
   }
 
+  /** 导入和导出前同步两个独立缓冲，不停止模块或重置提醒。 */
+  flushPending(): void {
+    this.inner.flushPending()
+    this.links.flush()
+  }
+
   /** 备份导入：先让旧实例把 300ms 防抖缓冲落盘，再写新文件并重建，避免旧写覆盖新数据。 */
   async importState(content: unknown): Promise<void> {
     await this.inner.stop()
@@ -513,13 +519,7 @@ export class FeelingModule implements World {
     if (!force && this.snapCache && Date.now() - this.snapCache.at < SNAPSHOT_TTL_MS) return this.snapCache.snap
     let snap: PanelSnapshot | null = null
     try {
-      const decl = this.inner.webUi('zh')
-      if (decl.invoke) {
-        const raw = await decl.invoke('live', 'snapshot', [])
-        if (raw && typeof raw === 'object' && Array.isArray((raw as PanelSnapshot).axes)) {
-          snap = raw as PanelSnapshot
-        }
-      }
+      snap = this.inner.readSnapshot()
     } catch (error) {
       this.host?.log.warn(`内在情绪快照读取失败，回退文本读数: ${String(error)}`)
     }

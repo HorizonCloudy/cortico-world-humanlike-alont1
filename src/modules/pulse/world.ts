@@ -618,10 +618,10 @@ export class PulseWorld implements World {
     const notes = this.activeNotes(now)
     const obsessions = this.activeObsessions(now)
     const soon = upcomingMilestones(this.data.milestones ?? [], now, this.timezone, 3)
-    const energyLine = `此刻状态节奏：${energy.label}（${energy.cue}${weekCue ? `；${weekCue}` : ''}；作为背景感受即可，不用每句话嘴上说自己困）。`
+    const energyLine = `此刻状态节奏：${energy.label}（${energy.cue}${weekCue ? `；${weekCue}` : ''}）。`
     const levelWord = m ? (m.level >= 4 ? '很' : m.level >= 2 ? '有点' : '微微') : ''
     const moodLine = m
-      ? `此刻心情：${levelWord}${m.mood}（因为：${m.reason}）——说话自然带一点这种心情，别生硬切换，也别念出原因注释。`
+      ? `此刻心情：${levelWord}${m.mood}（因为：${m.reason}）。`
       : '此刻心情平稳。'
     const obsBlock = obsessions.length
       ? obsessions.map((o) => {
@@ -633,7 +633,7 @@ export class PulseWorld implements World {
       ? `近期重要日子：${soon.map(({ item, daysLeft }) => {
           const when = daysLeft === 0 ? '就是今天' : daysLeft === 1 ? '明天' : `${daysLeft} 天后`
           return `${when}是「${item.title}」${item.note ? `（${item.note}）` : ''}`
-        }).join('；')}（聊天合适时自然提一句，别生硬播报）。`
+        }).join('；')}。`
       : ''
     const notesBlock = notes.length
       ? notes.map((n) => `- [${n.id}] ${n.text}`).join('\n')

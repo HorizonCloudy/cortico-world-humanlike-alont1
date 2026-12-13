@@ -1,0 +1,15 @@
+# 人味正式版发布
+
+每个正式版同时维护 [npm](https://www.npmjs.com/package/cortico-world-humanlike-alont1) 和 [GitHub Releases](https://github.com/alont123/cortico-world-humanlike-alont1/releases)。两边使用同一个版本号、同一份源代码和同一个安装包。
+
+1. 从最新的 main 准备公开源码。更新 package.json、变更记录和升级说明。检查包内容，排除本机配置、对话数据和授权信息。
+2. 用锁文件安装依赖，运行类型检查、测试和扩展清单生成。核对控制台产物和 describe.json，在干净目录试装打好的包。
+3. 提交公开源码，等待 main 的 CI 通过。用对应提交创建 vX.Y.Z 标签。开发包以包名加版本号为顶层目录，包含该提交的所有跟踪文件，仅排除 .github 目录。
+4. 向 npm 发布已试装的 .tgz。GitHub 正式 Release 附上同一个 .tgz、开发包 -dev.zip、升级说明和 SHA-256。已有一边发布成功时先核对版本和文件，只补缺失的部分。
+5. 在发布提交上用 Python 3.9 以上版本执行以下检查，再向使用者确认发布完成。
+
+```sh
+python3 .github/verify-release.py
+```
+
+检查会读取公开的 npm、GitHub 和 Git 信息，对照 main、标签、两个平台的最新正式版和下载文件。只在当前正式版发布时运行。后续 main 开始新开发后，提交不同会让检查报错。

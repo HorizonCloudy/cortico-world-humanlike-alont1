@@ -3,3 +3,4 @@ node_modules/
 *.bak-*
 *.mine-*
 .DS_Store
+preview/

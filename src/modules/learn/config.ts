@@ -4,7 +4,7 @@ import type { ConfigGroup } from 'cortico/core/types.ts';
 export interface LearnConfigSection {
   /** 最多存多少条笔记，超了丢最旧的 */
   maxNotes: number;
-  /** 往系统前缀里注入几条 */
+  /** 兼容旧配置。现只在前缀显示笔记数量。 */
   injectCount: number;
   /** 单个源的超时 */
   searchTimeoutMs: number;
@@ -25,7 +25,7 @@ export const LEARN_CONFIG_GROUP: ConfigGroup = {
   schema: {
     type: 'object',
     title: '学习',
-    description: '她自己上网查词汇、记群友，学到的会进系统前缀。',
+    description: '调用查词工具时将查询词发往 B 站、贴吧和萌娘百科。学习笔记保存在本地，前缀只显示数量，原文按需读取。',
     properties: {
       'worlds.learn.maxNotes': {
         type: 'integer', title: '最多记多少条', minimum: 10, maximum: 1000,

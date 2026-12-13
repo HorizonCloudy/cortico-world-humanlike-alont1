@@ -24,6 +24,8 @@ export interface CustomModule {
 export interface CustomStoreData {
   version: 1
   rpBoostMode: RpBoostMode
+  /** 仅在同一模型、同一会话多次出现同类套话时才提醒。旧档默认逐轮。 */
+  repeatStyle?: boolean
   customPrompt: string
   modules: CustomModule[]
 }
@@ -58,7 +60,12 @@ export class CustomStore {
     return structuredClone(this.data)
   }
 
-  setPrompt(patch: { rpBoostMode?: RpBoostMode; customPrompt?: string }): CustomStoreData {
+  get repeatStyle(): boolean {
+    return this.data.repeatStyle === true
+  }
+
+  setPrompt(patch: { rpBoostMode?: RpBoostMode; customPrompt?: string; repeatStyle?: boolean }): CustomStoreData {
+    if (patch.repeatStyle !== undefined) this.data.repeatStyle = patch.repeatStyle === true
     if (patch.rpBoostMode !== undefined) this.data.rpBoostMode = normalizeMode(patch.rpBoostMode)
     if (patch.customPrompt !== undefined) {
       this.data.customPrompt = String(patch.customPrompt ?? '').trim().slice(0, MAX_PROMPT_CHARS)
@@ -74,7 +81,9 @@ export class CustomStore {
     if (!content) throw new Error('模块内容不能为空')
     const now = new Date().toISOString()
     const scope = normalizeScope(input.scope)
-    const id = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : `cm_${Date.now().toString(36).slice(-6)}`
+    const id = typeof input.id === 'string' && input.id.trim()
+      ? input.id.trim()
+      : `cm_${Date.now().toString(36).slice(-6)}_${Math.random().toString(36).slice(2, 5)}`
     const idx = this.data.modules.findIndex((m) => m.id === id)
     if (idx >= 0) {
       const prev = this.data.modules[idx]
@@ -123,30 +132,43 @@ export class CustomStore {
     return true
   }
 
+  builtinActive(enabled: boolean, configCustomPrompt?: string): boolean {
+    if (!enabled || this.data.rpBoostMode === 'off') return false
+    return this.data.rpBoostMode !== 'replace' || !(this.data.customPrompt || configCustomPrompt?.trim())
+  }
+
   /** 按 rpBoostMode 合成最终的人味表达强化段（兼顾老用户原有记忆与规则）。 */
   renderRpBoost(builtinRpBoost: string, builtinEnabled: boolean, configCustomPrompt?: string): string {
     const userPrompt = this.data.customPrompt || String(configCustomPrompt ?? '').trim().slice(0, MAX_PROMPT_CHARS)
     const mode = this.data.rpBoostMode
+    const active = this.builtinActive(builtinEnabled, configCustomPrompt)
     if (mode === 'off') {
       return userPrompt ? `## 自定义人味提示词\n\n${userPrompt}` : ''
     }
     if (mode === 'replace') {
       if (userPrompt) return `## 自定义人味提示词（已替代默认 rpBoost）\n\n${userPrompt}`
-      return builtinEnabled ? builtinRpBoost : ''
+      return active ? builtinRpBoost : ''
     }
     // append
     const parts: string[] = []
-    if (builtinEnabled) parts.push(builtinRpBoost)
+    if (active) parts.push(builtinRpBoost)
     if (userPrompt) parts.push(`## 自定义补充提示词（优先兼顾你原有的记忆与规则）\n\n${userPrompt}`)
     return parts.join('\n\n')
   }
 
-  /** 将所有已启用的自定义模块渲染为前缀段落（停用的模块 0 token 占用）。 */
-  renderEnabledModules(): string[] {
+  /**
+   * 将所有已启用的自定义模块渲染为前缀段落（停用的模块 0 token 占用）。
+   * 传入 scopeFilter 时按真实场景物理裁剪：私聊不塞仅群聊模块，群聊不塞仅私聊模块。
+   */
+  renderEnabledModules(scopeFilter?: 'private' | 'group'): string[] {
     const out: string[] = []
     for (const m of this.data.modules) {
       if (!m.enabled || !m.content) continue
-      const scopeTag = m.scope === 'private' ? '（仅私聊生效）' : m.scope === 'group' ? '（仅群聊生效）' : ''
+      if (scopeFilter === 'private' && m.scope === 'group') continue
+      if (scopeFilter === 'group' && m.scope === 'private') continue
+      const scopeTag = scopeFilter
+        ? ''
+        : m.scope === 'private' ? '（仅私聊生效）' : m.scope === 'group' ? '（仅群聊生效）' : ''
       out.push(`## ${m.title}${scopeTag}\n${m.content}`)
     }
     return out
@@ -167,6 +189,7 @@ export class CustomStore {
     this.data = {
       version: 1,
       rpBoostMode: normalizeMode(obj.rpBoostMode),
+      ...(typeof obj.repeatStyle === 'boolean' ? { repeatStyle: obj.repeatStyle } : {}),
       customPrompt: typeof obj.customPrompt === 'string' ? obj.customPrompt.slice(0, MAX_PROMPT_CHARS) : '',
       modules: Array.isArray(obj.modules)
         ? obj.modules

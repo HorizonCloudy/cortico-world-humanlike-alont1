@@ -175,6 +175,12 @@ export interface FeelingConfigSection {
   nudgeAfterHours: number;
   /** 一天最多提醒几次。0 = 不限。防的是「一直不记就一直被问」 */
   nudgeMaxPerDay: number;
+  /** 写入惯性：单次拨动只走「目标差」的这么多（0.6＝走六成）。1 = 直接写入 */
+  inertiaMix: number;
+  /** 一次拨动 ≥0.3 时，该轴保持不衰减的分钟数。0 = 关 */
+  causeHoldMinutes: number;
+  /** 前缀里最上面那条心情至少保持多少分钟再换。0 = 不保持 */
+  labelHoldMinutes: number;
 }
 
 export const FEELING_DEFAULTS: FeelingConfigSection = {
@@ -192,6 +198,9 @@ export const FEELING_DEFAULTS: FeelingConfigSection = {
   cheerFastest: 0.5,
   nudgeAfterHours: 1,
   nudgeMaxPerDay: 12,
+  inertiaMix: 0.6,
+  causeHoldMinutes: 90,
+  labelHoldMinutes: 40,
 };
 
 export const FEELING_CONFIG_GROUP: ConfigGroup = {
@@ -307,6 +316,35 @@ export const FEELING_CONFIG_GROUP: ConfigGroup = {
         'x-hot': true,
         description: '最开心的时候，难受那几条淡掉一半要的时间缩到原来的几成。'
           + '默认 0.5＝快一倍。填 1 等于不加速。',
+      },
+      'worlds.feeling.inertiaMix': {
+        type: 'number',
+        title: '一次拨动的力度',
+        minimum: 0.2,
+        maximum: 1,
+        'x-hot': true,
+        description: '她拨一下情绪时，实际走「目标差」的几成。默认 0.6＝走六成，一下子不会跳太远，更像情绪慢慢起来。'
+          + '填 1 就是直接到位（原来的行为）。',
+      },
+      'worlds.feeling.causeHoldMinutes': {
+        type: 'integer',
+        title: '有原因的情绪保持多久不退',
+        minimum: 0,
+        maximum: 720,
+        'x-suffix': '分钟',
+        'x-hot': true,
+        description: '一次拨动超过 0.3 时，这条情绪在这段时间内不衰减，之后从这一刻重新开始淡。默认 90 分钟。'
+          + '填 0 ＝ 关掉，一律按半衰期退。',
+      },
+      'worlds.feeling.labelHoldMinutes': {
+        type: 'integer',
+        title: '心情词至少保持多久',
+        minimum: 0,
+        maximum: 240,
+        'x-suffix': '分钟',
+        'x-hot': true,
+        description: '前缀里最上面那条心情至少挂这么久再换，避免一两轮之内来回抖。默认 40 分钟。'
+          + '填 0 ＝ 不保持，随时按最新的算。',
       },
       'worlds.feeling.nudgeAfterHours': {
         type: 'number',

@@ -63,7 +63,7 @@ test('提醒正文的工具名跟 compactTools 走，降级读数不带百分比
   assert.equal(stripPercent('喜悦 52%、难过 30%'), '喜悦、难过')
 })
 
-test('写入夹取 ±0.6，并落盘', async (t) => {
+test('写入夹取 ±0.6 并按默认惯性 0.6 落盘（inertiaMix=1 时直接到位）', async (t) => {
   const dir = scratch(t)
   const mod = new FeelingModule({ cfg: feelingCfg(), dataDir: dir })
   const feel = mod.tools().find((tool) => tool.name === 'humanlike_feeling_feel')!
@@ -71,7 +71,16 @@ test('写入夹取 ±0.6，并落盘', async (t) => {
   assert.match(String(receipt), /动了：喜悦/)
   await mod.stop()
   const state = readState(dir)
-  assert.ok(Math.abs(state.axes.joy.v - 0.72) < 0.02, `joy=${state.axes.joy.v}`)
+  // base=0.12，夹取 +0.6 后按默认 inertiaMix=0.6 走六成：0.12 + 0.36 = 0.48
+  assert.ok(Math.abs(state.axes.joy.v - 0.48) < 0.02, `joy=${state.axes.joy.v}`)
+
+  const dir2 = scratch(t)
+  const mod2 = new FeelingModule({ cfg: feelingCfg({ inertiaMix: 1 }), dataDir: dir2 })
+  const feel2 = mod2.tools().find((tool) => tool.name === 'humanlike_feeling_feel')!
+  await feel2.handler({ changes: { joy: 1 }, why: '' }, {} as never)
+  await mod2.stop()
+  const state2 = readState(dir2)
+  assert.ok(Math.abs(state2.axes.joy.v - 0.72) < 0.02, `joy=${state2.axes.joy.v}`)
 })
 
 test('同一组 changes 换键顺序结果一致', async (t) => {
@@ -93,7 +102,7 @@ test('同一组 changes 换键顺序结果一致', async (t) => {
 
 test('提示词只给等级词，不带百分比与账号', async (t) => {
   const dir = scratch(t)
-  const mod = new FeelingModule({ cfg: feelingCfg(), dataDir: dir })
+  const mod = new FeelingModule({ cfg: feelingCfg({ inertiaMix: 1 }), dataDir: dir })
   const feel = mod.tools().find((tool) => tool.name === 'humanlike_feeling_feel')!
   await feel.handler({ changes: { joy: 0.5, sadness: 0.3 } }, {} as never)
   const vars = await mod.envPromptVars()

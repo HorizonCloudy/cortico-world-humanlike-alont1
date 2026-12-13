@@ -1,16 +1,26 @@
+import { measureFootprint, preferences } from './footprint.ts'
+import { minimal, quietScene, guided, type Preferences, type CostKey } from './scenes.ts'
+import { composePrompt, measurePrompt } from './prompt.ts'
+import { RoomSense } from './room.ts'
+import { ChatObserver, chatSpeaker, chatText } from './chat-events.ts'
+import { qqMessages } from './qq-messages.ts'
 /**
- * 人味 World（v0.3.0）：按子模块开关动态挂载，未启用的模块不启定时器、不注册工具、不占前缀。
+ * 人味 World：按子模块开关动态挂载，未启用的模块不启定时器、不注册工具、不占前缀。
  * 持久状态收在 `<dataDir>/humanlike/` 下，避免与独立安装的同名 World 冲突。
  */
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { readJsonSafe, sanitizeIntent, writeJsonAtomic } from './store-util.ts'
+import { StyleCue } from './style-cue.ts'
+import { OutputHygiene } from './hygiene.ts'
+import { dispatchStudioRpc } from './studio.ts'
+import { sanitizeIntent } from './store-util.ts'
 import type { Language } from 'cortico/core/language.ts'
 import type {
   EventEnvelope,
   OutputTap,
   PromptVarDecl,
+  RunPhase,
   ShutdownExternalCheck,
   ToolDef,
   World,
@@ -23,8 +33,6 @@ import type {
 
 /** 控制台一个 World 最多画几盏灯；与框架里的上限一致。 */
 const LAMP_MAX = 7
-/** 前缀字节数换 token 的粗略系数；doctor 统计与预览 breakdown 共用同一口径。 */
-const APPROX_BYTES_PER_TOKEN = 2.2
 import {
   HUMANLIKE_CONFIG_GROUPS,
   HUMANLIKE_DEFAULTS,
@@ -34,11 +42,10 @@ import {
   type HumanlikeModuleName,
 } from './config.ts'
 import { migrateLegacyData, type MigrationResult } from './migrate.ts'
-import { CustomStore, type CustomModuleScope, type RpBoostMode } from './custom-store.ts'
+import { CustomStore } from './custom-store.ts'
 import { AffinityWorld, isInboundChatMessage } from './modules/affinity/world.ts'
 import { LearnWorld } from './modules/learn/world.ts'
 import { LifeWorld } from './modules/life/world.ts'
-import { computeUtility } from './modules/life/utility.ts'
 import { ClockWorld } from './modules/clock/world.ts'
 import { TogetherWorld } from './modules/together/world.ts'
 import { MindWorld } from './modules/mind/world.ts'
@@ -48,7 +55,11 @@ import { VoiceWorld } from './modules/voice/world.ts'
 import { FeelingModule, rewriteFeelingNudge } from './modules/feeling/world.ts'
 import { DECLINE_MULTIPLIER_CAP, RhythmScheduler } from './rhythm.ts'
 import { CrossWorldAggregator } from './cross-world.ts'
-import { AgencyEngine } from './agency.ts'
+import { AgencyEngine, privatePocketAccount } from './agency.ts'
+import { ReachReceipts } from './reach-receipts.ts'
+import { buildCompactModuleToolDecls, compactModuleTools, rewriteCompactToolRefs } from './compact-tools.ts'
+import { buildDoctorSnapshot } from './doctor.ts'
+import { HumanlikeBus } from './bus.ts'
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url))
 
@@ -64,11 +75,12 @@ export const HUMANLIKE_AGENCY_TOOL_DECL: Omit<ToolDef, 'handler'> = {
   name: 'humanlike_agency',
   description:
     '管理自己的念头孵化器与待分享口袋（防 6 小时同话题复读）。'
-    + 'action="status" 查看；'
+    + 'action="status" 查看；action="room" 配合 target="group:群号" 按需看群聊气氛；'
     + 'action="idea" 攒一个平时好奇、留到空闲时自己去查的念头；'
-    + 'action="resolve_idea" 标为已探索；'
+    + 'action="progress" 用 id、content、reaction 记下新进展和自己的看法，可留 next。只记有根据的经历，未核实的内容只作想法。'
+    + 'action="resolve_idea" 结束兴趣并清掉关联待分享项；'
     + 'action="pocket" 把查到的好玩内容或想找时机说的话放进口袋（不打扰时先攒着，等合适时机再聊）；'
-    + 'action="shared" 标为已聊完（自动记入 6 小时防复读）；'
+    + 'action="shared" 仅在确实聊到后带 id 标为已聊完（自动记入 6 小时防复读）；'
     + 'action="drop" 删掉某条；'
     + 'action="tidy" 整理过期/重复念头并汇总近期热聊话题与记忆堆积情况。',
   tags: ['write'],
@@ -76,12 +88,15 @@ export const HUMANLIKE_AGENCY_TOOL_DECL: Omit<ToolDef, 'handler'> = {
     type: 'object',
     additionalProperties: false,
     properties: {
-      action: { type: 'string', enum: ['status', 'idea', 'resolve_idea', 'pocket', 'shared', 'drop', 'tidy'], description: '操作类型。' },
-      id: { type: 'string', description: '条目 id（resolve_idea / shared / drop 可选或必填）。' },
+      action: { type: 'string', enum: ['status', 'room', 'idea', 'progress', 'resolve_idea', 'pocket', 'shared', 'drop', 'tidy'], description: '操作类型。' },
+      id: { type: 'string', description: 'progress / resolve_idea / shared / drop 使用对应的条目 id。' },
       topic: { type: 'string', description: '[idea/pocket] 简短主题（如「新番」「显卡降价」）。' },
       why: { type: 'string', description: '[idea] 为什么好奇。' },
-      content: { type: 'string', description: '[pocket] 想分享的一句话或发现。' },
-      target: { type: 'string', description: '[pocket] 想分享给谁（可选）。' },
+      content: { type: 'string', description: '[progress/pocket] 这次的新发现或想法。' },
+      reaction: { type: 'string', description: '[progress] 自己具体喜欢、介意或改观的地方。' },
+      next: { type: 'string', description: '[progress] 还想琢磨的下一个问题，不填就自然告一段落。' },
+      source: { type: 'string', description: '[progress] 外部事实附亲自读过的公开网页链接，不附则只当个人想法。' },
+      target: { type: 'string', description: '[progress] 留给自己就省略，真想分享才填 favored，仅留给已配置的偏爱私聊对象。[pocket] 定向填写完整 QQ 号或 private:QQ号，昵称只保留、不自动匹配。[room] 填当前群的完整会话键，如 group:12345。' },
       ttlHours: { type: 'integer', minimum: 1, maximum: 720, description: '有效小时数（idea 默认 168，pocket 默认 24）。' },
     },
     required: ['action'],
@@ -98,25 +113,14 @@ export const HUMANLIKE_FEEDBACK_TOOL_DECL: Omit<ToolDef, 'handler'> = {
     additionalProperties: false,
     properties: {
       accepted: { type: 'boolean', description: '用户是否接受/顺着聊了这次主动提醒。' },
+      target: { type: 'string', description: '回应所在完整会话键，照抄对应消息的 senderKey，如 private:账号 或 group:群号。' },
     },
-    required: ['accepted'],
+    required: ['accepted', 'target'],
   },
 }
 
-/** 面向弱 RP / 轻快模型（如 ds4.1flash）的人设中立聊天语感；吸收 Humanizer 正向化元规则，贴近真实朋友日常打字。 */
-const RP_BOOST_TEXT = [
-  '## 聊天语感参考（专为轻快模型去 AI 味；具体人设、称呼和记忆完全听 CONSTITUTION 的）',
-  '',
-  '- **像真人发微信/QQ 一样放松自然**：只发一条单行口语（不敲回车分段，句尾不用书面「。」，不用「；」和「——」，不加括号动作）；自然带着「就、很、了、还、其实」等口语虚词；水群 8~24 字轻快接完，**私聊对亲近的人长短随心情，想多黏两句就放开说，绝不刻意装冷或硬截短**。',
-  '- **先给第一反应，再顺嘴说理由**：跳过复述铺垫和客服垫话，直接接当下真实反应或半句吐槽；想列举时最多说两项就停，话落到具体下一句即可，不做大道理升华或总结。',
-  '  - ✅ `这也太倒霉了，没淋着吧` / `行，包在我身上` / `先这样啦`',
-  '- **直说，不用平衡套路和判词腔**：把「不是 A 而是 B」「不仅…更…」「一方面…另一方面」直接拆成大白话；认同或约定就直接说口语（`行，听你的`、`好嘞记着了`），不写账本也不下判词。',
-  '- **私聊情绪陪伴与亲密互动**：对方累、丧或生病时温柔站在他这边陪着，不审讯查岗也不当班主任说教；**对最亲近的人可以放心撒娇、想念、讨夸和黏糊，不用害羞收着**，对方开心或求夸时痛快一起高兴。',
-  '- **真实、会接梗、状态只当暗线**：没发生过的事直说不知道或反问，不编细节；遇到明显玩笑/反串顺着接幽默就行；作息困意、心情和印象只在刚好聊到时带一句，更不念任何内部数值。',
-].join('\n')
-
 const ENV_PROMPT_VARS: readonly PromptVarDecl[] = [
-  { name: 'humanlike.rpBoost', description: '弱 RP 模型人味强化段（开启 rpBoost 时注入；人设中立，去客服腔与日志体）。', multiline: true },
+  { name: 'humanlike.rpBoost', description: '内置聊天语感参考与自定义提示词。', multiline: true },
   { name: 'humanlike.sections', description: '当前已启用子模块的状态摘要与工具边界（未启用的模块自动省略）。', multiline: true },
   ...promptVarsOf(AffinityWorld),
   ...promptVarsOf(LearnWorld),
@@ -137,104 +141,7 @@ interface Module {
   label: string
 }
 
-interface CompactModuleSpec {
-  name: string
-  description: string
-  actions: Record<string, { tool: string; preset?: Record<string, unknown> }>
-}
-
-const COMPACT_MODULE_SPECS: Partial<Record<HumanlikeModuleName, CompactModuleSpec>> = {
-  affinity: {
-    name: 'humanlike_affinity',
-    description: '关系与群氛围管理工具（action=get/adjust/list/group_vibe_get/group_vibe_set/group_vibe_list）。',
-    actions: {
-      get: { tool: 'humanlike_affinity_get' },
-      adjust: { tool: 'humanlike_affinity_adjust' },
-      list: { tool: 'humanlike_affinity_list' },
-      group_vibe_get: { tool: 'humanlike_group_vibe', preset: { action: 'get' } },
-      group_vibe_set: { tool: 'humanlike_group_vibe', preset: { action: 'set' } },
-      group_vibe_list: { tool: 'humanlike_group_vibe', preset: { action: 'list' } },
-    },
-  },
-  life: {
-    name: 'humanlike_life',
-    description: '生活作息与状态管理工具（action=now/set/event/tick/reach）。',
-    actions: {
-      now: { tool: 'humanlike_life_now' },
-      set: { tool: 'humanlike_life_set' },
-      event: { tool: 'humanlike_life_event' },
-      tick: { tool: 'humanlike_life_tick' },
-      reach: { tool: 'humanlike_life_reach' },
-    },
-  },
-  together: {
-    name: 'humanlike_together',
-    description: '共同经历与待续话题管理工具（action=recall/note/thread/resolve）。',
-    actions: {
-      recall: { tool: 'humanlike_together_recall' },
-      note: { tool: 'humanlike_together_note' },
-      thread: { tool: 'humanlike_together_thread' },
-      resolve: { tool: 'humanlike_together_resolve' },
-    },
-  },
-  mind: {
-    name: 'humanlike_mind',
-    description: '惦记事项与提醒管理工具（action=want/list/done/drop）。',
-    actions: {
-      want: { tool: 'humanlike_mind_want' },
-      list: { tool: 'humanlike_mind_list' },
-      done: { tool: 'humanlike_mind_done' },
-      drop: { tool: 'humanlike_mind_drop' },
-    },
-  },
-  learn: {
-    name: 'humanlike_learn',
-    description: '联网学梗与口语笔记管理工具（action=search/note/recall/forget）。',
-    actions: {
-      search: { tool: 'humanlike_learn_search' },
-      note: { tool: 'humanlike_learn_note' },
-      recall: { tool: 'humanlike_learn_recall' },
-      forget: { tool: 'humanlike_learn_forget' },
-    },
-  },
-  feeling: {
-    name: 'humanlike_feeling',
-    description: '她自己的情绪：action="now" 看此刻哪几条还没退，action="feel" 拨一下（changes 对象，可带 why）。',
-    actions: {
-      now: { tool: 'humanlike_feeling_now' },
-      feel: { tool: 'humanlike_feeling_feel' },
-    },
-  },
-}
-
-/** 根据模块原始工具声明构造合并后的多合一工具声明（供运行时与 describe.json 共享）。 */
-export function buildCompactModuleToolDecls(rawTools: Array<Omit<ToolDef, 'handler'>>): Array<Omit<ToolDef, 'handler'>> {
-  const byName = new Map(rawTools.map((t) => [t.name, t]))
-  const out: Array<Omit<ToolDef, 'handler'>> = []
-  for (const spec of Object.values(COMPACT_MODULE_SPECS)) {
-    if (!spec) continue
-    const props: Record<string, unknown> = {
-      action: { type: 'string', enum: Object.keys(spec.actions), description: '要执行的操作类型。' },
-    }
-    let hasWrite = false
-    for (const entry of Object.values(spec.actions)) {
-      const t = byName.get(entry.tool)
-      if (!t) continue
-      if (t.tags?.includes('write')) hasWrite = true
-      const rawProps = (t.parameters as { properties?: Record<string, unknown> })?.properties ?? {}
-      for (const [k, v] of Object.entries(rawProps)) {
-        if (k !== 'action' && !(k in props)) props[k] = v
-      }
-    }
-    out.push({
-      name: spec.name,
-      description: spec.description,
-      tags: [hasWrite ? 'write' : 'read'],
-      parameters: { type: 'object', additionalProperties: false, properties: props, required: ['action'] } as ToolDef['parameters'],
-    })
-  }
-  return out
-}
+export { buildCompactModuleToolDecls }
 
 export interface HumanlikeWorldOptions {
   cfg: HumanlikeConfigSection
@@ -254,11 +161,23 @@ export class HumanlikeWorld implements World {
   private readonly rhythm: RhythmScheduler
   private readonly crossWorld: CrossWorldAggregator
   private readonly agency: AgencyEngine
-  private readonly recentReplies: string[] = []
-  private roundTextBuf = ''
-  private plainTextStreak = 0
+  private readonly bus = new HumanlikeBus()
+  private readonly receipts = new ReachReceipts((channel, at) => {
+    this.rhythm.registerAcceptedPush(at, channel)
+    const account = channel.slice('private:'.length)
+    this.bus.emit('life:reached', { target: account, isFavored: account === privatePocketAccount(String(this.cfg.life.favoredId)) })
+  })
+  private readonly hygiene: OutputHygiene
+  private readonly preferences: Preferences
   private host: WorldHost | null = null
   private migration: MigrationResult | null = null
+  private readonly room = new RoomSense()
+  private observer: ChatObserver | null = null
+  private styleCue?: StyleCue
+
+  private get builtinActive(): boolean {
+    return this.custom.builtinActive(resolveRpBoost(this.cfg), this.cfg.customPrompt)
+  }
 
   constructor(options: HumanlikeWorldOptions) {
     const raw = options.cfg
@@ -286,6 +205,13 @@ export class HumanlikeWorld implements World {
         learn: { ...HUMANLIKE_DEFAULTS.voice.learn, ...raw?.voice?.learn },
       },
     }
+    this.preferences = preferences(cfg)
+    // Guard only this instance. Restoring custom restores the user's exact preferences.
+    if (quietScene(cfg.preset)) {
+      cfg.life.reachOut = false
+      cfg.feeling.nudgeAfterHours = 0
+    }
+    if (guided(cfg.preset)) cfg.voice.learn.enabled = false
     this.cfg = cfg
     const { dataDir, timezone } = options
     this.dataDir = dataDir
@@ -294,6 +220,7 @@ export class HumanlikeWorld implements World {
     if (this.cfg.migrateLegacyData === true) this.migration = migrateLegacyData(dataDir)
     this.custom = new CustomStore(moduleDataDir)
     this.rhythm = new RhythmScheduler({
+      deferInitialWrite: true,
       dataDir: moduleDataDir,
       timezone,
       config: {
@@ -304,7 +231,15 @@ export class HumanlikeWorld implements World {
       },
     })
     this.crossWorld = new CrossWorldAggregator(timezone)
-    this.agency = new AgencyEngine(moduleDataDir)
+    this.agency = new AgencyEngine(moduleDataDir, () => Date.now(), timezone)
+    this.bus.on('action:footprint', ({ kind, summary }) => {
+      this.agency.recordFootprint(kind, summary)
+    })
+    this.bus.on('affinity:moodImpact', ({ delta, reason }) => {
+      if (Math.abs(delta) >= 2 && reason) {
+        this.agency.recordOvernightEcho((delta > 0 ? '挺开心：' : '有点在意：') + reason)
+      }
+    })
     const enabled = resolveEnabledModules(cfg)
 
     const pulseMod = enabled.pulse ? new PulseWorld({ dataDir: moduleDataDir, timezone, compact: cfg.compactTools !== false }) : undefined
@@ -316,6 +251,64 @@ export class HumanlikeWorld implements World {
     let lastEnergyPoints = 0
     let lastRhythmFactor = 1
     let lastAffinityWeight = 1
+    // 通过内部事件总线解耦跨模块软联动
+    if (feelingMod) {
+      this.bus.on('affinity:moodImpact', ({ delta, reason }) => {
+        void feelingMod.feelFromAffinity(delta, reason).catch((error) => {
+          this.host?.log.warn(`人味：交情波动拨情绪失败 ${String(error)}`)
+        })
+      })
+      this.bus.on('affinity:emotionAdded', (input) => {
+        void feelingMod.feelFromPersonEmotion(input).catch((error) => {
+          this.host?.log.warn(`人味：情绪余波拨轴失败 ${String(error)}`)
+        })
+      })
+      this.bus.on('rhythm:feedback', ({ accepted }) => {
+        void feelingMod.feel(
+          {
+            changes: accepted ? { joy: 0.08 } : { sadness: 0.12 },
+            why: accepted ? '主动找人被接住啦' : '刚才找人被嫌吵了，先收敛一点',
+          },
+          'rhythm→feeling',
+        ).catch(() => undefined)
+      })
+      this.bus.on('life:reached', ({ isFavored }) => {
+        void feelingMod.feel(
+          {
+            changes: { trust: 0.04, joy: 0.03 },
+            why: isFavored ? '主动找喜欢的人聊了一句' : '主动跟朋友搭了句话',
+          },
+          'life→feeling',
+        ).catch(() => undefined)
+      })
+      this.bus.on('mind:done', ({ text }) => {
+        void feelingMod.feel(
+          {
+            changes: { joy: 0.06, calmness: 0.04 },
+            why: `了结了一件惦记的事：${text.slice(0, 20)}`,
+          },
+          'mind→feeling',
+        ).catch(() => undefined)
+      })
+      this.bus.on('voice:learned', ({ scene, count }) => {
+        void feelingMod.feel(
+          {
+            changes: { joy: 0.04 },
+            why: `在「${scene}」口风里新收录 ${count} 句参照`,
+          },
+          'voice→feeling',
+        ).catch(() => undefined)
+      })
+    } else if (pulseMod) {
+      this.bus.on('affinity:moodImpact', ({ delta, reason }) => {
+        const mood = delta > 0 ? '开心' : (delta <= -2 ? '委屈' : '有点烦')
+        pulseMod.shiftMood(mood, reason, Math.abs(delta) >= 2 ? 3 : 2, 60)
+      })
+      this.bus.on('rhythm:feedback', ({ accepted }) => {
+        if (!accepted) pulseMod.shiftMood('有点小失落', '刚才找人被嫌吵了', 1, 30)
+      })
+    }
+
     const modules: Module[] = []
     if (enabled.affinity) {
       modules.push({
@@ -325,18 +318,9 @@ export class HumanlikeWorld implements World {
           cfg: cfg.affinity,
           dataDir: moduleDataDir,
           timezone,
-          onMoodImpact: feelingMod
-            ? (delta, reason) => {
-                void feelingMod.feelFromAffinity(delta, reason).catch((error) => {
-                  this.host?.log.warn(`人味：交情波动拨情绪失败 ${String(error)}`)
-                })
-              }
-            : pulseMod
-              ? (delta, reason) => {
-                  const mood = delta > 0 ? '开心' : (delta <= -2 ? '委屈' : '有点烦')
-                  pulseMod.shiftMood(mood, reason, Math.abs(delta) >= 2 ? 3 : 2, 60)
-                }
-              : undefined,
+          onMoodImpact: (delta, reason, isFavored) => {
+            this.bus.emit('affinity:moodImpact', { delta, reason, isFavored })
+          },
           scoreWeight: feelingMod
             ? async (delta) => {
                 const weight = await feelingMod.affinityWeight(delta)
@@ -347,13 +331,9 @@ export class HumanlikeWorld implements World {
                 return weight
               }
             : undefined,
-          onEmotionAdded: feelingMod
-            ? (input) => {
-                void feelingMod.feelFromPersonEmotion(input).catch((error) => {
-                  this.host?.log.warn(`人味：情绪余波拨轴失败 ${String(error)}`)
-                })
-              }
-            : undefined,
+          onEmotionAdded: (input) => {
+            this.bus.emit('affinity:emotionAdded', input)
+          },
         }),
       })
     }
@@ -376,11 +356,26 @@ export class HumanlikeWorld implements World {
             }
             return tone ?? pulseMod?.currentMoodLabel() ?? null
           },
+          // life.reach 只选择私聊对象，别让旁边某个群的热闹压掉私聊。
+          desireProvider: (target) => this.agency.desireToSpeak(undefined, target),
         }),
       })
     }
     if (enabled.together) modules.push({ id: 'together', label: '一起过的时间', world: new TogetherWorld({ cfg: cfg.together, dataDir: moduleDataDir, timezone }) })
-    if (enabled.mind) modules.push({ id: 'mind', label: '它自己惦记的事', world: new MindWorld({ cfg: cfg.mind, dataDir: moduleDataDir, timezone, rhythm: this.rhythm, crossWorld: this.crossWorld }) })
+    if (enabled.mind) modules.push({
+      id: 'mind',
+      label: '它自己惦记的事',
+      world: new MindWorld({
+        cfg: cfg.mind,
+        dataDir: moduleDataDir,
+        timezone,
+        rhythm: this.rhythm,
+        crossWorld: this.crossWorld,
+        onDone: (text) => {
+          this.bus.emit('mind:done', { text })
+        },
+      }),
+    })
     if (pulseMod) modules.push({ id: 'pulse', label: '心境与精力', world: pulseMod })
     if (feelingMod) modules.push({ id: 'feeling', label: '内在情绪', world: feelingMod })
     if (enabled.learn) modules.push({ id: 'learn', label: '学过的东西', world: new LearnWorld({ cfg: cfg.learn, dataDir: moduleDataDir, timezone }) })
@@ -389,9 +384,25 @@ export class HumanlikeWorld implements World {
     if (enabled.voice) modules.push({
       id: 'voice',
       label: '口风参照',
-      world: new VoiceWorld({ dataDir: moduleDataDir, timezone, cfg: cfg.voice }),
+      world: new VoiceWorld({ dataDir: moduleDataDir, timezone, cfg: cfg.voice, activeChannel: () => this.observer ? '' : this.agency.currentChannel() }),
     })
     this.modules = modules
+    const voiceModRef = modules.find((m) => m.id === 'voice')?.world as VoiceWorld | undefined
+    this.hygiene = new OutputHygiene({
+      isRpBoostOn: () => this.builtinActive,
+      sceneMode: () => minimal(this.cfg.preset) ? 'private' : this.agency.activeSceneMode(),
+      isGroupCold: (threshold) => !minimal(this.cfg.preset) && this.agency.isGroupCold(threshold),
+      hasCopiedSample: (reply) => voiceModRef?.hasCopiedSample(reply) ?? false,
+      recordOutboundRound: (hasText) => {
+        if (minimal(this.cfg.preset)) return
+        // QQ 工具调用可能失败、被禁言或发往另一群，等对应会话的受理事件再计数。
+        const channel = this.agency.currentChannel()
+        if (!hasText || !channel || (this.observer && /^(?:group|private):[0-9]+$/.test(channel))) return
+        this.agency.recordOutboundRound(true, channel)
+        this.room.record({ channel, isBot: true })
+      },
+      onFootprint: (kind, summary) => { if (!minimal(this.cfg.preset)) this.bus.emit('action:footprint', { kind, summary }) },
+    })
     if (pulseMod) {
       pulseMod.setEnergyBiasProvider(feelingMod
         ? () => {
@@ -423,23 +434,30 @@ export class HumanlikeWorld implements World {
   // ── World 契约 ──────────────────────────────────────────────────────────
 
   tools(): ToolDef[] {
+    return this.toolset()
+  }
+
+  private toolset(owners?: Map<string, CostKey>): ToolDef[] {
     const out: ToolDef[] = []
     const seen = new Map<string, string>()
-    const compact = this.cfg.compactTools === true
+    const compact = this.cfg.compactTools !== false
     for (const { id, world, label } of this.modules) {
-      const modTools = compact ? this.compactModuleTools(id, world.tools()) : world.tools()
+      const modTools = compact ? compactModuleTools(id, world.tools()) : world.tools()
       for (const tool of modTools) {
         const owner = seen.get(tool.name)
         if (owner) throw new Error(`工具名「${tool.name}」在「${owner}」和「${label}」里各有一个，合并后重名`)
+        owners?.set(tool.name, id)
         seen.set(tool.name, label)
         out.push(tool)
       }
     }
-    const doctor = this.doctorTool()
-    if (!seen.has(doctor.name)) out.push(doctor)
-    const agency = this.agencyTool()
-    if (!seen.has(agency.name)) out.push(agency)
-    if (!seen.has(HUMANLIKE_FEEDBACK_TOOL_DECL.name)) out.push(this.feedbackTool())
+    if (!minimal(this.cfg.preset)) {
+      const doctor = this.doctorTool()
+      if (!seen.has(doctor.name)) out.push(doctor)
+      const agency = this.agencyTool()
+      if (!seen.has(agency.name)) out.push(agency)
+      if (!seen.has(HUMANLIKE_FEEDBACK_TOOL_DECL.name)) out.push(this.feedbackTool())
+    }
     // 统一 wrap 每个 handler：只在「宿主已发起完整调用且 handler 失败」时落一条脱敏 intent 日志。
     // 本 wrap 位于 panel-runtime 计数器内层（其 wrapper 在 attachPanel 里再包一层），不重复计数。
     return out.map((tool) => {
@@ -479,51 +497,25 @@ export class HumanlikeWorld implements World {
     }
   }
 
-  /** 婉拒退避记账：只写本机 rhythm.json 的 declines，不外发；非法输入归入婉拒，不抛错。 */
+  /** 共享会话中不猜测反馈对象，防止混入的下一条群消息抢走私聊反馈。 */
   private feedbackTool(): ToolDef {
     return {
       ...HUMANLIKE_FEEDBACK_TOOL_DECL,
       handler: async (args) => {
-        const accepted = args.accepted === true
-        this.rhythm.registerFeedback(accepted)
-        const feelingMod = this.modules.find((m) => m.id === 'feeling')?.world as FeelingModule | undefined
-        const pulseMod = this.modules.find((m) => m.id === 'pulse')?.world as PulseWorld | undefined
-        if (feelingMod) {
-          void feelingMod.feel(
-            {
-              changes: accepted ? { joy: 0.08 } : { sadness: 0.12 },
-              why: accepted ? '主动找人被接住啦' : '刚才找人被嫌吵了，先收敛一点',
-            },
-            'rhythm→feeling',
-          ).catch(() => undefined)
-        } else if (!accepted && pulseMod) {
-          pulseMod.shiftMood('有点小失落', '刚才找人被嫌吵了', 1, 30)
+        const target = typeof args.target === 'string' ? args.target.trim() : ''
+        if (typeof args.accepted !== 'boolean') return '请明确填写 accepted，未记反馈。'
+        if ((!target && this.observer) || (target && !/^[A-Za-z0-9_-][A-Za-z0-9_.:@/-]{0,127}$/.test(target))) {
+          return '请填回应所在的完整会话键 target，未记反馈。'
         }
+        const channel = target || this.agency.currentChannel() || undefined
+        const accepted = args.accepted
+        this.rhythm.registerFeedback(accepted, channel)
+        this.bus.emit('rhythm:feedback', { accepted })
         if (accepted) return '已记下：接受了这次提醒，主动间隔恢复正常。'
-        const backoff = Math.round(this.rhythm.status().backoff * 100) / 100
+        const backoff = Math.round(this.rhythm.feedbackBackoff(channel) * 100) / 100
         return `已记下：这次被婉拒，主动提醒间隔拉长到 ×${backoff}（自动封顶 ×${DECLINE_MULTIPLIER_CAP}）。`
       },
     }
-  }
-
-  /** compactTools=true 时把同一模块的多工具合并为一个多合一 action 工具，显著减少工具幻觉与 Schema 占用。 */
-  private compactModuleTools(modId: HumanlikeModuleName, rawTools: ToolDef[]): ToolDef[] {
-    const spec = COMPACT_MODULE_SPECS[modId]
-    if (!spec) return rawTools
-    const byName = new Map(rawTools.map((t) => [t.name, t]))
-    const [decl] = buildCompactModuleToolDecls(rawTools).filter((d) => d.name === spec.name)
-    if (!decl) return rawTools
-    return [{
-      ...decl,
-      handler: async (args, context) => {
-        const action = String(args.action ?? '')
-        const entry = spec.actions[action]
-        const target = entry ? byName.get(entry.tool) : undefined
-        if (!target) return `不支持的操作 action="${action}"，可用：${Object.keys(spec.actions).join('/')}`
-        const forwarded = entry?.preset ? { ...args, ...entry.preset } : args
-        return target.handler(forwarded, context)
-      },
-    }]
   }
 
   private agencyTool(): ToolDef {
@@ -531,26 +523,53 @@ export class HumanlikeWorld implements World {
       ...HUMANLIKE_AGENCY_TOOL_DECL,
       handler: async (args) => {
         const action = String(args.action ?? 'status')
-        if (action === 'status') return JSON.stringify(this.agency.snapshot(), null, 2)
+        if (action === 'status') return JSON.stringify(this.agency.modelStatus(), null, 2)
+        if (action === 'room') {
+          const channel = String(args.target ?? '').trim()
+          if (!/(?:^|[.:])(?:group|channel)[.:][A-Za-z0-9_-]+$/.test(channel)) return '请填当前群的完整会话键。'
+          const cue = this.room.renderGroupCue(channel)
+          return cue || (this.agency.isGroupCold(2, channel) ? '上两次开口后还没人接话。' : '暂时看不出明显的群聊节奏。')
+        }
         if (action === 'idea') {
-          const item = this.agency.addIdea(String(args.topic ?? ''), typeof args.why === 'string' ? args.why : undefined, Number(args.ttlHours || 168))
-          return `已放进念头本（id=${item.id}）：「${item.topic}」，空闲时可以自己去翻一翻。`
+          try {
+            const item = this.agency.addIdea(String(args.topic ?? ''), typeof args.why === 'string' ? args.why : undefined, Number(args.ttlHours ?? 168))
+            return `已放进念头本（id=${item.id}）：「${item.topic}」，空闲时可以自己去翻一翻。`
+          } catch (error) { return error instanceof Error ? error.message : '没能记下这个念头。' }
+        }
+        if (action === 'progress') {
+          const target = typeof args.target === 'string' ? args.target.trim() : ''
+          const account = privatePocketAccount(String(this.cfg.life.favoredId))
+          if (target && (target !== 'favored' || !account || !this.cfg.life.reachFavored || !this.cfg.life.reachOut
+            || !this.modules.some(m => m.id === 'life'))) {
+            return '没有启用对应的偏爱私聊，未写入。可以省去 target 只留给自己。'
+          }
+          try {
+            const result = this.agency.recordProgress(String(args.id ?? ''), args, target ? account : undefined)
+            if (!result.changed) return '这件事之前记过了，没有另建分享。'
+            return result.pocketId
+              ? '进展已记下，留给偏爱私聊的口袋条目 id=' + result.pocketId + '。现在不用发送。'
+              : '记下了自己的想法，没有安排分享。'
+          } catch (error) { return error instanceof Error ? error.message : '这次没记下。' }
         }
         if (action === 'resolve_idea') {
-          const removed = this.agency.resolveIdea(typeof args.id === 'string' ? args.id : undefined)
+          if (typeof args.id !== 'string' || !args.id.trim()) return '请带上要结束的兴趣 id。'
+          const removed = this.agency.resolveIdea(args.id.trim())
           return removed ? `已划掉念头「${removed.topic}」。` : '没找到对应的待探索念头。'
         }
         if (action === 'pocket') {
-          const item = this.agency.addPocket(
-            String(args.topic ?? ''),
-            String(args.content ?? ''),
-            typeof args.target === 'string' ? args.target : undefined,
-            Number(args.ttlHours || 24),
-          )
-          return `已先放进待分享口袋（id=${item.id}）：「${item.topic}」，等合适时机再聊。`
+          try {
+            if (args.target !== undefined && typeof args.target !== 'string') return '请使用完整的会话键。'
+            const item = this.agency.addPocket(String(args.topic ?? ''), String(args.content ?? ''), args.target, Number(args.ttlHours ?? 24))
+            return `留在口袋里了（id=${item.id}），等聊到「${item.topic}」再说。`
+          } catch (error) { return error instanceof Error ? error.message : '没能存进口袋。' }
         }
         if (action === 'shared') {
-          const removed = this.agency.markPocketShared(typeof args.id === 'string' ? args.id : undefined)
+          if (typeof args.id !== 'string' || !args.id.trim()) return '请带上确实聊过的口袋条目 id，暂未划掉。'
+          const item = this.agency.pocketById(args.id.trim())
+          if (item?.ideaId && (!item.target || !this.receipts.confirmed(item.id, item.target, this.host?.store))) {
+            return '还没找到对应私聊的受理回执，先保留这条进展。'
+          }
+          const removed = this.agency.markPocketShared(args.id.trim())
           return removed ? `已划掉待分享「${removed.topic}」，6 小时内不会重复提起。` : '口袋里没有对应条目。'
         }
         if (action === 'drop') {
@@ -583,233 +602,76 @@ export class HumanlikeWorld implements World {
   }
 
   private async doctorSnapshot(): Promise<Record<string, unknown>> {
-    const moduleIds: HumanlikeModuleName[] = ['affinity', 'life', 'together', 'mind', 'pulse', 'learn', 'clock', 'real', 'voice', 'feeling']
-    const enabled = Object.fromEntries(moduleIds.map((id) => [id, this.modules.some((mod) => mod.id === id)]))
-    const fileSpecs: Array<{ owner: string; file: string }> = [
-      { owner: 'affinity', file: join(this.moduleDataDir, 'affinity.json') },
-      { owner: 'life', file: join(this.moduleDataDir, 'life.json') },
-      { owner: 'together', file: join(this.moduleDataDir, 'together.json') },
-      { owner: 'mind', file: join(this.moduleDataDir, 'mind.json') },
-      { owner: 'pulse', file: join(this.moduleDataDir, 'pulse.json') },
-      { owner: 'feeling', file: join(this.moduleDataDir, 'feeling.json') },
-      { owner: 'learn', file: join(this.moduleDataDir, 'learn.json') },
-      { owner: 'voice', file: join(this.moduleDataDir, 'voice.json') },
-      { owner: 'custom', file: join(this.moduleDataDir, 'custom.json') },
-      { owner: 'rhythm', file: join(this.moduleDataDir, 'rhythm.json') },
-      { owner: 'agency', file: join(this.moduleDataDir, 'agency.json') },
-      { owner: 'real', file: join(this.dataDir, 'usage.jsonl') },
-    ]
-    let entries: string[] = []
-    try { entries = readdirSync(this.moduleDataDir) } catch { /* first run may not have created the directory */ }
-    const corruptBackups = entries.filter((entry) => entry.includes('.corrupt-'))
-    const fileHealth = fileSpecs.map(({ owner, file }) => {
-      if (!existsSync(file)) return { owner, file: file.split(/[\\/]/).pop(), status: 'missing' }
-      try {
-        const raw = readFileSync(file, 'utf8')
-        if (file.endsWith('.jsonl')) {
-          for (const line of raw.split(/\r?\n/).filter(Boolean)) JSON.parse(line)
-        } else JSON.parse(raw)
-        return { owner, file: file.split(/[\\/]/).pop(), status: 'healthy' }
-      } catch {
-        return { owner, file: file.split(/[\\/]/).pop(), status: 'invalid' }
-      }
+    return buildDoctorSnapshot({
+      dataDir: this.dataDir,
+      moduleDataDir: this.moduleDataDir,
+      host: this.host,
+      modules: this.modules,
+      rhythm: this.rhythm,
+      agency: this.agency,
+      crossWorld: this.crossWorld,
+      promptReport: () => this.promptReport(),
     })
-    const prefixVars = await this.envPromptVars()
-    const segments: Array<{ name: string; bytes: number; approxTokens: number }> = []
-    const addSegment = (name: string, text: string) => {
-      const bytes = Buffer.byteLength(text, 'utf8')
-      if (bytes) segments.push({ name, bytes, approxTokens: Math.round(bytes / APPROX_BYTES_PER_TOKEN) })
-    }
-    addSegment('rpBoost', prefixVars['humanlike.rpBoost'] ?? '')
-    for (const mod of this.modules) {
-      const values = await mod.world.envPromptVars()
-      addSegment(mod.id, this.renderModuleSection(mod.id, values ?? {}))
-    }
-    addSegment('customModules', this.custom.renderEnabledModules().join('\n\n'))
-    addSegment('humanlike.sections', prefixVars['humanlike.sections'] ?? '')
-    const trace = await this.crossWorld.today(this.host)
-    return {
-      modules: enabled,
-      dataFiles: fileHealth,
-      corruptBackups,
-      rhythm: this.rhythm.status(),
-      agency: this.agency.snapshot(),
-      crossWorld: {
-        available: trace.available,
-        day: trace.day,
-        eventCount: trace.timeline.length,
-        qqGroupMessages: trace.qq.groupMessages,
-        qqPrivateMessages: trace.qq.privateMessages,
-      },
-      prefix: {
-        segments,
-        bytes: segments.reduce((total, item) => total + item.bytes, 0),
-        approxTokens: segments.reduce((total, item) => total + item.approxTokens, 0),
-      },
-    }
   }
 
-  /** 按已启用模块动态拼装前缀段，未启用的模块零 token 占用。 */
   async envPromptVars(): Promise<Record<string, string>> {
-    const vars: Record<string, string> = {}
-    const sections: string[] = []
-    // 先让内在情绪刷一次快照：life 的语气行、pulse 的精力条读的都是它的同步缓存。
-    const feeling = this.modules.find((m) => m.id === 'feeling')?.world as FeelingModule | undefined
+    return (await this.promptSnapshot()).vars
+  }
+
+  private async promptReport() {
+    const snapshot = await this.promptSnapshot(true)
+    return measurePrompt(readFileSync(ENV_PROMPT_FILE, 'utf8'), snapshot)
+  }
+
+  private async promptSnapshot(preview = false) {
+    // 精力和作息依赖情绪桥的同一次快照。挂载后所有频道共享前缀，直到交接才刷新。
+    const feeling = this.modules.find(m => m.id === 'feeling')?.world as FeelingModule | undefined
     if (feeling) await feeling.refreshBridge()
-    for (const mod of this.modules) {
-      const part = await mod.world.envPromptVars()
-      if (part) Object.assign(vars, part)
-      const rendered = this.renderModuleSection(mod.id, part ?? {})
-      if (rendered) sections.push(rendered)
+    const channel = this.observer || minimal(this.cfg.preset) ? '' : this.agency.currentChannel()
+    const scene = channel ? this.agency.activeSceneMode() : 'shared'
+    return composePrompt({
+      modules: this.modules, cfg: this.cfg, custom: this.custom, scene, preview,
+      context: () => ({
+        agency: scene === 'group' || minimal(this.cfg.preset) ? '' : this.agency.toPromptSection(undefined, !this.observer && !preview),
+        style: !this.observer && !this.styleCue && this.builtinActive ? this.styleFatigueHint() : '',
+        relationships: this.relationshipContext(channel, scene === 'group'),
+        room: scene === 'group' ? this.room.renderGroupCue(channel) : '',
+      }),
+    })
+  }
+
+  private relationshipContext(channel: string, group: boolean): string {
+    if (!channel) return ''
+    const affinity = this.modules.find(m => m.id === 'affinity')?.world as AffinityWorld | undefined
+    if (!affinity) return ''
+    const speaker = this.room.lastSpeakerOf(channel)
+    const brief = speaker && affinity.speakerBrief(speaker)
+    if (!group) return brief ? '## 当前对象提醒\n' + brief : ''
+    const id = channel.match(/(?:^|[.:])(?:group|channel)[.:]([^.:]+)/)?.[1]
+    const lines = [
+      id && affinity.groupRolesHint(id), id && affinity.groupMoodHint(id), brief,
+      speaker && affinity.socialWarmthHint(speaker),
+    ].filter(Boolean)
+    return lines.length ? '## 群内角色印象\n' + lines.join('\n') : ''
+  }
+
+  private configureStyleCue(): void {
+    const host = this.host
+    const enabled = guided(this.cfg.preset) || (this.custom.repeatStyle && this.builtinActive)
+    if (!host || !enabled || typeof host.pushDeferred !== 'function' || typeof host.drainPendingEvents !== 'function') {
+      this.styleCue?.stop()
+      this.styleCue = undefined
+      return
     }
-    vars['humanlike.rpBoost'] = this.custom.renderRpBoost(
-      RP_BOOST_TEXT,
-      resolveRpBoost(this.cfg),
-      this.cfg.customPrompt,
+    if (this.styleCue) {
+      this.styleCue.clearCalibration()
+      return
+    }
+    this.styleCue = new StyleCue(
+      host,
+      () => this.builtinActive && (minimal(this.cfg.preset) || this.agency.activeSceneMode() !== 'work'),
+      () => this.custom.repeatStyle,
     )
-    const customSections = this.custom.renderEnabledModules()
-    const agencySection = this.agency.toPromptSection()
-    const fatigueHint = this.styleFatigueHint()
-    const allSections = [
-      ...sections,
-      ...customSections,
-      ...(agencySection ? [agencySection] : []),
-      ...(fatigueHint ? [fatigueHint] : []),
-    ]
-    vars['humanlike.sections'] = allSections.length
-      ? allSections.join('\n\n')
-      : '（当前未启用任何「人味」子模块；可在控制台 worlds.humanlike.modules 中按需开启。）'
-    return vars
-  }
-
-  /** feeling 开启且不是 coexist 时，心情只由 feeling 段说，其余两段让位。 */
-  private get moodAxesMode(): boolean {
-    return this.cfg.feeling.promptMode !== 'coexist' && this.modules.some((mod) => mod.id === 'feeling')
-  }
-
-  private renderModuleSection(id: HumanlikeModuleName, v: Record<string, string>): string {
-    const compact = this.cfg.compactTools === true
-    switch (id) {
-      case 'affinity': {
-        const favored = v['affinity.favoredLine'] ? `${v['affinity.favoredLine']}\n` : ''
-        const count = v['affinity.count'] ?? '0'
-        const emotions = this.moodAxesMode ? '' : (v['affinity.emotions'] || '当前情绪平稳。')
-        const tip = compact
-          ? '需要时可用 `humanlike_affinity`（`action=get/adjust/list/group_vibe_get/group_vibe_set`）查或更新关系、称呼、雷点与群画风。'
-          : '需要时可用 `humanlike_affinity_get` 查某人关系（附 `groupId` 可顺带查看群氛围）、`humanlike_affinity_adjust` 更新关系或称呼/标签/雷点、`humanlike_group_vibe` 记录群画风（普通聊天自动计分，情绪与档位仅供参考）。'
-        return [
-          this.moodAxesMode ? '## 人物关系' : '## 人物关系与情绪',
-          `${favored}认识的人数：${count}。${emotions ? ` ${emotions}` : ''}`,
-          tip,
-        ].join('\n')
-      }
-      case 'life': {
-        const block = v['life.block'] || '当前作息空闲。'
-        const tip = compact
-          ? '日常聊天不用特意查状态；真在忙新事或换状态时可用 `humanlike_life`（`action=set/event/now`）更新。'
-          : '日常聊天不用特意查状态；真在忙新事或换状态时可用 `humanlike_life_set` / `humanlike_life_event` / `humanlike_life_tick` 更新。'
-        return [
-          '## 此刻作息',
-          block,
-          tip,
-        ].join('\n')
-      }
-      case 'together': {
-        const who = v['together.who'] || '对方'
-        const block = v['together.block'] || '暂无共同经历条目。'
-        const tip = compact
-          ? `只记录你与${who}之间的事（调用需填 \`who\`）：用 \`humanlike_together\`（\`action=note/thread/recall/resolve\`）记录或结束话题。`
-          : `只记录你与${who}之间的事（调用需填 \`who\`）：用 \`humanlike_together_note\` 记发生过的事，\`humanlike_together_thread\` 记之后还能接的话题，\`humanlike_together_resolve\` 结束不再追问。`
-        return [
-          `## 和${who}的共同经历`,
-          block,
-          tip,
-        ].join('\n')
-      }
-      case 'mind': {
-        const pending = v['mind.pending'] || '现在心里没挂着什么未办的事。'
-        const tip = compact
-          ? '真挂心上再调 `humanlike_mind`（`action=want/list/done/drop`）记提醒或划掉；夜里不打扰。'
-          : '真挂心上再调 `humanlike_mind_want` 留一句提醒（夜里不打扰）；到点提醒自带 id，办完调 `humanlike_mind_done`，算了不做了直接 `humanlike_mind_drop`。'
-        return [
-          '## 自己惦记的事',
-          pending,
-          tip,
-        ].join('\n')
-      }
-      case 'learn': {
-        const block = v['learn.block'] || ''
-        const count = v['learn.count'] ?? '0'
-        const tip = compact
-          ? '真遇到不懂的新梗或游戏黑话再调 `humanlike_learn`（`action=search/note/recall/forget`）查与记笔记，没懂就直说不认识。'
-          : '真遇到不懂的新梗、缩写或游戏黑话再调 `humanlike_learn_search`，搞懂后用 `humanlike_learn_note` 记「群里怎么用」（不抄百科、不重复记人册已有信息），没懂就直说不认识，学错用 `humanlike_learn_forget` 删。'
-        return [
-          `## 联网学梗（已记 ${count} 条）`,
-          ...(block ? [block] : []),
-          tip,
-        ].join('\n')
-      }
-      case 'clock': {
-        const now = v['clock.now'] || ''
-        return [
-          '## 时间感',
-          ...(now ? [now] : []),
-          '新消息先看消息头时间，需要当前精确钟点时再调 `humanlike_clock_now`；时段仅供参考，是否开口按你自己的性子定。',
-        ].join('\n')
-      }
-      case 'real':
-        return [
-          '## 只读系统观察',
-          '`humanlike_real_desk`（前台窗口标题与进程，无截图别猜画面）、`humanlike_real_cost`（费用估算）、`humanlike_real_prefix`（前缀分段）、`humanlike_real_config`（行为配置）。四项均只读。',
-        ].join('\n')
-      case 'pulse': {
-        const energy = v['pulse.energy'] || ''
-        const mood = this.moodAxesMode ? '' : (v['pulse.mood'] || '当前心境平稳（无残留余韵）。')
-        const obs = v['pulse.obsessions'] || ''
-        const milestones = v['pulse.milestones'] || ''
-        const notes = v['pulse.notes'] || '（心里暂无未说出口的碎碎念。）'
-        const toolTip = this.cfg.compactTools !== false
-          ? '用 `humanlike_pulse` 登记：情绪波动（`action="mood"`）、阶段小执念（`action="obsession"`）、私密小纸条（`action="note"`/`"clear_note"`）、重要日子或纪念日（`action="milestone"`/`"list_milestones"`/`"del_milestone"`）。'
-          : '情绪波动用 `humanlike_mood_shift`；阶段小执念用 `humanlike_obsession_set`；私密小纸条用 `humanlike_inner_note`/`humanlike_inner_clear`；重要日子用 `humanlike_milestone`。'
-        return [
-          this.moodAxesMode ? '## 精力与心里的事' : '## 生物钟精力、心境余韵与内心碎碎念',
-          ...(energy ? [energy] : []),
-          ...(mood ? [mood] : []),
-          ...(milestones ? [milestones] : []),
-          ...(obs ? ['这阵子的心头好（聊到相干处顺嘴带一句，不硬塞）：', obs] : []),
-          '内心小纸条（别人看不到，别生硬念出来，只在合适时自然影响你的反应）：',
-          notes,
-          toolTip,
-        ].join('\n')
-      }
-      case 'feeling': {
-        const tone = v['feeling.tone'] || ''
-        const bars = v['feeling.bars'] || '此刻很平，没什么起伏。'
-        const mix = v['feeling.mix'] || ''
-        const flat = bars.startsWith('此刻很平')
-        const toneLine = tone && !(flat && tone.startsWith('平常'))
-          ? `此刻${tone.replace(/[。；]$/, '')}。`
-          : ''
-        const tip = compact
-          ? '真动了心境再调 `humanlike_feeling`（`action="now"` / `"feel"`）；只当说话底色和话量参考，绝不照念情绪词或百分比。'
-          : '真动了心境再调 `humanlike_feeling_now` / `humanlike_feeling_feel`；只当说话底色和话量参考，绝不照念情绪词或百分比。'
-        return [
-          '## 内在情绪（暗线底色，不用念出来）',
-          ...(toneLine ? [toneLine] : []),
-          bars,
-          ...(mix ? [mix] : []),
-          '只影响语气和话量，事实、数字、承诺照旧。',
-          tip,
-        ].join('\n')
-      }
-      case 'voice':
-        return [
-          '## 说话口风参照（贴近真实呼吸感，用自己的话现说）',
-          v['voice.summary'] || '暂未录入口风参照，可用 `humanlike_voice(action="feed")` 建一张口风卡。',
-        ].join('\n')
-      default:
-        return ''
-    }
   }
 
   async start(host: WorldHost): Promise<void> {
@@ -820,6 +682,10 @@ export class HumanlikeWorld implements World {
       })
     }
     this.host = host
+    if (!minimal(this.cfg.preset)) this.rhythm.observe()
+    this.receipts.clear()
+    this.observer = minimal(this.cfg.preset) ? null : new ChatObserver(host, (event) => this.observeChat(event))
+    this.configureStyleCue()
     const started: World[] = []
     try {
       const pulseMod = this.modules.find((m) => m.id === 'pulse')?.world as PulseWorld | undefined
@@ -851,58 +717,25 @@ export class HumanlikeWorld implements World {
               throw error
             }
           }
-          let text = event.text
-          // Round 2+5：主动联系（life.reach）优先从待分享口袋或 pulse 由头中挑具体话题，告别“在吗/干嘛呢”
+          let text = (this.cfg.compactTools !== false && typeof event.text === 'string') ? rewriteCompactToolRefs(event.text) : event.text
+          let freePlan: ReturnType<AgencyEngine['freeTimePlan']> | undefined
           if (modId === 'life' && event.type === 'life.reach' && typeof text === 'string') {
-            const pocket = this.agency.pickShareable()
-            if (pocket) {
-              text = `${text}\n最近口袋里刚好攒着一件想分享的事（id=${pocket.id}）：「${pocket.topic}」——${pocket.content}，可以顺着这件真事直接开口（聊完可调 humanlike_agency action="shared" 划掉）`
-              this.agency.markTopicShared(pocket.topic)
-            } else if (pulseMod) {
-              const hook = pulseMod.pickReachHook()
-              if (hook && !this.agency.isTopicRepeated(hook)) {
-                text = `${text}\n建议直接顺着这个具体由头自然开口（严禁问「在吗」「干嘛呢」）：${hook}`
-                this.agency.markTopicShared(hook)
-              }
-            }
-            if (pulseMod) {
-              const cue = pulseMod.briefSummary()
-              if (cue) text = `${text}\n此刻自身状态参考：${cue}（用来顺嘴找个自然由头，不必照念）`
-            }
-            const silences = this.rhythm.status().silences
-            const util = computeUtility({
-              source: pocket ? 'memory' : 'contact',
-              salience: pocket ? 0.72 : 0.48,
-              unanswered: silences,
-            })
-            if (silences > 0 || util.score < 0.25) {
-              text = `${text}\n（分寸参考：最近对方刚忙或沉默过，这次开口尽量轻一点、一句话带过，不追问）`
-            }
+            // 开口的节律由 life 和 rhythm 判断，避免把全局沉默误写成眼前这个人的态度。
+            const mood = pulseMod?.currentMoodLabel()
+            if (mood) text += '\n此刻的心情是「' + mood + '」。'
           }
           if (modId === 'mind' && event.type === 'mind.freetime' && typeof text === 'string') {
-            const idea = this.agency.pickIdeaForFreeTime()
-            if (idea) {
-              text = `${text}\n你念头本里还攒着一个好奇的问题（id=${idea.id}）：「${idea.topic}」${idea.why ? `（${idea.why}）` : ''}，有兴致可以趁现在自己去翻明白，查完记到口袋或划掉`
-            }
-            if (this.agency.hasRecentClosure()) {
-              text = `${text}\n刚才有段聊天刚自然收尾，如果有值得留到明天的事，可以顺手记进 together 或 mind，没有就跳过`
-            }
+            freePlan = this.agency.freeTimePlan(pulseMod?.activeObsessions().at(-1)?.text)
+            if (freePlan.hint) text += '\n' + freePlan.hint
+            else if (this.agency.hasRecentClosure()) text += '\n有段聊天刚结束，想留到明天的事可以顺手记下。'
+            text += '\n这段时间留给自己，想找人聊的先存进口袋。'
             if (this.agency.isTidyDue()) {
               const { agencyTidy, togetherStats, mindStats } = this.runWeeklyTidy()
-              const needsCleanup = mindStats.staleCount > 0 || togetherStats.staleOpenThreads > 0 || togetherStats.openThreads >= 5
-              const hasHotTopics = agencyTidy.hotTopics.length > 0
-              if (needsCleanup || hasHotTopics) {
-                const compact = this.cfg.compactTools === true
-                const mindRef = compact ? 'humanlike_mind(action="list")' : 'humanlike_mind_list'
-                const togetherRef = compact ? 'humanlike_together(action="recall")' : 'humanlike_together_recall'
-                const parts: string[] = []
-                if (needsCleanup) {
-                  parts.push(`本周顺手整理下内务：目前 mind 有 ${mindStats.staleCount} 条陈旧惦记、together 有 ${togetherStats.openThreads} 个未结话头（${togetherStats.staleOpenThreads} 个偏久），有空可以翻一下 ${mindRef} 和 ${togetherRef} 把过期或重复的划掉`)
-                }
-                if (hasHotTopics) {
-                  parts.push(`最近聊得比较热的话题有「${agencyTidy.hotTopics.join('、')}」，觉得值得长期记住的可以沉淀到常用记忆或笔记里`)
-                }
-                text = `${text}\n${parts.join('；')}。`
+              if (mindStats.staleCount || togetherStats.staleOpenThreads) {
+                text += '\n有几件搁了挺久的事，得闲可以理一理。'
+              }
+              if (!freePlan.hint && agencyTidy.hotTopics.length) {
+                text += '\n最近常聊起「' + agencyTidy.hotTopics.slice(0, 2).join('、') + '」。'
               }
             }
           }
@@ -911,7 +744,7 @@ export class HumanlikeWorld implements World {
             text,
             source: this.id,
             senderKey: event.senderKey === world.id ? `${this.id}.${world.id}` : event.senderKey,
-            meta: { ...event.meta, component: world.id },
+            meta: { ...event.meta, component: world.id, ...(freePlan?.key ? { interestKey: freePlan.key } : {}) },
           }, options)
         }
         moduleHost.pushDeferred = (event, options) => host.pushDeferred({
@@ -927,21 +760,88 @@ export class HumanlikeWorld implements World {
           host.log.warn(`人味：启动回滚失败 ${String(stopError)}`)
         }
       }
+      this.styleCue?.stop()
+      this.styleCue = undefined
+      this.observer?.stop()
+      this.observer = null
       this.host = null
       throw error
     }
   }
 
-  async onEvent(event: EventEnvelope): Promise<void> {
-    if (isInboundChatMessage(event)) {
-      this.agency.touchChannel(String(event.senderKey || 'default'), String(event.text || ''))
+  /** 入队后有可能只归档，或被撤回。只为宿主实际交给模型的提议记账。 */
+  onEventsSettled(events: readonly EventEnvelope[], outcome: 'delivered' | 'discarded'): void {
+    if (!this.host || outcome !== 'delivered') return
+    for (const event of events) {
+      if (event.source !== this.id || event.origin !== 'internal' || event.contextDelivery === 'archive-only' || event.ephemeral) continue
+      const meta = event.meta ?? {}
+      if (event.type === 'mind.freetime' && meta.component === 'mind' && typeof meta.interestKey === 'string') {
+        this.agency.settleFreeTime(meta.interestKey)
+      }
+      if (event.type === 'life.reach' && meta.component === 'life' && meta.qqRecipient) {
+        this.receipts.offer(event)
+        if (typeof meta.pocketId === 'string') this.agency.markOffered(meta.pocketId)
+      }
     }
+  }
+
+  onRunPhase(phase: RunPhase): void {
+    this.styleCue?.phase(phase)
+    if (phase.state === 'model' || phase.state === 'idle') this.observer?.schedule()
+  }
+
+  private observeChat(event: EventEnvelope): void {
+    if (minimal(this.cfg.preset)) return
+    this.receipts.observe(event)
+    const meta = event.meta ?? {}
+    const route = String(event.senderKey ?? '').trim()
+    if (!route || ['__proto__', 'constructor', 'prototype'].includes(route)) return
+    const at = Date.parse(event.ts)
+    const time = Number.isFinite(at) ? Math.min(Date.now(), at) : Date.now()
+    if (event.source === 'qqbot' && event.type === 'qq.sent') {
+      if (event.origin === 'external' && meta.direction === 'outbound' && meta.delivery === 'accepted'
+        && (meta.segmentIndex ?? 1) === 1 && /^group:[0-9]+$/.test(route)) {
+        this.agency.recordOutboundRound(true, route)
+        this.room.record({ channel: route, isBot: true, at: time })
+      }
+      return
+    }
+    if (!isInboundChatMessage(event)) return
+    const messages = qqMessages(event)
+    if (messages && !messages.length && Array.isArray(meta.messages)) return
+    // 内置 QQ 的群聊 senderKey 仍是发言人账号。房间状态须跟随群会话。
+    const room = messages?.[0]?.room
+    const channel = room?.startsWith('group:') && /^\d+$/.test(route) ? room : route
+    const text = chatText(event)
+    this.agency.touchChannel(channel, text, time)
+    const mentionedBot = meta.atMe === true || meta.mentioned === true || (meta.atMe == null && /@你/.test(text))
+    if (messages?.length) {
+      const affinity = this.modules.find(m => m.id === 'affinity')?.world as AffinityWorld | undefined
+      affinity?.observePeople(messages.map(message => message.account))
+      for (const message of messages) {
+        this.room.record({ channel, senderId: message.account, isBot: false,
+          mentionedBot: message.atMe || mentionedBot, at: time })
+      }
+    } else {
+      this.room.record({ channel, senderId: messages ? '' : chatSpeaker(meta), isBot: false, mentionedBot, at: time })
+    }
+    this.rhythm.registerUserTurn(time, channel)
+  }
+
+  /** 显式单场景预览入口，挂载后的事件只从宿主读一次。 */
+  async onEvent(event: EventEnvelope): Promise<void> {
+    if (!this.observer) this.observeChat(event)
     const feeling = this.modules.find((m) => m.id === 'feeling')?.world as FeelingModule | undefined
     if (feeling) await feeling.refreshBridge().catch(() => undefined)
   }
 
   async stop(): Promise<void> {
     const host = this.host
+    this.styleCue?.stop()
+    this.styleCue = undefined
+    this.observer?.stop()
+    this.receipts.clear()
+    this.observer = null
     this.host = null
     for (const { id, world } of this.modules) {
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -983,8 +883,8 @@ export class HumanlikeWorld implements World {
       {
         id: 'studio',
         title: '人味养成台',
-        description: '傻瓜式可视化养成台：管理精力心境、称呼雷点、重要日子、群氛围、自定义提示词与自定义模块。',
-        getMethods: ['overview', 'previewPrompt'],
+        description: '选择聊天场景，核对每项开销，也可以管理关系、口风和共同经历。',
+        getMethods: ['overview', 'previewPrompt', 'footprint'],
         order: 10,
       } as WorldPanelDecl,
     ]
@@ -1010,7 +910,6 @@ export class HumanlikeWorld implements World {
       }
     }
 
-    const anyInvoke = this.modules.some(({ world }) => typeof world.webUi === 'function')
     const anyStream = decls.some((decl) => typeof decl.stream === 'function')
 
     const decl: WorldWebUiDecl = {
@@ -1020,7 +919,7 @@ export class HumanlikeWorld implements World {
         {
           key: 'worlds.humanlike.envPrompt',
           title: '人味 · 环境提示词',
-          description: '动态按已启用子模块拼接状态与规则（未启用的模块零占位），并可选注入弱 RP 模型人味强化段。模板只用 humanlike.sections 与 humanlike.rpBoost；feeling/learn/real 等子模块变量已包含在 sections 内，单独引用会重复，模块关闭时还会留下原样占位符。',
+          description: '按启用的模块拼接状态、语感参考与自定义规则。模板使用 humanlike.sections 和 humanlike.rpBoost。重复引用子模块变量会增加篇幅。',
           path: ENV_PROMPT_FILE,
           role: 'envPrompt',
           vars: [...ENV_PROMPT_VARS],
@@ -1030,55 +929,17 @@ export class HumanlikeWorld implements World {
     if (lamps.length) decl.lamps = lamps
     if (badges.length) decl.badges = badges
     if (panels.length) decl.panels = panels
-    if (anyInvoke) {
-      decl.invoke = (panel, method, args) => this.invoke(panel, method, args)
-    }
+    // Studio still owns its settings, previews and backup actions with zero modules.
+    decl.invoke = (panel, method, args) => this.invoke(panel, method, args)
     if (anyStream) {
       decl.stream = (panel, socket) => this.stream(panel, socket)
     }
     return decl
   }
 
-  /** 零成本动态防复读与 AI 腔多维纠偏：平时 0 token，仅当检测到判词腔、豆味、平衡套路、弱信号破折号或连续撞句式时才轻推纠偏。 */
+  /** 零成本动态防复读与 AI 腔多维纠偏（由 OutputHygiene 独立承担）。 */
   styleFatigueHint(): string {
-    const latest = this.recentReplies[this.recentReplies.length - 1] ?? ''
-    const rpOn = resolveRpBoost(this.cfg)
-    if (/(?:这句|这条|这话|这波|那句|算)我认|我记住了|记下了|我收下了|翻过去了|你自己掂量|这格|那格|现读|对账|名册/.test(latest)) {
-      return '## 腔调纠偏（动态检测）\n上一句滑出了生硬的「判词/账本腔」，下一句直接换成日常口语（比如“行吧算你赢”“懂了”“懒得掰扯”），顺着当下感受说。'
-    }
-    if (/排面拉满|瞬间破功|画风破功|直接拿捏|狠狠拿捏|属于是|懂的都懂|建议直接|情绪价值拉满/.test(latest)) {
-      return '## 腔调纠偏（动态检测）\n上一句带出了刻意玩梗的「网感豆味」，下一句收回到松弛自然的日常口语。'
-    }
-    if (/(?:这?不是.{1,12}而是|不仅.{1,12}更|一方面.{1,15}另一方面|稳稳(?:地)?接住|赋能|闭环|底层逻辑|希望对你有帮助|如果您想)/.test(latest)) {
-      return '## 腔调纠偏（动态检测）\n上一句带出了「对称套路/客服大词腔」，下一句直接用大白话说重点，想到啥说啥。'
-    }
-    const dashCount = (latest.match(/——/g) ?? []).length
-    if (dashCount >= 2 || (rpOn && /(?:[（(][^）)]{2,18}[）)]|\*[^*]{2,18}\*)$/.test(latest))) {
-      return '## 腔调纠偏（动态检测）\n上一句用了破折号或括号动作，下一句直接用普通口语表达，不用破折号和括号。'
-    }
-    if (rpOn && /\n/.test(latest)) {
-      return '## 节奏纠偏（动态检测）\n上一句换行拆段了，下一句压回同一行短口语，不敲回车分段。'
-    }
-    const voiceMod = this.modules.find((m) => m.id === 'voice')?.world as VoiceWorld | undefined
-    if (voiceMod?.hasCopiedSample(latest)) {
-      return '## 腔调纠偏（动态检测）\n上一句和参考例句太接近了，按那种自然节奏用自己的话重新接，别直接套原句。'
-    }
-    if (this.plainTextStreak >= 6) {
-      return '## 节奏微调（表情包节律）\n已经连续几轮纯文字了，如果当前语境合拍且情绪到位，可以顺手丢个贴脸的表情包；不合适就继续纯文字，别硬塞。'
-    }
-    // 只纠机械同句式换词重复；同一件事反复惦记、情绪性重复属自然冗余，不纠。
-    if (this.recentReplies.length >= 3) {
-      const last3 = this.recentReplies.slice(-3)
-      const allQuestions = last3.every((s) => /[?？]$/.test(s))
-      if (allQuestions) {
-        return '## 节奏微调（动态防复读）\n刚才连着几句都在用反问句结尾，下一句换个直接陈述、半句吐槽或表态，别再追问。'
-      }
-      const heads = last3.map((s) => s.slice(0, 2))
-      if (heads[0] && heads[0].length === 2 && heads[0] === heads[1] && heads[1] === heads[2]) {
-        return `## 节奏微调（动态防复读）\n刚才连着几句都用「${heads[0]}」开头，下一句换个起手词，别卡在同一个句式里。`
-      }
-    }
-    return ''
+    return this.hygiene.styleFatigueHint()
   }
 
   outputTap(): OutputTap | undefined {
@@ -1087,54 +948,17 @@ export class HumanlikeWorld implements World {
       const tap = world.outputTap?.()
       if (tap) { delegate = tap; break }
     }
-    let roundUsedSticker = false
-    return {
-      onEvent: (event) => {
-        delegate?.onEvent(event)
-        const ev = event as { type?: string; text?: unknown; delta?: unknown; name?: unknown; toolName?: unknown }
-        if (ev.type === 'tool_call') {
-          const toolName = typeof ev.name === 'string' ? ev.name : typeof ev.toolName === 'string' ? ev.toolName : ''
-          if (toolName.toLowerCase().includes('sticker')) roundUsedSticker = true
-        }
-        if (ev.type === 'text' || ev.type === 'text_delta' || ev.type === 'content') {
-          const chunk = typeof ev.text === 'string' ? ev.text : typeof ev.delta === 'string' ? ev.delta : ''
-          if (chunk) this.roundTextBuf += chunk
-        }
-      },
-      externalizes: (event) => delegate?.externalizes?.(event) ?? false,
-      onRoundEnd: () => {
-        delegate?.onRoundEnd?.()
-        const raw = this.roundTextBuf.trim()
-        const cleaned = raw.replace(/\s+/g, ' ').trim()
-        const usedSticker = roundUsedSticker || raw.includes('[表情包:')
-        this.roundTextBuf = ''
-        roundUsedSticker = false
-        if (usedSticker) {
-          this.plainTextStreak = 0
-        } else if (cleaned.length >= 2) {
-          this.plainTextStreak += 1
-        }
-        if (cleaned.length >= 2) {
-          // 若开启 rpBoost 且存在真实换行，保留 1 个换行标记供 styleFatigueHint 下轮纠偏
-          const stored = raw.includes('\n') ? raw.slice(0, 80) : cleaned.slice(0, 80)
-          this.recentReplies.push(stored)
-          if (this.recentReplies.length > 5) this.recentReplies.shift()
-        }
-      },
-      onAbort: (reason) => {
-        delegate?.onAbort?.(reason)
-        this.roundTextBuf = ''
-        roundUsedSticker = false
-      },
-    }
+    return this.hygiene.createOutputTap(delegate)
   }
 
   onHandoffEnded(): void {
+    this.styleCue?.reset()
     for (const { world } of this.modules) world.onHandoffEnded?.()
   }
 
   onTurnEnded(): void {
-    this.rhythm.registerUserTurn()
+    // 模型转完一轮可能只是在等工具或处理定时事件，不能当成真人回复。
+    this.observer?.schedule()
     for (const { world } of this.modules) world.onTurnEnded?.()
   }
 
@@ -1157,314 +981,34 @@ export class HumanlikeWorld implements World {
     throw new Error(`没有哪个模块认领面板「${panel}」`)
   }
 
+  /** A host adapter can account for the exact tool declarations it registers. */
+  async footprint(declarations?: readonly Pick<ToolDef, 'name' | 'description' | 'parameters'>[]) {
+    const owners = new Map<string, CostKey>()
+    const tools = this.toolset(owners)
+    const report = await this.promptReport()
+    const prefs = { ...this.preferences }
+    const voice = this.modules.find(m => m.id === 'voice')?.world as VoiceWorld | undefined
+    if (voice && !guided(this.cfg.preset)) prefs.collect = voice.studioSnapshot().learnEnabled
+    return measureFootprint(this.cfg, prefs, this.builtinActive, report, declarations ?? tools, owners)
+  }
+
   private async invokeStudio(method: string, args: unknown[]): Promise<unknown> {
-    const payload = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as Record<string, unknown>
-    const affinityMod = this.modules.find((m) => m.id === 'affinity')?.world as AffinityWorld | undefined
-    const pulseMod = this.modules.find((m) => m.id === 'pulse')?.world as PulseWorld | undefined
-    const lifeMod = this.modules.find((m) => m.id === 'life')?.world as LifeWorld | undefined
-    const feelingMod = this.modules.find((m) => m.id === 'feeling')?.world as FeelingModule | undefined
-    const learnMod = this.modules.find((m) => m.id === 'learn')?.world as LearnWorld | undefined
-    const togetherMod = this.modules.find((m) => m.id === 'together')?.world as TogetherWorld | undefined
-    const mindMod = this.modules.find((m) => m.id === 'mind')?.world as MindWorld | undefined
-    const voiceMod = this.modules.find((m) => m.id === 'voice')?.world as VoiceWorld | undefined
-
-    if (method === 'overview') {
-      const lifeVars = lifeMod ? await lifeMod.envPromptVars() : {}
-      return {
-        preset: this.cfg.preset ?? 'custom',
-        rpBoostBuiltin: resolveRpBoost(this.cfg),
-        compactTools: this.cfg.compactTools !== false,
-        lifeProfile: this.cfg.life?.profile ?? 'default',
-        lifeSummary: lifeVars['life.block'] ?? '',
-        enabledModules: this.modules.map((m) => ({ id: m.id, label: m.label })),
-        affinity: affinityMod?.studioSnapshot() ?? null,
-        pulse: pulseMod?.studioSnapshot() ?? null,
-        feeling: feelingMod ? await feelingMod.studioSnapshot() : null,
-        rhythm: { ...this.rhythm.status(), auditTail: this.rhythm.auditTail(12) },
-        custom: this.custom.get(),
-      }
-    }
-    if (method === 'previewPrompt') {
-      const vars = await this.envPromptVars()
-      let tpl = readFileSync(ENV_PROMPT_FILE, 'utf8')
-      for (const [k, val] of Object.entries(vars)) tpl = tpl.replaceAll(`{{${k}}}`, val)
-      const text = tpl.trim()
-      const bytes = Buffer.byteLength(text, 'utf8')
-      const breakdown: Array<{ label: string; bytes: number; approxTokens: number }> = []
-      const rpBytes = Buffer.byteLength(vars['humanlike.rpBoost'] ?? '', 'utf8')
-      if (rpBytes > 0) breakdown.push({ label: 'rpBoost / 自定义提示词', bytes: rpBytes, approxTokens: Math.round(rpBytes / APPROX_BYTES_PER_TOKEN) })
-      for (const mod of this.modules) {
-        const part = await mod.world.envPromptVars()
-        const sec = this.renderModuleSection(mod.id, part ?? {})
-        const b = Buffer.byteLength(sec, 'utf8')
-        if (b > 0) breakdown.push({ label: mod.label, bytes: b, approxTokens: Math.round(b / APPROX_BYTES_PER_TOKEN) })
-      }
-      const customSecs = this.custom.renderEnabledModules().join('\n\n')
-      const cBytes = Buffer.byteLength(customSecs, 'utf8')
-      if (cBytes > 0) breakdown.push({ label: '自定义模块', bytes: cBytes, approxTokens: Math.round(cBytes / APPROX_BYTES_PER_TOKEN) })
-      return { text, bytes, approxTokens: Math.round(bytes / APPROX_BYTES_PER_TOKEN), breakdown }
-    }
-    if (method === 'saveCustomPrompt') {
-      return this.custom.setPrompt({
-        rpBoostMode: payload.rpBoostMode as RpBoostMode | undefined,
-        customPrompt: typeof payload.customPrompt === 'string' ? payload.customPrompt : undefined,
-      })
-    }
-    if (method === 'upsertCustomModule') {
-      return this.custom.upsertModule({
-        id: typeof payload.id === 'string' ? payload.id : undefined,
-        title: String(payload.title ?? ''),
-        content: String(payload.content ?? ''),
-        enabled: typeof payload.enabled === 'boolean' ? payload.enabled : undefined,
-        scope: payload.scope as CustomModuleScope | undefined,
-      })
-    }
-    if (method === 'toggleCustomModule') {
-      const ok = this.custom.toggleModule(String(payload.id ?? ''), Boolean(payload.enabled))
-      if (!ok) throw new Error('未找到对应的自定义模块')
-      return { ok: true }
-    }
-    if (method === 'deleteCustomModule') {
-      const ok = this.custom.deleteModule(String(payload.id ?? ''))
-      if (!ok) throw new Error('未找到对应的自定义模块')
-      return { ok: true }
-    }
-    if (method === 'updatePersonProfile') {
-      if (!affinityMod) throw new Error('交情模块（affinity）未启用')
-      const tags = Array.isArray(payload.tags)
-        ? payload.tags.map(String)
-        : typeof payload.tagsText === 'string'
-          ? payload.tagsText.split(/[,，、/\s]+/).filter(Boolean)
-          : undefined
-      return {
-        message: affinityMod.updateProfileDirect({
-          account: String(payload.account ?? ''),
-          callAs: typeof payload.callAs === 'string' ? payload.callAs : undefined,
-          tags,
-          avoid: typeof payload.avoid === 'string' ? payload.avoid : undefined,
-        }),
-      }
-    }
-    if (method === 'quickAdjustScore') {
-      if (!affinityMod) throw new Error('交情模块（affinity）未启用')
-      return { message: affinityMod.quickAdjustScore(String(payload.account ?? ''), Number(payload.delta)) }
-    }
-    if (method === 'setPersonScore') {
-      if (!affinityMod) throw new Error('交情模块（affinity）未启用')
-      return { message: affinityMod.setScore(String(payload.account ?? ''), Number(payload.score), typeof payload.reason === 'string' ? payload.reason : '') }
-    }
-    if (method === 'removePerson') {
-      if (!affinityMod) throw new Error('交情模块（affinity）未启用')
-      return { message: affinityMod.removePerson(String(payload.account ?? '')) }
-    }
-    if (method === 'addPersonEmotion') {
-      if (!affinityMod) throw new Error('交情模块（affinity）未启用')
-      const kind = payload.kind === 'upset' ? 'upset' : 'happy'
-      return { message: affinityMod.addEmotion(String(payload.account ?? ''), kind, Number(payload.intensity ?? 3), String(payload.reason ?? '')) }
-    }
-    if (method === 'removePersonEmotion') {
-      if (!affinityMod) throw new Error('交情模块（affinity）未启用')
-      return { message: affinityMod.removeEmotion(String(payload.account ?? ''), Number(payload.index ?? 0)) }
-    }
-    if (method === 'clearPersonEmotions') {
-      if (!affinityMod) throw new Error('交情模块（affinity）未启用')
-      return { message: affinityMod.clearEmotions(String(payload.account ?? '')) }
-    }
-    if (method === 'removeGroupVibe') {
-      if (!affinityMod) throw new Error('交情模块（affinity）未启用')
-      return { message: affinityMod.removeGroup(String(payload.groupId ?? '')) }
-    }
-    if (method === 'setHushed') {
-      const hushed = payload.hushed === true || payload.on === true
-      this.rhythm.setHushed(hushed)
-      return { message: hushed ? '已开启「先别吵」：所有主动推送暂停，直到你恢复。' : '已恢复主动提醒。' }
-    }
-    if (method === 'clearRhythmAudit') {
-      this.rhythm.clearAudit()
-      return { message: '已清空闸门日志。' }
-    }
-    if (method === 'clearMood') {
-      if (!pulseMod) throw new Error('心境脉冲模块（pulse）未启用')
-      return { message: pulseMod.clearMood() }
-    }
-    if (method === 'editNote') {
-      if (!pulseMod) throw new Error('心境脉冲模块（pulse）未启用')
-      const ttl = payload.ttlHours === undefined ? undefined : Number(payload.ttlHours)
-      return { message: pulseMod.editNote(String(payload.id ?? ''), String(payload.text ?? ''), ttl) }
-    }
-    if (method === 'deleteNote') {
-      if (!pulseMod) throw new Error('心境脉冲模块（pulse）未启用')
-      return { message: pulseMod.deleteNote(String(payload.id ?? '')) }
-    }
-    if (method === 'editObsession') {
-      if (!pulseMod) throw new Error('心境脉冲模块（pulse）未启用')
-      const days = payload.days === undefined ? undefined : Number(payload.days)
-      return { message: pulseMod.editObsession(String(payload.id ?? ''), String(payload.text ?? ''), days) }
-    }
-    if (method === 'deleteObsession') {
-      if (!pulseMod) throw new Error('心境脉冲模块（pulse）未启用')
-      return { message: pulseMod.deleteObsession(String(payload.id ?? '')) }
-    }
-    if (method === 'exportBackup') {
-      const readJson = (name: string) => readJsonSafe<unknown>(join(this.moduleDataDir, name), () => null, name)
-      return {
-        version: 1,
-        exportedAt: new Date().toISOString(),
-        files: {
-          affinity: readJson('affinity.json'),
-          pulse: readJson('pulse.json'),
-          feeling: readJson('feeling.json'),
-          feelingLinks: readJson('feeling-links.json'),
-          custom: readJson('custom.json'),
-          learn: readJson('learn.json'),
-          life: readJson('life.json'),
-          together: readJson('together.json'),
-          mind: readJson('mind.json'),
-          voice: readJson('voice.json'),
-          agency: readJson('agency.json'),
-          rhythm: readJson('rhythm.json'),
-        },
-      }
-    }
-    if (method === 'importBackup') {
-      const raw = payload.backup && typeof payload.backup === 'object' ? payload.backup as Record<string, unknown> : null
-      const files = raw?.files && typeof raw.files === 'object' ? raw.files as Record<string, unknown> : null
-      if (!files) throw new Error('备份格式不正确：缺少 files 字段')
-      mkdirSync(this.moduleDataDir, { recursive: true })
-      const ts = Date.now()
-      const restored: string[] = []
-      const reloaded: string[] = []
-      if (feelingMod && files.feeling && typeof files.feeling === 'object') {
-        await feelingMod.importState(files.feeling)
-        restored.push('feeling.json')
-        reloaded.push('feeling.json')
-      }
-      if (feelingMod && files.feelingLinks && typeof files.feelingLinks === 'object') {
-        feelingMod.importLinks(files.feelingLinks)
-        restored.push('feeling-links.json')
-        reloaded.push('feeling-links.json')
-      }
-      const entries: Array<{ key: string; file: string; enabled?: boolean; flush?: () => void; reload?: () => void }> = [
-        { key: 'affinity', file: 'affinity.json', enabled: !!affinityMod, flush: () => affinityMod?.flushPending(), reload: () => affinityMod?.reload() },
-        { key: 'pulse', file: 'pulse.json', enabled: !!pulseMod, reload: () => pulseMod?.reload() },
-        { key: 'custom', file: 'custom.json', reload: () => this.custom.reload() },
-        { key: 'learn', file: 'learn.json', enabled: !!learnMod, reload: () => learnMod?.reload() },
-        { key: 'life', file: 'life.json', enabled: !!lifeMod, flush: () => lifeMod?.flushPending(), reload: () => lifeMod?.reload() },
-        { key: 'together', file: 'together.json', enabled: !!togetherMod, flush: () => togetherMod?.flushPending(), reload: () => togetherMod?.reload() },
-        { key: 'mind', file: 'mind.json', enabled: !!mindMod, flush: () => mindMod?.flushPending(), reload: () => mindMod?.reload() },
-        { key: 'voice', file: 'voice.json', enabled: !!voiceMod, reload: () => voiceMod?.reload() },
-        { key: 'agency', file: 'agency.json', flush: () => this.agency.flushPending(), reload: () => this.agency.reload() },
-        { key: 'rhythm', file: 'rhythm.json', flush: () => this.rhythm.flushPending(), reload: () => this.rhythm.reload() },
-      ]
-      for (const entry of entries) {
-        const content = files[entry.key]
-        if (!content || typeof content !== 'object') continue
-        if (entry.enabled !== false) entry.flush?.()
-        const target = join(this.moduleDataDir, entry.file)
-        if (existsSync(target)) {
-          copyFileSync(target, `${target}.bak-${ts}`)
-        }
-        writeJsonAtomic(target, content, 2)
-        restored.push(entry.file)
-        if (entry.reload && entry.enabled !== false) {
-          entry.reload()
-          reloaded.push(entry.file)
-        }
-      }
-      if (!restored.length) throw new Error('备份里没有可恢复的数据文件')
-      const suffix = reloaded.length < restored.length ? '（未启用的模块文件已落盘，启用后生效）' : ''
-      return { message: `已恢复 ${restored.join('、')} 并已即时生效${suffix}。`, restored }
-    }
-    if (method === 'upsertGroupVibe') {
-      if (!affinityMod) throw new Error('交情模块（affinity）未启用')
-      const tool = affinityMod.tools().find((t) => t.name === 'humanlike_group_vibe')
-      if (!tool) throw new Error('未找到群氛围工具')
-      const res = await tool.handler({ action: 'set', ...payload }, {} as never)
-      return { message: typeof res === 'string' ? res : JSON.stringify(res) }
-    }
-    if (method === 'pulseAction') {
-      if (!pulseMod) throw new Error('心境脉冲模块（pulse）未启用')
-      const compactTool = pulseMod.tools().find((t) => t.name === 'humanlike_pulse')
-      if (compactTool) {
-        const res = await compactTool.handler(payload, {} as never)
-        return { message: typeof res === 'string' ? res : (res as { text?: string })?.text ?? JSON.stringify(res) }
-      }
-      const action = String(payload.action ?? '')
-      const map: Record<string, string> = {
-        mood: 'humanlike_mood_shift',
-        note: 'humanlike_inner_note',
-        clear_note: 'humanlike_inner_clear',
-        obsession: 'humanlike_obsession_set',
-        milestone: 'humanlike_milestone',
-        del_milestone: 'humanlike_milestone',
-      }
-      const tool = pulseMod.tools().find((t) => t.name === map[action])
-      if (!tool) throw new Error(`不支持的 pulse 操作：${action}`)
-      const mappedArgs = action === 'milestone' ? { ...payload, action: 'set' } : action === 'del_milestone' ? { ...payload, action: 'del' } : payload
-      const res = await tool.handler(mappedArgs, {} as never)
-      return { message: typeof res === 'string' ? res : (res as { text?: string })?.text ?? JSON.stringify(res) }
-    }
-    if (method === 'feelingAction') {
-      if (!feelingMod) throw new Error('内在情绪模块（feeling）未启用')
-      const action = String(payload.action ?? 'now')
-      if (action === 'now') return { message: await feelingMod.readNow() }
-      if (action === 'feel') {
-        const changes = payload.changes && typeof payload.changes === 'object'
-          ? payload.changes as Record<string, unknown>
-          : {}
-        return { message: await feelingMod.feel({ changes, why: payload.why }) }
-      }
-      if (action === 'clearLinks') {
-        feelingMod.clearLinks()
-        return { message: '已清空联动日志。' }
-      }
-      throw new Error('feelingAction 只支持 now、feel、clearLinks')
-    }
-    if (method === 'listCorrupt') {
-      // 只列 <dataDir>/humanlike/ 下解析失败被隔离的 .corrupt- 备份；仅供人工核对，不自动恢复。
-      let entries: string[] = []
-      try { entries = readdirSync(this.moduleDataDir) } catch { return [] }
-      return entries.filter((name) => name.includes('.corrupt-')).map((name) => ({ name }))
-    }
-    if (method === 'recoverCorrupt') {
-      const name = String(payload.name ?? '')
-      if (!name.includes('.corrupt-') || name.split(/[\\/]/).pop() !== name || !name) {
-        throw new Error('无效的损坏备份名')
-      }
-      const originalName = name.replace(/\.corrupt-\d+$/, '')
-      if (!originalName || originalName === name) throw new Error('无效的损坏备份名')
-      mkdirSync(this.moduleDataDir, { recursive: true })
-      const backupPath = join(this.moduleDataDir, name)
-      const targetPath = join(this.moduleDataDir, originalName)
-      if (!existsSync(backupPath)) throw new Error(`找不到损坏备份：${name}`)
-
-      // 先留 before-restore 快照（异名，避开 importBackup 的 .bak-<ts> 命名），内容是恢复前的当前状态。
-      // 快照必须先落盘再改目标：后续 rename/reload 失败时绝不静默回退默认，快照保留供人工处理。
-      if (existsSync(targetPath)) {
-        const snap = join(this.moduleDataDir, `${originalName}.before-restore-${Date.now()}`)
-        copyFileSync(targetPath, snap)
-      }
-      // rename 回原名：Windows 上目标已存在须先移除，否则 renameSync 会失败。
-      if (existsSync(targetPath)) unlinkSync(targetPath)
-      renameSync(backupPath, targetPath)
-
-      // 尽力即时生效：恢复后的模块文件从磁盘重载；模块可能未启用，失败不影响已落盘的恢复。
-      const reloaders: Record<string, () => void> = {
-        'affinity.json': () => affinityMod?.reload(),
-        'pulse.json': () => pulseMod?.reload(),
-        'custom.json': () => this.custom.reload(),
-        'learn.json': () => learnMod?.reload(),
-        'life.json': () => lifeMod?.reload(),
-        'together.json': () => togetherMod?.reload(),
-        'mind.json': () => mindMod?.reload(),
-        'voice.json': () => voiceMod?.reload(),
-        'agency.json': () => this.agency.reload(),
-        'rhythm.json': () => this.rhythm.reload(),
-      }
-      try { reloaders[originalName]?.() } catch { /* 未启用或重载失败时保留磁盘结果 */ }
-      return { message: `已从 ${name} 恢复到 ${originalName}（恢复前状态已另存 before-restore 快照，仅供人工核对）。`, name: originalName }
-    }
-    throw new Error(`人味养成台不支持方法：${method}`)
+    if (method === 'footprint') return this.footprint()
+    const result = await dispatchStudioRpc({
+      cfg: this.cfg,
+      moduleDataDir: this.moduleDataDir,
+      modules: this.modules,
+      custom: this.custom,
+      rhythm: this.rhythm,
+      agency: this.agency,
+      bus: this.bus,
+      aiClicheHits: () => this.hygiene.aiClicheHits,
+      recentClicheHits: () => this.hygiene.recentHits(),
+      clearRecentClicheHits: () => this.hygiene.clearRecentHits(),
+      promptReport: () => this.promptReport(),
+    }, method, args)
+    if (method === 'saveCustomPrompt' || method === 'importBackup') this.configureStyleCue()
+    return result
   }
 
   private stream(panel: string, socket: WorldStreamSocket): void {

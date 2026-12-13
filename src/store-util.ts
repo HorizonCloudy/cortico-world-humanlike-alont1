@@ -4,7 +4,9 @@
  * - writeJsonAtomic：确保父目录存在，写临时文件后原子 rename；遇 Windows 常见锁冲突（EPERM/EBUSY/EACCES）同步退避重试，失败清理残余临时文件。
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { dirname } from 'node:path'
+import { JsonLossError, projectJson } from './safety/json-safe.ts'
 
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4))
@@ -20,8 +22,10 @@ export function readJsonSafe<T>(filePath: string, fallback: () => T, label?: str
   }
   try {
     return JSON.parse(text) as T
-  } catch (err) {
-    const backup = `${filePath}.corrupt-${Date.now()}`
+  } catch {
+    let stamp = Date.now()
+    while (existsSync(`${filePath}.corrupt-${stamp}`)) stamp++
+    const backup = `${filePath}.corrupt-${stamp}`
     let backedUp = false
     try {
       renameSync(filePath, backup)
@@ -31,9 +35,9 @@ export function readJsonSafe<T>(filePath: string, fallback: () => T, label?: str
     }
     const name = label ?? filePath
     if (backedUp) {
-      console.warn(`[humanlike] ${name} JSON 解析失败，已备份损坏文件到 ${backup} 并回退默认状态: ${String(err)}`)
+      console.warn(`[humanlike] ${name} JSON 解析失败，已备份损坏文件到 ${backup} 并回退默认状态`)
     } else {
-      console.warn(`[humanlike] ${name} JSON 解析失败（未能备份到 ${backup}），已回退默认状态: ${String(err)}`)
+      console.warn(`[humanlike] ${name} JSON 解析失败（未能备份到 ${backup}），已回退默认状态`)
     }
     return fallback()
   }
@@ -41,10 +45,17 @@ export function readJsonSafe<T>(filePath: string, fallback: () => T, label?: str
 
 export function writeJsonAtomic(filePath: string, data: unknown, indent = 2): void {
   mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`
-  const payload = JSON.stringify(data, null, indent) + '\n'
+  const tmp = `${filePath}.tmp-${process.pid}-${randomUUID()}`
+  let projected: unknown
   try {
-    writeFileSync(tmp, payload, 'utf8')
+    projected = projectJson(data)
+  } catch (error) {
+    if (error instanceof JsonLossError) throw new Error(`${filePath} 状态含无法无损序列化的值：${error.message}`)
+    throw error
+  }
+  const payload = JSON.stringify(projected, null, indent) + '\n'
+  try {
+    writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
     let lastErr: unknown
     for (let attempt = 0; attempt <= 3; attempt++) {
       try {
@@ -62,7 +73,9 @@ export function writeJsonAtomic(filePath: string, data: unknown, indent = 2): vo
     }
     throw lastErr
   } catch (err) {
-    try { unlinkSync(tmp) } catch { /* ignore cleanup error */ }
+    if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+      try { unlinkSync(tmp) } catch { /* ignore cleanup error */ }
+    }
     throw err
   }
 }
@@ -101,6 +114,7 @@ export function createDebouncedJsonWriter(filePath: string, delayMs = 300, inden
     hasPending = false
     try {
       writeJsonAtomic(filePath, snapshot, indent)
+      latest = undefined
     } catch (error) {
       // Keep the latest state retryable after transient disk errors.
       latest = snapshot

@@ -1,4 +1,139 @@
-<!-- Owner: src/world.ts and src/definition.ts -->
+## 0.9.11 · 2026-12-13
+
+- 交情支持 QQ Final 0.7.1 单条群聊、批量消息和唤醒消息。QQ Better、内置 QQ 和 QQ 官方频道也按发言人核对。已建档的 QQ 成员发言时自动同步，当天漏掉的群消息只补一次。
+- 养成台增加「同步聊天」和互动句数。搜索能找到前 40 名以外的档案，未启用交情时显示开启入口。修正手机上人物信息和按钮之间的空白。
+- QQ Better 兼容旧版 `meta.text` 和新版 `meta.messageText` 回执。同秒消息按游标顺序核对。群里的发言不会解除私聊勿扰。
+- 借鉴云朵老师 humanizer 分支的重复校准思路，加入可选的「同类套话反复出现再提醒」。沿用人味已有的分类，按宿主模型名和会话分别累计。默认关闭，校准记录只放在内存里。
+- 打包检查新增群聊迁移、多人计数、读失败重试、面板同步、语感设置和模型隔离用例。可另用 Chromium 复查窄屏与桌面布局。
+
+## 0.9.10 · 2026-12-13
+
+- 养成台的四个模板用按钮名填入模块标题。「少点鱼八股」改为通用的闲聊提示，减少复述、记账式表态、排比和总结。
+- 编辑时套用模板再保存，会更新原模块并保留启停状态。保存期间暂停接收重复点击，打开实时前缀预览时会读取最新内容。
+- 升级不会改写已保存的模块。想替换旧版「随口聊两句」，请先点该条的「编辑」，再点「少点鱼八股」。核对标题、适用范围和正文后点「保存修改」，重载前缀。
+- 打包前检查实际面板入口与 World，核对模板的名称、内容、适用范围和保存结果。发布流程另用成品安装包复查。
+
+## 0.9.9 · 2026-12-13
+
+- 养成台新增场景与开销，保留自定义和三个旧预设。按模块展示前缀与工具声明、可能的唤醒、联网和本地记录。
+- 新增轻量闲聊、角色扮演、日常陪伴、自主生活。修复无子模块时无法调用养成台的问题。
+- 沿用云朵老师的主题卡片与下拉列表，适配窄屏和键盘。保存场景只提交修改过的字段。
+- 四个新场景识别 QQ 已发送回复中的套话，随同一会话下一批来信附上固定短句。草稿和失败的发送跳过，不独立唤醒模型。
+- 浏览开销和预览时不再采样情绪、创建作息档或改变推送冷却。保留旧版联网查词的行为，标出查询词会发往的站点。
+
+## 0.9.7
+
+- 默认聊天提示词缩短。让角色接梗、旁听、表达自己的偏好，也让认真提出的多个问题都得到回答。去掉按句号、分段和连续纯文字轮数触发的纠偏。
+- 运行时、养成台预览和诊断共用提示词渲染。每次预览只读取一次各模块状态，保留自定义文字中的模板符号，分段计入基础文本和分隔符。
+- 拆分兴趣记录与投递逻辑。兴趣默认保留七天，显示最近四步进展，可在养成台暂停一天、恢复或删除。沿用原有空闲调度，投递后再轮换。
+- 进展默认留给自己。指定偏爱对象的分享按 QQ 私聊会话匹配，分别处理暂忙、晚安和明确拒绝该话题。记录搭话建议、平台受理和具体话题的分享确认。
+- 修正 QQ 入站正文、分群统计与已受理分条发送的识别。主动反馈带上回应所在会话。升级时旧口径统计重新积累，保留已审核的口风样本。
+- 自动学话支持将 voice.learn.bufferCap 设为 0，停止留存待审原话。启用此模式的口风模块启动后清空旧候选，养成台的导入和导出也过滤候选。历史备份仍需单独保管。
+- 导出前写入待保存状态，恢复时先校验并留本地快照，失败时尝试回滚。用量诊断最多读取账本末尾 64 KiB，另行标注采样与无法验证的情形。
+- 补齐精简工具的 humanlike_life(action="utility")，新加且未登记的独立工具也会保留。群聊短期氛围参数与运行时一致。去掉贴吧请求里写死的 Cookie。联网搜索的第三方文字单独编码，在扩展清单标注提示注入风险。
+
+## 0.9.5
+
+- **扩展市场头像**：新增 `assets/icon.png`（512×512 贴纸风吉祥物），并在 `package.json` 的 `cortico.icon` 声明；扩展市场卡片与详情页现在会显示头像。`assets/icon.svg` 是可编辑源文件，`files` 已包含 `assets`。
+- **修复与真实时间耦合的测试**：`test/agency-voice.test.ts` 的「0.8.0 分群独立口风卡」用例改用显式时钟（`now`），不再依赖真实时间做 14 天半衰期加权——原先样本日期写死，跨日后加权条数会掉到门槛以下，`npm test` 变红。
+
+## 0.9.4
+
+- **Bug 优雅修复**：
+  - `canonicalRhythmChannel()` 统一私聊渠道键（纯账号与 `qq:c2c:<id>`/`qq.private.<id>` 全部归一到 `dm:<id>`），彻底消除 `life.reach` 与 `onEvent` 分账错位；
+  - `compact-tools.ts` 新增基于 `COMPACT_MODULE_SPECS` 单一数据源的 `rewriteCompactToolRefs()`，在 `compactTools` 模式下自动改写所有子模块前缀、推送事件与工具回执里的旧独立工具名。
+
+- **实时读空气模块（`src/room.ts` `RoomSense`）**：
+  - 按归一化渠道键（统一兼容 `qq:group:123` / `qq.group.123` / `dsh:c2c:xxx`）维护 10 分钟内存滚动窗口，输出粗粒度群空气提示（热聊 / 刚冷 / 双人密聊 / 自己话占比偏高 / 刚被 @），置于前缀末尾防击穿 Prefix Cache；
+  - 严格双人对话判定（3 分钟 ≥6 条 + 独立人类恰好 2 位 + 5 分钟无人 @bot），宁漏勿误；
+  - 按渠道维护 `lastSpeaker`，彻底根治多群并发时单槽 `lastGroupSpeaker` 串台。
+- **修复 `affinity.emotionBlock()` 红线与精准注入当前说话人雷点**：
+  - 彻底移除 `账号 xxx`、百分比、`upset/happy` 英文枚举与硬编码非 compact 工具名，改用无 ID 无数值自然等级短句；
+  - 新增 `speakerBrief()` 自动精准注入当前发言人的 `callAs` 与 `avoid` 雷点（最多 1 行，不把全群雷点塞进前缀）。
+- **动态群气氛 `GroupVibe.mood`（45 分钟 TTL）与群前缀抵账瘦身**：
+  - `humanlike_group_vibe(action="set")` 支持写入 `mood`（≤20 字），45 分钟自动过期；群聊场景裁短 `affinity` 工具提示行抵账。
+- **架构缺陷收口（分账 + 消双账 + 效用闸门）**：
+  - `RhythmScheduler` 的 `hush / declines / silences` 支持按渠道分账（每日额度仍全局），平滑兼容旧 `rhythm.json`；
+  - `MindWorld` 在挂载 `rhythm` 时不再重复记 `quietFrom / dailyPushes / pushGapSec`，统一交由 `rhythm.reserve()` 裁决；
+  - `AgencyEngine` 持久化 `groupColdStreaks`、扩充冷暖反馈正则（`哈哈哈哈/666/草/单个。`）并增加短闲聊 `work` 模式防误触保护；
+  - `utility.ts` 新增 `othersTalking` 成本项，`life.utilityGate`（默认 `false`）支持按需开启效用硬拦截。
+
+## 0.9.3
+
+- **情绪引擎深化（`src/modules/feeling/inner/` + `src/world.ts`）**：
+  - 新增写入惯性（`inertiaMix = 0.6`）、有原因的情绪保持（`causeHoldMinutes = 90`）、心情词防抖保持（`labelHoldMinutes = 40`）与 `note` 情绪摘要（`appraisal` / `salience`），并在 `feeling` 前缀补入「信任轴是此刻情绪、关系分在 affinity」消歧句。
+- **安全与可靠性护栏（`src/safety/`）**：
+  - `path-guard.ts` + `backup.ts`：防路径穿越，将备份与恢复严格锁定在 `moduleDataDir` 内；
+  - `json-safe.ts` + `store-util.ts`：写盘前严格无损投影，拦截 `NaN/Infinity/BigInt/循环引用`（并将 `-0` 安全归一化为 `0`，避免浮点误杀）；
+  - `retry-policy.ts` + `mind/world.ts`：提醒推送遇到鉴权/配额/上下文超限等永久性错误直接落 `undelivered`，不再空烧 3 次重试；
+  - `consent-ledger.ts` + `studio.ts` + `doctor.ts`：破坏性操作记入原子滚动 JSONL 授权账本（不记聊天原文），并在 `humanlike_doctor` 暴露最近 10 条。
+- **AI 腔离线评测工具（`src/eval/report.ts` & `scripts/eval-report.ts`）**：按 `classifyAiCliche()` 分类统计回复集，区分实测与合成样本。
+- **整包提示词优化与 Bug 修复**：
+  - 修复 `life/world.ts` `tone()` 在心情偏困/懒/丧而精力偏高时拼出「困了…；精力充足…」自相矛盾语气的 bug；
+  - 修复 `world.ts` 两处 `this.cfg.compactTools === true` 口径不一致导致的工具名幻觉，并在 `compactTools` 模式下自动将 `together` 段的 `humanlike_together_recall` 对齐为 `humanlike_together(action="recall")`；
+  - 清除前缀里残余的 `绝不`/`严禁` 强硬禁令词、重复免责声明及空的「内心小纸条」占位废话。
+
+## 0.9.2
+
+- **养成台可视化补全（`src/console/insights-card.ts` + `src/studio.ts`）**：新增「长期偏好与在场足迹」卡（支持一键删除误蒸馏偏好、清空 12h 足迹）、「AI 腔哨兵复盘」卡（按分类展示最近 10 次命中记录与摘要，支持清空）及人际关系页「群内角色关系网」编辑卡（增删成员角色标签）。
+- **长期偏好蒸馏防误收（`src/agency.ts`）**：每周蒸馏自动过滤 `报错/bug/日志/排查/部署/重启/测试` 等临时技术排障词，避免把临时折腾误沉淀为长期兴趣。
+- **长文弱信号叠加轻自检（`src/hygiene.ts`）**：引入 `classifyAiCliche()` 分类统计与 `hasStackedLongProseSignals()` 长文弱信号分级（单次放行、≥2 种叠加才轻提醒），把 `humanizer` 弱信号原则接进运行时哨兵。
+- **群聊社交冷暖自然演化（`src/modules/affinity/world.ts` + `src/world.ts`）**：进群时结合最新发言人好感档位按需注入极轻态度暗线（不暴露分数，不待见的人不勉强热络，熟人放开接梗）。
+- **高内聚低耦合继续拆瘦**：从 `src/world.ts` 抽离 `src/compact-tools.ts`（多合一工具包装）与 `src/doctor.ts`（只读健康自检），从 `src/console/client.ts` 抽离 `src/console/ui-helpers.ts` 与 `src/console/insights-card.ts`；全面刷新 `README.md` 至 0.9.x 最新能力。
+
+## 0.9.1
+
+- **自定义模块 `scope` 真裁剪（`CustomStore.renderEnabledModules`）**：进入私聊时物理省略 `scope: "group"` 模块，进入群聊时物理省略 `scope: "private"` 模块（0 token 占用），彻底杜绝私聊与群聊人设串戏与无效上下文膨胀。
+- **内置按需去 AI 味技能（`skills/humanizer/SKILL.md`）**：随包发布（`package.json` `files` 加入 `"skills"`），沉淀去 AI 味写作规则、发送前自检清单（Lint）、弱信号分级与 L0~L4 分层原则，按需加载不占常驻前缀预算。
+- **消除内置 `RP_BOOST_TEXT` 与分气泡人设冲突 & 去“记账味”引导**：不再强制“单条单行”，改为顺应人设节奏（单条或短气泡均可）；在 `ENV_PROMPT.md` 补入一句防频繁记账引导。
+- **修复 `humanlike_doctor` 前缀总量重复统计**：改为按最终 `ENV_PROMPT.md` 渲染结果计算总字节/token，`segments` 仅做各段明细，不再与聚合段 `humanlike.sections` 重复累加。
+- **独立前缀健康体检模块与 CLI 脚本（`src/prompt-health.ts` & `scripts/check-prefix-health.ts`）**：抽离纯函数模块，将过长告警阈值与建议文案统一为 `600` 字（`PROMPT_TARGET_CHARS = 600`）；同时修复 Studio 预览页优先读取 `custom.json` 中已保存的 `customPrompt`。
+- **文档与注释校准**：修正 `src/modules/mind/config.ts` 中“默认关闭 → 默认开启”的注释笔误。
+
+## 0.9.0
+
+- **长期兴趣偏好蒸馏（`AgencyEngine.tidyAndDistillPreferences`）**：按 7 天周期自动把近期正反馈最高的互动话题沉淀为长期个人偏好画像，持久化至 `agency.json`，反哺自由时间探索建议与日常前缀暗线。
+- **跨渠道在场时间线（`OutputHygiene → HumanlikeBus → AgencyEngine`）**：零耦合监听 `qqbot_qzone_post`、`qqbot_read_file`、`qqbot_send_file`、`qqbot_sticker_save`、画图等关键动作，自动沉淀 12 小时内跨私聊/群聊共享的轻量行为足迹，避免私聊忘了刚在群里或空间干过的事。
+- **群内角色关系网（`AffinityWorld` `GroupVibe.roles`）**：`humanlike_group_vibe` 新增 `roleMember` / `roleLabel` 参数（每群最多记 8 位熟人角色标签），并在进入对应群聊时按需注入极简「群内角色印象」行（不常驻私聊，零冗余 token）。
+
+## 0.8.1
+
+- **自主行动闭环（`mind.freetime` ↔ `AgencyEngine`）**：新增 `AgencyEngine.freeTimeSuggestion()`，在自由时间优先引导去探索口袋里攒着的 `ideas` 并将好玩发现存入待分享口袋（`stash`），无念头时则可随手记一句今日短碎碎念或发呆。
+- **动机驱动的主动开口（`life.reach` ↔ `AgencyEngine.desireToSpeak`）**：当待分享口袋有热乎内容（`+0.25`）或有未消化隔夜余温（`+0.15`）时，自动抬高对应候选人的 `utility` 与开口概率，并在 `life.reach` 唤醒事件中附带具体表达动机，从“纯抽签”升级为“有话想说才找你”。
+- **自主脾气与边界感**：在 `RP_BOOST_TEXT` 中补入明确的情绪边界引导，允许情绪低落、被惹烦或遇到敷衍复读时不必强装好学生，可短回、吐槽或直说不想聊。
+
+## 0.8.0
+
+- **分群独立口风卡（`voice/learn.ts` & `VoiceWorld`）**：自动学话同步群聊入站消息时，按 `group:<群号>` 单独累积统计日桶；进入该群对话且样本攒够门槛时自动优先使用该群专属口风卡，未攒够时平滑回退到全局 `group` 口风卡，解决工作群与吹水群串味问题。
+- **工具回执防“念说明书”检测（`src/hygiene.ts`）**：`OutputHygiene` 感知本轮非发送类查询/读取工具调用，若紧接着输出「根据查询结果 / 已为您读取 / 工具返回」等回执腔，下一轮立刻提示用日常口语转述。
+- **隔夜情绪余温（`AgencyEngine` + `HumanlikeBus`）**：当晚发生较强情绪波动（`|delta| >= 2`）时记录一条轻量余温；次日首次对话自动在 `toPromptSection()` 注入一次性睡醒记忆暗线，用过即消。
+- **测试模块化拆分**：新增 `test/hygiene.test.ts`、`test/studio-backup.test.ts`、`test/agency-voice.test.ts` 专项测试文件，与源码拆分结构对齐。
+
+## 0.7.10
+
+- **低耦合高内聚拆瘦（`src/hygiene.ts` & `src/studio.ts`）**：将输出表达卫生与 AI 腔哨兵（`OutputHygiene` / `detectAiCliche`）抽离至 `src/hygiene.ts`，将 Studio RPC 路由与前缀体检（`dispatchStudioRpc` / `auditPromptHealth`）抽离至 `src/studio.ts`，`src/world.ts` 从 1,617 行降至 1,195 行。
+- **扩展内总线完全联动（`src/bus.ts`）**：新增 `life:reached`（`life→feeling`）、`mind:done`（`mind→feeling`）与 `voice:learned`（`voice→feeling`）三条总线联动事件，子模块零直接耦合。
+- **全仓运行时事件形状对齐与 `OutputTap` 修复**：
+  - 修复 `OutputTap.onEvent` 真正监听 OpenResponses `response.output_text.delta` 与 `response.output_item.done`（`console_send` / `qq_send` / `sticker` 等 `function_call`），解决此前实测漏检 AI 腔的问题；新增无实体哲学免责腔、网文心理旁白与日常句尾书面句号抓捕。
+  - 修复 `src/cross-world.ts` 与 `src/modules/mind/world.ts` 私聊/群聊判定，补认 `meta.target.kind`（`group`/`c2c`/`dms`）与点分隔 `senderKey`；`AgencyEngine` 统一 `isGroupChannel()` 口径。
+
+## 0.7.9.1
+
+- **架构拆瘦（`src/backup.ts`）**：将 12 份状态导出、热重载备份恢复及 `.corrupt-` 损坏文件救回逻辑从 `src/world.ts` 抽离至独立 `src/backup.ts`。
+- **场景自适应前缀瘦身（`AgencyEngine.activeSceneMode`）**：自动识别 `group`（群聊省略私密经历、碎碎念与内在细轴）、`work`（技术/PR/报错语境自动隐藏纯陪伴情绪细轴并注入直白提示，消除双重束缚）与 `private`（完整陪伴上下文）。
+- **`OutputTap` 去 AI 味后置哨兵升级**：新增前摇废话/表演式表态、扩展客服/升华套话与非技术语境英文普通副词检测，命中次数通过 `overview.aiClicheHits` 暴露；做到「前缀少写禁令、输出兜底纠偏」。
+- **`voice` 呼吸节奏行为引导**：`renderLearnLine` 与 `formatPack` 将“短句占比 / 结尾不点标点 / 连发”翻译为直观行为提示（如「说话短脆直接、句尾少敲句号、想到什么分两三句短发，少用冒号分号」）。
+- **Studio 前缀健康体检**：`previewPrompt` 新增 `warnings` 体检项，自动检测自定义提示词过长（>800 字）、强硬禁令堆叠、方括号模板双重束缚以及同时开启 `real`+`clock` 的噪音提醒，并在预览页直接展示。
+- **弱 RP 模型专项增强**：重写 `RP_BOOST_TEXT` 为「❌→✅ 少样本对照 + 长话只挑一处接 + 私聊粘人/水群轻快」结构，并在 `humanlike.sections` 末尾注入近因口语锚点；`rpBoost`/群聊下连续 2 轮反问结尾即触发纠偏，并新增日常清单腔（`1. / 首先`）与 AI 客服过度自指抓捕。
+
+## 0.7.9
+
+- **前缀 KV Cache 命中率优化**：重排 `src/ENV_PROMPT.md`，将静态高复用片段 `{{humanlike.rpBoost}}` 置于动态模块段 `{{humanlike.sections}}` 之前；同时在 `HumanlikeWorld.envPromptVars()` 中按低变化频次到高变化频次固定排序各模块渲染输出（`voice → learn → together → affinity → real → clock → mind → pulse → life → feeling`），减少每轮前缀缓存失效。
+- **轻量内部事件总线（`src/bus.ts`）**：引入强类型零依赖 `HumanlikeBus`，将 `AffinityWorld`（`moodImpact` / `emotionAdded`）与 `humanlike_feedback`（`rhythm:feedback`）向 `feeling` / `pulse` 的跨模块联动从 `world.ts` 胶水代码中解耦。
+- **主动联系效用排序（`life` ↔ `utility.ts`）**：`LifeWorld.pickReachTarget()` 筛选非偏爱联系人时，结合 `computeUtility` 效用分与沉默小时数对候选人加权排序，优先选择真正适合开口的对象。
+- **群聊连续冷场收敛冷却（`AgencyEngine` + `OutputTap`）**：追踪最后入站渠道与群聊连续冷场轮数（bot 发言后无人接话累计 >= 2 轮），在群聊提示词注入温和收敛提醒，待群内重新有人发言后自动清零。
+- **Studio 控制台「口风与自动学话」卡片**：`overview` 暴露 `voice` 快照（学话开关、来源收到/跳过计数、各场合样本/归纳摘要、待审核候选队列），控制台状态页新增一键开关自动学话、立即同步、收进口风卡与丢弃候选按钮（对应后端 `voiceAction`）。
+- **代码去重与仓库补齐（合入 PR #3 by @HorizonCloudy）**：`affinity` 四处重复 `qq` 参数描述收敛为 `QQ_PARAM_DESC` 常量（保留兼容字段 `legacyQueryCount` 以满足宿主历史迁移测试）；`voice/learn.ts` 抽共用 `sceneOfKind()` 映射函数；同步补齐 `scripts/describe.ts` 与 `.github/workflows/ci.yml`。
 
 ## 0.7.8
 

@@ -23,7 +23,7 @@ export interface VoiceLearnConfigSection {
   maxCatchUp: number
   /** 每人每日封顶（只作用多人场合）。 */
   speakerCap: number
-  /** 候选原话缓冲上限。 */
+  /** 每个场合的候选原话上限，0 表示只统计。 */
   bufferCap: number
   /** 例句硬门屏蔽词，竖线分隔；force 可豁免。 */
   blockWords: string
@@ -59,7 +59,7 @@ export const VOICE_CONFIG_GROUP: ConfigGroup = {
   schema: {
     type: 'object',
     title: '口风参照 · 自动学话',
-    description: '从真人入站消息里只学节奏与闭集词频，不存原文进前缀；默认关闭，零模型调用。',
+    description: '自动学话默认关闭。开启后统计节奏与词频，候选原话是否保留由缓冲上限决定。统计过程不调用模型。',
     properties: {
       'worlds.voice.promptScenes': {
         type: 'string',
@@ -71,7 +71,7 @@ export const VOICE_CONFIG_GROUP: ConfigGroup = {
         type: 'boolean',
         title: '启用自动学话',
         'x-hot': false,
-        description: `默认关闭；开启后从事件库按游标增量采集真人入站消息，只抽数字统计。${REBOOT}`,
+        description: `默认关闭。开启后从新增入站消息学习口风，默认会保存待审候选原话。仅需统计时请将候选上限设为 0。${REBOOT}`,
       },
       'worlds.voice.learn.sources': {
         type: 'string',
@@ -93,7 +93,7 @@ export const VOICE_CONFIG_GROUP: ConfigGroup = {
         maximum: 365,
         title: '日桶保留天数',
         'x-hot': false,
-        description: `默认 60 天；只存按日聚合的数字，不存原文。${REBOOT}`,
+        description: `默认 60 天，仅控制按日汇总的统计。候选原话、人工样本及已收录例句另行保存。${REBOOT}`,
       },
       'worlds.voice.learn.minMessages': {
         type: 'integer',
@@ -129,11 +129,11 @@ export const VOICE_CONFIG_GROUP: ConfigGroup = {
       },
       'worlds.voice.learn.bufferCap': {
         type: 'integer',
-        minimum: 10,
+        minimum: 0,
         maximum: 500,
-        title: '待审阅候选缓冲上限',
+        title: '每个场合的候选原话上限（0 仅统计）',
         'x-hot': false,
-        description: `默认 100 条；候选只在工具回执里出现，不进系统前缀。${REBOOT}`,
+        description: `默认 100 条。非零时，候选原话写入 voice.json 和备份，工具和面板可查看。设为 0 后启动时清空待审候选，保留统计、去重哈希、人工样本和已收录例句。不修改历史备份或宿主事件库。${REBOOT}`,
       },
       'worlds.voice.learn.blockWords': {
         type: 'string',

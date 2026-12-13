@@ -67,16 +67,30 @@ function cleanTopic(value: unknown): string[] {
   return fragments.map(token => token.toLowerCase()).filter(token => !TOPIC_STOP_WORDS.has(token) && token.length >= 2)
 }
 
-function isGroup(event: EventEnvelope): boolean {
+function targetKindOf(event: EventEnvelope): string {
+  const target = event.meta?.target
+  if (target && typeof target === 'object') {
+    const kind = (target as Record<string, unknown>).kind
+    if (typeof kind === 'string') return kind.trim().toLowerCase()
+  }
   const conv = event.meta?.conv
-  if (conv && typeof conv === 'object' && (conv as Record<string, unknown>).kind === 'group') return true
-  return String(event.senderKey ?? '').startsWith('group:')
+  if (conv && typeof conv === 'object') {
+    const kind = (conv as Record<string, unknown>).kind
+    if (typeof kind === 'string') return kind.trim().toLowerCase()
+  }
+  return ''
+}
+
+function isGroup(event: EventEnvelope): boolean {
+  const kind = targetKindOf(event)
+  if (kind === 'group' || kind === 'channel') return true
+  return /(?:^|[.:])(?:group|channel)[.:]/.test(String(event.senderKey ?? ''))
 }
 
 function isPrivate(event: EventEnvelope): boolean {
-  const conv = event.meta?.conv
-  if (conv && typeof conv === 'object' && (conv as Record<string, unknown>).kind === 'private') return true
-  return String(event.senderKey ?? '').startsWith('private:')
+  const kind = targetKindOf(event)
+  if (kind === 'private' || kind === 'c2c' || kind === 'dms') return true
+  return /(?:^|[.:])(?:private|c2c|dms)[.:]/.test(String(event.senderKey ?? ''))
 }
 
 function typeLabel(type: string): string {

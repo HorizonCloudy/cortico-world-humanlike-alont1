@@ -5,7 +5,7 @@
  * 它不生成任何一句话——推回去的正文是她写下的原文，所以她不会被安上没说过的话；
  * 它也不替她决定做不做，到点只是提醒"这是你自己说的"。
  *
- * 默认关闭：这是一个实验，开着它就等于给她一个能自己排期的口子。
+ * 默认开启：给她一个能自己排期惦记的口子；如不需要可在 config.json 的 worlds.humanlike.modules.mind 设为 false。
  */
 import type { ConfigGroup } from 'cortico/core/types.ts'
 

@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="star" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#d7c4ff"/>
+      <stop offset="45%" stop-color="#b4ece6"/>
+      <stop offset="100%" stop-color="#ffd0e6"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fff8d8"/>
+      <stop offset="100%" stop-color="#ffdca6"/>
+    </linearGradient>
+    <linearGradient id="heart" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffb3d1"/>
+      <stop offset="100%" stop-color="#ff6aa5"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffe6f2"/>
+      <stop offset="100%" stop-color="#ffc2dc"/>
+    </linearGradient>
+  </defs>
+
+  <!-- white sticker outline -->
+  <g fill="#ffffff" stroke="#ffffff" stroke-width="20" stroke-linejoin="round">
+    <path d="M256 86 L306 246 L470 296 L306 346 L256 500 L206 346 L42 296 L206 246 Z"/>
+    <ellipse cx="256" cy="206" rx="104" ry="96"/>
+    <path d="M256 392 C256 392 178 336 178 296 C178 270 199 254 220 254 C237 254 249 264 256 277 C263 264 275 254 292 254 C313 254 334 270 334 296 C334 336 256 392 256 392 Z"/>
+  </g>
+
+  <!-- star -->
+  <path d="M256 86 L306 246 L470 296 L306 346 L256 500 L206 346 L42 296 L206 246 Z"
+        fill="url(#star)" stroke="#40364a" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M256 120 L292 250 L420 296 L292 342 L256 460 L220 342 L92 296 L220 250 Z"
+        fill="#ffffff" opacity="0.28"/>
+
+  <!-- mascot -->
+  <ellipse cx="256" cy="206" rx="104" ry="96" fill="url(#body)" stroke="#40364a" stroke-width="7"/>
+
+  <!-- little arms hugging -->
+  <ellipse cx="176" cy="272" rx="30" ry="20" fill="url(#wing)" stroke="#40364a" stroke-width="6" transform="rotate(-18 176 272)"/>
+  <ellipse cx="336" cy="272" rx="30" ry="20" fill="url(#wing)" stroke="#40364a" stroke-width="6" transform="rotate(18 336 272)"/>
+
+  <!-- cheeks -->
+  <ellipse cx="196" cy="228" rx="19" ry="12" fill="#ff9d9d" opacity="0.8"/>
+  <ellipse cx="316" cy="228" rx="19" ry="12" fill="#ff9d9d" opacity="0.8"/>
+
+  <!-- happy closed eyes -->
+  <path d="M206 196 Q222 180 238 196" fill="none" stroke="#40364a" stroke-width="7" stroke-linecap="round"/>
+  <path d="M274 196 Q290 180 306 196" fill="none" stroke="#40364a" stroke-width="7" stroke-linecap="round"/>
+
+  <!-- smile -->
+  <path d="M238 220 Q256 238 274 220" fill="none" stroke="#40364a" stroke-width="7" stroke-linecap="round"/>
+
+  <!-- heart -->
+  <path d="M256 392 C256 392 178 336 178 296 C178 270 199 254 220 254 C237 254 249 264 256 277 C263 264 275 254 292 254 C313 254 334 270 334 296 C334 336 256 392 256 392 Z"
+        fill="url(#heart)" stroke="#40364a" stroke-width="7" stroke-linejoin="round"/>
+  <ellipse cx="216" cy="288" rx="14" ry="9" fill="#ffffff" opacity="0.6"/>
+
+  <!-- sparkles -->
+  <g fill="#ffffff" stroke="#ffb3d1" stroke-width="4" stroke-linejoin="round">
+    <path d="M112 132 L120 160 L148 168 L120 176 L112 204 L104 176 L76 168 L104 160 Z"/>
+    <path d="M404 140 L411 164 L435 171 L411 178 L404 202 L397 178 L373 171 L397 164 Z"/>
+    <path d="M132 400 L139 424 L163 431 L139 438 L132 462 L125 438 L101 431 L125 424 Z"/>
+    <path d="M388 388 L394 410 L416 416 L394 422 L388 444 L382 422 L360 416 L382 410 Z"/>
+  </g>
+
+  <!-- plus twinkles -->
+  <g stroke="#c9b6ff" stroke-width="6" stroke-linecap="round">
+    <path d="M190 92 L190 114 M178 103 L202 103"/>
+    <path d="M326 92 L326 114 M314 103 L338 103"/>
+  </g>
+</svg>

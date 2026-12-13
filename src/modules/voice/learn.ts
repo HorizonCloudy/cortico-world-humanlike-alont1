@@ -5,6 +5,8 @@
  * 零模型调用、零网络调用；日桶里只有数字，原话只留在待审阅候选里，绝不进前缀。
  */
 import { createHash } from 'node:crypto'
+import { qqMessages } from '../../qq-messages.ts'
+import { chatSpeaker, chatText } from '../../chat-events.ts'
 import { isInboundChatMessage } from '../affinity/world.ts'
 import { FREQUENCY_WORDS } from './frequency.ts'
 
@@ -28,6 +30,7 @@ export interface LearnMessage {
   cursor: number
   ts: number
   scene: string
+  groupId?: string
   speakerHash: string
   text: string
   source: string
@@ -93,13 +96,29 @@ export interface LearnSceneState {
 }
 
 export interface LearnState {
+  /** 旧版将 QQ 事件信封当成正文，数字不能混进新口径。 */
+  basis?: 'message-text'
   nextId: number
   scenes: Record<string, LearnSceneState>
-  /** 发言人 → 最近一句的文本哈希与时间；跨批去重与连发判定，不存原文。 */
+  /** 来源、场合、群与发言人组合键 → 最近一句的文本哈希与时间；跨批去重与连发判定，不存原文。 */
   last: Record<string, { hash: string; ts: number }>
   /** 按来源的诊断计数：上游改字段导致零采集时能看出来。 */
   received: Record<string, number>
   skipped: Record<string, number>
+}
+
+/** 对待加载的数据或备份副本原位清除待审原话。保留数字、已收录例句、人工样本及未识别字段。 */
+export function stripVoiceCandidates(raw: unknown): boolean {
+  const scenes = (raw as { learn?: { scenes?: unknown } } | null)?.learn?.scenes
+  if (!scenes || typeof scenes !== 'object') return false
+  let changed = false
+  for (const scene of Object.values(scenes)) {
+    if (!scene || typeof scene !== 'object' || !Object.hasOwn(scene, 'candidates')) continue
+    if (Array.isArray(scene.candidates) && scene.candidates.length === 0) continue
+    scene.candidates = []
+    changed = true
+  }
+  return changed
 }
 
 export function freshLearnCounts(): LearnCounts {
@@ -113,7 +132,7 @@ export function freshLearnCounts(): LearnCounts {
 }
 
 export function freshLearnState(): LearnState {
-  return { nextId: 1, scenes: {}, last: {}, received: {}, skipped: {} }
+  return { basis: 'message-text', nextId: 1, scenes: {}, last: {}, received: {}, skipped: {} }
 }
 
 function normalizeText(s: string): string {
@@ -132,26 +151,47 @@ function stripAtCodes(s: string): string {
  * 旧逻辑只认 meta.message_type 与 /^(?:group|channel):/，导致群聊全落 default、
  * group 卡永远无数据；这里按真实形状重排优先级，老合成形状仍兼容。
  */
+/** 平台 kind 字符串 → 场合；target.kind 与 message_type 两条路径共用，不认识返回 null。 */
+function sceneOfKind(kind: string): 'group' | 'default' | null {
+  if (kind === 'group' || kind === 'channel') return 'group'
+  if (kind === 'private' || kind === 'c2c' || kind === 'dms') return 'default'
+  return null
+}
+
 function sceneOf(source: string, meta: Record<string, unknown>, senderKey: unknown): string {
   // 1) 真实事件：meta.target.kind
-  const target = meta.target
+  const target = meta.target ?? meta.conv
   if (target && typeof target === 'object') {
-    const kind = String((target as Record<string, unknown>).kind ?? '').trim().toLowerCase()
-    if (kind === 'group' || kind === 'channel') return 'group'
-    if (kind === 'private' || kind === 'c2c' || kind === 'dms') return 'default'
+    const scene = sceneOfKind(String((target as Record<string, unknown>).kind ?? '').trim().toLowerCase())
+    if (scene) return scene
   }
   // 2) 老形状/合成夹具：meta.message_type 数字 0/1 与字符串
   const raw = meta.message_type
   let kind = ''
   if (typeof raw === 'number') kind = raw === 0 ? 'private' : raw === 1 ? 'group' : ''
   else if (typeof raw === 'string') kind = raw.trim().toLowerCase()
-  if (kind === 'group' || kind === 'channel') return 'group'
-  if (kind === 'private' || kind === 'c2c' || kind === 'dms' || kind === '0') return 'default'
+  const scene = sceneOfKind(kind)
+  if (scene) return scene
+  if (kind === '0') return 'default'
   if (source === 'desktop-pet') return 'default'
   // 3) senderKey 兜底：real 'qq-official.group:…' / 老 'group:…' 都认。
   const key = String(senderKey ?? '')
   if (/(?:^|[.:])(?:group|channel)[.:]/.test(key)) return 'group'
   return 'default'
+}
+
+function extractGroupId(meta: Record<string, unknown>, senderKey: unknown): string | undefined {
+  const target = meta.target ?? meta.conv
+  if (target && typeof target === 'object') {
+    const id = (target as Record<string, unknown>).id
+    if (typeof id === 'string' && id.trim()) return id.trim().slice(0, 24)
+    if (typeof id === 'number' && Number.isSafeInteger(id)) return String(id)
+  }
+  if (typeof meta.group_id === 'number' && Number.isSafeInteger(meta.group_id)) return String(meta.group_id)
+  if (typeof meta.group_id === 'string' && meta.group_id.trim()) return meta.group_id.trim().slice(0, 24)
+  const key = String(senderKey ?? '')
+  const m = key.match(/(?:^|[.:])(?:group|channel)[.:]([^.:]+)/)
+  return m?.[1] ? m[1].slice(0, 24) : undefined
 }
 
 /** 外部事件 → 统一消息；不满足入站/白名单/投递/真人文本口径时返回 null。 */
@@ -171,14 +211,24 @@ export function adaptEvent(
   if (!Number.isSafeInteger(cursor) || cursor < 0) return null
   const ts = Date.parse(String(event.ts ?? ''))
   if (!Number.isFinite(ts)) return null
-  const rawText = typeof event.text === 'string' ? event.text : ''
-  const text = source === 'qq-official' ? stripAtCodes(rawText) : normalizeText(rawText)
+  const lines = qqMessages(event)
+  if (lines && !lines.length) return null
+  // Final 的展示文本可能夹着别人的历史和引用。只有单一身份且有独立正文才学。
+  if (lines && (source === 'qqbot' || source === 'qq-final' || source === 'qq-better')
+    && (typeof event.meta?.messageText !== 'string' || lines.some(line => line.account !== lines[0]?.account)
+      || (Array.isArray(event.meta.messages) && event.meta.messageTextBasis !== 'aggregated-normalized-messages'))) return null
+  const rawText = chatText(event)
+  // QQ 的图片说明和文件名是渠道标记，不代表用户的句长与口气。
+  const text = ['qq-official', 'qqbot', 'qq'].includes(source)
+    ? stripAtCodes(rawText.replace(/\[(?:图片|视频|语音|文件|表情包|动画表情|表情\d*|reply)(?:[:：\s](?:[^\[\]]|\[[^\[\]]*\])*)?\]/gi, ' '))
+    : normalizeText(rawText)
   if (!text) return null
   const meta = event.meta && typeof event.meta === 'object' ? event.meta : {}
-  const sender = meta.sender && typeof meta.sender === 'object' ? meta.sender as Record<string, unknown> : {}
-  const id = sender.openid ?? meta.sender_id ?? meta.user_id ?? event.senderKey ?? source
+  const id = lines?.[0]?.account || chatSpeaker(meta) || event.senderKey || source
   const speakerHash = createHash('sha1').update(String(id)).digest('hex').slice(0, 8)
-  return { cursor, ts, scene: sceneOf(source, meta, event.senderKey), speakerHash, text, source, inbound: true }
+  const scene = sceneOf(source, meta, event.senderKey)
+  const groupId = scene === 'group' ? extractGroupId(meta, event.senderKey) : undefined
+  return { cursor, ts, scene, ...(groupId ? { groupId } : {}), speakerHash, text, source, inbound: true }
 }
 
 /** 本地日期键；越界时区回退 UTC，绝不抛错。 */
@@ -251,6 +301,7 @@ export function ingestMessages(
   messages: readonly LearnMessage[],
   opts: { timezone: string; now: number; sources: readonly string[]; speakerCap: number; bufferCap: number; keepDays?: number },
 ): void {
+  if (opts.bufferCap === 0) stripVoiceCandidates({ learn: state })
   const cutoff = dayKey(opts.now - (Math.max(7, opts.keepDays ?? 60) - 1) * 86_400_000, opts.timezone)
   for (const msg of messages) {
     bump(state.received, msg.source)
@@ -260,7 +311,10 @@ export function ingestMessages(
       continue
     }
     const hash = textHash(msg.text)
-    const prev = state.last[msg.speakerHash]
+    // 一个人在群里接梗和转头发私信是两段对话，不能视为连发或重复。
+    const lane = msg.scene === 'group' ? msg.groupId ?? '' : ''
+    const turnKey = textHash(JSON.stringify([msg.source, msg.scene, lane, msg.speakerHash]))
+    const prev = state.last[turnKey]
     if (prev && prev.hash === hash && msg.ts - prev.ts >= 0 && msg.ts - prev.ts < 600_000) {
       bump(state.skipped, msg.source)
       continue
@@ -275,13 +329,23 @@ export function ingestMessages(
     scene.speakerDay[capKey] = used + 1
     const bucket = scene.days[day] ?? (scene.days[day] = freshLearnCounts())
     addFeatures(bucket, msg, prev?.ts)
-    state.last[msg.speakerHash] = { hash, ts: msg.ts }
-    scene.candidates.push({
-      id: `c${state.nextId++}`,
-      cursor: msg.cursor, ts: msg.ts, scene: msg.scene,
-      speakerHash: msg.speakerHash, text: msg.text, source: msg.source, inbound: msg.inbound,
-    })
-    if (scene.candidates.length > opts.bufferCap) scene.candidates.splice(0, scene.candidates.length - opts.bufferCap)
+    if (msg.scene === 'group' && msg.groupId) {
+      const subScene = stateFor(state, `group:${msg.groupId}`)
+      const subBucket = subScene.days[day] ?? (subScene.days[day] = freshLearnCounts())
+      addFeatures(subBucket, msg, prev?.ts)
+      for (const oldDay of Object.keys(subScene.days)) {
+        if (oldDay < cutoff) delete subScene.days[oldDay]
+      }
+    }
+    state.last[turnKey] = { hash, ts: msg.ts }
+    if (opts.bufferCap > 0) {
+      scene.candidates.push({
+        id: `c${state.nextId++}`,
+        cursor: msg.cursor, ts: msg.ts, scene: msg.scene,
+        speakerHash: msg.speakerHash, text: msg.text, source: msg.source, inbound: msg.inbound,
+      })
+      if (scene.candidates.length > opts.bufferCap) scene.candidates.splice(0, scene.candidates.length - opts.bufferCap)
+    }
     // 只保留 keepDays 个本地日桶；过期数字不留在数据文件里。
     for (const oldDay of Object.keys(scene.days)) {
       if (oldDay >= cutoff) continue
@@ -337,11 +401,19 @@ export function renderLearnLine(
     .map((item) => item.word)
   const tail = words.length ? `，常带「${words.join(' / ')}」` : ''
   const avgLen = w.count > 0 ? Math.round(w.lenSum / w.count) : 0
-  return `[口风卡 · 近 ${opts.keepDays} 天加权 ${count} 条真人消息（越近越算数）] `
-    + `均长约 ${avgLen} 字，${pct(w.short, w.count)}% 是短句；`
-    + `${pct(w.noEnd, w.count)}% 结尾不点标点；问句占 ${pct(w.question, w.count)}%；`
-    + `${pct(w.rapid, w.count)}% 是连着几条一起发${tail}。`
-    + '学的是节奏，用自己的话现说，别照搬任何一句。'
+  const noEndPct = pct(w.noEnd, w.count)
+  const shortPct = pct(w.short, w.count)
+  const rapidPct = pct(w.rapid, w.count)
+  const cues: string[] = []
+  if (shortPct >= 50 || (avgLen > 0 && avgLen <= 20)) cues.push('说话短脆直接')
+  if (noEndPct >= 40) cues.push('句尾少敲句号')
+  if (rapidPct >= 25) cues.push('想到什么分两三句短发，少用冒号分号')
+  const cueLine = cues.length ? `（节奏参考：${cues.join('、')}）` : ''
+  return `[${scene === 'default' ? '' : `${scene} `}口风卡 · 近 ${opts.keepDays} 天加权 ${count} 条真人消息（越近越算数）] `
+    + `均长约 ${avgLen} 字，${shortPct}% 是短句；`
+    + `${noEndPct}% 结尾不点标点；问句占 ${pct(w.question, w.count)}%；`
+    + `${rapidPct}% 是连着几条一起发${tail}。`
+    + `${cueLine}学的是节奏，用自己的话现说，别照搬任何一句。`
 }
 
 export interface GateResult {

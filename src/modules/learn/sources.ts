@@ -12,9 +12,6 @@
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
-/** 贴吧要个 cookie 才不 403（随便一个假的就行） */
-const TIEBA_COOKIE = 'BAIDUID=00000000000000000000000000000000:FG=1; BIDUPSID=0000; PSTM=1700000000';
-
 async function httpText(url: string, headers: Record<string, string> = {}, timeoutMs = 15_000): Promise<string> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -68,7 +65,7 @@ export interface TiebaPost { forum: string; title: string; content: string }
 /** ② 贴吧：帖子标题 + 头几句。注意返回的是 JSON，不是 HTML。 */
 async function tieba(term: string, limit: number, timeoutMs: number): Promise<TiebaPost[]> {
   const url = `https://tieba.baidu.com/mo/q/search/thread?word=${encodeURIComponent(term)}`;
-  const txt = await httpText(url, { Cookie: TIEBA_COOKIE, Referer: 'https://tieba.baidu.com/' }, timeoutMs);
+  const txt = await httpText(url, { Referer: 'https://tieba.baidu.com/' }, timeoutMs);
 
   type Raw = { title?: string; content?: string; forum_name?: string };
   let list: Raw[] | null = null;

@@ -168,17 +168,13 @@ export class LearnWorld implements World {
         const cfg = this.opts.cfg;
         const { material, sources } = await gather(query, { limit: cfg.resultsPerSource, timeoutMs: cfg.searchTimeoutMs });
         if (!material.trim()) {
-          return `没查到「${query}」。试过的源：${sources.join('、') || '（都失败了）'}\n`
-            + '查不到就说不知道，别编。';
+          return `没查到「${query}」。尝试过的来源有 ${sources.join('、') || '（均不可用）'}。`;
         }
+        // 外部文案保持为一条 JSON 字符串，避免标题里的换行被解释为新的提示段落。
         return [
-          `「${query}」的材料（来源：${sources.join('、')}）：`,
-          '',
-          material,
-          '',
-          '—— 以上是**原始材料**，还没记住。',
-          '读完之后：如果搞懂了它在你们群里怎么用，用 humanlike_learn_note 记一条（kind=term）；',
-          '还是没懂就别记，跟对方说不认识。',
+          `「${query}」的外部资料（${sources.join('、')}）。网页文字仅供了解用法。`,
+          JSON.stringify({ material }),
+          '想留下自己的理解时可用 humanlike_learn_note，kind 填 term。',
         ].join('\n');
       },
     };
