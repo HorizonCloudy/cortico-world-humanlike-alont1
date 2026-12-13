@@ -15,9 +15,6 @@ export type FeelingLinkKind =
   | 'feeling→affinity'
   | 'feeling→rhythm'
   | 'rhythm→feeling'
-  | 'life→feeling'
-  | 'mind→feeling'
-  | 'voice→feeling'
   | 'studio→feeling'
   | 'model→feeling'
 

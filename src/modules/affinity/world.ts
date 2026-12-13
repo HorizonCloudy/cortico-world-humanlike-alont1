@@ -5,11 +5,9 @@
  *
  * 分数、档位与情绪余波都落盘在 `<dataDir>/affinity.json`。
  */
-import { createHash } from 'node:crypto';
-import { qqMessages, type QQMessage } from '../../qq-messages.ts';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { EventEnvelope, ToolDef, World, WorldWebUiDecl, WorldHost } from 'cortico/core/types.ts';
+import type { ToolDef, World, WorldWebUiDecl, WorldHost } from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts'
 import { nowIso, parseTimeIn } from 'cortico/core/util.ts';
 import { readJsonSafe, writeJsonAtomic } from '../../store-util.ts';
@@ -43,10 +41,6 @@ export interface AffinityRecord {
   /** 已核对的 QQ 消息游标；旧版本的查询次数另存，不冒充真实句数。 */
   messageCursor?: number;
   legacyQueryCount?: number;
-  /** 已按发言人补过旧版漏掉的当日群聊。 */
-  qqParticipants?: true;
-  /** 有平台消息号时，为最近 64 条保存去重摘要。 */
-  recentQQ?: string[];
   /**
    * 情绪余波。好感度是长期关系分，这个是「刚才那事我还没过去」——
    * 吵完架不会立刻恢复，被夸了也会高兴一阵子。新的在前，最多留 3 条。
@@ -73,12 +67,6 @@ export interface GroupVibe {
   vibe?: string;
   /** 常玩梗、活跃规律或雷区，最多 60 字 */
   notes?: string;
-  /** 群内熟人角色标签（最多 8 人，如 { "云朵": "架构大佬" }），仅对应群聊按需加载 */
-  roles?: Record<string, string>;
-  /** 群内当下短期气氛/情绪备注（最多 20 字，45 分钟 TTL 自动过期） */
-  mood?: string;
-  /** mood 写入时间（ISO 字符串） */
-  moodAt?: string;
   updatedAt: string;
 }
 
@@ -112,9 +100,6 @@ function nextTier(score: number, tiers: readonly Tier[] = DEFAULT_TIERS): { tier
 
 const INTERNAL_SOURCES = new Set(['humanlike', 'clock', 'mind', 'life', 'together', 'affinity', 'learn', 'real', 'pulse', 'voice']);
 
-/** qq 参数的兼容说明：四个工具声明共用，避免文案漂移。 */
-const QQ_PARAM_DESC = '兼容旧参数：对方的 QQ 号（有 account 时可不填）。';
-
 /** 通用跨平台账号标识归一化：支持 QQ 号、Discord/Telegram/微信/飞书/Console 等任意平台 ID。 */
 export function normalizeAccountId(raw: unknown): string | null {
   if (typeof raw === 'number') {
@@ -123,7 +108,7 @@ export function normalizeAccountId(raw: unknown): string | null {
   }
   if (typeof raw === 'string') {
     const s = raw.trim();
-    if (!s || s === '0' || Object.hasOwn(Object.prototype, s) || s === 'prototype' || s.length > 128 || /[\r\n\0]/.test(s)) return null;
+    if (!s || s === '0' || s.length > 128 || /[\r\n\0]/.test(s)) return null;
     if (/^-?\d+(\.\d+)?$/.test(s)) {
       const n = Number(s);
       if (!Number.isFinite(n) || n <= 0 || !Number.isInteger(n)) return null;
@@ -133,29 +118,10 @@ export function normalizeAccountId(raw: unknown): string | null {
   return null;
 }
 
-function personId(raw: unknown): string | null {
-  const id = normalizeAccountId(raw);
-  if (!id || /^(?:(?:qq|qqbot|qq-official)[.:])?(?:group|channel):/i.test(id)) return null;
-  return id.replace(/^private:(?=[1-9]\d{0,21}$)/, '');
-}
-
-interface Interaction { at: number; ts: string; ref?: string; alreadyCounted?: boolean }
-
-function participants(e: EventEnvelope): QQMessage[] {
-  const messages = qqMessages(e);
-  if (messages !== undefined) return messages;
-  // 其他平台沿用原始账号键，不能把任意来源的 user 字段当作 QQ 群友。
-  const id = personId(e.senderKey);
-  if (!id || (e.meta?.user_id != null && String(e.meta.user_id) !== id)) return [];
-  return [{ account: id, room: id, atMe: false }];
-}
-
 /** 判定外部事件是否为跨平台真实聊天消息（排除报时、回放、识图、撤回等派生材料）。 */
-export function isInboundChatMessage(event: { contextDelivery?: unknown; ephemeral?: unknown; source?: string; type?: string; origin?: string; meta?: Record<string, unknown> }): boolean {
-  if (event.origin !== 'external' || event.ephemeral === true || event.contextDelivery === 'archive-only') return false;
-  if (event.meta?.direction === 'outbound' || event.meta?.self === true) return false;
+export function isInboundChatMessage(event: { source?: string; type?: string; origin?: string; meta?: Record<string, unknown> }): boolean {
+  if (event.origin !== 'external') return false;
   if (event.meta?.materialKind || event.meta?.sourceEvent) return false;
-  if (event.type === 'qq.message' && event.meta?.batchCount === 0) return false;
   if (event.source && INTERNAL_SOURCES.has(event.source)) return false;
   const t = String(event.type ?? '');
   return t === 'message' || t === 'console.input' || t.endsWith('.message');
@@ -182,11 +148,9 @@ export class AffinityWorld implements World {
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly file: string;
   private syncTail: Promise<void> = Promise.resolve();
-  private waiting?: { people: Map<string, AffinityRecord>; done: Promise<void> };
   private readonly recentReads = new Map<string, { at: number; text: string }>();
   private readonly lastWeightAt = new Map<string, number>();
   private lastFavoredSyncAt = 0;
-  private favoredCursor?: number;
 
   constructor(
     private readonly opts: {
@@ -232,9 +196,6 @@ export class AffinityWorld implements World {
   }
 
   private load(): void {
-    this.waiting = undefined;
-    this.favoredCursor = undefined;
-    this.lastFavoredSyncAt = 0;
     const raw = readJsonSafe<unknown>(this.file, () => null, 'affinity.json');
     if (raw && typeof raw === 'object') {
       const parsed = raw as Partial<AffinityFile>;
@@ -351,132 +312,51 @@ export class AffinityWorld implements World {
     return lines.join('\n');
   }
 
-  /** 仅跟随真实来信更新已建档的成员。未建档的旁观者不会被加入人物表。 */
-  observePeople(accounts: Iterable<string>): void {
-    for (const id of new Set(accounts)) {
-      if (!Object.hasOwn(this.data.people, id)) continue;
-      void this.syncMessages(id, this.data.people[id]!).catch(() => {
-        this.host?.log?.warn?.('人味：未能核对新聊天，下次有来信或查询这个人时重试。');
-      });
-    }
-  }
-
-  /** 面板只同步已建档的人，群里其他成员不会被批量建档。 */
-  async syncPerson(account: string): Promise<string> {
-    const id = personId(account);
-    if (!id || !Object.hasOwn(this.data.people, id)) throw new Error('请先为这个人建档，使用个人账号。');
-    if (!this.host?.store?.range) throw new Error('还未连接聊天记录。');
-    const rec = this.data.people[id]!;
-    await this.syncMessages(id, rec);
-    if (!this.host || this.data.people[id] !== rec) throw new Error('档案已变化，请刷新后重试。');
-    return `账号 ${id} 已核对，累计 ${rec.msgs} 句，好感 ${this.scoreOf(id, rec)} 分。`;
-  }
-
-  /** 同一批发言人共用一次记录读取。读途中到达的新请求排入下一批。 */
+  /** 统计跨平台原始聊天消息；转述、截图分析、报时与材料回放不记互动。 */
   private syncMessages(id: string, rec: AffinityRecord): Promise<void> {
-    if (!this.waiting) {
-      const people = new Map<string, AffinityRecord>();
-      const done = this.syncTail.then(() => {
-        if (this.waiting?.people === people) this.waiting = undefined;
-        return this.syncPeople(people);
+    const run = this.syncTail.then(async () => {
+      const host = this.host;
+      if (!host?.store?.range) return;
+      const first = rec.messageCursor === undefined;
+      const today = nowIso(this.opts.timezone).slice(0, 10);
+      const throughCursor = await host.store.latestCursor();
+      const events = await host.store.range({
+        origin: 'external', senderKey: id, toCursor: throughCursor,
+        ...(first
+          ? { fromTs: new Date(parseTimeIn(this.opts.timezone, `${today}T00:00:00`)).toISOString() }
+          : { fromCursor: rec.messageCursor! + 1 }),
       });
-      this.waiting = { people, done };
-      this.syncTail = done.catch(() => {});
-    }
-    this.waiting.people.set(id, rec);
-    return this.waiting.done;
-  }
-
-  private async syncPeople(people: Map<string, AffinityRecord>): Promise<void> {
-    const host = this.host;
-    if (!host?.store?.range) return;
-    const through = await host.store.latestCursor();
-    if (!Number.isSafeInteger(through) || through < 0) throw new Error('聊天记录游标无效。');
-    const today = nowIso(this.opts.timezone).slice(0, 10);
-    const midnight = parseTimeIn(this.opts.timezone, today + 'T00:00:00');
-    let firstNew = through + 1;
-    let includeToday = false;
-    const rows = new Map<string, Interaction[]>();
-    for (const [id, rec] of people) {
-      if (this.data.people[id] !== rec || (rec.messageCursor === through && rec.qqParticipants)) continue;
-      rows.set(id, []);
-      if (rec.messageCursor === undefined || !rec.qqParticipants) includeToday = true;
-      if (rec.messageCursor !== undefined) firstNew = Math.min(firstNew, rec.messageCursor + 1);
-    }
-    if (!rows.size) return;
-
-    // 从最早的未读游标开始查增量。升级或初查所需的今天早些时候另查一次，两个区间不重叠。
-    let cursor = 0;
-    const collect = (events: EventEnvelope[], min: number, max: number) => {
+      if (this.host !== host) return;
+      if (first) { rec.legacyQueryCount = rec.msgs; rec.msgs = 0; rec.messageCursor = 0; rec.lastAt = ''; }
+      const seen = new Set<number>();
       for (const event of [...events].sort((a, b) => a.cursor - b.cursor)) {
-        if (!Number.isSafeInteger(event.cursor) || event.cursor < min || event.cursor > max || event.cursor <= cursor) continue;
-        cursor = event.cursor;
-        if (!isInboundChatMessage(event)) continue;
+        if (!Number.isSafeInteger(event.cursor) || event.cursor <= (rec.messageCursor ?? 0)
+          || event.cursor > throughCursor || seen.has(event.cursor)) continue;
+        seen.add(event.cursor);
+        rec.messageCursor = event.cursor;
+        if (!isInboundChatMessage(event)
+          || (event.senderKey !== id && event.senderKey !== `private:${id}`)
+          || (event.meta?.user_id !== undefined && String(event.meta.user_id) !== id)) continue;
         const at = Date.parse(event.ts);
         if (!Number.isFinite(at) || at > Date.now()) continue;
-        for (const line of participants(event)) {
-          const id = line.account;
-          const bucket = rows.get(id);
-          if (!bucket) continue;
-          const rec = people.get(id)!;
-          const ref = line.messageId ? event.source + '/' + line.room + '/' + line.messageId : undefined;
-          if (rec.messageCursor === undefined) {
-            if (at < midnight) continue;
-          } else if (cursor <= rec.messageCursor) {
-            if (rec.qqParticipants || at < midnight) continue;
-            if (event.senderKey === id || event.senderKey === 'private:' + id) {
-              // 旧版已经计过的私聊和裸账号只补去重标记，防止升级后网络重投。
-              if (ref) bucket.push({ ts: event.ts, at, ref, alreadyCounted: true });
-              continue;
-            }
-          }
-          bucket.push({ ts: event.ts, at, ref });
-        }
+        rec.msgs += 1;
+        if (!Number.isFinite(Date.parse(rec.firstAt)) || at < Date.parse(rec.firstAt)) rec.firstAt = event.ts;
+        if (!Number.isFinite(Date.parse(rec.lastAt)) || at > Date.parse(rec.lastAt)) rec.lastAt = event.ts;
+        const day = nowIso(this.opts.timezone, new Date(at)).slice(0, 10);
+        // 不补发旧日加分；当天的普通搭话与 adjust 共用每日上限。
+        if (day !== today || this.isFavored(id)) continue;
+        if (rec.day !== today) { rec.day = today; rec.gainedToday = 0; }
+        const gain = Math.max(0, Math.min(this.opts.cfg.gainPerMessage, this.opts.cfg.dailyGainCap - (rec.gainedToday ?? 0), this.opts.cfg.maxScore - rec.score));
+        const before = rec.score;
+        rec.score = round1(rec.score + gain);
+        rec.gainedToday = round1((rec.gainedToday ?? 0) + rec.score - before);
+        rec.best = Math.max(rec.best, rec.score);
       }
-    };
-    if (includeToday && firstNew > 1) {
-      const fromTs = new Date(midnight).toISOString();
-      collect(await host.store.range({ origin: 'external', fromTs, toCursor: firstNew - 1 }), 1, firstNew - 1);
-    }
-    if (firstNew <= through) {
-      collect(await host.store.range({ origin: 'external', fromCursor: firstNew, toCursor: through }), firstNew, through);
-    }
-    // 任一读取失败均不推进游标，也不覆盖读途中删除或恢复的档案。
-    if (this.host !== host) return;
-    for (const [id, items] of rows) {
-      const rec = people.get(id)!;
-      if (this.data.people[id] !== rec) continue;
-      this.credit(id, rec, items, today, midnight);
-      rec.qqParticipants = true;
-      rec.messageCursor = through;
-    }
-    this.save();
-  }
-
-  /** 累计互动，普通互动和主动调整共用当日上限。 */
-  private credit(id: string, rec: AffinityRecord, rows: Interaction[], today: string, midnight: number): void {
-    if (rec.messageCursor === undefined) { rec.legacyQueryCount = rec.msgs; rec.msgs = 0; }
-    const recent = new Set(Array.isArray(rec.recentQQ) ? rec.recentQQ.slice(-64) : []);
-    const favored = this.isFavored(id);
-    for (const row of rows) {
-      if (row.ref) {
-        const digest = createHash('sha256').update(row.ref).digest('base64url').slice(0, 16);
-        if (recent.has(digest)) continue;
-        recent.add(digest);
-      }
-      if (row.alreadyCounted) continue;
-      rec.msgs++;
-      if (!Number.isFinite(Date.parse(rec.firstAt)) || row.at < Date.parse(rec.firstAt)) rec.firstAt = row.ts;
-      if (!Number.isFinite(Date.parse(rec.lastAt)) || row.at > Date.parse(rec.lastAt)) rec.lastAt = row.ts;
-      if (row.at < midnight || favored) continue;
-      if (rec.day !== today) { rec.day = today; rec.gainedToday = 0; }
-      const gain = Math.max(0, Math.min(this.opts.cfg.gainPerMessage, this.opts.cfg.dailyGainCap - (rec.gainedToday ?? 0), this.opts.cfg.maxScore - rec.score));
-      const before = rec.score;
-      rec.score = round1(rec.score + gain);
-      rec.gainedToday = round1((rec.gainedToday ?? 0) + rec.score - before);
-      rec.best = Math.max(rec.best, rec.score);
-    }
-    if (recent.size) rec.recentQQ = [...recent].slice(-64);
+      rec.messageCursor = throughCursor;
+      this.save();
+    });
+    this.syncTail = run.catch(() => {});
+    return run;
   }
 
   // ── 情绪余波 ────────────────────────────────────────────────────────────
@@ -517,24 +397,21 @@ export class AffinityWorld implements World {
 
   /** 情绪余波写进系统前缀的那一段；没有就返回空串。 */
   private emotionBlock(): string {
-    const rows: Array<{ label: string; upset: boolean; strength: number; minutes: number }> = [];
+    const rows: Array<{ id: string; kind: string; strength: number; minutes: number }> = [];
     for (const [rawId, rec] of Object.entries(this.data.people)) {
       const id = normalizeAccountId(rawId);
       if (!id) continue;
-      const label = rec.callAs ? `「${rec.callAs}」` : '一位熟人';
       for (const { e, now } of this.liveEmotions(rec)) {
-        rows.push({ label, upset: e.kind === 'upset', strength: now, minutes: Math.max(0, Math.round((Date.now() - Date.parse(e.peakAt)) / 60_000)) });
+        rows.push({ id, kind: e.kind === 'upset' ? 'upset' : 'happy', strength: Math.round(now * 100), minutes: Math.max(0, Math.round((Date.now() - Date.parse(e.peakAt)) / 60_000)) });
       }
     }
-    if (!rows.length) return '';
-    rows.sort((a, b) => b.strength - a.strength);
-    const lines = ['近期人际情绪余温（只当语气暗线，不照念）：'];
-    for (const row of rows.slice(0, this.opts.cfg.emotionInPrompt)) {
-      const deg = row.strength >= 0.7 ? '很' : row.strength >= 0.4 ? '挺' : '有点';
-      const feel = row.upset ? `${deg}不愉快，还没完全消气` : `${deg}开心，余温还在`;
-      const when = row.minutes < 30 ? '刚不久' : row.minutes < 180 ? '前一阵' : '早些时候';
-      lines.push(`- ${when}跟${row.label}${feel}。`);
+    if (rows.length) {
+      rows.sort((a, b) => b.strength - a.strength);
     }
+    if (!rows.length) return '';
+    const lines = ['模拟情绪记录（是否及如何回应由 Persona 结合上下文决定）：'];
+    for (const row of rows.slice(0, this.opts.cfg.emotionInPrompt)) lines.push(`账号 ${row.id}：类型 ${row.kind}，当前强度 ${row.strength}%，记录距今 ${row.minutes} 分钟。`);
+    lines.push('原始原因请用 humanlike_affinity_get 按需核对；记录不证明相关事件真实发生。');
     return lines.join('\n');
   }
 
@@ -557,8 +434,8 @@ export class AffinityWorld implements World {
     }
     return {
       'affinity.favoredLine': favored === null
-        ? ''
-        : `- 特别亲近的是 ${favored}。\n`
+        ? '- 没有特别指定的人：所有人都按好感分自然相处。\n'
+        : `- 最亲近的特别对象：${favored}（固定满分，不用再查）。\n`
           + `  相处方式：${this.opts.cfg.favoredSay}\n`
           + favoredProfile
           + '  其他人则按各自的好感分自然相处。\n',
@@ -622,11 +499,10 @@ export class AffinityWorld implements World {
       lastAt: string;
       emotions: Array<{ kind: 'happy' | 'upset'; intensity: number; reason: string; peakAt: string; index: number }>;
     }>;
-    groups: Array<{ id: string; name: string; vibe: string; notes: string; updatedAt: string; roles: Record<string, string> }>;
+    groups: Array<{ id: string; name: string; vibe: string; notes: string; updatedAt: string }>;
   } {
     const favoredId = normalizeAccountId(this.opts.cfg.favoredId);
     const tiers = this.tiers();
-    // 面板先检索再按 30 人分页，不能在检索前丢掉后面的低分档案。
     const people = Object.entries(this.data.people)
       .map(([id, rec]) => {
         const score = this.scoreOf(id, rec);
@@ -650,21 +526,21 @@ export class AffinityWorld implements World {
           })),
         };
       })
-      .sort((a, b) => (b.isFavored ? 1 : 0) - (a.isFavored ? 1 : 0) || b.score - a.score);
+      .sort((a, b) => (b.isFavored ? 1 : 0) - (a.isFavored ? 1 : 0) || b.score - a.score)
+      .slice(0, 40);
     const groups = Object.entries(this.data.groups ?? {}).map(([id, g]) => ({
       id,
       name: g.name ?? '',
       vibe: g.vibe ?? '',
       notes: g.notes ?? '',
       updatedAt: g.updatedAt ?? '',
-      roles: { ...(g.roles ?? {}) },
     }));
     return { favoredId, people, groups };
   }
 
   /** 供 WebUI 养成台直接更新某人的称呼/标签列表/雷点（不影响分数）。 */
   updateProfileDirect(input: { account: string; callAs?: string; tags?: string[]; avoid?: string }): string {
-    const id = personId(input.account);
+    const id = normalizeAccountId(input.account);
     if (!id) throw new Error('账号标识无效');
     const rec = this.ensure(id);
     if (typeof input.callAs === 'string') {
@@ -686,7 +562,7 @@ export class AffinityWorld implements World {
 
   /** 供 WebUI 养成台快捷微调某人好感分（受上下限约束；固定分账号不变）。 */
   quickAdjustScore(account: string, delta: number): string {
-    const id = personId(account);
+    const id = normalizeAccountId(account);
     if (!id) throw new Error('账号标识无效');
     if (!Number.isFinite(delta) || delta === 0) throw new Error('分值变化无效');
     if (this.isFavored(id)) return `账号 ${id} 为固定分数（${this.opts.cfg.favoredScore}），无需调分`;
@@ -702,7 +578,7 @@ export class AffinityWorld implements World {
 
   /** 直接设分（面板用）：固定分账号拒绝；会更新 best、note、lastAt。 */
   setScore(account: string, score: number, reason = ''): string {
-    const id = personId(account);
+    const id = normalizeAccountId(account);
     if (!id) throw new Error('账号标识无效');
     if (!Number.isFinite(score)) throw new Error('分值无效');
     if (this.isFavored(id)) return `账号 ${id} 为固定分数（${this.opts.cfg.favoredScore}），不能改分`;
@@ -721,7 +597,7 @@ export class AffinityWorld implements World {
 
   /** 手动记一条情绪余波（面板用）：1~5 档，和自动记的 |delta|/3 口径对齐。 */
   addEmotion(account: string, kind: 'happy' | 'upset', intensity: number, reason: string): string {
-    const id = personId(account);
+    const id = normalizeAccountId(account);
     if (!id) throw new Error('账号标识无效');
     if (kind !== 'happy' && kind !== 'upset') throw new Error('情绪类型无效');
     const level = Math.max(1, Math.min(5, Math.round(Number(intensity) || 3)));
@@ -810,26 +686,22 @@ export class AffinityWorld implements World {
     if (!host?.store?.range || !fav) return;
     this.lastFavoredSyncAt = Date.now();
     try {
-      const data = this.data;
-      const through = host.store.latestCursor();
-      if (!Number.isSafeInteger(through) || through < 0 || this.favoredCursor === through) return;
       const fromTs = new Date(Date.now() - 8 * 86_400_000).toISOString();
-      const tail = this.favoredCursor !== undefined && this.favoredCursor < through
-        ? { fromCursor: this.favoredCursor + 1 } : {};
-      const events = await host.store.range({ origin: 'external', fromTs, ...tail, toCursor: through });
-      if (this.host !== host || this.data !== data) return;
+      const events = await host.store.range({ origin: 'external', fromTs });
+      if (this.host !== host || !events.length) return;
       let latest = 0;
       let latestIso = '';
       for (const ev of events) {
         if (!isInboundChatMessage(ev)) continue;
-        if (!participants(ev).some(item => item.account === fav)) continue;
+        const sk = String(ev.senderKey ?? '');
+        const uid = ev.meta?.user_id !== undefined ? String(ev.meta.user_id) : '';
+        if (sk !== fav && sk !== `private:${fav}` && uid !== fav) continue;
         const at = Date.parse(ev.ts);
         if (Number.isFinite(at) && at <= Date.now() && at > latest) {
           latest = at;
           latestIso = ev.ts;
         }
       }
-      this.favoredCursor = through;
       if (!latestIso) return;
       const rec = this.ensure(fav);
       const cur = Date.parse(rec.lastAt);
@@ -842,7 +714,6 @@ export class AffinityWorld implements World {
 
   async stop(): Promise<void> {
     this.host = null;
-    this.waiting = undefined;
     await this.syncTail;
     if (this.flushTimer) clearTimeout(this.flushTimer);
     this.flush();
@@ -877,13 +748,13 @@ export class AffinityWorld implements World {
         additionalProperties: false,
         properties: {
           account: { type: 'string', description: `对方的账号标识（支持各平台 ID、QQ 号等）。${this.favoredHint()}` },
-          qq: { type: 'integer', description: `${QQ_PARAM_DESC}${this.favoredHint()}` },
+          qq: { type: 'integer', description: `兼容旧参数：对方的 QQ 号（有 account 时可不填）。${this.favoredHint()}` },
           groupId: { type: 'string', description: '可选：当前所在群号或频道 ID，填了会一并带上该群的氛围卡，省一次工具调用。' },
         },
       },
       handler: async (args) => {
-        const id = personId(args.account ?? args.qq);
-        if (id === null) return '[bad input] 请填对方个人账号（account 或正整数 qq），群号请填 groupId';
+        const id = normalizeAccountId(args.account ?? args.qq);
+        if (id === null) return '[bad input] 请提供有效的对方账号标识（account 或正整数 qq）';
         const rec = this.ensure(id);
         await this.syncMessages(id, rec);
         const text = this.describe(id, rec);
@@ -916,7 +787,7 @@ export class AffinityWorld implements World {
         additionalProperties: false,
         properties: {
           account: { type: 'string', description: '对方的账号标识（支持各平台 ID、QQ 号等）。' },
-          qq: { type: 'integer', description: QQ_PARAM_DESC },
+          qq: { type: 'integer', description: '兼容旧参数：对方的 QQ 号（有 account 时可不填）。' },
           delta: { type: 'number', description: '变化量，正数涨、负数跌。一次不要超过 ±3；仅改印象标签时可填 0。' },
           reason: { type: 'string', description: '为什么变。一句话。他看不到，是给你自己以后看的。' },
           addTag: { type: 'string', description: '可选：给对方加一个简短印象/圈子标签（如：爱钓鱼、打瓦搭子、夜猫子，最多 12 字）。' },
@@ -927,7 +798,7 @@ export class AffinityWorld implements World {
         required: ['delta'],
       },
       handler: async (args) => {
-        const id = personId(args.account ?? args.qq);
+        const id = normalizeAccountId(args.account ?? args.qq);
         const delta = this.num(args.delta);
         const reason = String(args.reason ?? '').trim();
         const addTag = typeof args.addTag === 'string' ? args.addTag.replace(/\s+/g, ' ').trim().slice(0, 12) : '';
@@ -937,7 +808,7 @@ export class AffinityWorld implements World {
         const hasAvoid = typeof args.avoid === 'string';
         const avoid = hasAvoid ? String(args.avoid).replace(/\s+/g, ' ').trim().slice(0, 24) : '';
         const hasProfileOp = !!(addTag || removeTag || hasCallAs || hasAvoid);
-        if (id === null) return '[bad input] 请填对方个人账号（account 或正整数 qq），群号请填 groupId';
+        if (id === null) return '[bad input] 请提供有效的对方账号标识（account 或正整数 qq）';
         if (delta === null || (delta === 0 && !hasProfileOp)) return '[bad input] delta 要是非零数字';
         if (Math.abs(delta) > 3) return '[bad input] 一次最多 ±3，要更多就分几次';
         if (this.isFavored(id) && delta !== 0) {
@@ -1058,7 +929,23 @@ export class AffinityWorld implements World {
 
   private groupVibeTool(): ToolDef {
     return {
-      ...GROUP_VIBE_DECL,
+      name: 'humanlike_group_vibe',
+      description:
+        '读写跨平台群聊/频道氛围卡（支持 QQ 群号、Discord 频道/服务器 ID、Telegram chat_id、微信群 ID 等）。'
+        + '用来记住不同群的画风、常玩梗或雷区（如「摸鱼游戏群、每晚十点开黑」「技术群别刷屏」），不常驻前缀，进群按需看。',
+      tags: ['write'],
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['get', 'set', 'list'], description: 'get=查指定群；set=更新/清除群氛围；list=列出记过的群。' },
+          groupId: { type: 'string', description: '群号或频道 ID（get/set 时必填）。' },
+          name: { type: 'string', description: 'set 可选：群名或备注（最多 24 字；传空串清除）。' },
+          vibe: { type: 'string', description: 'set 可选：群画风/气氛（如：摸鱼游戏群、爱阴阳反串，最多 40 字；传空串清除）。' },
+          notes: { type: 'string', description: 'set 可选：常玩梗、活跃习惯或雷区（最多 60 字；传空串清除）。' },
+        },
+        required: ['action'],
+      },
       handler: async (args) => {
         const action = String(args.action ?? '').trim();
         const groups = (this.data.groups ??= {});
@@ -1078,8 +965,6 @@ export class AffinityWorld implements World {
           const parts = [`群 ${g.name ? `${g.name}(${gid})` : gid}`];
           if (g.vibe) parts.push(`画风：${g.vibe}`);
           if (g.notes) parts.push(`梗与雷区：${g.notes}`);
-          const roleLine = formatGroupRoles(g.roles);
-          if (roleLine) parts.push(`群内角色：${roleLine}`);
           return parts.join('\n');
         }
         if (action === 'set') {
@@ -1096,143 +981,21 @@ export class AffinityWorld implements World {
             const v = args.notes.replace(/\s+/g, ' ').trim().slice(0, 60);
             if (v) cur.notes = v; else delete cur.notes;
           }
-          if (typeof args.mood === 'string') {
-            const v = args.mood.replace(/\s+/g, ' ').trim().slice(0, 20);
-            if (v) { cur.mood = v; cur.moodAt = nowIso(this.opts.timezone); }
-            else { delete cur.mood; delete cur.moodAt; }
-          }
-          if (typeof args.roleMember === 'string') {
-            const member = args.roleMember.replace(/\s+/g, ' ').trim().slice(0, 16);
-            if (member) {
-              const roles = { ...(cur.roles ?? {}) };
-              const label = typeof args.roleLabel === 'string' ? args.roleLabel.replace(/\s+/g, ' ').trim().slice(0, 20) : '';
-              if (label) {
-                roles[member] = label;
-                const keys = Object.keys(roles);
-                if (keys.length > 8) delete roles[keys[0]!];
-              } else {
-                delete roles[member];
-              }
-              if (Object.keys(roles).length) cur.roles = roles;
-              else delete cur.roles;
-            }
-          }
           cur.updatedAt = nowIso(this.opts.timezone);
-          if (!cur.name && !cur.vibe && !cur.notes && !cur.roles && !cur.mood) {
+          if (!cur.name && !cur.vibe && !cur.notes) {
             delete groups[gid];
             this.save();
             return `已清空群 ${gid} 的氛围卡。`;
           }
           groups[gid] = cur;
           this.save();
-          const roleSummary = formatGroupRoles(cur.roles);
-          return `已更新群 ${cur.name ? `${cur.name}(${gid})` : gid} 氛围卡：${cur.vibe || '（无画风）'}${cur.notes ? `；${cur.notes}` : ''}${roleSummary ? `；角色：${roleSummary}` : ''}。`;
+          return `已更新群 ${cur.name ? `${cur.name}(${gid})` : gid} 氛围卡：${cur.vibe || '（无画风）'}${cur.notes ? `；${cur.notes}` : ''}。`;
         }
         return '[bad input] action 只支持 get、set、list';
       },
     };
   }
-
-  /** 返回指定群聊的极简角色关系网一行（未记过返回空串，零 token 占用）。 */
-  groupRolesHint(groupId: string): string {
-    const gid = normalizeAccountId(groupId);
-    if (!gid) return '';
-    return formatGroupRoles(this.data.groups?.[gid]?.roles);
-  }
-
-  /** Studio 面板：新增或更新某群内的角色标签。 */
-  upsertGroupRole(groupId: string, member: string, label: string): string {
-    const gid = normalizeAccountId(groupId);
-    const m = String(member ?? '').trim().slice(0, 24);
-    const l = String(label ?? '').trim().slice(0, 20);
-    if (!gid || !m || !l) throw new Error('群号、成员名与角色标签均不能为空');
-    this.data.groups ??= {};
-    const cur = this.data.groups[gid] ?? { vibe: '', topics: [], updatedAt: new Date().toISOString() };
-    const roles = { ...(cur.roles ?? {}) };
-    if (!(m in roles) && Object.keys(roles).length >= 8) delete roles[Object.keys(roles)[0]];
-    roles[m] = l;
-    this.data.groups[gid] = { ...cur, roles, updatedAt: new Date().toISOString() };
-    this.save();
-    return `已更新群 ${gid} 角色印象：${m}(${l})`;
-  }
-
-  /** Studio 面板：删除某群内的一条角色标签。 */
-  removeGroupRole(groupId: string, member: string): string {
-    const gid = normalizeAccountId(groupId);
-    const m = String(member ?? '').trim();
-    if (!gid || !m || !this.data.groups?.[gid]?.roles?.[m]) return '未找到对应群角色标签。';
-    delete this.data.groups[gid].roles![m];
-    this.data.groups[gid].updatedAt = new Date().toISOString();
-    this.save();
-    return `已移除群 ${gid} 角色印象：${m}`;
-  }
-
-  /** 群聊社交冷暖轻提示：不暴露分数，只给极轻态度暗线（不待见的人不勉强热络，熟人放开接梗）。 */
-  socialWarmthHint(account: string): string {
-    const acc = normalizeAccountId(account);
-    if (!acc || acc === normalizeAccountId(this.opts.cfg.favoredId)) return '';
-    const p = this.data.people[acc];
-    if (!p) return '';
-    if (p.score <= 5) return '刚才说话的人你平时不太待见，别勉强热络，回一两个字或直接略过都行。';
-    if (p.score >= 55) return '刚才说话的是很熟的朋友，接梗或吐槽可以放开自然些。';
-    return '';
-  }
-
-  /** 当前发言人的称呼与雷点精准 1 行提示（跳过 favoredId，因 favoredLine 已覆盖）。 */
-  speakerBrief(account: string): string {
-    const acc = normalizeAccountId(account);
-    if (!acc || acc === normalizeAccountId(this.opts.cfg.favoredId)) return '';
-    const p = this.data.people[acc];
-    if (!p) return '';
-    const parts: string[] = [];
-    if (p.callAs) parts.push(`称呼「${p.callAs}」`);
-    if (p.avoid) parts.push(`避开雷点：${p.avoid}`);
-    return parts.length ? `当前对象备注：${parts.join('；')}。` : '';
-  }
-
-  /** 返回群内 45 分钟 TTL 内的短期气氛备注（过期自动静默，零 token 占用）。 */
-  groupMoodHint(groupId: string, nowMs = Date.now()): string {
-    const gid = normalizeAccountId(groupId);
-    if (!gid) return '';
-    const g = this.data.groups?.[gid];
-    if (!g?.mood || !g.moodAt) return '';
-    const at = Date.parse(g.moodAt);
-    if (!Number.isFinite(at) || nowMs - at > 45 * 60_000) return '';
-    return `群内当下气氛：${g.mood}。`;
-  }
 }
-
-function formatGroupRoles(roles: Record<string, string> | undefined): string {
-  if (!roles || typeof roles !== 'object') return '';
-  return Object.entries(roles)
-    .filter(([k, v]) => k && v)
-    .slice(0, 8)
-    .map(([k, v]) => `${k}(${v})`)
-    .join('、');
-}
-
-const GROUP_VIBE_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'humanlike_group_vibe',
-  description:
-    '读写跨平台群聊/频道氛围卡（支持 QQ 群号、Discord 频道/服务器 ID、Telegram chat_id、微信群 ID 等）。'
-    + '用来记住不同群的画风、常玩梗或雷区（如「摸鱼游戏群、每晚十点开黑」「技术群别刷屏」），不常驻前缀，进群按需看。',
-  tags: ['write'],
-  parameters: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      action: { type: 'string', enum: ['get', 'set', 'list'], description: 'get=查指定群；set=更新/清除群氛围；list=列出记过的群。' },
-      groupId: { type: 'string', description: '群号或频道 ID（get/set 时必填）。' },
-      name: { type: 'string', description: 'set 可选：群名或备注（最多 24 字；传空串清除）。' },
-      vibe: { type: 'string', description: 'set 可选：群画风/气氛（如：摸鱼游戏群、爱阴阳反串，最多 40 字；传空串清除）。' },
-      notes: { type: 'string', description: 'set 可选：常玩梗、活跃习惯或雷区（最多 60 字；传空串清除）。' },
-      roleMember: { type: 'string', description: 'set 可选：群内熟人名字/称呼（最多 16 字），配合 roleLabel 记下他在群里的角色。' },
-      roleLabel: { type: 'string', description: 'set 可选：该群友的角色标签（如：架构大佬、开黑搭子，最多 20 字；传空串删除）。' },
-      mood: { type: 'string', description: 'set 可选：群内当下短期气氛（如：刚吵完架有点僵、大家在起哄，最多 20 字，45 分钟自动过期；传空串清除）。' },
-    },
-    required: ['action'],
-  },
-};
 
 /** 全部工具的声明;自描述要列出 tools() 能返回的每一个。 */
 export function affinityToolDecls(cfg: AffinityConfigSection, favoredId: number | string): ReadonlyArray<Omit<ToolDef, 'handler'>> {
@@ -1251,7 +1014,7 @@ export function affinityToolDecls(cfg: AffinityConfigSection, favoredId: number 
       additionalProperties: false,
       properties: {
         account: { type: 'string', description: `对方的账号标识（支持各平台 ID、QQ 号等）。${favoredHint}` },
-        qq: { type: 'integer', description: `${QQ_PARAM_DESC}${favoredHint}` },
+        qq: { type: 'integer', description: `兼容旧参数：对方的 QQ 号（有 account 时可不填）。${favoredHint}` },
         groupId: { type: 'string', description: '可选：当前所在群号或频道 ID，填了会一并带上该群的氛围卡，省一次工具调用。' },
       },
     },
@@ -1270,7 +1033,7 @@ export function affinityToolDecls(cfg: AffinityConfigSection, favoredId: number 
       additionalProperties: false,
       properties: {
         account: { type: 'string', description: '对方的账号标识（支持各平台 ID、QQ 号等）。' },
-        qq: { type: 'integer', description: QQ_PARAM_DESC },
+        qq: { type: 'integer', description: '兼容旧参数：对方的 QQ 号（有 account 时可不填）。' },
         delta: { type: 'number', description: '变化量，正数涨、负数跌。一次不要超过 ±3；仅改印象标签时可填 0。' },
         reason: { type: 'string', description: '为什么变。一句话。他看不到，是给你自己以后看的。' },
         addTag: { type: 'string', description: '可选：给对方加一个简短印象/圈子标签（如：爱钓鱼、打瓦搭子、夜猫子，最多 12 字）。' },
@@ -1287,6 +1050,24 @@ export function affinityToolDecls(cfg: AffinityConfigSection, favoredId: number 
     tags: ['read'],
     parameters: { type: 'object', additionalProperties: false, properties: {} },
   },
-  GROUP_VIBE_DECL,
+  {
+    name: 'humanlike_group_vibe',
+    description:
+      '读写跨平台群聊/频道氛围卡（支持 QQ 群号、Discord 频道/服务器 ID、Telegram chat_id、微信群 ID 等）。'
+      + '用来记住不同群的画风、常玩梗或雷区（如「摸鱼游戏群、每晚十点开黑」「技术群别刷屏」），不常驻前缀，进群按需看。',
+    tags: ['write'],
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['get', 'set', 'list'], description: 'get=查指定群；set=更新/清除群氛围；list=列出记过的群。' },
+        groupId: { type: 'string', description: '群号或频道 ID（get/set 时必填）。' },
+        name: { type: 'string', description: 'set 可选：群名或备注（最多 24 字；传空串清除）。' },
+        vibe: { type: 'string', description: 'set 可选：群画风/气氛（如：摸鱼游戏群、爱阴阳反串，最多 40 字；传空串清除）。' },
+        notes: { type: 'string', description: 'set 可选：常玩梗、活跃习惯或雷区（最多 60 字；传空串清除）。' },
+      },
+      required: ['action'],
+    },
+  },
 ];
 }

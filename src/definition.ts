@@ -1,6 +1,7 @@
+import { BOOKS_TOOL_DECL, type BooksSecrets } from './books.ts'
 import { withWorldPanel } from './panel-runtime.ts'
 import { PANEL_GUIDE } from './panel-guide.ts'
-/** 人味 World 的定义：各模块的默认值、启用前检查与构造。 */
+/** 人味 World 的定义：七个模块的默认值、启用前检查与构造。 */
 import { describeTools, type WorldDefinition } from 'cortico/world.ts'
 import { affinityToolDecls } from './modules/affinity/world.ts'
 import { AFFINITY_DEFAULTS } from './modules/affinity/config.ts'
@@ -13,7 +14,7 @@ import { PULSE_COMPACT_TOOL_DECL, PULSE_TOOL_DECLS } from './modules/pulse/world
 import { togetherToolDecls } from './modules/together/world.ts'
 import { VOICE_FREQUENCY_TOOL_DECL, VOICE_TOOL_DECL } from './modules/voice/world.ts'
 import { TOGETHER_DEFAULTS } from './modules/together/config.ts'
-import { HUMANLIKE_DEFAULTS, resolveEnabledModules, type HumanlikeConfigSection } from './config.ts'
+import { HUMANLIKE_DEFAULTS, HUMANLIKE_MODULES_DEFAULTS, resolveEnabledModules, type HumanlikeConfigSection } from './config.ts'
 import { HumanlikeWorld, HUMANLIKE_AGENCY_TOOL_DECL, HUMANLIKE_DOCTOR_TOOL_DECL, HUMANLIKE_FEEDBACK_TOOL_DECL, buildCompactModuleToolDecls } from './world.ts'
 import { feelingToolDecls } from './modules/feeling/world.ts'
 import { assertFeelingConfig } from './modules/feeling/config.ts'
@@ -23,6 +24,7 @@ export interface HumanlikeDeps {
   timezone: string
   botDir?: string
   consolePort?: number
+  booksSecrets?: BooksSecrets
 }
 
 export function createHumanlikeWorld(cfg: HumanlikeConfigSection, deps: HumanlikeDeps): HumanlikeWorld {
@@ -32,7 +34,24 @@ export function createHumanlikeWorld(cfg: HumanlikeConfigSection, deps: Humanlik
 export const HUMANLIKE: WorldDefinition<HumanlikeConfigSection> = withWorldPanel({
   id: 'humanlike',
   label: '人味',
-  defaults: () => structuredClone(HUMANLIKE_DEFAULTS),
+  defaults: () => ({
+    enabled: false,
+    preset: 'custom',
+    migrateLegacyData: false,
+    rpBoost: true,
+    compactTools: true,
+    customPrompt: '',
+    books: { enabled: false },
+    modules: { ...HUMANLIKE_MODULES_DEFAULTS },
+    affinity: { ...HUMANLIKE_DEFAULTS.affinity },
+    learn: { ...HUMANLIKE_DEFAULTS.learn },
+    life: { ...HUMANLIKE_DEFAULTS.life },
+    clock: { ...HUMANLIKE_DEFAULTS.clock },
+    together: { ...HUMANLIKE_DEFAULTS.together },
+    mind: { ...HUMANLIKE_DEFAULTS.mind },
+    real: { ...HUMANLIKE_DEFAULTS.real },
+    feeling: { ...HUMANLIKE_DEFAULTS.feeling },
+  }),
   /**
    * 仅检查已启用模块的配置；未启用的模块不阻塞启动。
    */
@@ -85,6 +104,7 @@ export const HUMANLIKE: WorldDefinition<HumanlikeConfigSection> = withWorldPanel
     dataDir: ctx.dataDir,
     timezone: ctx.timezone,
     botDir: ctx.botDir,
+    booksSecrets: ctx,
     consolePort: (ctx as unknown as { consolePort?: number }).consolePort,
   }),
   describe: {
@@ -109,18 +129,10 @@ export const HUMANLIKE: WorldDefinition<HumanlikeConfigSection> = withWorldPanel
         HUMANLIKE_FEEDBACK_TOOL_DECL,
         VOICE_TOOL_DECL,
         VOICE_FREQUENCY_TOOL_DECL,
+        BOOKS_TOOL_DECL,
       ], {})
     })(),
     events: [
-      {
-        type: 'humanlike.style',
-        description: {
-          zh: '新预设在已发送的 QQ 回复出现套话时，随同会话下一批来信附上一句固定提醒。',
-          en: 'A short style tip for a confirmed QQ reply, carried by the next incoming batch in the same chat.',
-        },
-        trigger: 'piggyback',
-        tags: ['snapshot'],
-      },
       {
         type: 'clock.period',
         description: { zh: '报出当前时段。', en: 'Announces the current time period.' },
