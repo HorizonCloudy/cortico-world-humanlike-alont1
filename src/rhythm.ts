@@ -116,8 +116,6 @@ export class RhythmScheduler {
   private readonly file: string
   private readonly auditFile: string
   private readonly reservations = new Map<number, number>()
-  /** 只需覆盖这次挂载期的延迟回执，不把沿途所有群聊写进节律存档。 */
-  private readonly lastContactAt = new Map<string, number>()
   private nextReservation = 1
   private resumeCooldownUntil = 0
   private lastObservedAt = 0
@@ -129,7 +127,6 @@ export class RhythmScheduler {
     timezone: string
     config: RhythmConfig
     now?: () => number
-    deferInitialWrite?: boolean
     resumeGapMs?: number
     resumeCooldownMs?: number
   }) {
@@ -137,7 +134,7 @@ export class RhythmScheduler {
     this.auditFile = join(options.dataDir, 'rhythm-audit.jsonl')
     this.load()
     this.writer = createDebouncedJsonWriter(this.file, 250, 1)
-    if (!options.deferInitialWrite) this.observe(this.now())
+    this.observe(this.now())
   }
 
   private load(): void {
@@ -202,50 +199,21 @@ export class RhythmScheduler {
     this.audit(on ? 'hush-on' : 'hush-off', false)
   }
 
-  private noteContact(key: string, now: number): void {
-    if (now <= (this.lastContactAt.get(key) ?? 0)) return
-    this.lastContactAt.delete(key)
-    this.lastContactAt.set(key, now)
-    if (this.lastContactAt.size > 512) this.lastContactAt.delete(this.lastContactAt.keys().next().value!)
-  }
-
-  /** 主动邀请已占用额度。对应的发送获受理时，才在这条会话里开始等回复。 */
-  registerAcceptedPush(now: number, channel: string): void {
-    if (!Number.isFinite(now) || now <= 0 || !channel?.trim()) return
-    const key = canonicalRhythmChannel(channel)
-    if (now <= (this.lastContactAt.get(key) ?? 0) || now <= (this.data.channels?.[key]?.pendingAt ?? 0)) return
-    this.noteContact(key, now)
-    this.bucketOf(channel)!.pendingAt = now
-    this.writer.schedule(this.data)
-  }
-
-  /** 延迟读到的入站只能回应发生在它之前的预约。 */
+  /**
+   * 任何用户回合结束都算互动：清沉默与挂起的推送（传 channel 仅复位该渠道，同时复位全局挂起）。
+   */
   registerUserTurn(now = this.now(), channel?: string): void {
-    if (!Number.isFinite(now)) return
-    let changed = false
-    const reset = (bucket: ChannelRhythmBucket) => {
-      if (bucket.pendingAt !== undefined && now < bucket.pendingAt) return
-      if (bucket.pendingAt === undefined && !bucket.silences) return
-      bucket.pendingAt = undefined
-      bucket.silences = 0
-      changed = true
+    const b = this.bucketOf(channel)
+    let changed = this.data.pendingAt !== undefined || (this.data.silences ?? 0) !== 0
+    this.data.pendingAt = undefined
+    this.data.silences = 0
+    this.data.lastUserTurnAt = now
+    if (b) {
+      if (b.pendingAt !== undefined || (b.silences ?? 0) !== 0) changed = true
+      b.pendingAt = undefined
+      b.silences = 0
     }
-    reset(this.data)
-    if (channel) {
-      const key = canonicalRhythmChannel(channel)
-      if (now >= (this.lastContactAt.get(key) ?? 0)) {
-        this.noteContact(key, now)
-        const b = this.data.channels?.[key]
-        if (b) reset(b)
-      }
-    }
-    this.data.lastUserTurnAt = Math.max(now, this.data.lastUserTurnAt ?? 0)
     if (changed) this.writer.schedule(this.data)
-  }
-
-  feedbackBackoff(channel?: string): number {
-    const bucket = channel ? this.data.channels?.[canonicalRhythmChannel(channel)] : this.data
-    return backoffMultiplier(bucket?.declines ?? 0)
   }
 
   /**
@@ -336,36 +304,28 @@ export class RhythmScheduler {
     }
   }
 
-  /** 预览跨天和休眠只看此刻的结果，不把一次面板查询记作运行。 */
-  private projection(now: number) {
-    const resumed = this.lastObservedAt > 0 && now - this.lastObservedAt > (this.options.resumeGapMs ?? RESUME_GAP_MS)
-    const day = dayAt(now, this.options.timezone)
-    return {
-      resumed, day,
-      pushesToday: day === this.data.day ? this.data.pushesToday : 0,
-      lastPushAt: day === this.data.day ? this.data.lastPushAt : 0,
-      resumeCooldownUntil: resumed
-        ? Math.max(this.resumeCooldownUntil, now + (this.options.resumeCooldownMs ?? RESUME_COOLDOWN_MS))
-        : this.resumeCooldownUntil,
-    }
-  }
-
   /** Returns true once a long sleep/restart is detected; timestamps are advanced, no event is emitted. */
   observe(now = this.now()): boolean {
-    const projected = this.projection(now)
+    let resumed = false
+    const threshold = this.options.resumeGapMs ?? RESUME_GAP_MS
+    if (this.lastObservedAt > 0 && now - this.lastObservedAt > threshold) {
+      this.resumeCooldownUntil = Math.max(this.resumeCooldownUntil, now + (this.options.resumeCooldownMs ?? RESUME_COOLDOWN_MS))
+      resumed = true
+    }
     this.lastObservedAt = now
     this.data.lastObservedAt = now
-    this.resumeCooldownUntil = projected.resumeCooldownUntil
-    this.data.day = projected.day
-    this.data.pushesToday = projected.pushesToday
-    this.data.lastPushAt = projected.lastPushAt
+    const day = dayAt(now, this.options.timezone)
+    if (this.data.day !== day) {
+      this.data.day = day
+      this.data.pushesToday = 0
+      this.data.lastPushAt = 0
+    }
     this.writer.schedule(this.data)
-    return projected.resumed
+    return resumed
   }
 
-  private gate(now: number, urgent: boolean, naturalShare: boolean, peek?: ReturnType<RhythmScheduler['projection']>, channel?: string): { allowed: boolean; reason: string; energyPercent: number | null } {
-    const resumed = peek ? peek.resumed : this.observe(now)
-    const counters = peek ?? this.data
+  private gate(now: number, urgent: boolean, naturalShare: boolean, peek = false, channel?: string): { allowed: boolean; reason: string; energyPercent: number | null } {
+    const resumed = this.observe(now)
     const energy = this.pulseProvider?.().energyPercent
     const energyPercent = Number.isFinite(energy) ? Number(energy) : null
     const ch = channel ? this.data.channels?.[canonicalRhythmChannel(channel)] : undefined
@@ -380,7 +340,7 @@ export class RhythmScheduler {
       return block('quiet-hours')
     }
     const dailyLimit = Math.max(0, this.options.config.dailyPushes)
-    if (dailyLimit > 0 && counters.pushesToday + this.reservations.size >= dailyLimit) {
+    if (dailyLimit > 0 && this.data.pushesToday + this.reservations.size >= dailyLimit) {
       return block('daily-limit')
     }
     const pendingAt = channel ? ch?.pendingAt : this.data.pendingAt
@@ -420,19 +380,18 @@ export class RhythmScheduler {
     const declineFactor = urgent ? 1 : backoffMultiplier(declines)
     const minGap = baseGap * multiplier * declineFactor / moodFactor
     const latestReservation = Math.max(0, ...this.reservations.values())
-    const previous = Math.max(counters.lastPushAt, latestReservation)
+    const previous = Math.max(this.data.lastPushAt, latestReservation)
     if (minGap > 0 && previous > 0 && now - previous < minGap) return block('minimum-gap')
     if (!peek) this.audit('allowed', true)
     return { allowed: true, reason: 'allowed', energyPercent }
   }
 
-  reserve(options: { now?: number; urgent?: boolean; naturalShare?: boolean; channel?: string; expectReply?: boolean } = {}): { allowed: boolean; reason: string; commit: () => void; cancel: () => void } {
+  reserve(options: { now?: number; urgent?: boolean; naturalShare?: boolean; channel?: string } = {}): { allowed: boolean; reason: string; commit: () => void; cancel: () => void } {
     const now = options.now ?? this.now()
     const urgent = options.urgent === true
     const naturalShare = options.naturalShare === true
     const channel = options.channel
-    const expectReply = options.expectReply !== false
-    const result = this.gate(now, urgent, naturalShare, undefined, channel)
+    const result = this.gate(now, urgent, naturalShare, false, channel)
     if (!result.allowed) return { ...result, commit() {}, cancel() {} }
     const id = this.nextReservation++
     this.reservations.set(id, now)
@@ -444,11 +403,12 @@ export class RhythmScheduler {
         completed = true
         this.reservations.delete(id)
         this.data.pushesToday += 1
-        this.data.lastPushAt = Math.max(this.data.lastPushAt, now)
-        // 自己的空闲时间也消耗额度和间隔，但没人收到邀请，无需等用户回应。
-        if (expectReply) {
-          const bucket = this.bucketOf(channel) ?? this.data
-          bucket.pendingAt = now
+        this.data.lastPushAt = now
+        if (channel) {
+          const b = this.bucketOf(channel)!
+          b.pendingAt = now
+        } else {
+          this.data.pendingAt = now
         }
         this.writer.schedule(this.data)
       },
@@ -461,19 +421,18 @@ export class RhythmScheduler {
   }
 
   status(now = this.now()): RhythmStatus {
-    const projected = this.projection(now)
-    const result = this.gate(now, false, false, projected)
+    const result = this.gate(now, false, false, true)
     return {
-      day: projected.day,
-      pushesToday: projected.pushesToday,
+      day: dayAt(now, this.options.timezone),
+      pushesToday: this.data.pushesToday,
       dailyLimit: Math.max(0, this.options.config.dailyPushes),
       minimumGapSec: Math.max(0, this.options.config.pushGapSec),
       quietFrom: this.options.config.quietFrom,
       quietTo: this.options.config.quietTo,
       quietNow: isQuietTime(now, this.options.timezone, this.options.config.quietFrom, this.options.config.quietTo),
-      lastPushAt: projected.lastPushAt,
+      lastPushAt: this.data.lastPushAt,
       energyPercent: result.energyPercent,
-      resumeCooldownUntil: projected.resumeCooldownUntil,
+      resumeCooldownUntil: this.resumeCooldownUntil,
       allowed: result.allowed,
       reason: result.reason,
       hushed: this.data.hushed === true,

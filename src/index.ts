@@ -7,6 +7,8 @@ export {
   type HumanlikeConfigSection,
 } from './config.ts'
 export { HumanlikeWorld, type HumanlikeWorldOptions } from './world.ts'
+export { HumanizerWorld, HUMANIZER_TOOL_DECL, type HumanizerWorldOptions } from './modules/humanizer/world.ts'
+export { HUMANIZER_CONFIG_GROUP, HUMANIZER_DEFAULTS, type HumanizerConfigSection } from './modules/humanizer/config.ts'
 export { FeelingModule, feelingToolDecls } from './modules/feeling/world.ts'
 export {
   FEELING_MODULE_DEFAULTS,

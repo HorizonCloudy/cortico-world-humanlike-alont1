@@ -309,13 +309,6 @@ export class FeelingWorld implements World {
     this.flushTimer = setTimeout(() => this.flush(), 300);
   }
 
-  /** 人味本地适配。备份前同步情绪状态，不改变上游引擎的生命周期。 */
-  flushPending(): void {
-    if (this.flushTimer) clearTimeout(this.flushTimer);
-    this.flush();
-    if (this.dirty) throw new Error('情绪状态未写入，已停止备份操作');
-  }
-
   private flush(): void {
     this.flushTimer = null;
     if (!this.dirty) return;
@@ -684,11 +677,10 @@ export class FeelingWorld implements World {
     this.host = host;
     this.load();
     // 刚启动先落一个采样点，再每 5 分钟一个——面板关着也在记，否则曲线会断成一节一节。
-    this.pruneNotes(Date.now());
     this.sample(Date.now());
     if (this.sampleTimer) clearInterval(this.sampleTimer);
     this.sampleTimer = setInterval(() => {
-      try { this.pruneNotes(Date.now()); this.sample(Date.now()); } catch (e) { this.host?.log.debug(`情绪采样失败: ${String(e)}`); }
+      try { this.sample(Date.now()); } catch (e) { this.host?.log.debug(`情绪采样失败: ${String(e)}`); }
     }, SAMPLE_MS);
     this.sampleTimer.unref?.();
     // 刚启动先等一分钟：免得她刚醒就被催。
@@ -806,12 +798,7 @@ export class FeelingWorld implements World {
 
   // ── 面板数据 ────────────────────────────────────────────────────────────
 
-  /** 外层面板和开销预览只读取，定时器负责采样和清理。 */
-  readSnapshot() {
-    return this.panelState(Date.now(), true);
-  }
-
-  private panelState(nowMs: number, withHistory: boolean) {
+  private panelState(nowMs: number, withHistory: boolean): Record<string, unknown> {
     const rows = this.rows(nowMs);
     const pad = this.padOf(rows);
     const rum = this.rumination(nowMs);
