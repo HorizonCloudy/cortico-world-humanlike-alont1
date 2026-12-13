@@ -1,8 +1,7 @@
 /**
- * 主题卡片、控件与下拉列表基于云朵老师的 0.11.0-social.1 分支（MIT）。
  * Studio 前端共享样式、DOM 构造器与基础格式化工具。
  */
-const STYLE_ID = 'hl-studio-style-010'
+const STYLE_ID = 'hl-studio-style'
 
 /** 闸门原因中文文案（与 rhythm.ts 的 reason 取值集对齐；未知原样显示）。 */
 export const GATE_REASON_TEXT: Record<string, string> = {
@@ -76,8 +75,7 @@ export function ensureStyles(): void {
     .hl-btn:disabled { opacity: .55; cursor: progress; }
     .hl-btn.armed { background: var(--danger, #e55353); color: var(--on-accent, #fff); border-color: transparent; }
     .hl-btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
-    .hl-item > .hl-row { flex: 0 0 auto; justify-content: flex-end; max-width: 100%; }
-    .hl-person-actions > .hl-input { flex: 0 0 74px; width: 74px; }
+    .hl-item > .hl-row { flex: 0 0 auto; justify-content: flex-end; }
     .hl-item > div:first-child { min-width: 0; flex: 1 1 220px; overflow-wrap: anywhere; }
     .hl-empty { padding: 14px 10px; text-align: center; border: 1px dashed var(--border, rgba(128,128,128,.3)); border-radius: 8px; font-size: 12px; opacity: .75; }
     .hl-count { font-size: 11px; opacity: .7; }
@@ -101,7 +99,7 @@ export function ensureStyles(): void {
     .hl-combo-list { position: fixed; z-index: 130; box-sizing: border-box; margin: 0; padding: 5px; max-width: min(480px, calc(100vw - 16px)); max-height: min(320px, 60vh); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; background: var(--sheet, #fff); border: 1px solid var(--line, rgba(128,128,128,.3)); border-radius: 10px; box-shadow: 0 16px 40px -20px var(--shadow-strong, rgba(0,0,0,.45)); color: var(--ink, #1b1b1f); font: 13px/1.4 var(--sans, system-ui, sans-serif); }
     .hl-combo-list[hidden] { display: none; }
     .hl-combo-option { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 6px 10px; border-radius: 7px; white-space: nowrap; cursor: pointer; }
-    .hl-combo-label { min-width: 0; white-space: normal; overflow-wrap: anywhere; line-height: 1.45; }
+    .hl-combo-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
     .hl-combo-option.is-active { background: var(--sheet-2, rgba(128,128,128,.16)); }
     .hl-combo-option[aria-selected="true"] { font-weight: 600; }
     .hl-combo-option[aria-selected="true"]::after { content: ""; flex: none; width: 9px; height: 5px; margin-left: auto; border: solid var(--accent, var(--ink-dim, currentColor)); border-width: 0 0 1.5px 1.5px; transform: translateY(-2px) rotate(-45deg); }
@@ -112,9 +110,6 @@ export function ensureStyles(): void {
     @media (max-width: 720px) {
       .hl-grid { grid-template-columns: 1fr; }
       .hl-item { flex-direction: column; align-items: stretch; }
-      .hl-item > div:first-child { flex: 0 0 auto; }
-      .hl-person-actions { display: grid; grid-template-columns: minmax(84px, 1.45fr) 1fr 1fr; }
-      .hl-person-actions > .hl-input { width: 100%; }
       .hl-item > .hl-row { justify-content: flex-start; }
       .hl-item > .hl-row > .hl-btn { flex: 1 1 auto; }
     }
@@ -163,11 +158,7 @@ let comboSeq = 0
 export function mountSelectDropdowns(root: HTMLElement, signal: AbortSignal): void {
   const doc = root.ownerDocument
   const win = doc.defaultView
-  if (!win || signal.aborted) return
-  // Normalize AbortSignals from other realms and remove every listener on unmount.
-  const controller = new win.AbortController()
-  signal.addEventListener('abort', () => controller.abort(), { once: true })
-  signal = controller.signal
+  if (!win) return
   const box = el('div', 'hl-combo-list')
   box.id = `hl-combo-${++comboSeq}`
   box.setAttribute('role', 'listbox')
@@ -186,7 +177,6 @@ export function mountSelectDropdowns(root: HTMLElement, signal: AbortSignal): vo
     if (field) {
       field.setAttribute('aria-expanded', 'false')
       field.removeAttribute('aria-activedescendant')
-      field.removeAttribute('aria-controls')
     }
     field = null
     rows = []
@@ -198,15 +188,11 @@ export function mountSelectDropdowns(root: HTMLElement, signal: AbortSignal): vo
   /** 贴在下拉框下面；下方放不下就翻到上面，左右夹在视口里。 */
   const place = (sel: HTMLSelectElement): void => {
     const rect = sel.getBoundingClientRect()
-    const width = Math.min(rect.width, win.innerWidth - 16)
-    box.style.minWidth = `${width}px`
-    box.style.maxWidth = `${win.innerWidth - 16}px`
-    const below = win.innerHeight - rect.bottom - 12
-    const above = rect.top - 12
-    box.style.maxHeight = `${Math.max(40, Math.min(320, Math.max(below, above)))}px`
+    box.style.minWidth = `${rect.width}px`
     box.style.left = `${Math.max(8, Math.min(rect.left, win.innerWidth - box.offsetWidth - 8))}px`
-    const y = below < box.offsetHeight && above > below ? rect.top - 4 - box.offsetHeight : rect.bottom + 4
-    box.style.top = `${Math.max(8, Math.min(y, win.innerHeight - box.offsetHeight - 8))}px`
+    const below = rect.bottom + 4
+    const above = rect.top - 4 - box.offsetHeight
+    box.style.top = `${below + box.offsetHeight > win.innerHeight - 8 && above > 8 ? above : below}px`
   }
 
   const mark = (index: number): void => {
@@ -264,7 +250,7 @@ export function mountSelectDropdowns(root: HTMLElement, signal: AbortSignal): vo
 
   root.addEventListener('pointerdown', (event) => {
     const target = event.target
-    if (!isPicker(target) || event.button !== 0 || event.pointerType==='touch') return
+    if (!isPicker(target) || event.button !== 0) return
     event.preventDefault()
     target.focus()
     if (field === target) close()
@@ -294,10 +280,9 @@ export function mountSelectDropdowns(root: HTMLElement, signal: AbortSignal): vo
       close()
     } else if ((event.key === 'Home' || event.key === 'End') && opened) {
       event.preventDefault()
-      const seq = options().map((o,i)=>o.disabled?-1:i).filter(i=>i>=0)
-      if(seq.length) mark(event.key === 'Home' ? seq[0] : seq[seq.length-1])
+      mark(event.key === 'Home' ? 0 : rows.length - 1)
     }
-  }, { signal })
+  })
 
   box.addEventListener('pointerdown', (event) => {
     event.preventDefault()
@@ -328,5 +313,5 @@ export function mountSelectDropdowns(root: HTMLElement, signal: AbortSignal): vo
     : null
   observer?.observe(root, { childList: true, subtree: true })
 
-  signal.addEventListener('abort', () => { close(); observer?.disconnect(); box.remove() }, { once: true })
+  signal.addEventListener('abort', () => { observer?.disconnect(); box.remove() }, { once: true })
 }
