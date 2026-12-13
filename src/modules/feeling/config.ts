@@ -26,6 +26,20 @@ export interface FeelingModuleConfig extends Omit<FeelingConfigSection, 'enabled
   personEmotionBridge: boolean
   /** 难过/反刍时让节律闸门少推一点，别在她不想说话时硬戳。 */
   rhythmBridge: boolean
+  /** 开启 appraisal：把消息估成五项评价检查并记进情绪记忆。 */
+  appraisalOn: boolean
+  /** appraisal 的幅度倍率（0.3~2），越大拨得越明显。 */
+  appraisalSensitivity: number
+  /** 强情绪时自动拨轴；默认关，只更新按人分账。 */
+  autoAppraise: boolean
+  /** 按 Gross 模型选一个极简调节策略，并写进提示词。 */
+  regulationOn: boolean
+  /** 按人分账：每人一份「和她相处时的感受」。 */
+  personAffectOn: boolean
+  /** 心情一致性回忆：把此刻情绪接近的旧记忆带回一行。 */
+  memoryCouplingOn: boolean
+  /** 按人分账的衰减半衰期（天）。 */
+  affectHalfLifeDays: number
 }
 
 const { enabled: _upstreamEnabled, ...UPSTREAM_DEFAULTS } = FEELING_DEFAULTS
@@ -43,6 +57,13 @@ export const FEELING_MODULE_DEFAULTS: FeelingModuleConfig = {
   affinityBias: false,
   personEmotionBridge: true,
   rhythmBridge: true,
+  appraisalOn: true,
+  appraisalSensitivity: 1,
+  autoAppraise: false,
+  regulationOn: true,
+  personAffectOn: true,
+  memoryCouplingOn: true,
+  affectHalfLifeDays: 3,
 }
 
 function upstreamProp(key: string): ConfigProperty {
@@ -121,6 +142,56 @@ const EXTRA_PROPS: Record<string, ConfigProperty> = {
     description: '开着：难过/厌恶明显偏高或正在反刍时，节律闸门把主动推送压低（最多砍到 35%），'
       + '免得她不想说话时还被硬戳。关掉：推送只按精力与作息判断。',
   },
+  'worlds.feeling.appraisalOn': {
+    type: 'boolean',
+    title: '给一句话做情绪归因',
+    'x-hot': false,
+    description: '开着：新消息会被估成「意外程度 / 愉悦 / 目标意义 / 应对潜力 / 是否越界」，'
+      + '记进情绪记忆，并用于按人分账。只是启发式估计，不调模型。',
+  },
+  'worlds.feeling.appraisalSensitivity': {
+    type: 'number',
+    minimum: 0.3,
+    maximum: 2,
+    title: '归因的敏感度',
+    'x-hot': true,
+    description: '默认 1。调大＝同样的消息拨得更明显；调小＝更含蓄。只影响建议的轴幅度，不影响关系分数。',
+  },
+  'worlds.feeling.autoAppraise': {
+    type: 'boolean',
+    title: '强情绪时自动拨轴',
+    'x-hot': true,
+    description: '默认关：只更新按人分账和情绪记忆。开着：愉悦/不悦超过 ±0.5 且距上次至少 2 分钟时，'
+      + '自动走一次她自己的 feel 管线并写下归因原因。',
+  },
+  'worlds.feeling.regulationOn': {
+    type: 'boolean',
+    title: '按情境选择调节方式',
+    'x-hot': true,
+    description: '开着：按此刻状态在「换个角度 / 先压一下 / 先缓一缓 / 自然表达」里选一个，只写进她的暗线，'
+      + '不假装调节一定成功。关掉：不显示调节状态。',
+  },
+  'worlds.feeling.personAffectOn': {
+    type: 'boolean',
+    title: '按人分账「相处时的感受」',
+    'x-hot': false,
+    description: '开着：每人对她有一套会自己衰减的暖度/信任/烦躁/放松，跟 affinity 的关系分两码事。'
+      + '关掉：只保留全局八轴。',
+  },
+  'worlds.feeling.memoryCouplingOn': {
+    type: 'boolean',
+    title: '心情一致时想起旧事',
+    'x-hot': true,
+    description: '开着：回捞与此刻情绪接近、且和当前对象相关的旧记忆，最多两行。关掉：不回忆。',
+  },
+  'worlds.feeling.affectHalfLifeDays': {
+    type: 'number',
+    minimum: 0.5,
+    maximum: 30,
+    title: '按人感受的半衰期（天）',
+    'x-hot': false,
+    description: `多久忘掉一半。默认 3 天：一时的不快不会挂一周，真正的暖意也不会两小时就没。重启 World 生效。`,
+  },
 }
 
 const props: Record<string, ConfigProperty> = {
@@ -154,6 +225,13 @@ export function innerConfigOf(cfg: FeelingModuleConfig): FeelingConfigSection {
     affinityBias: _affinityBias,
     personEmotionBridge: _personEmotionBridge,
     rhythmBridge: _rhythmBridge,
+    appraisalOn: _appraisalOn,
+    appraisalSensitivity: _appraisalSensitivity,
+    autoAppraise: _autoAppraise,
+    regulationOn: _regulationOn,
+    personAffectOn: _personAffectOn,
+    memoryCouplingOn: _memoryCouplingOn,
+    affectHalfLifeDays: _affectHalfLifeDays,
     ...rest
   } = cfg
   return { ...rest, enabled: false }
@@ -177,7 +255,12 @@ export function assertFeelingConfig(cfg: FeelingModuleConfig): void {
   check(num(cfg.nudgeAfterHours) && cfg.nudgeAfterHours >= 0 && cfg.nudgeAfterHours <= 48, 'nudgeAfterHours', '要是 0~48 的数字')
   check(num(cfg.nudgeMaxPerDay) && cfg.nudgeMaxPerDay >= 0 && cfg.nudgeMaxPerDay <= 48, 'nudgeMaxPerDay', '要是 0~48 的数字')
   check(cfg.promptMode === 'axes' || cfg.promptMode === 'coexist', 'promptMode', "只能是 'axes' 或 'coexist'")
-  for (const key of ['bridgePulse', 'affinityBridge', 'lifeBridge', 'energyBridge', 'affinityBias', 'personEmotionBridge', 'rhythmBridge'] as const) {
+  check(num(cfg.appraisalSensitivity) && cfg.appraisalSensitivity >= 0.3 && cfg.appraisalSensitivity <= 2, 'appraisalSensitivity', '要是 0.3~2 的数字')
+  check(num(cfg.affectHalfLifeDays) && cfg.affectHalfLifeDays >= 0.5 && cfg.affectHalfLifeDays <= 30, 'affectHalfLifeDays', '要是 0.5~30 的数字')
+  for (const key of [
+    'bridgePulse', 'affinityBridge', 'lifeBridge', 'energyBridge', 'affinityBias', 'personEmotionBridge', 'rhythmBridge',
+    'appraisalOn', 'autoAppraise', 'regulationOn', 'personAffectOn', 'memoryCouplingOn',
+  ] as const) {
     check(typeof cfg[key] === 'boolean', key, '只能是 true 或 false')
   }
 }

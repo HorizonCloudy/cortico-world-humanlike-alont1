@@ -5,7 +5,6 @@ import { el, gateTimeText } from './ui-helpers.ts'
 
 export interface InsightsOverviewSlice {
   agency?: {
-    interests?: InterestView[]
     preferences?: string[]
     footprints?: Array<{ kind: string; summary: string; at: number }>
   }
@@ -15,124 +14,9 @@ export interface InsightsOverviewSlice {
 
 export type StudioActFn = (action: string, payload: Record<string, unknown>) => Promise<void>
 
-interface InterestView {
-  id: string
-  topic: string
-  why?: string
-  createdAt: number
-  expiresAt: number
-  pausedUntil?: number
-  waiting: boolean
-  keepPrivate?: boolean
-  steps: Array<{ at: number; finding: string; reaction: string; next?: string; source?: string }>
-}
-
-type ConfirmFn = (message: string) => boolean
-
-function renderInterests(items: InterestView[], act: StudioActFn, confirmAction: ConfirmFn): HTMLElement {
-  const card = el('div', 'hl-card')
-  const title = el('h4', '', '最近在琢磨什么')
-  title.append(el('span', 'hl-count', `${items.length} 个话题`))
-  card.append(title)
-  const form = el('form', 'hl-row')
-  const topic = el('input', 'hl-input')
-  topic.placeholder = '想了解什么？'
-  topic.required = true
-  topic.maxLength = 60
-  topic.pattern = '.*\\S.*'
-  topic.title = '请填写一个话题'
-  topic.style.flex = '1 1 160px'
-  const why = el('input', 'hl-input')
-  why.placeholder = '为什么好奇？（选填）'
-  why.maxLength = 100
-  why.style.flex = '2 1 200px'
-  const add = el('button', 'hl-btn primary', '记下话题')
-  add.type = 'submit'
-  form.onsubmit = (e) => {
-    e.preventDefault()
-    if (add.disabled || !topic.value.trim()) return
-    void act('addInterest', { topic: topic.value.trim(), why: why.value.trim() })
-  }
-  form.append(topic, why, add)
-  card.append(form)
-  if (!items.length) {
-    card.append(el('div', 'hl-empty', '还没记下想琢磨的事。她有了新发现，会记在这里。'))
-    return card
-  }
-
-  const date = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-  function progress(step: InterestView['steps'][number]): HTMLElement {
-    const block = el('div', 'hl-list')
-    block.append(el('div', 'hl-muted', Number.isFinite(new Date(step.at).getTime()) ? date.format(step.at) : ''))
-    for (const [label, text] of [['发现', step.finding], ['她的想法', step.reaction], ['还想知道', step.next]]) {
-      if (!text) continue
-      const line = el('div')
-      line.append(el('span', 'hl-tag', label), document.createTextNode(text))
-      block.append(line)
-    }
-    if (step.source) {
-      const source = el('div', 'hl-muted', '记录的出处 · ' + step.source)
-      source.style.overflowWrap = 'anywhere'
-      block.append(source)
-    }
-    return block
-  }
-
-  const now = Date.now()
-  const updated = (item: InterestView) => item.steps?.at(-1)?.at ?? item.createdAt
-  const ordered = [...items].sort((a, b) => updated(b) - updated(a))
-  const more = el('details', 'hl-audit')
-  const older = el('div', 'hl-list')
-  for (const [index, item] of ordered.entries()) {
-    const row = el('div', 'hl-item')
-    const body = el('div', 'hl-list')
-    const heading = el('div', 'hl-row')
-    heading.append(el('strong', '', item.topic))
-    const paused = (item.pausedUntil ?? 0) > now
-    if (paused) heading.append(el('span', 'hl-tag', '暂时搁置'))
-    if (item.keepPrivate) heading.append(el('span', 'hl-tag', '只留给自己'))
-    else if (item.waiting) heading.append(el('span', 'hl-tag', '待分享'))
-    body.append(heading)
-    if (item.why) body.append(el('div', 'hl-muted', `起因 · ${item.why}`))
-    const steps = item.steps ?? []
-    const latest = steps.at(-1)
-    if (latest) body.append(progress(latest))
-    else body.append(el('div', 'hl-muted', '还没有新发现'))
-    if (steps.length > 1) {
-      const history = el('details', 'hl-audit')
-      history.append(el('summary', '', `之前的 ${steps.length - 1} 条进展`))
-      for (const step of steps.slice(0, -1).reverse()) history.append(progress(step))
-      body.append(history)
-    }
-    const actions = el('div', 'hl-row')
-    const toggle = el('button', 'hl-btn', paused ? '恢复' : '搁置一天')
-    toggle.type = 'button'
-    toggle.onclick = () => { void act(paused ? 'resumeInterest' : 'pauseInterest', { id: item.id }) }
-    const del = el('button', 'hl-btn danger', '删除')
-    del.type = 'button'
-    del.onclick = () => {
-      if (confirmAction(`删除「${item.topic}」和它的进展？`)) void act('dropInterest', { id: item.id })
-    }
-    actions.append(toggle, del)
-    row.append(body, actions)
-    if (index < 3) card.append(row)
-    else older.append(row)
-  }
-  if (older.childElementCount) {
-    more.append(el('summary', '', `另有 ${older.childElementCount} 个话题`), older)
-    card.append(more)
-  }
-  return card
-}
-
-/** 老版养成台未提供 interests 时不展示尚无对应操作的卡片。 */
-export function renderInsightsCards(
-  data: InsightsOverviewSlice,
-  act: StudioActFn,
-  confirmAction: ConfirmFn = message => window.confirm(message),
-): HTMLElement[] {
+/** 渲染「长期偏好 & 跨渠道足迹」和「AI 腔哨兵分类复盘」两张状态卡。 */
+export function renderInsightsCards(data: InsightsOverviewSlice, act: StudioActFn): HTMLElement[] {
   const cards: HTMLElement[] = []
-  if (Array.isArray(data.agency?.interests)) cards.push(renderInterests(data.agency.interests, act, confirmAction))
 
   // 1. 长期偏好与 12h 跨渠道足迹
   const prefCard = el('div', 'hl-card')
@@ -212,7 +96,7 @@ export function renderGroupRolesCard(
 
   const form = el('div', 'hl-row')
   const gidInput = el('input', 'hl-input')
-  gidInput.placeholder = '输入群号'
+  gidInput.placeholder = '群号（如 1139198053）'
   gidInput.style.flex = '1 1 130px'
   const memInput = el('input', 'hl-input')
   memInput.placeholder = '成员昵称/群名片'

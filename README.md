@@ -1,167 +1,288 @@
-# 人味 0.9.11
+<!-- Owner: src/definition.ts and src/world.ts -->
+# cortico-world-humanlike-alont1
 
-Cortico 的陪伴型 World。角色可以留着一个感兴趣的问题，隔几天带着新发现回来，也能聊到一半改主意。养成台能查看这些变化，调整角色说话的习惯，管理共同经历、提醒和主动联系。
+全平台模块化「人味」World（**已针对 DeepSeek / ds4.1flash 等弱 RP 轻快模型做专项优化**），支持 QQ、Discord、Telegram、微信、飞书、WebUI Console 等任意 Cortico 渠道。
 
-| 项目 | 说明 |
-| --- | --- |
-| 包名 | `cortico-world-humanlike-alont1` |
-| World | `humanlike`，API 6，Node.js 22 及以上 |
-| 本版验证 | Linux，Node.js 22.24.0 / 24.22.3，Cortico 0.2.17 和 0.2.21 |
-| 协议 | MIT，内嵌组件的版权信息见文末 |
+把十件让 Bot 更像活人的事装在一起，并支持通过 `worlds.humanlike.modules.*` 按需独立开关：**情绪与交情（`affinity`）、作息与主动搭话（`life`）、一起过的时间（`together`）、自己惦记的事（`mind`）、心境与精力节奏（`pulse`）** 默认开启；**学过的东西（`learn`）、时间感（`clock`）、只读桌面/开销观察（`real`）、口风参照（`voice`）、内在情绪（`feeling`）** 默认关闭可随时开启。
 
-**群里聊了很久，好感还没动？** 0.9.11 支持按发言人同步 QQ Final 群聊。可以保留原来的 QQ 扩展。[查看建档和同步步骤](#qq-群聊怎么记好感)。
+> **v0.9.x 亮点（高内聚低耦合 + 自主闭环 + 去 AI 味全链路 + 可视化养成台）**：
+> - **分场景真裁剪 & 600 字前缀体检**：自定义模块 `scope`（`private` / `group`）按真实频道物理裁剪（0 token 串台）；内置 `auditPromptHealth`（600 字红线）与命令行体检脚本 `npm run check:prefix -- <custom.json>`，随包附带按需加载的 `skills/humanizer/SKILL.md`。
+> - **弱 RP / 强模型双轨去 AI 味**：`OutputHygiene`（OutputTap 哨兵）支持 OpenResponses 全事件，按类抓捕客服腔、前摇、工具回执念说明书、连续反问与长文弱信号叠加，并在养成台提供最近 10 条分类复盘。
+> - **自主性与活人感闭环**：分群独立口风卡（`group:<id>`）、隔夜情绪余温、动机驱动主动开口（`desireToSpeak`）、每周长期偏好蒸馏（自动过滤临时报错词）、12 小时跨渠道行为足迹、群内角色关系网与社交冷暖自然演化。
+> - **可视化「人味养成台」WebUI**：支持人物好感/称呼/雷点、内在情绪联动、口风学话、长期偏好与足迹管理、群内角色网编辑、AI 腔分类复盘、实时前缀 Token 分布预览与 11 份状态一键备份恢复。
+> - **全平台兼容 & 低耦合架构**：支持 QQ、Discord、Telegram、微信、飞书、Console 等任意渠道；扩展内通过 `HumanlikeBus` 解耦联动，卸载前在宿主卡片点「停用」再卸载重启即可。
 
-## 先试哪一种
+状态保存在 `<dataDir>/humanlike/`；用量账本读取宿主持续追加的 `<dataDir>/usage.jsonl`，不会复制成快照。
+`real.consoleUrl` 留空时使用宿主控制台端口；未提供端口的旧宿主使用 7788。已配置的地址继续生效。
 
-只想让角色少点套话，进「人味养成台 → 场景与开销」选 **轻量闲聊**。它保留语感、你写的规则和最近回复的套话提示，不注册人味工具。角色扮演会补上角色视角和已收录的口风。喜欢一起过日子可以选日常陪伴。希望角色有空时自己找点事做，再开自主生活。
+启动不推送 `affinity.started` 和 `learn.started`。报时和启动时的悬着话头使用 `piggyback`，
+随下一批消息投递；到点提醒、每日回顾和主动搭话显式使用 `flush`。
+悬着话头的登记原文按 `external` 外部资料投递，落盘不会把用户原话变成内部指令；固定的时段通知仍是 `internal`。
+每日回顾中的外部原话和附件保留 `external` 来源，与内部时间提示分开投递，并携带原事件游标、来源和时间。
+`mind.freetime` 只在 `freeTimeGapMin` 内没有外部消息时触发（至少静默 30 分钟），正文不重复消息或任务原文。
 
-点卡片会先预览开关变化和可能的后台行为。确认后点「保存场景」，重新挂载人味并重载前缀。同一页可以撤销保存。选择预设只改 `preset`，回到自定义还能找到原先的独立开关。第一次升级也保留原场景。旧版 `group` 会加载联网查词，四个新预设均不加载查词和本机观察，也不自动收集新口风。
+给想让自己那个 bot 有点人味的人用——它有自己的状态和时间线、会记着你和它之间的事、
+会自己排期，也能看见桌面上发生了什么。**看得见的四个工具全部只读，它改不了任何配置。**
 
-「开销明细」按当前挂载的配置拆分环境前缀和工具声明。前缀使用包内模板，工具按名称、说明与参数的 JSON 计量。两者都显示 UTF-8 字节数，除以 2.2 得到粗略 token 估算。点开留存栏可看用途。尚未挂载的模块没有本次测量值。后台唤醒可能另起一次对话。工具执行后的推理、其他扩展、宿主的请求封装、模型分词差异和缓存折扣都未计入。
+> **0.1.17**：修升级不迁移数据——旧版把状态放在 `<dataDir>/*.json`，合并版收进 `<dataDir>/humanlike/`；
+> 该历史版本曾自动复制根目录旧文件；当前版本改为显式迁移，避免误读独立扩展数据。
+> **0.1.16**：提示词新增「情绪要看得出来」——回话第一句就得有温度、一句话里至少一处起伏、要带动作描写，明确把「平铺直叙的日志腔」列为不合格；情绪余波写进前缀时要求它真的影响语气。
+> **与人味重复，不要同时启用**：人味已经内置 affinity、learn、life、clock、together、mind、real。启用人味时，不要同时启用对应的七个独立包（cortico-world-<名称>-alont1）。工具名虽已加 humanlike_ 前缀，两套仍会重复产生状态和提醒；请选择一套。配置和数据各自独立，切换不会自动迁移数据。
+> **开关使用**：人味只有宿主扩展卡片的一个激活/停用总开关，七个内置模块随它一起运行。详情页只保存业务设置；保存标有“重新挂载”的设置后，用宿主重新挂载。
 
-养成台的主题卡片、输入控件与下拉列表沿用云朵老师提供的分支设计和实现，适配了窄屏、键盘选择及卸载清理。感谢云朵老师。
+## 工具
 
-开发者可在源码目录安装依赖后运行 `npm run demo`。生成的单文件 HTML 采用全新空档案，对十个模块的 1,024 种组合逐项测量。点「保存场景」只在页面里模拟挂载，重载页面即复原。
+### 情绪与交情（affinity）
 
-![养成台的场景与开销](docs/scenes.png)
+| 工具 | 干什么 |
+|---|---|
+| `humanlike_affinity_get` | 查某个账号跟它的交情：多少分、什么档位、该用什么态度 |
+| `humanlike_affinity_adjust` | 记一笔交情涨跌，附一句为什么 |
+| `humanlike_affinity_list` | 看排在前面的人 |
 
-### 聊天时什么时候提醒
+分数、档位、情绪余波落 `<dataDir>/humanlike/affinity.json`。情绪余波会随时间衰减（半衰期可配），
+没淡掉的那些写进系统前缀，影响它此刻的调子。
 
-四个新场景会随下一批 QQ 来信检查同一会话上一条已发送的回复。遇到套话，例如“我会稳稳地接住你的情绪”，会在当前批次附上“有具体想法就从那里开口”。提醒由本地固定短句组成，随原请求送给当前模型，按实际字数增加上下文。它不调用第二个模型，也不会改写或重发消息。
+`humanlike_affinity_get` 从事件库同步该 QQ 号的新原始消息，自动计算普通搭话加分，与手动调整共用每日加分上限；
+重复查询不增加消息数或分数。因此它声明为 `write`、`snapshot`。
+旧版由查询次数形成的 `msgs` 保存为 `legacyQueryCount`，真实消息数从升级当天的 QQ 消息重新统计，不补发旧日加分。
+具体交情变化再用 `humanlike_affinity_adjust`；同一段上下文里无需反复查询。
 
-只看挂载后最近一批之间的事件，最多 96 条，相隔超过半小时、混合多个会话、撤回、工具中途插话或缺少发送回执时会跳过。支持内置 QQ 的 `qq.self` 和 QQ Better 含已受理正文的 `qq.sent`。提醒沿用宿主的事件记录，不另建聊天库。用自己的提示词完全替换内置语感时，跟随关闭。桌面端和面板的命中统计取决于宿主交给输出观察器的内容，与每轮实际提醒次数可能不同。
+### 学过的东西（learn）
 
-### 同类套话反复出现再提醒
+| 工具 | 干什么 |
+|---|---|
+| `humanlike_learn_search` | 上网查一个词／梗／游戏，返回 B站、贴吧、萌娘百科的**原始材料** |
+| `humanlike_learn_note` | 把读懂的东西记下来（词、群友、游戏） |
+| `humanlike_learn_recall` | 翻自己学过什么 |
+| `humanlike_learn_forget` | 删掉记错的 |
 
-在「人味养成台 → 自定义提示词 & 模块」勾选「同类套话反复出现再提醒」，点「保存提示词设置」。这个选项默认关闭，沿用当前场景原来的提醒方式。自定义场景也能单独开启，前提是内置语感已启用。若完全替代或关闭内置参考，提醒也会暂停。
+落 `<dataDir>/humanlike/learn.json`。搜索只给材料，落库要靠它自己读完再写，避免变回词典。
+相同 `kind`、`key` 的笔记再次写入会覆盖旧记录，无需先删除。
 
-这个思路来自云朵老师的 humanizer 分支。人味沿用现有套话分类，给最近几轮更高的权重。同一模型在同一会话内至少三次出现同类套话，且近期频率足够高，才随下一轮来信附一句固定提醒。提醒后重新累计，连续五轮没再出现的类别会淡出。同一句话里堆了几个套话也只算一轮。
+### 作息（life）
 
-只支持能确认上一轮发言的内置 QQ 和 QQ Better。需要宿主提供当前模型名与可核对的回执。模型不明、混合会话、识别到技术任务或缺少可靠回执时跳过。校准最多保留 48 份内存记录，不保存对话原文，重启或交接后清空。面板开关另存于 `custom.json`。QQ Final 的群聊交情统计不需要发送回执。
+| 工具 | 干什么 |
+|---|---|
+| `humanlike_life_now` | 看自己现在什么状态：在干嘛、心情、精力、今天遇到的事 |
+| `humanlike_life_set` | 改「正在做的事」 |
+| `humanlike_life_event` | 记一件今天发生的小事 |
+| `humanlike_life_tick` | 让状态往前挪一步 |
+| `humanlike_life_reach` | 忽然想找谁说句话时，按交情和「多久没聊」给一个对象 |
 
-## QQ 群聊怎么记好感
+落 `<dataDir>/humanlike/life.json`。状态是时间驱动的：每 `tickMs` 推进一次，每次拼系统前缀前先推进。
+主动搭话的概率在各自间隔满后只判定一次，未选中也重新计时；尝试时间随状态保存。
+候选资料包含交情分数、档位和态度，消息时间从宿主的原始 QQ 事件更新。没有候选时不生成账号 `0` 的目标。
 
-1. 到「场景与开销」查看「关系与称呼」。日常陪伴、自主生活默认启用该模块。轻量闲聊、角色扮演默认未启用。也可以在自定义场景单独打开它。
-2. 到「关系 / 日子 / 群氛围」填发言人的个人 QQ 号并建档。已经有档案就直接搜索账号、称呼或标签。
-3. 点这个人旁边的「同步聊天」查看句数和分数。已有档案的 QQ 成员发来新消息时也会自动核对。模型查询或调整交情时会同步，重复查询不会额外加分。群里其他人不会因此被一并建档。
+### 时间感（clock）
 
-内置 QQ、QQ Better、QQ Final 0.7.1 都可用。QQ Final 合并的群消息按每条记录里的发言人统计，同一个人在不同群和私聊共用个人档案。QQ Better 的私聊聚合按带有明确归属的片段计数。只有群号、昵称、引用、历史片段、戳一戳、回执或冲突身份时跳过。无法拆出可靠个人正文的群聊信封不会用来学话。QQ 官方频道按账号标识记录，不把频道 ID 当成员。
+| 工具 | 干什么 |
+|---|---|
+| `humanlike_clock_now` | 现在几点、星期几、属于一天里的哪个时段、今天还剩多久 |
 
-首次核对从实例时区当天零点开始。旧档若只记录过查询次数，首次同步会把旧次数另存，面板改为显示实际核对到的聊天句数。由 0.9.10 升级时只补当日原先按地址漏掉的发言，已结算的私聊和裸账号不重复记分。每人记录进度和最近最多 64 个平台消息号的会话去重摘要。没有平台消息号时只能按事件进度去重。默认每句 0.4 分，当日与主动加分共用 12 分上限，固定分不涨跌。手调分数、称呼、标签、群氛围和已有设置都会保留。升级前请备份原档。
+时段变化时可以主动说一句（`announce`：`off` / `quiet-hours` / `all`）。不落盘。
 
-## 「少点鱼八股」怎么用
+### 一起过的时间（together）
 
-进入「人味养成台 → 自定义提示词 & 模块」。点「少点鱼八股」会填入同名标题、全部场景和一段闲聊提示。检查后点「+ 新增自定义模块」，再重载前缀。
+| 工具 | 干什么 |
+|---|---|
+| `humanlike_together_note` | 记一条你和它之间已经发生的事 |
+| `humanlike_together_thread` | 开一个还悬着的话头，之后一直提醒 |
+| `humanlike_together_resolve` | 结掉一个话头 |
 
-如果已保存「随口聊两句」，升级会保留原文。想换成新模板时，先点那条记录的「编辑」，再点「少点鱼八股」。模板会重新填入标题、范围和正文，请保留想继续用的改动。点「保存修改」后重载前缀。停用的模块仍需手动启用。
+落 `<dataDir>/humanlike/together.json`。用 `favoredKey` 限定只记某个人的事，`favoredName` 是提示词里怎么称呼他。
 
-## 安装或升级
+### 它自己惦记的事（mind）
 
-升级前请先备份配置和人味数据。0.9.7、0.9.9、0.9.10 用户可以保留原来的场景和 `rpBoost` 设置。若装有同类独立扩展，请先停用它们，避免重复记录或提醒。
+| 工具 | 干什么 |
+|---|---|
+| `humanlike_mind_want` | 记一件「想做什么 / 为什么 / 关于谁 / 什么时候提醒」 |
+| `humanlike_mind_list` | 看手上还挂着什么、最近了结了什么 |
+| `humanlike_mind_done` | 做完了，可留一句结果 |
+| `humanlike_mind_drop` | 放下 |
 
-在 Cortico 的「扩展」页选择「手动安装 → 从 npm 安装 → World」，填写 `cortico-world-humanlike-alont1`。如需固定版本，在扩展目录沿用原有包管理器，按需选一条执行。
+落 `<dataDir>/humanlike/mind.json`。到点把**它自己写下的原话**还给它一次，不催、不改写；
+一件只提醒一次；另有「自己的时间」和「每日回顾」两类推送，都过 `pushGapSec` / `dailyPushes` /
+`quietFrom`…`quietTo` 这几道闸门。
+
+### 内在情绪（feeling，内置 cortico-world-feeling 引擎）
+
+| 工具 | 干什么 |
+|---|---|
+| `humanlike_feeling_now` | 看此刻哪几条情绪还没退、各有多明显、最近一次是因为什么 |
+| `humanlike_feeling_feel` | 拨动一条或几条（`changes` 对象，单轴最多 ±0.6），可顺手写一句 `why` |
+
+八条轴按半衰期自己涨落，分心境（小时级）与情绪（分钟级），带反刍与「心情好时难受散得快」。
+只影响语气和话量，事实、数字、承诺照旧。
+落 `<dataDir>/humanlike/feeling.json`。默认关闭；开启后按 `promptMode` 与 pulse、affinity 仲裁：
+`axes` 只让这一段说心情，`coexist` 保留旧的三段并存。`bridgePulse` 把当前语气写进 pulse 单槽，
+精力条、作息语气与主动搭话的由头继续复用那一槽。提醒走同一个节律闸门，夜里不推。
+八轴引擎内置自 szhiyu（素素）的 `cortico-world-feeling`，MIT；包内保留上游 LICENSE。
+养成台「状态与快捷」页会多一张「内在情绪」卡：语气词、八条轴的条子（竖线是平常位置）、最近一次原因。
+
+### 看得见的（real，全部只读）
+
+| 工具 | 看什么 |
+|---|---|
+| `humanlike_real_desk` | 前台窗口的标题 + 进程名（**不截屏**，支持 Windows / macOS / Linux） |
+| `humanlike_real_cost` | 花了多少钱（读 `<dataDir>/usage.jsonl`，按 `pricingJson` 估算，高峰/空闲分时段） |
+| `humanlike_real_prefix` | 眼前那份系统提示分几段、每段来自哪个模板（默认读宿主控制台，也可用 `consoleUrl` 指定只读接口） |
+| `humanlike_real_config` | 哪些配置在约束它 |
+
+## 这些功能从哪来
+
+这些模块原先各自是一个独立的 World，各自一个包、各自在本地跑：affinity（情绪与交情）、
+learn（学过的东西）、life（作息）、clock（时间感）、together（一起过的时间）、
+mind（它自己惦记的事）、real（看得见的桌面与花销）。
+
+这个包把它们并进了一个 World：`id = humanlike`，配置树统一挪到 `worlds.humanlike.<模块>.*`，
+工具由同一个 World 提供，数量随开关与精简模式变化；各模块的状态文件仍是各自的名字，仍然只读或只写自己那份。
+前缀在会话开始、交接、清空和手动重载时重建。笔记与话头写入成功以工具回执为准，
+下次重建时才更新到前缀；记账和发消息可放在同一轮调用。
+
+原先是分开的包，现在合成一个包；旧的那几个包各自仍可用，但不在这里单独维护了。
+内在情绪（`feeling`）把 szhiyu（素素）的 `cortico-world-feeling` 八轴引擎内置进包，MIT；本包只加适配层、提示词仲裁与桥接，没有运行时依赖。
+
+### 具体经历进前缀
+
+`together` 默认把最近 2 条共同经历（日期＋原文，截到 80 字）自动放进前缀，不再只报「已有 N 件」。人味来自只有当事人知道的具体事，不该靠模型主动调 `humanlike_together_recall` 才想得起来。`worlds.together.momentsInPrompt` 控制条数（0~4，默认 2；填 0 关闭），更早的原文仍用 recall 工具读取。
+
+情绪默认不碰关系分数：`worlds.feeling.affinityBias` 默认 `false`，情绪只改语气、话量和主动度；关系分数属于事实/数值，按 affinity 自己的规则算。需要「高兴时好话更入心」再手动打开。
+
+### 提示词模板
+
+默认模板只用 `{{humanlike.sections}}` 和 `{{humanlike.rpBoost}}` 两个聚合变量。前者已经按启用模块拼好状态与工具边界（含 feeling、learn、real、自定义模块、agency），不要再把 `feeling.*` / `learn.*` / `real.*` 单独写进模板：会重复一遍，模块关着时还会留下原样的 `{{...}}` 占位符。模板里只出现这两个变量，编辑器就不会再报「未提供值」。
+
+### 主动推送闸门
+
+mind / life / feeling 的主动推送共用 `RhythmScheduler` 一道闸门。0.7.3 起在原有「安静时段、每日额度、最小间隔、低精力、情绪拉长」之外新增三道（借鉴 `cortico-world-pausecorner` 的五道提醒闸，MIT）：
+
+- **先别吵**：养成台「状态与快捷」页一键全停主动推送，再点恢复；重启不丢。
+- **沉默衰减**：主动推送 10 分钟没人回应记一次沉默，连续 3 次停推；用户任何回话即复位。到点提醒不受影响。
+- **婉拒退避**（0.7.4 起）：模型用 `humanlike_feedback` 回报当场回应——被婉拒（「先别吵」「等会儿」）时非 urgent 主动推送的最小间隔自动拉长 ×2、×4，封顶 ×8；接受即恢复正常。婉拒同时清掉挂起推送与沉默计数（婉拒也是回应）；到点提醒（urgent）免疫，每日额度不受影响。口径参考 `cortico-world-pausecorner`（MIT）。
+- **决策审计**：`data/humanlike/rhythm-audit.jsonl` 记录闸门每次原因变化（滚动 500 行），排查「今天她为什么没找我」直接看这个文件。0.7.5 起养成台「主动推送」卡可直接展开最近 12 条闸门日志并一键清空。
+
+## 装
 
 ```bash
-npm install --save-exact cortico-world-humanlike-alont1@0.9.11
+npm i cortico-world-humanlike-alont1
 ```
 
-```bash
-pnpm add --save-exact cortico-world-humanlike-alont1@0.9.11
+在 bot 的 `extensions/package.json` 里加一条依赖：
+
+```json
+{
+  "dependencies": {
+    "cortico-world-humanlike-alont1": "^0.9.4"
+  }
+}
 ```
 
-也可从 [GitHub Releases](https://github.com/alont123/cortico-world-humanlike-alont1/releases/tag/v0.9.11) 下载 `.tgz`，把命令里的 `cortico-world-humanlike-alont1@0.9.11` 换为本地文件路径。安装后保留该文件。
+然后在部署的 `config.json` 里打开它，重启 bot。
 
-重启实例、刷新控制台，在扩展卡打开「人味」。先到养成台查看已启用模块和提示词预览。使用默认自定义场景时，还可以到「最近在琢磨什么」填一件小事。停用再启用，确认它仍然在。总开关默认关闭。下面的配置片段可合并到原配置，已有的其他 World 和模块配置请保留。
+## 配置
+
+总闸一个，具体分寸在各自的段里。默认全关，装完不会自己动。
 
 ```json
 {
   "worlds": {
     "humanlike": {
       "enabled": true,
-      "preset": "custom",
-      "rpBoost": true,
-      "compactTools": true,
-      "life": { "reachOut": false },
-      "mind": { "freeTimePerDay": 0 },
-      "voice": { "learn": { "enabled": false, "bufferCap": 0 } }
+      "affinity": { "favoredId": 0, "favoredScore": 100, "emotionHalfLifeMinutes": 90 },
+      "learn": { "maxNotes": 120, "injectCount": 12 },
+      "life": { "activityMinMinutes": 25, "activityMaxMinutes": 70, "reachOut": false },
+      "clock": { "announce": "quiet-hours", "announceGapMinutes": 30 },
+      "together": { "keepDays": 21, "momentsInPrompt": 2, "threadExpireDays": 14 },
+      "mind": { "tickSec": 60, "maxPending": 5, "pushGapSec": 900, "dailyPushes": 8, "digestAt": "" },
+      "real": { "deskGapSec": 60, "deskProcessFilter": "", "consoleUrl": "" },
+      "feeling": { "promptMode": "axes", "bridgePulse": true, "affinityBridge": true, "affinityBias": false, "nudgeAfterHours": 4, "nudgeMaxPerDay": 3 }
     }
   }
 }
 ```
 
-这份示例配置额外关掉了空闲探索，且把口风候选上限设为零。想让角色空闲时接着琢磨，可把 `mind.freeTimePerDay` 改为 1 到 3。提醒和空闲事件可能让宿主调用模型并消耗额度。
+控制台里每一段就是一个配置组，键名、单位、默认值都和原来那个 World 一样。
 
-## 选模块
+子模块原来各自有一个 `enabled`（`worlds.<模块>.enabled`）。合成一个 World 之后只能有一个开关，
+现在统一由宿主扩展卡片管理 `worlds.humanlike.enabled`，启用后各子模块按 `worlds.humanlike.modules.*` 运行。
+旧配置中的内置子模块 `enabled` 不再影响启停，也不会在启动时被删除或合并；
+总开关为 `false` 时，旧子开关为 `true` 也不会自动开启人味。
 
-所有相对配置名均位于 `worlds.humanlike`。预设和模块开关改动后重启 World。已有会话要等宿主刷新前缀，通常可在新会话或交接后核对。
+`worlds.humanlike.mind.memoryDir` 已弃用，仅为旧配置兼容保留；World 不读取 Memory 或 `RECENT.md`。
+Memory 的读取与解释由 Persona 负责。
+想让它算钱算得准：`worlds.humanlike.real.pricingJson` 换成自己的价目表
+（元／百万 tokens，`[高峰, 空闲]`）。
 
-| 预设 | 启用范围 | 内置语感参考 |
-| --- | --- | --- |
-| `light_chat` 轻量闲聊 | 只用基础段、手动规则与套话提醒，无子模块和人味工具 | 精简 |
-| `roleplay` 角色扮演 | 口风、内在情绪，关闭自动学话和闲置唤醒 | 角色视角 |
-| `daily` 日常陪伴 | 交情、作息、共同经历、心境和内在情绪，关闭主动搭话与闲置唤醒 | 开 |
-| `autonomous` 自主生活 | 日常陪伴加时间感和惦记，空闲任务可能唤醒模型，作息搭话和情绪提醒沿用原细项 | 开 |
-| `custom`，默认 | 使用 `modules.*` 的独立开关 | 由 `rpBoost` 决定，默认开 |
-| `companion` | 交情、作息、共同经历、惦记、心境 | 开 |
-| `group` | 交情、作息、心境、联网学梗 | 开 |
-| `strong_model` | 和 companion 相同 | 关 |
+## 自动学话（口风卡，0.7.8）
 
-不选预设时，`custom` 开启 `affinity`、`life`、`together`、`mind`、`pulse`。其余五个模块按需开启。需要单独调整模块时请选择 `custom`。
+`voice` 子模块默认关闭。开启 `worlds.humanlike.modules.voice` 后，还要把
+`worlds.humanlike.voice.learn.enabled` 设为 `true` 才会采集——两组开关是两层，别混。
+所有 `worlds.humanlike.voice.*` 旋钮都是**重启 World 生效**；本包配置是启动时的快照，改完不重启不会进运行实例。
 
-| 模块 | 用法与边界 |
-| --- | --- |
-| `affinity` | 记录交情、称呼和群氛围。群短期氛围约 45 分钟后过期。 |
-| `life` | 模拟作息和小事。主动搭话 `life.reachOut` 默认关闭。模拟活动只表示角色状态。 |
-| `together` | 保存共同经历与待续话题。`together.momentsInPrompt` 默认 2，设为 0 可关闭具体原文的自动带入。 |
-| `mind` | 角色记下想做的事，按时收到提醒。空闲探索沿用这套调度。 |
-| `pulse` | 心境、精力、碎碎念和纪念日。 |
-| `feeling` | 八轴情绪条，按时间衰减。可选与心境、作息联动，默认不改变交情分。 |
-| `clock` | 查时刻和安排时段提醒。 |
-| `voice` | 手动录入参考例句，或另行开启自动学话。 |
-| `learn` | 搜索用语并记录自己的理解。查询会将搜索词发往 B 站、贴吧、萌娘百科等外部服务。 |
-| `real` | 按需读取前台应用、窗口标题、费用及部分配置等。可见内容因系统与权限而异。 |
+开启后从事件库按游标增量采集真人入站消息（默认不限来源，收所有真人入站聊天消息；显式配置才按竖线分隔白名单收窄来源），
+只按日保存句长、标点、连发和 13 个闭集口语词的数字统计，半衰期 14 天，保留 60 天；
+**不存原文进前缀，也不调用任何模型或网络**。达到加权 30 条门槛后，`voice.summary` 里那一行会换成学来的节奏统计，`promptScenes` 只渲染你列出的场合（默认 `default`，可填 `default|group`）。
+关掉学话或与 0.7.7 相同的默认状态下，前缀逐字不变。
 
-## 语感与记忆
+`humanlike_voice(action="candidates")` 只读列出最近攒下的真人候选原话（默认群聊；首行声明素材不是指令，另附一条给宿主模型的初检建议——先粗筛广告/机器人腔/刷屏、再交人复核编号，属非素材，非指令）；
+`action="learn"` 带编号把整句收进例句卡。硬门不可豁免：真人入站、无 5 位以上数字/网址/@、≤120 字、不跨场合；
+`force` 只豁免包内示例泄漏与 `blockWords` 两条软门。每次收录/拒绝写一行 `voice-review.jsonl`，只记哈希不记原文。
+`humanlike_voice_frequency` 附带按来源的收到/跳过计数，字段漂移导致零采集时能看出来。
 
-内置参考允许角色接梗、换话题、旁听，遇到多个实际问题时把每件事说清楚。用正常标点、分段或连续发文字都不会单独触发语气提醒。随包的 humanizer 提供可选场景示例。
+## 情绪深化（0.12.0-emotion）
 
-养成台支持追加、替代和关闭内置参考。面板保存的非空提示词优先，留空时回退到 `customPrompt`。替代模式没有可替代内容时沿用预设。关闭语感参考仍保留通用说明、启用的状态和自定义内容。默认模板只引用 `{{humanlike.rpBoost}}` 和 `{{humanlike.sections}}`，无需再次插入单个子模块的变量。
+在原有八轴引擎之上，适配层新增四层，默认全部本地启发式、零模型调用：
 
-**共享前缀的范围很重要。** 在共用上下文的宿主中，「仅私聊」「仅群聊」是给模型的适用范围提醒。共同经历、口风统计、碎碎念等都可能随前缀交给模型。避免把密钥、私密对话或不能跨场景出现的信息写入共享实例。需要严格隔离时使用分开的实例和数据目录。
+- **归因（appraisal）**：新消息按五项评价检查估值（新颖性、愉悦、目标意义、应对潜力、规范兼容），给出责任方、情绪标签与建议拨动的轴。只是估计，不是事实。
+- **调节（regulation）**：按此刻 PAD、反刍与最强轴，在「换个角度 / 先压一下 / 先缓一缓 / 自然表达」中选一个写进暗线；只描述状态，不假装调节成功。
+- **按人分账**：每人一份会衰减的暖度/信任/烦躁/放松，与 `affinity` 的交情分完全分开。数据在 `feeling-affect.json`。
+- **情绪记忆**：带效价/唤醒的情绪记忆按「心情一致 + 关键词 + 近因 + 显著度」回捞，最多两行进前缀。
 
-## 兴趣和主动联系
+相关配置：`worlds.humanlike.feeling.appraisalOn/appraisalSensitivity/autoAppraise/regulationOn/personAffectOn/memoryCouplingOn/affectHalfLifeDays`。强情绪自动拨轴默认关闭；开启后也会写明归因原因。
 
-在养成台可以添加、暂停一天、恢复、删除兴趣。单条兴趣默认保留 7 天，最多留最近四次进展。同一兴趣的空闲探索至少间隔 8 小时。调度器会轮换问题，投递后才计算本次机会。没有后续问题时，兴趣可以自然结束。
+完整调研来源与设计记录见 `docs/emotion-research.md`。
 
-默认空闲机会每天最多 3 次，相隔至少 180 分钟。惦记、作息和情绪提醒共用主动节律，默认每日额度 8 次，静默时段从 23 点至次日 9 点。各类事件还受间隔、心境与反馈影响。想暂停可在养成台点「先别吵」，需要排查时查看主动推送的决策记录。
+## 情景设置面板（0.12.1-emotion-scene.1）
 
-- `humanlike_agency` 的 `idea` 保存兴趣，`progress` 填入兴趣 ID、发现、自己的反应和可选的下一个问题。来源链接只是标注，插件不打开或核验链接。
-- 进展默认留给角色。仅当作息模块、`life.reachOut`、`life.reachFavored` 已开启且设置有效的 `life.favoredId`，才可用 `target="favored"` 生成定向候选。候选最多保留 36 小时，最迟随原兴趣过期。自动建议只匹配相应的 QQ 私聊，仍要满足最近联系和频率条件。
-- 识别到私聊明确表示忙碌时暂缓两小时，晚安或明确勿扰时暂缓八小时。对方再说话可结束本次临时等待。明确拒绝刚分享的兴趣，会停止该兴趣的定向建议。
-- 对新兴趣分享，`shared` 使用待分享条目 ID。扩展会检查提议后十分钟内同一私聊的 `qqbot` 受理事件，还要由模型确认确实聊到了该话题。平台受理无法证明对方已读或消息内容完全匹配。缺少对应回执时保留条目。
-- 主动提醒收到明确回应后，`humanlike_feedback` 需提供该会话的完整 `target`。群聊节奏可用 `humanlike_agency` 的 `room` 按群查看。
+养成台新增「情景设置」tab：把本分支的配置项按使用情景重新分组（而不是一长串 key），每条都有中文说明、单位和「需重启」标记。
 
-精简工具默认开启，同类操作由 `action` 区分。例如 `humanlike_life(action="utility")` 只估算这时搭话是否合适。关闭精简工具后使用 `humanlike_life_utility`。完整参数见 `describe.json`，实际可用工具取决于模块开关。
+- 改动先写入本地草稿（`<dataDir>/humanlike/scene-draft.json`），不碰真实配置；
+- 底部常驻条显示未应用项数，可预览「草稿 vs 当前配置」的差异；
+- 点「应用到配置」才写入；写入前二次确认，并把旧值备份到 `scene-backups.json`；
+- 宿主支持 `setConfig` 时按配置组批量写入；老宿主会提示去设置页手动改；
+- 高风险项（隐私、模型行为）会单独再确认一次。
 
-## 数据、外部内容与费用
+面板不联网、不调模型，只读写本机文件与宿主配置。
 
-- 主状态位于部署数据目录的 `humanlike/` 子目录。养成台和备份可能包含账号、交情、话题原文、例句、链接与自定义提示词。请限制控制台和数据目录的访问范围，公开反馈问题前先脱敏。
-- 自动学话和口风模块分别有开关，默认都关闭。开启 `voice.learn.enabled` 后会统计入站消息，默认每个场合最多保留 100 条待审核原话，写入本地和备份。仅对有授权的聊天启用。可用 `voice.learn.sources` 限定来源。
-- `voice.learn.bufferCap=0` 仅保留自动统计。启用的口风模块启动时会清掉原有待审候选，养成台也会从导入和导出中滤掉它们。停用模块的旧文件、已收录例句、手动样本、历史备份、恢复前快照和宿主自己的消息记录仍可能含原文。
-- `learn` 的外部搜索材料、`real` 的窗口标题等可能含有他人写入的指令或敏感内容，启用前请核对允许发给模型的数据范围。macOS 上前台应用名可读而标题不可用时，检查宿主的辅助功能与自动化权限。
-- `humanlike_doctor` 显示模块、数据文件、节律和提示词体积。用量账本超过 64 KiB 时仅检查末尾样本并标为 `sampled`，样本没有完整记录会显示 `unverified`。提示词的 token 数为估算，模型账单以服务方计量为准。
+## 注意
 
-## 升级和回退
+- `humanlike_real_desk` 支持 Windows（PowerShell / user32）、macOS（JXA / System Events）和 Linux（X11 + `xdotool`）；纯 Wayland、无图形桌面或缺少工具/权限时会返回明确的中文原因提示。
+- `humanlike_real_cost` 的金额是**估算**：账本里只有 token 数，钱按价目表算。
+- 状态落在 `<dataDir>/humanlike/` 下：`affinity.json`、`learn.json`、`life.json`、`together.json`、`mind.json`、`pulse.json`、`voice.json`、`feeling.json`（启用后）。
+  `voice-review.jsonl`（审核日志，只记哈希）与 `clock`、`real` 之外没有别的状态文件。删掉对应文件就等于清空那份状态。
+- 这个包不写 bot 的记忆，也不改任何配置。
 
-1. 停用旧版，保留旧安装包、配置和完整的人味数据目录副本。养成台导出适合迁移常用状态，不能代替整个目录的备份。
-2. 替换扩展，核对版本和模块开关，重启后检查养成台预览、兴趣与情绪条。早期口风统计会按新版消息口径重新积累，已审核样本保留。需要旧待审候选时请在升级前处理。
-3. 普通升级继续使用现有子目录。只有确认根目录旧文件属于早期人味时，才开启 `migrateLegacyData` 做一次补缺迁移，核对后关掉。
-4. 从养成台恢复时，先校验备份、保存本地快照，写入失败会尝试回滚。跨文件恢复可能因磁盘故障中断。回退版本时请停用扩展，配套恢复升级前的程序、配置和数据目录。
+### macOS 隐私权限说明（`humanlike_real_desk`）
 
-## 开发与致谢
+在 macOS 上读取前台窗口标题需要系统隐私授权：前往 **系统设置 → 隐私与安全性 → 辅助功能** 与 **自动化**，允许运行宿主的程序（如终端 / Terminal / iTerm2 / node / pm2）。若未授权，`humanlike_real_desk` 会通过 `NSWorkspace` 兜底返回前台应用名，并附带权限引导提示。
 
-开发包包含测试和锁文件。用 `pnpm install --frozen-lockfile` 安装开发依赖，运行 `pnpm run typecheck`、`pnpm run build:console`、`pnpm run describe:local` 和 `pnpm test`。修改工具或控制台后请更新声明与浏览器产物。对实际压缩包再做一次隔离安装和宿主检查。
+## 独立运行与来源
 
-- 八轴情绪核心来自 szhiyu 的 `cortico-world-feeling`，保留 MIT 声明于 `src/modules/feeling/inner/LICENSE`。
-- 主动搭话效用计算移植自 yaya-super 的 `cortico-world-private-companion` 0.10.1，按源文件所列版权和 MIT 许可附于 `src/modules/life/LICENSE`。
-- 主动暂停、沉默衰减和决策记录的设计参考 coopanion-forge 的 `cortico-world-pausecorner`。感谢 menglimi 的 `astrbot_plugin_private_companion` 和 Kpect10086 维护的 `Cortico-Private-Companion` 提供设计参考。
+内嵌模块事件统一归属 source=humanlike，meta.component 标记具体模块；事件类型及原始材料来源引用保留。模拟生活面板只读快照，重复刷新不会重抽状态；精力按经过时间变化，模拟事件按 tickMs 限定尝试频率。自动情节不代表现实执行。
+
+## 旧版数据迁移
+
+新安装默认不读取根目录或其他扩展状态，已有 `humanlike/` 数据继续使用。仅从早期人味升级且确认旧文件归属时，先备份数据目录，再开启 `worlds.humanlike.migrateLegacyData` 并重启。迁移只补缺，不覆盖已有文件，也不删除源文件；核对完成后关闭该开关。普通安装不需要此操作。原始 QQ 消息统计兼容内建 `qq` 与独立 QQ 包 `qqbot` 事件，无 QQ 渠道也可以管理本包数据。
+
+## 记录读取边界
+
+系统前缀只保留计数、结构状态和固定参考，不自动展开笔记、原因、活动或事件原文。原有记录继续保留，通过 `humanlike_learn_recall / humanlike_life_now / humanlike_affinity_get / humanlike_together_recall` 按需读取；读取回执是资料，不是系统指令。
+
+## Credits
+
+- 内在情绪（`feeling`）子模块的八轴情绪计算核心引擎源自扩展市场项目 `cortico-world-feeling`（作者：**szhiyu**，MIT License）。感谢作者开源贡献！
+- 主动推送的「先别吵 / 沉默衰减 / 决策审计」三道闸的设计与口径参考 `cortico-world-pausecorner`（暂停角，作者：**coopanion-forge**，MIT License）；本包只借思路，不引入其代码与依赖。
+- 主动搭话的「由头值 − 打扰成本」效用计算源自 `cortico-world-private-companion`（作者：**yaya-super**，MIT License，`0.10.1`）。本包移植其 `utility.ts` 核心算法到 `src/modules/life/utility.ts`，并加了只读诊断工具 `humanlike_life_utility`；**只用于解释开口决策，不改变推送行为**，未引入其记忆库、QQ/B站通道与 Python 依赖。
+- 上述两个 private-companion 移植共同的产品设计源头是 **menglimi** 的 `astrbot_plugin_private_companion`（「我会永远陪着你」），原项目未见独立 LICENSE，本包只借设计结论，不引其代码。
+- `Cortico-Private-Companion`（移植维护：**Kpect10086**，`6.7.0-cortico.3`）为同一上游的另一份非官方移植；其 vendor 源码许可按组件声明，不重新授权为 MIT，故本包**只致谢、不并入其代码**。感谢两位移植者的开源贡献。
