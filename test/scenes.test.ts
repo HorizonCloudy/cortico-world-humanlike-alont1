@@ -25,7 +25,7 @@ import {
   type HumanlikePreset,
   type Footprint,
 } from '../src/scenes.ts'
-import client from '../src/console/client.ts'
+import client from './packaged-client.ts'
 import { changes } from '../src/console/scenes.ts'
 
 function create(t: TestContext, preset: HumanlikePreset = 'custom', risky = false) {
@@ -288,20 +288,67 @@ test('四个模板按按钮名填入标题和对应范围，点击模板不会�
   const title = root.querySelector<HTMLInputElement>('.hl-grid input')!
   const scope = root.querySelector<HTMLSelectElement>('.hl-grid select')!
   const content = root.querySelector<HTMLTextAreaElement>('textarea[placeholder*="模块"]')!
-  for (const [name, scene, pattern] of [
-    ['水群短脆防刷屏', 'group', /群里/],
-    ['温柔陪伴口吻', 'private', /陪伴|安静/],
-    ['傲娇护短崽', 'all', /嘴硬心软/],
-    ['少点鱼八股', 'all', /套话|复述|排比/],
-  ] as const) {
+  // 期望值独立于产品的模板表。增加或删除按钮时，需要一起审查其含义与适用范围。
+  const templates = [
+    ['水群短脆防刷屏', 'group', '仅群聊提醒', /群里.*挑.*换了话题/],
+    ['温柔陪伴口吻', 'private', '仅私聊提醒', /累了.*安静.*不查岗/],
+    ['傲娇护短崽', 'all', '全部场景', /嘴硬心软.*小别扭/],
+    ['少点鱼八股', 'all', '全部场景', /复述.*排比.*总结/],
+  ] as const
+  const row = [...root.querySelectorAll('.hl-row')].find((el) => el.textContent.includes('一键填入模板'))!
+  const labels = [...row.querySelectorAll('button')].map((b) => b.textContent)
+  assert.deepEqual(labels.sort(), templates.map(([name]) => name).sort())
+  for (const [name, scene, visibleScope, pattern] of templates) {
     button(name).click()
     assert.equal(title.value, name)
-    assert.equal(scope.value, scene)
-    assert.match(content.value, pattern)
+    assert.equal(scope.value, scene, name)
+    assert.equal(scope.selectedOptions[0].text, visibleScope, name)
+    assert.match(content.value, pattern, name)
     assert.ok(root.querySelector('.hl-toast')!.textContent.includes(name))
   }
   assert.doesNotMatch(content.value, /水坑|袜子/)
   assert.deepEqual(readdirSync(dir), [])
+})
+
+test('套用模板保存后重开，标题、原文和生效范围与表单一致', async (t) => {
+  const { invoke, cfg, dir } = create(t, 'light_chat')
+  const { root, button, tick, ac } = await mountStudio(t, invoke)
+  button('自定义提示词 & 模块').click()
+  const expected = []
+  for (const title of ['少点鱼八股', '水群短脆防刷屏', '温柔陪伴口吻', '傲娇护短崽']) {
+    button(title).click()
+    const scope = root.querySelector<HTMLSelectElement>('.hl-grid select')!.value
+    const content = root.querySelector<HTMLTextAreaElement>('textarea[placeholder*="模块"]')!.value
+    expected.push({ title, scope, content })
+    button('+ 新增自定义模块').click()
+    await tick()
+  }
+  ac.abort()
+  const reopened = new HumanlikeWorld({ cfg, dataDir: dir, timezone: 'Asia/Shanghai' })
+  const read = reopened.webUi().invoke!
+  const { custom } = (await read('studio', 'overview', [])) as { custom: CustomStoreData }
+  assert.deepEqual(custom.modules.map(({ title, scope, content }) => ({ title, scope, content })), expected)
+  assert.ok(custom.modules.every((m) => m.enabled))
+  const { text } = (await read('studio', 'previewPrompt', [])) as { text: string }
+  // 轻量闲聊保留共享前缀，靠标题标明范围。单场景预览才按范围裁剪。
+  const shared = (await reopened.envPromptVars())['humanlike.sections']
+  for (const { title, content, scope } of expected) {
+    const tag = scope === 'group' ? '（仅群聊生效）' : scope === 'private' ? '（仅私聊生效）' : ''
+    const section = '## ' + title + tag + '\n' + content
+    assert.ok(text.includes(section) && shared.includes(section), title)
+  }
+  await reopened.stop()
+  const preview = new HumanlikeWorld({
+    cfg: { ...cfg, preset: 'custom', modules: active([]) }, dataDir: dir, timezone: 'Asia/Shanghai',
+  })
+  for (const [scope, senderKey] of [['private', 'qq:c2c:9000000001'], ['group', 'qq:group:9000000002']]) {
+    await preview.onEvent({ origin: 'external', source: 'qqbot', type: 'qq.message', senderKey, text: '早安' } as never)
+    const prompt = (await preview.envPromptVars())['humanlike.sections']
+    for (const mod of expected) {
+      assert.equal(prompt.includes(mod.content), mod.scope === 'all' || mod.scope === scope, scope + ' ' + mod.title)
+    }
+  }
+  await preview.stop()
 })
 
 test('旧模块套模板可取消，保存修改沿用原编号和停用状态', async (t) => {

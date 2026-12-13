@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { JSDOM } from 'jsdom'
-import client from '../src/console/client.ts'
+import client from './packaged-client.ts'
 import { renderInsightsCards } from '../src/console/insights-card.ts'
 
 function browser(t: TestContext) {

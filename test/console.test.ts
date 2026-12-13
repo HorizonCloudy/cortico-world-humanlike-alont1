@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict'
-import { dirname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
 
 import { JSDOM } from 'jsdom'
-
-const packageDir = join(dirname(fileURLToPath(import.meta.url)), '..')
+import client from './packaged-client.ts'
 
 test('控制台 bundle 能挂载 feeling 卡片', async () => {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })
@@ -17,9 +14,10 @@ test('控制台 bundle 能挂载 feeling 卡片', async () => {
   globals.Node = window.Node
   globals.Blob = window.Blob
   window.HTMLElement.prototype.scrollIntoView = () => {}
+  window.scrollTo = () => {}
   window.confirm = () => true
 
-  const mk = (tag: string, cls?: string, text?: string): HTMLElement => {
+  const mk = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string) => {
     const node = window.document.createElement(tag)
     if (cls) node.className = cls
     if (text !== undefined) node.textContent = text
@@ -90,23 +88,20 @@ test('控制台 bundle 能挂载 feeling 卡片', async () => {
     language: 'zh',
     root,
     signal: new AbortController().signal,
-    own: (value: unknown) => value,
-    async invoke(method: string) {
-      return method === 'overview' ? overview : { message: 'ok' }
+    own: <T>(value: T) => value,
+    async invoke<T>(method: string): Promise<T> {
+      return (method === 'overview' ? overview : { message: 'ok' }) as T
     },
     ui: {
       sheet: () => sheet,
       rowbar: () => mk('div'),
       pill: (text: string) => mk('span', '', text),
       placeholder: (text: string) => mk('div', '', text),
-      msgline: (text: string) => mk('div', '', text),
+      msgline: (text = '') => mk('div', '', text),
     },
   }
 
-  const mod = await import(pathToFileURL(join(packageDir, 'dist/console.js')).href) as {
-    default: { panels: { studio: { mount: (context: unknown) => void } } }
-  }
-  mod.default.panels.studio.mount(ctx)
+  client.panels.studio.mount(ctx)
   await new Promise((resolve) => setTimeout(resolve, 300))
 
   const text = root.textContent ?? ''

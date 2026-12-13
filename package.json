@@ -58,7 +58,8 @@
     "build:console": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify",
     "describe:local": "tsx scripts/describe.ts",
     "check:prefix": "tsx scripts/check-prefix-health.ts",
-    "prepack": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify && tsx scripts/describe.ts"
+    "check:ui": "node scripts/check-ui.mjs",
+    "prepack": "npm run build:console && npm run describe:local && npm run check:ui"
   },
   "devDependencies": {
     "@types/jsdom": "^30.0.0",

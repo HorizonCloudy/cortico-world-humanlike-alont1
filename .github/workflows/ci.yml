@@ -20,9 +20,9 @@ jobs:
       - run: npm install
       - run: npm run typecheck
       - run: npm test
-      - name: Verify describe.json
+      - name: Test the packaged UI and verify tracked build output
         run: |
-          if [ -f scripts/describe.ts ]; then
-            npm run describe:local
-            git diff --exit-code describe.json
-          fi
+          out=$(mktemp -d)
+          npm pack --pack-destination "$out"
+          git diff --exit-code -- dist/console.js describe.json
+          npm run check:ui -- "$out"/*.tgz
