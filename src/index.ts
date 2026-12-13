@@ -7,6 +7,8 @@ export {
   type HumanlikeConfigSection,
 } from './config.ts'
 export { HumanlikeWorld, type HumanlikeWorldOptions } from './world.ts'
+export { CorpusWorld, CORPUS_TOOL_DECL, type CorpusWorldOptions } from './modules/corpus/world.ts'
+export { CORPUS_CONFIG_GROUP, CORPUS_DEFAULTS, type CorpusConfigSection } from './modules/corpus/config.ts'
 export { FeelingModule, feelingToolDecls } from './modules/feeling/world.ts'
 export {
   FEELING_MODULE_DEFAULTS,

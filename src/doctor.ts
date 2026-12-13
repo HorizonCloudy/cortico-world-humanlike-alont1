@@ -4,64 +4,30 @@
  * 独立于 HumanlikeWorld 生命周期，只读不写任何状态。
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { open } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 import type { World, WorldHost } from 'cortico/core/types.ts'
 
 import type { AgencyEngine } from './agency.ts'
 import type { HumanlikeModuleName } from './config.ts'
 import type { CrossWorldAggregator } from './cross-world.ts'
+import type { CustomStore } from './custom-store.ts'
 import type { RhythmScheduler } from './rhythm.ts'
 import { readConsent } from './safety/consent-ledger.ts'
 
-import type { PromptReport } from './prompt.ts'
+const APPROX_BYTES_PER_TOKEN = 2.2
 
 export interface DoctorContext {
   dataDir: string
   moduleDataDir: string
+  envPromptFile: string
   host: WorldHost | null
   modules: ReadonlyArray<{ id: HumanlikeModuleName; world: World }>
+  custom: CustomStore
   rhythm: RhythmScheduler
   agency: AgencyEngine
   crossWorld: CrossWorldAggregator
-  promptReport: () => Promise<PromptReport>
-}
-
-const USAGE_WINDOW = 64 * 1024
-
-/** 固定打开时的大小，只读账本末尾。先定位完整行再解码，避免截断多字节字符。 */
-async function usageHealth(file: string) {
-  const report = { sampled: false, bytesRead: 0, skippedFirstLine: false, checkedLines: 0 }
-  try {
-    const handle = await open(file, 'r')
-    try {
-      const { size } = await handle.stat()
-      report.sampled = size > USAGE_WINDOW
-      const length = Math.min(size, USAGE_WINDOW)
-      const buf = Buffer.alloc(length)
-      while (report.bytesRead < length) {
-        const offset = report.bytesRead
-        const { bytesRead } = await handle.read(buf, offset, length - offset, size - length + offset)
-        if (!bytesRead) return { ...report, status: 'unverified', reason: 'file-changed' }
-        report.bytesRead += bytesRead
-      }
-      // 不能判断窗口外前一字节是否为换行。保守跳过首个换行及之前的片段。
-      const lf = report.sampled ? buf.indexOf(0x0a) : -1
-      report.skippedFirstLine = report.sampled && lf !== 0
-      const start = report.sampled && lf < 0 ? length : lf + 1
-      for (const line of buf.toString('utf8', start).split(/\r?\n/)) {
-        if (!line) continue
-        JSON.parse(line)
-        report.checkedLines++
-      }
-      if (report.sampled && !report.checkedLines) {
-        return { ...report, status: 'unverified', reason: 'no-complete-line' }
-      }
-      return { ...report, status: 'healthy' }
-    } finally { await handle.close() }
-  } catch {
-    return { ...report, status: 'invalid' }
-  }
+  envPromptVars: () => Promise<Record<string, string>>
+  renderModuleSection: (id: HumanlikeModuleName, vars: Record<string, string>) => string
 }
 
 export async function buildDoctorSnapshot(ctx: DoctorContext): Promise<Record<string, unknown>> {
@@ -76,6 +42,8 @@ export async function buildDoctorSnapshot(ctx: DoctorContext): Promise<Record<st
     { owner: 'feeling', file: join(ctx.moduleDataDir, 'feeling.json') },
     { owner: 'learn', file: join(ctx.moduleDataDir, 'learn.json') },
     { owner: 'voice', file: join(ctx.moduleDataDir, 'voice.json') },
+    { owner: 'corpus', file: join(ctx.moduleDataDir, 'corpus', 'meta.json') },
+    { owner: 'corpus', file: join(ctx.moduleDataDir, 'corpus', 'docs.jsonl') },
     { owner: 'custom', file: join(ctx.moduleDataDir, 'custom.json') },
     { owner: 'rhythm', file: join(ctx.moduleDataDir, 'rhythm.json') },
     { owner: 'agency', file: join(ctx.moduleDataDir, 'agency.json') },
@@ -84,19 +52,36 @@ export async function buildDoctorSnapshot(ctx: DoctorContext): Promise<Record<st
   let entries: string[] = []
   try { entries = readdirSync(ctx.moduleDataDir) } catch { /* first run may not have created the directory */ }
   const corruptBackups = entries.filter((entry) => entry.includes('.corrupt-'))
-  const fileHealth = await Promise.all(fileSpecs.map(async ({ owner, file }) => {
-    const info = { owner, file: basename(file) }
-    if (!existsSync(file)) return { ...info, status: 'missing' }
-    if (file.endsWith('.jsonl')) return { ...info, ...await usageHealth(file) }
+  const fileHealth = fileSpecs.map(({ owner, file }) => {
+    if (!existsSync(file)) return { owner, file: file.split(/[\\/]/).pop(), status: 'missing' }
     try {
-      JSON.parse(readFileSync(file, 'utf8'))
-      return { ...info, status: 'healthy' }
+      const raw = readFileSync(file, 'utf8')
+      if (file.endsWith('.jsonl')) {
+        for (const line of raw.split(/\r?\n/).filter(Boolean)) JSON.parse(line)
+      } else JSON.parse(raw)
+      return { owner, file: file.split(/[\\/]/).pop(), status: 'healthy' }
     } catch {
-      return { ...info, status: 'invalid' }
+      return { owner, file: file.split(/[\\/]/).pop(), status: 'invalid' }
     }
-  }))
+  })
 
-  const { bytes, approxTokens, segments } = await ctx.promptReport()
+  const prefixVars = await ctx.envPromptVars()
+  const segments: Array<{ name: string; bytes: number; approxTokens: number }> = []
+  const addSegment = (name: string, text: string) => {
+    const bytes = Buffer.byteLength(text, 'utf8')
+    if (bytes) segments.push({ name, bytes, approxTokens: Math.round(bytes / APPROX_BYTES_PER_TOKEN) })
+  }
+  addSegment('rpBoost', prefixVars['humanlike.rpBoost'] ?? '')
+  for (const mod of ctx.modules) {
+    const values = await mod.world.envPromptVars()
+    addSegment(mod.id, ctx.renderModuleSection(mod.id, values ?? {}))
+  }
+  addSegment('customModules', ctx.custom.renderEnabledModules().join('\n\n'))
+  // 总量按最终模板渲染计算：segments 只做模块细分，不再与聚合段 humanlike.sections 重复累加。
+  let doctorTpl = readFileSync(ctx.envPromptFile, 'utf8')
+  for (const [k, v] of Object.entries(prefixVars)) doctorTpl = doctorTpl.replaceAll(`{{${k}}}`, v)
+  const totalBytes = Buffer.byteLength(doctorTpl.trim(), 'utf8')
+
   const trace = await ctx.crossWorld.today(ctx.host)
   return {
     modules: enabled,
@@ -104,7 +89,7 @@ export async function buildDoctorSnapshot(ctx: DoctorContext): Promise<Record<st
     corruptBackups,
     consentLedger: readConsent(ctx.moduleDataDir, 10),
     rhythm: ctx.rhythm.status(),
-    agency: ctx.agency.modelStatus(),
+    agency: ctx.agency.snapshot(),
     crossWorld: {
       available: trace.available,
       day: trace.day,
@@ -114,8 +99,8 @@ export async function buildDoctorSnapshot(ctx: DoctorContext): Promise<Record<st
     },
     prefix: {
       segments,
-      bytes,
-      approxTokens,
+      bytes: totalBytes,
+      approxTokens: Math.round(totalBytes / APPROX_BYTES_PER_TOKEN),
     },
   }
 }
