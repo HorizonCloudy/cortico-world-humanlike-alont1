@@ -1,0 +1,5 @@
+        # Insert inside the HTTPS site's fallback handle, before its reverse_proxy.
+        request_body /humanlike-books/* {
+            max_size 512KB
+        }
+        reverse_proxy /humanlike-books/* 127.0.0.1:18479

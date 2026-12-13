@@ -1,0 +1,58 @@
+[Unit]
+Description=Isolated humanlike World service
+Requires=humanlike-world.socket
+After=humanlike-world.socket
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=humanlike-world
+StateDirectory=humanlike-world
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/humanlike-world
+UMask=0077
+Environment=PORT=18479 BOOK_DB=/var/lib/humanlike-world/books.sqlite
+EnvironmentFile=-/etc/humanlike-world.env
+ExecStart=/usr/local/bin/node --max-old-space-size=44 /opt/humanlike-world/server.mjs
+Restart=on-failure
+RestartSec=3
+
+# The socket unit owns the loopback listener. New connections are Hub-only.
+RestrictAddressFamilies=AF_INET
+SocketBindDeny=any
+IPAddressDeny=any
+IPAddressAllow=8.148.13.225
+PrivateDevices=yes
+PrivateIPC=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@mount @privileged @resources @keyring @debug
+SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectHome=yes
+ProtectSystem=strict
+TemporaryFileSystem=/etc:ro /opt:ro /usr/local:ro /var:ro /run:ro
+InaccessiblePaths=-/caddy -/srv -/mnt -/media -/snap -/boot
+BindReadOnlyPaths=/usr/local/bin/node /opt/humanlike-world
+
+MemoryHigh=96M
+MemoryMax=128M
+MemorySwapMax=0
+CPUQuota=30%
+TasksMax=32
+LimitNOFILE=256
+LimitCORE=0

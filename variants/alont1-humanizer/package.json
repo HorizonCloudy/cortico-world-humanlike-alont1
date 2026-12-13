@@ -1,0 +1,59 @@
+{
+  "name": "cortico-world-humanlike-alont1",
+  "version": "0.14.0-humanizer.1",
+  "type": "module",
+  "description": "全平台模块化人味 World（按模型自动优化分支）：观察每个模型输出的 AI 腔指纹，按家族累积人味档案并生成一行校准提示；纯本地统计，不调模型；支持 QQ/Discord/Telegram/微信/飞书/Console",
+  "license": "MIT",
+  "author": "ALonT1",
+  "keywords": [
+    "cortico-world",
+    "cortico"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.ts",
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "describe": "describe.json",
+    "webUiClient": "dist/console.js",
+    "tags": [
+      "im",
+      "qq",
+      "internet",
+      "companion",
+      "memory",
+      "internal-state",
+      "sensitive-data",
+      "high-cost"
+    ]
+  },
+  "files": [
+    "src",
+    "dist",
+    "skills",
+    "describe.json",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "pretest": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify",
+    "test": "tsx --test test/*.test.ts",
+    "build:console": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify",
+    "describe:local": "tsx scripts/describe.ts",
+    "check:prefix": "tsx scripts/check-prefix-health.ts",
+    "prepack": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify && tsx scripts/describe.ts"
+  },
+  "devDependencies": {
+    "@types/jsdom": "^30.0.0",
+    "@types/node": "^22.10.0",
+    "cortico": "^0.2.16",
+    "esbuild": "^0.28.2",
+    "jsdom": "^31.0.1",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

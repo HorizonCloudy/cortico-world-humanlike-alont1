@@ -1,0 +1,59 @@
+{
+  "name": "cortico-world-humanlike-alont1",
+  "version": "0.12.0-emotion.1",
+  "type": "module",
+  "description": "全平台模块化人味 World（情绪深化分支）：八轴情绪之上加 appraisal 归因、Gross 调节、按人分账与情绪记忆检索，默认本地零模型调用；支持 QQ/Discord/Telegram/微信/飞书/Console",
+  "license": "MIT",
+  "author": "ALonT1",
+  "keywords": [
+    "cortico-world",
+    "cortico"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.ts",
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "describe": "describe.json",
+    "webUiClient": "dist/console.js",
+    "tags": [
+      "im",
+      "qq",
+      "internet",
+      "companion",
+      "memory",
+      "internal-state",
+      "sensitive-data",
+      "high-cost"
+    ]
+  },
+  "files": [
+    "src",
+    "dist",
+    "skills",
+    "describe.json",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "pretest": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify",
+    "test": "tsx --test test/*.test.ts",
+    "build:console": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify",
+    "describe:local": "tsx scripts/describe.ts",
+    "check:prefix": "tsx scripts/check-prefix-health.ts",
+    "prepack": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify && tsx scripts/describe.ts"
+  },
+  "devDependencies": {
+    "@types/jsdom": "^30.0.0",
+    "@types/node": "^22.10.0",
+    "cortico": "^0.2.16",
+    "esbuild": "^0.28.2",
+    "jsdom": "^31.0.1",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
