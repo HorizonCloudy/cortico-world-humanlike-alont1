@@ -14,6 +14,8 @@ import { FeelingWorld, feelingToolSpecs } from './inner/world.ts'
 import { writeJsonAtomic } from '../../store-util.ts'
 import { assertFeelingConfig, innerConfigOf, type FeelingModuleConfig } from './config.ts'
 import { FeelingLinkLog, type FeelingLinkEntry } from './links.ts'
+import { AffectBook, appraise, regulate, type Appraisal, type Regulation } from './affect.ts'
+import { stripChatNoise } from '../voice/learn.ts'
 
 const TOOL_NAMES: Readonly<Record<string, string>> = {
   feeling_now: 'humanlike_feeling_now',
@@ -123,6 +125,8 @@ export interface FeelingModuleOptions {
   cfg: FeelingModuleConfig
   dataDir: string
   pulse?: FeelingPulseBridge
+  /** 账号 → 称呼；由父 World 从 affinity 取，取不到就显示账号。 */
+  personName?: (id: string) => string
 }
 
 export interface FeelingBridgeStatus {
@@ -145,8 +149,18 @@ export class FeelingModule implements World {
   private readonly cfg: FeelingModuleConfig
   private readonly dataDir: string
   private readonly file: string
+  private readonly affectFile: string
+  private readonly personName?: (id: string) => string
   private readonly pulse?: FeelingPulseBridge
   private readonly links: FeelingLinkLog
+  private affect: AffectBook
+  private syncTimer: ReturnType<typeof setTimeout> | null = null
+  private syncTail: Promise<void> = Promise.resolve()
+  private lastInboundText = ''
+  private lastAppraisal: Appraisal | null = null
+  private lastRegulation: Regulation | null = null
+  private lastRegulationKey = ''
+  private lastAutoAppraiseAt = 0
   private lastTone = ''
   private lastLifeToneOut: string | null = null
   private lastLifeToneSourceWord = ''
@@ -160,9 +174,12 @@ export class FeelingModule implements World {
     this.cfg = options.cfg
     this.dataDir = options.dataDir
     this.file = join(options.dataDir, 'feeling.json')
+    this.affectFile = join(options.dataDir, 'feeling-affect.json')
+    this.personName = options.personName
     this.pulse = options.pulse
     assertFeelingConfig(options.cfg)
     this.links = new FeelingLinkLog(join(options.dataDir, 'feeling-links.json'))
+    this.affect = new AffectBook(this.affectFile, { halfLifeDays: options.cfg.affectHalfLifeDays })
     this.inner = this.createInner()
   }
 
@@ -196,10 +213,49 @@ export class FeelingModule implements World {
     const bars = snap
       ? this.barsOf(snap)
       : stripPercent(String(this.inner.envPromptVars()['feeling.bars'] ?? ''))
+
+    const pad = snap?.pad ?? { valence: 0, arousal: 0, dominance: 0 }
+    const top = snap?.axes?.length ? [...snap.axes].sort((a, b) => b.dev - a.dev)[0] : null
+    let regulationLine = ''
+    if (this.cfg.regulationOn) {
+      const regulation = regulate({
+        pad,
+        rumination: !!snap?.rum?.on,
+        top: top ? { key: top.k, label: top.n, dev: top.dev } : null,
+      })
+      this.lastRegulation = regulation
+      if (regulation.strategy !== 'none') {
+        regulationLine = regulation.promptLine
+        const key = `${regulation.strategy}:${Math.round(regulation.intensity * 10)}`
+        if (key !== this.lastRegulationKey) {
+          this.lastRegulationKey = key
+          this.affect.logRegulation(regulation)
+          this.affect.save()
+        }
+      }
+    }
+
+    const personId = this.affect.lastPersonId()
+    const personLine = this.cfg.personAffectOn && personId
+      ? this.affect.renderPerson(personId, this.personName?.(personId) || personId)
+      : ''
+    const recallLine = this.cfg.memoryCouplingOn
+      ? this.affect.renderRecall(this.affect.recall({
+          valence: pad.valence,
+          arousal: pad.arousal,
+          ...(personId ? { personId } : {}),
+          query: this.lastInboundText,
+          k: 2,
+        }))
+      : ''
+
     return {
       'feeling.tone': snap?.tone ? `${snap.tone.word}${snap.tone.hint ? `：${snap.tone.hint}` : ''}` : '',
       'feeling.bars': bars,
       'feeling.mix': snap?.mix ?? '',
+      'feeling.regulation': regulationLine,
+      'feeling.person': personLine,
+      'feeling.recall': recallLine,
     }
   }
 
@@ -211,6 +267,15 @@ export class FeelingModule implements World {
   async start(host: WorldHost): Promise<void> {
     this.host = host
     await this.inner.start(host)
+    if (!this.affect.cursor()) {
+      try {
+        const latest = await Promise.resolve(host.store.latestCursor())
+        if (Number.isSafeInteger(latest) && latest > 0) {
+          this.affect.setCursor(latest)
+          this.affect.save()
+        }
+      } catch { /* 事件库暂不可用就从 0 起 */ }
+    }
     if (!this.refreshTimer) {
       this.refreshTimer = setInterval(() => {
         void this.refreshBridge().catch(() => undefined)
@@ -219,14 +284,86 @@ export class FeelingModule implements World {
     }
   }
 
+  /** 每轮结束顺手看一眼新消息：只做本地情绪统计，不调模型。 */
+  onTurnEnded(): void {
+    if (this.syncTimer) return
+    this.syncTimer = setTimeout(() => {
+      this.syncTimer = null
+      void this.syncInbound()
+    }, 10_000)
+    this.syncTimer.unref?.()
+  }
+
+  /** 读事件库里的真人入站消息，更新按人分账与情绪记忆；可被面板/测试直接调用。 */
+  async syncInbound(): Promise<{ processed: number; people: number }> {
+    const run = this.syncTail.then(() => this.doSyncInbound())
+    this.syncTail = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  private async doSyncInbound(): Promise<{ processed: number; people: number }> {
+    const host = this.host
+    if (!host || !this.cfg.personAffectOn) return { processed: 0, people: 0 }
+    let latest = 0
+    try { latest = await Promise.resolve(host.store.latestCursor()) } catch { return { processed: 0, people: 0 } }
+    const from = this.affect.cursor() + 1
+    if (!Number.isSafeInteger(latest) || latest < from) return { processed: 0, people: 0 }
+    const events = await Promise.resolve(host.store.range({ fromCursor: from, toCursor: latest }))
+    let processed = 0
+    for (const event of [...events].sort((a, b) => a.cursor - b.cursor).slice(0, 2000)) {
+      processed += 1
+      try { await this.observeEvent(event as unknown as Record<string, unknown>) } catch { /* 单条失败不挡游标 */ }
+    }
+    this.affect.setCursor(latest)
+    this.affect.save()
+    return { processed, people: this.affect.people().length }
+  }
+
+  private async observeEvent(event: Record<string, unknown>): Promise<void> {
+    const type = String(event.type ?? '')
+    if (type !== 'message' && !type.endsWith('.message')) return
+    if (event.origin !== 'external' || event.ephemeral === true) return
+    if (event.contextDelivery !== undefined && event.contextDelivery !== 'deliver') return
+    const at = Date.parse(String(event.ts ?? ''))
+    if (!Number.isFinite(at)) return
+    const meta = event.meta && typeof event.meta === 'object' ? event.meta as Record<string, unknown> : {}
+    const sender = meta.sender && typeof meta.sender === 'object' ? meta.sender as Record<string, unknown> : {}
+    const personId = String(sender.openid ?? meta.sender_id ?? meta.user_id ?? event.senderKey ?? '').slice(0, 80)
+    if (!personId) return
+    const text = stripChatNoise(String(event.text ?? ''))
+    if (!text) return
+    this.lastInboundText = text
+    const name = this.personName?.(personId) || personId
+    const appraisal = this.cfg.appraisalOn
+      ? appraise({ text, about: personId, personName: name, sensitivity: this.cfg.appraisalSensitivity })
+      : null
+    if (appraisal) {
+      this.lastAppraisal = appraisal
+      this.affect.addMemory({ text, appraisal, personId })
+    }
+    const sentiment = appraisal?.pleasantness ?? 0
+    this.affect.observe({ personId, sentiment, intensity: Math.abs(sentiment), why: text.slice(0, 60) })
+
+    // 自动拨轴默认关：强情绪、且距上次至少 2 分钟，才走一次自己的 feel 管线。
+    if (this.cfg.autoAppraise && appraisal && Math.abs(appraisal.pleasantness) >= 0.5
+      && Object.keys(appraisal.axes).length && Date.now() - this.lastAutoAppraiseAt >= 120_000) {
+      this.lastAutoAppraiseAt = Date.now()
+      this.links.push('appraisal→feeling', `${name}：${appraisal.label} → ${this.describeChanges({ changes: appraisal.axes }, '')}`)
+      await this.feel({ changes: appraisal.axes, why: `${appraisal.label}：${text.slice(0, 40)}` }, 'appraisal→feeling')
+    }
+  }
+
   async stop(): Promise<void> {
+    if (this.syncTimer) { clearTimeout(this.syncTimer); this.syncTimer = null }
     if (this.refreshTimer) {
       clearInterval(this.refreshTimer)
       this.refreshTimer = null
     }
     try {
+      await this.syncTail
       await this.inner.stop()
     } finally {
+      this.affect.save()
       this.links.flush()
       this.host = null
     }
@@ -404,6 +541,37 @@ export class FeelingModule implements World {
       hist: (snap.hist ?? []).slice(-96).map((row) => [row[0], round2(row[1]), round2(row[2])]),
       links: this.links.recent(20),
       bridge: await this.bridgeStatus(),
+      appraisal: this.lastAppraisal
+        ? {
+            label: this.lastAppraisal.label,
+            agency: this.lastAppraisal.agency,
+            pleasantness: this.lastAppraisal.pleasantness,
+            novelty: this.lastAppraisal.novelty,
+            coping: this.lastAppraisal.coping,
+            norm: this.lastAppraisal.norm,
+            confidence: this.lastAppraisal.confidence,
+          }
+        : null,
+      regulation: this.lastRegulation && this.lastRegulation.strategy !== 'none'
+        ? { strategy: this.lastRegulation.strategy, label: this.lastRegulation.label, intensity: this.lastRegulation.intensity, line: this.lastRegulation.promptLine }
+        : null,
+      people: this.affect.people().slice(0, 12).map((person) => ({
+        id: person.id,
+        name: this.personName?.(person.id) || person.id,
+        valence: round2(person.valence),
+        trust: round2(person.trust),
+        irritation: round2(person.irritation),
+        comfort: round2(person.comfort),
+        samples: person.samples,
+        why: person.lastWhy,
+      })),
+      recall: this.affect.recall({
+        valence: snap.pad.valence,
+        arousal: snap.pad.arousal,
+        personId: this.affect.lastPersonId() || undefined,
+        query: this.lastInboundText,
+        k: 3,
+      }).map((note) => ({ at: note.at, label: note.label, text: note.text })),
     }
   }
 
@@ -429,12 +597,6 @@ export class FeelingModule implements World {
     return text
   }
 
-  /** 导入和导出前同步两个独立缓冲，不停止模块或重置提醒。 */
-  flushPending(): void {
-    this.inner.flushPending()
-    this.links.flush()
-  }
-
   /** 备份导入：先让旧实例把 300ms 防抖缓冲落盘，再写新文件并重建，避免旧写覆盖新数据。 */
   async importState(content: unknown): Promise<void> {
     await this.inner.stop()
@@ -452,6 +614,16 @@ export class FeelingModule implements World {
     if (!content || typeof content !== 'object') return
     writeJsonAtomic(join(this.dataDir, 'feeling-links.json'), content, 1)
     this.links.reload()
+  }
+
+  /** 备份导出前把 affect 的缓冲落盘。 */
+  flushPending(): void {
+    this.affect.save()
+  }
+
+  /** 备份恢复后重读 affect 文件。 */
+  reload(): void {
+    this.affect.reload()
   }
 
   // ── 内部 ────────────────────────────────────────────────────────────────
@@ -519,7 +691,13 @@ export class FeelingModule implements World {
     if (!force && this.snapCache && Date.now() - this.snapCache.at < SNAPSHOT_TTL_MS) return this.snapCache.snap
     let snap: PanelSnapshot | null = null
     try {
-      snap = this.inner.readSnapshot()
+      const decl = this.inner.webUi('zh')
+      if (decl.invoke) {
+        const raw = await decl.invoke('live', 'snapshot', [])
+        if (raw && typeof raw === 'object' && Array.isArray((raw as PanelSnapshot).axes)) {
+          snap = raw as PanelSnapshot
+        }
+      }
     } catch (error) {
       this.host?.log.warn(`内在情绪快照读取失败，回退文本读数: ${String(error)}`)
     }

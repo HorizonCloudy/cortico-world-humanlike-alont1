@@ -9,6 +9,7 @@ import { createDebouncedJsonWriter, readJsonSafe } from '../../store-util.ts'
 export type FeelingLinkKind =
   | 'affinity→feeling'
   | 'emotion→feeling'
+  | 'appraisal→feeling'
   | 'feeling→pulse'
   | 'feeling→life'
   | 'feeling→energy'
