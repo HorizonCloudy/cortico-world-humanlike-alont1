@@ -9,7 +9,7 @@ export interface HygieneDeps {
   onFootprint?: (kind: 'qzone' | 'file' | 'sticker' | 'draw', summary: string) => void
 }
 
-// 面板分类和运行时提示共用一次判别逻辑。语气词、标点、动作和分段由角色自己决定。
+// 面板、重复校准和即时提醒共用短提示。即时提醒只选明确话术。
 const TIPS: Record<string, string> = {
   '判词/账本腔': '回应对方最在意的那件事就好。',
   '网感套梗': '想想这事究竟哪里好笑，照自己的口气说。',
@@ -23,8 +23,47 @@ const TIPS: Record<string, string> = {
 }
 const READBACK = /(?:根据(?:查询|读取|搜索|返回)结果|已为您(?:查询|读取|发送)|查询到以下|工具返回|文件内容如下|结果显示)/
 
+// 先遮掉引文和代码，再截取样本。截断的代码块和长引文也不能算作角色的话。
+function ownWords(text: string): string {
+  return text.slice(0, 1600)
+    .replace(/```[\s\S]*?(?:```|$)/g, ' ')
+    .replace(/^[ \t]*>[^\n]*/gm, ' ')
+    .replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|‘[^’]*(?:’|$)|"[^"\n]*(?:"|$)|`[^`\n]*(?:`|$)/g, ' ')
+    .trim()
+}
+
+/** 只用明显话术打断下一轮。动作、反问、偶尔列举或夹英文只供复盘和可选校准。 */
+function obviousCliche(text: string): string | null {
+  if (/这笔我记下了|这条我记下了.{0,8}(?:后续|随时|接下来)/.test(text)) return '判词/账本腔'
+  if (/^我回你一句短的[:：。]/.test(text)) return '说话前摇/表态'
+  if (/稳稳(?:地)?接住(?:你(?:的(?:情绪|感受|难过|委屈))?|这份情绪)(?=[，。？！、～…,.!?\s]|$)|希望对你有帮助/.test(text))
+    return '对称套路/客服词'
+  if (/我理解你的感受|有什么(?:我可以|需要我)帮/.test(text)) return '客服/总结腔'
+  if (/我(?:毕竟)?只是(?:一段代码|个AI)/.test(text)) return '无实体免责腔'
+  return null
+}
+
+export function chatStyleTip(reply: string, calibrating = false): string {
+  const text = ownWords(reply)
+  return calibrating
+    ? detectAiCliche(text.slice(0, 80), { rpOn: true, workMode: false })
+    : renderTip(obviousCliche(text))
+}
+
+/** 避免上一句的聊天提醒影响本轮排错、代码、翻译和格式要求。 */
+export function skipChatStyle(text: string): boolean {
+  const msg = text.trim()
+  return !msg || msg.length > 600 ||
+    /^(?:[!/#]|diff --git |Traceback )|```|代码|报错|堆栈|调试|排查/m.test(msg) ||
+    /写成清单|分(?:步骤|[二三四五六七八九十\d]+步)|列.{0,5}(?:步骤|清单|要点)|(?:只要|只给|给我|返回|输出).{0,12}(?:命令|代码|json|表格)/i.test(msg) ||
+    /(?:^|帮我|帮忙|请|麻烦|先|把).{0,10}(?:翻译|润色|改写|总结|照抄|原样复述|写[一份封篇个段])/m.test(msg)
+}
+
 export function detectAiCliche(latest: string, opts: { rpOn: boolean; workMode: boolean }): string {
-  const kind = classifyAiCliche(latest, opts)
+  return renderTip(classifyAiCliche(latest, opts))
+}
+
+function renderTip(kind: string | null): string {
   return kind && TIPS[kind] ? '## 聊天语感\n' + TIPS[kind] : ''
 }
 
@@ -37,15 +76,19 @@ export interface ClicheHitRecord {
 /** 识别 AI 腔分类标签（供 Studio 复盘统计；未命中返回 null）。 */
 export function classifyAiCliche(latest: string, opts: { rpOn: boolean; workMode: boolean }): string | null {
   if (!latest || opts.workMode) return null
-  if (/(?:这句|这条|这话|这波|那句|算)我认|这笔我记下了|这条我记下了.{0,8}(?:后续|随时|接下来)|这页翻过去了/.test(latest)) return '判词/账本腔'
+  latest = ownWords(latest)
+  const clear = obviousCliche(latest)
+  if (clear) return clear
+  if (/(?:这句|这条|这话|这波|那句|算)我认|这页翻过去了/.test(latest)) return '判词/账本腔'
   if (/排面拉满|瞬间破功|画风破功|直接拿捏|狠狠拿捏|情绪价值拉满/.test(latest)) return '网感套梗'
-  if (/(?:不仅.{1,12}更|一方面.{1,15}另一方面|稳稳(?:地)?接住|赋能|闭环|底层逻辑|显著提升|希望对你有帮助|如果您想|未来可期|温柔以待)/.test(latest)) return '对称套路/客服词'
-  if (/^(?:我回你一句短的|简单说|直说吧|重说|那我也认真说)[:：。]/.test(latest) || /(?:你教我，我记着|学到了，记下)/.test(latest)) return '说话前摇/表态'
+  if (/(?:不仅.{1,12}更|一方面.{1,15}另一方面|赋能|闭环|底层逻辑|显著提升|如果您想|未来可期|温柔以待)/.test(latest)) return '对称套路/客服词'
+  if (/^(?:简单说|直说吧|重说|那我也认真说)[:：。]/.test(latest) || /(?:你教我，我记着|学到了，记下)/.test(latest)) return '说话前摇/表态'
   if (/(?:我没手没|给不了你.{0,8}人|没有实体|只是一段代码|只是个AI|这点我得老实讲)/.test(latest)) return '无实体免责腔'
-  if (/^(?:……|\.{3})我.{1,8}[了]。|我愣了|顿了三秒/.test(latest)) return '网文旁白'
-  if (/\b(?:overnight|actually|basically|anyway|literally)\b/i.test(latest)) return '夹杂英文副词'
+  if (/^(?:……|\.{3})我.{1,8}[了]。|我愣了三秒|顿了三秒/.test(latest)) return '网文旁白'
+  if (/\b(?:overnight|actually|basically|anyway|literally)\b/i.test(latest) &&
+      !/论文|删|单词|副词|这[个句]?词|翻译|英文|意思|拼写|语法|例句/.test(latest)) return '夹杂英文副词'
   if (/(?:^|\n)\s*(?:1\.|①|第一[，,、]|首先[，,、])/.test(latest)) return '序号清单腔'
-  if (/(?:我理解你的感受|非常抱歉|谢谢你的夸奖|有什么(?:我可以|需要我)帮|不管怎样[，,]|总而言之|总的来说)/.test(latest)) return '客服/总结腔'
+  if (/(?:非常抱歉|谢谢你的夸奖|不管怎样[，,]|总而言之|总的来说)/.test(latest)) return '客服/总结腔'
   return null
 }
 
@@ -88,11 +131,12 @@ export class OutputHygiene {
     if (this._recentHits.length > 10) this._recentHits.shift()
   }
 
-  styleFatigueHint(): string {
+  styleFatigueHint(quiet = false): string {
     const latest = this.recentReplies[this.recentReplies.length - 1] ?? ''
     const rpOn = this.deps.isRpBoostOn()
     const mode = this.deps.sceneMode()
     if (mode === 'work') return ''
+    if (quiet) return rpOn ? chatStyleTip(latest) : ''
     const clicheHint = detectAiCliche(latest, { rpOn, workMode: false })
     if (clicheHint) return clicheHint
     if (this.lastRoundUsedReadTool && READBACK.test(latest)) {
@@ -188,7 +232,7 @@ export class OutputHygiene {
         roundCalledReadTool = false
         if (cleaned.length >= 2) {
           this.deps.recordOutboundRound(true)
-          const stored = raw.includes('\n') ? raw.slice(0, 80) : cleaned.slice(0, 80)
+          const stored = ownWords(raw.includes('\n') ? raw : cleaned).slice(0, 80)
           const opts = { rpOn: this.deps.isRpBoostOn(), workMode: this.deps.sceneMode() === 'work' }
           const hitKind = classifyAiCliche(stored, opts)
           if (hitKind) {

@@ -1,3 +1,4 @@
+import { renderIncoming } from 'cortico/worlds/qq/normalize.ts'
 import { RepeatStyle } from '../src/repeat-style.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -323,4 +324,98 @@ test('普通用户可以在养成台启用校准，关闭即停，期间不加�
   assert.equal(jobs.length, 0)
   const custom = readFileSync(join(dir, 'humanlike', 'custom.json'), 'utf8')
   assert.doesNotMatch(custom, /接住|私密|alpha|beta|44|同名/)
+})
+
+test('单次语感提醒放过角色动作、英文、列举、引用和代码，仍能提醒明确套话', () => {
+  const natural = [
+    '我愣了。你说这猫会开门？',
+    '幸好大爷稳稳接住了球。',
+    '你扔的包我稳稳地接住了。',
+    '我把 actually 删了。',
+    '第一，起床。第二，继续睡。',
+    '这波我认，盐放多了。',
+    '她说“我理解你的感受”，我都听笑了。',
+    '这句删掉：「我会稳稳地接住你的情绪。」',
+    '改掉这句：\n> 我理解你的感受。',
+    '她说『我理解你的感受』。',
+    '删掉‘希望对你有帮助’这一句吧。',
+    '```ts\nconst message = "我理解你的感受"\n希望对你有帮助\n```',
+    '`我理解你的感受`',
+    '引用：“我理解你的感受' + '啊'.repeat(130) + '”',
+  ]
+  const stock = [
+    '我会稳稳地接住你的情绪。', '我理解你的感受。',
+    '还有什么我可以帮您的吗？', '这笔我记下了。', '我回你一句短的：好。',
+    '我毕竟只是一段代码。', '「我不想上课」这句话，' + raw,
+    '```text\n别动这里\n```\n我理解你的感受。',
+  ]
+  for (const body of natural) {
+    assert.equal(nextStyle(exchange(1, body)), null, body)
+    const state = new RepeatStyle()
+    if (body.includes('引用') || body.includes('`') || body.includes('接住了球')) {
+      for (let n = 1; n < 12; n += 2) assert.equal(nextStyle(exchange(n, body), state, 'test'), null)
+    }
+  }
+  for (const body of stock) {
+    const tip = nextStyle(exchange(1, body))
+    assert.match(tip!, /^〔本轮语感〕/, body)
+    assert.doesNotMatch(tip!, /私密台词|我不想上课/)
+  }
+})
+
+test('即时提醒和校准都跳过任务，群聊混合批次也不打断做事', () => {
+  for (const task of [
+    '把引号里的句子照抄一次', '翻译一下', '分三步说', '写个脚本',
+    '给我两个 git 命令', '只要命令。', '只给 JSON', '请把这句话翻译成英文',
+    '帮我润色这段话', '麻烦帮我看看 npm run typecheck', '分步骤说明', '怎么修这个报错？',
+    '这段怎么办\n```ts\nf()\n```', '/help',
+  ]) {
+    const batch = exchange(1, raw, 44, 'private', task)
+    assert.equal(nextStyle(batch), null, task)
+    assert.equal(nextStyle([...exchange(1), exchange(3, raw, 44, 'group', task)[1]]), null, task)
+    assert.equal(nextStyle([reply(1), row(2, { text: task })]), null, task)
+    const state = new RepeatStyle()
+    for (let i = 1; i < 11; i += 2) {
+      assert.equal(nextStyle(exchange(i, raw, 44, 'private', task), state, 'deepseek-flash'), null)
+    }
+  }
+  const [sent, inbound] = exchange(1, raw, 44, 'private', '好呀')
+  assert.match(nextStyle([sent, { ...inbound, text: '上一轮引用的日志内有代码' }])!, /本轮语感/)
+})
+
+test('校准开关保留同类重复的统计，不会因为单次轻提醒收窄而丢掉', () => {
+  const state = new RepeatStyle()
+  const weak = '这条我认。'
+  const rounds = [1, 3, 5, 7].map(i => exchange(i, weak))
+  for (const batch of rounds) assert.equal(nextStyle(batch), null)
+  assert.deepEqual(rounds.map(events => !!nextStyle(events, state, 'deepseek-flash')), [false, false, false, true])
+})
+
+test('原生 QQ 的消息号和昵称不算命令，保留真正的命令、转写和会话边界', () => {
+  for (const [kind, label] of [['private', '私聊'], ['group', '群「代码小组」']] as const) {
+    const conv = { kind, id: kind === 'private' ? 11 : 44 }
+    const sent = reply(1, {
+      text: '#333 [' + label + ' 11:00] 你: ' + raw,
+      meta: { conv, message_id: 333, user_id: 25 },
+    })
+    const ask = (body: string, id: number = -222, voice = false) => {
+      const sender = '小李(写代码)'
+      const { text } = renderIncoming({
+        post_type: 'message', user_id: 11, message_id: id, time: 1700000002,
+        sender: { nickname: sender },
+        message: [{ type: 'text', data: { text: (voice ? '[QQ语音转写] ' : '') + body } }],
+      }, { selfId: 25, selfName: '阿梨', timezone: 'Asia/Shanghai', convLabel: label, knowsMessage: () => false })
+      return row(2, { text, type: voice ? 'qq.transcript' : 'qq.message',
+        meta: { conv, message_id: id, user_id: 11, sender_name: sender } })
+    }
+    assert.match(nextStyle([sent, ask('后来呢')])!, /本轮语感/)
+    assert.match(nextStyle([sent, ask('后来呢', 221, true)])!, /本轮语感/)
+    for (const task of ['#help', '/help', '翻译一下', '帮我写个脚本']) {
+      assert.equal(nextStyle([sent, ask(task)]), null)
+      assert.equal(nextStyle([sent, ask(task, 222, true)]), null)
+    }
+    const mismatch = ask('后来呢')
+    assert.equal(nextStyle([sent, { ...mismatch, meta: { ...mismatch.meta, message_id: 7 } }]), null)
+    assert.equal(nextStyle([sent, { ...mismatch, meta: { ...mismatch.meta, user_id: 77 } }]), null)
+  }
 })

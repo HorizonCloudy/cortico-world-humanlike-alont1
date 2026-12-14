@@ -136,3 +136,18 @@ test('精简与展开模式下，全部模块的工具参数和默认说明与�
     }
   }
 })
+
+test('普通聊天压低表演感，角色扮演还能即兴，替换时不夹带内置语感', async t => {
+  const light = await create(t, { preset: 'light_chat' }).envPromptVars()
+  const role = await create(t, { preset: 'roleplay' }).envPromptVars()
+  const full = await create(t).envPromptVars()
+  for (const vars of [light, full]) assert.match(vars['humanlike.rpBoost'], /打趣可以夸张.*人名.*时间.*数字/)
+  assert.match(role['humanlike.rpBoost'], /眼前的动作.*旁白里的心声留给对方.*说停/)
+  assert.doesNotMatch(role['humanlike.rpBoost'], /追问真事|说不知道/)
+  assert.doesNotMatch(full['humanlike.sections'], /话可以多一点|聊得开心可以多说几句/)
+  assert.doesNotMatch(template, /深度求索|deepseek|1017|1214|朋友讲了半天糗事/i)
+  const custom = new CustomStore(scratch(t))
+  custom.setPrompt({ rpBoostMode: 'replace', customPrompt: '照自己的说法讲。' })
+  const snap = await composePrompt({ cfg: HUMANLIKE_DEFAULTS, modules: [], scene: 'shared', custom, context: () => ({}) })
+  assert.doesNotMatch(measurePrompt(template, snap).text, /追问真事|人名、时间、数字/)
+})

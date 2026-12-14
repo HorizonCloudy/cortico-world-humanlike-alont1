@@ -939,7 +939,7 @@ export class HumanlikeWorld implements World {
 
   /** 零成本动态防复读与 AI 腔多维纠偏（由 OutputHygiene 独立承担）。 */
   styleFatigueHint(): string {
-    return this.hygiene.styleFatigueHint()
+    return this.hygiene.styleFatigueHint(guided(this.cfg.preset))
   }
 
   outputTap(): OutputTap | undefined {

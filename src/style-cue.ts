@@ -1,5 +1,5 @@
 import type { EventEnvelope, RunPhase, WorldHost } from 'cortico/core/types.ts'
-import { detectAiCliche } from './hygiene.ts'
+import { chatStyleTip, skipChatStyle } from './hygiene.ts'
 import { RepeatStyle, type StyleSample } from './repeat-style.ts'
 import { isWorkRequest } from './scenes.ts'
 import { chatText } from './chat-events.ts'
@@ -29,6 +29,20 @@ function sent(e: EventEnvelope) {
   )
 }
 
+/** 原生 QQ 把消息号、群名和昵称放在正文前。仅对核实过的信封去头，保留正文中的 # 命令。 */
+function incomingText(e: EventEnvelope): string {
+  const text = chatText(e)
+  if (e.source !== 'qq' || typeof e.meta?.messageText === 'string') return text
+  const head = /^(?:#(-?\d{1,22}) )?\[(私聊|群「[^\r\n]{1,160}」) \d\d?:\d\d\] ([^\r\n]{1,160}?)\((\d{1,22})\): /u.exec(text.slice(0, 512))
+  if (!head) return text
+  if ((head[2] === '私聊') !== room(e)?.startsWith('qq/private:')) return ''
+  if (e.meta?.message_id != null && head[1] !== String(e.meta.message_id)) return ''
+  if (e.meta?.user_id != null && head[4] !== String(e.meta.user_id)) return ''
+  if (e.meta?.sender_name != null && head[3] !== e.meta.sender_name) return ''
+  const body = text.slice(head[0].length)
+  return e.type === 'qq.transcript' ? body.replace(/^\[QQ语音转写\] /u, '') : body
+}
+
 /** 会话只有一个，且确实收到了下一轮来信，才检查已受理的上一条。 */
 function incoming(events: readonly EventEnvelope[]) {
   const fresh = events.filter(
@@ -55,6 +69,7 @@ function incoming(events: readonly EventEnvelope[]) {
 function sample(
   events: readonly EventEnvelope[],
   batch: NonNullable<ReturnType<typeof incoming>>,
+  calibrating: boolean,
 ): StyleSample | null {
   const { first, key, chat } = batch
   const reply = [...events]
@@ -86,7 +101,7 @@ function sample(
     body = text
   }
   if (!body.trim()) return null
-  const tip = detectAiCliche(body.trim().slice(0, 80), { rpOn: true, workMode: false })
+  const tip = chatStyleTip(body.trim(), calibrating)
   return {
     chat,
     at: Date.parse(reply.ts),
@@ -94,14 +109,17 @@ function sample(
   }
 }
 
-/** 保留 0.9.10 的默认行为。可选的校准只统计固定提示种类，不留原句。 */
+/** 默认只提醒明确话术。可选校准按同类重复累计，不留原句。 */
 export function nextStyle(events: readonly EventEnvelope[], repeat?: RepeatStyle, model = ''): string | null {
   const batch = incoming(events)
-  if (!batch || (repeat && batch.fresh.some((e) => isWorkRequest(chatText(e))))) {
+  if (!batch || batch.fresh.some((e) => {
+    const text = incomingText(e)
+    return isWorkRequest(text) || skipChatStyle(text)
+  })) {
     repeat?.disconnect()
     return null
   }
-  const previous = sample(events, batch)
+  const previous = sample(events, batch, !!repeat)
   return repeat ? repeat.observe(model, batch.chat, previous) : (previous?.tip ?? null)
 }
 

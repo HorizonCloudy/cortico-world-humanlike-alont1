@@ -492,9 +492,9 @@ export const ENERGY_HIGH = 0.68;
  * 语气随状态流动，人格才是底色——底色不变，表面一直在变，才像个活人。
  */
 export const TONE_OF: Record<string, string> = {
-  开心: '心情好，话可以多一点，带点笑意和兴致',
-  心情不错: '心情好，话可以多一点，带点笑意和兴致',
-  被夸了: '被夸得挺高兴，顺着接就行，话可以多两句',
+  开心: '心情不错，带点笑意',
+  心情不错: '心情不错，带点笑意',
+  被夸了: '被夸得挺高兴',
   挺放松的: '很松弛，随便聊，不用端着',
   想找人说说话: '有点想聊，愿意多搭两句，也能主动抛话头',
   有点小得意: '心情轻快有点得意，想到什么直说就好',
@@ -526,7 +526,7 @@ export const TONE_FALLBACK = '自然随意，有啥说啥';
  */
 export function energyModifier(energy: number): string {
   if (energy < ENERGY_LOW) return '确实熬困了，回话简短放松一点，不用硬撑';
-  if (energy > ENERGY_HIGH) return '精力充足，聊得开心可以多说几句';
+  if (energy > ENERGY_HIGH) return '精力充足';
   return '';
 }
 
