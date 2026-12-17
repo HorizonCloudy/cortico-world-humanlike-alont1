@@ -1,0 +1,6 @@
+packages:
+  - packages/*
+
+# pnpm 12 从这里读构建白名单（pnpm approve-builds 写入）；没有它，esbuild 的 postinstall 会被跳过。
+allowBuilds:
+  esbuild: true
