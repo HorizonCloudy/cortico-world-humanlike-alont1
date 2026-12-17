@@ -1,13 +1,17 @@
 /**
  * 人味·重制壳：只对模型暴露 humanlike_list 与 humanlike_exec，这里只做编排。
  *
- * 本票的范围（#4）：
+ * 本票的范围（#4、#5）：
  * - 从数据目录读包，静态校验后挂载；未启用/校验失败不挂载。
  * - list 只列当前可用能力；exec 每次都重新校验会话、发言人、包版本、实现、参数与授权。
  * - A 级授权台账（内存 + 设置文件）与最小回执去重。
  * - 双写权只做最小检查：读不到旧世界启用位就 fail-closed；旧世界已启用则拒绝。
+ * - 三条注入通道：静态前缀开包时组装、当轮事件附注经 pushDeferred 随轮投递、
+ *   工具详细内容随 exec 回执按需返回。动态内容绝不进系统前缀。
+ * - 触发词可评估性：模块引用本轮无法评估的词时不挂载（fail-closed），不再让
+ *   unless 永不命中；纯提示词包只用 always，不受影响。
  *
- * 不在本票：turn_event 注入通道（#5）、三级授权与面板确认（#8）、完整回执（#10）。
+ * 不在本票：三级授权与面板确认（#8）、完整回执（#10）。
  */
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -21,19 +25,33 @@ import type {
   WorldLamp,
   WorldWebUiDecl,
 } from 'cortico/core/types.ts';
-import { planTurn } from 'humanlike-playbook-schema';
-import type { ModuleManifest, SkipReason, ToolBinding, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
+import { SKIP_REASON_TEXT } from 'humanlike-playbook-schema';
+import type { ModuleManifest, ToolBinding, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
 import { checkArgs } from './args.ts';
+import { channelTexts, promptTextOf } from './channels.ts';
 import { HUMANLIKE_REMAKE_CONFIG_GROUP, type HumanlikeRemakeSection } from './config.ts';
 import { DATA_NAMESPACE, ENV_PROMPT_KEY, WORLD_ID } from './identity.ts';
 import { AUTH_LEVEL, AuthorizationLedger } from './ledger.ts';
 import { legacyWriteHolderReason, readLegacyEnableGate } from './legacy.ts';
 import { loadPack, type LoadedPack, type PackLoadResult } from './loader.ts';
+import { TurnNotePump } from './note-pump.ts';
 import { StaticPrefixCache } from './prefix.ts';
 import { ReceiptStore } from './receipts.ts';
 import { IMPLEMENTATIONS, ImplementationArgError, type RegisteredImplementation } from './registry.ts';
 import { EXEC_TOOL_PARAMETERS, LIST_TOOL_PARAMETERS, TEXT } from './text.ts';
 import { RefreshTicker } from './ticker.ts';
+import {
+  CONTEXT_FREE_TRIGGERS,
+  CONTEXT_FREE_TRIGGER_TOKENS,
+  TURN_SCAN_LIMIT,
+  TURN_TRIGGER_TOKENS,
+  incomingEvents,
+  latestCursorOf,
+  planEvaluated,
+  turnNoteText,
+  turnTriggersOf,
+} from './turn.ts';
+import type { EvaluatedPlan, UnevaluableModule } from './turn.ts';
 import { isRecord, messageOf } from './util.ts';
 
 export const TOOL_LIST = 'humanlike_list';
@@ -42,17 +60,6 @@ export const TOOL_EXEC = 'humanlike_exec';
 const OPERATION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const PACK_REFRESH_MS = 5000;
 const ENV_PREFIX_VAR = 'humanlike_static_prefix';
-
-const SKIP_REASON_TEXT: Record<SkipReason, string> = {
-  disabled: '已停用',
-  unauthorized: '未授权',
-  when_unmatched: '触发条件不满足',
-  except_matched: '排除条件命中',
-  unknown_trigger: '未知触发词',
-  unknown_channel: '未知注入通道',
-  conflict_lost: '冲突组未选中',
-  duplicate_prompt: '提示词重复合并',
-};
 
 export interface HumanlikeRemakeOptions {
   readonly cfg: HumanlikeRemakeSection;
@@ -85,14 +92,6 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
-/**
- * 发言人事实：确认才给 speaker_known，其余（含本票没有当轮事件通道）一律 speaker_unknown。
- * when 与 unless 读同一集合：unless: [speaker_unknown] 因此会正确排除，而不是 fail-open。
- */
-function speakerTriggers(speakerKnown: boolean): ReadonlySet<string> {
-  return new Set([speakerKnown ? 'speaker_known' : 'speaker_unknown']);
-}
-
 type Availability =
   | {
       readonly ok: true;
@@ -113,8 +112,15 @@ export class HumanlikeRemakeWorld implements World {
   private readonly receipts: ReceiptStore;
   private readonly prefix = new StaticPrefixCache();
   private readonly ticker = new RefreshTicker();
+  private readonly notePump = new TurnNotePump((host) => this.computeTurnNote(host));
   private host: WorldHost | undefined;
   private packState: PackLoadResult;
+  /**
+   * 已经出过附注的最后一封来信游标。
+   * 只按实际看到的来信推进，不按 latestCursor（它含尚未投递的事件）；
+   * 游标回退（事件库重建）时对齐到新末尾，不长期不投递。
+   */
+  private lastNotedCursor: number | undefined;
 
   constructor(opts: HumanlikeRemakeOptions) {
     this.opts = opts;
@@ -148,12 +154,15 @@ export class HumanlikeRemakeWorld implements World {
   /* ── 事实与挂载计划 ───────────────────────────────────────────── */
 
   /**
-   * 本票的稳定事实：没有当轮事件通道（#5 才接），发言人无法确认。
+   * 静态前缀与工具入口没有当轮上下文，默认发言人未知；当轮附注传入从来信归一化的事实。
    * disabledModules 来自设置文件的模块开关；unauthorizedModules 按工具授权判断
-   * （有会话时按该会话，静态前缀没有会话时用「任一范围有过有效授权」）。
+   * （有会话时按该会话，没有会话时用「任一范围有过有效授权」）。
    */
-  private factsFor(pack?: LoadedPack, sessionId?: string): TurnFacts {
-    const triggers = speakerTriggers(false);
+  private factsFor(
+    pack?: LoadedPack,
+    sessionId?: string,
+    triggers: ReadonlySet<string> = CONTEXT_FREE_TRIGGERS,
+  ): TurnFacts {
     if (pack === undefined) return { triggers };
 
     const disabledModules = new Set<string>();
@@ -181,20 +190,25 @@ export class HumanlikeRemakeWorld implements World {
         });
   }
 
+  /** 同一份事实与可评估词集合 → 同一份挂载计划；三个入口不各写一套。 */
+  private planFor(
+    pack: LoadedPack,
+    evaluable: ReadonlySet<string>,
+    triggers: ReadonlySet<string>,
+    sessionId?: string,
+  ): EvaluatedPlan {
+    return planEvaluated(pack.modules, evaluable, this.factsFor(pack, sessionId, triggers));
+  }
+
   private renderStaticPrefix(pack: LoadedPack): string {
-    const plan = planTurn(pack.modules, this.factsFor(pack));
+    const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
     const parts: string[] = [];
     if (pack.playbook.always !== undefined) {
       const always = pack.files.get(pack.playbook.always);
       if (always !== undefined && always.trim() !== '') parts.push(always.trim());
     }
-    for (const mounted of plan.mounted) {
-      if (!mounted.channels.includes('static_prefix')) continue;
-      const module = pack.modules.find((item) => item.id === mounted.id);
-      if (module === undefined) continue;
-      const text = pack.files.get(module.prompt);
-      if (text !== undefined && text.trim() !== '') parts.push(text.trim());
-    }
+    const moduleText = channelTexts(pack.modules, pack.files, plan, 'static_prefix');
+    if (moduleText !== undefined) parts.push(moduleText);
     return parts.join('\n\n');
   }
 
@@ -204,17 +218,81 @@ export class HumanlikeRemakeWorld implements World {
     return snapshot.text === '' ? null : { [ENV_PREFIX_VAR]: snapshot.text };
   }
 
+  /* ── 当轮事件附注（turn_event 通道） ─────────────────────────── */
+
+  /**
+   * 读投递时刻的最新来信，归一化成事实后走共享 planTurn；只取声明 turn_event 的模块正文。
+   * 没有新来信、没有可用模块或包没挂载时返回 null：不落库、不投递。
+   *
+   * 游标只推进到本批实际看到的最后一条来信。latestCursor 含尚未投递的事件，
+   * 用它推进会提前吞掉下一封来信的附注；宿主没有「已投递批次」水位可用，
+   * 这是能做到的最保守推进。读取带 limit：长停用后只从末尾取一段，
+   * 更早的积压按本轮流实时点折叠，不再逐条追。
+   */
+  private computeTurnNote(host: WorldHost): string | null {
+    const latest = latestCursorOf(host);
+    if (latest === undefined) return null;
+    // 首次挂载或游标回退：只立基线，不追历史，也不因回退长期不投递。
+    if (this.alignBaseline(latest)) return null;
+    const from = this.lastNotedCursor;
+    if (from === undefined || latest === from) return null;
+
+    const events = host.store.range({
+      origin: 'external',
+      fromCursor: from + 1,
+      toCursor: latest,
+      limit: TURN_SCAN_LIMIT,
+    });
+    const incoming = incomingEvents(events);
+    if (incoming.length === 0) {
+      // 没有来信：推进到末尾是安全的（新事件的游标一定更大），避免每轮重扫。
+      this.lastNotedCursor = latest;
+      return null;
+    }
+    this.lastNotedCursor = incoming.reduce((max, event) => Math.max(max, event.cursor), from);
+    if (!this.packState.ok) return null;
+
+    const pack = this.packState.pack;
+    this.ledger.refresh();
+    const { plan } = this.planFor(pack, TURN_TRIGGER_TOKENS, turnTriggersOf(incoming));
+    return turnNoteText(pack.modules, pack.files, plan) ?? null;
+  }
+
+  /**
+   * 游标基线：首次挂载或回退时对齐末尾，不追挂载前的历史。
+   * start 与附注渲染共用这一条，不各写一份。返回是否刚对齐。
+   */
+  private alignBaseline(latest: number): boolean {
+    if (this.lastNotedCursor !== undefined && this.lastNotedCursor <= latest) return false;
+    this.lastNotedCursor = latest;
+    return true;
+  }
+
+  private establishBaseline(host: WorldHost): void {
+    const latest = latestCursorOf(host);
+    if (latest !== undefined) this.alignBaseline(latest);
+  }
+
   /* ── 可用性判定：list 与 exec 共用同一套判据 ─────────────────── */
 
   private checkAvailability(
     pack: LoadedPack,
     plan: TurnPlan,
+    unevaluable: readonly UnevaluableModule[],
     moduleId: string,
     toolId: string,
     sessionId: string,
   ): Availability {
     const module = pack.modules.find((item) => item.id === moduleId);
     if (module === undefined) return { ok: false, reason: `模块不存在：${moduleId}` };
+
+    const unevaluated = unevaluable.find((item) => item.id === module.id);
+    if (unevaluated !== undefined) {
+      return {
+        ok: false,
+        reason: `模块 ${moduleId} 引用了当前无法评估的触发词（${unevaluated.tokens.join('、')}），不挂载`,
+      };
+    }
 
     if (!plan.mounted.some((item) => item.id === module.id)) {
       const skipped = plan.skipped.find((item) => item.id === module.id);
@@ -277,7 +355,12 @@ export class HumanlikeRemakeWorld implements World {
 
     // 一次调用只刷新一次台账、只规划一次。
     this.ledger.refresh();
-    const plan = planTurn(pack.modules, this.factsFor(pack, session.id));
+    const { plan, unevaluable } = this.planFor(
+      pack,
+      CONTEXT_FREE_TRIGGER_TOKENS,
+      CONTEXT_FREE_TRIGGERS,
+      session.id,
+    );
     const lines: string[] = [];
     for (const mounted of plan.mounted) {
       const module = pack.modules.find((item) => item.id === mounted.id);
@@ -292,6 +375,10 @@ export class HumanlikeRemakeWorld implements World {
           `- ${module.id}/${binding.id}（${binding.implementation}）：${implementation?.description ?? '实现未登记'} 权限：${permissions}`,
         );
       }
+    }
+    // 不可评估的模块不挂载，但要在目录里说清原因，不静默消失。
+    for (const item of unevaluable) {
+      lines.push(`- ${item.id}：未挂载（引用了本次无法评估的触发词：${item.tokens.join('、')}）`);
     }
     const header = `可用能力（包 ${pack.playbook.id}@${pack.playbook.version}，会话 ${session.id}）：`;
     return lines.length === 0 ? `${header}\n（没有可用能力）` : `${header}\n${lines.join('\n')}`;
@@ -325,8 +412,13 @@ export class HumanlikeRemakeWorld implements World {
 
     // 一次调用只刷新一次台账、只规划一次，后面都用这份结果。
     this.ledger.refresh();
-    const plan = planTurn(pack.modules, this.factsFor(pack, session.id));
-    const availability = this.checkAvailability(pack, plan, moduleId, toolId, session.id);
+    const { plan, unevaluable } = this.planFor(
+      pack,
+      CONTEXT_FREE_TRIGGER_TOKENS,
+      CONTEXT_FREE_TRIGGERS,
+      session.id,
+    );
+    const availability = this.checkAvailability(pack, plan, unevaluable, moduleId, toolId, session.id);
     if (!availability.ok) return reject(availability.reason);
 
     const argsProblem = checkArgs(availability.binding, innerArgs);
@@ -367,7 +459,11 @@ export class HumanlikeRemakeWorld implements World {
     let text: string;
     try {
       const result = await availability.implementation.run(innerArgs, { host });
-      text = result.text;
+      // tool_receipt 通道按需返回：模块声明了它，详细说明就随这次回执一起给出。
+      const detail = availability.module.inject.includes('tool_receipt')
+        ? promptTextOf(availability.pack.files, availability.module.prompt)
+        : undefined;
+      text = detail === undefined ? result.text : `${detail}\n\n${result.text}`;
     } catch (error) {
       return reject(
         error instanceof ImplementationArgError
@@ -462,21 +558,28 @@ export class HumanlikeRemakeWorld implements World {
 
   /* ── 生命周期 ────────────────────────────────────────────────── */
 
+  /** 断开宿主并作废旧附注：队列里还没渲染的项一律变成 null。 */
+  private detachHost(): void {
+    this.notePump.detach();
+    this.host = undefined;
+  }
+
   async start(host: WorldHost): Promise<void> {
-    // 重复调用先清掉旧定时器；即使本次被写权拒绝，也不留悬挂的定时器。
+    // 重复调用先清掉旧定时器与旧附注；即使本次被写权拒绝，也不留悬挂的项。
     this.ticker.stop();
+    this.detachHost();
     const blocked = legacyWriteHolderReason(readLegacyEnableGate(this.opts.botDir));
-    if (blocked !== undefined) {
-      this.host = undefined;
-      throw new Error(blocked);
-    }
+    if (blocked !== undefined) throw new Error(blocked);
     this.host = host;
+    // 首次挂载或游标回退只记基线：不追挂载前的历史，也不因回退长期不投递。
+    this.establishBaseline(host);
     this.refresh();
+    this.notePump.arm(host);
     this.ticker.start(() => this.refresh(), PACK_REFRESH_MS);
   }
 
   async stop(): Promise<void> {
     this.ticker.stop();
-    this.host = undefined;
+    this.detachHost();
   }
 }

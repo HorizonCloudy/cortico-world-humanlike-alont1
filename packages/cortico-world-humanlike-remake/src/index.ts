@@ -7,6 +7,7 @@ import { HUMANLIKE_REMAKE_DEFAULTS, type HumanlikeRemakeSection } from './config
 import { WORLD_ID } from './identity.ts';
 import { legacyWriteHolderReason, readLegacyEnableGate } from './legacy.ts';
 import { EXEC_SUMMARY, EXEC_TOOL_PARAMETERS, LIST_SUMMARY, LIST_TOOL_PARAMETERS, TEXT } from './text.ts';
+import { TURN_NOTE_TAGS, TURN_NOTE_TYPE } from './turn.ts';
 import { HumanlikeRemakeWorld, TOOL_EXEC, TOOL_LIST } from './world.ts';
 
 export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
@@ -24,7 +25,7 @@ export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
       dataDir: ctx.dataDir,
       packageDir: ctx.packageDir,
     }),
-  // 实例的 tools() 是这里的子集；本票不推出事件。
+  // 实例的 tools() 是这里的子集。
   describe: {
     tools: [
       {
@@ -42,7 +43,14 @@ export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
         summary: EXEC_SUMMARY,
       },
     ],
-    events: [],
+    events: [
+      {
+        type: TURN_NOTE_TYPE,
+        description: '随轮投递的模块附注：只在有新来信且命中模块时投递；不写系统前缀，不单独唤醒模型。',
+        trigger: 'piggyback',
+        tags: TURN_NOTE_TAGS,
+      },
+    ],
   },
 };
 
@@ -56,3 +64,4 @@ export { AuthorizationLedger, authorizationKey } from './ledger.ts';
 export { readLegacyEnableGate } from './legacy.ts';
 export type { LegacyGate } from './legacy.ts';
 export { isInsideRoot, loadPack } from './loader.ts';
+export { TURN_NOTE_TYPE } from './turn.ts';

@@ -13,11 +13,13 @@ import {
   HumanlikeRemakeWorld,
   TOOL_EXEC,
   TOOL_LIST,
+  TURN_NOTE_TYPE,
   authorizationKey,
+  loadPack,
   readLegacyEnableGate,
 } from '../src/index.ts';
 import type { ModuleFixture } from './helpers/pack.ts';
-import { defaultModule, tempDir, writePack } from './helpers/pack.ts';
+import { defaultModule, purePromptPack, tempDir, writePack } from './helpers/pack.ts';
 import { event, makeFakeHost, noopLogger, type FakeHost } from './helpers/fake-host.ts';
 
 const PACKAGE_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -40,6 +42,8 @@ interface HarnessOptions {
   readonly grants?: readonly GrantFixture[];
   readonly always?: string;
   readonly panelKeys?: readonly string[];
+  /** 第一次 pushDeferred 抛错，用来验证附注队列失败后可恢复。 */
+  readonly failDeferredOnce?: boolean;
 }
 
 interface Harness {
@@ -114,7 +118,20 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
   t.after(async () => {
     await world.stop();
   });
-  const host = makeFakeHost([event(1, '会话里聊到了蓝灯。')]);
+  const baseHost = makeFakeHost([event(1, '会话里聊到了蓝灯。')]);
+  let failDeferred = options.failDeferredOnce === true;
+  const host: FakeHost = failDeferred
+    ? {
+        ...baseHost,
+        pushDeferred: (input, opts) => {
+          if (failDeferred) {
+            failDeferred = false;
+            throw new Error('队列已满');
+          }
+          baseHost.pushDeferred(input, opts);
+        },
+      }
+    : baseHost;
   if (options.start !== false) await world.start(host);
   return {
     world,
@@ -146,6 +163,23 @@ const callExec = async (
 const textOf = (outcome: string | ToolOutcome): string => (typeof outcome === 'string' ? outcome : outcome.text);
 const isFailed = (outcome: string | ToolOutcome): boolean =>
   typeof outcome !== 'string' && outcome.failed === true;
+
+/** 模拟一封真正进上下文的新来信；附注只看它之后的事件。 */
+const pushIncoming = async (
+  h: Harness,
+  text: string,
+  meta?: Record<string, unknown>,
+  senderKey?: string,
+): Promise<void> => {
+  await h.host.pushEvent({
+    type: 'test.message',
+    ts: new Date(0).toISOString(),
+    source: 'test',
+    text,
+    ...(senderKey === undefined ? {} : { senderKey }),
+    ...(meta === undefined ? {} : { meta }),
+  });
+};
 
 const baseExec = {
   operationId: 'op-1',
@@ -209,7 +243,7 @@ test('list 只列当前可用能力；纯提示词模块也列出', async (t) =>
   assert.match(text, /- memory：模块/, '没有工具的纯提示词模块也要列出');
   assert.match(text, /lookup\/lookup_local/);
   assert.doesNotMatch(text, /lookup_second/, '未授权工具不应出现在 list');
-  assert.doesNotMatch(text, /turn_tool/, '当轮触发通道未接（#5），不应出现在 list');
+  assert.doesNotMatch(text, /turn_tool/, 'list 入口没有当轮上下文，direct_request 不可评估，模块不挂载，工具也不列');
 });
 
 test('exec：会话、发言人、包版本、参数、授权任一不满足都不返回数据', async (t) => {
@@ -405,6 +439,120 @@ test('未授权的工具模块不进静态前缀；停用的模块也不进', as
   writeGrants(h.settingsPath, [{ toolId: 'lookup_tool' }], 'test-pack', { 'toolmod.enabled': false });
   h.world.refresh();
   assert.doesNotMatch(h.world.envPromptVars()?.['humanlike_static_prefix'] ?? '', /工具模块正文/);
+});
+
+test('当轮附注：零工具调用的一轮也拿到纯提示词模块正文', async (t) => {
+  const h = await harness(t, { modules: purePromptPack() });
+  assert.equal(h.host.pushed.length, 0);
+
+  assert.equal(await h.host.renderNext(), null, '没有新来信时不投递');
+  assert.equal(h.host.pushed.length, 0, '附注不推即时事件');
+
+  await pushIncoming(h, '在吗？');
+  const note = await h.host.renderNext();
+  assert.equal(typeof note, 'string');
+  assert.match(note as string, /口风提示：先听人说完，再答。/);
+  assert.equal(h.host.pushed.length, 1, '只有那封来信被落库，附注本身不推即时事件');
+
+  const next = h.host.deferred.at(-1);
+  assert.equal(next?.spec.type, TURN_NOTE_TYPE);
+  assert.equal(next?.trigger, 'piggyback', '附注只随轮投递，不单独唤醒模型');
+});
+
+test('当轮附注：没有新来信时 render 返回 null，不投递也不推即时事件', async (t) => {
+  const h = await harness(t, { modules: purePromptPack() });
+  const before = h.host.pushed.length;
+
+  assert.equal(await h.host.renderNext(), null);
+  assert.equal(h.host.pushed.length, before);
+  const next = h.host.deferred.at(-1);
+  assert.equal(next?.trigger, 'piggyback', '下一条附注仍只是 piggyback，留在队列里等下一轮');
+});
+
+test('当轮附注：多轮之后静态前缀哈希不变，只有附注内容变化', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'static', inject: ['static_prefix'], tools: [], prompt: '固定前缀正文。' }),
+      ...purePromptPack(),
+      defaultModule({
+        id: 'speaker-only',
+        when: ['speaker_known'],
+        inject: ['turn_event'],
+        tools: [],
+        prompt: '已确认发言人时的附注。',
+      }),
+    ],
+  });
+  const prefix = (): string => h.world.envPromptVars()?.['humanlike_static_prefix'] ?? '';
+  const hash = (): string => createHash('sha256').update(prefix()).digest('hex');
+  const before = hash();
+  assert.match(prefix(), /固定前缀正文/);
+  assert.doesNotMatch(prefix(), /口风提示|已确认发言人/);
+
+  await pushIncoming(h, '第一封');
+  const first = await h.host.renderNext();
+  assert.equal(typeof first, 'string');
+  assert.match(first as string, /口风提示/);
+  assert.doesNotMatch(first as string, /已确认发言人/);
+  assert.doesNotMatch(first as string, /固定前缀正文/);
+  h.world.refresh();
+  assert.equal(hash(), before, '第一轮之后前缀逐字节不变');
+
+  await pushIncoming(h, '第二封', { senderId: 'u-1' });
+  const second = await h.host.renderNext();
+  assert.match(second as string, /已确认发言人/);
+  assert.notEqual(second, first, '事实变化只改附注');
+  h.world.refresh();
+  assert.equal(hash(), before, '第二轮之后前缀仍逐字节不变');
+});
+
+test('回执通道：tool_receipt 模块正文只在 exec 回执里按需返回', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({
+        id: 'lookup',
+        inject: ['tool_receipt'],
+        prompt: '详细查词说明：只查当前会话。',
+        tools: [{ id: 'lookup_local' }],
+      }),
+    ],
+    grants: [{ toolId: 'lookup_local' }],
+  });
+
+  assert.doesNotMatch(h.world.envPromptVars()?.['humanlike_static_prefix'] ?? '', /详细查词说明/);
+
+  await pushIncoming(h, '蓝灯是什么意思？');
+  const note = await h.host.renderNext();
+  assert.doesNotMatch(note ?? '', /详细查词说明/);
+
+  const listed = textOf(await callList(h.world));
+  assert.doesNotMatch(listed, /详细查词说明/, 'list 只是目录，不给详细内容');
+
+  const outcome = await callExec(h.world, baseExec);
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+  assert.match(textOf(outcome), /详细查词说明/, '回执按需带出模块正文');
+  assert.match(textOf(outcome), /本地词典/, '实现结果也在回执里');
+});
+
+test('纯提示词模块只声明 tool_receipt 时壳不挂载（共享校验器已拒绝）', async (t) => {
+  const h = await harness(t, {
+    modules: [defaultModule({ id: 'bad', inject: ['tool_receipt'], tools: [], prompt: '没有工具的纯提示词。' })],
+  });
+
+  const lamp = h.world.webUi().lamps?.find((item) => item.label === '包');
+  assert.equal(lamp?.state, 'error');
+  assert.match(lamp?.hint ?? '', /校验失败/);
+  assert.equal(h.world.envPromptVars(), null, '不挂载就没有静态前缀');
+
+  const loaded = loadPack({ dataDir: h.dataDir, packsRoot: '', activePack: 'test-pack' });
+  assert.equal(loaded.ok, false);
+  if (!loaded.ok) assert.ok(loaded.issues.some((issue) => issue.code === 'E_INJECT_SHAPE'));
+
+  await pushIncoming(h, '新来信');
+  assert.equal(await h.host.renderNext(), null, '不挂载就不进当轮附注');
+
+  const listed = textOf(await callList(h.world));
+  assert.match(listed, /未挂载任何包/);
 });
 
 test('双写权三态：配置缺失/坏 JSON/enabled 形状 → unknown；worlds 段缺失 → disabled', (t) => {
@@ -672,4 +820,155 @@ test('start 重复调用不抛错，stop 幂等', async (t) => {
   await h.world.start(h.host);
   await h.world.stop();
   await h.world.stop();
+});
+
+test('不可评估的触发词 fail-closed：unless: [quoted_only] 不再永不命中', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({
+        id: 'quoted',
+        when: ['always'],
+        unless: ['quoted_only'],
+        inject: ['static_prefix', 'turn_event'],
+        prompt: '引用才出现的正文。',
+        tools: [{ id: 'lookup_quoted' }],
+      }),
+      defaultModule({ id: 'plain', when: ['always'], inject: ['turn_event'], tools: [], prompt: '常驻附注正文。' }),
+    ],
+    grants: [{ toolId: 'lookup_quoted' }],
+  });
+
+  assert.doesNotMatch(h.world.envPromptVars()?.['humanlike_static_prefix'] ?? '', /引用才出现的正文/);
+
+  const listed = textOf(await callList(h.world));
+  assert.match(listed, /quoted：未挂载（引用了本次无法评估的触发词：quoted_only）/);
+
+  await pushIncoming(h, '在吗');
+  const note = await h.host.renderNext();
+  assert.match(note ?? '', /常驻附注正文/);
+  assert.doesNotMatch(note ?? '', /引用才出现的正文/);
+
+  const outcome = await callExec(h.world, {
+    ...baseExec,
+    operationId: 'op-quoted',
+    moduleId: 'quoted',
+    toolId: 'lookup_quoted',
+  });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /无法评估的触发词/);
+  assert.doesNotMatch(textOf(outcome), /本地词典/);
+});
+
+test('当轮附注：一批多封来信合并事实，后一封空文本不盖掉前一封的 direct_request', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'req', when: ['direct_request'], inject: ['turn_event'], tools: [], prompt: '请求附注。' }),
+    ],
+  });
+  await pushIncoming(h, '有正文');
+  await pushIncoming(h, '');
+  assert.match((await h.host.renderNext()) ?? '', /请求附注/);
+});
+
+test('当轮附注：游标只推进到最后一封来信，不按 latestCursor 吞掉后续附注', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'req', when: ['direct_request'], inject: ['turn_event'], tools: [], prompt: '请求附注。' }),
+    ],
+  });
+  await pushIncoming(h, '第一封');
+  await h.host.pushEvent({
+    type: 'test.message',
+    ts: new Date(0).toISOString(),
+    source: 'test',
+    text: '出站回显',
+    meta: { direction: 'outbound' },
+  });
+
+  assert.match((await h.host.renderNext()) ?? '', /请求附注/);
+  // 第二次渲染从最后一封来信的下一条开始（2 + 1），不是 latest + 1（3 + 1）。
+  await h.host.renderNext();
+  assert.equal(h.host.rangeQueries.at(-1)?.fromCursor, 3);
+});
+
+test('重挂防重：stop→start 后旧队列项渲染成 null，不重复投递', async (t) => {
+  const h = await harness(t, { modules: purePromptPack() });
+  await pushIncoming(h, '第一封');
+  assert.match((await h.host.renderNext()) ?? '', /口风提示/);
+
+  await h.world.stop();
+  await h.world.start(h.host);
+  // 队列里还留着断开前的那一项：代数失效，必须渲染成 null。
+  assert.equal(await h.host.renderNext(), null);
+  // 新挂的项不受旧项影响。
+  await pushIncoming(h, '第二封');
+  assert.match((await h.host.renderNext()) ?? '', /口风提示/);
+});
+
+test('附注入队失败不卡死：pushDeferred 抛错后下一次 start 仍能挂上', async (t) => {
+  const h = await harness(t, { modules: purePromptPack(), failDeferredOnce: true });
+  assert.equal(h.host.deferred.length, 0, '第一次入队失败，队列里没有悬挂项');
+
+  await h.world.start(h.host);
+  assert.equal(h.host.deferred.length, 1, '失败只清在途标记，下一次还能重新排队');
+
+  await pushIncoming(h, '在吗');
+  assert.match((await h.host.renderNext()) ?? '', /口风提示/);
+});
+
+test('游标回退：换到游标更小的宿主后重新立基线，不长期不投递', async (t) => {
+  const h = await harness(t, { modules: purePromptPack(), start: false });
+  const first = makeFakeHost([event(5, '旧会话末尾')]);
+  await h.world.start(first);
+
+  const second = makeFakeHost([event(1, '重启前的旧事件'), event(2, '重启前的旧事件')]);
+  await h.world.stop();
+  await h.world.start(second);
+
+  await second.pushEvent({
+    type: 'test.message',
+    ts: new Date(0).toISOString(),
+    source: 'test',
+    text: '新来信',
+  });
+  assert.match((await second.renderNext()) ?? '', /口风提示/);
+});
+
+test('长停用后只从末尾按 limit 读取，仍能拿到最后一封来信的附注', async (t) => {
+  const h = await harness(t, { modules: purePromptPack() });
+  for (let index = 0; index < 300; index += 1) {
+    await h.host.pushEvent({
+      type: 'test.message',
+      ts: new Date(0).toISOString(),
+      source: 'test',
+      text: `积压 ${index}`,
+    });
+  }
+  await pushIncoming(h, '最后一封');
+
+  assert.match((await h.host.renderNext()) ?? '', /口风提示/);
+  const query = h.host.rangeQueries.at(-1);
+  assert.equal(typeof query?.limit, 'number');
+  assert.ok((query?.limit ?? 0) > 0, '读取必须带 limit');
+});
+
+test('当轮附注：direct_request 与 scene_group/scene_private 真的进入触发匹配', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'req', when: ['direct_request'], inject: ['turn_event'], tools: [], prompt: '请求附注。' }),
+      defaultModule({ id: 'group', when: ['scene_group'], inject: ['turn_event'], tools: [], prompt: '群聊附注。' }),
+      defaultModule({ id: 'priv', when: ['scene_private'], inject: ['turn_event'], tools: [], prompt: '私聊附注。' }),
+    ],
+  });
+
+  await pushIncoming(h, '在吗', undefined, 'group:42');
+  const groupNote = await h.host.renderNext();
+  assert.match(groupNote ?? '', /请求附注/);
+  assert.match(groupNote ?? '', /群聊附注/);
+  assert.doesNotMatch(groupNote ?? '', /私聊附注/);
+
+  await pushIncoming(h, '', undefined, 'private:u-1');
+  const privateNote = await h.host.renderNext();
+  assert.match(privateNote ?? '', /私聊附注/);
+  assert.doesNotMatch(privateNote ?? '', /请求附注|群聊附注/);
 });

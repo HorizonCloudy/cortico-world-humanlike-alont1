@@ -46,6 +46,20 @@ export function defaultModule(overrides: Partial<ModuleFixture> = {}): ModuleFix
   };
 }
 
+/** 极简纯提示词包：没有工具，只走当轮事件附注，用来验证零工具调用的一轮。 */
+export function purePromptPack(overrides: Partial<ModuleFixture> = {}): ModuleFixture[] {
+  return [
+    defaultModule({
+      id: 'voice',
+      when: ['always'],
+      inject: ['turn_event'],
+      tools: [],
+      prompt: '口风提示：先听人说完，再答。\n',
+      ...overrides,
+    }),
+  ];
+}
+
 function toolYaml(tool: ToolFixture): string[] {
   const lines = [
     `  - id: ${tool.id}`,

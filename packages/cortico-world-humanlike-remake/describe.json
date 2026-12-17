@@ -55,7 +55,16 @@
       "summary": "逐次校验后执行一个已授权工具"
     }
   ],
-  "events": [],
+  "events": [
+    {
+      "type": "humanlike-remake.turn_note",
+      "description": "随轮投递的模块附注：只在有新来信且命中模块时投递；不写系统前缀，不单独唤醒模型。",
+      "trigger": "piggyback",
+      "tags": [
+        "snapshot"
+      ]
+    }
+  ],
   "prompts": [
     {
       "key": "worlds.humanlike-remake.envPrompt",
