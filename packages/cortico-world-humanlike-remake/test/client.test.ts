@@ -69,3 +69,85 @@ test('面板 mount 第一件事就是读面板状态：调用落在 authorizatio
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls.sort(), ['grants', 'pending', 'state', 'tools']);
 });
+
+interface StubNode {
+  children: unknown[];
+  textContent: string;
+  classList: { add(): void; remove(): void };
+  append(...items: unknown[]): void;
+  replaceChildren(...items: unknown[]): void;
+}
+
+const stubNode = (): StubNode => ({
+  children: [],
+  textContent: '',
+  classList: { add: () => {}, remove: () => {} },
+  append(this: StubNode, ...items: unknown[]) {
+    this.children.push(...items);
+  },
+  replaceChildren(this: StubNode, ...items: unknown[]) {
+    this.children = items;
+  },
+});
+
+test('回执面板：挂载列出最近回执；get 的结果正文与错误可展开', async () => {
+  const details: StubNode[] = [];
+  let queryButton: { onClick?: () => Promise<void> } | undefined;
+  let setInput: ((value: string) => void) | undefined;
+  const ui = {
+    h: (tag: string) => {
+      const item = stubNode();
+      if (tag === 'details') details.push(item);
+      return item;
+    },
+    sheet: () => ({ el: stubNode(), body: stubNode(), note: stubNode(), desc: null }),
+    msgline: () => stubNode(),
+    rowbar: () => stubNode(),
+    pill: () => stubNode(),
+    placeholder: () => stubNode(),
+    input: (options: { onInput?: (value: string) => void }) => {
+      setInput = options.onInput;
+      return stubNode();
+    },
+    button: (label: string, options?: { onClick?: () => Promise<void> }) => {
+      if (label === '查询') queryButton = options ?? {};
+      return stubNode();
+    },
+    disable: () => ({ dispose: () => {} }),
+  };
+  const calls: string[] = [];
+  const ctx = {
+    ui,
+    root: stubNode(),
+    invoke: async (method: string) => {
+      calls.push(method);
+      if (method === 'get') {
+        return [
+          {
+            operationId: 'op-1',
+            sessionId: 's1',
+            status: 'unknown',
+            summary: '超时',
+            createdAt: 't0',
+            updatedAt: 't1',
+            tool: { pack: { id: 'p', version: '0.1.0' }, toolId: 't' },
+            text: '部分结果',
+            error: '超时',
+          },
+        ];
+      }
+      return [];
+    },
+  };
+
+  const panel = client.panels['receipts'];
+  assert.ok(panel, '客户端必须提供回执面板');
+  await panel.mount(ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(calls.includes('recent'), '挂载先列最近回执');
+
+  setInput?.('op-1');
+  await queryButton?.onClick?.();
+  assert.ok(calls.includes('get'), '查询按 operationId 调 get');
+  assert.equal(details.length, 2, '结果正文与错误各一个可展开块');
+});

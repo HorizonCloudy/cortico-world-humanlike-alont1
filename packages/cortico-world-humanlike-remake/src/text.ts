@@ -12,6 +12,10 @@ export const TEXT = {
     '执行当前包里一个已授权工具。每次调用都重新校验会话、发言人、包版本、实现、参数与授权；任一不满足就不返回数据。同一 operationId 重复调用返回同一回执。',
 } as const;
 
+/** 工具名：定义、回执文案与测试共用一份。 */
+export const TOOL_LIST = 'humanlike_list';
+export const TOOL_EXEC = 'humanlike_exec';
+
 export const LIST_SUMMARY = '列出当前可用能力';
 export const EXEC_SUMMARY = '逐次校验后执行一个已授权工具';
 

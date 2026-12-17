@@ -10,6 +10,7 @@ import {
   AuthorizationLedger,
   HUMANLIKE_REMAKE,
   HumanlikeRemakeWorld,
+  RECEIPTS_PANEL,
   TOOL_EXEC,
   TOOL_LIST,
   TURN_NOTE_TYPE,
@@ -18,6 +19,7 @@ import {
   sessionScope,
 } from '../src/index.ts';
 import type { LegacyGate } from '../src/index.ts';
+import { IMPLEMENTATIONS, ImplementationArgError, type RegisteredImplementation } from '../src/registry.ts';
 import type { WritePhase } from '../src/writer.ts';
 import type { GrantSeed } from './helpers/grants.ts';
 import { seedGrant, writeSettings } from './helpers/grants.ts';
@@ -53,6 +55,8 @@ interface HarnessOptions {
    * 不数「第几次调用」（那会把测试钉在实现细节上）。
    */
   readonly readLegacyGate?: (botDir: string, phase: WritePhase) => LegacyGate;
+  /** 测试缝：替换预审实现的行为（如慢实现），用来模拟超时。 */
+  readonly implementations?: ReadonlyMap<string, RegisteredImplementation>;
 }
 
 interface Harness {
@@ -114,6 +118,7 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
     dataDir,
     packageDir: PACKAGE_DIR,
     ...(options.readLegacyGate === undefined ? {} : { readLegacyGate: options.readLegacyGate }),
+    ...(options.implementations === undefined ? {} : { implementations: options.implementations }),
   });
   t.after(async () => {
     await world.stop();
@@ -157,6 +162,24 @@ function writeLegacyEnabled(botDir: string, enabled: boolean): void {
   writeFileSync(join(botDir, 'config.json'), JSON.stringify({ worlds: { humanlike: { enabled } } }));
 }
 
+/** 手动控制的 promise：卡住实现，模拟慢调用/超时。 */
+function deferred<T>(): { readonly promise: Promise<T>; resolve(value: T): void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+/** 用测试实现替换预审实现（同 id）：只改行为，不改登记的权限。 */
+function overrideImplementation(
+  run: RegisteredImplementation['run'],
+): ReadonlyMap<string, RegisteredImplementation> {
+  const base = IMPLEMENTATIONS.get('builtin.local_dictionary');
+  assert.ok(base, '预审实现存在');
+  return new Map([['builtin.local_dictionary', { ...base, run }]]);
+}
+
 test('describe.json 与 exportDescribe 的结果整文件一致', async (t) => {
   const scratchDir = tempDir('humanlike-describe-');
   t.after(() => rmSync(scratchDir, { recursive: true, force: true }));
@@ -183,8 +206,8 @@ test('定义与工具：id、中文文案、exec 标 write、授权面板已声�
   assert.equal(tools.find((item) => item.name === TOOL_EXEC)?.description, HUMANLIKE_REMAKE.describe?.tools[1]?.description);
 
   const decl = h.world.webUi();
-  assert.deepEqual(decl.panels?.map((panel) => panel.id), [AUTHORIZATION_PANEL]);
-  assert.equal(typeof decl.invoke, 'function', '授权 RPC 经 webUi().invoke 提供');
+  assert.deepEqual(decl.panels?.map((panel) => panel.id), [AUTHORIZATION_PANEL, RECEIPTS_PANEL]);
+  assert.equal(typeof decl.invoke, 'function', '授权与回执 RPC 经 webUi().invoke 提供');
   const envDoc = decl.promptDocs?.find((doc) => doc.role === 'envPrompt');
   assert.ok(envDoc);
   assert.equal(envDoc.key, 'worlds.humanlike-remake.envPrompt');
@@ -723,12 +746,12 @@ test('写权面板映射：三种持有者的灯与徽标文案固定，不出�
   }
 });
 
-test('写权切换瞬间的在途写：副作用只发生一次，以结果未知中止，不写回执；同 id 重试只回人工核对', async (t) => {
+test('写权切换瞬间的在途写：副作用只发生一次，以结果未知中止；回执落 unknown，同 id 重试只回人工核对', async (t) => {
   const h = await harness(t, {
     grants: [{ toolId: 'lookup_local' }],
-    // 实现已经执行、回执即将落盘时翻转：这是最后一个写点。
+    // 实现已经执行、成功回执即将落盘时翻转：这是最后一个写点。
     readLegacyGate: (botDir, phase) => {
-      if (phase === 'before-receipt') writeLegacyEnabled(botDir, true);
+      if (phase === 'before-final-receipt') writeLegacyEnabled(botDir, true);
       return readLegacyEnableGate(botDir);
     },
   });
@@ -742,15 +765,26 @@ test('写权切换瞬间的在途写：副作用只发生一次，以结果未�
   assert.match(textOf(outcome), /不重试/);
   assert.doesNotMatch(textOf(outcome), /找到「蓝灯」/);
   assert.equal(h.host.storeReads(), readsBefore + 1, '副作用只发生一次，没有重试');
-  assert.equal(existsSync(h.receiptsPath), false, '失去写权后不再落回执');
+  const receiptFile = JSON.parse(readFileSync(h.receiptsPath, 'utf8')) as {
+    receipts: Array<{ operationId: string; status: string }>;
+  };
+  const record = receiptFile.receipts.find((item) => item.operationId === 'op-inflight');
+  assert.equal(record?.status, 'unknown', '失去写权时持久化的是 unknown，不是停在 running');
 
-  // 恢复可写后同一 operationId 重试：去重标记命中，只回人工核对，不再次执行。
+  // 恢复可写后同一 operationId 重试：命中 unknown，只回人工核对，不再次执行。
   writeLegacyEnabled(h.botDir, false);
   h.world.refresh();
   const retry = await callExec(h.world, { ...baseExec, operationId: 'op-inflight' });
   assert.ok(isFailed(retry));
+  assert.match(textOf(retry), /结果未知/);
   assert.match(textOf(retry), /人工核对/);
   assert.equal(h.host.storeReads(), readsBefore + 1, '重试不再次执行副作用');
+
+  // 同一内容换个新 operationId：去重键命中未知回执，同样拒绝，不重发。
+  const otherId = await callExec(h.world, { ...baseExec, operationId: 'op-inflight-other' });
+  assert.ok(isFailed(otherId));
+  assert.match(textOf(otherId), /不会重新执行/);
+  assert.equal(h.host.storeReads(), readsBefore + 1, '换 id 也不重发同一内容的副作用');
 
   const conflict = await callExec(h.world, {
     ...baseExec,
@@ -761,7 +795,42 @@ test('写权切换瞬间的在途写：副作用只发生一次，以结果未�
   assert.match(textOf(conflict), /去重键不同/);
 });
 
-test('写权切换在检查通过之后、实现调用之前：中止且不执行副作用', async (t) => {
+test('未知回执跨重启仍然生效：新实例读回 unknown，同一 operationId 不重发副作用', async (t) => {
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    readLegacyGate: (botDir, phase) => {
+      if (phase === 'before-final-receipt') writeLegacyEnabled(botDir, true);
+      return readLegacyEnableGate(botDir);
+    },
+  });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+
+  const first = await callExec(h.world, { ...baseExec, operationId: 'op-restart' });
+  assert.ok(isFailed(first), textOf(first));
+  assert.match(textOf(first), /结果未知/);
+  const reads = h.host.storeReads();
+
+  // 模拟重启：旧世界停用、停掉当前 World，在同一数据目录上新建一个实例。
+  writeLegacyEnabled(h.botDir, false);
+  await h.world.stop();
+  const second = new HumanlikeRemakeWorld({
+    cfg: h.cfg,
+    botDir: h.botDir,
+    dataDir: h.dataDir,
+    packageDir: PACKAGE_DIR,
+  });
+  t.after(async () => second.stop());
+  await second.start(h.host);
+
+  const again = await callExec(second, { ...baseExec, operationId: 'op-restart' });
+  assert.ok(isFailed(again), textOf(again));
+  assert.match(textOf(again), /结果未知/);
+  assert.match(textOf(again), /人工核对/);
+  assert.equal(h.host.storeReads(), reads, '重启后的实例也不重发副作用');
+});
+
+test('写权切换在检查通过之后、实现调用之前：中止且不执行副作用，回执记确定失败', async (t) => {
   const h = await harness(t, {
     grants: [{ toolId: 'lookup_local' }],
     readLegacyGate: (botDir, phase) => {
@@ -777,10 +846,17 @@ test('写权切换在检查通过之后、实现调用之前：中止且不执�
   assert.ok(isFailed(outcome));
   assert.match(textOf(outcome), /旧世界人味正在运行/);
   assert.equal(h.host.storeReads(), readsBefore, '调用前发现写权转走，不执行副作用');
-  assert.equal(existsSync(h.receiptsPath), false);
+  const receiptFile = JSON.parse(readFileSync(h.receiptsPath, 'utf8')) as {
+    receipts: Array<{ operationId: string; status: string }>;
+  };
+  assert.equal(
+    receiptFile.receipts.find((item) => item.operationId === 'op-pre')?.status,
+    'failed',
+    '没有副作用：回执是确定失败，不是未完成',
+  );
 });
 
-test('复读阶段：一次成功 exec 覆盖入口、实现前、回执前三个写点', async (t) => {
+test('复读阶段：一次成功 exec 覆盖入口、执行中回执、实现前与最终回执四个写点', async (t) => {
   const seen: WritePhase[] = [];
   const h = await harness(t, {
     grants: [{ toolId: 'lookup_local' }],
@@ -795,7 +871,12 @@ test('复读阶段：一次成功 exec 覆盖入口、实现前、回执前三�
   seen.length = 0;
   const outcome = await callExec(h.world, { ...baseExec, operationId: 'op-phases' });
   assert.equal(isFailed(outcome), false, textOf(outcome));
-  for (const phase of ['entry', 'before-implementation', 'before-receipt'] as const) {
+  for (const phase of [
+    'entry',
+    'before-running-receipt',
+    'before-implementation',
+    'before-final-receipt',
+  ] as const) {
     assert.ok(seen.includes(phase), `缺少复读阶段 ${phase}，实际：${seen.join(', ')}`);
   }
 });
@@ -806,7 +887,7 @@ test('在途写的另一侧：最后一次复读通过后写权才翻转，事�
     readLegacyGate: (botDir, phase) => {
       // 先按当时的状态判定；判定返回可写之后、回执落盘之前才翻转。
       const gate = readLegacyEnableGate(botDir);
-      if (phase === 'before-receipt') writeLegacyEnabled(botDir, true);
+      if (phase === 'before-final-receipt') writeLegacyEnabled(botDir, true);
       return gate;
     },
   });
@@ -1005,6 +1086,269 @@ test('回执损坏时拒绝执行，不调用实现', async (t) => {
     assert.match(textOf(outcome), /回执账本/);
     assert.equal(h.host.storeReads(), 0, '无法确认是否重复时不应执行实现');
   }
+});
+
+test('并发重复投递同一 operationId：只执行一次，两次拿到同一结果', async (t) => {
+  const gate = deferred<void>();
+  let runs = 0;
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    implementations: overrideImplementation(async () => {
+      runs += 1;
+      await gate.promise;
+      return { text: '慢成功' };
+    }),
+  });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+
+  const first = callExec(h.world, { ...baseExec, operationId: 'op-concurrent' });
+  const second = callExec(h.world, { ...baseExec, operationId: 'op-concurrent' });
+  gate.resolve();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(runs, 1, '同一 operationId 只执行一次');
+  assert.match(textOf(a), /慢成功/);
+  assert.match(textOf(b), /慢成功/);
+});
+
+test('超时后先查回执：再次投递命中已记录结果，不重执行；已中止的投递不重放旧结果', async (t) => {
+  const h = await harness(t, { grants: [{ toolId: 'lookup_local' }] });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+
+  const first = await callExec(h.world, { ...baseExec, operationId: 'op-timeout-hit' });
+  assert.equal(isFailed(first), false, textOf(first));
+  const reads = h.host.storeReads();
+
+  // 超时/放弃后同一 operationId 再投递（新的调用）：先查回执，命中就原样返回，不再执行。
+  const replay = await callExec(h.world, { ...baseExec, operationId: 'op-timeout-hit' });
+  assert.equal(textOf(replay), textOf(first));
+  assert.equal(h.host.storeReads(), reads, '回执命中不重执行');
+
+  // 已中止的投递不重放：中止检查先于回执重放，不假装这次完成了旧操作。
+  const controller = new AbortController();
+  controller.abort();
+  const aborted = await callExec(h.world, { ...baseExec, operationId: 'op-timeout-hit' }, 'sess-1', {
+    signal: controller.signal,
+  });
+  assert.ok(isFailed(aborted), textOf(aborted));
+  assert.match(textOf(aborted), /中止/);
+  assert.doesNotMatch(textOf(aborted), /本地词典/);
+  assert.equal(h.host.storeReads(), reads);
+});
+
+test('撤销授权后不返回旧成功结果：回执重放排在授权检查之后', async (t) => {
+  const h = await harness(t, { grants: [{ toolId: 'lookup_local' }] });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+  const first = await callExec(h.world, { ...baseExec, operationId: 'op-revoked' });
+  assert.equal(isFailed(first), false, textOf(first));
+  assert.match(textOf(first), /本地词典/);
+
+  writeGrants(h.settingsPath, []);
+  h.world.refresh();
+  const again = await callExec(h.world, { ...baseExec, operationId: 'op-revoked' });
+  assert.ok(isFailed(again), textOf(again));
+  assert.doesNotMatch(textOf(again), /本地词典/, '撤销授权后不得返回旧结果');
+  assert.match(textOf(again), /未授权|已登记请求/);
+});
+
+test('同一内容换新 operationId：命中已有成功回执，不重执行', async (t) => {
+  const h = await harness(t, { grants: [{ toolId: 'lookup_local' }] });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+
+  const first = await callExec(h.world, { ...baseExec, operationId: 'op-content-1' });
+  assert.equal(isFailed(first), false, textOf(first));
+  const reads = h.host.storeReads();
+
+  const second = await callExec(h.world, { ...baseExec, operationId: 'op-content-2' });
+  assert.equal(textOf(second), textOf(first), '同内容直接复用回执');
+  assert.equal(h.host.storeReads(), reads, '同一去重键不重执行');
+});
+
+test('确定失败可换新 operationId 重试；同一 id 只回失败记录', async (t) => {
+  let calls = 0;
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    implementations: overrideImplementation(async () => {
+      calls += 1;
+      if (calls === 1) throw new ImplementationArgError('term 不能为空');
+      return { text: '执行成功' };
+    }),
+  });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+
+  const bad = await callExec(h.world, { ...baseExec, operationId: 'op-failed' });
+  assert.ok(isFailed(bad), textOf(bad));
+  assert.match(textOf(bad), /参数不合法/);
+  const receiptFile = JSON.parse(readFileSync(h.receiptsPath, 'utf8')) as {
+    receipts: Array<{ operationId: string; status: string }>;
+  };
+  assert.equal(receiptFile.receipts.find((item) => item.operationId === 'op-failed')?.status, 'failed');
+
+  const reads = h.host.storeReads();
+  const repeat = await callExec(h.world, { ...baseExec, operationId: 'op-failed' });
+  assert.match(textOf(repeat), /确定失败/);
+  assert.match(textOf(repeat), /重试/);
+  assert.equal(h.host.storeReads(), reads, '同一 id 不再执行');
+
+  // 同参数换新 id：确定失败不占位，允许再试一次。
+  const retry = await callExec(h.world, { ...baseExec, operationId: 'op-failed-2' });
+  assert.equal(isFailed(retry), false, textOf(retry));
+  assert.match(textOf(retry), /执行成功/);
+  assert.equal(calls, 2);
+});
+
+test('并发重复投递：第二个调用被中止时不再等共享结果，第一个照常完成', async (t) => {
+  const gate = deferred<void>();
+  let runs = 0;
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    implementations: overrideImplementation(async () => {
+      runs += 1;
+      await gate.promise;
+      return { text: '慢成功' };
+    }),
+  });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+
+  const controller = new AbortController();
+  const first = callExec(h.world, { ...baseExec, operationId: 'op-two' });
+  const second = callExec(h.world, { ...baseExec, operationId: 'op-two' }, 'sess-1', {
+    signal: controller.signal,
+  });
+  controller.abort();
+  const secondOutcome = await second;
+  assert.ok(isFailed(secondOutcome), textOf(secondOutcome));
+  assert.match(textOf(secondOutcome), /中止/);
+
+  gate.resolve();
+  const firstOutcome = await first;
+  assert.match(textOf(firstOutcome), /慢成功/);
+  assert.equal(runs, 1, '底层只执行一次');
+});
+
+test('超时且没有完成回执：结果未知，不重试，不落成功回执', async (t) => {
+  const controller = new AbortController();
+  let runs = 0;
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    implementations: overrideImplementation(async (_args, ctx) => {
+      runs += 1;
+      await new Promise<void>((resolve) => {
+        if (ctx.signal?.aborted === true) {
+          resolve();
+          return;
+        }
+        ctx.signal?.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return { text: '迟到的成功不应被采纳' };
+    }),
+  });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+
+  const pending = callExec(h.world, { ...baseExec, operationId: 'op-timeout-miss' }, 'sess-1', {
+    signal: controller.signal,
+  });
+  controller.abort();
+  const outcome = await pending;
+  assert.ok(isFailed(outcome), textOf(outcome));
+  assert.match(textOf(outcome), /结果未知/);
+  assert.match(textOf(outcome), /不重试/);
+  assert.match(textOf(outcome), /人工核对/);
+  assert.doesNotMatch(textOf(outcome), /迟到的成功不应被采纳/);
+  assert.equal(runs, 1);
+
+  const file = JSON.parse(readFileSync(h.receiptsPath, 'utf8')) as {
+    receipts: Array<{ operationId: string; status: string }>;
+  };
+  const record = file.receipts.find((item) => item.operationId === 'op-timeout-miss');
+  assert.notEqual(record?.status, 'succeeded', '不落半条成功');
+
+  // 同一 operationId 再投递：只回记录，绝不再执行。
+  const again = await callExec(h.world, { ...baseExec, operationId: 'op-timeout-miss' });
+  assert.ok(isFailed(again), textOf(again));
+  assert.match(textOf(again), /不会重发副作用|尚未完成|结果未知/);
+  assert.equal(runs, 1, '同一 operationId 不再执行');
+});
+
+test('signal 已中止：不登记授权、不写回执、不执行实现', async (t) => {
+  const controller = new AbortController();
+  controller.abort();
+
+  const granted = await harness(t, { grants: [{ toolId: 'lookup_local' }] });
+  await pushIncoming(granted.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await granted.host.renderNext();
+  const reads = granted.host.storeReads();
+  const outcome = await callExec(granted.world, { ...baseExec, operationId: 'op-pre-aborted' }, 'sess-1', {
+    signal: controller.signal,
+  });
+  assert.ok(isFailed(outcome), textOf(outcome));
+  assert.match(textOf(outcome), /中止/);
+  assert.match(textOf(outcome), /没有产生副作用/);
+  assert.equal(granted.host.storeReads(), reads, '中止时不执行实现');
+  assert.equal(existsSync(granted.receiptsPath), false, '中止时不写回执');
+
+  // 未授权时也一样：中止先于待确认请求的登记。
+  const ungranted = await harness(t, {});
+  await pushIncoming(ungranted.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await ungranted.host.renderNext();
+  const blocked = await callExec(ungranted.world, { ...baseExec, operationId: 'op-pre-aborted-2' }, 'sess-1', {
+    signal: controller.signal,
+  });
+  assert.ok(isFailed(blocked), textOf(blocked));
+  assert.match(textOf(blocked), /中止/);
+  assert.equal(
+    existsSync(join(ungranted.dataDir, 'humanlike-remake', 'pending.json')),
+    false,
+    '中止时不登记待确认请求',
+  );
+});
+
+test('回执面板 RPC：按 operationId 查状态、时间、摘要，并列出最近若干条', async (t) => {
+  const h = await harness(t, { grants: [{ toolId: 'lookup_local' }] });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+  const outcome = await callExec(h.world, { ...baseExec, operationId: 'op-query' });
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+
+  const invoke = h.world.webUi().invoke;
+  assert.ok(invoke !== undefined, '回执面板经 webUi().invoke 提供');
+
+  const recent = (await invoke(RECEIPTS_PANEL, 'recent', [5])) as Array<Record<string, unknown>>;
+  const hit = recent.find((item) => item.operationId === 'op-query');
+  assert.ok(hit, '最近列表包含刚执行的操作');
+  assert.equal(hit.status, 'succeeded');
+  assert.equal(typeof hit.createdAt, 'string');
+  assert.equal(typeof hit.updatedAt, 'string');
+  assert.equal(typeof hit.summary, 'string');
+
+  const found = (await invoke(RECEIPTS_PANEL, 'get', ['op-query'])) as Array<Record<string, unknown>>;
+  assert.equal(found.length, 1);
+  assert.match(String(found[0]?.text), /本地词典/);
+
+  const state = (await invoke(RECEIPTS_PANEL, 'state', [])) as Record<string, unknown>;
+  assert.equal(state.error, null);
+  assert.match(String(state.path), /receipts\.json$/);
+
+  await assert.rejects(async () => invoke(RECEIPTS_PANEL, 'get', []), /operationId/);
+  await assert.rejects(async () => invoke(RECEIPTS_PANEL, 'recent', [0]), /limit/);
+});
+
+test('回执损坏时面板查询报错，不返回空列表冒充没有记录', async (t) => {
+  const h = await harness(t, {});
+  mkdirSync(join(h.dataDir, 'humanlike-remake'), { recursive: true });
+  writeFileSync(h.receiptsPath, '{ not json', 'utf8');
+
+  const invoke = h.world.webUi().invoke;
+  assert.ok(invoke !== undefined);
+  await assert.rejects(async () => invoke(RECEIPTS_PANEL, 'recent', []), /回执账本不可读/);
+  const state = (await invoke(RECEIPTS_PANEL, 'state', [])) as Record<string, unknown>;
+  assert.match(String(state.error), /回执账本不可读/);
 });
 
 test('不写 config.json；失败不写回执，成功才写；设置文件只读不改', async (t) => {

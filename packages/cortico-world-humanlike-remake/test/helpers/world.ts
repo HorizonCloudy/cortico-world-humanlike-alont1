@@ -24,11 +24,21 @@ export function tool(world: HumanlikeRemakeWorld, name: string): ToolDef {
 export const callList = async (world: HumanlikeRemakeWorld, role = 'sess-1'): Promise<string | ToolOutcome> =>
   tool(world, TOOL_LIST).handler({}, callContext(role));
 
+/** exec 的调用选项：signal 模拟宿主超时/放弃。 */
+export interface ExecOptions {
+  readonly signal?: AbortSignal;
+}
+
 export const callExec = async (
   world: HumanlikeRemakeWorld,
   args: Record<string, unknown>,
   role = 'sess-1',
-): Promise<string | ToolOutcome> => tool(world, TOOL_EXEC).handler(args, callContext(role));
+  options: ExecOptions = {},
+): Promise<string | ToolOutcome> =>
+  tool(world, TOOL_EXEC).handler(args, {
+    ...callContext(role),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
 
 export const textOf = (outcome: string | ToolOutcome): string =>
   typeof outcome === 'string' ? outcome : outcome.text;

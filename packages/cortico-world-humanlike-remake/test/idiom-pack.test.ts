@@ -257,10 +257,15 @@ test('壳内往返：导入→启用→授权→触发→执行→返回→卸�
   assert.equal(textOf(replay), textOf(outcome), '回执跨卸载重装仍在');
   assert.equal(h.host.storeReads(), readsBefore, '命中回执不重新执行实现');
 
-  const fresh = await callExec(reinstalled, execArgs({ operationId: 'op-2' }), SESSION_A);
+  // 同一内容换新 operationId：仍复用回执，不重发副作用。
+  const sameContent = await callExec(reinstalled, execArgs({ operationId: 'op-2' }), SESSION_A);
+  assert.equal(textOf(sameContent), textOf(outcome), '同一去重键换 id 也复用回执');
+  assert.equal(h.host.storeReads(), readsBefore, '同一去重键不重新执行');
+
+  // 不同内容才会重新执行。
+  const fresh = await callExec(reinstalled, execArgs({ operationId: 'op-3', args: { term: '量子玫瑰' } }), SESSION_A);
   assert.equal(isFailed(fresh), false, textOf(fresh));
-  assert.match(textOf(fresh), /指对方突然沉默/);
-  assert.equal(h.host.storeReads(), readsBefore + 1, '新 operationId 才重新执行');
+  assert.equal(h.host.storeReads(), readsBefore + 1, '不同内容才重新执行');
   await reinstalled.stop();
 });
 

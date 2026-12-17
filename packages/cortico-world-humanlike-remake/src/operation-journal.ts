@@ -1,0 +1,297 @@
+/**
+ * 操作日志：一次 humanlike_exec 从「执行中」到最终回执的生命周期。
+ *
+ * world.ts 只做入口编排（写权、会话、挂载、授权）；这里负责回执状态机：
+ * - 同一 operationId 的并发投递共用一份执行，每个调用仍与自己的中止信号赛跑；
+ * - 同一去重键的另一次投递先查回执：成功直接返回，未完成/未知拒绝，绝不重发副作用；
+ * - 执行前落「执行中」，执行后落成功/确定失败/结果未知；
+ * - 结果未知的内存标记：回执写不进去时也不重发。
+ *
+ * 「执行中」与「成功」两条回执过写权闸；失败/未知的收尾记录不过闸：
+ * 它们只是壳自己命名空间里的账本（不碰旧世界数据），丢了会让重启后把在途写误读成
+ * 「还在跑」。写权闸保护的是共享状态与对外副作用，不是这份账本。
+ */
+import type { ToolOutcome, WorldHost } from 'cortico/core/types.ts';
+import type { Clock } from './clock.ts';
+import {
+  receiptKey,
+  replayText,
+  type Receipt,
+  type ReceiptBase,
+  type ReceiptStore,
+} from './receipts.ts';
+import {
+  ImplementationArgError,
+  type RegisteredImplementation,
+} from './registry.ts';
+import { TOOL_EXEC } from './text.ts';
+import type { TurnContext } from './turn.ts';
+import { isAborted, messageOf, raceAbort } from './util.ts';
+import { ABORTED_BEFORE_TEXT, WriteBlocked, unknownResultText, type WritePhase } from './writer.ts';
+
+/** 面向模型的失败回执：统一带工具名前缀。 */
+export const execFailure = (text: string): ToolOutcome => ({
+  text: `${TOOL_EXEC}：${text}`,
+  failed: true,
+});
+
+/** 拒绝执行（前置条件不满足，没有产生副作用）。 */
+export const execRejection = (reason: string): ToolOutcome => execFailure(`拒绝：${reason}`);
+
+const SUMMARY_LIMIT = 160;
+
+/** 回执摘要：压成一行，超长截断。 */
+function summarize(text: string): string {
+  const line = text.replace(/\s+/g, ' ').trim();
+  return line.length <= SUMMARY_LIMIT ? line : `${line.slice(0, SUMMARY_LIMIT - 1)}…`;
+}
+
+/** 工具的人读名：模块 id 只用于诊断，缺省时只写工具 id。 */
+const toolLabel = (tool: ReceiptBase['tool']): string =>
+  tool.moduleId === undefined ? tool.toolId : `${tool.moduleId}/${tool.toolId}`;
+
+/**
+ * 执行一次已通过全部前置检查的操作所需的上下文。
+ * base 已构造好（会话、operationId、去重键、工具身份），执行器不再拼字段。
+ */
+export interface OperationContext {
+  readonly base: ReceiptBase;
+  readonly implementation: RegisteredImplementation;
+  readonly args: Readonly<Record<string, unknown>>;
+  readonly host: WorldHost;
+  readonly turn: TurnContext | undefined;
+  readonly signal: AbortSignal | undefined;
+  /** tool_receipt 通道：模块详细正文，随回执返回。 */
+  readonly detail?: string;
+  /** C 级一次性令牌的焚毁动作；在「执行中」落盘、最后一次写权复读之后调用。 */
+  readonly consumeToken?: () => void;
+}
+
+export interface OperationJournalDeps {
+  readonly receipts: ReceiptStore;
+  readonly clock: Clock;
+  /** 写点入口：先复读写权，可写时执行 body；不可写时抛 WriteBlocked。同步，不吞错。 */
+  readonly write: (what: string, phase: WritePhase, body: () => void) => void;
+}
+
+export class OperationJournal {
+  /** 已执行但结果没落账的操作：键是「会话 + operationId」，值是去重键。 */
+  private readonly unresolvedOperations = new Map<string, string>();
+  /** 正在执行的 operationId → 去重键与同一个结果。 */
+  private readonly inflight = new Map<
+    string,
+    { readonly dedupeKey: string; readonly promise: Promise<ToolOutcome> }
+  >();
+  private readonly deps: OperationJournalDeps;
+
+  constructor(deps: OperationJournalDeps) {
+    this.deps = deps;
+  }
+
+  /**
+   * 并发重复投递：同一 operationId 只执行一次，后到者等同一份结果；
+   * 但等待与自己的 signal 赛跑，调用方被中止时不替它继续等。
+   */
+  join(base: ReceiptBase, signal: AbortSignal | undefined): Promise<ToolOutcome> | undefined {
+    const entry = this.inflight.get(receiptKey(base.sessionId, base.operationId));
+    if (entry === undefined) return undefined;
+    if (entry.dedupeKey !== base.dedupeKey) {
+      return Promise.resolve(
+        execRejection(`operationId ${base.operationId} 已用于另一次调用（去重键不同），拒绝执行`),
+      );
+    }
+    return this.waitFor(entry.promise, signal);
+  }
+
+  private async waitFor(shared: Promise<ToolOutcome>, signal: AbortSignal | undefined): Promise<ToolOutcome> {
+    const raced = await raceAbort(shared, signal);
+    if (!raced.aborted) return raced.value;
+    return execFailure(
+      '调用已中止：不再等待这次重复投递的结果。同一 operationId 的执行结果仍记录在回执里（面板「回执」可查）。',
+    );
+  }
+
+  /** 本次运行里「执行过、结果没落账」的 operationId：只回人工核对，绝不再执行。 */
+  unresolved(base: ReceiptBase): ToolOutcome | undefined {
+    const known = this.unresolvedOperations.get(receiptKey(base.sessionId, base.operationId));
+    if (known === undefined) return undefined;
+    if (known !== base.dedupeKey) {
+      return execRejection(`operationId ${base.operationId} 已用于另一次调用（去重键不同），拒绝执行`);
+    }
+    return execFailure(
+      '上一次调用结果未知（工具已执行，未落回执）。同一 operationId 不再执行副作用，请先人工核对。',
+    );
+  }
+
+  /** 已有回执（同一 operationId）：成功回结果，失败回原因，未完成/未知只回人工核对。 */
+  replay(base: ReceiptBase): ToolOutcome | undefined {
+    const receipt = this.deps.receipts.get(base.sessionId, base.operationId);
+    return receipt === undefined ? undefined : this.replayReceipt(receipt, base.dedupeKey);
+  }
+
+  private replayReceipt(receipt: Receipt, dedupeKey: string): ToolOutcome {
+    if (receipt.dedupeKey !== dedupeKey) {
+      return execRejection(
+        `operationId ${receipt.operationId} 已用于另一次调用（去重键不同），拒绝执行`,
+      );
+    }
+    if (receipt.status === 'succeeded') return { text: receipt.text };
+    return execFailure(replayText(receipt));
+  }
+
+  /**
+   * 同一去重键的另一次投递（operationId 不同）：
+   * 成功直接返回结果；未完成/未知拒绝并让人工核对；只有全是确定失败才放行重试。
+   */
+  duplicate(base: ReceiptBase): ToolOutcome | undefined {
+    const priors = this.deps.receipts.findByDedupeKey(base.dedupeKey);
+    if (priors.length === 0) return undefined;
+    const succeeded = priors.find((item) => item.status === 'succeeded');
+    if (succeeded !== undefined) return { text: succeeded.text };
+    const unresolved = priors.find(
+      (item) => item.status === 'unknown' || item.status === 'running',
+    );
+    if (unresolved === undefined) return undefined;
+    return execFailure(
+      `${replayText(unresolved)} 这次投递的 operationId 是 ${base.operationId}，已有记录是 ${unresolved.operationId}；同一内容不会重新执行。`,
+    );
+  }
+
+  /** 执行并在内存里登记在途；结束（含失败）后撤销登记。 */
+  async execute(context: OperationContext): Promise<ToolOutcome> {
+    const key = receiptKey(context.base.sessionId, context.base.operationId);
+    const promise = this.run(context);
+    this.inflight.set(key, { dedupeKey: context.base.dedupeKey, promise });
+    try {
+      return await promise;
+    } finally {
+      this.inflight.delete(key);
+    }
+  }
+
+  /* ── 状态机 ──────────────────────────────────────────────────── */
+
+  private async run(context: OperationContext): Promise<ToolOutcome> {
+    const { base, implementation, args, host, turn, signal, detail, consumeToken } = context;
+
+    // 先落「执行中」：之后无论崩溃、超时还是失去写权，同一 operationId / 同一去重键都会
+    // 按未知挡住重发。写不进去就说明写权或磁盘有问题，此时还没执行，可以直接拒绝。
+    try {
+      this.deps.write('写回执', 'before-running-receipt', () => {
+        this.deps.receipts.transition(base, {
+          status: 'running',
+          summary: `执行中：${toolLabel(base.tool)}`,
+          text: '',
+        });
+      });
+    } catch (error) {
+      return execRejection(
+        `回执不可写（写权不在本世界或磁盘失败），未执行工具，没有产生副作用；修好后可用同一 operationId 重试：${messageOf(error)}`,
+      );
+    }
+
+    if (isAborted(signal)) {
+      this.settle('failed', base, ABORTED_BEFORE_TEXT, '已中止，未执行');
+      return execFailure(ABORTED_BEFORE_TEXT);
+    }
+
+    // 执行实现前最后一次写权复读；失败时确定没有副作用，令牌也不焚毁。
+    try {
+      // 只复读、不写：真正要写的是下面的令牌焚毁与实现调用。
+      this.deps.write('执行工具', 'before-implementation', () => {});
+    } catch (error) {
+      const reason = error instanceof WriteBlocked ? error.message : messageOf(error);
+      this.settle('failed', base, reason, reason);
+      return execRejection(reason);
+    }
+
+    // C 级令牌在「执行中」落盘、最后一次写权复读之后才焚毁：前面的检查失败时令牌保留。
+    if (consumeToken !== undefined) {
+      try {
+        consumeToken();
+      } catch (error) {
+        const reason = `单次授权不可用：${messageOf(error)}`;
+        this.settle('failed', base, reason, reason);
+        return execRejection(reason);
+      }
+    }
+
+    let text: string;
+    try {
+      const outcome = await raceAbort(
+        implementation.run(args, {
+          host,
+          sessionId: base.sessionId,
+          senderKeys: turn?.senderKeys ?? new Set<string>(),
+          // 只读历史时排除本批来信：提问里出现词本身不算词条。
+          ...(turn === undefined ? {} : { beforeCursor: turn.fromCursor }),
+          ...(signal === undefined ? {} : { signal }),
+        }),
+        signal,
+      );
+      if (outcome.aborted) {
+        this.settleUnknown(base, '调用在执行中被中止（超时或宿主放弃）');
+        return execFailure(unknownResultText('调用在中途被中止（超时或宿主放弃）'));
+      }
+      text = detail === undefined ? outcome.value.text : `${detail}\n\n${outcome.value.text}`;
+    } catch (error) {
+      // ImplementationArgError 的契约是「在任何副作用之前抛出」（见 registry.ts）；
+      // 调用已中止时无法确认，按结果未知处理。
+      if (error instanceof ImplementationArgError && !isAborted(signal)) {
+        const message = `参数不合法：${error.message}`;
+        this.settle('failed', base, message, message);
+        return execRejection(message);
+      }
+      this.settleUnknown(base, `实现执行失败（${messageOf(error)}）`);
+      return execFailure(unknownResultText(`实现执行失败（${messageOf(error)}）`));
+    }
+
+    // 实现已返回、但调用被中止：宿主可能已丢弃结果，不谎报成功。
+    if (isAborted(signal)) {
+      this.settleUnknown(base, '实现已返回，但调用在写回执前被中止');
+      return execFailure(unknownResultText('调用在写回执前被中止'));
+    }
+
+    // 最后一个写点：成功回执。
+    try {
+      this.deps.write('写回执', 'before-final-receipt', () => {
+        this.deps.receipts.transition(base, { status: 'succeeded', summary: summarize(text), text });
+      });
+    } catch (error) {
+      const reason =
+        error instanceof WriteBlocked ? error.message : `回执写入失败（${messageOf(error)}）`;
+      this.settleUnknown(base, reason);
+      return execFailure(unknownResultText(reason));
+    }
+    return { text };
+  }
+
+  /**
+   * 收尾记录（失败/未知）直接写账本，不过写权闸：见文件头。写不进去也不改返回值。
+   */
+  private settle(
+    status: 'failed' | 'unknown',
+    base: ReceiptBase,
+    reason: string,
+    summary: string,
+  ): void {
+    if (status === 'unknown') {
+      this.unresolvedOperations.set(receiptKey(base.sessionId, base.operationId), base.dedupeKey);
+    }
+    try {
+      this.deps.receipts.transition(base, {
+        status,
+        summary,
+        // 未知时沿用已记录的正文；确定失败时正文就是原因。
+        ...(status === 'unknown' ? { error: reason } : { text: reason }),
+      });
+    } catch {
+      // 账本写不进去只能靠返回值与内存标记；不重试副作用。
+    }
+  }
+
+  /** 结果未知：先立内存标记，再尽力把回执改成 unknown（重启后也按未知处理）。 */
+  private settleUnknown(base: ReceiptBase, reason: string): void {
+    this.settle('unknown', base, reason, reason);
+  }
+}

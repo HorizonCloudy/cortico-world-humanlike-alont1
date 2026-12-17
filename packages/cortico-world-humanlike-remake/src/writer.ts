@@ -37,11 +37,22 @@ export type WritePhase =
   | 'refresh'
   | 'entry'
   | 'before-implementation'
-  | 'before-receipt'
+  // 执行前先落「执行中」回执：之后崩溃/超时/失去写权都还能判「结果未知」，不重发副作用。
+  | 'before-running-receipt'
+  // 实现返回后落最终回执（成功/确定失败/结果未知）之前的最后一次复读。
+  | 'before-final-receipt'
   | 'note'
   | 'ledger'
   | 'pending'
   | 'panel';
+
+/** 写点复读发现写权已不在本世界：不写，且不得重试。 */
+export class WriteBlocked extends Error {
+  constructor(what: string, reason: string) {
+    super(`${what}前复读写权：${reason}`);
+    this.name = 'WriteBlocked';
+  }
+}
 
 /** 旧世界启用位读取器；第二个参数只给测试注入的读取器用。 */
 export type ReadLegacyGate = (botDir: string, phase: WritePhase) => LegacyGate;
@@ -160,9 +171,16 @@ export function writerBadge(gate: WriterGate): { label: string; value: string; t
 }
 
 /**
- * 副作用已发生、结果却没落账时的统一文案。
- * 同一 operationId 的重试会被去重标记挡住，只回这条提示，不再执行副作用。
+ * 副作用已发生或可能已发生、结果却没落账时的统一文案。
+ * 同一 operationId 的重试会被回执里的「结果未知」挡住，只回这条提示，不再执行副作用。
  */
 export function unknownResultText(reason: string): string {
-  return `工具已执行，但${reason}。本次结果未知：不回滚、不重试、不写回执；用同一 operationId 重试只会得到本提示，请先人工核对。`;
+  return `工具已执行或可能已执行，但${reason}。本次结果未知：不回滚、不重试；同一 operationId 只会返回这条记录，请先人工核对（面板「回执」可按 operationId 查看）。`;
 }
+
+/**
+ * 调用在开始前就已被中止（宿主超时、关机、换代）：确定没有副作用，
+ * 可以换一个新的 operationId 重试。与「结果未知、不可重试」分开。
+ */
+export const ABORTED_BEFORE_TEXT =
+  '调用已中止，尚未开始执行，没有产生副作用。可换一个新的 operationId 重试。';

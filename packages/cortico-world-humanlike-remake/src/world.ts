@@ -1,7 +1,8 @@
 /**
  * 人味·重制壳：只对模型暴露 humanlike_list 与 humanlike_exec，这里只做编排。
  *
- * 本包的范围（#4、#5；#6 修正多会话与会话范围；#8 三级授权；#9 包覆盖与升级）：
+ * 本包的范围（#4、#5；#6 修正多会话与会话范围；#8 三级授权；#9 包覆盖与升级；
+ * #10 写超时与回执查询）：
  * - 从数据目录读包，静态校验后挂载；未启用/校验失败不挂载。
  * - 内置包（<packageDir>/packs）与用户包（数据目录）分开；同 id 默认内置包优先，
  *   只有显式替换批准且指纹一致的用户包才例外。
@@ -15,8 +16,11 @@
  * - 触发词可评估性：模块引用本轮无法评估的词时不挂载（fail-closed），不再让
  *   unless 永不命中；纯提示词包只用 always，不受影响。
  * - 当轮事实按会话分区：工具入口只取自己的那一份，不跨会话借用。
+ * - 写操作先去重再执行：回执键 = 会话 + operationId，去重键 = 包 id+版本+模块+工具+会话+参数。
+ *   执行前先落「执行中」，超时/中止/失去写权时保留「结果未知」：重投递只回记录，绝不重发副作用。
+ *   回执生命周期在 operation-journal.ts，本文件只编排入口。
  *
- * 不在本票：完整回执（#10）、主动联系调度（#11）。
+ * 不在本票：主动联系调度（#11）。
  */
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -40,17 +44,17 @@ import { AuthorizationLedger } from './ledger.ts';
 import { AuthorizationService, type AuthorizationTarget } from './authorization/service.ts';
 import { LEVEL_POLICY, levelPurpose, requiredLevelOf, type AuthLevel } from './authorization/levels.ts';
 import { AUTHORIZATION_PANEL, type PanelTool } from './authorization/panel.ts';
-import { sessionScope, scopeLabel } from './authorization/scope.ts';
 import { PendingStore, type PendingRequest } from './pending.ts';
 import { EnablementState } from './enablement.ts';
 import { SYSTEM_CLOCK, type Clock } from './clock.ts';
 import {
+  ABORTED_BEFORE_TEXT,
   holderText,
   readLegacyEnableGate,
-  unknownResultText,
   writerBadge,
   writerGateOf,
   writerLamp,
+  WriteBlocked,
   type ReadLegacyGate,
   type WriteHolder,
   type WritePhase,
@@ -59,9 +63,15 @@ import {
 import { loadPack, builtinPacksRoot, type LoadedPack, type PackLoadResult } from './loader.ts';
 import { TurnNotePump } from './note-pump.ts';
 import { StaticPrefixCache } from './prefix.ts';
-import { ReceiptStore } from './receipts.ts';
-import { IMPLEMENTATIONS, ImplementationArgError, type RegisteredImplementation } from './registry.ts';
-import { EXEC_TOOL_PARAMETERS, LIST_TOOL_PARAMETERS, TEXT } from './text.ts';
+import {
+  RECEIPTS_PANEL,
+  ReceiptStore,
+  invokeReceipts,
+  type ReceiptBase,
+} from './receipts.ts';
+import { OperationJournal, execFailure, execRejection } from './operation-journal.ts';
+import { IMPLEMENTATIONS, type RegisteredImplementation } from './registry.ts';
+import { EXEC_TOOL_PARAMETERS, LIST_TOOL_PARAMETERS, TEXT, TOOL_EXEC, TOOL_LIST } from './text.ts';
 import { RefreshTicker } from './ticker.ts';
 import {
   CONTEXT_FREE_TRIGGERS,
@@ -76,10 +86,9 @@ import {
   turnNoteText,
 } from './turn.ts';
 import type { EvaluatedPlan, TurnContext, UnevaluableModule } from './turn.ts';
-import { isRecord, messageOf } from './util.ts';
+import { isAborted, isRecord } from './util.ts';
 
-export const TOOL_LIST = 'humanlike_list';
-export const TOOL_EXEC = 'humanlike_exec';
+export { TOOL_EXEC, TOOL_LIST };
 
 const OPERATION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const PACK_REFRESH_MS = 5000;
@@ -103,19 +112,14 @@ export interface HumanlikeRemakeOptions {
    * 只在测试里用来模拟 B/C 级实现，生产不传。
    */
   readonly levelOfTool?: (binding: ToolBinding) => AuthLevel;
-}
-
-/** 写点复读发现写权已不在本世界：不写，且不得重试。 */
-class WriteBlocked extends Error {
-  constructor(what: string, reason: string) {
-    super(`${what}前复读写权：${reason}`);
-    this.name = 'WriteBlocked';
-  }
+  /**
+   * @internal 测试缝：实现目录；缺省用预审实现。
+   * 只在测试里用来模拟慢实现/超时，生产不传。
+   */
+  readonly implementations?: ReadonlyMap<string, RegisteredImplementation>;
 }
 
 /* ── 小工具 ───────────────────────────────────────────────────────── */
-
-const failed = (text: string): ToolOutcome => ({ text, failed: true });
 
 type SessionCheck = { readonly ok: true; readonly id: string } | { readonly ok: false; readonly reason: string };
 
@@ -168,6 +172,7 @@ export class HumanlikeRemakeWorld implements World {
   private readonly pending: PendingStore;
   private readonly authorization: AuthorizationService;
   private readonly receipts: ReceiptStore;
+  private readonly implementations: ReadonlyMap<string, RegisteredImplementation>;
   private readonly prefix = new StaticPrefixCache();
   private readonly ticker = new RefreshTicker();
   private readonly notePump = new TurnNotePump((host) => this.computeTurnNote(host));
@@ -189,12 +194,8 @@ export class HumanlikeRemakeWorld implements World {
   private readonly turns = new Map<string, TurnContext>();
   /** 上一次复查看到的写权持有者，只在变化时记一条日志，避免定时复查刷屏。 */
   private lastHolder: WriteHolder | undefined;
-  /**
-   * 已执行但结果没落账的操作：键是「会话 + operationId」，值是去重键。
-   * 调用方以同一 operationId 重试时只回人工核对，绝不再执行副作用。
-   * 只在本次运行的内存里：失去写权时不能再落盘，重启后靠回执账本与人工核对。
-   */
-  private readonly unknownOperations = new Map<string, string>();
+  /** 回执生命周期（在途、去重、结果未知）全在日志里；本类只编排入口。 */
+  private readonly journal: OperationJournal;
   /** 只读期间前缀不更新；恢复可写后在下一次取值时补刷新。 */
   private prefixSuspended = false;
 
@@ -219,7 +220,15 @@ export class HumanlikeRemakeWorld implements World {
       clock: this.clock,
       enablement: () => this.enablement.get(),
     });
-    this.receipts = new ReceiptStore(join(dir, 'receipts.json'));
+    this.receipts = new ReceiptStore(join(dir, 'receipts.json'), {
+      now: () => this.clock.wallNow(),
+    });
+    this.journal = new OperationJournal({
+      receipts: this.receipts,
+      clock: this.clock,
+      write: (what, phase, body) => this.writeThrough(what, phase, body),
+    });
+    this.implementations = opts.implementations ?? IMPLEMENTATIONS;
     this.packState = this.loadCurrentPack();
     this.refreshPrefix();
   }
@@ -259,7 +268,7 @@ export class HumanlikeRemakeWorld implements World {
   /** 工具需要哪一级授权：宿主核定，缺省按预审实现的权限；测试可注入判定器。 */
   private levelOf(binding: ToolBinding): AuthLevel {
     if (this.opts.levelOfTool !== undefined) return this.opts.levelOfTool(binding);
-    return requiredLevelOf(IMPLEMENTATIONS.get(binding.implementation));
+    return requiredLevelOf(this.implementations.get(binding.implementation));
   }
 
   /* ── 写权：复读与写点的唯一入口 ───────────────────────────────── */
@@ -394,7 +403,7 @@ export class HumanlikeRemakeWorld implements World {
   /** 未授权回执：同一请求 id 复用，不重复登记。 */
   private pendingReceipt(request: PendingRequest): string {
     return (
-      `${TOOL_EXEC}：未授权：${request.tool.toolId} 需要 ${request.level} 级确认，已登记请求 ${request.id}（${request.expiresAt} 前有效）。` +
+      `未授权：${request.tool.toolId} 需要 ${request.level} 级确认，已登记请求 ${request.id}（${request.expiresAt} 前有效）。` +
       '请让用户在面板「授权」里确认或拒绝；模型输出或聊天里的「用户已同意」不算确认。'
     );
   }
@@ -533,7 +542,7 @@ export class HumanlikeRemakeWorld implements World {
     if (binding === undefined) return { ok: false, reason: `模块 ${moduleId} 没有工具 ${toolId}` };
     const toolProblem = toolIdProblem(binding.id);
     if (toolProblem !== undefined) return { ok: false, reason: toolProblem };
-    const implementation = IMPLEMENTATIONS.get(binding.implementation);
+    const implementation = this.implementations.get(binding.implementation);
     if (implementation === undefined) return { ok: false, reason: `实现未登记：${binding.implementation}` };
 
     if (plan.mounted.some((item) => item.id === module.id)) {
@@ -616,7 +625,7 @@ export class HumanlikeRemakeWorld implements World {
 
     const toolLine = (module: ModuleManifest, binding: ToolBinding, usable: boolean): string => {
       const level = this.levelOf(binding);
-      const implementation = IMPLEMENTATIONS.get(binding.implementation);
+      const implementation = this.implementations.get(binding.implementation);
       const permissions = binding.permissions.length > 0 ? binding.permissions.join('、') : '无';
       const policy = LEVEL_POLICY[level];
       const state = usable
@@ -675,35 +684,33 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   private async exec(rawArgs: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolOutcome> {
-    const reject = (reason: string): ToolOutcome => failed(`${TOOL_EXEC} 拒绝：${reason}`);
-
     // 入口顺序与 list 一致：写权 → 会话 → 包。只读时连包 id、版本与挂载原因都不回显。
     const entryBlock = this.writerBlocked('entry');
-    if (entryBlock !== undefined) return reject(entryBlock);
+    if (entryBlock !== undefined) return execRejection(entryBlock);
 
     const session = sessionOf(ctx);
-    if (!session.ok) return reject(session.reason);
+    if (!session.ok) return execRejection(session.reason);
 
-    if (!this.packState.ok) return reject(`包未挂载：${this.packState.reason}`);
+    if (!this.packState.ok) return execRejection(`包未挂载：${this.packState.reason}`);
     const pack = this.packState.pack;
 
     const operationId = rawArgs['operationId'];
     if (typeof operationId !== 'string' || !OPERATION_ID_PATTERN.test(operationId)) {
-      return reject('operationId 必须是 1–128 位字母、数字或 . _ : -');
+      return execRejection('operationId 必须是 1–128 位字母、数字或 . _ : -');
     }
     const packVersion = rawArgs['packVersion'];
-    if (typeof packVersion !== 'string') return reject('packVersion 必须是字符串');
+    if (typeof packVersion !== 'string') return execRejection('packVersion 必须是字符串');
     if (packVersion !== pack.playbook.version) {
-      return reject(`包版本不匹配：调用方 ${packVersion}，当前挂载 ${pack.playbook.id}@${pack.playbook.version}`);
+      return execRejection(`包版本不匹配：调用方 ${packVersion}，当前挂载 ${pack.playbook.id}@${pack.playbook.version}`);
     }
     const moduleId = rawArgs['moduleId'];
-    if (typeof moduleId !== 'string' || moduleId === '') return reject('moduleId 必须是非空字符串');
+    if (typeof moduleId !== 'string' || moduleId === '') return execRejection('moduleId 必须是非空字符串');
     const toolId = rawArgs['toolId'];
-    if (typeof toolId !== 'string' || toolId === '') return reject('toolId 必须是非空字符串');
+    if (typeof toolId !== 'string' || toolId === '') return execRejection('toolId 必须是非空字符串');
     const toolProblem = toolIdProblem(toolId);
-    if (toolProblem !== undefined) return reject(toolProblem);
+    if (toolProblem !== undefined) return execRejection(toolProblem);
     const rawInner = rawArgs['args'];
-    if (rawInner !== undefined && !isRecord(rawInner)) return reject('args 必须是对象');
+    if (rawInner !== undefined && !isRecord(rawInner)) return execRejection('args 必须是对象');
     const innerArgs: Record<string, unknown> = rawInner === undefined ? {} : rawInner;
 
     // 一次调用只刷新一次台账、只规划一次，后面都用这份结果。
@@ -715,7 +722,8 @@ export class HumanlikeRemakeWorld implements World {
       turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
       session.id,
     );
-    // 去重先于挂载与授权：同一 operationId 的重放/未知结果不能因为后来没挂载就改口。
+    // 去重键含会话、不含展示用文案：同一内容在任何时候都得到同一个键，
+    // 面板文案改动也不会让旧回执失配。
     const dedupeKey = createHash('sha256')
       .update(
         canonicalJson([
@@ -723,42 +731,41 @@ export class HumanlikeRemakeWorld implements World {
           pack.playbook.version,
           moduleId,
           toolId,
-          scopeLabel(sessionScope(session.id)),
+          session.id,
           innerArgs,
         ]),
       )
       .digest('hex');
 
-    const existing = this.receipts.get(session.id, operationId);
     // 回执读不了就无法确认是否重复：拒绝执行，宁可这次不做，也不重复副作用。
     const receiptError = this.receipts.error();
     if (receiptError !== undefined) {
-      return reject(`回执账本不可用，无法确认是否重复：${receiptError}`);
-    }
-    if (existing !== undefined) {
-      if (existing.dedupeKey !== dedupeKey) {
-        return reject(`operationId ${operationId} 已用于另一次调用（去重键不同），拒绝执行`);
-      }
-      return { text: existing.text };
+      return execRejection(`回执账本不可用，无法确认是否重复：${receiptError}`);
     }
 
-    // 上一次执行了、结果却没落账：同一 operationId 只回人工核对，绝不再执行副作用。
-    const operationKey = `${session.id}\u0000${operationId}`;
-    const unknown = this.unknownOperations.get(operationKey);
-    if (unknown !== undefined) {
-      if (unknown !== dedupeKey) {
-        return reject(`operationId ${operationId} 已用于另一次调用（去重键不同），拒绝执行`);
-      }
-      return failed(
-        `${TOOL_EXEC}：上一次调用结果未知（工具已执行，未落回执）。同一 operationId 不再执行副作用，请先人工核对。`,
-      );
-    }
+    const base: ReceiptBase = {
+      sessionId: session.id,
+      operationId,
+      dedupeKey,
+      tool: makeToolRef({ id: pack.playbook.id, version: pack.playbook.version }, toolId, moduleId),
+    };
+
+    // 并发重复投递：同一操作只执行一次；每个调用仍与自己的 signal 赛跑。
+    const joined = this.journal.join(base, ctx.signal);
+    if (joined !== undefined) return joined;
+
+    // 上一次执行了、结果却没落账（回执也写不进去）：同一 operationId 只回人工核对。
+    const unresolved = this.journal.unresolved(base);
+    if (unresolved !== undefined) return unresolved;
 
     const availability = this.checkAvailability(pack, plan, unevaluable, moduleId, toolId);
-    if (!availability.ok && availability.needsAuthorization !== true) return reject(availability.reason);
+    if (!availability.ok && availability.needsAuthorization !== true) return execRejection(availability.reason);
 
     const argsProblem = checkArgs(availability.binding, innerArgs);
-    if (argsProblem !== undefined) return reject(`参数不合法：${argsProblem}`);
+    if (argsProblem !== undefined) return execRejection(`参数不合法：${argsProblem}`);
+
+    // 已中止就不开始任何新的写：授权登记、令牌焚毁、回执与实现调用都不碰。
+    if (isAborted(ctx.signal)) return execFailure(ABORTED_BEFORE_TEXT);
 
     // 只因未授权而不挂载：登记/复用待确认请求（A/B/C 同一入口），本次不执行。
     if (!availability.ok) {
@@ -766,20 +773,20 @@ export class HumanlikeRemakeWorld implements World {
         this.targetOf(availability.pack, availability.module, availability.binding, session.id),
       );
       if (decision.state === 'authorized') {
-        return failed(
-          `${TOOL_EXEC}：授权已生效，但本次调用开始时的挂载计划未包含它；请用新的 operationId 重新调用。`,
+        return execFailure(
+          '授权已生效，但本次调用开始时的挂载计划未包含它；请用新的 operationId 重新调用。',
         );
       }
-      if (decision.state === 'pending') return failed(this.pendingReceipt(decision.request));
+      if (decision.state === 'pending') return execFailure(this.pendingReceipt(decision.request));
       if (decision.state === 'denied') {
-        return reject(
+        return execRejection(
           `授权请求 ${decision.request.id} 已被拒绝（${availability.binding.id}，${decision.request.level} 级）：不要重复发起，等请求过期或用户在面板重新处理。`,
         );
       }
-      return reject(decision.reason);
+      return execRejection(decision.reason);
     }
 
-    if (this.host === undefined) return reject('World 尚未启动（start 未完成）');
+    if (this.host === undefined) return execRejection('World 尚未启动（start 未完成）');
     const host = this.host;
 
     // 授权判定：有授权放行；没有就登记/复用待确认请求（A/B/C 同一入口）。
@@ -787,77 +794,43 @@ export class HumanlikeRemakeWorld implements World {
     const decision = this.authorization.decide(
       this.targetOf(pack, availability.module, availability.binding, session.id),
     );
-    if (decision.state === 'rejected') return reject(decision.reason);
-    if (decision.state === 'pending') return failed(this.pendingReceipt(decision.request));
+    if (decision.state === 'rejected') return execRejection(decision.reason);
+    if (decision.state === 'pending') return execFailure(this.pendingReceipt(decision.request));
     if (decision.state === 'denied') {
-      return reject(
+      return execRejection(
         `授权请求 ${decision.request.id} 已被拒绝（${availability.binding.id}，${decision.request.level} 级）：不要重复发起，等请求过期或用户在面板重新处理。`,
       );
     }
     const token = decision.token;
 
-    // 实现调用前复读：从上面的检查到这里，旧世界可能刚被启用。
-    try {
-      this.assertWriter('执行工具', 'before-implementation');
-    } catch (error) {
-      if (error instanceof WriteBlocked) return reject(error.message);
-      throw error;
-    }
+    // 授权通过后才重放旧回执：撤销授权或卸载之后不得再返回旧结果。
+    const replay = this.journal.replay(base);
+    if (replay !== undefined) return replay;
+    // 同一内容换了新 operationId：成功直接复用，未完成/未知拒绝，不重发副作用。
+    const duplicate = this.journal.duplicate(base);
+    if (duplicate !== undefined) return duplicate;
 
-    // C 级令牌在最终写权检查通过之后、执行之前才焚毁：写权被切走时令牌不白耗。
-    // consume 自己还会再核一次写权；失败就拒绝执行，不吞错。
-    if (token !== undefined) {
-      try {
-        this.authorization.consume(token);
-      } catch (error) {
-        return reject(`单次授权不可用：${messageOf(error)}`);
-      }
-    }
+    const detail = availability.module.inject.includes('tool_receipt')
+      ? promptTextOf(pack.files, availability.module.prompt)
+      : undefined;
 
-    let text: string;
-    try {
-      const result = await availability.implementation.run(innerArgs, {
-        host,
-        sessionId: session.id,
-        senderKeys: turn?.senderKeys ?? new Set<string>(),
-        // 只读历史时排除本批来信：提问里出现词本身不算词条。
-        ...(turn === undefined ? {} : { beforeCursor: turn.fromCursor }),
-      });
-      // tool_receipt 通道按需返回：模块声明了它，详细说明就随这次回执一起给出。
-      const detail = availability.module.inject.includes('tool_receipt')
-        ? promptTextOf(availability.pack.files, availability.module.prompt)
-        : undefined;
-      text = detail === undefined ? result.text : `${detail}\n\n${result.text}`;
-    } catch (error) {
-      return reject(
-        error instanceof ImplementationArgError
-          ? `参数不合法：${error.message}`
-          : `实现执行失败：${messageOf(error)}`,
-      );
-    }
-
-    // 回执写是本次调用的最后一个写点，也走同一条写点入口。写权在落盘前被切走时
-    // 中止并记「结果未知」：不回滚、不重试；同一 operationId 的重试被去重标记挡住。
-    try {
-      this.writeThrough('写回执', 'before-receipt', () => {
-        this.receipts.put({
-          sessionId: session.id,
-          operationId,
-          dedupeKey,
-          createdAt: new Date().toISOString(),
-          packId: pack.playbook.id,
-          packVersion: pack.playbook.version,
-          moduleId,
-          toolId,
-          text,
-        });
-      });
-    } catch (error) {
-      this.unknownOperations.set(operationKey, dedupeKey);
-      const reason = error instanceof WriteBlocked ? error.message : `回执写入失败（${messageOf(error)}）`;
-      return failed(`${TOOL_EXEC}：${unknownResultText(reason)}`);
-    }
-    return { text };
+    // 令牌的焚毁与写权复读在日志里：先落「执行中」，再复读，最后才 consume。
+    return this.journal.execute({
+      base,
+      implementation: availability.implementation,
+      args: innerArgs,
+      host,
+      turn,
+      signal: ctx.signal,
+      ...(detail === undefined ? {} : { detail }),
+      ...(token === undefined
+        ? {}
+        : {
+            consumeToken: () => {
+              this.authorization.consume(token);
+            },
+          }),
+    });
   }
 
   /* ── WebUI ────────────────────────────────────────────────────── */
@@ -889,6 +862,11 @@ export class HumanlikeRemakeWorld implements World {
           title: '授权',
           description: '查看待确认请求与授权，确认、拒绝、撤销，或授予 A 级会话授权。',
         },
+        {
+          id: RECEIPTS_PANEL,
+          title: '回执',
+          description: '按 operationId 查回执（状态、时间、摘要），并列出最近若干条；结果未知的操作不会重发。',
+        },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
       config: [HUMANLIKE_REMAKE_CONFIG_GROUP],
@@ -912,11 +890,12 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /**
-   * 授权面板 RPC。方法分派由 AuthorizationService 拥有（含 grants、confirm、grant 等）；
-   * 这里只提供宿主事实：当前包、已挂载工具与写权闸。
-   * 这是 B/C 级确认的唯一入口：没有从模型文本到这里的路径。
+   * 面板 RPC 分派：回执面板只读查询；其余交给 AuthorizationService
+   * （含 grants、confirm、grant 等）。B/C 级确认的唯一入口也在那边：
+   * 没有从模型文本到这里的路径。
    */
   private async invoke(panel: string, method: string, args: unknown[]): Promise<unknown> {
+    if (panel === RECEIPTS_PANEL) return invokeReceipts(this.receipts, method, args);
     return this.authorization.invoke(
       {
         pack: () => this.mountedPack(),
@@ -943,7 +922,7 @@ export class HumanlikeRemakeWorld implements World {
           moduleId: module.id,
           toolId: binding.id,
           level: this.levelOf(binding),
-          description: IMPLEMENTATIONS.get(binding.implementation)?.description ?? '实现未登记',
+          description: this.implementations.get(binding.implementation)?.description ?? '实现未登记',
           permissions: binding.permissions,
         });
       }

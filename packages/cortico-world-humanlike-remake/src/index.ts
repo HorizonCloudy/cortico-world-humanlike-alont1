@@ -73,6 +73,23 @@ export type { AuthorizationScope } from './authorization/scope.ts';
 export { AuthorizationLedger, authorizationKey } from './ledger.ts';
 export type { AuthorizationGrant, ShellSettingsFile } from './ledger.ts';
 export type { PendingRequest } from './pending.ts';
+export {
+  RECEIPTS_PANEL,
+  RECEIPT_STATUS_POLICY,
+  ReceiptStore,
+  invokeReceipts,
+  receiptKey,
+  replayText,
+} from './receipts.ts';
+export type {
+  Receipt,
+  ReceiptBase,
+  ReceiptPatch,
+  ReceiptStatus,
+  ReceiptStatusPolicy,
+  ReceiptStoreOptions,
+  ReceiptView,
+} from './receipts.ts';
 export { readLegacyEnableGate } from './writer.ts';
 export type { LegacyGate } from './writer.ts';
 export { isInsideRoot, loadPack, locatePack, readPackDirectory, realTargetInside, toolIdProblemIn, builtinPacksRoot } from './loader.ts';

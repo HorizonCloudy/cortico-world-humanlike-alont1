@@ -14,7 +14,9 @@ import { isIncomingEvent, isRequestEvent } from './turn.ts';
  */
 export type BeforeCursor = number;
 
-/** 执行实现时可用的宿主事实；不含模型，也不含网络。 */
+/**
+ * 执行实现时可用的宿主事实；不含模型，也不含网络。
+ */
 export interface ImplementationContext {
   readonly host: WorldHost;
   /** 当前工具调用所属会话（ToolCallContext.role）；只用于诊断与回执。 */
@@ -30,13 +32,24 @@ export interface ImplementationContext {
    * 空集表示无法确定当前会话，实现必须拒绝读取。
    */
   readonly senderKeys: ReadonlySet<string>;
+  /**
+   * 宿主放弃本次调用时触发（关机、循环换代、跨进程代理超时）。
+   * 耗时或会产生副作用的实现必须在提交副作用前检查它；中止后不得继续写。
+   */
+  readonly signal?: AbortSignal;
 }
 
 export interface ImplementationResult {
   readonly text: string;
 }
 
-/** 参数不合法：由实现自己判定，壳把它转成失败回执。 */
+/**
+ * 参数不合法：实现自己判定，壳把它转成「确定失败」回执（可换新 operationId 重试）。
+ *
+ * 硬契约：必须在任何副作用之前抛出（只做校验，不写外部状态）。
+ * 壳无法从类型上验证这一点；违反契约会让一次可能已产生副作用的调用被误判为可重试。
+ * 调用已中止时壳同样不采信它，按结果未知处理。
+ */
 export class ImplementationArgError extends Error {
   override readonly name = 'ImplementationArgError';
 }
@@ -82,6 +95,7 @@ const LOCAL_DICTIONARY: RegisteredImplementation = {
   async run(args, ctx) {
     const term = args['term'];
     if (typeof term !== 'string' || term.trim() === '') {
+      // 只校验、不读不写：满足 ImplementationArgError「副作用之前抛出」的契约。
       throw new ImplementationArgError('term 必须是非空字符串');
     }
     const before = ctx.beforeCursor;

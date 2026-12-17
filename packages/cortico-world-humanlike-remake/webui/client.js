@@ -1,21 +1,60 @@
 /**
- * 授权面板的浏览器端产物（预构建 ESM，无 import）。
+ * 授权与回执面板的浏览器端产物（预构建 ESM，无 import）。
  *
  * 宿主按 package.json 的 cortico.webUiClient 加载本文件，把 default 导出的
  * panels[panelId].mount(ctx) 挂到 World 页。这里只经 ctx.invoke 调壳的面板 RPC：
  * 不读文件、不拼 HTML（全部 textContent）、不碰 ctx.root 以外的 DOM。
  *
- * 面板方法（由壳的 AuthorizationService.invoke 提供）：
+ * 授权面板方法（由壳的 AuthorizationService.invoke 提供）：
  * state / pending / grants / tools / confirm / deny / revoke / grant / export。
+ * 回执面板方法（由壳的 ReceiptStore 查询提供）：state / recent / get。
  */
 
 const PANEL = 'authorization';
+const RECEIPTS = 'receipts';
 
 function scopeText(scope) {
   if (!scope || typeof scope !== 'object') return '未知范围';
   if (scope.kind === 'session') return `会话 ${scope.sessionId}`;
   if (scope.kind === 'enablement') return `启用期 ${scope.enablementId}`;
   return '未知范围';
+}
+
+/**
+ * 各面板共用的状态行与 RPC 包装：每个面板一份，不各抄一段。
+ * act 负责按钮防重与错误上屏；fn 抛错就显示在状态行里。
+ */
+function panelKit(ctx, status) {
+  const showError = (error) => {
+    status.textContent = String(error);
+    status.classList.add('bad');
+  };
+  const showOk = (text) => {
+    status.textContent = text;
+    status.classList.remove('bad');
+  };
+  const call = async (method, args) => ctx.invoke(method, args === undefined ? [] : args);
+  const act = async (button, fn) => {
+    const release = ctx.ui.disable(button);
+    try {
+      await fn();
+    } catch (error) {
+      showError(error);
+    } finally {
+      release.dispose();
+    }
+  };
+  return { showError, showOk, call, act };
+}
+
+/**
+ * 可展开的正文块：默认收起，长结果不占满面板。
+ * textContent 渲染，不拼 HTML。
+ */
+function detailBlock(ui, label, body) {
+  const node = ui.h('details');
+  node.append(ui.h('summary', null, label), ui.h('pre', null, body));
+  return node;
 }
 
 function mount(ctx) {
@@ -63,29 +102,7 @@ function mount(ctx) {
   let tools = [];
   let formState = { toolId: '', sessionId: '', ttlMs: 60 * 60 * 1000 };
 
-  const showError = (error) => {
-    status.textContent = String(error);
-    status.classList.add('bad');
-  };
-  const showOk = (text) => {
-    status.textContent = text;
-    status.classList.remove('bad');
-  };
-
-  async function call(method, args) {
-    return ctx.invoke(method, args === undefined ? [] : args);
-  }
-
-  async function act(button, fn) {
-    const release = ui.disable(button);
-    try {
-      await fn();
-    } catch (error) {
-      showError(error);
-    } finally {
-      release.dispose();
-    }
-  }
+  const { showError, showOk, call, act } = panelKit(ctx, status);
 
   function renderPending(list) {
     pendingList.replaceChildren();
@@ -253,4 +270,97 @@ function mount(ctx) {
   void load();
 }
 
-export default { panels: { [PANEL]: { mount } } };
+function mountReceipts(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '回执',
+    desc: '按 operationId 查回执（状态、时间、摘要），并列出最近若干条。结果未知的操作不会重发副作用。',
+  });
+  root.append(sheet.el);
+
+  const status = ui.msgline();
+  const list = ui.h('div');
+  let operationId = '';
+
+  const { showOk, call, act } = panelKit(ctx, status);
+
+  /**
+   * 与壳的 RECEIPT_STATUS_POLICY（src/receipts.ts）同一文案。
+   * 浏览器端产物不能 import 壳代码，改动时两边一起改。
+   */
+  const STATUS_TEXT = { succeeded: '成功', failed: '确定失败', unknown: '结果未知', running: '未完成' };
+  const statusText = (value) => STATUS_TEXT[value] ?? String(value);
+
+  /** 一行回执：身份、状态、时间与摘要；get 的结果正文与错误可展开。 */
+  function receiptRow(row) {
+    const line = ui.rowbar();
+    const tool = row.tool ?? {};
+    const pack = tool.pack ?? {};
+    const modulePrefix = tool.moduleId === undefined ? '' : `${tool.moduleId}/`;
+    line.append(
+      ui.pill(statusText(row.status), row.status === 'succeeded' ? 'on' : 'off'),
+      ui.h(
+        'span',
+        null,
+        `${row.operationId} · 会话 ${row.sessionId} · ${pack.id ?? '未知包'}@${pack.version ?? '?'} · ${modulePrefix}${tool.toolId ?? '?'}`,
+      ),
+      ui.h('div', null, `${row.summary || '（无摘要）'} · 创建 ${row.createdAt} · 更新 ${row.updatedAt}`),
+    );
+    if (typeof row.text === 'string' && row.text !== '') {
+      line.append(detailBlock(ui, '结果正文', row.text));
+    }
+    if (typeof row.error === 'string' && row.error !== '') {
+      line.append(detailBlock(ui, '错误', row.error));
+    }
+    return line;
+  }
+
+  function render(rows, note) {
+    list.replaceChildren();
+    showOk(note);
+    if (rows.length === 0) {
+      list.append(ui.placeholder('没有回执。'));
+      return;
+    }
+    for (const row of rows) list.append(receiptRow(row));
+  }
+
+  async function loadRecent() {
+    try {
+      const rows = await call('recent', [20]);
+      render(rows, `最近 ${rows.length} 条回执。`);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  const input = ui.input({
+    value: '',
+    placeholder: 'operationId',
+    onInput: (value) => {
+      operationId = value;
+    },
+  });
+  const query = ui.button('查询', {
+    variant: 'primary',
+    size: 'sm',
+    onClick: () =>
+      act(query, async () => {
+        const id = operationId.trim();
+        if (id === '') {
+          await loadRecent();
+          return;
+        }
+        const rows = await call('get', [id]);
+        render(rows, `operationId ${id} 命中 ${rows.length} 条。`);
+      }),
+  });
+  const refresh = ui.button('最近 20 条', { size: 'sm', onClick: () => void loadRecent() });
+  const actions = ui.rowbar();
+  actions.append(input, query, refresh, status);
+  sheet.body.append(actions, list);
+
+  void loadRecent();
+}
+
+export default { panels: { [PANEL]: { mount }, [RECEIPTS]: { mount: mountReceipts } } };

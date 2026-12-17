@@ -24,3 +24,46 @@ export function compareCodePoints(a: string, b: string): number {
 
 /** 排序比较器的便捷包装：`[...values].sort(byCodePoints)`。 */
 export const byCodePoints = (a: string, b: string): number => compareCodePoints(a, b);
+
+/**
+ * 经函数读取中止状态：signal.aborted 会被宿主异步改写，
+ * 直接比较属性会被 TS 按前一次收窄成恒假。
+ */
+export const isAborted = (signal: AbortSignal | undefined): boolean => signal?.aborted === true;
+
+export type AbortOutcome<T> =
+  | { readonly aborted: true }
+  | { readonly aborted: false; readonly value: T };
+
+/**
+ * 让一个 promise 与中止信号赛跑：信号先到就立即返回「已中止」，不再等它。
+ * 输掉的工作仍可能在后台跑完，所以调用方必须按「结果未知」处理，不能重试。
+ */
+export async function raceAbort<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<AbortOutcome<T>> {
+  if (signal === undefined) return { aborted: false, value: await work };
+  if (signal.aborted) {
+    work.catch(() => {});
+    return { aborted: true };
+  }
+  return await new Promise<AbortOutcome<T>>((resolve, reject) => {
+    const onAbort = (): void => {
+      // 中止后工作者可能稍后才抛错：提前接住，避免未处理的拒绝。
+      work.catch(() => {});
+      resolve({ aborted: true });
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve({ aborted: false, value });
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
