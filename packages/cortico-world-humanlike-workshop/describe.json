@@ -1,0 +1,83 @@
+{
+  "tools": [
+    {
+      "name": "workshop_schema",
+      "description": "只读查看人味 Playbook schema：World API 与清单格式版本、触发词表、注入通道、面板字段类型、错误码表。不读任何文件。",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": "查看 schema 版本、词表与错误码"
+    },
+    {
+      "name": "workshop_template",
+      "description": "生成一个包骨架的文件清单（路径 + 内容）。kind=minimal 给最小可校验包，kind=family 给家族模块骨架；生成结果能通过 workshop_validate。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "minimal",
+              "family"
+            ],
+            "description": "骨架种类：minimal 最小可校验包；family 家族模块骨架。"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "additionalProperties": false
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": "生成可校验的包骨架"
+    },
+    {
+      "name": "workshop_validate",
+      "description": "用壳与工坊共用的静态校验器检查一组包文件或一个草稿目录，返回「通过」或逐条 code、文件、字段与原因。只读数据文件，绝不执行包内代码。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "files": {
+            "type": "array",
+            "description": "包文件集合：相对包根的路径与原文。与 draft 二选一。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "相对包根的路径，只用 / 分隔。"
+                },
+                "text": {
+                  "type": "string",
+                  "description": "文件原文。"
+                }
+              },
+              "required": [
+                "path",
+                "text"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "draft": {
+            "type": "string",
+            "description": "草稿目录：相对草稿根的名字，或用户明确给定的绝对目录。与 files 二选一；仅在工坊启用时读取。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": "静态校验草稿或文件集合"
+    }
+  ],
+  "events": []
+}

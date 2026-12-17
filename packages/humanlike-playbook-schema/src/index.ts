@@ -1,7 +1,9 @@
 /** 公共入口：壳与工坊只从这里取东西，不深引内部文件。 */
 export {
+  ALLOWED_FILE_EXTENSIONS,
   ERROR_CODES,
   INJECTION_CHANNELS,
+  MAX_FILE_BYTES,
   PANEL_FIELD_TYPES,
   SCHEMA_VERSION,
   SUPPORTED_HOST_APIS,
@@ -9,6 +11,7 @@ export {
   WORLD_API,
 } from './constants.ts'
 export type { ErrorCode, InjectionChannel, PanelFieldType } from './constants.ts'
+export { BUILTIN_IMPLEMENTATIONS } from './implementations.ts'
 export { minimalPackFiles } from './samples.ts'
 export { planTurn } from './plan.ts'
 export type {

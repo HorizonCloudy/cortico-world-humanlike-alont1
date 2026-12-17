@@ -1,0 +1,98 @@
+/**
+ * 工坊的配置段与面板声明。
+ * `enabled` 由宿主管理（worlds.humanlike-workshop.enabled）；这里只声明工坊自己的草稿目录。
+ */
+import { isAbsolute, join, resolve } from 'node:path';
+import type { ConfigGroup } from 'cortico/core/types.ts';
+import {
+  DRAFT_ERROR_CODES,
+  draftFailure,
+  isInsideRoot,
+  isUncOrDevicePath,
+  realOrUndefined,
+  type DraftFailure,
+} from './paths.ts';
+
+/** 工坊在数据目录里的命名空间。 */
+export const WORKSHOP_DATA_NAMESPACE = 'humanlike-workshop';
+
+export interface HumanlikeWorkshopSection {
+  enabled: boolean;
+  /** 草稿根目录；空 = <dataDir>/humanlike-workshop/drafts。相对路径按数据目录解析。 */
+  draftsRoot: string;
+}
+
+export const HUMANLIKE_WORKSHOP_DEFAULTS: HumanlikeWorkshopSection = {
+  enabled: false,
+  draftsRoot: '',
+};
+
+export type DraftsRootResult =
+  | { readonly ok: true; readonly path: string }
+  | ({ readonly ok: false } & DraftFailure);
+
+/**
+ * 草稿根：
+ * - 留空：`<dataDir>/humanlike-workshop/drafts`；
+ * - 相对路径：按数据目录解析，解析后必须在 dataDir 之内（先词法前缀，再 realpath 前缀）；
+ * - 绝对路径：视为用户明确给定的目录，原样使用（内部条目读取时仍逐个 realpath 守卫），
+ *   但 UNC 与设备路径一律拒绝，避免 realpath 触发网络访问。
+ */
+export function resolveDraftsRoot(dataDir: string, draftsRoot: string): DraftsRootResult {
+  const trimmed = draftsRoot.trim();
+  const absolute = isAbsolute(trimmed);
+  if (trimmed !== '' && isUncOrDevicePath(trimmed)) {
+    return {
+      ok: false,
+      ...draftFailure(DRAFT_ERROR_CODES.PATH, `不支持 UNC 或设备路径：${trimmed}`),
+    };
+  }
+
+  const base = resolve(dataDir);
+  const target =
+    trimmed === ''
+      ? join(base, WORKSHOP_DATA_NAMESPACE, 'drafts')
+      : absolute
+        ? resolve(trimmed)
+        : resolve(base, trimmed);
+
+  if (!absolute) {
+    if (!isInsideRoot(base, target)) {
+      return {
+        ok: false,
+        ...draftFailure(DRAFT_ERROR_CODES.ROOT, `草稿根越出数据目录，拒绝使用：${target}`),
+      };
+    }
+    const baseReal = realOrUndefined(base);
+    const targetReal = realOrUndefined(target);
+    if (baseReal !== undefined && targetReal !== undefined && !isInsideRoot(baseReal, targetReal)) {
+      return {
+        ok: false,
+        ...draftFailure(
+          DRAFT_ERROR_CODES.ROOT,
+          `草稿根经符号链接指到数据目录之外，拒绝使用：${target}`,
+        ),
+      };
+    }
+  }
+
+  return { ok: true, path: target };
+}
+
+export const HUMANLIKE_WORKSHOP_CONFIG_GROUP: ConfigGroup = {
+  id: 'world:humanlike-workshop',
+  owner: 'world:humanlike-workshop',
+  schema: {
+    type: 'object',
+    title: '人味工坊',
+    properties: {
+      'worlds.humanlike-workshop.draftsRoot': {
+        type: 'string',
+        title: '草稿目录',
+        description:
+          '留空时用数据目录下的 humanlike-workshop/drafts；相对路径按数据目录解析且不能越出数据目录；绝对路径原样使用。',
+        'x-hot': true,
+      },
+    },
+  },
+};
