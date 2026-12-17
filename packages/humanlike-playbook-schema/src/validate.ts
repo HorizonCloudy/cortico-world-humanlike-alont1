@@ -16,7 +16,7 @@ import {
   SCHEMA_VERSION,
   SEMVER_PATTERN,
   SUPPORTED_HOST_APIS,
-  TRIGGER_VOCABULARY,
+  isTriggerToken,
 } from './constants.ts'
 import type { ErrorCode, InjectionChannel } from './constants.ts'
 import type {
@@ -222,7 +222,7 @@ function validateTriggerList(
     ctx.add(ERROR_CODES.TRIGGER_SHAPE, `${field} 不能为空数组`, file, field)
   }
   for (const token of list) {
-    if (!TRIGGER_VOCABULARY.includes(token)) {
+    if (!isTriggerToken(token)) {
       ctx.add(ERROR_CODES.TRIGGER_UNKNOWN, `未知触发词：${token}`, file, field)
     }
   }

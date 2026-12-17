@@ -1,0 +1,244 @@
+/**
+ * 触发匹配与注入规划：纯函数，无 IO、无宿主类型依赖。
+ * 壳与工坊共用这一层：同一份模块声明 + 同一份事件事实 → 同一个挂载计划。
+ *
+ * 语义：
+ * - when 是「全部满足」（AND）；unless 是「任何一条命中就排除」（NOR）。
+ * - 'always' 恒真：在 when 里恒满足，在 unless 里恒排除。
+ * - 先排除停用、未授权、未知触发词、未知注入通道，再处理冲突组。
+ * - 冲突组就是互斥声明：优先级缺失或最高优先级并列 → 整组停止挂载并记录。
+ * - 挂载后，无工具的只读模块若提示词相同，合并通道只保留优先级最高的那一份。
+ */
+import { INJECTION_CHANNELS, isTriggerToken } from './constants.ts'
+import type { InjectionChannel } from './constants.ts'
+import type { ModuleManifest } from './types.ts'
+
+/** 一轮里由壳归一化出来的事实集合，如 direct_request、quoted_only、scene_group。 */
+export interface TurnFacts {
+  readonly triggers: ReadonlySet<string>
+  /** 面板或配置里被停用的模块 id。 */
+  readonly disabledModules?: ReadonlySet<string>
+  /** 当前没有授权的模块 id。 */
+  readonly unauthorizedModules?: ReadonlySet<string>
+}
+
+export type SkipReason =
+  | 'disabled'
+  | 'unauthorized'
+  | 'when_unmatched'
+  | 'except_matched'
+  | 'unknown_trigger'
+  | 'unknown_channel'
+  | 'conflict_lost'
+  | 'duplicate_prompt'
+
+export interface SkippedModule {
+  readonly id: string
+  readonly reason: SkipReason
+}
+
+export interface MountedModule {
+  readonly id: string
+  readonly channels: readonly InjectionChannel[]
+  readonly priority: number | null
+}
+
+export interface ConflictingModule {
+  readonly id: string
+  readonly priority: number | null
+}
+
+export interface PlanConflict {
+  readonly conflictGroup: string
+  readonly kind: 'missing_priority' | 'tied_priority'
+  readonly modules: readonly ConflictingModule[]
+  /** 并列的优先级；有模块没写优先级时为 null。 */
+  readonly priority: number | null
+  readonly message: string
+}
+
+export interface TurnPlan {
+  readonly mounted: readonly MountedModule[]
+  readonly skipped: readonly SkippedModule[]
+  readonly conflicts: readonly PlanConflict[]
+}
+
+interface Candidate {
+  readonly module: ModuleManifest
+  readonly priority: number | null
+}
+
+interface DraftMount {
+  readonly id: string
+  channels: InjectionChannel[]
+  readonly priority: number | null
+}
+
+const holds = (token: string, facts: ReadonlySet<string>): boolean =>
+  token === 'always' || facts.has(token)
+
+const matchesWhen = (module: ModuleManifest, facts: ReadonlySet<string>): boolean =>
+  module.when.every((token) => holds(token, facts))
+
+const matchesUnless = (module: ModuleManifest, facts: ReadonlySet<string>): boolean =>
+  module.unless.some((token) => holds(token, facts))
+
+const hasUnknownTrigger = (module: ModuleManifest): boolean =>
+  [...module.when, ...module.unless].some((token) => !isTriggerToken(token))
+
+const hasUnknownChannel = (module: ModuleManifest): boolean =>
+  module.inject.some((channel) => !(INJECTION_CHANNELS as readonly string[]).includes(channel))
+
+const priorityOf = (module: ModuleManifest): number | null =>
+  typeof module.priority === 'number' && Number.isFinite(module.priority) ? module.priority : null
+
+/** 码点比较，不用 localeCompare：工坊在浏览器、壳在 Node，排序必须一致。 */
+const compareId = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+
+const draftOf = (candidate: Candidate): DraftMount => ({
+  id: candidate.module.id,
+  channels: [...candidate.module.inject],
+  priority: candidate.priority,
+})
+
+/** 同一冲突组里选出能挂载的模块；冲突时整组放弃并记录。 */
+function resolveGroup(
+  group: string,
+  candidates: readonly Candidate[],
+  mounted: Map<string, DraftMount>,
+  skipped: SkippedModule[],
+  conflicts: PlanConflict[],
+): void {
+  const first = candidates[0]
+  if (candidates.length === 1 && first !== undefined) {
+    mounted.set(first.module.id, draftOf(first))
+    return
+  }
+
+  const priorities = candidates.map((candidate) => candidate.priority)
+  const missing = priorities.some((priority) => priority === null)
+  const numeric = priorities.filter((priority): priority is number => priority !== null)
+  const top = numeric.length > 0 ? Math.max(...numeric) : null
+  const tied = !missing && numeric.filter((priority) => priority === top).length > 1
+
+  if (!missing && !tied && top !== null) {
+    for (const candidate of candidates) {
+      if (candidate.priority === top) {
+        mounted.set(candidate.module.id, draftOf(candidate))
+      } else {
+        skipped.push({ id: candidate.module.id, reason: 'conflict_lost' })
+      }
+    }
+    return
+  }
+
+  const modules = candidates.map((candidate) => ({ id: candidate.module.id, priority: candidate.priority }))
+  const names = modules.map((module) => module.id).join('、')
+  conflicts.push({
+    conflictGroup: group,
+    kind: missing ? 'missing_priority' : 'tied_priority',
+    modules,
+    priority: missing ? null : top,
+    message: missing
+      ? `冲突组 ${group} 有模块没写优先级，整组停止挂载：${names}`
+      : `冲突组 ${group} 的模块在优先级 ${String(top)} 上并列，整组停止挂载：${names}`,
+  })
+  for (const candidate of candidates) {
+    skipped.push({ id: candidate.module.id, reason: 'conflict_lost' })
+  }
+}
+
+/**
+ * 规划一轮的挂载集合。
+ * 结果确定：mounted 按优先级降序、同优先级按 id 码点；skipped 按模块声明顺序；conflicts 按冲突组名。
+ */
+export function planTurn(modules: readonly ModuleManifest[], facts: TurnFacts): TurnPlan {
+  const skipped: SkippedModule[] = []
+  const position = new Map(modules.map((module, index) => [module.id, index] as const))
+  const byId = new Map(modules.map((module) => [module.id, module] as const))
+  const grouped = new Map<string, Candidate[]>()
+  const ungrouped: Candidate[] = []
+
+  for (const module of modules) {
+    if (facts.disabledModules?.has(module.id)) {
+      skipped.push({ id: module.id, reason: 'disabled' })
+      continue
+    }
+    if (facts.unauthorizedModules?.has(module.id)) {
+      skipped.push({ id: module.id, reason: 'unauthorized' })
+      continue
+    }
+    if (hasUnknownTrigger(module)) {
+      skipped.push({ id: module.id, reason: 'unknown_trigger' })
+      continue
+    }
+    if (hasUnknownChannel(module)) {
+      skipped.push({ id: module.id, reason: 'unknown_channel' })
+      continue
+    }
+    if (!matchesWhen(module, facts.triggers)) {
+      skipped.push({ id: module.id, reason: 'when_unmatched' })
+      continue
+    }
+    if (matchesUnless(module, facts.triggers)) {
+      skipped.push({ id: module.id, reason: 'except_matched' })
+      continue
+    }
+    const candidate: Candidate = { module, priority: priorityOf(module) }
+    if (module.conflictGroup === undefined) {
+      ungrouped.push(candidate)
+    } else {
+      const group = grouped.get(module.conflictGroup) ?? []
+      group.push(candidate)
+      grouped.set(module.conflictGroup, group)
+    }
+  }
+
+  const mountedById = new Map<string, DraftMount>()
+  for (const candidate of ungrouped) {
+    mountedById.set(candidate.module.id, draftOf(candidate))
+  }
+  const conflicts: PlanConflict[] = []
+  for (const group of [...grouped.keys()].sort(compareId)) {
+    resolveGroup(group, grouped.get(group) ?? [], mountedById, skipped, conflicts)
+  }
+
+  // 先去重前排序：同一提示词只留优先级最高的那份，通道合并进保留者。
+  const ordered = [...mountedById.values()].sort((a, b) => {
+    const priorityA = a.priority ?? Number.NEGATIVE_INFINITY
+    const priorityB = b.priority ?? Number.NEGATIVE_INFINITY
+    return priorityB - priorityA || compareId(a.id, b.id)
+  })
+  const keptByPrompt = new Map<string, DraftMount>()
+  const kept: DraftMount[] = []
+  for (const draft of ordered) {
+    const module = byId.get(draft.id)
+    if (module === undefined) continue
+    if (module.tools.length > 0) {
+      kept.push(draft)
+      continue
+    }
+    const existing = keptByPrompt.get(module.prompt)
+    if (existing === undefined) {
+      keptByPrompt.set(module.prompt, draft)
+      kept.push(draft)
+      continue
+    }
+    for (const channel of draft.channels) {
+      if (!existing.channels.includes(channel)) existing.channels.push(channel)
+    }
+    skipped.push({ id: draft.id, reason: 'duplicate_prompt' })
+  }
+
+  skipped.sort((a, b) => (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0))
+
+  return {
+    mounted: kept.map((draft) => ({
+      id: draft.id,
+      channels: [...draft.channels],
+      priority: draft.priority,
+    })),
+    skipped,
+    conflicts,
+  }
+}

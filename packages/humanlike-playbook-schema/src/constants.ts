@@ -53,6 +53,11 @@ export const TRIGGER_VOCABULARY: readonly string[] = [
   'quiet_hours',
 ]
 
+/** 词表成员判定。校验器与规划器共用同一个谓词。 */
+export function isTriggerToken(token: string): boolean {
+  return TRIGGER_VOCABULARY.includes(token)
+}
+
 /** 面板字段类型。 */
 export const PANEL_FIELD_TYPES = ['boolean', 'string', 'number', 'enum'] as const
 export type PanelFieldType = (typeof PANEL_FIELD_TYPES)[number]

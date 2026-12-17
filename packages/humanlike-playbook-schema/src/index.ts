@@ -10,6 +10,15 @@ export {
 } from './constants.ts'
 export type { ErrorCode, InjectionChannel, PanelFieldType } from './constants.ts'
 export { minimalPackFiles } from './samples.ts'
+export { planTurn } from './plan.ts'
+export type {
+  MountedModule,
+  PlanConflict,
+  SkipReason,
+  SkippedModule,
+  TurnFacts,
+  TurnPlan,
+} from './plan.ts'
 export type {
   HostApi,
   ImplementationInfo,
