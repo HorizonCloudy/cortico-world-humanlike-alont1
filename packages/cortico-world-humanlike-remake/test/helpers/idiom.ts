@@ -6,12 +6,12 @@
  * 合规样例，本包是壳内实际分发的演示包，不是它的手抄副本，需求也不同（无 tests 文件、
  * 双注入通道、更详细的提示词与面板说明）。
  */
-import { cpSync, mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { cpSync } from 'node:fs';
+import { join } from 'node:path';
 import type { EventEnvelope } from 'cortico/core/types.ts';
-import { authorizationKey } from '../../src/index.ts';
-import type { ShellSettingsFile } from '../../src/index.ts';
+import { sessionScope } from '../../src/index.ts';
 import { event } from './fake-host.ts';
+import { writeSettings } from './grants.ts';
 import { PACKAGE_DIR } from './world.ts';
 
 export const IDIOM_PACK_ID = 'idiom-session';
@@ -65,27 +65,21 @@ export interface GrantOptions {
 
 /**
  * 写 A 级授权台账，模拟面板确认。
- * 键由壳的 authorizationKey 生成，文件形状从产品类型 ShellSettingsFile 派生，
- * 测试不另抄一份字段名或拼接规则。
+ * 键与文件形状由壳的类型和共享夹具生成，测试不另抄一份字段名或拼接规则。
  */
 export function writeIdiomGrant(path: string, options: GrantOptions = {}): void {
-  const scopes = options.scopes ?? [options.scope ?? `session:${SESSION_A}`];
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + 60 * 60 * 1000).toISOString();
-  const body: ShellSettingsFile = {
-    version: 1,
-    authorizedTools: scopes.map((scope) => {
-      const parts = {
+  const scopes = options.scopes ?? [options.scope ?? SESSION_A];
+  writeSettings(
+    path,
+    {
+      grants: scopes.map((scope) => ({
         packId: IDIOM_PACK_ID,
         packVersion: options.packVersion ?? IDIOM_PACK_VERSION,
         toolId: options.toolId ?? IDIOM_TOOL_ID,
-        scope,
+        scope: sessionScope(scope),
         level: 'A' as const,
-      };
-      return { ...parts, key: authorizationKey(parts), grantedAt: now.toISOString(), expiresAt };
-    }),
-    ...(options.modules === undefined ? {} : { modules: options.modules }),
-  };
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(body, null, 2), 'utf8');
+      })),
+      ...(options.modules === undefined ? {} : { modules: options.modules }),
+    },
+  );
 }

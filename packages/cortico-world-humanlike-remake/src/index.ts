@@ -58,11 +58,21 @@ export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
 export default HUMANLIKE_REMAKE;
 
 /* 只导出测试与外部真正用到的符号；内部模块不整体转出。 */
-export { HUMANLIKE_REMAKE_CONFIG_GROUP, HUMANLIKE_REMAKE_DEFAULTS } from './config.ts';
 export type { HumanlikeRemakeSection } from './config.ts';
 export { HumanlikeRemakeWorld, TOOL_EXEC, TOOL_LIST } from './world.ts';
+export { AUTHORIZATION_PANEL } from './authorization/panel.ts';
+export {
+  LEVEL_POLICY,
+  levelOfPermission,
+  maxLevel,
+  requiredLevelOf,
+} from './authorization/levels.ts';
+export type { AuthLevel } from './authorization/levels.ts';
+export { sameScope, sessionScope } from './authorization/scope.ts';
+export type { AuthorizationScope } from './authorization/scope.ts';
 export { AuthorizationLedger, authorizationKey } from './ledger.ts';
-export type { ShellSettingsFile } from './ledger.ts';
+export type { AuthorizationGrant, ShellSettingsFile } from './ledger.ts';
+export type { PendingRequest } from './pending.ts';
 export { readLegacyEnableGate } from './writer.ts';
 export type { LegacyGate } from './writer.ts';
 export { isInsideRoot, loadPack } from './loader.ts';

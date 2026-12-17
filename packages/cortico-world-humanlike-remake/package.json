@@ -17,11 +17,13 @@
     "api": 6,
     "displayName": "人味·重制",
     "describe": "describe.json",
+    "webUiClient": "webui/client.js",
     "tags": ["sensitive-data", "injection-risk"]
   },
   "files": [
     "src",
     "packs",
+    "webui",
     "describe.json",
     "README.md",
     "CHANGELOG.md"

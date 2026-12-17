@@ -7,7 +7,7 @@ import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { validatePack } from 'humanlike-playbook-schema';
 import type { ModuleManifest, PackFile, Playbook, ValidationIssue } from 'humanlike-playbook-schema';
-import { DATA_NAMESPACE } from './identity.ts';
+import { DATA_NAMESPACE, toolIdProblem } from './identity.ts';
 import { IMPLEMENTATION_INFOS } from './registry.ts';
 
 /** 包 id 与共享校验器的 PACK_ID_PATTERN 同形（共享包未导出该常量，这里只为提前给出人话原因）。 */
@@ -154,6 +154,13 @@ export function loadPack(opts: LoadPackOptions): PackLoadResult {
     return fail(
       `包目录 ${activePack} 里的清单 id 是 ${result.playbook.id}，与启用的包 id 不一致；拒绝挂载`,
     );
+  }
+  // 工具 id 是授权键的组件：字符集在这里一次限死，运行时不靠转义兜底。
+  for (const module of result.modules) {
+    for (const tool of module.tools) {
+      const problem = toolIdProblem(tool.id);
+      if (problem !== undefined) return fail(`包 ${activePack} 的模块 ${module.id}：${problem}`);
+    }
   }
 
   return {

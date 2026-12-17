@@ -1,0 +1,256 @@
+/**
+ * 授权面板的浏览器端产物（预构建 ESM，无 import）。
+ *
+ * 宿主按 package.json 的 cortico.webUiClient 加载本文件，把 default 导出的
+ * panels[panelId].mount(ctx) 挂到 World 页。这里只经 ctx.invoke 调壳的面板 RPC：
+ * 不读文件、不拼 HTML（全部 textContent）、不碰 ctx.root 以外的 DOM。
+ *
+ * 面板方法（由壳的 AuthorizationService.invoke 提供）：
+ * state / pending / grants / tools / confirm / deny / revoke / grant / export。
+ */
+
+const PANEL = 'authorization';
+
+function scopeText(scope) {
+  if (!scope || typeof scope !== 'object') return '未知范围';
+  if (scope.kind === 'session') return `会话 ${scope.sessionId}`;
+  if (scope.kind === 'enablement') return `启用期 ${scope.enablementId}`;
+  return '未知范围';
+}
+
+function mount(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '授权',
+    desc: '确认或拒绝待处理请求；查看与撤销授权；授予 A 级会话授权。B/C 级只能在待确认里处理。',
+  });
+  root.append(sheet.el);
+
+  const status = ui.msgline();
+  const actions = ui.rowbar();
+  const exportButton = ui.button('导出备份', {
+    size: 'sm',
+    onClick: () =>
+      act(exportButton, async () => {
+        const data = await call('export');
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `humanlike-remake-authorization-${Date.now()}.json`;
+        link.click();
+        URL.revokeObjectURL(url);
+        showOk('已导出授权与待确认队列。');
+      }),
+  });
+  actions.append(ui.button('刷新', { size: 'sm', onClick: () => void load() }), exportButton, status);
+  sheet.body.append(actions);
+
+  const pendingSection = ui.section('待确认', '确认或拒绝后立即生效；同一请求只处理一次。');
+  const pendingList = ui.h('div');
+  pendingSection.append(pendingList);
+
+  const grantsSection = ui.section('已授权', '撤销立即生效；过期的记录不会再放行。');
+  const grantsList = ui.h('div');
+  grantsSection.append(grantsList);
+
+  const grantSection = ui.section('授予 A 级授权', 'A 级只覆盖一个会话；TTL 按 A 级上限封顶。');
+  const grantForm = ui.h('div');
+  grantSection.append(grantForm);
+
+  sheet.body.append(pendingSection, grantsSection, grantSection);
+
+  let tools = [];
+  let formState = { toolId: '', sessionId: '', ttlMs: 60 * 60 * 1000 };
+
+  const showError = (error) => {
+    status.textContent = String(error);
+    status.classList.add('bad');
+  };
+  const showOk = (text) => {
+    status.textContent = text;
+    status.classList.remove('bad');
+  };
+
+  async function call(method, args) {
+    return ctx.invoke(method, args === undefined ? [] : args);
+  }
+
+  async function act(button, fn) {
+    const release = ui.disable(button);
+    try {
+      await fn();
+    } catch (error) {
+      showError(error);
+    } finally {
+      release.dispose();
+    }
+  }
+
+  function renderPending(list) {
+    pendingList.replaceChildren();
+    if (list.length === 0) {
+      pendingList.append(ui.placeholder('没有待确认请求。'));
+      return;
+    }
+    for (const request of list) {
+      const row = ui.rowbar();
+      const info = ui.h('div');
+      info.append(
+        ui.h('strong', null, `${request.tool.toolId}（${request.level} 级）`),
+        ui.h('div', null, request.reason),
+        ui.h(
+          'div',
+          null,
+          `${scopeText(request.scope)} · ${request.status === 'denied' ? '已拒绝' : '待确认'} · 到期 ${request.expiresAt}`,
+        ),
+      );
+      row.append(info);
+      if (request.status === 'pending') {
+        const confirm = ui.button('确认', {
+          variant: 'primary',
+          size: 'sm',
+          onClick: () =>
+            act(confirm, async () => {
+              await call('confirm', [request.id]);
+              showOk(`已确认：${request.tool.toolId}`);
+              await load();
+            }),
+        });
+        const deny = ui.button('拒绝', {
+          variant: 'danger',
+          size: 'sm',
+          onClick: () =>
+            act(deny, async () => {
+              await call('deny', [request.id]);
+              showOk(`已拒绝：${request.tool.toolId}`);
+              await load();
+            }),
+        });
+        row.append(confirm, deny);
+      } else {
+        row.append(ui.pill('已拒绝', 'off'));
+      }
+      pendingList.append(row);
+    }
+  }
+
+  function renderGrants(list) {
+    grantsList.replaceChildren();
+    if (list.length === 0) {
+      grantsList.append(ui.placeholder('没有授权记录。'));
+      return;
+    }
+    for (const grant of list) {
+      const row = ui.rowbar();
+      row.append(
+        ui.pill(grant.level, 'on'),
+        ui.h('span', null, `${grant.tool.toolId} · ${scopeText(grant.scope)} · 到期 ${grant.expiresAt}`),
+      );
+      const revoke = ui.button('撤销', {
+        variant: 'danger',
+        size: 'sm',
+        onClick: () =>
+          act(revoke, async () => {
+            await call('revoke', [grant.key]);
+            showOk(`已撤销：${grant.tool.toolId}`);
+            await load();
+          }),
+      });
+      row.append(revoke);
+      grantsList.append(row);
+    }
+  }
+
+  function renderGrantForm() {
+    grantForm.replaceChildren();
+    const aTools = tools.filter((tool) => tool.level === 'A');
+    if (aTools.length === 0) {
+      grantForm.append(ui.placeholder('当前包没有 A 级工具。'));
+      return;
+    }
+    if (!aTools.some((tool) => tool.toolId === formState.toolId)) formState.toolId = aTools[0].toolId;
+
+    const toolSelect = ui.select({
+      value: formState.toolId,
+      options: aTools.map((tool) => ({
+        value: tool.toolId,
+        label: `${tool.moduleId}/${tool.toolId}`,
+      })),
+      onChange: (value) => {
+        formState.toolId = value;
+      },
+    });
+    const sessionInput = ui.input({
+      value: formState.sessionId,
+      placeholder: '会话 id（exec 回执里给出）',
+      onInput: (value) => {
+        formState.sessionId = value;
+      },
+    });
+    const ttlSelect = ui.select({
+      value: String(formState.ttlMs),
+      options: [
+        { value: String(60 * 60 * 1000), label: '1 小时' },
+        { value: String(8 * 60 * 60 * 1000), label: '8 小时' },
+        { value: String(24 * 60 * 60 * 1000), label: '24 小时（A 级上限）' },
+      ],
+      onChange: (value) => {
+        formState.ttlMs = Number(value);
+      },
+    });
+    const grant = ui.button('授予', {
+      variant: 'primary',
+      size: 'sm',
+      onClick: () =>
+        act(grant, async () => {
+          if (formState.sessionId.trim() === '') {
+            showError('请填写会话 id：A 级按会话授权，不默认全放行。');
+            return;
+          }
+          await call('grant', [
+            {
+              toolId: formState.toolId,
+              sessionId: formState.sessionId.trim(),
+              ttlMs: formState.ttlMs,
+            },
+          ]);
+          showOk(`已授予：${formState.toolId}`);
+          await load();
+        }),
+    });
+    const row = ui.rowbar();
+    row.append(
+      ui.field('工具', toolSelect),
+      ui.field('会话', sessionInput),
+      ui.field('期限', ttlSelect),
+      grant,
+    );
+    grantForm.append(row);
+  }
+
+  async function load() {
+    try {
+      const [state, pending, grants, toolList] = await Promise.all([
+        call('state'),
+        call('pending'),
+        call('grants'),
+        call('tools'),
+      ]);
+      tools = toolList;
+      const pack = state.pack === null ? '未挂载' : `${state.pack.id}@${state.pack.version}`;
+      const error = state.ledgerError ?? state.pendingError;
+      if (error !== null) showError(error);
+      else showOk(`包 ${pack} · 启用期 ${state.enablement ?? '未开始'} · ${state.clock}`);
+      renderPending(pending);
+      renderGrants(grants);
+      renderGrantForm();
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  void load();
+}
+
+export default { panels: { [PANEL]: { mount } } };

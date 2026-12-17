@@ -1,34 +1,62 @@
 /**
- * A 级授权台账：键 = 包 id + 包版本 + 工具 id + 范围 + 级别，范围带会话 id。
- * 设置文件是持久版本，内存里一份索引；每次判定前由调用方 refresh() 一次。
- * 文件坏/读不了 → 台账为空并记错误（fail-closed：判定一律不授权）。
+ * 授权台账：键 = 包 id + 包版本 + 工具 id + 范围 + 级别。
+ * 设置文件是持久版本，内存里一份索引。
+ *
+ * 契约（读与写分开，不各判一套）：
+ * - `refresh(now)` 重读文件；文件坏/读不了 → 台账为空并记错误（fail-closed）。
+ * - 读方法（`list`、`get`、`isAuthorized`、`hasLiveGrant`）只读最近一次
+ *   `refresh` 的快照，不隐式重读。
+ * - 写方法（`grant`、`revoke`、`consume`）各自先 `refresh`，再核写权守卫，
+ *   落盘成功后 才更新内存：守卫拒绝或写盘失败时，内存与文件都不变。
+ *
+ * 三级：
+ * - A 会话级：范围 = session:<会话 id>；≤24h。
+ * - B 启用级：范围 = enablement:<启用期 id>；≤8h，stop 后不再匹配。
+ * - C 逐次：范围 = session:<会话 id>；单次授权，用掉即焚（consume）。
+ *
+ * 过期同时看墙上时钟与单调时钟：墙上到期时刻在文件里，单调锚点只在同一启用期内可比。
+ * 系统时间被拨回去时，单调读数仍会把授权判过期；读入时也核每级上限，不只写入时核。
  */
 import { readJsonFile, writeJsonFile } from './io.ts';
+import type { Clock } from './clock.ts';
+import { SYSTEM_CLOCK } from './clock.ts';
+import { isAuthLevel, LEVEL_POLICY, type AuthLevel } from './authorization/levels.ts';
+import {
+  isAuthorizationScope,
+  scopeId,
+  type AuthorizationScope,
+} from './authorization/scope.ts';
 import { isRecord } from './util.ts';
+import { toolIdProblem, type PackIdentity, type ToolRef } from './identity.ts';
 
-export const AUTH_LEVEL = 'A' as const;
-
-/** A 级授权的上限：24 小时。 */
-export const A_LEVEL_TTL_MS = 24 * 60 * 60 * 1000;
-
-export interface AuthorizationScope {
-  readonly packId: string;
-  readonly packVersion: string;
-  readonly toolId: string;
-  /** A 级为 session:<会话 id>；会话结束即不匹配。 */
-  readonly scope: string;
-  readonly level: typeof AUTH_LEVEL;
+/** 一条授权记录的键组件。 */
+export interface GrantKeyParts {
+  readonly tool: ToolRef;
+  readonly scope: AuthorizationScope;
+  readonly level: AuthLevel;
 }
 
-export interface AuthorizationGrant extends AuthorizationScope {
+export interface AuthorizationGrant extends GrantKeyParts {
   readonly key: string;
   readonly grantedAt: string;
   readonly expiresAt: string;
+  /** 授权时长；缺省（旧文件）按墙上时钟判定。 */
+  readonly ttlMs?: number;
+  /** 授予时的启用期 id；单调锚点只在同一启用期内可比。 */
+  readonly enablementId?: string;
+  readonly grantedAtMonoMs?: number;
 }
 
-/** 授权键 = 包 id + 包版本 + 工具 id + 范围 + 级别。 */
-export function authorizationKey(parts: AuthorizationScope): string {
-  return [parts.packId, parts.packVersion, parts.toolId, parts.scope, parts.level].join('|');
+/**
+ * 授权键：结构化 JSON 编码，组件之间不会互相吞并。
+ * 旧的 `a|b|c` 拼接在组件含 `|` 时可碰撞；这里不再有分隔符歧义。
+ */
+export function authorizationKey(parts: GrantKeyParts): string {
+  const problem = toolIdProblem(parts.tool.toolId);
+  if (problem !== undefined) throw new Error(problem);
+  const { pack } = parts.tool;
+  const [scopeKind, id] = [parts.scope.kind, scopeId(parts.scope)];
+  return JSON.stringify([pack.id, pack.version, parts.tool.toolId, scopeKind, id, parts.level]);
 }
 
 /**
@@ -38,23 +66,34 @@ export function authorizationKey(parts: AuthorizationScope): string {
 export interface ShellSettingsFile {
   version: 1;
   authorizedTools: AuthorizationGrant[];
-  /** 面板键 → 是否启用；本票没有面板写入入口，但读侧先接好。 */
+  /** 面板键 → 是否启用。 */
   modules?: Record<string, boolean>;
 }
 
 /** 写台账前的守卫：返回原因即拒写（写权不在本世界时由壳传入）。 */
 export type LedgerWriteGuard = () => string | undefined;
 
+export interface LedgerOptions {
+  /** @internal 测试缝：时间来源；缺省用系统时钟。 */
+  readonly clock?: Clock;
+  /** 当前启用期 id；B/C 记录只在这一启用期内有效。 */
+  readonly enablementId?: () => string | undefined;
+}
+
 export class AuthorizationLedger {
   private readonly path: string;
   private readonly guard: LedgerWriteGuard;
+  private readonly clock: Clock;
+  private readonly enablementId: () => string | undefined;
   private entries = new Map<string, AuthorizationGrant>();
   private modules: Record<string, boolean> = {};
   private lastError: string | undefined;
 
-  constructor(settingsPath: string, guard: LedgerWriteGuard) {
+  constructor(settingsPath: string, guard: LedgerWriteGuard, options: LedgerOptions = {}) {
     this.path = settingsPath;
     this.guard = guard;
+    this.clock = options.clock ?? SYSTEM_CLOCK;
+    this.enablementId = options.enablementId ?? (() => undefined);
     this.refresh();
   }
 
@@ -62,15 +101,11 @@ export class AuthorizationLedger {
     return this.lastError;
   }
 
-  count(): number {
-    return this.entries.size;
-  }
-
   /**
-   * 每次判定前重读文件：面板撤销或过期在外面改了文件也能立即生效。
-   * 读入时也核 TTL：expiresAt 超过 now+24h 的记录一律失效，而不是被反复读取续期。
+   * 重读文件：面板撤销、外部改文件、过期都按这一次读取判定。
+   * 读入时也核每级 TTL 上限与范围种类：超过上限的记录一律失效，而不是被反复读取续期。
    */
-  refresh(now: Date = new Date()): void {
+  refresh(now: Date = this.clock.wallNow()): void {
     this.lastError = undefined;
     const read = readJsonFile(this.path);
     if (!read.ok) {
@@ -90,22 +125,11 @@ export class AuthorizationLedger {
     }
 
     const nowMs = now.getTime();
+    const currentEnablement = this.enablementId();
     const next = new Map<string, AuthorizationGrant>();
     for (const item of list) {
-      if (!isRecord(item)) continue;
-      const grant = item as unknown as AuthorizationGrant;
-      if (
-        typeof grant.key !== 'string' ||
-        typeof grant.scope !== 'string' ||
-        typeof grant.expiresAt !== 'string'
-      ) {
-        continue;
-      }
-      const expires = Date.parse(grant.expiresAt);
-      // 读入时核上限：超过 now+24h 的记录直接失效，不因反复读取被续期。
-      // 已过期的记录留给 isAuthorized/hasAnyValidGrant 按调用时刻判定。
-      if (!Number.isFinite(expires) || expires > nowMs + A_LEVEL_TTL_MS) continue;
-      next.set(grant.key, grant);
+      const grant = this.parseGrant(item, nowMs, currentEnablement);
+      if (grant !== undefined) next.set(grant.key, grant);
     }
     this.entries = next;
 
@@ -119,72 +143,207 @@ export class AuthorizationLedger {
     this.modules = modules;
   }
 
+  /**
+   * 解析并校验一条落盘记录；不合格就丢。
+   * 键必须与字段一致：手改文件不能把一条授权挪给别的工具或范围。
+   */
+  private parseGrant(
+    item: unknown,
+    nowMs: number,
+    currentEnablement: string | undefined,
+  ): AuthorizationGrant | undefined {
+    if (!isRecord(item)) return undefined;
+    if (typeof item['key'] !== 'string') return undefined;
+    if (typeof item['expiresAt'] !== 'string') return undefined;
+    if (!isAuthLevel(item['level'])) return undefined;
+    const level = item['level'];
+
+    const tool = item['tool'];
+    if (!isRecord(tool)) return undefined;
+    const pack = tool['pack'];
+    if (!isRecord(pack)) return undefined;
+    if (
+      typeof pack['id'] !== 'string' ||
+      typeof pack['version'] !== 'string' ||
+      typeof tool['toolId'] !== 'string' ||
+      (tool['moduleId'] !== undefined && typeof tool['moduleId'] !== 'string')
+    ) {
+      return undefined;
+    }
+    const toolRef: ToolRef = {
+      pack: { id: pack['id'], version: pack['version'] } satisfies PackIdentity,
+      toolId: tool['toolId'],
+      ...(tool['moduleId'] === undefined ? {} : { moduleId: tool['moduleId'] as string }),
+    };
+
+    const scope = item['scope'];
+    if (!isAuthorizationScope(scope)) return undefined;
+    // 范围种类由级别策略决定：A/C 是会话，B 是启用期。
+    if (scope.kind !== LEVEL_POLICY[level].scopeKind) return undefined;
+    const enablementId = typeof item['enablementId'] === 'string' ? item['enablementId'] : undefined;
+    // 不跨启用期的级别（B/C）只属于授予它们的启用期；A 只看会话。
+    if (
+      !LEVEL_POLICY[level].survivesRestart &&
+      (currentEnablement === undefined || enablementId !== currentEnablement)
+    ) {
+      return undefined;
+    }
+    // 启用期范围还必须真的指向当前启用期。
+    if (scope.kind === 'enablement' && scopeId(scope) !== currentEnablement) return undefined;
+
+    const parts: GrantKeyParts = { tool: toolRef, scope, level };
+    if (toolIdProblem(toolRef.toolId) !== undefined) return undefined;
+    if (item['key'] !== authorizationKey(parts)) return undefined;
+
+    const expires = Date.parse(item['expiresAt'] as string);
+    if (!Number.isFinite(expires) || expires > nowMs + LEVEL_POLICY[level].ttlMs) return undefined;
+
+    const ttlMs = typeof item['ttlMs'] === 'number' ? item['ttlMs'] : undefined;
+    if (ttlMs !== undefined && (!(ttlMs > 0) || ttlMs > LEVEL_POLICY[level].ttlMs)) return undefined;
+    const grantedAtMonoMs =
+      typeof item['grantedAtMonoMs'] === 'number' ? item['grantedAtMonoMs'] : undefined;
+
+    return {
+      ...parts,
+      key: item['key'] as string,
+      grantedAt: typeof item['grantedAt'] === 'string' ? (item['grantedAt'] as string) : '',
+      expiresAt: item['expiresAt'] as string,
+      ...(ttlMs === undefined ? {} : { ttlMs }),
+      ...(enablementId === undefined ? {} : { enablementId }),
+      ...(grantedAtMonoMs === undefined ? {} : { grantedAtMonoMs }),
+    };
+  }
+
   /** 面板键是否被显式停用；缺失按启用。 */
   isModuleDisabled(panelKey: string): boolean {
     return this.modules[panelKey] === false;
   }
 
-  /** 内存里的当前记录；调用方先 refresh()。 */
-  isAuthorized(parts: AuthorizationScope, now: Date = new Date()): boolean {
-    const grant = this.entries.get(authorizationKey(parts));
-    if (grant === undefined) return false;
-    if (grant.scope !== parts.scope) return false;
-    const expires = Date.parse(grant.expiresAt);
-    return Number.isFinite(expires) && expires > now.getTime();
+  /** 模块开关的当前快照（导出/备份用）。 */
+  modulesSnapshot(): Record<string, boolean> {
+    return { ...this.modules };
   }
 
-  /**
-   * 任一范围里的有效授权。静态前缀没有会话上下文，只能用它做保守判断：
-   * 某个工具从未被授权过时，绑定它的模块不进前缀。
-   */
-  hasAnyValidGrant(packId: string, packVersion: string, toolId: string, now: Date = new Date()): boolean {
+  /** 当前台账里的全部记录（含已过期的）；判定请用 isAuthorized / hasLiveGrant。 */
+  list(): AuthorizationGrant[] {
+    return [...this.entries.values()];
+  }
+
+  get(key: string): AuthorizationGrant | undefined {
+    return this.entries.get(key);
+  }
+
+  /** 是否有仍然有效的常驻授权。级别怎么算由调用方（授权服务）决定。 */
+  hasLiveGrant(predicate: (grant: AuthorizationGrant) => boolean, now: Date = this.clock.wallNow()): boolean {
     for (const grant of this.entries.values()) {
-      if (grant.packId !== packId || grant.packVersion !== packVersion || grant.toolId !== toolId) continue;
-      const expires = Date.parse(grant.expiresAt);
-      if (Number.isFinite(expires) && expires > now.getTime()) return true;
+      if (!this.isGrantLive(grant, now)) continue;
+      if (predicate(grant)) return true;
     }
     return false;
   }
 
-  /** 记账并落盘；本票没有面板入口（#8 才做确认），测试与后续面板共用。 */
-  grant(parts: AuthorizationScope, now: Date = new Date(), ttlMs: number = A_LEVEL_TTL_MS): AuthorizationGrant {
+  /** 这条查询是否命中一条有效记录；键是唯一匹配来源。 */
+  isAuthorized(parts: GrantKeyParts, now: Date = this.clock.wallNow()): boolean {
+    const grant = this.entries.get(authorizationKey(parts));
+    return grant !== undefined && this.isGrantLive(grant, now);
+  }
+
+  /**
+   * 单次授权（C 级）：有效则从台账删除并落盘，返回被焚毁的记录；否则 undefined。
+   * 删除是同步的：并发调用不可能拿到同一份授权两次。
+   */
+  consume(parts: GrantKeyParts, now: Date = this.clock.wallNow()): AuthorizationGrant | undefined {
     this.refresh(now);
-    if (this.lastError !== undefined) throw new Error(this.lastError);
-    this.assertWritable();
+    this.assertReadable();
+    const key = authorizationKey(parts);
+    const grant = this.entries.get(key);
+    if (grant === undefined || !this.isGrantLive(grant, now)) return undefined;
+    const next = new Map(this.entries);
+    next.delete(key);
+    this.commit(next);
+    return grant;
+  }
+
+  /** 记账并落盘；TTL 按级别封顶。 */
+  grant(
+    parts: GrantKeyParts,
+    now: Date = this.clock.wallNow(),
+    ttlMs: number = LEVEL_POLICY[parts.level].ttlMs,
+  ): AuthorizationGrant {
+    this.refresh(now);
+    this.assertReadable();
+    const capped = Math.min(Math.max(1, ttlMs), LEVEL_POLICY[parts.level].ttlMs);
+    const enablementId = this.enablementId();
     const grant: AuthorizationGrant = {
       ...parts,
       key: authorizationKey(parts),
       grantedAt: now.toISOString(),
-      expiresAt: new Date(now.getTime() + Math.min(ttlMs, A_LEVEL_TTL_MS)).toISOString(),
+      expiresAt: new Date(now.getTime() + capped).toISOString(),
+      ttlMs: capped,
+      ...(enablementId === undefined ? {} : { enablementId }),
+      grantedAtMonoMs: this.clock.monotonicMs(),
     };
-    this.entries.set(grant.key, grant);
-    this.write();
+    const next = new Map(this.entries);
+    next.set(grant.key, grant);
+    this.commit(next);
     return grant;
   }
 
-  revoke(key: string): void {
-    this.refresh();
+  /** 删掉一条授权；不存在时返回 undefined 且不落盘。 */
+  revoke(key: string, now: Date = this.clock.wallNow()): AuthorizationGrant | undefined {
+    this.refresh(now);
+    this.assertReadable();
+    const grant = this.entries.get(key);
+    if (grant === undefined) return undefined;
+    const next = new Map(this.entries);
+    next.delete(key);
+    this.commit(next);
+    return grant;
+  }
+
+  /**
+   * 一条记录是否仍然有效：只看时间。
+   * 身份匹配由调用方完成（键查找或谓词），这里不再重复字段比较。
+   * - 墙上时钟未到期；
+   * - 同一启用期内，单调时钟走过的时长未超过授权时长（防系统时间被拨回）。
+   */
+  isGrantLive(grant: AuthorizationGrant, now: Date = this.clock.wallNow()): boolean {
+    const expires = Date.parse(grant.expiresAt);
+    if (!Number.isFinite(expires) || expires <= now.getTime()) return false;
+    if (
+      grant.enablementId !== undefined &&
+      grant.enablementId === this.enablementId() &&
+      typeof grant.ttlMs === 'number' &&
+      typeof grant.grantedAtMonoMs === 'number'
+    ) {
+      const elapsed = this.clock.monotonicMs() - grant.grantedAtMonoMs;
+      if (elapsed >= grant.ttlMs) return false;
+    }
+    return true;
+  }
+
+  private assertReadable(): void {
     if (this.lastError !== undefined) throw new Error(this.lastError);
-    this.assertWritable();
-    this.entries.delete(key);
-    this.write();
   }
 
   /**
    * 台账落盘也是写点：写权不在本世界时拒绝落盘。
-   * 调用前刚跑过 refresh()，内存索引已经按文件重读；这里只挡写入，不承诺内存不变。
+   * 调用前刚跑过 refresh()，内存索引已经按文件重读；这里只挡写入。
    */
   private assertWritable(): void {
     const blocked = this.guard();
     if (blocked !== undefined) throw new Error(`写授权台账被拒：${blocked}`);
   }
 
-  private write(): void {
+  /** 先落盘、后更新内存：守卫拒绝或写盘失败时内存不变。 */
+  private commit(next: Map<string, AuthorizationGrant>): void {
+    this.assertWritable();
     const body: ShellSettingsFile = {
       version: 1,
-      authorizedTools: [...this.entries.values()],
+      authorizedTools: [...next.values()],
       ...(Object.keys(this.modules).length === 0 ? {} : { modules: this.modules }),
     };
     writeJsonFile(this.path, body);
+    this.entries = next;
   }
 }

@@ -40,6 +40,7 @@ export type WritePhase =
   | 'before-receipt'
   | 'note'
   | 'ledger'
+  | 'pending'
   | 'panel';
 
 /** 旧世界启用位读取器；第二个参数只给测试注入的读取器用。 */

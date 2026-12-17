@@ -408,6 +408,20 @@ export interface EvaluatedPlan {
 }
 
 /**
+ * 模块引用、但本次无法评估的触发词。
+ * 词表外的触发词不算：它们交给共享 planTurn 报 unknown_trigger，诊断更准确。
+ */
+export function missingTriggerTokens(
+  module: ModuleManifest,
+  evaluable: ReadonlySet<string>,
+): string[] {
+  const tokens = [...new Set([...module.when, ...module.unless])];
+  return tokens.filter(
+    (token) => token !== 'always' && TRIGGER_VOCABULARY.includes(token) && !evaluable.has(token),
+  );
+}
+
+/**
  * 先剔掉引用不可评估触发词的模块，再交给共享 planTurn。
  * 词表外的触发词不在这里拦：让 planTurn 报 unknown_trigger，诊断更准确。
  * 停用/未授权的模块也交给 planTurn，它的 skip 原因更具体。
@@ -429,7 +443,7 @@ export function planEvaluated(
       usable.push(module);
       continue;
     }
-    const missing = [...new Set(tokens)].filter((token) => token !== 'always' && !evaluable.has(token));
+    const missing = missingTriggerTokens(module, evaluable);
     if (missing.length > 0) {
       unevaluable.push({ id: module.id, tokens: missing });
       continue;

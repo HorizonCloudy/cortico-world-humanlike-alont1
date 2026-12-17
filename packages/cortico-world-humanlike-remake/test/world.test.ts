@@ -1,23 +1,26 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { exportDescribe } from 'cortico/extensions/describe-export.ts';
 import {
+  AUTHORIZATION_PANEL,
   AuthorizationLedger,
   HUMANLIKE_REMAKE,
   HumanlikeRemakeWorld,
   TOOL_EXEC,
   TOOL_LIST,
   TURN_NOTE_TYPE,
-  authorizationKey,
   loadPack,
   readLegacyEnableGate,
+  sessionScope,
 } from '../src/index.ts';
 import type { LegacyGate } from '../src/index.ts';
 import type { WritePhase } from '../src/writer.ts';
+import type { GrantSeed } from './helpers/grants.ts';
+import { seedGrant, writeSettings } from './helpers/grants.ts';
 import type { ModuleFixture } from './helpers/pack.ts';
 import { defaultModule, purePromptPack, tempDir, writePack } from './helpers/pack.ts';
 import { event, makeFakeHost, type FakeHost } from './helpers/fake-host.ts';
@@ -30,12 +33,7 @@ import {
   textOf,
 } from './helpers/world.ts';
 
-interface GrantFixture {
-  readonly toolId: string;
-  readonly scope?: string;
-  readonly packVersion?: string;
-  readonly expiresAt?: string;
-}
+type GrantFixture = GrantSeed;
 
 interface HarnessOptions {
   readonly modules?: readonly ModuleFixture[];
@@ -74,25 +72,12 @@ function writeGrants(
   packId = 'test-pack',
   modules?: Record<string, boolean>,
 ): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const authorizedTools = grants.map((grant) => {
-    const parts = {
-      packId,
-      packVersion: grant.packVersion ?? '0.1.0',
-      toolId: grant.toolId,
-      scope: grant.scope ?? 'session:sess-1',
-      level: 'A' as const,
-    };
-    return {
-      ...parts,
-      key: authorizationKey(parts),
-      grantedAt: new Date().toISOString(),
-      expiresAt: grant.expiresAt ?? new Date(Date.now() + 60 * 60 * 1000).toISOString(),
-    };
-  });
-  writeFileSync(
+  writeSettings(
     path,
-    JSON.stringify({ version: 1, authorizedTools, ...(modules === undefined ? {} : { modules }) }),
+    {
+      grants: grants.map((grant) => ({ packId, ...grant })),
+      ...(modules === undefined ? {} : { modules }),
+    },
   );
 }
 
@@ -183,7 +168,7 @@ test('describe.json 与 exportDescribe 的结果整文件一致', async (t) => {
   assert.deepEqual(onDisk, generated);
 });
 
-test('定义与工具：id、中文文案、exec 标 write、无面板', async (t) => {
+test('定义与工具：id、中文文案、exec 标 write、授权面板已声明', async (t) => {
   const h = await harness(t);
   assert.deepEqual(h.world.tools().map((item) => item.name), [TOOL_LIST, TOOL_EXEC]);
   assert.equal(h.world.id, 'humanlike-remake');
@@ -198,8 +183,8 @@ test('定义与工具：id、中文文案、exec 标 write、无面板', async (
   assert.equal(tools.find((item) => item.name === TOOL_EXEC)?.description, HUMANLIKE_REMAKE.describe?.tools[1]?.description);
 
   const decl = h.world.webUi();
-  assert.equal(decl.panels, undefined, '没有 webUiClient 就不声明 panels');
-  assert.equal(decl.invoke, undefined, '没有 webUiClient 就不声明 invoke');
+  assert.deepEqual(decl.panels?.map((panel) => panel.id), [AUTHORIZATION_PANEL]);
+  assert.equal(typeof decl.invoke, 'function', '授权 RPC 经 webUi().invoke 提供');
   const envDoc = decl.promptDocs?.find((doc) => doc.role === 'envPrompt');
   assert.ok(envDoc);
   assert.equal(envDoc.key, 'worlds.humanlike-remake.envPrompt');
@@ -225,8 +210,10 @@ test('list 只列当前可用能力；纯提示词模块也列出', async (t) =>
   const text = textOf(await callList(h.world));
   assert.match(text, /- memory：模块/, '没有工具的纯提示词模块也要列出');
   assert.match(text, /lookup\/lookup_local/);
-  assert.doesNotMatch(text, /lookup_second/, '未授权工具不应出现在 list');
-  assert.doesNotMatch(text, /turn_tool/, 'list 入口没有当轮上下文，direct_request 不可评估，模块不挂载，工具也不列');
+  assert.match(text, /待授权/);
+  assert.match(text, /second\/lookup_second.*A 级：需在面板授予会话范围/, '未授权工具明确标为待授权');
+  assert.doesNotMatch(text, /turn_tool/, '不可评估的模块不列工具');
+  assert.match(text, /turn-only：未挂载/, '不可评估的模块要说明原因');
 });
 
 test('exec：会话、发言人、包版本、参数、授权任一不满足都不返回数据', async (t) => {
@@ -865,10 +852,8 @@ test('授权台账写也过写权闸：守卫拒绝时不落盘', (t) => {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, 'settings.json');
   const parts = {
-    packId: 'p',
-    packVersion: '0.1.0',
-    toolId: 'tool',
-    scope: 'session:s1',
+    tool: { pack: { id: 'p', version: '0.1.0' }, toolId: 'tool' },
+    scope: sessionScope('s1'),
     level: 'A' as const,
   };
 
@@ -886,10 +871,8 @@ test('授权台账 revoke 也过写权闸：守卫拒绝时不落盘、文件不
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, 'settings.json');
   const parts = {
-    packId: 'p',
-    packVersion: '0.1.0',
-    toolId: 'tool',
-    scope: 'session:s1',
+    tool: { pack: { id: 'p', version: '0.1.0' }, toolId: 'tool' },
+    scope: sessionScope('s1'),
     level: 'A' as const,
   };
 
@@ -913,10 +896,8 @@ test('世界把写权守卫接到授权台账：只读时 grant 被拒（运行�
   // 测试缝：台账是 World 的私有字段，运行时仍可达；这里验证 World 真的把守卫传进去了。
   const ledger = (h.world as unknown as { ledger: AuthorizationLedger }).ledger;
   const parts = {
-    packId: 'test-pack',
-    packVersion: '0.1.0',
-    toolId: 'lookup_local',
-    scope: 'session:sess-1',
+    tool: { pack: { id: 'test-pack', version: '0.1.0' }, toolId: 'lookup_local' },
+    scope: sessionScope('sess-1'),
     level: 'A' as const,
   };
 
@@ -935,10 +916,8 @@ test('AuthorizationLedger：A 级授权持久化、过期、范围不匹配与�
   const path = join(dir, 'settings.json');
   const ledger = new AuthorizationLedger(path, () => undefined);
   const parts = {
-    packId: 'p',
-    packVersion: '0.1.0',
-    toolId: 'tool',
-    scope: 'session:s1',
+    tool: { pack: { id: 'p', version: '0.1.0' }, toolId: 'tool' },
+    scope: sessionScope('s1'),
     level: 'A' as const,
   };
 
@@ -947,7 +926,7 @@ test('AuthorizationLedger：A 级授权持久化、过期、范围不匹配与�
   assert.equal(ledger.isAuthorized(parts, new Date('2026-01-01T00:00:30Z')), true);
   assert.equal(ledger.isAuthorized(parts, new Date('2026-01-01T00:02:00Z')), false, '过期失效');
   assert.equal(
-    ledger.isAuthorized({ ...parts, scope: 'session:s2' }, new Date('2026-01-01T00:00:30Z')),
+    ledger.isAuthorized({ ...parts, scope: sessionScope('s2') }, new Date('2026-01-01T00:00:30Z')),
     false,
     '范围不匹配失效',
   );
@@ -961,15 +940,15 @@ test('AuthorizationLedger：读入的 expiresAt 超过 now+24h 一律失效，�
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, 'settings.json');
   const now = new Date();
-  const grant = (toolId: string, hours: number) => {
-    const parts = { packId: 'p', packVersion: '0.1.0', toolId, scope: 'session:s1', level: 'A' as const };
-    return {
-      ...parts,
-      key: authorizationKey(parts),
-      grantedAt: now.toISOString(),
-      expiresAt: new Date(now.getTime() + hours * 60 * 60 * 1000).toISOString(),
-    };
-  };
+  const grant = (toolId: string, hours: number) =>
+    seedGrant({
+      packId: 'p',
+      toolId,
+      scope: sessionScope('s1'),
+      level: 'A',
+      grantedAt: now,
+      expiresAt: new Date(now.getTime() + hours * 60 * 60 * 1000),
+    });
   writeFileSync(
     path,
     JSON.stringify({ version: 1, authorizedTools: [grant('ok', 1), grant('too-long', 48)] }),
@@ -977,10 +956,8 @@ test('AuthorizationLedger：读入的 expiresAt 超过 now+24h 一律失效，�
 
   const ledger = new AuthorizationLedger(path, () => undefined);
   const parts = (toolId: string) => ({
-    packId: 'p',
-    packVersion: '0.1.0',
-    toolId,
-    scope: 'session:s1',
+    tool: { pack: { id: 'p', version: '0.1.0' }, toolId },
+    scope: sessionScope('s1'),
     level: 'A' as const,
   });
   assert.equal(ledger.isAuthorized(parts('ok'), now), true);
@@ -990,8 +967,8 @@ test('AuthorizationLedger：读入的 expiresAt 超过 now+24h 一律失效，�
 test('回执按会话分区：不同会话复用同一 operationId 不互相占位', async (t) => {
   const h = await harness(t, {
     grants: [
-      { toolId: 'lookup_local', scope: 'session:sess-1' },
-      { toolId: 'lookup_local', scope: 'session:sess-2' },
+      { toolId: 'lookup_local', scope: sessionScope('sess-1') },
+      { toolId: 'lookup_local', scope: sessionScope('sess-2') },
     ],
   });
 
@@ -1329,8 +1306,8 @@ test('多会话不串用：A 的提问不被 B 的闲聊挤掉，B 也拿不到 
       defaultModule({ id: 'lookup', when: ['direct_request'], inject: ['turn_event'], tools: [{ id: 'lookup_local' }] }),
     ],
     grants: [
-      { toolId: 'lookup_local', scope: 'session:sess-a' },
-      { toolId: 'lookup_local', scope: 'session:sess-b' },
+      { toolId: 'lookup_local', scope: sessionScope('sess-a') },
+      { toolId: 'lookup_local', scope: sessionScope('sess-b') },
     ],
   });
 

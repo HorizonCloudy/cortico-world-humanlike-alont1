@@ -43,11 +43,6 @@ export class ReceiptStore {
     return this.loadError;
   }
 
-  count(): number {
-    this.load();
-    return this.entries.size;
-  }
-
   get(sessionId: string, operationId: string): Receipt | undefined {
     this.load();
     return this.entries.get(receiptKey(sessionId, operationId));

@@ -323,7 +323,7 @@ test('反例：未授权的 exec 无数据返回', async (t) => {
 });
 
 test('反例：跨会话读取无数据（另一个会话没有授权）', async (t) => {
-  const h = await harness(t, { grant: true, grantScopes: [`session:${SESSION_A}`] });
+  const h = await harness(t, { grant: true, grantScopes: [SESSION_A] });
   assert.match((await askA(h.host, '蓝灯是什么意思？')) ?? '', /本地查梗/);
 
   const readsBefore = h.host.storeReads();
@@ -335,7 +335,7 @@ test('反例：跨会话读取无数据（另一个会话没有授权）', async
 });
 
 test('会话隔离：另一个会话即使有授权也读不到本会话的词典', async (t) => {
-  const h = await harness(t, { grant: true, grantScopes: [`session:${SESSION_A}`, `session:${SESSION_B}`] });
+  const h = await harness(t, { grant: true, grantScopes: [SESSION_A, SESSION_B] });
 
   // A 的词典在事件库里；A 问一句，建立 A 的当轮范围。
   assert.match((await askA(h.host, '蓝灯是什么意思？')) ?? '', /本地查梗/);

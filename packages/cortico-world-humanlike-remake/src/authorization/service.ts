@@ -1,0 +1,477 @@
+/**
+ * 授权服务：三级判定、待确认队列与面板 RPC 的全部语义。
+ *
+ * 级别由宿主核定，不由包自报：
+ * - 权限 → 级别的映射在 levels.ts 的一张表里，未知权限一律最严（C）。
+ * - 工具级别只取预审实现声明的权限；包在绑定里多写的权限不加分也不减分。
+ *   没有权限声明的实现同样按 C 处理（不知道它能做什么，就按最严来）。
+ *
+ * 三级语义全部从 LEVEL_POLICY 查表：
+ * - A 会话级：范围 = 会话；同范围免重问；≤24h。
+ * - B 启用级：范围 = 本次启用期；确认一次；≤8h；stop 后重问。
+ * - C 逐次：每次调用一条新确认；确认是一次性令牌，用掉即焚。
+ *
+ * 确认只认面板 RPC：本服务不读模型输出，也没有「用户已同意」这类文本入口。
+ * C 级令牌不在判定时焚毁：判定只返回令牌，调用方在最后一次写权检查通过后、
+ * 执行实现前才 consume。
+ */
+import type { Clock } from '../clock.ts';
+import type { Enablement } from '../enablement.ts';
+import {
+  samePack,
+  type PackIdentity,
+  type ToolRef,
+} from '../identity.ts';
+import {
+  LEVEL_POLICY,
+  type AuthLevel,
+} from './levels.ts';
+import {
+  enablementScope,
+  sameScope,
+  scopeId,
+  scopeLabel,
+  sessionScope,
+  type AuthorizationScope,
+} from './scope.ts';
+import {
+  authorizationKey,
+  type AuthorizationGrant,
+  type AuthorizationLedger,
+  type ShellSettingsFile,
+} from '../ledger.ts';
+import type { PendingFile, PendingRequest, PendingStore } from '../pending.ts';
+import {
+  AUTHORIZATION_PANEL,
+  type AGrantInput,
+  type AuthorizationExport,
+  type PanelEnvironment,
+} from './panel.ts';
+import { isRecord, messageOf } from '../util.ts';
+
+/* ── 目标与决定 ─────────────────────────────────────────────────── */
+
+export interface AuthorizationTarget {
+  readonly tool: ToolRef;
+  readonly sessionId: string;
+  readonly level: AuthLevel;
+  /** 给人看的理由：哪个模块的哪个工具、要做什么。 */
+  readonly reason: string;
+}
+
+/**
+ * 一次判定：
+ * - authorized：已授权；C 级附带一次性令牌，由调用方在最终写权检查后 consume。
+ * - pending / denied：待确认队列里的请求。
+ * - rejected：无法授权（台账坏、没有启用期、参数不合法等）。
+ */
+export type AuthorizationDecision =
+  | { readonly state: 'authorized'; readonly level: AuthLevel; readonly token?: AuthorizationGrant }
+  | { readonly state: 'pending'; readonly request: PendingRequest }
+  | { readonly state: 'denied'; readonly request: PendingRequest }
+  | { readonly state: 'rejected'; readonly reason: string };
+
+export interface AuthorizationServiceOptions {
+  readonly ledger: AuthorizationLedger;
+  readonly pending: PendingStore;
+  readonly clock: Clock;
+  readonly enablement: () => Enablement | undefined;
+}
+
+/* ── 面板方法表 ─────────────────────────────────────────────────── */
+
+interface PanelMethod {
+  /** 是否写：true 时先过写权闸。 */
+  readonly write: boolean;
+  run(service: AuthorizationService, env: PanelEnvironment, args: unknown[]): unknown;
+}
+
+const oneString = (args: unknown[], method: string): string => {
+  if (args.length !== 1) throw new Error(`${method} 只接受一个参数（id 或授权键）`);
+  const value = args[0];
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error(`${method} 的参数必须是非空字符串`);
+  }
+  return value.trim();
+};
+
+const grantInput = (args: unknown[]): AGrantInput => {
+  if (args.length !== 1 || !isRecord(args[0])) throw new Error('grant 只接受一个对象参数');
+  const input = args[0];
+  const toolId = input['toolId'];
+  const sessionId = input['sessionId'];
+  if (typeof toolId !== 'string' || toolId.trim() === '') throw new Error('grant.toolId 必须是非空字符串');
+  if (typeof sessionId !== 'string' || sessionId.trim() === '') {
+    throw new Error('grant.sessionId 必须是非空字符串（A 级按会话授权，不默认全放行）');
+  }
+  const ttlMs = input['ttlMs'];
+  if (ttlMs !== undefined && (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs <= 0)) {
+    throw new Error('grant.ttlMs 必须是正数（毫秒）');
+  }
+  return {
+    toolId: toolId.trim(),
+    sessionId: sessionId.trim(),
+    ...(ttlMs === undefined ? {} : { ttlMs }),
+  };
+};
+
+const PANEL_METHODS: Readonly<Record<string, PanelMethod>> = {
+  state: { write: false, run: (service, env) => service.panelState(env.pack()) },
+  pending: { write: false, run: (service, env) => service.activePending(env.pack()) },
+  grants: { write: false, run: (service) => service.ledger.list() },
+  tools: { write: false, run: (_service, env) => env.tools() },
+  confirm: {
+    write: true,
+    run: (service, env, args) => service.confirm(oneString(args, 'confirm'), env.pack()),
+  },
+  deny: { write: true, run: (service, _env, args) => service.deny(oneString(args, 'deny')) },
+  revoke: { write: true, run: (service, _env, args) => service.revoke(oneString(args, 'revoke')) },
+  grant: { write: true, run: (service, env, args) => service.grantSessionLevel(grantInput(args), env) },
+  export: { write: false, run: (service) => service.exportState() },
+};
+
+/* ── 服务 ───────────────────────────────────────────────────────── */
+
+export class AuthorizationService {
+  readonly ledger: AuthorizationLedger;
+  private readonly pending: PendingStore;
+  private readonly clock: Clock;
+  private readonly enablement: () => Enablement | undefined;
+
+  constructor(options: AuthorizationServiceOptions) {
+    this.ledger = options.ledger;
+    this.pending = options.pending;
+    this.clock = options.clock;
+    this.enablement = options.enablement;
+  }
+
+  /* ── 范围 ─────────────────────────────────────────────────────── */
+
+  /** 级别策略决定范围种类；B 在没有启用期时没有范围（fail-closed）。 */
+  private scopeFor(level: AuthLevel, sessionId: string): AuthorizationScope | undefined {
+    if (LEVEL_POLICY[level].scopeKind === 'session') return sessionScope(sessionId);
+    const enablement = this.enablement();
+    return enablement === undefined ? undefined : enablementScope(enablement.id);
+  }
+
+  private enablementScopeOf(): AuthorizationScope | undefined {
+    const enablement = this.enablement();
+    return enablement === undefined ? undefined : enablementScope(enablement.id);
+  }
+
+  /* ── 判定 ─────────────────────────────────────────────────────── */
+
+  /** 免重问的常驻授权（A、B）。C 是单次令牌，永远不算常驻。 */
+  hasStandingGrant(
+    tool: ToolRef,
+    level: AuthLevel,
+    sessionId: string,
+    now: Date = this.clock.wallNow(),
+  ): boolean {
+    if (!LEVEL_POLICY[level].standing) return false;
+    const scope = this.scopeFor(level, sessionId);
+    if (scope === undefined) return false;
+    return this.ledger.isAuthorized({ tool, scope, level }, now);
+  }
+
+  /**
+   * 当前是否有可用的授权记录（含 C 的一次性令牌，但不焚毁）。
+   * 只用于挂载与目录显示；真正执行走 decide。
+   */
+  hasUsableGrant(
+    tool: ToolRef,
+    level: AuthLevel,
+    sessionId: string,
+    now: Date = this.clock.wallNow(),
+  ): boolean {
+    if (this.hasStandingGrant(tool, level, sessionId, now)) return true;
+    const scope = this.scopeFor(level, sessionId);
+    if (scope === undefined) return false;
+    return this.ledger.isAuthorized({ tool, scope, level }, now);
+  }
+
+  /**
+   * 任一范围里的有效常驻授权（A 任意会话 / B 当前启用期）。
+   * 静态前缀与附注没有会话上下文，只能用它做保守判断；C 级是单次令牌，不算常驻。
+   */
+  hasAnyStandingGrant(tool: ToolRef, level: AuthLevel, now: Date = this.clock.wallNow()): boolean {
+    if (!LEVEL_POLICY[level].standing) return false;
+    const currentEnablement = this.enablementScopeOf();
+    return this.ledger.hasLiveGrant((grant) => {
+      if (grant.level !== level || grant.tool.toolId !== tool.toolId) return false;
+      if (
+        grant.tool.pack.id !== tool.pack.id ||
+        grant.tool.pack.version !== tool.pack.version
+      ) {
+        return false;
+      }
+      return LEVEL_POLICY[level].scopeKind === 'session'
+        ? grant.scope.kind === 'session'
+        : currentEnablement !== undefined && sameScope(grant.scope, currentEnablement);
+    }, now);
+  }
+
+  /**
+   * 三级判定：
+   * - A/B 有有效授权就放行；否则复用/新建一条待确认请求。
+   * - C 有一次性令牌就返回它（不焚毁）；否则复用/新建一条待确认请求。
+   */
+  decide(target: AuthorizationTarget, now: Date = this.clock.wallNow()): AuthorizationDecision {
+    this.ledger.refresh(now);
+    const ledgerError = this.ledger.error();
+    if (ledgerError !== undefined) return { state: 'rejected', reason: ledgerError };
+    const pendingError = this.pending.error();
+    if (pendingError !== undefined) return { state: 'rejected', reason: pendingError };
+
+    const scope = this.scopeFor(target.level, target.sessionId);
+    if (scope === undefined) {
+      return {
+        state: 'rejected',
+        reason: `当前没有启用期，${target.level} 级授权无法判定；请重启本世界后再试。`,
+      };
+    }
+    const parts = { tool: target.tool, scope, level: target.level };
+
+    if (LEVEL_POLICY[target.level].standing) {
+      if (this.ledger.isAuthorized(parts, now)) return { state: 'authorized', level: target.level };
+    } else {
+      const token = this.ledger.get(authorizationKey(parts));
+      if (token !== undefined && this.ledger.isGrantLive(token, now)) {
+        return { state: 'authorized', level: target.level, token };
+      }
+    }
+
+    const existing = this.pending.find(
+      (request) =>
+        (request.status === 'pending' || request.status === 'denied') &&
+        !this.pending.isExpired(request, now) &&
+        request.level === target.level &&
+        sameScope(request.scope, scope) &&
+        request.tool.pack.id === target.tool.pack.id &&
+        request.tool.pack.version === target.tool.pack.version &&
+        request.tool.toolId === target.tool.toolId,
+    );
+    if (existing !== undefined) {
+      return existing.status === 'denied'
+        ? { state: 'denied', request: existing }
+        : { state: 'pending', request: existing };
+    }
+
+    try {
+      const request = this.pending.create(
+        { tool: target.tool, scope, level: target.level, reason: target.reason },
+        now,
+      );
+      return { state: 'pending', request };
+    } catch (error) {
+      return { state: 'rejected', reason: `无法登记待确认请求：${messageOf(error)}` };
+    }
+  }
+
+  /**
+   * 焚毁 C 级一次性令牌。调用方必须在最后一次写权检查通过之后、执行实现之前调用；
+   * 失败（已被用掉、过期、写权转走）就拒绝执行，令牌不会白耗。
+   */
+  consume(token: AuthorizationGrant, now: Date = this.clock.wallNow()): AuthorizationGrant {
+    const consumed = this.ledger.consume(
+      { tool: token.tool, scope: token.scope, level: token.level },
+      now,
+    );
+    if (consumed === undefined) throw new Error('单次授权已失效（可能已被使用或过期），请重新确认');
+    this.pending.tryVoidWhere((request) => request.grantKey === consumed.key, now);
+    return consumed;
+  }
+
+  /* ── 面板读写 ─────────────────────────────────────────────────── */
+
+  /** 方法分派由本服务拥有（含 grants）；面板 id 只认 AUTHORIZATION_PANEL。 */
+  invoke(env: PanelEnvironment, panel: string, method: string, args: unknown[]): unknown {
+    if (panel !== AUTHORIZATION_PANEL) throw new Error(`未知面板：${panel}`);
+    const entry = PANEL_METHODS[method];
+    if (entry === undefined) throw new Error(`未知方法：${method}`);
+    if (entry.write) env.assertWritable();
+    return entry.run(this, env, args);
+  }
+
+  /** 只读状态：包、启用期、两级时钟、台账与队列的错误。 */
+  panelState(pack: PackIdentity | undefined, now: Date = this.clock.wallNow()): Record<string, unknown> {
+    this.ledger.refresh(now);
+    const pendingError = this.pending.error();
+    return {
+      pack: pack ?? null,
+      clock: now.toISOString(),
+      monotonicMs: this.clock.monotonicMs(),
+      enablement: this.enablement()?.id ?? null,
+      levels: LEVEL_POLICY,
+      grants: this.ledger.list(),
+      pending: this.activePending(pack, now),
+      ledgerError: this.ledger.error() ?? null,
+      pendingError: pendingError ?? null,
+    };
+  }
+
+  /** 待确认（含已拒绝）且仍然有效的请求；旧包、旧启用期、已过期的不列出。 */
+  activePending(pack: PackIdentity | undefined, now: Date = this.clock.wallNow()): PendingRequest[] {
+    const enablement = this.enablement();
+    return this.pending.all().filter((request) => {
+      if (request.status === 'confirmed') return false;
+      if (this.pending.isExpired(request, now)) return false;
+      if (pack === undefined || !samePack(request.tool.pack, pack)) return false;
+      if (LEVEL_POLICY[request.level].scopeKind === 'enablement') {
+        if (enablement === undefined || scopeId(request.scope) !== enablement.id) return false;
+      }
+      if (!LEVEL_POLICY[request.level].survivesRestart && request.enablementId !== enablement?.id) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  /**
+   * 面板确认：只处理 pending；逐项复核过期、包版本与启用期。
+   * 包升级后旧请求作废，不能拿新版内容执行旧确认。
+   */
+  confirm(id: string, pack: PackIdentity | undefined, now: Date = this.clock.wallNow()): Record<string, unknown> {
+    const request = this.pending.requirePending(id);
+    if (this.pending.isExpired(request, now)) {
+      this.pending.tryVoidWhere((item) => item.id === id, now);
+      throw new Error(`请求 ${id} 已过期，请重新发起`);
+    }
+    if (pack === undefined) throw new Error('当前没有挂载包，无法确认授权');
+    if (!samePack(request.tool.pack, pack)) {
+      this.pending.tryVoidWhere((item) => item.id === id, now);
+      throw new Error(
+        `请求 ${id} 属于 ${request.tool.pack.id}@${request.tool.pack.version}，当前挂载的是 ${pack.id}@${pack.version}：包已升级或切换，旧请求作废`,
+      );
+    }
+    const enablement = this.enablement();
+    if (!LEVEL_POLICY[request.level].survivesRestart && request.enablementId !== enablement?.id) {
+      this.pending.tryVoidWhere((item) => item.id === id, now);
+      throw new Error(`请求 ${id} 属于上一次启用期（宿主已重启），${request.level} 级授权不跨重启，请重新发起`);
+    }
+    if (LEVEL_POLICY[request.level].scopeKind === 'enablement') {
+      const scope = this.enablementScopeOf();
+      if (scope === undefined || !sameScope(request.scope, scope)) {
+        this.pending.tryVoidWhere((item) => item.id === id, now);
+        throw new Error(`请求 ${id} 的启用期已结束，B 级授权不跨重启，请重新发起`);
+      }
+    }
+
+    const policy = LEVEL_POLICY[request.level];
+    const ttlMs = policy.standing
+      ? policy.ttlMs
+      : Math.min(policy.ttlMs, Math.max(1, Date.parse(request.expiresAt) - now.getTime()));
+    const grant = this.ledger.grant(
+      { tool: request.tool, scope: request.scope, level: request.level },
+      now,
+      ttlMs,
+    );
+    try {
+      this.pending.markConfirmed(id, grant.key, now);
+    } catch (error) {
+      try {
+        this.ledger.revoke(grant.key);
+      } catch {
+        // 回滚失败也不掩盖原始错误。
+      }
+      throw error;
+    }
+    return {
+      confirmed: id,
+      key: grant.key,
+      level: grant.level,
+      scope: scopeLabel(grant.scope),
+      expiresAt: grant.expiresAt,
+    };
+  }
+
+  /** 面板拒绝：pending → denied；已确认的请用 revoke。 */
+  deny(id: string, now: Date = this.clock.wallNow()): Record<string, unknown> {
+    const request = this.pending.requirePending(id);
+    const denied = this.pending.deny(id, now);
+    return {
+      denied: denied.id,
+      level: denied.level,
+      toolId: denied.tool.toolId,
+      scope: scopeLabel(denied.scope),
+    };
+  }
+
+  /** 面板撤销：删掉一条授权，并把确认它的请求一并作废。 */
+  revoke(key: string, now: Date = this.clock.wallNow()): Record<string, unknown> {
+    this.ledger.refresh(now);
+    const grant = this.ledger.get(key);
+    if (grant === undefined) throw new Error(`没有这条授权：${key}`);
+    const removed = this.ledger.revoke(key, now);
+    if (removed === undefined) throw new Error(`没有这条授权：${key}`);
+    this.pending.tryVoidWhere((request) => request.grantKey === key, now);
+    return {
+      revoked: key,
+      level: grant.level,
+      toolId: grant.tool.toolId,
+      scope: scopeLabel(grant.scope),
+    };
+  }
+
+  /**
+   * A 级授予：面板直接给一个会话范围，带 TTL（按 A 级上限封顶）。
+   * 只接受当前已挂载、且确实判为 A 级的工具；B/C 必须走各自的确认真实路径。
+   */
+  grantSessionLevel(input: AGrantInput, env: PanelEnvironment, now: Date = this.clock.wallNow()): Record<string, unknown> {
+    const pack = env.pack();
+    if (pack === undefined) throw new Error('当前没有挂载包，无法授予 A 级授权');
+    const tool = env.tools().find((item) => item.toolId === input.toolId);
+    if (tool === undefined) throw new Error(`当前包没有工具：${input.toolId}`);
+    if (!LEVEL_POLICY[tool.level].panelGrant) {
+      throw new Error(`工具 ${input.toolId} 是 ${tool.level} 级：只有 A 级可在这里直接授予，B/C 级请在待确认列表里确认`);
+    }
+    const ttlMs = Math.min(input.ttlMs ?? LEVEL_POLICY.A.ttlMs, LEVEL_POLICY.A.ttlMs);
+    const grant = this.ledger.grant(
+      {
+        tool: { pack, toolId: tool.toolId, moduleId: tool.moduleId },
+        scope: sessionScope(input.sessionId),
+        level: 'A',
+      },
+      now,
+      ttlMs,
+    );
+    return {
+      granted: grant.key,
+      level: grant.level,
+      toolId: grant.tool.toolId,
+      scope: scopeLabel(grant.scope),
+      expiresAt: grant.expiresAt,
+    };
+  }
+
+  /**
+   * 包身份变化后的清理：过期、旧包、旧启用期的请求一律作废。
+   * 清理失败不影响判定：确认与执行路径仍会逐项复核。
+   */
+  syncPack(pack: PackIdentity | undefined, now: Date = this.clock.wallNow()): void {
+    const enablement = this.enablement();
+    this.pending.tryVoidWhere(
+      (request) =>
+        this.pending.isExpired(request, now) ||
+        (pack !== undefined && !samePack(request.tool.pack, pack)) ||
+        (!LEVEL_POLICY[request.level].survivesRestart && request.enablementId !== enablement?.id) ||
+        (LEVEL_POLICY[request.level].scopeKind === 'enablement' &&
+          (enablement === undefined || scopeId(request.scope) !== enablement.id)),
+      now,
+    );
+  }
+
+  /** 导出/备份：设置文件（授权与模块开关）与待确认队列各一份，原样读出。 */
+  exportState(now: Date = this.clock.wallNow()): AuthorizationExport {
+    this.ledger.refresh(now);
+    this.pending.error();
+    const modules = this.ledger.modulesSnapshot();
+    const settings: ShellSettingsFile = {
+      version: 1,
+      authorizedTools: this.ledger.list(),
+      ...(Object.keys(modules).length === 0 ? {} : { modules }),
+    };
+    const pending: PendingFile = { version: 1, pending: this.pending.all() };
+    return { version: 1, exportedAt: now.toISOString(), settings, pending };
+  }
+}

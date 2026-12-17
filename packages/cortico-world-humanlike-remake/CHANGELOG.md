@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- 三级授权（#8）：A 会话级、B 启用级、C 逐次。级别策略只有一张表（`src/authorization/levels.ts`）：排名、TTL、待确认寿命、范围种类、是否免重问、用途文案。权限 → 级别的映射也在这张表里，未知权限最严；`maxLevel([])` 返回 C，不再 fail-open 成 A。
+- 授权范围改为判别联合 `{kind:'session'|'enablement', …}`；授权键改为结构化 JSON 编码，替代可碰撞的 `|` 拼接；工具 id 的字符集在加载期与建键时检查。
+- 包与工具身份统一为 `PackIdentity` / `ToolRef`，台账、待确认队列、授权目标共用，不再各拼一份字段。
+- 启用期（enablement）在 `start` 生成、`stop` 失效；B 级范围与 B/C 的单调过期锚点都绑它，同一进程 stop→start 也是新启用期。
+- A 级有生产授权入口：待确认队列可确认 A 请求，面板 `grant` 可直接授予（显式会话范围 + TTL，按 A 级封顶，只接受 A 级工具）；`exec` 无授权时返回待授权回执，不是永久拒绝。
+- 授权面板可达：`webUi()` 声明 `authorization` 面板，随包提供预构建的 `webui/client.js`（待确认、确认/拒绝、授权列表、撤销、A 级授予、导出备份），manifest 声明 `webUiClient` 并带进 `files`。
+- 未授权模块不再挂载或注入提示词；`list` 把未授权项单独标为「待授权」，不当作可用能力。
+- C 级令牌移到最终写权检查之后、执行之前焚毁：写权被切走时令牌保留，恢复后仍可用。
+- 待确认队列每次操作重读文件；过期同时看墙上时钟与单调锚点；确认/拒绝/执行共用同一套状态检查。`markConfirmed` / `deny` 落盘前补写权守卫。
+- 授权台账契约统一：读方法只看快照，写方法各自 refresh → 守卫 → 落盘成功后才更新内存；`isGrantLive` 只判时间，身份匹配由键查找或谓词完成。
+- 面板方法分派收敛到 `AuthorizationService.invoke`（含 `grants`、`grant`、`export`）；`authorization.ts` 拆成 `authorization/{levels,scope,panel,service}.ts`。
+- 测试夹具合并到 `test/helpers/grants.ts`（包 id/版本、工具、级别、范围、时间参数化）；新增只读 confirm/deny、A 级 RPC 授予、队列外部改动、待确认单调过期、C 令牌保留、B 启用期、未授权不注入、面板产物等用例。
 - 写权互斥（#7）：`writerBlocked()` 统一判定，`preflight`、`start` 与每个写点前（`exec` 入口、实现调用前、回执、授权台账、事件推送）都复读 `worlds.humanlike.enabled`；只读时同时停写、停注入（`envPromptVars()` 返回 null、静态前缀不更新）、停推事件。
 - 在途写：检查通过后写权被转走时，未执行副作用就拒绝；已执行则回「结果未知」，不回滚、不重试、不落回执，并记内存去重标记（operationId + 去重键），同一 id 重试只回人工核对。
 - 写权面板：徽标显示持有者（重制版/旧世界/未知），状态灯给切换方式与只读原因。
