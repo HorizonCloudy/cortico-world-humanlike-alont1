@@ -1,0 +1,58 @@
+/**
+ * 包入口：默认导出 WorldDefinition，装载器按 `cortico.kind === 'world'` 认它。
+ * id 与 npm 包名分开：包 cortico-world-humanlike-remake，World id humanlike-remake。
+ */
+import type { WorldDefinition } from 'cortico/world.ts';
+import { HUMANLIKE_REMAKE_DEFAULTS, type HumanlikeRemakeSection } from './config.ts';
+import { WORLD_ID } from './identity.ts';
+import { legacyWriteHolderReason, readLegacyEnableGate } from './legacy.ts';
+import { EXEC_SUMMARY, EXEC_TOOL_PARAMETERS, LIST_SUMMARY, LIST_TOOL_PARAMETERS, TEXT } from './text.ts';
+import { HumanlikeRemakeWorld, TOOL_EXEC, TOOL_LIST } from './world.ts';
+
+export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
+  id: WORLD_ID,
+  label: TEXT.label,
+  defaults: () => ({ ...HUMANLIKE_REMAKE_DEFAULTS }),
+  preflight: (ctx) => {
+    const blocked = legacyWriteHolderReason(readLegacyEnableGate(ctx.botDir));
+    if (blocked !== undefined) throw new Error(blocked);
+  },
+  create: (ctx) =>
+    new HumanlikeRemakeWorld({
+      cfg: ctx.cfg,
+      botDir: ctx.botDir,
+      dataDir: ctx.dataDir,
+      packageDir: ctx.packageDir,
+    }),
+  // 实例的 tools() 是这里的子集；本票不推出事件。
+  describe: {
+    tools: [
+      {
+        name: TOOL_LIST,
+        description: TEXT.listDesc,
+        parameters: LIST_TOOL_PARAMETERS,
+        tags: ['read'],
+        summary: LIST_SUMMARY,
+      },
+      {
+        name: TOOL_EXEC,
+        description: TEXT.execDesc,
+        parameters: EXEC_TOOL_PARAMETERS,
+        tags: ['write'],
+        summary: EXEC_SUMMARY,
+      },
+    ],
+    events: [],
+  },
+};
+
+export default HUMANLIKE_REMAKE;
+
+/* 只导出测试与外部真正用到的符号；内部模块不整体转出。 */
+export { HUMANLIKE_REMAKE_CONFIG_GROUP, HUMANLIKE_REMAKE_DEFAULTS } from './config.ts';
+export type { HumanlikeRemakeSection } from './config.ts';
+export { HumanlikeRemakeWorld, TOOL_EXEC, TOOL_LIST } from './world.ts';
+export { AuthorizationLedger, authorizationKey } from './ledger.ts';
+export { readLegacyEnableGate } from './legacy.ts';
+export type { LegacyGate } from './legacy.ts';
+export { isInsideRoot, loadPack } from './loader.ts';

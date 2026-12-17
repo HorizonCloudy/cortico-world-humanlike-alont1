@@ -1,0 +1,43 @@
+/**
+ * 设置类 JSON 文件的读写：台账与回执共用一份，行为一致。
+ * 写入先落同目录临时文件再 rename；临时名带 pid 与随机串，并发写不会互相覆盖。
+ */
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { messageOf } from './util.ts';
+
+export type JsonReadResult =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly missing: boolean; readonly reason: string };
+
+export function readJsonFile(path: string): JsonReadResult {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
+    return { ok: false, missing, reason: `读不到 ${path}：${messageOf(error)}` };
+  }
+  try {
+    return { ok: true, value: JSON.parse(text) as unknown };
+  } catch (error) {
+    return { ok: false, missing: false, reason: `${path} 不是合法 JSON：${messageOf(error)}` };
+  }
+}
+
+export function writeJsonFile(path: string, value: unknown): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+    renameSync(tmp, path);
+  } catch (error) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // 清不掉临时文件也不掩盖原始错误。
+    }
+    throw error;
+  }
+}

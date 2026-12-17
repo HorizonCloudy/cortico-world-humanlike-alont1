@@ -1,0 +1,42 @@
+{
+  "name": "cortico-world-humanlike-remake",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "人味·重制：通用执行壳，对模型只暴露 humanlike_list 与 humanlike_exec，从数据目录读 Playbook 包并逐次校验授权。",
+  "license": "MIT",
+  "keywords": [
+    "cortico-world",
+    "cortico"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.ts",
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "人味·重制",
+    "describe": "describe.json",
+    "tags": ["sensitive-data", "injection-risk"]
+  },
+  "files": [
+    "src",
+    "describe.json",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "tsx --test test/*.test.ts",
+    "describe": "tsx scripts/describe.ts"
+  },
+  "dependencies": {
+    "humanlike-playbook-schema": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "cortico": "^0.2.16",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
