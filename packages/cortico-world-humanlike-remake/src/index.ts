@@ -75,5 +75,34 @@ export type { AuthorizationGrant, ShellSettingsFile } from './ledger.ts';
 export type { PendingRequest } from './pending.ts';
 export { readLegacyEnableGate } from './writer.ts';
 export type { LegacyGate } from './writer.ts';
-export { isInsideRoot, loadPack } from './loader.ts';
+export { isInsideRoot, loadPack, locatePack, readPackDirectory, realTargetInside, toolIdProblemIn, builtinPacksRoot } from './loader.ts';
+export type { LoadedPack, PackLocation, PackLocationResult, PackOrigin, ShadowedPack } from './loader.ts';
+export { PackManager } from './packs/manager.ts';
+export type {
+  PackAction,
+  PackApplyFailure,
+  PackApplyResult,
+  PackApplySuccess,
+  PackCandidate,
+  PackCurrent,
+  PackManagerOptions,
+  PackPlan,
+  PackPlanOptions,
+  PackProposal,
+  PackRejectCode,
+} from './packs/manager.ts';
+export { diffLines, diffPacks, summarizePack } from './packs/diff.ts';
+export type {
+  LevelChange,
+  PackPermissionDiff,
+  PackSummary,
+  PackToolSummary,
+  ToolChange,
+} from './packs/diff.ts';
+export { FINGERPRINT_PATTERN, fingerprintFiles, isFingerprint, sameStamp } from './packs/fingerprint.ts';
+export type { PackStamp } from './packs/fingerprint.ts';
+export { compareSemver, isSemver, parseSemver } from './packs/semver.ts';
+export type { SemverParts } from './packs/semver.ts';
+export { overridesPath, readOverrides, writeOverrides } from './packs/overrides.ts';
+export type { OverridesSnapshot, PackOverrideRecord, PackOverridesFile } from './packs/overrides.ts';
 export { TURN_NOTE_TYPE } from './turn.ts';

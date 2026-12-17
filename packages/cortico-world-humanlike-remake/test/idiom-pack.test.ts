@@ -182,6 +182,8 @@ test('壳内往返：导入→启用→授权→触发→执行→返回→卸�
   h.cfg.activePack = IDIOM_PACK_ID;
   h.world.refresh();
   assert.equal(h.world.webUi().lamps?.find((lamp) => lamp.label === '包')?.state, 'online');
+  // 数据目录里有一份同 id 用户副本、但没有替换批准：内置包生效并说明原因。
+  assert.match(textOf(await callList(h.world, SESSION_A)), /内置包优先/);
 
   // A 级授权按会话生效：壳在未授权前不会挂载工具模块，所以先确认授权（#8 才有面板入口）。
   writeIdiomGrant(h.settingsPath);
@@ -209,7 +211,7 @@ test('壳内往返：导入→启用→授权→触发→执行→返回→卸�
   assert.equal(existsSync(h.receiptsPath), true, '卸载不删回执档案');
   assert.ok(h.host.store.range({ fromCursor: 1 }).length > 0, '会话记录仍在宿主事件库');
 
-  // 包卸掉后重挂同一个 id：包不存在，不返回数据。
+  // 用户副本删掉后，随壳分发的内置包仍在：壳回落到内置包，而不是「包不存在」。
   const packedAway = new HumanlikeRemakeWorld({
     cfg: h.cfg,
     botDir: h.botDir,
@@ -217,11 +219,26 @@ test('壳内往返：导入→启用→授权→触发→执行→返回→卸�
     packageDir: PACKAGE_DIR,
   });
   await packedAway.start(h.host);
-  assert.match(textOf(await callList(packedAway, SESSION_A)), /未挂载任何包：包不存在/);
+  assert.ok(
+    textOf(await callList(packedAway, SESSION_A)).includes(`${IDIOM_PACK_ID}@${IDIOM_PACK_VERSION}`),
+    '用户副本删掉后回落到内置包',
+  );
   const noPack = await callExec(packedAway, execArgs({ operationId: 'op-away' }), SESSION_A);
   assert.equal(isFailed(noPack), true);
   assert.doesNotMatch(textOf(noPack), /本地词典/);
   await packedAway.stop();
+  await drainStale(h.host);
+
+  // 真正不存在的包 id 仍然明确拒绝。
+  const missing = new HumanlikeRemakeWorld({
+    cfg: { ...h.cfg, activePack: 'no-such-pack' },
+    botDir: h.botDir,
+    dataDir: h.dataDir,
+    packageDir: PACKAGE_DIR,
+  });
+  await missing.start(h.host);
+  assert.match(textOf(await callList(missing, SESSION_A)), /未挂载任何包：包不存在/);
+  await missing.stop();
   await drainStale(h.host);
 
   // 重装：同一 operationId 返回持久化的回执，不重新执行；新 id 仍能查到词条。
@@ -431,7 +448,7 @@ test('未触发：模块正文为 0，但目录、list 与冷启动仍计成本'
 
   const listed = textOf(await callList(h.world, SESSION_A));
   assert.ok(utf8Length(listed) > 0, 'list 回执仍有成本');
-  assert.match(listed, /可用能力（包 idiom-session@0\.1\.0，会话 sess-a）：/);
+  assert.ok(listed.includes(`可用能力（包 ${IDIOM_PACK_ID}@${IDIOM_PACK_VERSION}，会话 sess-a）：`));
   assert.match(listed, /（没有可用能力）/);
   assert.doesNotMatch(listed, /本地查梗/, '未挂载模块的正文不出现在 list');
 

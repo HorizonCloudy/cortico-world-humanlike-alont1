@@ -118,6 +118,38 @@ test('路径守卫：真实路径指向包外时 loadPack 拒绝（realpath 前�
   if (!result.ok) assert.match(result.reason, /包外/);
 });
 
+test('路径守卫：内置包目录越出包根时拒绝', (t) => {
+  const dataDir = tempDir('humanlike-builtinguard-');
+  const packageDir = tempDir('humanlike-builtinpkg-');
+  const outside = tempDir('humanlike-builtinoutside-');
+  t.after(() => {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(packageDir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  mkdirSync(join(packageDir, 'packs'), { recursive: true });
+  writePack(outside, { id: 'escaped' });
+  try {
+    symlinkSync(
+      join(outside, 'escaped'),
+      join(packageDir, 'packs', 'escaped'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+  } catch {
+    t.skip('本机没有创建符号链接/junction 的权限');
+    return;
+  }
+
+  const result = loadPack({
+    dataDir,
+    packsRoot: '',
+    activePack: 'escaped',
+    builtinPacksRoot: join(packageDir, 'packs'),
+  });
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.match(result.reason, /内置包目录越出包根/);
+});
+
 test('路径守卫：包根不在数据目录内时拒绝', (t) => {
   const dataDir = tempDir('humanlike-rootguard-');
   const outside = tempDir('humanlike-rootoutside-');

@@ -6,8 +6,8 @@
  * - `refresh(now)` 重读文件；文件坏/读不了 → 台账为空并记错误（fail-closed）。
  * - 读方法（`list`、`get`、`isAuthorized`、`hasLiveGrant`）只读最近一次
  *   `refresh` 的快照，不隐式重读。
- * - 写方法（`grant`、`revoke`、`consume`）各自先 `refresh`，再核写权守卫，
- *   落盘成功后 才更新内存：守卫拒绝或写盘失败时，内存与文件都不变。
+ * - 写方法（`grant`、`revoke`、`revokeWhere`、`consume`）各自先 `refresh`，再核写权守卫，
+ *   落盘成功后才更新内存：守卫拒绝或写盘失败时，内存与文件都不变。
  *
  * 三级：
  * - A 会话级：范围 = session:<会话 id>；≤24h。
@@ -81,7 +81,8 @@ export interface LedgerOptions {
 }
 
 export class AuthorizationLedger {
-  private readonly path: string;
+  /** 落盘文件路径；备份/恢复与诊断用。 */
+  readonly path: string;
   private readonly guard: LedgerWriteGuard;
   private readonly clock: Clock;
   private readonly enablementId: () => string | undefined;
@@ -289,16 +290,38 @@ export class AuthorizationLedger {
     return grant;
   }
 
+  /**
+   * 一次删掉所有命中谓词的授权（包升级/替换时旧版本授权整体失效）。
+   * 没有命中时不落盘；有命中时只写一次，避免逐条撤销留下半套状态。
+   */
+  revokeWhere(predicate: (grant: AuthorizationGrant) => boolean, now: Date = this.clock.wallNow()): number {
+    return this.revokeMatching(predicate, now).removed;
+  }
+
   /** 删掉一条授权；不存在时返回 undefined 且不落盘。 */
   revoke(key: string, now: Date = this.clock.wallNow()): AuthorizationGrant | undefined {
+    return this.revokeMatching((grant) => grant.key === key, now).revoked[0];
+  }
+
+  /**
+   * revoke 与 revokeWhere 的唯一核心：刷新 → 核可读 → 收集命中 → 有命中才一次落盘。
+   * 返回被删掉的记录与条数，调用方只决定对外暴露哪一部分。
+   */
+  private revokeMatching(
+    predicate: (grant: AuthorizationGrant) => boolean,
+    now: Date,
+  ): { readonly removed: number; readonly revoked: AuthorizationGrant[] } {
     this.refresh(now);
     this.assertReadable();
-    const grant = this.entries.get(key);
-    if (grant === undefined) return undefined;
     const next = new Map(this.entries);
-    next.delete(key);
-    this.commit(next);
-    return grant;
+    const revoked: AuthorizationGrant[] = [];
+    for (const [key, grant] of this.entries) {
+      if (!predicate(grant)) continue;
+      next.delete(key);
+      revoked.push(grant);
+    }
+    if (revoked.length > 0) this.commit(next);
+    return { removed: revoked.length, revoked };
   }
 
   /**

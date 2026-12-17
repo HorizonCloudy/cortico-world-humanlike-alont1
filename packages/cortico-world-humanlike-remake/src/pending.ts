@@ -22,7 +22,7 @@ import {
   type AuthorizationScope,
 } from './authorization/scope.ts';
 import type { ToolRef } from './identity.ts';
-import { isRecord } from './util.ts';
+import { isRecord, messageOf } from './util.ts';
 
 export type PendingStatus = 'pending' | 'confirmed' | 'denied';
 
@@ -68,7 +68,8 @@ export interface PendingCreateInput {
 }
 
 export class PendingStore {
-  private readonly path: string;
+  /** 落盘文件路径；备份/恢复与诊断用。 */
+  readonly path: string;
   private readonly guard: PendingWriteGuard;
   private readonly clock: Clock;
   private readonly enablementId: () => string | undefined;
@@ -258,10 +259,14 @@ export class PendingStore {
   }
 
   /**
-   * 定时清理：写权被拒或落盘失败时吞掉错误（清理失败不影响本次判定，
-   * 确认与执行路径仍会逐项复核）。返回清理条数。
+   * 定时清理：写权被拒或落盘失败时不抛错，但把原因放进返回值，
+   * 需要「作废必须成功」的调用方（包替换）据此中止，而不是静默继续。
+   * 返回实际删掉的条数；error 存在时 removed 为 0（文件与内存都没变）。
    */
-  tryVoidWhere(predicate: (request: PendingRequest) => boolean, now: Date = this.clock.wallNow()): number {
+  tryVoidWhere(
+    predicate: (request: PendingRequest) => boolean,
+    now: Date = this.clock.wallNow(),
+  ): { readonly removed: number; readonly error?: string } {
     this.refresh();
     const next = new Map(this.entries);
     let removed = 0;
@@ -270,12 +275,12 @@ export class PendingStore {
       next.delete(id);
       removed += 1;
     }
-    if (removed === 0) return 0;
+    if (removed === 0) return { removed: 0 };
     try {
       this.commit(next, now);
-      return removed;
-    } catch {
-      return 0;
+      return { removed };
+    } catch (error) {
+      return { removed: 0, error: messageOf(error) };
     }
   }
 

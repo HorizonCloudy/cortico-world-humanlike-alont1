@@ -1,8 +1,10 @@
 /**
  * 人味·重制壳：只对模型暴露 humanlike_list 与 humanlike_exec，这里只做编排。
  *
- * 本包的范围（#4、#5；#6 修正多会话与会话范围；#8 三级授权）：
+ * 本包的范围（#4、#5；#6 修正多会话与会话范围；#8 三级授权；#9 包覆盖与升级）：
  * - 从数据目录读包，静态校验后挂载；未启用/校验失败不挂载。
+ * - 内置包（<packageDir>/packs）与用户包（数据目录）分开；同 id 默认内置包优先，
+ *   只有显式替换批准且指纹一致的用户包才例外。
  * - list 只列当前可用能力；exec 每次都重新校验会话、发言人、包版本、实现、参数与授权。
  * - A/B/C 三级授权（会话级、启用级、逐次）与待确认队列：B/C 只认面板 RPC 确认，
  *   模型文本永远不算同意；包升级、宿主重启、过期、撤销都会让旧授权与旧请求失效。
@@ -14,7 +16,7 @@
  *   unless 永不命中；纯提示词包只用 always，不受影响。
  * - 当轮事实按会话分区：工具入口只取自己的那一份，不跨会话借用。
  *
- * 不在本票：完整回执（#10）、主动联系调度（#11）、包覆盖升级策略（#9）。
+ * 不在本票：完整回执（#10）、主动联系调度（#11）。
  */
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -54,7 +56,7 @@ import {
   type WritePhase,
   type WriterGate,
 } from './writer.ts';
-import { loadPack, type LoadedPack, type PackLoadResult } from './loader.ts';
+import { loadPack, builtinPacksRoot, type LoadedPack, type PackLoadResult } from './loader.ts';
 import { TurnNotePump } from './note-pump.ts';
 import { StaticPrefixCache } from './prefix.ts';
 import { ReceiptStore } from './receipts.ts';
@@ -227,6 +229,8 @@ export class HumanlikeRemakeWorld implements World {
       dataDir: this.opts.dataDir,
       packsRoot: this.opts.cfg.packsRoot,
       activePack: this.opts.cfg.activePack,
+      // 内置包随壳分发；同 id 用户包只有显式替换批准后才盖过它。
+      builtinPacksRoot: builtinPacksRoot(this.opts.packageDir),
     });
   }
 
@@ -659,6 +663,10 @@ export class HumanlikeRemakeWorld implements World {
 
     const header = `可用能力（包 ${pack.playbook.id}@${pack.playbook.version}，会话 ${session.id}）：`;
     const lines: string[] = [header];
+    // 同 id 用户包被内置包挡住时说明原因与替换入口，不让用户以为导入失败。
+    if (pack.shadowed !== undefined) {
+      lines.push(`（${pack.shadowed.reason}；被挡住的是 ${pack.shadowed.dir}）`);
+    }
     lines.push(...(available.length === 0 ? ['（没有可用能力）'] : available));
     if (requestable.length > 0) {
       lines.push('待授权（调用会登记待确认请求，在面板处理）：', ...requestable);
@@ -859,9 +867,10 @@ export class HumanlikeRemakeWorld implements World {
     void language;
     // 面板每次请求都复读启用位：持有者与只读原因要显示当下的状态。
     const gate = this.writerGate('panel');
+    const shadow = this.shadowLamp();
     return {
       label: TEXT.label,
-      lamps: [this.packLamp(), this.prefixLamp(), writerLamp(gate)],
+      lamps: [this.packLamp(), this.prefixLamp(), writerLamp(gate), ...(shadow === undefined ? [] : [shadow])],
       badges: [
         {
           label: '包',
@@ -951,6 +960,18 @@ export class HumanlikeRemakeWorld implements World {
       label: '包',
       state: 'online',
       hint: `${this.packState.pack.playbook.id}@${this.packState.pack.playbook.version}`,
+    };
+  }
+
+  /** 同 id 用户包被内置包挡住时的状态灯；没有遮挡时不显示。 */
+  private shadowLamp(): WorldLamp | undefined {
+    if (!this.packState.ok) return undefined;
+    const shadowed = this.packState.pack.shadowed;
+    if (shadowed === undefined) return undefined;
+    return {
+      label: '包覆盖',
+      state: 'offline',
+      hint: `${shadowed.reason}（被挡住的是 ${shadowed.dir}）`,
     };
   }
 

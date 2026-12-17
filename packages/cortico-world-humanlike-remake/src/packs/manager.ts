@@ -1,0 +1,856 @@
+/**
+ * 包管理与升级策略：内置包/用户包分开，同 id 默认拒绝，显式确认后才替换或升级。
+ *
+ * 两步，缺一不可：
+ * 1. plan(sourceDir, options)：只读。校验来源包、定位当前包、算权限/工具差异，
+ *    返回带确认令牌的提案；同 id 内置包、同版本「升级」都在这里被拒。
+ * 2. apply(proposal, confirmation)：令牌必须是 plan 发出、未过期、未使用过的一次性
+ *    nonce，且提案内容（包、当前包、替换台账快照）与发令牌时一致。
+ *
+ * 确认令牌不是可重算的哈希：它由服务端随机生成，只存在本进程内存里，apply 取走即作废。
+ * 重算或伪造的令牌不在表里，一律拒绝；过期或失败的提案都要重新 plan。
+ *
+ * apply 的提交顺序可回滚：先写完整副本并复核，再备份要改的文件，然后按
+ * 「旧授权/待确认 → 替换台账 → 包目录 → 清理」提交；任一步失败就按相反顺序恢复。
+ * `ok:false` 且没有 `partial` 时保证没有任何文件被改动；回滚本身失败才返回 `partial`，
+ * 并给出人工恢复步骤。
+ *
+ * plan/apply 只供面板 RPC 与测试调用，不注册成模型可见工具：模型不能自己确认替换或升级。
+ * 不执行包内代码，不调模型，不出网。
+ */
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { normalizePath, validatePack } from 'humanlike-playbook-schema';
+import type { ImplementationInfo, PackFile, ValidationIssue } from 'humanlike-playbook-schema';
+import type { Clock } from '../clock.ts';
+import { SYSTEM_CLOCK } from '../clock.ts';
+import type { AuthorizationLedger } from '../ledger.ts';
+import {
+  builtinPacksRoot,
+  isInsideRoot,
+  locatePack,
+  readPackDirectory,
+  realOrUndefined,
+  realTargetInside,
+  resolvePacksRoot,
+  toolIdProblemIn,
+} from '../loader.ts';
+import type { PackOrigin } from '../loader.ts';
+import type { PendingStore } from '../pending.ts';
+import { IMPLEMENTATION_INFOS } from '../registry.ts';
+import { compareCodePoints, messageOf } from '../util.ts';
+import { diffLines, diffPacks, summarizePack } from './diff.ts';
+import type { PackPermissionDiff, PackSummary } from './diff.ts';
+import { fingerprintFiles, sameStamp } from './fingerprint.ts';
+import type { PackStamp } from './fingerprint.ts';
+import { overridesPath, readOverrides, writeOverrides } from './overrides.ts';
+import type { OverridesSnapshot, PackOverrideRecord } from './overrides.ts';
+import { compareSemver } from './semver.ts';
+
+/**
+ * 包动作。语义收在一张表里（摘要文案、替换台账策略），不在流程里散落 if。
+ * - install：同 id 没有任何现有包（内置/用户都没有）。
+ * - replace-builtin：同 id 内置包被显式替换（必须先预览）。
+ * - upgrade / downgrade：现有用户包按 semver 比较；降级同样要显式确认。
+ */
+export type PackAction = 'install' | 'replace-builtin' | 'upgrade' | 'downgrade';
+
+export interface PackCandidate extends PackStamp {
+  readonly files: readonly PackFile[];
+}
+
+export interface PackCurrent extends PackCandidate {
+  readonly origin: PackOrigin;
+}
+
+/** 一次预览的完整结果；confirmToken 是唯一能推动 apply 的凭证（一次性）。 */
+export interface PackProposal {
+  readonly action: PackAction;
+  readonly id: string;
+  readonly current?: PackCurrent;
+  readonly incoming: PackCandidate;
+  readonly permissionDiff: PackPermissionDiff;
+  readonly confirmToken: string;
+  readonly summary: string;
+  readonly lines: readonly string[];
+}
+
+export type PackRejectCode =
+  | 'no-source'
+  | 'invalid-pack'
+  | 'invalid-tool-id'
+  | 'current-unreadable'
+  | 'current-invalid'
+  | 'same-id-builtin'
+  | 'same-version'
+  | 'unchanged';
+
+export type PackPlan =
+  | { readonly ok: true; readonly proposal: PackProposal }
+  | {
+      readonly ok: false;
+      readonly code: PackRejectCode;
+      readonly reason: string;
+      readonly issues?: readonly ValidationIssue[];
+    };
+
+export interface PackApplySuccess {
+  readonly ok: true;
+  readonly id: string;
+  readonly version: string;
+  readonly action: PackAction;
+  readonly revokedGrants: number;
+  readonly voidedPending: number;
+  /** 非致命遗留（例如旧目录清理失败）；新包已经装好。 */
+  readonly warnings?: readonly string[];
+}
+
+export interface PackApplyFailure {
+  readonly ok: false;
+  readonly reason: string;
+  /**
+   * 只有回滚本身失败才出现：磁盘上可能留下半套状态，按 recovery 人工恢复。
+   * 没有这一项时保证没有任何文件被改动。
+   */
+  readonly partial?: {
+    readonly recovery: string;
+    readonly leftover: readonly string[];
+  };
+}
+
+export type PackApplyResult = PackApplySuccess | PackApplyFailure;
+
+export interface PackPlanOptions {
+  /** 显式要求替换同 id 的内置包；缺省 false（默认拒绝）。 */
+  readonly replaceBuiltin?: boolean;
+}
+
+export interface PackManagerOptions {
+  /** 壳的安装目录：内置包在 <packageDir>/packs。 */
+  readonly packageDir: string;
+  readonly dataDir: string;
+  /** 用户包根；空 = <dataDir>/humanlike-remake/packs。 */
+  readonly packsRoot?: string;
+  /** 旧授权台账；替换/升级成功后旧授权整体失效。必填：漏传会静默跳过撤销。 */
+  readonly ledger: AuthorizationLedger;
+  /** 待确认队列；替换/升级成功后旧请求作废。必填：漏传会静默跳过作废。 */
+  readonly pending: PendingStore;
+  /** @internal 测试缝：时间来源。 */
+  readonly clock?: Clock;
+  /** 写权守卫：返回原因即拒绝写。必填：apply 的每个写点前都复读它。 */
+  readonly assertWritable: () => string | undefined;
+  /** @internal 测试缝：预审实现表；缺省用壳的真实目录。 */
+  readonly implementations?: ReadonlyMap<string, ImplementationInfo>;
+}
+
+/* ── 动作语义表 ─────────────────────────────────────────────────── */
+
+interface PackActionSpec {
+  /** 预览第一行摘要。 */
+  summarize(current: PackCurrent | undefined, incoming: PackCandidate): string;
+  /**
+   * 替换台账策略：
+   * - never：不写（全新安装没有可绑定的内置包）。
+   * - always：写（显式替换内置包）。
+   * - refresh-user：当前是用户包且已有记录时刷新（版本/指纹变了，批准要跟着更新）。
+   */
+  readonly overridePolicy: 'never' | 'always' | 'refresh-user';
+}
+
+const PACK_ACTIONS: Readonly<Record<PackAction, PackActionSpec>> = {
+  install: {
+    overridePolicy: 'never',
+    summarize: (_current, incoming) => `安装包 ${incoming.id}@${incoming.version}`,
+  },
+  'replace-builtin': {
+    overridePolicy: 'always',
+    summarize: (current, incoming) =>
+      `显式替换内置包 ${incoming.id}：内置 ${current?.version ?? '未知'} → 用户包 ${incoming.version}`,
+  },
+  upgrade: {
+    overridePolicy: 'refresh-user',
+    summarize: (current, incoming) =>
+      `升级包 ${incoming.id}：${current?.version ?? '未知'} → ${incoming.version}`,
+  },
+  downgrade: {
+    overridePolicy: 'refresh-user',
+    summarize: (current, incoming) =>
+      `降级包 ${incoming.id}：${current?.version ?? '未知'} → ${incoming.version}（同样需要显式确认）`,
+  },
+};
+
+/* ── 确认令牌 ───────────────────────────────────────────────────── */
+
+/**
+ * 一次性确认令牌的寿命。过期后必须重新 plan：提案里的包与台账可能已经变了。
+ * 令牌只存在本进程内存里，重启即失效。
+ */
+const CONFIRM_TTL_MS = 5 * 60 * 1000;
+
+interface Confirmation {
+  readonly binding: string;
+  readonly expiresAt: number;
+}
+
+/**
+ * 提案绑定摘要：动作、包内容戳、当前包戳与替换台账快照。
+ * 它不是令牌（令牌是随机 nonce）；只用来确认「apply 收到的提案」与「plan 发令牌时的提案」
+ * 是同一份。任何一项被改过都对不上。
+ */
+function bindingOf(
+  proposal: Pick<PackProposal, 'action' | 'id' | 'incoming' | 'current'>,
+  overridesDigest: string,
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        proposal.action,
+        proposal.id,
+        proposal.incoming.id,
+        proposal.incoming.version,
+        proposal.incoming.fingerprint,
+        proposal.current?.origin ?? null,
+        proposal.current?.id ?? null,
+        proposal.current?.version ?? null,
+        proposal.current?.fingerprint ?? null,
+        overridesDigest,
+      ]),
+    )
+    .digest('hex');
+}
+
+/** 替换台账的稳定摘要：记录逐字段拼接并按 id 排序，不依赖 JSON 键顺序。 */
+function overridesDigest(snapshot: OverridesSnapshot): string {
+  const records = Object.keys(snapshot.overrides)
+    .sort(compareCodePoints)
+    .map((id) => {
+      const record = snapshot.overrides[id];
+      return [
+        record.id,
+        record.packVersion,
+        record.fingerprint,
+        record.approvedAt,
+        record.builtin.id,
+        record.builtin.version,
+        record.builtin.fingerprint,
+      ].join('\u0000');
+    });
+  return createHash('sha256')
+    .update(JSON.stringify([snapshot.error ?? null, records]))
+    .digest('hex');
+}
+
+/* ── 文件备份与恢复 ─────────────────────────────────────────────── */
+
+interface FileBackup {
+  readonly path: string;
+  /** undefined = 文件原本不存在。 */
+  readonly text: string | undefined;
+}
+
+function backupFile(path: string): FileBackup {
+  try {
+    return { path, text: readFileSync(path, 'utf8') };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { path, text: undefined };
+    throw error;
+  }
+}
+
+/* ── 服务 ────────────────────────────────────────────────────────── */
+
+type PackSnapshot =
+  | { readonly ok: true; readonly current?: PackCurrent; readonly summary?: PackSummary }
+  | { readonly ok: false; readonly reason: string };
+
+export class PackManager {
+  private readonly packageDir: string;
+  private readonly dataDir: string;
+  private readonly packsRoot: string;
+  private readonly ledger: AuthorizationLedger;
+  private readonly pending: PendingStore;
+  private readonly clock: Clock;
+  private readonly assertWritable: () => string | undefined;
+  private readonly implementations: ReadonlyMap<string, ImplementationInfo>;
+  /** 一次性确认令牌：plan 放、apply 取走；只在本进程内存里。 */
+  private readonly confirmations = new Map<string, Confirmation>();
+
+  constructor(options: PackManagerOptions) {
+    this.packageDir = options.packageDir;
+    this.dataDir = options.dataDir;
+    this.packsRoot = resolvePacksRoot(options.dataDir, options.packsRoot ?? '');
+    this.ledger = options.ledger;
+    this.pending = options.pending;
+    this.clock = options.clock ?? SYSTEM_CLOCK;
+    this.assertWritable = options.assertWritable;
+    this.implementations = options.implementations ?? IMPLEMENTATION_INFOS;
+  }
+
+  private builtinRoot(): string {
+    return builtinPacksRoot(this.packageDir);
+  }
+
+  private loadOptions(activePack: string) {
+    return {
+      dataDir: this.dataDir,
+      packsRoot: this.packsRoot,
+      activePack,
+      builtinPacksRoot: this.builtinRoot(),
+    };
+  }
+
+  /** 写点前复读写权；返回原因即拒绝写。 */
+  private writeBlocked(what: string): string | undefined {
+    const blocked = this.assertWritable();
+    return blocked === undefined ? undefined : `${what}被拒：写权不在本世界：${blocked}`;
+  }
+
+  /**
+   * 当前生效的包快照：定位、读取、校验一次，同时给出摘要供 plan 算差异（不重复校验）。
+   * 找不到是正常（current 缺省），路径问题才是错误。
+   */
+  private currentSnapshot(id: string): PackSnapshot {
+    const located = locatePack(this.loadOptions(id));
+    if (!located.ok) {
+      return located.code === 'missing' ? { ok: true } : { ok: false, reason: located.reason };
+    }
+    let files: PackFile[];
+    try {
+      files = readPackDirectory(located.location.dir);
+    } catch (error) {
+      return { ok: false, reason: `读不了现有包：${messageOf(error)}` };
+    }
+    const validation = validatePack({ files }, { implementations: this.implementations });
+    if (!validation.ok) {
+      return {
+        ok: false,
+        reason: `现有包 ${id} 校验失败（${validation.issues.length} 处），先修好再谈升级`,
+      };
+    }
+    // 清单 id 必须与请求的 id 一致：目录名对不上时不能把别的包当成「当前包」。
+    if (validation.playbook.id !== id) {
+      return {
+        ok: false,
+        reason: `现有包目录 ${id} 里的清单 id 是 ${validation.playbook.id}，与请求的包 id 不一致；拒绝升级`,
+      };
+    }
+    return {
+      ok: true,
+      current: {
+        id: validation.playbook.id,
+        version: validation.playbook.version,
+        fingerprint: fingerprintFiles(files),
+        files,
+        origin: located.location.origin,
+      },
+      summary: summarizePack(validation.modules, this.implementations),
+    };
+  }
+
+  /** 清掉过期的确认令牌，避免长进程里越攒越多。 */
+  private pruneConfirmations(): void {
+    const now = this.clock.wallNow().getTime();
+    for (const [token, entry] of this.confirmations) {
+      if (entry.expiresAt <= now) this.confirmations.delete(token);
+    }
+  }
+
+  /**
+   * 预览：只读，返回差异与一次性确认令牌。默认拒绝同 id 覆盖内置包；
+   * replaceBuiltin: true 只是允许生成替换提案，真正生效仍要 apply 收到令牌。
+   */
+  plan(sourceDir: string, options: PackPlanOptions = {}): PackPlan {
+    const reject = (code: PackRejectCode, reason: string, issues?: readonly ValidationIssue[]): PackPlan =>
+      ({ ok: false, code, reason, ...(issues === undefined ? {} : { issues }) });
+
+    const sourceReal = realOrUndefined(sourceDir);
+    if (sourceReal === undefined) return reject('no-source', `来源目录不可读：${sourceDir}`);
+
+    let files: PackFile[];
+    try {
+      files = readPackDirectory(sourceReal);
+    } catch (error) {
+      return reject('no-source', `读不了来源包：${messageOf(error)}`);
+    }
+
+    const validation = validatePack({ files }, { implementations: this.implementations });
+    if (!validation.ok) {
+      return reject(
+        'invalid-pack',
+        `来源包校验失败（${validation.issues.length} 处）`,
+        validation.issues,
+      );
+    }
+    // 工具 id 是授权键的组件：装一个永远挂载不了的包没有意义。
+    const toolProblem = toolIdProblemIn(validation.modules);
+    if (toolProblem !== undefined) {
+      return reject('invalid-tool-id', `来源包的工具 id 不合法：${toolProblem}`);
+    }
+    const incoming: PackCandidate = {
+      id: validation.playbook.id,
+      version: validation.playbook.version,
+      fingerprint: fingerprintFiles(files),
+      files,
+    };
+    const after = summarizePack(validation.modules, this.implementations);
+
+    const snapshot = this.currentSnapshot(incoming.id);
+    if (!snapshot.ok) return reject('current-unreadable', snapshot.reason);
+    const current = snapshot.current;
+    const before = snapshot.summary;
+
+    if (current !== undefined && current.origin === 'user' && current.version === incoming.version) {
+      return current.fingerprint === incoming.fingerprint
+        ? reject('unchanged', `包 ${incoming.id}@${incoming.version} 已安装且内容相同，无需升级`)
+        : reject(
+            'same-version',
+            `包 ${incoming.id} 的新内容仍是版本 ${incoming.version}：版本相同不是升级，不能当成新版本生效。请先提升版本号再预览；否则旧授权会被误当成对新内容的授权。`,
+          );
+    }
+
+    if (current?.origin === 'builtin' && options.replaceBuiltin !== true) {
+      return reject(
+        'same-id-builtin',
+        `同 id 覆盖被拒：${incoming.id} 是随壳分发的内置包（内置版本 ${current.version}）。` +
+          '内置包默认不可被用户包覆盖；如确要替换，请先调用 plan(..., { replaceBuiltin: true }) 查看权限与工具差异，' +
+          '再把返回的确认令牌原样传给 apply。',
+      );
+    }
+
+    const action: PackAction =
+      current === undefined
+        ? 'install'
+        : current.origin === 'builtin'
+          ? 'replace-builtin'
+          : compareSemver(incoming.version, current.version) < 0
+            ? 'downgrade'
+            : 'upgrade';
+
+    const permissionDiff = diffPacks(before, after);
+    const summary = PACK_ACTIONS[action].summarize(current, incoming);
+
+    // 令牌是服务端随机 nonce，绑定到这份提案与此刻的替换台账；不是可重算的哈希。
+    const overrides = readOverrides(this.dataDir);
+    const confirmToken = randomBytes(24).toString('hex');
+    this.pruneConfirmations();
+    this.confirmations.set(confirmToken, {
+      binding: bindingOf(
+        { action, id: incoming.id, incoming, ...(current === undefined ? {} : { current }) },
+        overridesDigest(overrides),
+      ),
+      expiresAt: this.clock.wallNow().getTime() + CONFIRM_TTL_MS,
+    });
+
+    return {
+      ok: true,
+      proposal: {
+        action,
+        id: incoming.id,
+        ...(current === undefined ? {} : { current }),
+        incoming,
+        permissionDiff,
+        confirmToken,
+        summary,
+        lines: [summary, ...diffLines(permissionDiff), `确认令牌：${confirmToken}`],
+      },
+    };
+  }
+
+  /**
+   * 执行：一次性令牌有效、提案未被改过、包与台账在预览后未变化，才写盘。
+   * 见文件头：失败可回滚；`ok:false` 不带 `partial` 时没有任何文件被改动。
+   */
+  apply(proposal: PackProposal, confirmation: string): PackApplyResult {
+    const reject = (reason: string): PackApplyFailure => ({ ok: false, reason });
+
+    // 一次性：先取走，之后无论成败这个令牌都不能再用。
+    const entry = this.confirmations.get(confirmation);
+    this.confirmations.delete(confirmation);
+    if (entry === undefined) {
+      return reject('确认令牌无效或已使用：请重新 plan 预览后再 apply');
+    }
+    if (confirmation !== proposal.confirmToken) {
+      return reject('确认令牌与提案不一致：未做任何改动');
+    }
+    if (entry.expiresAt <= this.clock.wallNow().getTime()) {
+      return reject('确认令牌已过期：请重新 plan 预览后再 apply');
+    }
+    if (
+      proposal.incoming.id !== proposal.id ||
+      (proposal.current !== undefined && proposal.current.id !== proposal.id)
+    ) {
+      return reject('提案身份不一致（包 id 与当前包 id 不同）：未做任何改动');
+    }
+    if (!Object.hasOwn(PACK_ACTIONS, proposal.action)) {
+      return reject('未知的包动作：未做任何改动');
+    }
+
+    // 提案内容（含替换台账快照）与令牌绑定一致才算数；重算或手改的提案对不上。
+    const overrides = readOverrides(this.dataDir);
+    if (bindingOf(proposal, overridesDigest(overrides)) !== entry.binding) {
+      return reject('提案在预览后已变化（包内容或替换台账不同）：未做任何改动，请重新预览');
+    }
+    if (fingerprintFiles(proposal.incoming.files) !== proposal.incoming.fingerprint) {
+      return reject('预览的包内容已变化：未做任何改动，请重新预览');
+    }
+
+    const snapshot = this.currentSnapshot(proposal.id);
+    if (!snapshot.ok) return reject(snapshot.reason);
+    if (!sameCurrent(snapshot.current, proposal.current)) {
+      return reject('包在预览后已变化（版本、来源或内容不同）：未做任何改动，请重新预览');
+    }
+
+    const spec = PACK_ACTIONS[proposal.action];
+    const shouldWriteOverride =
+      spec.overridePolicy === 'always' ||
+      (spec.overridePolicy === 'refresh-user' &&
+        proposal.current?.origin === 'user' &&
+        overrides.overrides[proposal.id] !== undefined);
+    // 只有真要写台账时才因台账损坏拒绝：不写它的安装不该被无关的坏文件挡住。
+    if (shouldWriteOverride && overrides.error !== undefined) {
+      return reject(`替换台账不可用，拒绝写入：${overrides.error}`);
+    }
+
+    const existingRecord = overrides.overrides[proposal.id];
+    const builtinStamp: PackStamp | undefined =
+      proposal.current?.origin === 'builtin'
+        ? {
+            id: proposal.current.id,
+            version: proposal.current.version,
+            fingerprint: proposal.current.fingerprint,
+          }
+        : existingRecord?.builtin;
+    if (shouldWriteOverride && builtinStamp === undefined) {
+      return reject('替换台账缺少内置包绑定，拒绝写入：请先替换内置包并重新预览');
+    }
+
+    const blocked = this.writeBlocked('安装包');
+    if (blocked !== undefined) return reject(`${blocked}（未做任何改动）`);
+
+    const dataDirReal = realOrUndefined(this.dataDir);
+    if (dataDirReal === undefined) return reject(`数据目录不可读：${this.dataDir}`);
+
+    // 先守卫、再建目录：不能先 mkdir 再检查真实路径（那可能已经在根外建好了）。
+    const planned = realTargetInside(dataDirReal, this.packsRoot);
+    if (!planned.ok) {
+      return reject(`用户包目录不在数据目录内，拒绝写入：${this.packsRoot}`);
+    }
+    const rootExisted = realOrUndefined(this.packsRoot) !== undefined;
+    try {
+      mkdirSync(this.packsRoot, { recursive: true });
+    } catch (error) {
+      return reject(`用户包目录不可写：${messageOf(error)}（未做任何改动）`);
+    }
+    const userRootReal = realOrUndefined(this.packsRoot);
+    if (userRootReal === undefined || !isInsideRoot(dataDirReal, userRootReal)) {
+      if (!rootExisted) {
+        try {
+          rmdirSync(this.packsRoot);
+        } catch {
+          // 非空或删不掉就留着；下面的原因已经说明拒绝。
+        }
+      }
+      return reject(`用户包目录不在数据目录内，拒绝写入：${this.packsRoot}`);
+    }
+
+    // staging：写完整副本并复核，之后才动任何既有状态。
+    const staging = join(userRootReal, `.staging-${proposal.id}-${randomBytes(6).toString('hex')}`);
+    const staged = this.stage(proposal, staging);
+    if (!staged.ok) {
+      if (!rootExisted) {
+        try {
+          rmdirSync(this.packsRoot);
+        } catch {
+          // staging 已清理；根目录非空说明有并发写入，留着。
+        }
+      }
+      return reject(staged.reason);
+    }
+
+    const result = this.commit(proposal, {
+      staging,
+      userRootReal,
+      overrides,
+      shouldWriteOverride,
+      builtinStamp,
+    });
+    if (!result.ok && !rootExisted) {
+      try {
+        rmdirSync(this.packsRoot);
+      } catch {
+        // 回滚后应为空；非空说明还留着东西（partial 会在 reason 里说明）。
+      }
+    }
+    return result;
+  }
+
+  /** 把提案的包文件写进 staging 并逐项复核；失败时清掉 staging，不动别的。 */
+  private stage(proposal: PackProposal, staging: string): { ok: true } | { ok: false; reason: string } {
+    const blocked = this.writeBlocked('写包副本');
+    if (blocked !== undefined) return { ok: false, reason: `${blocked}（未做任何改动）` };
+    try {
+      mkdirSync(staging, { recursive: true });
+      for (const file of proposal.incoming.files) {
+        const normalized = normalizePath(file.path);
+        if (!normalized.ok) throw new Error(`包内路径不合法：${normalized.message}`);
+        const target = resolve(staging, normalized.path);
+        if (!isInsideRoot(staging, target)) throw new Error(`包内路径越出包目录：${file.path}`);
+        mkdirSync(dirname(target), { recursive: true });
+        writeFileSync(target, file.text, 'utf8');
+      }
+      const stagedFiles = readPackDirectory(staging);
+      const stagedValidation = validatePack(
+        { files: stagedFiles },
+        { implementations: this.implementations },
+      );
+      if (!stagedValidation.ok) {
+        throw new Error(
+          `落盘副本校验失败：${stagedValidation.issues.map((issue) => issue.code).join('、')}`,
+        );
+      }
+      const stagedToolProblem = toolIdProblemIn(stagedValidation.modules);
+      if (stagedToolProblem !== undefined) throw new Error(`落盘副本的工具 id 不合法：${stagedToolProblem}`);
+      if (stagedValidation.playbook.id !== proposal.id) {
+        throw new Error(
+          `落盘副本的清单 id 是 ${stagedValidation.playbook.id}，与提案的 ${proposal.id} 不一致`,
+        );
+      }
+      if (fingerprintFiles(stagedFiles) !== proposal.incoming.fingerprint) {
+        throw new Error('落盘副本与预览内容不一致');
+      }
+    } catch (error) {
+      try {
+        rmSync(staging, { recursive: true, force: true });
+      } catch {
+        // 清理失败不掩盖原始错误。
+      }
+      return { ok: false, reason: `写入包副本失败：${messageOf(error)}（现有包未改动）` };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * 提交事务：先备份将要改的文件，再按顺序写；任一步失败按相反顺序恢复。
+   * 只有回滚也失败时才返回 partial，并给出恢复步骤。
+   */
+  private commit(
+    proposal: PackProposal,
+    context: {
+      readonly staging: string;
+      readonly userRootReal: string;
+      readonly overrides: OverridesSnapshot;
+      readonly shouldWriteOverride: boolean;
+      readonly builtinStamp: PackStamp | undefined;
+    },
+  ): PackApplyResult {
+    const { staging, userRootReal, overrides, shouldWriteOverride, builtinStamp } = context;
+    const finalDir = join(userRootReal, proposal.id);
+    const backupDir = `${finalDir}.backup-${randomBytes(6).toString('hex')}`;
+
+    // 先备份：备份失败时还没写任何东西，直接放弃。
+    let settingsBackup: FileBackup;
+    let pendingBackup: FileBackup;
+    let overridesBackup: FileBackup | undefined;
+    try {
+      settingsBackup = backupFile(this.ledger.path);
+      pendingBackup = backupFile(this.pending.path);
+      if (shouldWriteOverride) overridesBackup = backupFile(overridesPath(this.dataDir));
+    } catch (error) {
+      try {
+        rmSync(staging, { recursive: true, force: true });
+      } catch {
+        // 清理失败不掩盖原始错误。
+      }
+      return { ok: false, reason: `无法备份现有文件，拒绝写入：${messageOf(error)}（未做任何改动）` };
+    }
+
+    let revokedGrants = 0;
+    let voidedPending = 0;
+    let movedOld = false;
+    let installed = false;
+    const wrote: FileBackup[] = [];
+
+    const fail = (reason: string): PackApplyFailure => {
+      // 回滚只恢复原字节，不应用任何新状态，所以不再过写权闸：
+      // 在途写要么带回执完成，要么带着「已恢复 / partial」的结果中止。
+      const problems: string[] = [];
+      // 目录：先移开新内容，再放回旧内容。
+      if (installed || movedOld) {
+        if (realOrUndefined(finalDir) !== undefined) {
+          try {
+            renameSync(finalDir, staging);
+          } catch (error) {
+            problems.push(`移开新包目录失败：${messageOf(error)}`);
+          }
+        }
+        if (movedOld && realOrUndefined(backupDir) !== undefined) {
+          try {
+            renameSync(backupDir, finalDir);
+          } catch (error) {
+            problems.push(`恢复旧包目录失败（旧目录仍在 ${backupDir}）：${messageOf(error)}`);
+          }
+        }
+      }
+      try {
+        rmSync(staging, { recursive: true, force: true });
+      } catch {
+        // 不掩盖原始错误。
+      }
+      // 文件：逆序恢复；内容没变的跳过。
+      for (const backup of [...wrote].reverse()) {
+        const problem = restoreFile(backup);
+        if (problem !== undefined) problems.push(problem);
+      }
+      try {
+        this.ledger.refresh();
+        this.pending.refresh();
+      } catch {
+        // refresh 只读文件，失败会记在各自 error() 里。
+      }
+      if (problems.length === 0) {
+        return { ok: false, reason: `${reason}（已恢复：未做任何改动）` };
+      }
+      return {
+        ok: false,
+        reason: `${reason}；回滚也失败，磁盘上可能留下半套状态`,
+        partial: {
+          leftover: problems,
+          recovery:
+            `先停用本世界并备份 ${this.dataDir}；再按下列问题逐项恢复：${problems.join('；')}。` +
+            `包目录在 ${userRootReal}，旧包目录（若存在）是 ${backupDir}；替换台账在 ${overridesPath(this.dataDir)}。`,
+        },
+      };
+    };
+
+    // 1. 旧授权失效（写 settings.json）。
+    {
+      const blocked = this.writeBlocked('作废旧授权');
+      if (blocked !== undefined) return fail(blocked);
+      wrote.push(settingsBackup);
+      try {
+        revokedGrants = this.ledger.revokeWhere((grant) => grant.tool.pack.id === proposal.id);
+      } catch (error) {
+        return fail(`旧授权作废失败：${messageOf(error)}`);
+      }
+    }
+
+    // 2. 旧待确认请求作废（写 pending.json）。
+    {
+      const blocked = this.writeBlocked('作废旧待确认请求');
+      if (blocked !== undefined) return fail(blocked);
+      const pendingError = this.pending.error();
+      if (pendingError !== undefined) return fail(`待确认队列不可用：${pendingError}`);
+      wrote.push(pendingBackup);
+      const voided = this.pending.tryVoidWhere((request) => request.tool.pack.id === proposal.id);
+      if (voided.error !== undefined) {
+        return fail(`旧待确认请求作废失败：${voided.error}`);
+      }
+      const remaining = this.pending
+        .all()
+        .filter((request) => request.tool.pack.id === proposal.id).length;
+      if (remaining > 0) return fail(`还有 ${remaining} 条待确认请求无法作废`);
+      voidedPending = voided.removed;
+    }
+
+    // 3. 替换台账：只在内置包绑定存在时写（策略见 PACK_ACTIONS）。
+    if (shouldWriteOverride) {
+      // 这两个前提在 apply 入口已核过；这里再收窄一次类型，缺失就中止而不是静默跳过。
+      if (overridesBackup === undefined || builtinStamp === undefined) {
+        return fail('替换台账缺少写入前提（内置包绑定或备份），拒绝继续');
+      }
+      const blocked = this.writeBlocked('写替换台账');
+      if (blocked !== undefined) return fail(blocked);
+      const nextOverrides: Record<string, PackOverrideRecord> = { ...overrides.overrides };
+      nextOverrides[proposal.id] = {
+        id: proposal.id,
+        packVersion: proposal.incoming.version,
+        fingerprint: proposal.incoming.fingerprint,
+        approvedAt: this.clock.wallNow().toISOString(),
+        builtin: builtinStamp,
+      };
+      wrote.push(overridesBackup);
+      try {
+        writeOverrides(this.dataDir, nextOverrides);
+      } catch (error) {
+        return fail(`写替换台账失败：${messageOf(error)}`);
+      }
+    }
+
+    // 4. 包目录：旧目录先挪到备份，再把 staging 换进来。
+    {
+      const blocked = this.writeBlocked('替换包目录');
+      if (blocked !== undefined) return fail(blocked);
+      try {
+        if (realOrUndefined(finalDir) !== undefined) {
+          renameSync(finalDir, backupDir);
+          movedOld = true;
+        }
+        renameSync(staging, finalDir);
+        installed = true;
+      } catch (error) {
+        return fail(`替换包目录失败：${messageOf(error)}`);
+      }
+    }
+
+    // 5. 清理：失败只算警告，新包已经装好。
+    const warnings: string[] = [];
+    if (movedOld) {
+      const blocked = this.writeBlocked('清理旧包目录');
+      if (blocked !== undefined) {
+        warnings.push(`${blocked}；旧包目录留在 ${backupDir}`);
+      } else {
+        try {
+          rmSync(backupDir, { recursive: true, force: true });
+        } catch (error) {
+          warnings.push(`旧包目录清理失败（可手动删除 ${backupDir}）：${messageOf(error)}`);
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      id: proposal.id,
+      version: proposal.incoming.version,
+      action: proposal.action,
+      revokedGrants,
+      voidedPending,
+      ...(warnings.length === 0 ? {} : { warnings }),
+    };
+  }
+}
+
+/** 恢复一份备份：当前内容与备份相同就跳过；文件原本不存在就删掉。 */
+function restoreFile(backup: FileBackup): string | undefined {
+  let current: string | undefined;
+  try {
+    current = readFileSync(backup.path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      return `读不了 ${backup.path}：${messageOf(error)}`;
+    }
+    current = undefined;
+  }
+  if (current === backup.text) return undefined;
+  try {
+    if (backup.text === undefined) {
+      rmSync(backup.path, { force: true });
+      // 目录也是这次写点新建的：空的话一并收回，别留下空壳。
+      try {
+        rmdirSync(dirname(backup.path));
+      } catch {
+        // 非空或本来就有：留着。
+      }
+    } else {
+      writeFileSync(backup.path, backup.text, 'utf8');
+    }
+    return undefined;
+  } catch (error) {
+    return `恢复 ${backup.path} 失败：${messageOf(error)}`;
+  }
+}
+
+const sameCurrent = (a: PackCurrent | undefined, b: PackCurrent | undefined): boolean => {
+  if (a === undefined || b === undefined) return a === b;
+  return a.origin === b.origin && sameStamp(a, b);
+};
