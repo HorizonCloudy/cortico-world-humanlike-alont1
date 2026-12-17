@@ -1,13 +1,16 @@
 /**
- * 人味工坊 World：本票（#22）只提供三个只读工具。
+ * 人味工坊 World：四个只读工具。
  *
  * - workshop_schema：共享包的版本常量、触发词表、注入通道、面板字段类型与错误码表。
  * - workshop_template：生成一个能被共享校验器通过的包骨架（minimal / family）。
  * - workshop_validate：对文件集合或草稿目录跑共享校验器，逐条返回 code+file+field+message。
+ * - workshop_preview（#23）：给定包文件或草稿与事件事实，用共享 planTurn 分别规划
+ *   开包时的静态前缀与本轮的附注/回执，返回挂载模块、各通道会注入的文本、
+ *   每条通道的字符数/字节数/近似 token、冲突与跳过原因。
  *
  * 安全边界：草稿只当数据读（只读数据类扩展名），绝不 import/eval/vm 包内文件；
  * 草稿路径走 realpath 前缀守卫，符号链接越界一律拒绝。
- * 不在本票：预览（#23）、导出/导入（#24）。
+ * 不在本票：导出/导入（#24）。
  */
 import type { Language } from 'cortico/core/language.ts';
 import type {
@@ -20,7 +23,7 @@ import type {
 } from 'cortico/core/types.ts';
 import type { WorldDefinition } from 'cortico/world.ts';
 import { validatePack } from 'humanlike-playbook-schema';
-import type { PackFile, ValidationIssue } from 'humanlike-playbook-schema';
+import type { PackFile, TurnFacts } from 'humanlike-playbook-schema';
 import {
   HUMANLIKE_WORKSHOP_CONFIG_GROUP,
   HUMANLIKE_WORKSHOP_DEFAULTS,
@@ -29,12 +32,22 @@ import {
 } from './config.ts';
 import { readDraft } from './draft.ts';
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts';
+import { failureText } from './issues.ts';
+import {
+  PREVIEW_TOOL_PARAMETERS,
+  SCHEMA_TOOL_PARAMETERS,
+  TEMPLATE_TOOL_PARAMETERS,
+  VALIDATE_TOOL_PARAMETERS,
+} from './parameters.ts';
+import { previewPack } from './preview.ts';
+import { renderPreview } from './preview-render.ts';
 import { schemaText } from './schema.ts';
 import { TEMPLATE_KINDS, isTemplateKind, templateText } from './templates.ts';
 
 export const TOOL_SCHEMA = 'workshop_schema';
 export const TOOL_TEMPLATE = 'workshop_template';
 export const TOOL_VALIDATE = 'workshop_validate';
+export const TOOL_PREVIEW = 'workshop_preview';
 
 export const SCHEMA_TOOL_DESCRIPTION =
   '只读查看人味 Playbook schema：World API 与清单格式版本、触发词表、注入通道、面板字段类型、错误码表。不读任何文件。';
@@ -45,49 +58,8 @@ export const TEMPLATE_TOOL_DESCRIPTION =
 export const VALIDATE_TOOL_DESCRIPTION =
   '用壳与工坊共用的静态校验器检查一组包文件或一个草稿目录，返回「通过」或逐条 code、文件、字段与原因。只读数据文件，绝不执行包内代码。';
 
-export const SCHEMA_TOOL_PARAMETERS: Record<string, unknown> = {
-  type: 'object',
-  properties: {},
-  additionalProperties: false,
-};
-
-export const TEMPLATE_TOOL_PARAMETERS: Record<string, unknown> = {
-  type: 'object',
-  properties: {
-    kind: {
-      type: 'string',
-      enum: [...TEMPLATE_KINDS],
-      description: '骨架种类：minimal 最小可校验包；family 家族模块骨架。',
-    },
-  },
-  required: ['kind'],
-  additionalProperties: false,
-};
-
-export const VALIDATE_TOOL_PARAMETERS: Record<string, unknown> = {
-  type: 'object',
-  properties: {
-    files: {
-      type: 'array',
-      description: '包文件集合：相对包根的路径与原文。与 draft 二选一。',
-      items: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: '相对包根的路径，只用 / 分隔。' },
-          text: { type: 'string', description: '文件原文。' },
-        },
-        required: ['path', 'text'],
-        additionalProperties: false,
-      },
-    },
-    draft: {
-      type: 'string',
-      description:
-        '草稿目录：相对草稿根的名字，或用户明确给定的绝对目录。与 files 二选一；仅在工坊启用时读取。',
-    },
-  },
-  additionalProperties: false,
-};
+export const PREVIEW_TOOL_DESCRIPTION =
+  '在共享规划器上预览一轮：给定包文件或草稿与触发事实，返回会挂载的模块、各注入通道会进入的文本、每条通道的字符数与近似 token、冲突与跳过原因。static_prefix 按开包事实单独规划，turn_event 与 tool_receipt 按本轮事实。只读数据文件，绝不执行包内代码。';
 
 /* ── 工具返回 ───────────────────────────────────────────────────── */
 
@@ -106,14 +78,37 @@ function unknownArgs(args: Record<string, unknown>, allowed: readonly string[]):
   return extra.length === 0 ? undefined : extra.join('、');
 }
 
-export function issueLine(issue: ValidationIssue): string {
-  const where =
-    issue.file === undefined
-      ? '（包级）'
-      : issue.field === undefined
-        ? issue.file
-        : `${issue.file} · ${issue.field}`;
-  return `- [${issue.code}] ${where}：${issue.message}`;
+type StringList = { readonly ok: true; readonly list: string[] } | { readonly ok: false; readonly reason: string };
+
+/** 可选的字符串数组参数：省略为空，重复项去重并保留首次出现的顺序。 */
+function stringList(value: unknown, field: string): StringList {
+  if (value === undefined) return { ok: true, list: [] };
+  if (!Array.isArray(value)) return { ok: false, reason: `${field} 必须是字符串数组` };
+  const list: string[] = [];
+  for (const [index, item] of value.entries()) {
+    if (typeof item !== 'string') return { ok: false, reason: `${field}[${index}] 必须是字符串` };
+    if (!list.includes(item)) list.push(item);
+  }
+  return { ok: true, list };
+}
+
+type ParsedFacts = { readonly ok: true; readonly facts: TurnFacts } | { readonly ok: false; readonly reason: string };
+
+function parseFacts(args: Record<string, unknown>): ParsedFacts {
+  const triggers = stringList(args['triggers'], 'triggers');
+  if (!triggers.ok) return triggers;
+  const disabled = stringList(args['disabled'], 'disabled');
+  if (!disabled.ok) return disabled;
+  const unauthorized = stringList(args['unauthorized'], 'unauthorized');
+  if (!unauthorized.ok) return unauthorized;
+  return {
+    ok: true,
+    facts: {
+      triggers: new Set(triggers.list),
+      disabledModules: new Set(disabled.list),
+      unauthorizedModules: new Set(unauthorized.list),
+    },
+  };
 }
 
 /* ── World ──────────────────────────────────────────────────────── */
@@ -165,6 +160,13 @@ export class HumanlikeWorkshopWorld implements World {
         tags: ['read'],
         handler: async (args, ctx) => this.validate(args, ctx),
       },
+      {
+        name: TOOL_PREVIEW,
+        description: PREVIEW_TOOL_DESCRIPTION,
+        parameters: PREVIEW_TOOL_PARAMETERS,
+        tags: ['read'],
+        handler: async (args, ctx) => this.preview(args, ctx),
+      },
     ];
   }
 
@@ -187,52 +189,85 @@ export class HumanlikeWorkshopWorld implements World {
       return failed(`未知参数：${extra}；${TOOL_VALIDATE} 只接受 files 或 draft`);
     }
 
-    const filesArg = args['files'];
-    const draftArg = args['draft'];
-    if (filesArg !== undefined && draftArg !== undefined) {
-      return failed('files 与 draft 只能给一个');
-    }
-
-    let files: PackFile[];
-    if (filesArg !== undefined) {
-      if (!Array.isArray(filesArg)) return failed('files 必须是 {path, text} 数组');
-      const parsed: PackFile[] = [];
-      for (const [index, item] of filesArg.entries()) {
-        if (!isRecord(item) || typeof item['path'] !== 'string' || typeof item['text'] !== 'string') {
-          return failed(`files[${index}] 必须是 {path: string, text: string}`);
-        }
-        parsed.push({ path: item['path'], text: item['text'] });
-      }
-      files = parsed;
-    } else if (draftArg !== undefined) {
-      if (typeof draftArg !== 'string' || draftArg.trim() === '') {
-        return failed('draft 必须是非空字符串');
-      }
-      if (!this.opts.cfg.enabled) {
-        return failed(
-          '工坊未启用（worlds.humanlike-workshop.enabled=false），不读草稿目录；请直接传 files',
-        );
-      }
-      const root = resolveDraftsRoot(this.opts.dataDir, this.opts.cfg.draftsRoot);
-      if (!root.ok) return failed(`[${root.code}] ${root.reason}`);
-      const drafted = readDraft(root.path, draftArg.trim(), ctx.signal);
-      if (!drafted.ok) return failed(`[${drafted.code}] ${drafted.reason}`);
-      files = drafted.files;
-    } else {
-      return failed('必须给 files 或 draft 之一');
-    }
+    const input = this.packInput(args['files'], args['draft'], ctx);
+    if (!input.ok) return failed(input.reason);
+    const files = input.files;
 
     if (ctx.signal?.aborted) return cancelled();
 
     const result = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS });
-    if (result.ok) {
-      return ok(
-        `通过：包 ${result.playbook.id}@${result.playbook.version}，模块 ${result.modules.length} 个，文件 ${files.length} 个。`,
+    if (!result.ok) return failed(failureText(result.issues));
+    return ok(
+      `通过：包 ${result.playbook.id}@${result.playbook.version}，模块 ${result.modules.length} 个，文件 ${files.length} 个。`,
+    );
+  }
+
+  /**
+   * files / draft 的统一读取与守卫：validate 与 preview 共用同一套路径检查。
+   * 只读数据文件，绝不执行包内代码。
+   */
+  private packInput(
+    filesArg: unknown,
+    draftArg: unknown,
+    ctx: ToolCallContext,
+  ): { readonly ok: true; readonly files: PackFile[] } | { readonly ok: false; readonly reason: string } {
+    if (filesArg !== undefined && draftArg !== undefined) {
+      return { ok: false, reason: 'files 与 draft 只能给一个' };
+    }
+
+    if (filesArg !== undefined) {
+      if (!Array.isArray(filesArg)) return { ok: false, reason: 'files 必须是 {path, text} 数组' };
+      const parsed: PackFile[] = [];
+      for (const [index, item] of filesArg.entries()) {
+        if (!isRecord(item) || typeof item['path'] !== 'string' || typeof item['text'] !== 'string') {
+          return { ok: false, reason: `files[${index}] 必须是 {path: string, text: string}` };
+        }
+        parsed.push({ path: item['path'], text: item['text'] });
+      }
+      return { ok: true, files: parsed };
+    }
+
+    if (draftArg !== undefined) {
+      if (typeof draftArg !== 'string' || draftArg.trim() === '') {
+        return { ok: false, reason: 'draft 必须是非空字符串' };
+      }
+      if (!this.opts.cfg.enabled) {
+        return {
+          ok: false,
+          reason: '工坊未启用（worlds.humanlike-workshop.enabled=false），不读草稿目录；请直接传 files',
+        };
+      }
+      const root = resolveDraftsRoot(this.opts.dataDir, this.opts.cfg.draftsRoot);
+      if (!root.ok) return { ok: false, reason: `[${root.code}] ${root.reason}` };
+      const drafted = readDraft(root.path, draftArg.trim(), ctx.signal);
+      if (!drafted.ok) return { ok: false, reason: `[${drafted.code}] ${drafted.reason}` };
+      return { ok: true, files: drafted.files };
+    }
+
+    return { ok: false, reason: '必须给 files 或 draft 之一' };
+  }
+
+  private preview(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
+    if (ctx.signal?.aborted) return cancelled();
+
+    const extra = unknownArgs(args, ['files', 'draft', 'triggers', 'disabled', 'unauthorized']);
+    if (extra !== undefined) {
+      return failed(
+        `未知参数：${extra}；${TOOL_PREVIEW} 只接受 files、draft、triggers、disabled、unauthorized`,
       );
     }
-    return failed(
-      `校验失败：${result.issues.length} 处\n${result.issues.map(issueLine).join('\n')}`,
-    );
+
+    const parsed = parseFacts(args);
+    if (!parsed.ok) return failed(parsed.reason);
+
+    const input = this.packInput(args['files'], args['draft'], ctx);
+    if (!input.ok) return failed(input.reason);
+
+    if (ctx.signal?.aborted) return cancelled();
+
+    const result = previewPack(input.files, parsed.facts);
+    if (!result.ok) return failed(failureText(result.issues));
+    return ok(renderPreview(result));
   }
 
   webUi(language?: Language): WorldWebUiDecl {
@@ -300,6 +335,13 @@ export const HUMANLIKE_WORKSHOP: WorldDefinition<HumanlikeWorkshopSection> = {
         parameters: VALIDATE_TOOL_PARAMETERS,
         tags: ['read'],
         summary: '静态校验草稿或文件集合',
+      },
+      {
+        name: TOOL_PREVIEW,
+        description: PREVIEW_TOOL_DESCRIPTION,
+        parameters: PREVIEW_TOOL_PARAMETERS,
+        tags: ['read'],
+        summary: '预览触发、注入与成本',
       },
     ],
     events: [],

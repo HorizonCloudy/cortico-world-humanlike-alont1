@@ -19,6 +19,7 @@ import {
   isTriggerToken,
 } from './constants.ts'
 import type { ErrorCode, InjectionChannel } from './constants.ts'
+import { utf8Length } from './measure.ts'
 import type {
   HostApi,
   ImplementationInfo,
@@ -69,24 +70,17 @@ const isStringArray = (value: unknown): value is string[] =>
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === 'string' && value.trim().length > 0
 
-/** UTF-8 字节数。手写而非 TextEncoder：共享包不需要 DOM lib，也不需要 Node。 */
-function utf8Length(text: string): number {
-  let bytes = 0
-  for (const char of text) {
-    const code = char.codePointAt(0) ?? 0
-    bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4
-  }
-  return bytes
-}
-
-type PathResult =
+export type PathResult =
   | { ok: true; path: string }
   | { ok: false; code: ErrorCode; message: string }
 
 const WINDOWS_DEVICE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
 
-/** 安全相对路径：只用 /、不以 / 或盘符开头、不跳出包根、不留 Windows 会折叠的段。 */
-function normalizePath(raw: string): PathResult {
+/**
+ * 安全相对路径：只用 /、不以 / 或盘符开头、不跳出包根、不留 Windows 会折叠的段。
+ * 校验器与预览共用这一份：预览不再自己写 canonicalPath。
+ */
+export function normalizePath(raw: string): PathResult {
   if (raw.includes('\\')) {
     return { ok: false, code: ERROR_CODES.PATH_BACKSLASH, message: '路径只能用 / 作分隔符' }
   }

@@ -66,6 +66,17 @@ export type PanelFieldType = (typeof PANEL_FIELD_TYPES)[number]
 export const INJECTION_CHANNELS = ['static_prefix', 'turn_event', 'tool_receipt'] as const
 export type InjectionChannel = (typeof INJECTION_CHANNELS)[number]
 
+/**
+ * 每条注入通道的投递方式：auto 随本轮自动进入，on_demand 只在调用工具时返回。
+ * 壳与工坊共用这一份映射，不各写一遍 `channel === 'tool_receipt'`。
+ */
+export const INJECTION_DELIVERY: Record<InjectionChannel, 'auto' | 'on_demand'> = {
+  static_prefix: 'auto',
+  turn_event: 'auto',
+  tool_receipt: 'on_demand',
+}
+export type InjectionDelivery = (typeof INJECTION_DELIVERY)[InjectionChannel]
+
 /** 稳定错误码。壳与工坊按它分支，不按 message 分支。 */
 export const ERROR_CODES = {
   YAML_PARSE: 'E_YAML_PARSE',

@@ -1,0 +1,61 @@
+/** 工坊测试脚手架：world.test.ts 与 preview.test.ts 共用，不各写一份。 */
+import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
+import { join } from 'node:path';
+import type { TestContext } from 'node:test';
+import type { ToolCallContext, ToolDef, ToolOutcome } from 'cortico/core/types.ts';
+import { HumanlikeWorkshopWorld } from '../../src/index.ts';
+import { makeFakeHost, noopLogger } from './fake-host.ts';
+import { tempDir } from './draft.ts';
+
+export interface Harness {
+  readonly world: HumanlikeWorkshopWorld;
+  readonly dataDir: string;
+  readonly draftsRoot: string;
+}
+
+export interface HarnessOptions {
+  enabled?: boolean;
+  draftsRoot?: string;
+}
+
+export async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Harness> {
+  const dataDir = tempDir('humanlike-workshop-');
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const world = new HumanlikeWorkshopWorld({
+    cfg: { enabled: options.enabled ?? true, draftsRoot: options.draftsRoot ?? '' },
+    dataDir,
+  });
+  t.after(async () => {
+    await world.stop();
+  });
+  await world.start(makeFakeHost());
+  return { world, dataDir, draftsRoot: join(dataDir, 'humanlike-workshop', 'drafts') };
+}
+
+export const callContext = (overrides: Partial<ToolCallContext> = {}): ToolCallContext => ({
+  role: 'sess-1',
+  log: noopLogger,
+  ...overrides,
+});
+
+export function tool(world: HumanlikeWorkshopWorld, name: string): ToolDef {
+  const found = world.tools().find((item) => item.name === name);
+  assert.ok(found, `工具 ${name} 不存在`);
+  return found;
+}
+
+export async function call(
+  world: HumanlikeWorkshopWorld,
+  name: string,
+  args: Record<string, unknown> = {},
+  ctx: ToolCallContext = callContext(),
+): Promise<string | ToolOutcome> {
+  return tool(world, name).handler(args, ctx);
+}
+
+export const textOf = (outcome: string | ToolOutcome): string =>
+  typeof outcome === 'string' ? outcome : outcome.text;
+
+export const isFailed = (outcome: string | ToolOutcome): boolean =>
+  typeof outcome !== 'string' && outcome.failed === true;

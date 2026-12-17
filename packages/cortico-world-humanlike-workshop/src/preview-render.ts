@@ -1,0 +1,156 @@
+/**
+ * 把预览结果排版成工具回传文本。只做排版，不做判断。
+ *
+ * 文案口径：
+ * - 包级 always 叫「常驻导航」，不叫模块（GLOSSARY）。
+ * - 近似 token 沿用旧世界养成台的字节 / 2.2 估算，不是壳的能力。
+ * - 每条成本都带字节数，方便用 Buffer.byteLength 复算。
+ */
+import { INJECTION_DELIVERY, SKIP_REASON_TEXT } from 'humanlike-playbook-schema';
+import type { InjectionChannel } from 'humanlike-playbook-schema';
+import type {
+  ChannelCost,
+  FactsView,
+  InjectionEntry,
+  InjectionSource,
+  PlanPreview,
+  PreviewSuccess,
+  TextCost,
+} from './preview.ts';
+
+const CHANNEL_LABEL: Record<InjectionChannel, string> = {
+  static_prefix: '静态前缀',
+  turn_event: '当轮事件附注',
+  tool_receipt: '工具回执',
+};
+
+const SCOPE_TITLE: Record<PlanPreview['scope'], string> = {
+  static_prefix: '静态前缀（开包时组装，同一启用期内逐字节不变）',
+  turn: '当轮（事件附注与按需回执）',
+};
+
+/** 成本口径的唯一文案：字节数 ÷ 2.2 是旧世界养成台的估算。 */
+const SIZE = (cost: TextCost): string =>
+  `${cost.chars} 字符 / ${cost.bytes} 字节 ≈ ${cost.approxTokens} tokens`;
+
+/** 来源是判别联合：模块给 id，包级 always 给常驻导航的名字。 */
+function sourceLabel(source: InjectionSource): string {
+  switch (source.kind) {
+    case 'module':
+      return `模块 ${source.moduleId}`;
+    case 'playbook_always':
+      return '常驻导航（包级 always，不属于任何模块）';
+  }
+}
+
+function summarize(text: string, limit = 60): string {
+  const first = text
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line !== '');
+  if (first === undefined) return '';
+  const points = [...first];
+  return points.length <= limit ? first : `${points.slice(0, limit).join('')}…`;
+}
+
+/** 只影响排版：去掉正文末尾的换行，免得多出一行缩进空白；成本仍按注入原文计算。 */
+const indented = (text: string): string =>
+  text
+    .split('\n')
+    .map((line) => `    ${line}`)
+    .join('\n');
+
+function entryLines(entry: InjectionEntry): string[] {
+  const head = `  [${entry.channel}] ${SIZE(entry)}`;
+  if (entry.delivery === 'on_demand') {
+    return [
+      `${head}（按需，不计入自动注入）`,
+      `    摘要：${summarize(entry.text)}`,
+      `    按需返回提示词全文（${entry.chars} 字符）；工具返回正文未计入。`,
+    ];
+  }
+  return [`${head}（自动注入）`, indented(entry.text)];
+}
+
+function factsLine(facts: FactsView): string {
+  const part = (label: string, values: readonly string[]): string =>
+    `${label}：${values.length === 0 ? '（无）' : values.join('、')}`;
+  return [
+    part('触发词', facts.triggers),
+    part('停用', facts.disabled),
+    part('未授权', facts.unauthorized),
+  ].join('；');
+}
+
+function planLines(plan: PlanPreview): string[] {
+  const lines = [`${SCOPE_TITLE[plan.scope]}：挂载 ${plan.mounted.length} 个模块`];
+  lines.push(`  事实：${factsLine(plan.facts)}`);
+  for (const item of plan.mounted) {
+    const priority = item.priority === null ? '未声明' : String(item.priority);
+    lines.push(`- ${item.id}（通道：${item.channels.join('、')}；优先级：${priority}）`);
+    if (item.moduleEntries.length === 0) {
+      lines.push('    （本次规划没有可注入正文的通道）');
+    }
+    for (const entry of item.moduleEntries) lines.push(...entryLines(entry));
+  }
+  if (plan.skipped.length === 0) {
+    lines.push('  跳过：无');
+  } else {
+    lines.push(`  跳过：${plan.skipped.length} 个模块`);
+    for (const item of plan.skipped) {
+      lines.push(`  - ${item.id}：${SKIP_REASON_TEXT[item.reason]}（${item.reason}）`);
+    }
+  }
+  if (plan.conflicts.length === 0) {
+    lines.push('  冲突：无');
+  } else {
+    lines.push(`  冲突：${plan.conflicts.length} 组`);
+    for (const conflict of plan.conflicts) lines.push(`  - ${conflict.message}`);
+  }
+  return lines;
+}
+
+function channelLine(channel: ChannelCost): string {
+  const delivery =
+    INJECTION_DELIVERY[channel.channel] === 'on_demand' ? '按需，不计入自动注入' : '自动注入';
+  return `- ${channel.channel}（${CHANNEL_LABEL[channel.channel]}）：${channel.entries} 条，${SIZE(channel)}（${delivery}）`;
+}
+
+/** 把预览结果渲染成工具回传文本。 */
+export function renderPreview(result: PreviewSuccess): string {
+  const lines: string[] = [];
+  lines.push(`预览：包 ${result.playbook.id}@${result.playbook.version}`);
+  lines.push('');
+
+  lines.push(...planLines(result.staticPrefix));
+  if (result.alwaysPrompt !== undefined) {
+    lines.push(`- ${sourceLabel(result.alwaysPrompt.source)}`);
+    lines.push(...entryLines(result.alwaysPrompt));
+  }
+  lines.push('');
+
+  lines.push(...planLines(result.turn));
+  lines.push('');
+
+  lines.push(
+    '成本（字符按 Unicode 码点；近似 token = round(UTF-8 字节数 / 2.2)，沿用旧世界养成台的估算，不是壳的能力）：',
+  );
+  for (const channel of result.channels) lines.push(channelLine(channel));
+  lines.push(
+    `- 合计：自动 ${SIZE(result.total.auto)}；按需 ${SIZE(result.total.onDemand)}；总计 ${SIZE(result.total.all)}`,
+  );
+  lines.push('');
+
+  lines.push('基线（即使没有模块挂载也要付）：');
+  lines.push(
+    `- 目录：${SIZE(result.baseline.catalog)}（全部模块声明逐行列出 id、when、unless、通道、优先级、冲突组、prompt、工具）`,
+  );
+  lines.push(`- list 回执：${SIZE(result.baseline.list)}（当前可用能力清单）`);
+  lines.push(`- 冷启动：不估算（${result.baseline.coldStart.note}）`);
+
+  if (result.notes.length > 0) {
+    lines.push('', '说明：');
+    for (const note of result.notes) lines.push(`- ${note}`);
+  }
+  return lines.join('\n');
+}

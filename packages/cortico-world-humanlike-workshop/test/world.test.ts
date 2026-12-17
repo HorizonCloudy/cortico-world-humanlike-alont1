@@ -2,9 +2,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import type { ToolCallContext, ToolDef, ToolOutcome } from 'cortico/core/types.ts';
+import type { ToolOutcome } from 'cortico/core/types.ts';
 import {
   BUILTIN_IMPLEMENTATIONS,
   WORLD_API,
@@ -14,8 +13,8 @@ import {
 import type { PackFile } from 'humanlike-playbook-schema';
 import {
   HUMANLIKE_WORKSHOP,
-  HumanlikeWorkshopWorld,
   TEMPLATE_KINDS,
+  TOOL_PREVIEW,
   TOOL_SCHEMA,
   TOOL_TEMPLATE,
   TOOL_VALIDATE,
@@ -24,61 +23,10 @@ import {
   resolveDraftsRoot,
   templateFiles,
 } from '../src/index.ts';
-import { makeFakeHost, noopLogger } from './helpers/fake-host.ts';
+import { call, callContext, harness, isFailed, textOf } from './helpers/harness.ts';
 import { tempDir, writeDraft } from './helpers/draft.ts';
 
 const PACKAGE_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
-
-interface Harness {
-  readonly world: HumanlikeWorkshopWorld;
-  readonly dataDir: string;
-  readonly draftsRoot: string;
-}
-
-interface HarnessOptions {
-  enabled?: boolean;
-  draftsRoot?: string;
-}
-
-async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Harness> {
-  const dataDir = tempDir('humanlike-workshop-');
-  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  const world = new HumanlikeWorkshopWorld({
-    cfg: { enabled: options.enabled ?? true, draftsRoot: options.draftsRoot ?? '' },
-    dataDir,
-  });
-  t.after(async () => {
-    await world.stop();
-  });
-  await world.start(makeFakeHost());
-  return { world, dataDir, draftsRoot: join(dataDir, 'humanlike-workshop', 'drafts') };
-}
-
-const callContext = (overrides: Partial<ToolCallContext> = {}): ToolCallContext => ({
-  role: 'sess-1',
-  log: noopLogger,
-  ...overrides,
-});
-
-function tool(world: HumanlikeWorkshopWorld, name: string): ToolDef {
-  const found = world.tools().find((item) => item.name === name);
-  assert.ok(found, `工具 ${name} 不存在`);
-  return found;
-}
-
-async function call(
-  world: HumanlikeWorkshopWorld,
-  name: string,
-  args: Record<string, unknown> = {},
-  ctx: ToolCallContext = callContext(),
-): Promise<string | ToolOutcome> {
-  return tool(world, name).handler(args, ctx);
-}
-
-const textOf = (outcome: string | ToolOutcome): string =>
-  typeof outcome === 'string' ? outcome : outcome.text;
-const isFailed = (outcome: string | ToolOutcome): boolean =>
-  typeof outcome !== 'string' && outcome.failed === true;
 
 /** 共享夹具：一份同时触发多种错误的包，两条调用路径都用它。 */
 function sharedFixture(): PackFile[] {
@@ -114,22 +62,22 @@ function sharedFixture(): PackFile[] {
   ];
 }
 
-test('定义与 describe.json 一致：只声明三个工具，不含 preview / export / import', () => {
+test('定义与 describe.json 一致：四个只读工具，不含 export / import', () => {
   const raw = readFileSync(join(PACKAGE_DIR, 'describe.json'), 'utf8');
   const onDisk = JSON.parse(raw) as { tools: unknown; events: unknown };
   assert.deepEqual(onDisk.tools, JSON.parse(JSON.stringify(HUMANLIKE_WORKSHOP.describe?.tools)));
   assert.deepEqual(onDisk.events, JSON.parse(JSON.stringify(HUMANLIKE_WORKSHOP.describe?.events)));
 
   const names = (HUMANLIKE_WORKSHOP.describe?.tools ?? []).map((item) => item.name);
-  assert.deepEqual(names, [TOOL_SCHEMA, TOOL_TEMPLATE, TOOL_VALIDATE]);
-  for (const absent of ['workshop_preview', 'workshop_export', 'workshop_import']) {
+  assert.deepEqual(names, [TOOL_SCHEMA, TOOL_TEMPLATE, TOOL_VALIDATE, TOOL_PREVIEW]);
+  for (const absent of ['workshop_export', 'workshop_import']) {
     assert.doesNotMatch(raw, new RegExp(absent), `${absent} 还没实现，不应出现在 describe`);
   }
   assert.equal(HUMANLIKE_WORKSHOP.id, 'humanlike-workshop');
   assert.equal(HUMANLIKE_WORKSHOP.label, '人味工坊');
 });
 
-test('三个工具都能在假宿主上跑', async (t) => {
+test('四个工具都能在假宿主上跑', async (t) => {
   const h = await harness(t);
 
   const schema = textOf(await call(h.world, TOOL_SCHEMA));
@@ -144,14 +92,25 @@ test('三个工具都能在假宿主上跑', async (t) => {
   const outcome = await call(h.world, TOOL_VALIDATE, { files: minimalPackFiles() });
   assert.equal(isFailed(outcome), false, textOf(outcome));
   assert.match(textOf(outcome), /通过/);
+
+  const preview = await call(h.world, TOOL_PREVIEW, {
+    files: minimalPackFiles(),
+    triggers: ['direct_request'],
+  });
+  assert.equal(isFailed(preview), false, textOf(preview));
+  const previewText = textOf(preview);
+  // 不能只断言「有静态前缀」这种恒真文案：要看到真正挂载的模块与非零正文。
+  assert.match(previewText, /- lookup（通道：turn_event/);
+  assert.match(previewText, /turn_event（当轮事件附注）：1 条，[1-9]\d* 字符/);
 });
 
-test('三个工具统一返回 ToolOutcome 对象', async (t) => {
+test('四个工具统一返回 ToolOutcome 对象', async (t) => {
   const h = await harness(t);
   const cases: Array<[string, Record<string, unknown>]> = [
     [TOOL_SCHEMA, {}],
     [TOOL_TEMPLATE, { kind: 'family' }],
     [TOOL_VALIDATE, { files: minimalPackFiles() }],
+    [TOOL_PREVIEW, { files: minimalPackFiles(), triggers: ['direct_request'] }],
   ];
   for (const [name, args] of cases) {
     const outcome = await call(h.world, name, args);

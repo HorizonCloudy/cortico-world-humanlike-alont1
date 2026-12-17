@@ -2,12 +2,13 @@
  * 包入口：默认导出 WorldDefinition，装载器按 `cortico.kind === 'world'` 认它。
  * 包 cortico-world-humanlike-workshop，World id humanlike-workshop。
  *
- * 本票（#22）只声明 workshop_schema / workshop_template / workshop_validate。
- * preview（#23）与 export/import（#24）尚未实现，不写进 describe。
+ * 工具：workshop_schema / workshop_template / workshop_validate（#22）、
+ * workshop_preview（#23）。export/import（#24）尚未实现，不写进 describe。
  */
 export { HUMANLIKE_WORKSHOP as default, HUMANLIKE_WORKSHOP } from './world.ts';
 export {
   HumanlikeWorkshopWorld,
+  TOOL_PREVIEW,
   TOOL_SCHEMA,
   TOOL_TEMPLATE,
   TOOL_VALIDATE,
@@ -21,3 +22,15 @@ export type { DraftsRootResult, HumanlikeWorkshopSection } from './config.ts';
 export { readDraft } from './draft.ts';
 export type { DraftRead } from './draft.ts';
 export type { DraftErrorCode, DraftFailure } from './paths.ts';
+export { BYTES_PER_TOKEN } from 'humanlike-playbook-schema';
+export { measureText, previewPack } from './preview.ts';
+export { renderPreview } from './preview-render.ts';
+export type {
+  InjectionEntry,
+  InjectionSource,
+  PlanPreview,
+  PreviewFailure,
+  PreviewResult,
+  PreviewSuccess,
+  TextCost,
+} from './preview.ts';

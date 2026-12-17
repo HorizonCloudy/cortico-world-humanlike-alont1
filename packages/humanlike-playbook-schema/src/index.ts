@@ -3,6 +3,7 @@ export {
   ALLOWED_FILE_EXTENSIONS,
   ERROR_CODES,
   INJECTION_CHANNELS,
+  INJECTION_DELIVERY,
   MAX_FILE_BYTES,
   PANEL_FIELD_TYPES,
   SCHEMA_VERSION,
@@ -10,7 +11,9 @@ export {
   TRIGGER_VOCABULARY,
   WORLD_API,
 } from './constants.ts'
-export type { ErrorCode, InjectionChannel, PanelFieldType } from './constants.ts'
+export type { ErrorCode, InjectionChannel, InjectionDelivery, PanelFieldType } from './constants.ts'
+export { BYTES_PER_TOKEN, utf8Length } from './measure.ts'
+export { SKIP_REASON_TEXT } from './text.ts'
 export { BUILTIN_IMPLEMENTATIONS } from './implementations.ts'
 export { minimalPackFiles } from './samples.ts'
 export { planTurn } from './plan.ts'
@@ -37,4 +40,5 @@ export type {
   ValidationIssue,
   ValidationResult,
 } from './types.ts'
-export { validatePack } from './validate.ts'
+export { normalizePath, validatePack } from './validate.ts'
+export type { PathResult } from './validate.ts'
