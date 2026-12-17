@@ -3,188 +3,238 @@ import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import type { ImplementationInfo, PackFile } from '../src/types.ts'
-import { validatePack } from '../src/validate.ts'
+import { ERROR_CODES, minimalPackFiles, validatePack } from '../src/index.ts'
+import type { ErrorCode, ImplementationInfo, PackFile, ValidationResult } from '../src/index.ts'
 
 const registry = new Map<string, ImplementationInfo>([
-  ['builtin.local_dictionary', { id: 'builtin.local_dictionary', permissions: ['dictionary.read_current_session'] }],
+  ['builtin.local_dictionary', { permissions: ['dictionary.read_current_session'] }],
 ])
 
-function basePack(): Map<string, string> {
-  return new Map([
-    ['playbook.yaml', [
-      'id: idiom-local',
-      "version: '0.1.0'",
-      'schemaVersion: 1',
-      'hostApi: 6',
-      'modules: [modules/lookup/module.yaml]',
-      'panel: panel/fields.yaml',
-      'tests: tests/cases.yaml',
-      '',
-    ].join('\n')],
-    ['modules/lookup/module.yaml', [
-      'id: lookup',
-      'when: direct_request',
-      'unless: [quoted_only]',
-      'priority: 10',
-      'conflictGroup: term_lookup',
-      'prompt: modules/lookup/prompt.md',
-      'enabledBy: lookup.enabled',
-      'tools:',
-      '  - id: lookup_local',
-      '    implementation: builtin.local_dictionary',
-      '    permissions: [dictionary.read_current_session]',
-      '    input: {term: string}',
-      "    output: {found: boolean, meaning: 'string|null'}",
-      '',
-    ].join('\n')],
-    ['modules/lookup/prompt.md', '只查当前会话的本地词典。\n'],
-    ['panel/fields.yaml', [
-      'lookup.enabled:',
-      '  type: boolean',
-      '  default: true',
-      '  label: 启用本地查梗',
-      '  description: 关闭后不再挂载查梗模块',
-      '  storage: worlds.humanlike-remake.lookup.enabled',
-      '  privacy: 不读取聊天以外的数据',
-      '  recover: 在面板里重新打开即可',
-      '',
-    ].join('\n')],
-    ['tests/cases.yaml', [
-      '- id: hit',
-      "  input: {text: '蓝灯是什么意思？'}",
-      '  expect: {found: true}',
-      '- id: quote',
-      "  input: {text: '他刚才这么问的', quote: '蓝灯是什么意思？'}",
-      '  expect: {mounts: []}',
-      '',
-    ].join('\n')],
-  ])
-}
+const run = (files: PackFile[]): ValidationResult =>
+  validatePack({ files }, { implementations: registry })
 
-const toFiles = (files: Map<string, string>): PackFile[] =>
-  [...files].map(([path, text]) => ({ path, text }))
+const base = (): PackFile[] => minimalPackFiles()
 
-const run = (files: Map<string, string>) =>
-  validatePack({ files: toFiles(files) }, { implementations: registry })
+const edit = (files: PackFile[], path: string, from: string, to: string): PackFile[] =>
+  files.map((file) => (file.path === path ? { ...file, text: file.text.replace(from, to) } : file))
 
-test('合法的最小包通过', () => {
-  const result = run(basePack())
-  assert.equal(result.ok, true, JSON.stringify(result.issues))
-  assert.equal(result.playbook?.id, 'idiom-local')
-  assert.equal(result.modules?.length, 1)
+const codes = (result: ValidationResult): string[] =>
+  result.ok ? [] : result.issues.map((issue) => issue.code)
+
+test('合法最小包通过', () => {
+  const result = run(base())
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
+  if (!result.ok) return
+  assert.equal(result.playbook.id, 'idiom-local')
+  assert.equal(result.modules.length, 1)
+  assert.deepEqual(result.modules[0]?.inject, ['turn_event'])
 })
 
 test('表驱动：每一类坏包都被拒绝', () => {
-  const cases: Array<{ name: string; code: string; mutate: (files: Map<string, string>) => void }> = [
+  const cases: Array<{ name: string; code: ErrorCode; mutate: (files: PackFile[]) => PackFile[] }> = [
     {
       name: '删权限字段',
-      code: 'E_PERMISSION_MISSING',
-      mutate: (files) => files.set(
-        'modules/lookup/module.yaml',
-        files.get('modules/lookup/module.yaml')!.replace('    permissions: [dictionary.read_current_session]\n', ''),
-      ),
+      code: ERROR_CODES.PERMISSION_MISSING,
+      mutate: (files) => edit(files, 'modules/lookup/module.yaml', '    permissions: [dictionary.read_current_session]\n', ''),
     },
     {
       name: '缺提示词文件',
-      code: 'E_REF_MISSING',
-      mutate: (files) => files.delete('modules/lookup/prompt.md'),
+      code: ERROR_CODES.REF_MISSING,
+      mutate: (files) => files.filter((file) => file.path !== 'modules/lookup/prompt.md'),
     },
     {
       name: '未知实现',
-      code: 'E_UNKNOWN_IMPL',
-      mutate: (files) => files.set(
-        'modules/lookup/module.yaml',
-        files.get('modules/lookup/module.yaml')!.replace('builtin.local_dictionary', 'builtin.ghost'),
-      ),
+      code: ERROR_CODES.UNKNOWN_IMPL,
+      mutate: (files) => edit(files, 'modules/lookup/module.yaml', 'builtin.local_dictionary', 'builtin.ghost'),
     },
     {
       name: '清单版本不兼容',
-      code: 'E_VERSION_SCHEMA',
-      mutate: (files) => files.set('playbook.yaml', files.get('playbook.yaml')!.replace('schemaVersion: 1', 'schemaVersion: 9')),
+      code: ERROR_CODES.VERSION_SCHEMA,
+      mutate: (files) => edit(files, 'playbook.yaml', 'schemaVersion: 1', 'schemaVersion: 9'),
     },
     {
       name: 'World API 不兼容',
-      code: 'E_VERSION_HOST',
-      mutate: (files) => files.set('playbook.yaml', files.get('playbook.yaml')!.replace('hostApi: 6', 'hostApi: 3')),
+      code: ERROR_CODES.VERSION_HOST,
+      mutate: (files) => edit(files, 'playbook.yaml', 'hostApi: 6', 'hostApi: 3'),
     },
     {
       name: '包外引用',
-      code: 'E_PATH_ESCAPE',
-      mutate: (files) => files.set('playbook.yaml', files.get('playbook.yaml')!.replace('modules/lookup/module.yaml', '../outside.yaml')),
+      code: ERROR_CODES.PATH_ESCAPE,
+      mutate: (files) => edit(files, 'playbook.yaml', 'modules/lookup/module.yaml', '../outside.yaml'),
     },
     {
       name: '可执行文件',
-      code: 'E_EXECUTABLE_FILE',
-      mutate: (files) => files.set('modules/lookup/run.sh', 'echo hi\n'),
+      code: ERROR_CODES.FILE_TYPE,
+      mutate: (files) => [...files, { path: 'modules/lookup/run.sh', text: 'echo hi\n' }],
     },
     {
       name: '重复模块 ID',
-      code: 'E_DUP_MODULE_ID',
+      code: ERROR_CODES.DUP_MODULE_ID,
       mutate: (files) => {
-        files.set('modules/other/module.yaml', files.get('modules/lookup/module.yaml')!)
-        files.set(
+        const module = files.find((file) => file.path === 'modules/lookup/module.yaml')!
+        return edit(
+          [...files, { path: 'modules/other/module.yaml', text: module.text }],
           'playbook.yaml',
-          files.get('playbook.yaml')!.replace(
-            'modules: [modules/lookup/module.yaml]',
-            'modules: [modules/lookup/module.yaml, modules/other/module.yaml]',
-          ),
+          'modules: [modules/lookup/module.yaml]',
+          'modules: [modules/lookup/module.yaml, modules/other/module.yaml]',
         )
       },
     },
     {
-      name: '面板键缺失',
-      code: 'E_PANEL_KEY',
-      mutate: (files) => files.set(
+      name: '重复工具 ID',
+      code: ERROR_CODES.DUP_TOOL_ID,
+      mutate: (files) => edit(
+        files,
         'modules/lookup/module.yaml',
-        files.get('modules/lookup/module.yaml')!.replace('enabledBy: lookup.enabled', 'enabledBy: lookup.missing'),
+        "    output: {found: boolean, meaning: 'string|null'}",
+        "    output: {found: boolean, meaning: 'string|null'}\n  - id: lookup_local\n    implementation: builtin.local_dictionary\n    permissions: [dictionary.read_current_session]",
       ),
+    },
+    {
+      name: '重复文件路径',
+      code: ERROR_CODES.DUP_FILE,
+      mutate: (files) => [...files, { path: 'modules/lookup/prompt.md', text: '另一份\n' }],
+    },
+    {
+      name: '面板键缺失',
+      code: ERROR_CODES.PANEL_KEY,
+      mutate: (files) => edit(files, 'modules/lookup/module.yaml', 'enabledBy: lookup.enabled', 'enabledBy: lookup.missing'),
     },
     {
       name: '重复测试 ID',
-      code: 'E_DUP_TEST_ID',
-      mutate: (files) => files.set('tests/cases.yaml', '- id: hit\n- id: hit\n'),
+      code: ERROR_CODES.DUP_TEST_ID,
+      mutate: (files) => edit(files, 'tests/cases.yaml', '- id: quote', '- id: hit'),
     },
     {
       name: 'YAML 解析失败',
-      code: 'E_YAML_PARSE',
-      mutate: (files) => files.set('playbook.yaml', 'id: [unclosed\n'),
+      code: ERROR_CODES.YAML_PARSE,
+      mutate: (files) => edit(files, 'playbook.yaml', 'id: idiom-local', 'id: [unclosed'),
     },
     {
       name: '未知触发词',
-      code: 'E_TRIGGER_UNKNOWN',
-      mutate: (files) => files.set(
-        'modules/lookup/module.yaml',
-        files.get('modules/lookup/module.yaml')!.replace('when: direct_request', 'when: invented_trigger'),
+      code: ERROR_CODES.TRIGGER_UNKNOWN,
+      mutate: (files) => edit(files, 'modules/lookup/module.yaml', 'when: direct_request', 'when: invented_trigger'),
+    },
+    {
+      name: '缺注入通道',
+      code: ERROR_CODES.INJECT_SHAPE,
+      mutate: (files) => edit(files, 'modules/lookup/module.yaml', 'inject: [turn_event]\n', ''),
+    },
+    {
+      name: '纯提示词模块只靠工具回执',
+      code: ERROR_CODES.INJECT_SHAPE,
+      mutate: (files) => files.map((file) => {
+        if (file.path !== 'modules/lookup/module.yaml') return file
+        const head = file.text.slice(0, file.text.indexOf('tools:'))
+        return { ...file, text: head.replace('inject: [turn_event]', 'inject: [tool_receipt]') + 'tools: []\n' }
+      }),
+    },
+    {
+      name: 'enum 默认值类型不匹配',
+      code: ERROR_CODES.PANEL_FIELD,
+      mutate: (files) => edit(
+        files,
+        'panel/fields.yaml',
+        '  type: boolean\n  default: true',
+        "  type: enum\n  default: 1\n  values: ['1']",
       ),
+    },
+    {
+      name: 'dependsOn 指向不存在的键',
+      code: ERROR_CODES.PANEL_FIELD,
+      mutate: (files) => edit(files, 'panel/fields.yaml', '  type: boolean', '  type: boolean\n  dependsOn: [missing.key]'),
     },
   ]
 
   for (const item of cases) {
-    const files = basePack()
-    item.mutate(files)
-    const result = run(files)
+    const result = run(item.mutate(base()))
     assert.equal(result.ok, false, `${item.name} 应该被拒绝`)
     assert.ok(
-      result.issues.some((issue) => issue.code === item.code),
-      `${item.name}: 期望 ${item.code}，实际 ${result.issues.map((issue) => issue.code).join(',')}`,
+      codes(result).includes(item.code),
+      `${item.name}: 期望 ${item.code}，实际 ${codes(result).join(',')}`,
     )
   }
 })
 
+test('unless 允许空数组', () => {
+  const result = run(edit(base(), 'modules/lookup/module.yaml', 'unless: [quoted_only]', 'unless: []'))
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
+})
+
+test('always 路径必须校验并返回归一化结果', () => {
+  const withAlways = edit(
+    base(),
+    'playbook.yaml',
+    'tests: tests/cases.yaml',
+    'tests: tests/cases.yaml\nalways: prompts/always.md',
+  )
+  const missing = run(withAlways)
+  assert.deepEqual(codes(missing), [ERROR_CODES.REF_MISSING])
+
+  const ok = run([...withAlways, { path: 'prompts/always.md', text: '导航。\n' }])
+  assert.equal(ok.ok, true, ok.ok ? '' : JSON.stringify(ok.issues))
+  if (ok.ok) assert.equal(ok.playbook.always, 'prompts/always.md')
+
+  const escaped = edit(withAlways, 'playbook.yaml', 'always: prompts/always.md', 'always: ../outside.md')
+  assert.ok(codes(run(escaped)).includes(ERROR_CODES.PATH_ESCAPE))
+})
+
+test('返回的 panel 与 tests 是归一化路径', () => {
+  const result = run([
+    ...edit(base(), 'playbook.yaml', 'panel: panel/fields.yaml', 'panel: ./panel/fields.yaml'),
+    { path: 'panel/fields.yaml', text: base().find((file) => file.path === 'panel/fields.yaml')!.text },
+  ].filter((file, index, all) => all.findIndex((item) => item.path === file.path) === index))
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
+  if (result.ok) {
+    assert.equal(result.playbook.panel, 'panel/fields.yaml')
+    assert.equal(result.playbook.tests, 'tests/cases.yaml')
+  }
+})
+
+test('版本拒绝文案同时写清包版本与两个契约版本', () => {
+  const result = run(edit(base(), 'playbook.yaml', 'schemaVersion: 1', 'schemaVersion: 9'))
+  assert.equal(result.ok, false)
+  if (result.ok) return
+  const message = result.issues.find((issue) => issue.code === ERROR_CODES.VERSION_SCHEMA)?.message ?? ''
+  assert.match(message, /0\.1\.0/)
+  assert.match(message, /清单格式 9/)
+  assert.match(message, /World API 6/)
+})
+
+test('文件大小与文件数上限', () => {
+  const big = run([...base(), { path: 'big.md', text: 'a'.repeat(512 * 1024 + 1) }])
+  assert.ok(codes(big).includes(ERROR_CODES.FILE_SIZE))
+
+  const many = run([
+    ...base(),
+    ...Array.from({ length: 260 }, (_, index) => ({ path: `bulk/${index}.md`, text: 'x\n' })),
+  ])
+  assert.ok(codes(many).includes(ERROR_CODES.FILE_COUNT))
+})
+
 test('src 不 import 任何 node: 内建（浏览器安全）', () => {
   const srcDir = fileURLToPath(new URL('../src/', import.meta.url))
+  const pattern = /(?:from\s*|import\s*\(\s*|import\s*|require\s*\(\s*)['"]node:/
   const offenders: string[] = []
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir)) {
       const full = join(dir, entry)
       if (statSync(full).isDirectory()) {
         walk(full)
-      } else if (full.endsWith('.ts') && /(?:from\s*|import\s*\(\s*)['"]node:/.test(readFileSync(full, 'utf8'))) {
+      } else if (full.endsWith('.ts') && pattern.test(readFileSync(full, 'utf8'))) {
         offenders.push(full)
       }
     }
   }
   walk(srcDir)
   assert.deepEqual(offenders, [])
+})
+
+test('包只暴露一个公共入口', () => {
+  const packageDir = fileURLToPath(new URL('..', import.meta.url))
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
+    exports?: Record<string, string>
+  }
+  assert.deepEqual(Object.keys(manifest.exports ?? {}), ['.'])
+  assert.equal(manifest.exports?.['.'], './src/index.ts')
 })

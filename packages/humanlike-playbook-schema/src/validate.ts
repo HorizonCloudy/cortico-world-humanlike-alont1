@@ -4,7 +4,9 @@
  */
 import { parse } from 'yaml'
 import {
-  EXECUTABLE_EXTENSIONS,
+  ALLOWED_FILE_EXTENSIONS,
+  ERROR_CODES,
+  INJECTION_CHANNELS,
   MAX_FILES,
   MAX_FILE_BYTES,
   PACK_ID_PATTERN,
@@ -16,7 +18,11 @@ import {
   SUPPORTED_HOST_APIS,
   TRIGGER_VOCABULARY,
 } from './constants.ts'
+import type { ErrorCode, InjectionChannel } from './constants.ts'
 import type {
+  HostApi,
+  ImplementationInfo,
+  JsonObject,
   ModuleManifest,
   PackSource,
   Playbook,
@@ -26,9 +32,35 @@ import type {
   ValidationResult,
 } from './types.ts'
 
-type AddIssue = (code: string, message: string, file?: string, field?: string) => void
+type AddIssue = (code: ErrorCode, message: string, file?: string, field?: string) => void
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
+interface Ctx {
+  issues: ValidationIssue[]
+  add: AddIssue
+}
+
+interface RootInfo {
+  playbook: Playbook
+  modulePaths: string[]
+  panelKeys: Set<string>
+}
+
+const createCtx = (): Ctx => {
+  const issues: ValidationIssue[] = []
+  return {
+    issues,
+    add: (code, message, file, field) => {
+      issues.push({
+        code,
+        message,
+        ...(file === undefined ? {} : { file }),
+        ...(field === undefined ? {} : { field }),
+      })
+    },
+  }
+}
+
+const isRecord = (value: unknown): value is JsonObject =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
 const isStringArray = (value: unknown): value is string[] =>
@@ -37,27 +69,47 @@ const isStringArray = (value: unknown): value is string[] =>
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === 'string' && value.trim().length > 0
 
-const byteLength = (text: string): number => new TextEncoder().encode(text).length
+/** UTF-8 字节数。手写而非 TextEncoder：共享包不需要 DOM lib，也不需要 Node。 */
+function utf8Length(text: string): number {
+  let bytes = 0
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0
+    bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4
+  }
+  return bytes
+}
 
 type PathResult =
   | { ok: true; path: string }
-  | { ok: false; code: string; message: string }
+  | { ok: false; code: ErrorCode; message: string }
 
-/** 安全相对路径：只用 /、不以 / 或盘符开头、不跳出包根。 */
+const WINDOWS_DEVICE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
+
+/** 安全相对路径：只用 /、不以 / 或盘符开头、不跳出包根、不留 Windows 会折叠的段。 */
 function normalizePath(raw: string): PathResult {
   if (raw.includes('\\')) {
-    return { ok: false, code: 'E_PATH_BACKSLASH', message: '路径只能用 / 作分隔符' }
+    return { ok: false, code: ERROR_CODES.PATH_BACKSLASH, message: '路径只能用 / 作分隔符' }
   }
   if (raw.startsWith('/') || /^[A-Za-z]:/.test(raw)) {
-    return { ok: false, code: 'E_PATH_ABSOLUTE', message: '路径必须相对包根' }
+    return { ok: false, code: ERROR_CODES.PATH_ABSOLUTE, message: '路径必须相对包根' }
   }
   const parts = raw.split('/')
   if (parts.some((part) => part === '..')) {
-    return { ok: false, code: 'E_PATH_ESCAPE', message: '路径不能跳出包根' }
+    return { ok: false, code: ERROR_CODES.PATH_ESCAPE, message: '路径不能跳出包根' }
+  }
+  for (const part of parts) {
+    if (part === '' || part === '.') continue
+    if (/[\u0000-\u001f]/.test(part) || /[. ]$/.test(part)) {
+      return { ok: false, code: ERROR_CODES.PATH_UNSAFE, message: `路径段不安全：${part}` }
+    }
+    const head = part.split('.')[0] ?? ''
+    if (WINDOWS_DEVICE.test(head)) {
+      return { ok: false, code: ERROR_CODES.PATH_UNSAFE, message: `路径段用了 Windows 设备名：${part}` }
+    }
   }
   const clean = parts.filter((part) => part !== '' && part !== '.').join('/')
   if (!clean) {
-    return { ok: false, code: 'E_PATH_EMPTY', message: '路径不能为空' }
+    return { ok: false, code: ERROR_CODES.PATH_EMPTY, message: '路径不能为空' }
   }
   return { ok: true, path: clean }
 }
@@ -69,359 +121,354 @@ function extensionOf(path: string): string {
 }
 
 /** hostApi 接受 6、'6'、'>=6' 或 '>=6 <7'。 */
-function hostApiSupported(value: unknown, supported: readonly number[]): boolean {
-  if (typeof value === 'number') return supported.includes(value)
+function hostApiSupported(value: unknown): boolean {
+  if (typeof value === 'number') return SUPPORTED_HOST_APIS.includes(value)
   if (typeof value !== 'string') return false
   const text = value.trim()
-  if (/^\d+$/.test(text)) return supported.includes(Number(text))
+  if (/^\d+$/.test(text)) return SUPPORTED_HOST_APIS.includes(Number(text))
   const range = /^>=\s*(\d+)(?:\s*<\s*(\d+))?$/.exec(text)
   if (!range) return false
   const min = Number(range[1] ?? '')
-  const maxText = range[2]
-  const max = maxText === undefined ? Number.POSITIVE_INFINITY : Number(maxText)
-  return supported.some((api) => api >= min && api < max)
+  const max = range[2] === undefined ? Number.POSITIVE_INFINITY : Number(range[2])
+  return SUPPORTED_HOST_APIS.some((api) => api >= min && api < max)
 }
 
-function normalizeTrigger(value: unknown): string[] | undefined {
-  if (typeof value === 'string') return [value]
-  if (isStringArray(value) && value.length > 0) return value
-  return undefined
-}
-
-function validatePanelField(field: unknown, file: string, key: string, add: AddIssue): void {
-  if (!isRecord(field)) {
-    add('E_PANEL_FIELD', '字段声明必须是对象', file, key)
-    return
+/** 文件集合：路径归一化、去重、大小上限、扩展名允许清单。 */
+function collectFiles(source: PackSource, ctx: Ctx): Map<string, string> {
+  const files = new Map<string, string>()
+  for (const file of source.files) {
+    const normalized = normalizePath(file.path)
+    if (!normalized.ok) {
+      ctx.add(normalized.code, normalized.message, file.path)
+      continue
+    }
+    if (files.has(normalized.path)) {
+      ctx.add(ERROR_CODES.DUP_FILE, '同一路径出现了两次', normalized.path)
+      continue
+    }
+    if (utf8Length(file.text) > MAX_FILE_BYTES) {
+      ctx.add(ERROR_CODES.FILE_SIZE, `文件超过 ${MAX_FILE_BYTES} 字节`, normalized.path)
+      continue
+    }
+    const ext = extensionOf(normalized.path)
+    if (!ALLOWED_FILE_EXTENSIONS.includes(ext)) {
+      ctx.add(
+        ERROR_CODES.FILE_TYPE,
+        `只允许数据类文件（${ALLOWED_FILE_EXTENSIONS.join('、')}），现在是 ${ext || '无扩展名'}`,
+        normalized.path,
+      )
+    }
+    files.set(normalized.path, file.text)
   }
+  if (files.size > MAX_FILES) {
+    ctx.add(ERROR_CODES.FILE_COUNT, `文件数 ${files.size} 超过上限 ${MAX_FILES}`)
+  }
+  return files
+}
+
+function readYaml(files: Map<string, string>, path: string, ctx: Ctx): unknown {
+  const text = files.get(path)
+  if (text === undefined) return undefined
+  try {
+    return parse(text)
+  } catch (error) {
+    ctx.add(ERROR_CODES.YAML_PARSE, error instanceof Error ? error.message : String(error), path)
+    return undefined
+  }
+}
+
+/** 归一化并确认引用存在；失败时按给定的形状错误码报告。 */
+function resolveRef(
+  raw: unknown,
+  files: Map<string, string>,
+  ctx: Ctx,
+  owner: string,
+  field: string,
+  invalidCode: ErrorCode,
+): string | undefined {
+  if (typeof raw !== 'string') {
+    ctx.add(invalidCode, `${field} 必须是路径字符串`, owner, field)
+    return undefined
+  }
+  const normalized = normalizePath(raw)
+  if (!normalized.ok) {
+    ctx.add(normalized.code, normalized.message, owner, field)
+    return undefined
+  }
+  if (!files.has(normalized.path)) {
+    ctx.add(ERROR_CODES.REF_MISSING, `引用的文件不存在：${normalized.path}`, owner, field)
+    return undefined
+  }
+  return normalized.path
+}
+
+function validateTriggerList(
+  value: unknown,
+  field: 'when' | 'unless',
+  required: boolean,
+  file: string,
+  ctx: Ctx,
+): string[] | undefined {
+  if (value === undefined) {
+    if (required) ctx.add(ERROR_CODES.TRIGGER_SHAPE, `${field} 必须声明（触发词或数组）`, file, field)
+    return required ? undefined : []
+  }
+  const list = typeof value === 'string' ? [value] : isStringArray(value) ? value : undefined
+  if (list === undefined) {
+    ctx.add(ERROR_CODES.TRIGGER_SHAPE, `${field} 必须是触发词或触发词数组`, file, field)
+    return undefined
+  }
+  if (required && list.length === 0) {
+    ctx.add(ERROR_CODES.TRIGGER_SHAPE, `${field} 不能为空数组`, file, field)
+  }
+  for (const token of list) {
+    if (!TRIGGER_VOCABULARY.includes(token)) {
+      ctx.add(ERROR_CODES.TRIGGER_UNKNOWN, `未知触发词：${token}`, file, field)
+    }
+  }
+  return list
+}
+
+function validateInject(value: unknown, file: string, ctx: Ctx): InjectionChannel[] {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    !value.every(
+      (item) => typeof item === 'string' && (INJECTION_CHANNELS as readonly string[]).includes(item),
+    )
+  ) {
+    ctx.add(
+      ERROR_CODES.INJECT_SHAPE,
+      `inject 必须是非空数组，取值 ${INJECTION_CHANNELS.join('、')}`,
+      file,
+      'inject',
+    )
+    return []
+  }
+  return [...new Set(value as InjectionChannel[])]
+}
+
+function validatePanelField(field: JsonObject, file: string, key: string, ctx: Ctx): void {
   const type = field.type
   if (typeof type !== 'string' || !(PANEL_FIELD_TYPES as readonly string[]).includes(type)) {
-    add('E_PANEL_FIELD', `type 必须是 ${PANEL_FIELD_TYPES.join('、')}`, file, key)
+    ctx.add(ERROR_CODES.PANEL_FIELD, `type 必须是 ${PANEL_FIELD_TYPES.join('、')}`, file, key)
   }
   for (const required of ['label', 'description', 'storage', 'privacy', 'recover']) {
     if (!isNonEmptyString(field[required])) {
-      add('E_PANEL_FIELD', `必须写 ${required}`, file, key)
+      ctx.add(ERROR_CODES.PANEL_FIELD, `必须写 ${required}`, file, key)
     }
   }
   if (!('default' in field)) {
-    add('E_PANEL_FIELD', '必须写 default', file, key)
+    ctx.add(ERROR_CODES.PANEL_FIELD, '必须写 default', file, key)
+    return
   }
   if (type === 'boolean' && typeof field.default !== 'boolean') {
-    add('E_PANEL_FIELD', 'boolean 的 default 必须是布尔值', file, key)
+    ctx.add(ERROR_CODES.PANEL_FIELD, 'boolean 的 default 必须是布尔值', file, key)
+  }
+  if (type === 'string' && typeof field.default !== 'string') {
+    ctx.add(ERROR_CODES.PANEL_FIELD, 'string 的 default 必须是字符串', file, key)
   }
   if (type === 'number') {
-    if (typeof field.default !== 'number') add('E_PANEL_FIELD', 'number 的 default 必须是数字', file, key)
-    if (field.min !== undefined && typeof field.min !== 'number') add('E_PANEL_FIELD', 'min 必须是数字', file, key)
-    if (field.max !== undefined && typeof field.max !== 'number') add('E_PANEL_FIELD', 'max 必须是数字', file, key)
+    if (typeof field.default !== 'number') ctx.add(ERROR_CODES.PANEL_FIELD, 'number 的 default 必须是数字', file, key)
+    if (field.min !== undefined && typeof field.min !== 'number') ctx.add(ERROR_CODES.PANEL_FIELD, 'min 必须是数字', file, key)
+    if (field.max !== undefined && typeof field.max !== 'number') ctx.add(ERROR_CODES.PANEL_FIELD, 'max 必须是数字', file, key)
     if (typeof field.min === 'number' && typeof field.max === 'number' && field.min > field.max) {
-      add('E_PANEL_FIELD', 'min 不能大于 max', file, key)
+      ctx.add(ERROR_CODES.PANEL_FIELD, 'min 不能大于 max', file, key)
     }
   }
   if (type === 'enum') {
     const values = field.values
     if (!isStringArray(values) || values.length === 0) {
-      add('E_PANEL_FIELD', 'enum 必须有非空 values', file, key)
-    } else if (!values.includes(String(field.default))) {
-      add('E_PANEL_FIELD', 'enum 的 default 必须在 values 里', file, key)
+      ctx.add(ERROR_CODES.PANEL_FIELD, 'enum 必须有非空字符串 values', file, key)
+    } else if (typeof field.default !== 'string' || !values.includes(field.default)) {
+      ctx.add(ERROR_CODES.PANEL_FIELD, 'enum 的 default 必须是 values 里的字符串', file, key)
     }
   }
   if (field.dependsOn !== undefined && !isStringArray(field.dependsOn)) {
-    add('E_PANEL_FIELD', 'dependsOn 必须是字符串数组', file, key)
+    ctx.add(ERROR_CODES.PANEL_FIELD, 'dependsOn 必须是字符串数组', file, key)
   }
 }
 
-export function validatePack(source: PackSource, options: ValidateOptions = {}): ValidationResult {
-  const issues: ValidationIssue[] = []
-  const add: AddIssue = (code, message, file, field) => {
-    issues.push({
-      severity: 'error',
-      code,
-      message,
-      ...(file === undefined ? {} : { file }),
-      ...(field === undefined ? {} : { field }),
+function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): Set<string> {
+  const keys = new Set<string>()
+  const panel = readYaml(files, path, ctx)
+  if (!isRecord(panel)) {
+    ctx.add(ERROR_CODES.PANEL_SHAPE, '面板必须是「键 → 字段声明」的对象', path)
+    return keys
+  }
+  const fields: Array<[string, JsonObject]> = []
+  for (const [key, field] of Object.entries(panel)) {
+    if (!PANEL_KEY_PATTERN.test(key)) {
+      ctx.add(ERROR_CODES.PANEL_FIELD, `面板键不合法：${key}`, path, key)
+      continue
+    }
+    keys.add(key)
+    if (!isRecord(field)) {
+      ctx.add(ERROR_CODES.PANEL_FIELD, '字段声明必须是对象', path, key)
+      continue
+    }
+    validatePanelField(field, path, key, ctx)
+    fields.push([key, field])
+  }
+  for (const [key, field] of fields) {
+    if (!Array.isArray(field.dependsOn)) continue
+    for (const dep of field.dependsOn) {
+      if (typeof dep === 'string' && !keys.has(dep)) {
+        ctx.add(ERROR_CODES.PANEL_FIELD, `dependsOn 指向的面板键不存在：${dep}`, path, key)
+      }
+    }
+  }
+  return keys
+}
+
+function validateTestCases(files: Map<string, string>, path: string, ctx: Ctx): void {
+  const cases = readYaml(files, path, ctx)
+  if (!Array.isArray(cases)) {
+    ctx.add(ERROR_CODES.TESTS_SHAPE, '测试用例必须是数组', path)
+    return
+  }
+  const ids = new Set<string>()
+  cases.forEach((item, index) => {
+    if (!isRecord(item) || !isNonEmptyString(item.id)) {
+      ctx.add(ERROR_CODES.TESTS_SHAPE, '每个用例必须有非空 id', path, `[${index}].id`)
+      return
+    }
+    if (ids.has(item.id)) {
+      ctx.add(ERROR_CODES.DUP_TEST_ID, `用例 id 重复：${item.id}`, path, `[${index}].id`)
+      return
+    }
+    ids.add(item.id)
+  })
+}
+
+function validateTools(
+  value: unknown,
+  file: string,
+  toolIds: Set<string>,
+  implementations: ReadonlyMap<string, ImplementationInfo>,
+  ctx: Ctx,
+): ToolBinding[] {
+  const tools: ToolBinding[] = []
+  const list = value === undefined ? [] : value
+  if (!Array.isArray(list)) {
+    ctx.add(ERROR_CODES.TOOL_SHAPE, 'tools 必须是数组（没有工具就写 []）', file, 'tools')
+    return tools
+  }
+  for (const raw of list) {
+    if (!isRecord(raw)) {
+      ctx.add(ERROR_CODES.TOOL_SHAPE, '工具绑定必须是对象', file, 'tools')
+      continue
+    }
+    let id = ''
+    if (!isNonEmptyString(raw.id)) {
+      ctx.add(ERROR_CODES.TOOL_SHAPE, '工具 id 必须是非空字符串', file, 'tools')
+    } else if (toolIds.has(raw.id)) {
+      ctx.add(ERROR_CODES.DUP_TOOL_ID, `工具 id 重复：${raw.id}`, file, 'tools')
+    } else {
+      toolIds.add(raw.id)
+      id = raw.id
+    }
+
+    let implementation = ''
+    if (!isNonEmptyString(raw.implementation)) {
+      ctx.add(ERROR_CODES.TOOL_SHAPE, 'implementation 必须是非空字符串', file, 'tools')
+    } else {
+      implementation = raw.implementation
+      if (!implementations.has(implementation)) {
+        ctx.add(ERROR_CODES.UNKNOWN_IMPL, `未登记的预审实现：${implementation}`, file, 'tools')
+      }
+    }
+
+    let permissions: string[] = []
+    if (!isStringArray(raw.permissions)) {
+      ctx.add(ERROR_CODES.PERMISSION_MISSING, '必须声明 permissions 字符串数组', file, 'tools')
+    } else {
+      permissions = raw.permissions
+      const required = implementations.get(implementation)?.permissions
+      if (required !== undefined) {
+        const missing = required.filter((permission) => !permissions.includes(permission))
+        if (missing.length > 0) {
+          ctx.add(ERROR_CODES.PERMISSION_MISSING, `缺少实现要求的权限：${missing.join('、')}`, file, 'tools')
+        }
+      }
+    }
+
+    for (const key of ['input', 'output'] as const) {
+      if (raw[key] !== undefined && !isRecord(raw[key])) {
+        ctx.add(ERROR_CODES.TOOL_SHAPE, `${key} 必须是对象`, file, 'tools')
+      }
+    }
+
+    tools.push({
+      id,
+      implementation,
+      permissions,
+      ...(isRecord(raw.input) ? { input: raw.input } : {}),
+      ...(isRecord(raw.output) ? { output: raw.output } : {}),
     })
   }
+  return tools
+}
 
-  const maxFiles = options.maxFiles ?? MAX_FILES
-  const maxBytes = options.maxFileBytes ?? MAX_FILE_BYTES
-  const vocabulary = options.triggerVocabulary ?? TRIGGER_VOCABULARY
-  const supportedSchema = options.supportedSchemaVersion ?? SCHEMA_VERSION
-  const supportedApis = options.supportedHostApis ?? SUPPORTED_HOST_APIS
-  const registry = options.implementations
-
-  // 1. 文件集合：路径、重复、大小、可执行扩展名。
-  const files = new Map<string, string>()
-  for (const file of source.files) {
-    const normalized = normalizePath(file.path)
-    if (!normalized.ok) {
-      add(normalized.code, normalized.message, file.path)
-      continue
-    }
-    if (files.has(normalized.path)) {
-      add('E_DUP_FILE', '同一路径出现了两次', normalized.path)
-      continue
-    }
-    if (byteLength(file.text) > maxBytes) {
-      add('E_FILE_SIZE', `文件超过 ${maxBytes} 字节`, normalized.path)
-      continue
-    }
-    const ext = extensionOf(normalized.path)
-    if (EXECUTABLE_EXTENSIONS.includes(ext)) {
-      add('E_EXECUTABLE_FILE', `包内不允许可执行文件（${ext}）`, normalized.path)
-    }
-    files.set(normalized.path, file.text)
-  }
-  if (files.size > maxFiles) {
-    add('E_FILE_COUNT', `文件数 ${files.size} 超过上限 ${maxFiles}`)
-  }
-
-  const parseDoc = (path: string): unknown => {
-    const text = files.get(path)
-    if (text === undefined) return undefined
-    try {
-      return parse(text)
-    } catch (error) {
-      add('E_YAML_PARSE', error instanceof Error ? error.message : String(error), path)
-      return undefined
-    }
-  }
-
-  // 2. 根清单。
-  if (!files.has(ROOT_FILE)) {
-    add('E_ROOT_MISSING', `包根必须有 ${ROOT_FILE}`, ROOT_FILE)
-    return { ok: false, issues }
-  }
-  const root = parseDoc(ROOT_FILE)
-  if (!isRecord(root)) {
-    add('E_ROOT_SHAPE', `${ROOT_FILE} 必须是对象`, ROOT_FILE)
-    return { ok: false, issues }
-  }
-
-  if (typeof root.id !== 'string' || !PACK_ID_PATTERN.test(root.id)) {
-    add('E_ID_PATTERN', 'id 必须是 1–64 位小写字母、数字、点、下划线或连字符，且以字母或数字开头', ROOT_FILE, 'id')
-  }
-  if (typeof root.version !== 'string' || !SEMVER_PATTERN.test(root.version)) {
-    add('E_VERSION_PACK', 'version 必须是 semver（如 0.1.0）', ROOT_FILE, 'version')
-  }
-  if (typeof root.schemaVersion !== 'number' || !Number.isInteger(root.schemaVersion) || root.schemaVersion < 1) {
-    add('E_ROOT_FIELD', 'schemaVersion 必须是正整数', ROOT_FILE, 'schemaVersion')
-  } else if (root.schemaVersion !== supportedSchema) {
-    add(
-      'E_VERSION_SCHEMA',
-      `清单格式版本 ${root.schemaVersion} 与当前支持的 ${supportedSchema} 不一致：请升级壳，或在工坊里降级后重新导出`,
-      ROOT_FILE,
-      'schemaVersion',
-    )
-  }
-  if (!hostApiSupported(root.hostApi, supportedApis)) {
-    add(
-      'E_VERSION_HOST',
-      `hostApi ${JSON.stringify(root.hostApi)} 不包含当前支持的世界 API ${supportedApis.join('、')}：请升级壳或改包`,
-      ROOT_FILE,
-      'hostApi',
-    )
-  }
-
-  const modulePaths: string[] = []
-  if (!isStringArray(root.modules) || root.modules.length === 0) {
-    add('E_ROOT_FIELD', 'modules 必须是非空的路径数组', ROOT_FILE, 'modules')
-  } else {
-    for (const ref of root.modules) {
-      const normalized = normalizePath(ref)
-      if (!normalized.ok) {
-        add(normalized.code, normalized.message, ROOT_FILE, 'modules')
-      } else if (!files.has(normalized.path)) {
-        add('E_REF_MISSING', `引用的文件不存在：${normalized.path}`, ROOT_FILE, 'modules')
-      } else {
-        modulePaths.push(normalized.path)
-      }
-    }
-  }
-
-  // 3. 面板。
-  const panelKeys = new Set<string>()
-  if (root.panel !== undefined) {
-    if (typeof root.panel !== 'string') {
-      add('E_ROOT_FIELD', 'panel 必须是路径字符串', ROOT_FILE, 'panel')
-    } else {
-      const normalized = normalizePath(root.panel)
-      if (!normalized.ok) {
-        add(normalized.code, normalized.message, ROOT_FILE, 'panel')
-      } else if (!files.has(normalized.path)) {
-        add('E_REF_MISSING', `引用的文件不存在：${normalized.path}`, ROOT_FILE, 'panel')
-      } else {
-        const panel = parseDoc(normalized.path)
-        if (!isRecord(panel)) {
-          add('E_PANEL_SHAPE', '面板必须是「键 → 字段声明」的对象', normalized.path)
-        } else {
-          for (const [key, field] of Object.entries(panel)) {
-            if (!PANEL_KEY_PATTERN.test(key)) {
-              add('E_PANEL_FIELD', `面板键不合法：${key}`, normalized.path, key)
-            }
-            panelKeys.add(key)
-            validatePanelField(field, normalized.path, key, add)
-          }
-        }
-      }
-    }
-  }
-
-  // 4. 测试用例文件：只检查形状与唯一 ID。
-  if (root.tests !== undefined) {
-    if (typeof root.tests !== 'string') {
-      add('E_ROOT_FIELD', 'tests 必须是路径字符串', ROOT_FILE, 'tests')
-    } else {
-      const normalized = normalizePath(root.tests)
-      if (!normalized.ok) {
-        add(normalized.code, normalized.message, ROOT_FILE, 'tests')
-      } else if (!files.has(normalized.path)) {
-        add('E_REF_MISSING', `引用的文件不存在：${normalized.path}`, ROOT_FILE, 'tests')
-      } else {
-        const cases = parseDoc(normalized.path)
-        if (!Array.isArray(cases)) {
-          add('E_TESTS_SHAPE', '测试用例必须是数组', normalized.path)
-        } else {
-          const ids = new Set<string>()
-          cases.forEach((item, index) => {
-            if (!isRecord(item) || !isNonEmptyString(item.id)) {
-              add('E_TESTS_SHAPE', '每个用例必须有非空 id', normalized.path, `[${index}].id`)
-            } else if (ids.has(item.id)) {
-              add('E_DUP_TEST_ID', `用例 id 重复：${item.id}`, normalized.path, `[${index}].id`)
-            } else {
-              ids.add(item.id)
-            }
-          })
-        }
-      }
-    }
-  }
-
-  // 5. 模块。
+function validateModules(
+  files: Map<string, string>,
+  paths: readonly string[],
+  panelKeys: ReadonlySet<string>,
+  implementations: ReadonlyMap<string, ImplementationInfo>,
+  ctx: Ctx,
+): ModuleManifest[] {
   const modules: ModuleManifest[] = []
   const moduleIds = new Set<string>()
   const toolIds = new Set<string>()
-  for (const path of modulePaths) {
-    const doc = parseDoc(path)
+  for (const path of paths) {
+    const doc = readYaml(files, path, ctx)
     if (!isRecord(doc)) {
-      add('E_MODULE_SHAPE', '模块声明必须是对象', path)
+      ctx.add(ERROR_CODES.MODULE_SHAPE, '模块声明必须是对象', path)
       continue
     }
 
     let moduleId = ''
     if (typeof doc.id !== 'string' || !PACK_ID_PATTERN.test(doc.id)) {
-      add('E_ID_PATTERN', '模块 id 不合法', path, 'id')
+      ctx.add(ERROR_CODES.ID_PATTERN, '模块 id 不合法', path, 'id')
     } else if (moduleIds.has(doc.id)) {
-      add('E_DUP_MODULE_ID', `模块 id 重复：${doc.id}`, path, 'id')
+      ctx.add(ERROR_CODES.DUP_MODULE_ID, `模块 id 重复：${doc.id}`, path, 'id')
     } else {
       moduleIds.add(doc.id)
       moduleId = doc.id
     }
 
-    const when = normalizeTrigger(doc.when)
-    if (when === undefined) {
-      add('E_TRIGGER_UNKNOWN', 'when 必须是触发词或触发词数组', path, 'when')
-    } else {
-      for (const token of when) {
-        if (!vocabulary.includes(token)) add('E_TRIGGER_UNKNOWN', `未知触发词：${token}`, path, 'when')
-      }
-    }
-
-    const unless = doc.unless === undefined ? [] : normalizeTrigger(doc.unless)
-    if (unless === undefined) {
-      add('E_TRIGGER_UNKNOWN', 'unless 必须是触发词或触发词数组', path, 'unless')
-    } else {
-      for (const token of unless) {
-        if (!vocabulary.includes(token)) add('E_TRIGGER_UNKNOWN', `未知触发词：${token}`, path, 'unless')
-      }
-    }
+    const when = validateTriggerList(doc.when, 'when', true, path, ctx) ?? []
+    const unless = validateTriggerList(doc.unless, 'unless', false, path, ctx) ?? []
+    const inject = validateInject(doc.inject, path, ctx)
 
     if (doc.priority !== undefined && !Number.isInteger(doc.priority)) {
-      add('E_MODULE_FIELD', 'priority 必须是整数', path, 'priority')
+      ctx.add(ERROR_CODES.MODULE_FIELD, 'priority 必须是整数', path, 'priority')
     }
     if (doc.conflictGroup !== undefined && !isNonEmptyString(doc.conflictGroup)) {
-      add('E_MODULE_FIELD', 'conflictGroup 必须是非空字符串', path, 'conflictGroup')
+      ctx.add(ERROR_CODES.MODULE_FIELD, 'conflictGroup 必须是非空字符串', path, 'conflictGroup')
     }
 
-    let prompt = ''
-    if (typeof doc.prompt !== 'string') {
-      add('E_MODULE_FIELD', 'prompt 必须是路径', path, 'prompt')
-    } else {
-      const normalized = normalizePath(doc.prompt)
-      if (!normalized.ok) {
-        add(normalized.code, normalized.message, path, 'prompt')
-      } else if (!files.has(normalized.path)) {
-        add('E_REF_MISSING', `提示词文件不存在：${normalized.path}`, path, 'prompt')
-      } else {
-        prompt = normalized.path
-      }
-    }
+    const prompt = resolveRef(doc.prompt, files, ctx, path, 'prompt', ERROR_CODES.MODULE_FIELD) ?? ''
 
     let enabledBy: string | undefined
     if (doc.enabledBy !== undefined) {
       if (typeof doc.enabledBy !== 'string' || !panelKeys.has(doc.enabledBy)) {
-        add('E_PANEL_KEY', `enabledBy 指向的面板键不存在：${String(doc.enabledBy)}`, path, 'enabledBy')
+        ctx.add(ERROR_CODES.PANEL_KEY, `enabledBy 指向的面板键不存在：${String(doc.enabledBy)}`, path, 'enabledBy')
       } else {
         enabledBy = doc.enabledBy
       }
     }
 
-    const tools: ToolBinding[] = []
-    const toolsRaw = doc.tools === undefined ? [] : doc.tools
-    if (!Array.isArray(toolsRaw)) {
-      add('E_TOOL_SHAPE', 'tools 必须是数组（没有工具就写 []）', path, 'tools')
-    } else {
-      for (const raw of toolsRaw) {
-        if (!isRecord(raw)) {
-          add('E_TOOL_SHAPE', '工具绑定必须是对象', path, 'tools')
-          continue
-        }
-        let toolId = ''
-        if (!isNonEmptyString(raw.id)) {
-          add('E_TOOL_SHAPE', '工具 id 必须是非空字符串', path, 'tools')
-        } else if (toolIds.has(raw.id)) {
-          add('E_DUP_TOOL_ID', `工具 id 重复：${raw.id}`, path, 'tools')
-        } else {
-          toolIds.add(raw.id)
-          toolId = raw.id
-        }
-
-        let implementation = ''
-        if (!isNonEmptyString(raw.implementation)) {
-          add('E_TOOL_SHAPE', 'implementation 必须是非空字符串', path, 'tools')
-        } else {
-          implementation = raw.implementation
-          if (registry !== undefined && !registry.has(implementation)) {
-            add('E_UNKNOWN_IMPL', `未登记的预审实现：${implementation}`, path, 'tools')
-          }
-        }
-
-        let permissions: string[] = []
-        if (!isStringArray(raw.permissions)) {
-          add('E_PERMISSION_MISSING', '必须声明 permissions 字符串数组', path, 'tools')
-        } else {
-          permissions = raw.permissions
-          const required = registry?.get(implementation)?.permissions
-          if (required !== undefined) {
-            const missing = required.filter((permission) => !permissions.includes(permission))
-            if (missing.length > 0) {
-              add('E_PERMISSION_MISSING', `缺少实现要求的权限：${missing.join('、')}`, path, 'tools')
-            }
-          }
-        }
-
-        for (const key of ['input', 'output'] as const) {
-          if (raw[key] !== undefined && !isRecord(raw[key])) {
-            add('E_TOOL_SHAPE', `${key} 必须是对象`, path, 'tools')
-          }
-        }
-
-        tools.push({ id: toolId, implementation, permissions })
-      }
+    const tools = validateTools(doc.tools, path, toolIds, implementations, ctx)
+    if (tools.length === 0 && inject.length > 0 && inject.every((channel) => channel === 'tool_receipt')) {
+      ctx.add(ERROR_CODES.INJECT_SHAPE, '没有绑定工具，不能只靠工具回执注入', path, 'inject')
     }
 
     modules.push({
       id: moduleId,
-      when: when ?? [],
-      unless: unless ?? [],
+      when,
+      unless,
+      inject,
       ...(typeof doc.priority === 'number' ? { priority: doc.priority } : {}),
       ...(typeof doc.conflictGroup === 'string' ? { conflictGroup: doc.conflictGroup } : {}),
       prompt,
@@ -429,20 +476,104 @@ export function validatePack(source: PackSource, options: ValidateOptions = {}):
       tools,
     })
   }
+  return modules
+}
 
-  if (issues.length > 0) {
-    return { ok: false, issues }
+function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefined {
+  if (!files.has(ROOT_FILE)) {
+    ctx.add(ERROR_CODES.ROOT_MISSING, `包根必须有 ${ROOT_FILE}`, ROOT_FILE)
+    return undefined
+  }
+  const root = readYaml(files, ROOT_FILE, ctx)
+  if (!isRecord(root)) {
+    ctx.add(ERROR_CODES.ROOT_SHAPE, `${ROOT_FILE} 必须是对象`, ROOT_FILE)
+    return undefined
+  }
+
+  if (typeof root.id !== 'string' || !PACK_ID_PATTERN.test(root.id)) {
+    ctx.add(ERROR_CODES.ID_PATTERN, 'id 必须是 1–64 位小写字母、数字、点、下划线或连字符，且以字母或数字开头', ROOT_FILE, 'id')
+  }
+
+  const version = typeof root.version === 'string' ? root.version : ''
+  if (!SEMVER_PATTERN.test(version)) {
+    ctx.add(ERROR_CODES.VERSION_PACK, 'version 必须是 semver（如 0.1.0）', ROOT_FILE, 'version')
+  }
+  const versionLabel = version || '未知版本'
+
+  const schemaVersion = root.schemaVersion
+  if (typeof schemaVersion !== 'number' || !Number.isInteger(schemaVersion) || schemaVersion < 1) {
+    ctx.add(ERROR_CODES.ROOT_FIELD, 'schemaVersion 必须是正整数', ROOT_FILE, 'schemaVersion')
+  } else if (schemaVersion !== SCHEMA_VERSION) {
+    ctx.add(
+      ERROR_CODES.VERSION_SCHEMA,
+      `包 ${versionLabel} 按清单格式 ${schemaVersion} 写的，当前人味支持 ${SCHEMA_VERSION}（World API ${SUPPORTED_HOST_APIS.join('/')}）。先升级人味，或在工坊里把清单格式降到 ${SCHEMA_VERSION} 再导出。`,
+      ROOT_FILE,
+      'schemaVersion',
+    )
+  }
+
+  if (!hostApiSupported(root.hostApi)) {
+    ctx.add(
+      ERROR_CODES.VERSION_HOST,
+      `包 ${versionLabel} 要求 World API ${JSON.stringify(root.hostApi)}，当前支持 ${SUPPORTED_HOST_APIS.join('、')}（清单格式 ${SCHEMA_VERSION}）。请升级人味或改包。`,
+      ROOT_FILE,
+      'hostApi',
+    )
+  }
+
+  const modulePaths: string[] = []
+  if (!isStringArray(root.modules) || root.modules.length === 0) {
+    ctx.add(ERROR_CODES.ROOT_FIELD, 'modules 必须是非空的路径数组', ROOT_FILE, 'modules')
+  } else {
+    for (const ref of root.modules) {
+      const path = resolveRef(ref, files, ctx, ROOT_FILE, 'modules', ERROR_CODES.ROOT_FIELD)
+      if (path !== undefined && !modulePaths.includes(path)) modulePaths.push(path)
+    }
+  }
+
+  const panelKeys = new Set<string>()
+  let panelPath: string | undefined
+  if (root.panel !== undefined) {
+    panelPath = resolveRef(root.panel, files, ctx, ROOT_FILE, 'panel', ERROR_CODES.ROOT_FIELD)
+    if (panelPath !== undefined) {
+      for (const key of validatePanel(files, panelPath, ctx)) panelKeys.add(key)
+    }
+  }
+
+  let testsPath: string | undefined
+  if (root.tests !== undefined) {
+    testsPath = resolveRef(root.tests, files, ctx, ROOT_FILE, 'tests', ERROR_CODES.ROOT_FIELD)
+    if (testsPath !== undefined) validateTestCases(files, testsPath, ctx)
+  }
+
+  let alwaysPath: string | undefined
+  if (root.always !== undefined) {
+    alwaysPath = resolveRef(root.always, files, ctx, ROOT_FILE, 'always', ERROR_CODES.ROOT_FIELD)
   }
 
   const playbook: Playbook = {
-    id: root.id as string,
-    version: root.version as string,
-    schemaVersion: root.schemaVersion as number,
-    hostApi: root.hostApi as number | string,
+    id: typeof root.id === 'string' ? root.id : '',
+    version: versionLabel,
+    schemaVersion: typeof schemaVersion === 'number' ? schemaVersion : 0,
+    hostApi: root.hostApi as HostApi,
     modules: modulePaths,
-    ...(typeof root.panel === 'string' ? { panel: root.panel } : {}),
-    ...(typeof root.tests === 'string' ? { tests: root.tests } : {}),
-    ...(typeof root.always === 'string' ? { always: root.always } : {}),
+    ...(panelPath === undefined ? {} : { panel: panelPath }),
+    ...(testsPath === undefined ? {} : { tests: testsPath }),
+    ...(alwaysPath === undefined ? {} : { always: alwaysPath }),
   }
-  return { ok: true, issues, playbook, modules }
+  return { playbook, modulePaths, panelKeys }
+}
+
+export function validatePack(source: PackSource, options: ValidateOptions): ValidationResult {
+  const ctx = createCtx()
+  const files = collectFiles(source, ctx)
+  const root = validateRoot(files, ctx)
+  if (root === undefined) {
+    return { ok: false, issues: ctx.issues }
+  }
+  const modules = validateModules(files, root.modulePaths, root.panelKeys, options.implementations, ctx)
+  if (ctx.issues.length > 0) {
+    return { ok: false, issues: ctx.issues }
+  }
+  return { ok: true, playbook: root.playbook, modules }
 }

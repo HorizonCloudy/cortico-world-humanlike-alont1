@@ -1,10 +1,16 @@
 /** 共享类型：清单、模块、面板、测试用例与校验结果。 */
+import type { ErrorCode, InjectionChannel, PanelFieldType } from './constants.ts'
+
+/** hostApi 接受数字或范围字符串（'6'、'>=6'、'>=6 <7'），语法见 validate。 */
+export type HostApi = number | string
+
+export type JsonObject = Record<string, unknown>
 
 export interface Playbook {
   id: string
   version: string
   schemaVersion: number
-  hostApi: number | string
+  hostApi: HostApi
   modules: readonly string[]
   panel?: string
   tests?: string
@@ -15,14 +21,16 @@ export interface ToolBinding {
   id: string
   implementation: string
   permissions: readonly string[]
-  input?: Record<string, unknown>
-  output?: Record<string, unknown>
+  input?: JsonObject
+  output?: JsonObject
 }
 
 export interface ModuleManifest {
   id: string
   when: readonly string[]
   unless: readonly string[]
+  /** 注入通道：static_prefix 固定前缀、turn_event 当轮事件附注、tool_receipt 工具回执。 */
+  inject: readonly InjectionChannel[]
   priority?: number
   conflictGroup?: string
   prompt: string
@@ -30,18 +38,19 @@ export interface ModuleManifest {
   tools: readonly ToolBinding[]
 }
 
+/** 面板字段。校验器强制 label/description/storage/privacy/recover/default 都在。 */
 export interface PanelField {
-  type: 'boolean' | 'string' | 'number' | 'enum'
-  default?: unknown
+  type: PanelFieldType
+  default: unknown
+  label: string
+  description: string
+  storage: string
+  privacy: string
+  recover: string
   min?: number
   max?: number
   values?: readonly string[]
-  label?: string
-  description?: string
   dependsOn?: readonly string[]
-  storage?: string
-  privacy?: string
-  recover?: string
 }
 
 export interface TestCase {
@@ -59,36 +68,26 @@ export interface PackSource {
   files: readonly PackFile[]
 }
 
-/** 实现目录的一项：预审实现的 id 与它真正需要的权限。 */
+/**
+ * 实现目录的一项，键是实现 id。permissions 是实现真正需要的权限；
+ * 宿主按实现核定，包自报的权限不作数。
+ */
 export interface ImplementationInfo {
-  id: string
   permissions?: readonly string[]
 }
 
 export interface ValidateOptions {
-  /** 当前支持的清单格式版本，默认 SCHEMA_VERSION。 */
-  supportedSchemaVersion?: number
-  /** 当前支持的 World API 集合，默认 SUPPORTED_HOST_APIS。 */
-  supportedHostApis?: readonly number[]
-  /** 实现目录；不传则跳过「未知实现」与「必备权限」检查。 */
-  implementations?: ReadonlyMap<string, ImplementationInfo>
-  /** 触发词表，默认 TRIGGER_VOCABULARY。 */
-  triggerVocabulary?: readonly string[]
-  maxFileBytes?: number
-  maxFiles?: number
+  /** 预审实现目录。必填：不传就无从判断未知实现与必备权限，宁可编译期报错也不 fail-open。 */
+  implementations: ReadonlyMap<string, ImplementationInfo>
 }
 
 export interface ValidationIssue {
-  severity: 'error'
-  code: string
+  code: ErrorCode
+  message: string
   file?: string
   field?: string
-  message: string
 }
 
-export interface ValidationResult {
-  ok: boolean
-  issues: readonly ValidationIssue[]
-  playbook?: Playbook
-  modules?: readonly ModuleManifest[]
-}
+export type ValidationResult =
+  | { ok: true; playbook: Playbook; modules: readonly ModuleManifest[] }
+  | { ok: false; issues: readonly ValidationIssue[] }
