@@ -5,7 +5,7 @@
 import type { WorldDefinition } from 'cortico/world.ts';
 import { HUMANLIKE_REMAKE_DEFAULTS, type HumanlikeRemakeSection } from './config.ts';
 import { WORLD_ID } from './identity.ts';
-import { legacyWriteHolderReason, readLegacyEnableGate } from './legacy.ts';
+import { readLegacyEnableGate, writerGateOf } from './writer.ts';
 import { EXEC_SUMMARY, EXEC_TOOL_PARAMETERS, LIST_SUMMARY, LIST_TOOL_PARAMETERS, TEXT } from './text.ts';
 import { TURN_NOTE_TAGS, TURN_NOTE_TYPE } from './turn.ts';
 import { HumanlikeRemakeWorld, TOOL_EXEC, TOOL_LIST } from './world.ts';
@@ -15,8 +15,9 @@ export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
   label: TEXT.label,
   defaults: () => ({ ...HUMANLIKE_REMAKE_DEFAULTS }),
   preflight: (ctx) => {
-    const blocked = legacyWriteHolderReason(readLegacyEnableGate(ctx.botDir));
-    if (blocked !== undefined) throw new Error(blocked);
+    // 第 1 点复读：preflight 与 start 各读一次，不共用一次判断。
+    const gate = writerGateOf(readLegacyEnableGate(ctx.botDir));
+    if (gate.state === 'blocked') throw new Error(gate.reason);
   },
   create: (ctx) =>
     new HumanlikeRemakeWorld({
@@ -62,7 +63,7 @@ export type { HumanlikeRemakeSection } from './config.ts';
 export { HumanlikeRemakeWorld, TOOL_EXEC, TOOL_LIST } from './world.ts';
 export { AuthorizationLedger, authorizationKey } from './ledger.ts';
 export type { ShellSettingsFile } from './ledger.ts';
-export { readLegacyEnableGate } from './legacy.ts';
-export type { LegacyGate } from './legacy.ts';
+export { readLegacyEnableGate } from './writer.ts';
+export type { LegacyGate } from './writer.ts';
 export { isInsideRoot, loadPack } from './loader.ts';
 export { TURN_NOTE_TYPE } from './turn.ts';

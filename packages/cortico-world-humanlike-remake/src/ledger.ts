@@ -42,14 +42,19 @@ export interface ShellSettingsFile {
   modules?: Record<string, boolean>;
 }
 
+/** 写台账前的守卫：返回原因即拒写（写权不在本世界时由壳传入）。 */
+export type LedgerWriteGuard = () => string | undefined;
+
 export class AuthorizationLedger {
   private readonly path: string;
+  private readonly guard: LedgerWriteGuard;
   private entries = new Map<string, AuthorizationGrant>();
   private modules: Record<string, boolean> = {};
   private lastError: string | undefined;
 
-  constructor(settingsPath: string) {
+  constructor(settingsPath: string, guard: LedgerWriteGuard) {
     this.path = settingsPath;
+    this.guard = guard;
     this.refresh();
   }
 
@@ -145,6 +150,7 @@ export class AuthorizationLedger {
   grant(parts: AuthorizationScope, now: Date = new Date(), ttlMs: number = A_LEVEL_TTL_MS): AuthorizationGrant {
     this.refresh(now);
     if (this.lastError !== undefined) throw new Error(this.lastError);
+    this.assertWritable();
     const grant: AuthorizationGrant = {
       ...parts,
       key: authorizationKey(parts),
@@ -159,8 +165,18 @@ export class AuthorizationLedger {
   revoke(key: string): void {
     this.refresh();
     if (this.lastError !== undefined) throw new Error(this.lastError);
+    this.assertWritable();
     this.entries.delete(key);
     this.write();
+  }
+
+  /**
+   * 台账落盘也是写点：写权不在本世界时拒绝落盘。
+   * 调用前刚跑过 refresh()，内存索引已经按文件重读；这里只挡写入，不承诺内存不变。
+   */
+  private assertWritable(): void {
+    const blocked = this.guard();
+    if (blocked !== undefined) throw new Error(`写授权台账被拒：${blocked}`);
   }
 
   private write(): void {

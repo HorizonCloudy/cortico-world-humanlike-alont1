@@ -16,6 +16,8 @@ import {
   loadPack,
   readLegacyEnableGate,
 } from '../src/index.ts';
+import type { LegacyGate } from '../src/index.ts';
+import type { WritePhase } from '../src/writer.ts';
 import type { ModuleFixture } from './helpers/pack.ts';
 import { defaultModule, purePromptPack, tempDir, writePack } from './helpers/pack.ts';
 import { event, makeFakeHost, type FakeHost } from './helpers/fake-host.ts';
@@ -48,6 +50,11 @@ interface HarnessOptions {
   readonly panelKeys?: readonly string[];
   /** 第一次 pushDeferred 抛错，用来验证附注队列失败后可恢复。 */
   readonly failDeferredOnce?: boolean;
+  /**
+   * 测试缝：注入旧世界启用位读取器，按复读阶段翻转启用位，
+   * 不数「第几次调用」（那会把测试钉在实现细节上）。
+   */
+  readonly readLegacyGate?: (botDir: string, phase: WritePhase) => LegacyGate;
 }
 
 interface Harness {
@@ -121,13 +128,14 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
     botDir,
     dataDir,
     packageDir: PACKAGE_DIR,
+    ...(options.readLegacyGate === undefined ? {} : { readLegacyGate: options.readLegacyGate }),
   });
   t.after(async () => {
     await world.stop();
   });
   const baseHost = makeFakeHost([{ ...event(1, '词典：蓝灯 = 指对方突然沉默。'), senderKey: 'sess-1' }]);
   let failDeferred = options.failDeferredOnce === true;
-  const host: FakeHost = failDeferred
+  let host: FakeHost = failDeferred
     ? {
         ...baseHost,
         pushDeferred: (input, opts) => {
@@ -158,6 +166,11 @@ const baseExec = {
   toolId: 'lookup_local',
   args: { term: '蓝灯' },
 };
+
+/** 改写旧世界启用位：模拟用户在部署里启用/停用旧世界。 */
+function writeLegacyEnabled(botDir: string, enabled: boolean): void {
+  writeFileSync(join(botDir, 'config.json'), JSON.stringify({ worlds: { humanlike: { enabled } } }));
+}
 
 test('describe.json 与 exportDescribe 的结果整文件一致', async (t) => {
   const scratchDir = tempDir('humanlike-describe-');
@@ -529,12 +542,20 @@ test('纯提示词模块只声明 tool_receipt 时壳不挂载（共享校验器
   assert.match(listed, /未挂载任何包/);
 });
 
-test('双写权三态：配置缺失/坏 JSON/enabled 形状 → unknown；worlds 段缺失 → disabled', (t) => {
+test('双写权三态：配置缺失/坏 JSON/形状不对 → unknown；只有段缺失才 disabled', (t) => {
   const cases: Array<{ name: string; text?: string; state: 'enabled' | 'disabled' | 'unknown' }> = [
     { name: '配置文件缺失', state: 'unknown' },
     { name: 'JSON 不可解析', text: '{', state: 'unknown' },
+    { name: '顶层不是对象', text: 'null', state: 'unknown' },
     { name: 'worlds 段缺失', text: '{}', state: 'disabled' },
     { name: 'worlds.humanlike 段缺失', text: JSON.stringify({ worlds: {} }), state: 'disabled' },
+    // worlds 存在但形状不对：读不到启用位，必须 fail-closed，不能当成「旧世界没配置」。
+    { name: 'worlds 是字符串', text: JSON.stringify({ worlds: 'x' }), state: 'unknown' },
+    { name: 'worlds 是数组', text: JSON.stringify({ worlds: [] }), state: 'unknown' },
+    { name: 'worlds 是 null', text: JSON.stringify({ worlds: null }), state: 'unknown' },
+    { name: 'worlds.humanlike 是布尔', text: JSON.stringify({ worlds: { humanlike: true } }), state: 'unknown' },
+    { name: 'worlds.humanlike 是 null', text: JSON.stringify({ worlds: { humanlike: null } }), state: 'unknown' },
+    { name: 'worlds.humanlike 是数组', text: JSON.stringify({ worlds: { humanlike: [] } }), state: 'unknown' },
     { name: 'enabled 缺失', text: JSON.stringify({ worlds: { humanlike: {} } }), state: 'unknown' },
     { name: 'enabled 非布尔', text: JSON.stringify({ worlds: { humanlike: { enabled: 'yes' } } }), state: 'unknown' },
     { name: 'enabled true', text: JSON.stringify({ worlds: { humanlike: { enabled: true } } }), state: 'enabled' },
@@ -555,10 +576,10 @@ test('双写权：unknown 与 enabled 时拒绝启动与 preflight，disabled �
   assert.throws(() => HUMANLIKE_REMAKE.preflight?.({ botDir: unknown.botDir } as never), /fail-closed/);
 
   const busy = await harness(t, { legacyEnabled: true, start: false });
-  await assert.rejects(() => busy.world.start(busy.host), /旧版人味正在运行/);
+  await assert.rejects(() => busy.world.start(busy.host), /旧世界人味正在运行/);
   assert.throws(
     () => HUMANLIKE_REMAKE.preflight?.({ botDir: busy.botDir } as never),
-    /旧版人味正在运行/,
+    /旧世界人味正在运行/,
   );
 
   const free = await harness(t, { configText: '{}' });
@@ -575,7 +596,7 @@ test('双写权：运行中旧世界被启用后 list 与 exec 都停用', async
 
   const outcome = await callExec(h.world, baseExec);
   assert.ok(isFailed(outcome));
-  assert.match(textOf(outcome), /旧版人味正在运行/);
+  assert.match(textOf(outcome), /旧世界人味正在运行/);
   assert.doesNotMatch(textOf(outcome), /本地词典/);
 
   const listed = textOf(await callList(h.world));
@@ -583,11 +604,336 @@ test('双写权：运行中旧世界被启用后 list 与 exec 都停用', async
   assert.doesNotMatch(listed, /lookup\/lookup_local/);
 });
 
+test('写权顺序一：旧世界先启用 → preflight/start 拒绝，文案给持有者与切换方式，面板显示旧世界', async (t) => {
+  const h = await harness(t, { legacyEnabled: true, start: false });
+
+  await assert.rejects(
+    () => h.world.start(h.host),
+    (error: Error) => {
+      assert.match(error.message, /旧世界人味正在运行/);
+      assert.match(error.message, /当前写权由旧世界持有/);
+      assert.match(error.message, /先停用旧世界/);
+      return true;
+    },
+  );
+  assert.throws(
+    () => HUMANLIKE_REMAKE.preflight?.({ botDir: h.botDir } as never),
+    /旧世界人味正在运行.*先停用旧世界/,
+  );
+
+  const decl = h.world.webUi();
+  const lamp = decl.lamps?.find((item) => item.label === '写权');
+  assert.equal(lamp?.state, 'offline');
+  assert.match(lamp?.hint ?? '', /当前持有者：旧世界/);
+  assert.match(lamp?.hint ?? '', /先停用旧世界/);
+  assert.equal(decl.badges?.find((item) => item.label === '写权')?.value, '旧世界');
+});
+
+test('写权顺序二：重制版先启用、旧世界后启用 → 下一轮转只读：list/exec 无数据、不推附注、面板显示原因', async (t) => {
+  const h = await harness(t, { grants: [{ toolId: 'lookup_local' }] });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+
+  const before = await callExec(h.world, { ...baseExec, operationId: 'op-before' });
+  assert.equal(isFailed(before), false, textOf(before));
+  assert.match(textOf(before), /本地词典/);
+
+  // 旧世界后被启用：定时复查（refresh）或下一次调用都会复读到。
+  writeLegacyEnabled(h.botDir, true);
+  h.world.refresh();
+
+  const listed = textOf(await callList(h.world));
+  assert.match(listed, /只读/);
+  assert.doesNotMatch(listed, /lookup\/lookup_local/, '只读时 list 不再返回能力数据');
+  assert.doesNotMatch(listed, /test-pack|0\.1\.0/, '只读时 list 不回显包 id 与版本');
+
+  const outcome = await callExec(h.world, { ...baseExec, operationId: 'op-after' });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /旧世界人味正在运行/);
+  assert.doesNotMatch(textOf(outcome), /本地词典/, '只读时 exec 不返回数据');
+  assert.doesNotMatch(textOf(outcome), /test-pack|0\.1\.0/, '只读时 exec 不回显包 id 与版本');
+
+  // 不再推送事件：队列里的下一条附注渲染成 null，不产生任何事件。
+  const pushedBefore = h.host.pushed.length;
+  assert.equal(await h.host.renderNext(), null);
+  assert.equal(h.host.pushed.length, pushedBefore, '只读时不推送事件');
+
+  const decl = h.world.webUi();
+  const lamp = decl.lamps?.find((item) => item.label === '写权');
+  assert.equal(lamp?.state, 'offline');
+  assert.match(lamp?.hint ?? '', /当前持有者：旧世界/);
+  assert.match(lamp?.hint ?? '', /只读/);
+});
+
+test('只读入口顺序与 list 一致：写权先于会话与包，不回显包 id/版本/挂载原因', async (t) => {
+  // 包未启用、会话也缺失，但还是先报只读：不泄露包状态。
+  const h = await harness(t, { legacyEnabled: true, start: false, activePack: '' });
+
+  const exec = await callExec(h.world, baseExec, '');
+  assert.ok(isFailed(exec));
+  assert.match(textOf(exec), /旧世界人味正在运行/);
+  assert.doesNotMatch(textOf(exec), /包未挂载|没有启用任何包|test-pack|0\.1\.0/);
+
+  const listed = textOf(await callList(h.world, ''));
+  assert.match(listed, /只读/);
+  assert.doesNotMatch(listed, /会话|未挂载任何包|test-pack|0\.1\.0/);
+});
+
+test('只读时停注入、停推附注且不推进游标；旧世界停用后恢复可写', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'static', inject: ['static_prefix'], tools: [], prompt: '固定前缀正文。' }),
+      ...purePromptPack(),
+    ],
+  });
+  assert.notEqual(h.world.envPromptVars(), null, '可写时注入静态前缀');
+  assert.equal(await h.host.renderNext(), null, '先消耗无来信的那一项');
+
+  writeLegacyEnabled(h.botDir, true);
+  h.world.refresh();
+  assert.equal(h.world.envPromptVars(), null, '只读时不再注入静态前缀');
+
+  const queriesBefore = h.host.rangeQueries.length;
+  await pushIncoming(h.host, '只读时的新来信');
+  assert.equal(await h.host.renderNext(), null, '只读时不产生附注');
+  assert.equal(h.host.rangeQueries.length, queriesBefore, '只读时连事件库都不读，游标不前进');
+
+  // 旧世界停用：下一次复查恢复可写，同一封来信仍会投递（证明游标没被推进）。
+  writeLegacyEnabled(h.botDir, false);
+  h.world.refresh();
+  assert.notEqual(h.world.envPromptVars(), null, '恢复可写后重新注入');
+  assert.match((await h.host.renderNext()) ?? '', /口风提示/);
+  assert.match(textOf(await callList(h.world)), /voice/);
+});
+
+test('写权面板映射：三种持有者的灯与徽标文案固定，不出现 undefined', async (t) => {
+  const cases: Array<{
+    name: string;
+    options: HarnessOptions;
+    holder: string;
+    lampState: 'online' | 'offline' | 'error';
+    badge: string;
+  }> = [
+    { name: '重制版', options: {}, holder: '重制版', lampState: 'online', badge: '重制版' },
+    {
+      name: '旧世界',
+      options: { legacyEnabled: true, start: false },
+      holder: '旧世界',
+      lampState: 'offline',
+      badge: '旧世界',
+    },
+    { name: '未知', options: { configText: '{', start: false }, holder: '未知', lampState: 'error', badge: '未知' },
+  ];
+
+  for (const item of cases) {
+    const h = await harness(t, item.options);
+    const decl = h.world.webUi();
+    const lamp = decl.lamps?.find((entry) => entry.label === '写权');
+    assert.equal(lamp?.state, item.lampState, item.name);
+    assert.match(lamp?.hint ?? '', new RegExp(`当前持有者：${item.holder}`), item.name);
+    assert.doesNotMatch(lamp?.hint ?? '', /undefined/, item.name);
+    assert.equal(decl.badges?.find((entry) => entry.label === '写权')?.value, item.badge, item.name);
+  }
+});
+
+test('写权切换瞬间的在途写：副作用只发生一次，以结果未知中止，不写回执；同 id 重试只回人工核对', async (t) => {
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    // 实现已经执行、回执即将落盘时翻转：这是最后一个写点。
+    readLegacyGate: (botDir, phase) => {
+      if (phase === 'before-receipt') writeLegacyEnabled(botDir, true);
+      return readLegacyEnableGate(botDir);
+    },
+  });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+
+  const readsBefore = h.host.storeReads();
+  const outcome = await callExec(h.world, { ...baseExec, operationId: 'op-inflight' });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /结果未知/);
+  assert.match(textOf(outcome), /不重试/);
+  assert.doesNotMatch(textOf(outcome), /找到「蓝灯」/);
+  assert.equal(h.host.storeReads(), readsBefore + 1, '副作用只发生一次，没有重试');
+  assert.equal(existsSync(h.receiptsPath), false, '失去写权后不再落回执');
+
+  // 恢复可写后同一 operationId 重试：去重标记命中，只回人工核对，不再次执行。
+  writeLegacyEnabled(h.botDir, false);
+  h.world.refresh();
+  const retry = await callExec(h.world, { ...baseExec, operationId: 'op-inflight' });
+  assert.ok(isFailed(retry));
+  assert.match(textOf(retry), /人工核对/);
+  assert.equal(h.host.storeReads(), readsBefore + 1, '重试不再次执行副作用');
+
+  const conflict = await callExec(h.world, {
+    ...baseExec,
+    operationId: 'op-inflight',
+    args: { term: '别的' },
+  });
+  assert.ok(isFailed(conflict));
+  assert.match(textOf(conflict), /去重键不同/);
+});
+
+test('写权切换在检查通过之后、实现调用之前：中止且不执行副作用', async (t) => {
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    readLegacyGate: (botDir, phase) => {
+      if (phase === 'before-implementation') writeLegacyEnabled(botDir, true);
+      return readLegacyEnableGate(botDir);
+    },
+  });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+
+  const readsBefore = h.host.storeReads();
+  const outcome = await callExec(h.world, { ...baseExec, operationId: 'op-pre' });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /旧世界人味正在运行/);
+  assert.equal(h.host.storeReads(), readsBefore, '调用前发现写权转走，不执行副作用');
+  assert.equal(existsSync(h.receiptsPath), false);
+});
+
+test('复读阶段：一次成功 exec 覆盖入口、实现前、回执前三个写点', async (t) => {
+  const seen: WritePhase[] = [];
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    readLegacyGate: (botDir, phase) => {
+      seen.push(phase);
+      return readLegacyEnableGate(botDir);
+    },
+  });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+
+  seen.length = 0;
+  const outcome = await callExec(h.world, { ...baseExec, operationId: 'op-phases' });
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+  for (const phase of ['entry', 'before-implementation', 'before-receipt'] as const) {
+    assert.ok(seen.includes(phase), `缺少复读阶段 ${phase}，实际：${seen.join(', ')}`);
+  }
+});
+
+test('在途写的另一侧：最后一次复读通过后写权才翻转，事务带回执完成', async (t) => {
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    readLegacyGate: (botDir, phase) => {
+      // 先按当时的状态判定；判定返回可写之后、回执落盘之前才翻转。
+      const gate = readLegacyEnableGate(botDir);
+      if (phase === 'before-receipt') writeLegacyEnabled(botDir, true);
+      return gate;
+    },
+  });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+
+  const readsBefore = h.host.storeReads();
+  const outcome = await callExec(h.world, { ...baseExec, operationId: 'op-complete' });
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+  assert.equal(h.host.storeReads(), readsBefore + 1);
+  const receiptFile = JSON.parse(readFileSync(h.receiptsPath, 'utf8')) as {
+    receipts: Array<{ operationId: string; text: string }>;
+  };
+  assert.equal(receiptFile.receipts.at(-1)?.operationId, 'op-complete', '已通过最后写点的操作带回执完成');
+
+  // 旧世界停用后同一 operationId 命中回执，不重执行。
+  writeLegacyEnabled(h.botDir, false);
+  h.world.refresh();
+  const again = await callExec(h.world, { ...baseExec, operationId: 'op-complete' });
+  assert.equal(textOf(again), textOf(outcome));
+  assert.equal(h.host.storeReads(), readsBefore + 1, '回执命中不重执行');
+});
+
+test('写权面板：可写显示重制版与切换方式；未知显示原因并拒绝写', async (t) => {
+  const free = await harness(t, {});
+  const freeLamp = free.world.webUi().lamps?.find((item) => item.label === '写权');
+  assert.equal(freeLamp?.state, 'online');
+  assert.match(freeLamp?.hint ?? '', /当前持有者：重制版/);
+  assert.match(freeLamp?.hint ?? '', /切换方式/);
+  assert.equal(free.world.webUi().badges?.find((item) => item.label === '写权')?.value, '重制版');
+
+  const unknown = await harness(t, { configText: '{', start: false });
+  const unknownLamp = unknown.world.webUi().lamps?.find((item) => item.label === '写权');
+  assert.equal(unknownLamp?.state, 'error');
+  assert.match(unknownLamp?.hint ?? '', /当前持有者：未知/);
+  assert.match(unknownLamp?.hint ?? '', /fail-closed/);
+  assert.equal(unknown.world.webUi().badges?.find((item) => item.label === '写权')?.value, '未知');
+  assert.match(textOf(await callList(unknown.world)), /只读/);
+});
+
+test('授权台账写也过写权闸：守卫拒绝时不落盘', (t) => {
+  const dir = tempDir('humanlike-ledger-gate-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'settings.json');
+  const parts = {
+    packId: 'p',
+    packVersion: '0.1.0',
+    toolId: 'tool',
+    scope: 'session:s1',
+    level: 'A' as const,
+  };
+
+  const blocked = new AuthorizationLedger(path, () => '旧世界人味正在运行（测试守卫）');
+  assert.throws(() => blocked.grant(parts), /写授权台账被拒/);
+  assert.equal(existsSync(path), false, '守卫拒绝时台账不落盘');
+
+  const free = new AuthorizationLedger(path, () => undefined);
+  free.grant(parts);
+  assert.equal(existsSync(path), true);
+});
+
+test('授权台账 revoke 也过写权闸：守卫拒绝时不落盘、文件不变', (t) => {
+  const dir = tempDir('humanlike-ledger-revoke-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'settings.json');
+  const parts = {
+    packId: 'p',
+    packVersion: '0.1.0',
+    toolId: 'tool',
+    scope: 'session:s1',
+    level: 'A' as const,
+  };
+
+  const free = new AuthorizationLedger(path, () => undefined);
+  const grant = free.grant(parts);
+  const before = readFileSync(path, 'utf8');
+
+  const blocked = new AuthorizationLedger(path, () => '旧世界人味正在运行（测试守卫）');
+  assert.throws(() => blocked.revoke(grant.key), /写授权台账被拒/);
+  assert.equal(readFileSync(path, 'utf8'), before, '守卫拒绝时文件不变');
+
+  free.revoke(grant.key);
+  assert.equal(
+    (JSON.parse(readFileSync(path, 'utf8')) as { authorizedTools: unknown[] }).authorizedTools.length,
+    0,
+  );
+});
+
+test('世界把写权守卫接到授权台账：只读时 grant 被拒（运行级）', async (t) => {
+  const h = await harness(t, {});
+  // 测试缝：台账是 World 的私有字段，运行时仍可达；这里验证 World 真的把守卫传进去了。
+  const ledger = (h.world as unknown as { ledger: AuthorizationLedger }).ledger;
+  const parts = {
+    packId: 'test-pack',
+    packVersion: '0.1.0',
+    toolId: 'lookup_local',
+    scope: 'session:sess-1',
+    level: 'A' as const,
+  };
+
+  writeLegacyEnabled(h.botDir, true);
+  assert.throws(() => ledger.grant(parts), /写授权台账被拒/);
+  assert.equal(existsSync(h.settingsPath), false, '只读时台账不落盘');
+
+  writeLegacyEnabled(h.botDir, false);
+  ledger.grant(parts);
+  assert.equal(existsSync(h.settingsPath), true, '恢复可写后台账可写');
+});
+
 test('AuthorizationLedger：A 级授权持久化、过期、范围不匹配与读入 TTL 上限都失效', (t) => {
   const dir = tempDir('humanlike-ledger-');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, 'settings.json');
-  const ledger = new AuthorizationLedger(path);
+  const ledger = new AuthorizationLedger(path, () => undefined);
   const parts = {
     packId: 'p',
     packVersion: '0.1.0',
@@ -606,7 +952,7 @@ test('AuthorizationLedger：A 级授权持久化、过期、范围不匹配与�
     '范围不匹配失效',
   );
 
-  const reloaded = new AuthorizationLedger(path);
+  const reloaded = new AuthorizationLedger(path, () => undefined);
   assert.equal(reloaded.isAuthorized(parts, new Date('2026-01-01T00:00:30Z')), true, '写入文件后可重读');
 });
 
@@ -629,7 +975,7 @@ test('AuthorizationLedger：读入的 expiresAt 超过 now+24h 一律失效，�
     JSON.stringify({ version: 1, authorizedTools: [grant('ok', 1), grant('too-long', 48)] }),
   );
 
-  const ledger = new AuthorizationLedger(path);
+  const ledger = new AuthorizationLedger(path, () => undefined);
   const parts = (toolId: string) => ({
     packId: 'p',
     packVersion: '0.1.0',

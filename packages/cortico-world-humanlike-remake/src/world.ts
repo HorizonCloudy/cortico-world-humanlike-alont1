@@ -5,7 +5,8 @@
  * - 从数据目录读包，静态校验后挂载；未启用/校验失败不挂载。
  * - list 只列当前可用能力；exec 每次都重新校验会话、发言人、包版本、实现、参数与授权。
  * - A 级授权台账（内存 + 设置文件）与最小回执去重。
- * - 双写权只做最小检查：读不到旧世界启用位就 fail-closed；旧世界已启用则拒绝。
+ * - 写权：preflight/start/每个写点前复读旧世界启用位；读不到就 fail-closed。
+ *   只读时同时停写、停注入、停推事件，避免与旧世界双口风叠加。
  * - 三条注入通道：静态前缀开包时组装、当轮事件附注经 pushDeferred 随轮投递、
  *   工具详细内容随 exec 回执按需返回。动态内容绝不进系统前缀。
  * - 触发词可评估性：模块引用本轮无法评估的词时不挂载（fail-closed），不再让
@@ -33,7 +34,18 @@ import { channelTexts, promptTextOf } from './channels.ts';
 import { HUMANLIKE_REMAKE_CONFIG_GROUP, type HumanlikeRemakeSection } from './config.ts';
 import { DATA_NAMESPACE, ENV_PROMPT_KEY, WORLD_ID } from './identity.ts';
 import { AUTH_LEVEL, AuthorizationLedger } from './ledger.ts';
-import { legacyWriteHolderReason, readLegacyEnableGate } from './legacy.ts';
+import {
+  holderText,
+  readLegacyEnableGate,
+  unknownResultText,
+  writerBadge,
+  writerGateOf,
+  writerLamp,
+  type ReadLegacyGate,
+  type WriteHolder,
+  type WritePhase,
+  type WriterGate,
+} from './writer.ts';
 import { loadPack, type LoadedPack, type PackLoadResult } from './loader.ts';
 import { TurnNotePump } from './note-pump.ts';
 import { StaticPrefixCache } from './prefix.ts';
@@ -67,6 +79,20 @@ export interface HumanlikeRemakeOptions {
   readonly botDir: string;
   readonly dataDir: string;
   readonly packageDir: string;
+  /**
+   * @internal 测试缝：旧世界启用位读取器；缺省读 <botDir>/config.json。
+   * 它额外收到复读阶段，测试据此在「检查通过之后、提交之前」翻转启用位；
+   * 生产读取器忽略阶段参数，生产不传这个选项。
+   */
+  readonly readLegacyGate?: ReadLegacyGate;
+}
+
+/** 写点复读发现写权已不在本世界：不写，且不得重试。 */
+class WriteBlocked extends Error {
+  constructor(what: string, reason: string) {
+    super(`${what}前复读写权：${reason}`);
+    this.name = 'WriteBlocked';
+  }
 }
 
 /* ── 小工具 ───────────────────────────────────────────────────────── */
@@ -130,12 +156,22 @@ export class HumanlikeRemakeWorld implements World {
    * 切包、游标回退、无来信批次、断开宿主都会清空或失效。
    */
   private readonly turns = new Map<string, TurnContext>();
+  /** 上一次复查看到的写权持有者，只在变化时记一条日志，避免定时复查刷屏。 */
+  private lastHolder: WriteHolder | undefined;
+  /**
+   * 已执行但结果没落账的操作：键是「会话 + operationId」，值是去重键。
+   * 调用方以同一 operationId 重试时只回人工核对，绝不再执行副作用。
+   * 只在本次运行的内存里：失去写权时不能再落盘，重启后靠回执账本与人工核对。
+   */
+  private readonly unknownOperations = new Map<string, string>();
+  /** 只读期间前缀不更新；恢复可写后在下一次取值时补刷新。 */
+  private prefixSuspended = false;
 
   constructor(opts: HumanlikeRemakeOptions) {
     this.opts = opts;
     this.activePackId = opts.cfg.activePack.trim();
     const dir = join(opts.dataDir, DATA_NAMESPACE);
-    this.ledger = new AuthorizationLedger(join(dir, 'settings.json'));
+    this.ledger = new AuthorizationLedger(join(dir, 'settings.json'), () => this.writerBlocked('ledger'));
     this.receipts = new ReceiptStore(join(dir, 'receipts.json'));
     this.packState = this.loadCurrentPack();
     this.refreshPrefix();
@@ -159,9 +195,67 @@ export class HumanlikeRemakeWorld implements World {
       this.turns.clear();
     }
     this.refreshPrefix();
+    this.refreshWriter();
   }
 
+  /* ── 写权：复读与写点的唯一入口 ───────────────────────────────── */
+
+  /**
+   * 写权判定：每次调用都复读旧世界启用位，不缓存。
+   * preflight/start 各读一次；每个写点前（exec 入口、实现调用前、回执、台账、事件推送）
+   * 再读一次。两次读取之间旧世界可能被启用，所以不能只判一次。
+   */
+  private writerGate(phase: WritePhase): WriterGate {
+    const read = this.opts.readLegacyGate ?? readLegacyEnableGate;
+    return writerGateOf(read(this.opts.botDir, phase));
+  }
+
+  /** 不可写时返回原因；可写时 undefined。所有读写路径共用。 */
+  private writerBlocked(phase: WritePhase): string | undefined {
+    const gate = this.writerGate(phase);
+    return gate.state === 'blocked' ? gate.reason : undefined;
+  }
+
+  /** 写点前的统一断言：不写就抛 WriteBlocked，由调用方转成失败回执。 */
+  private assertWriter(what: string, phase: WritePhase): void {
+    const blocked = this.writerBlocked(phase);
+    if (blocked !== undefined) throw new WriteBlocked(what, blocked);
+  }
+
+  /**
+   * 写点的唯一入口：先复读旧世界启用位，再执行落盘/推送。
+   * 写权不在本世界时抛 WriteBlocked；调用方不得重试副作用。
+   */
+  private writeThrough<T>(what: string, phase: WritePhase, write: () => T): T {
+    this.assertWriter(what, phase);
+    return write();
+  }
+
+  /** 定时复查（每轮 ticker 一次）：只在持有者变化时记日志，不刷屏。 */
+  private refreshWriter(): void {
+    const gate = this.writerGate('refresh');
+    const previous = this.lastHolder;
+    this.lastHolder = gate.holder;
+    if (previous === undefined || previous === gate.holder) return;
+    if (gate.state === 'blocked') {
+      this.host?.log.warn(
+        `人味·重制：写权已不在本世界（当前持有者：${holderText(gate.holder)}），转为只读：${gate.reason ?? '原因未知'}`,
+      );
+    } else {
+      this.host?.log.info('人味·重制：写权回到本世界');
+    }
+  }
+
+  /**
+   * 只读时同时停注入：前缀留在缓存里也不更新，更不提供给模型。
+   * 恢复可写后由下一次 refresh（或 envPromptVars 取值）补刷新。
+   */
   private refreshPrefix(): void {
+    if (this.writerBlocked('refresh') !== undefined) {
+      this.prefixSuspended = true;
+      return;
+    }
+    this.prefixSuspended = false;
     const activePack = this.opts.cfg.activePack.trim();
     this.prefix.refresh(activePack, this.packState, (pack) => this.renderStaticPrefix(pack));
   }
@@ -238,6 +332,9 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   envPromptVars(): Record<string, string> | null {
+    // 只读态同时停注入：前缀即使有旧内容也不给模型，避免与旧世界双口风叠加。
+    if (this.writerBlocked('entry') !== undefined) return null;
+    if (this.prefixSuspended) this.refreshPrefix();
     const snapshot = this.prefix.get();
     // 无包（或没有固定内容）时整段省略，不注入模板说明。
     return snapshot.text === '' ? null : { [ENV_PREFIX_VAR]: snapshot.text };
@@ -255,6 +352,8 @@ export class HumanlikeRemakeWorld implements World {
    * 更早的积压按本轮流实时点折叠，不再逐条追。
    */
   private computeTurnNote(host: WorldHost): string | null {
+    // 事件推送也是写点：写权不在本世界时不产生附注，也不推进游标。
+    if (this.writerBlocked('note') !== undefined) return null;
     const latest = latestCursorOf(host);
     if (latest === undefined) return null;
     // 首次挂载或游标回退：只立基线，不追历史，也不因回退长期不投递。
@@ -381,11 +480,12 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   private list(ctx: ToolCallContext): string {
+    // 入口顺序与 exec 一致：写权 → 会话 → 包。只读时不回显任何包信息。
+    const blocked = this.writerBlocked('entry');
+    if (blocked !== undefined) return `当前没有可用能力（只读）：${blocked}`;
+
     const session = sessionOf(ctx);
     if (!session.ok) return `当前没有可用能力：${session.reason}`;
-
-    const blocked = legacyWriteHolderReason(readLegacyEnableGate(this.opts.botDir));
-    if (blocked !== undefined) return `当前没有可用能力：${blocked}`;
 
     if (!this.packState.ok) return `未挂载任何包：${this.packState.reason}`;
     const pack = this.packState.pack;
@@ -425,6 +525,13 @@ export class HumanlikeRemakeWorld implements World {
   private async exec(rawArgs: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolOutcome> {
     const reject = (reason: string): ToolOutcome => failed(`${TOOL_EXEC} 拒绝：${reason}`);
 
+    // 入口顺序与 list 一致：写权 → 会话 → 包。只读时连包 id、版本与挂载原因都不回显。
+    const entryBlock = this.writerBlocked('entry');
+    if (entryBlock !== undefined) return reject(entryBlock);
+
+    const session = sessionOf(ctx);
+    if (!session.ok) return reject(session.reason);
+
     if (!this.packState.ok) return reject(`包未挂载：${this.packState.reason}`);
     const pack = this.packState.pack;
 
@@ -445,9 +552,6 @@ export class HumanlikeRemakeWorld implements World {
     if (rawInner !== undefined && !isRecord(rawInner)) return reject('args 必须是对象');
     const innerArgs: Record<string, unknown> = rawInner === undefined ? {} : rawInner;
 
-    const session = sessionOf(ctx);
-    if (!session.ok) return reject(session.reason);
-
     // 一次调用只刷新一次台账、只规划一次，后面都用这份结果。
     this.ledger.refresh();
     const turn = this.entryContext(ctx);
@@ -462,9 +566,6 @@ export class HumanlikeRemakeWorld implements World {
 
     const argsProblem = checkArgs(availability.binding, innerArgs);
     if (argsProblem !== undefined) return reject(`参数不合法：${argsProblem}`);
-
-    const blocked = legacyWriteHolderReason(readLegacyEnableGate(this.opts.botDir));
-    if (blocked !== undefined) return reject(`${blocked}；本世界暂不执行`);
 
     if (this.host === undefined) return reject('World 尚未启动（start 未完成）');
     const host = this.host;
@@ -495,6 +596,26 @@ export class HumanlikeRemakeWorld implements World {
       return { text: existing.text };
     }
 
+    // 上一次执行了、结果却没落账：同一 operationId 只回人工核对，绝不再执行副作用。
+    const operationKey = `${session.id}\u0000${operationId}`;
+    const unknown = this.unknownOperations.get(operationKey);
+    if (unknown !== undefined) {
+      if (unknown !== dedupeKey) {
+        return reject(`operationId ${operationId} 已用于另一次调用（去重键不同），拒绝执行`);
+      }
+      return failed(
+        `${TOOL_EXEC}：上一次调用结果未知（工具已执行，未落回执）。同一 operationId 不再执行副作用，请先人工核对。`,
+      );
+    }
+
+    // 实现调用前复读：从上面的检查到这里，旧世界可能刚被启用。
+    try {
+      this.assertWriter('执行工具', 'before-implementation');
+    } catch (error) {
+      if (error instanceof WriteBlocked) return reject(error.message);
+      throw error;
+    }
+
     let text: string;
     try {
       const result = await availability.implementation.run(innerArgs, {
@@ -517,20 +638,26 @@ export class HumanlikeRemakeWorld implements World {
       );
     }
 
+    // 回执写是本次调用的最后一个写点，也走同一条写点入口。写权在落盘前被切走时
+    // 中止并记「结果未知」：不回滚、不重试；同一 operationId 的重试被去重标记挡住。
     try {
-      this.receipts.put({
-        sessionId: session.id,
-        operationId,
-        dedupeKey,
-        createdAt: new Date().toISOString(),
-        packId: pack.playbook.id,
-        packVersion: pack.playbook.version,
-        moduleId,
-        toolId,
-        text,
+      this.writeThrough('写回执', 'before-receipt', () => {
+        this.receipts.put({
+          sessionId: session.id,
+          operationId,
+          dedupeKey,
+          createdAt: new Date().toISOString(),
+          packId: pack.playbook.id,
+          packVersion: pack.playbook.version,
+          moduleId,
+          toolId,
+          text,
+        });
       });
     } catch (error) {
-      return reject(`回执写入失败，结果未知，不重试：${messageOf(error)}`);
+      this.unknownOperations.set(operationKey, dedupeKey);
+      const reason = error instanceof WriteBlocked ? error.message : `回执写入失败（${messageOf(error)}）`;
+      return failed(`${TOOL_EXEC}：${unknownResultText(reason)}`);
     }
     return { text };
   }
@@ -540,9 +667,11 @@ export class HumanlikeRemakeWorld implements World {
   webUi(language?: Language): WorldWebUiDecl {
     // 文案只有中文一份；保留参数以符合 World 接口。
     void language;
+    // 面板每次请求都复读启用位：持有者与只读原因要显示当下的状态。
+    const gate = this.writerGate('panel');
     return {
       label: TEXT.label,
-      lamps: [this.packLamp(), this.prefixLamp()],
+      lamps: [this.packLamp(), this.prefixLamp(), writerLamp(gate)],
       badges: [
         {
           label: '包',
@@ -552,6 +681,7 @@ export class HumanlikeRemakeWorld implements World {
           tone: this.packState.ok ? 'on' : 'off',
         },
         { label: '授权', value: this.ledger.count(), tone: 'plain' },
+        writerBadge(gate),
       ],
       // 没有浏览器端产物（cortico.webUiClient）时不声明 panels/invoke，避免平台警告。
       config: [HUMANLIKE_REMAKE_CONFIG_GROUP],
@@ -614,9 +744,12 @@ export class HumanlikeRemakeWorld implements World {
     // 重复调用先清掉旧定时器与旧附注；即使本次被写权拒绝，也不留悬挂的项。
     this.ticker.stop();
     this.detachHost();
-    const blocked = legacyWriteHolderReason(readLegacyEnableGate(this.opts.botDir));
+    // preflight 与 start 各复读一次，不共用一次判断。
+    const blocked = this.writerBlocked('start');
     if (blocked !== undefined) throw new Error(blocked);
     this.host = host;
+    // 新的启用期重新计持有者变化，不在第一轮 refresh 里误报「写权回到本世界」。
+    this.lastHolder = undefined;
     // 首次挂载或游标回退只记基线：不追挂载前的历史，也不因回退长期不投递。
     this.establishBaseline(host);
     this.refresh();
