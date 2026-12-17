@@ -31,10 +31,14 @@ export function authorizationKey(parts: AuthorizationScope): string {
   return [parts.packId, parts.packVersion, parts.toolId, parts.scope, parts.level].join('|');
 }
 
-interface SettingsFile {
+/**
+ * 设置文件的产品形状。测试与夹具从这里派生，不另抄一份字段名。
+ * version 是文件格式版本；modules 缺失按启用。
+ */
+export interface ShellSettingsFile {
   version: 1;
   authorizedTools: AuthorizationGrant[];
-  /** 面板键 → 是否启用；缺失按启用。本票没有面板写入入口，但读侧先接好。 */
+  /** 面板键 → 是否启用；本票没有面板写入入口，但读侧先接好。 */
   modules?: Record<string, boolean>;
 }
 
@@ -160,7 +164,7 @@ export class AuthorizationLedger {
   }
 
   private write(): void {
-    const body: SettingsFile = {
+    const body: ShellSettingsFile = {
       version: 1,
       authorizedTools: [...this.entries.values()],
       ...(Object.keys(this.modules).length === 0 ? {} : { modules: this.modules }),

@@ -17,8 +17,8 @@ export interface DeferredRecord {
 }
 
 export interface FakeHost extends WorldHost {
-  /** 每次 grep 的关键词，用来断言实现有没有被再次执行。 */
-  readonly grepKeywords: string[];
+  /** 事件库读取次数（range + grep）：判断实现有没有真的被执行。 */
+  storeReads(): number;
   /** 已入队、尚未渲染的延迟项；renderNext 按排队顺序消费。 */
   readonly deferred: DeferredRecord[];
   /** 经 pushEvent 落库的事件；渲染附注不走这里。 */
@@ -53,7 +53,7 @@ export function event(cursor: number, text: string, meta?: Record<string, unknow
 
 export function makeFakeHost(events: readonly EventEnvelope[] = []): FakeHost {
   const stored = [...events];
-  const grepKeywords: string[] = [];
+  let reads = 0;
   const deferred: DeferredRecord[] = [];
   const pushed: EventEnvelope[] = [];
   const rangeQueries: EventRangeQuery[] = [];
@@ -63,6 +63,7 @@ export function makeFakeHost(events: readonly EventEnvelope[] = []): FakeHost {
     latestCursor: () => (stored.length === 0 ? 0 : Math.max(...stored.map((item) => item.cursor))),
     // 按宿主契约过滤，而不是整库返回：测试才能证明壳真的只看新来信。
     range: (query) => {
+      reads += 1;
       rangeQueries.push(query);
       let items = stored.filter(
         (item) =>
@@ -81,7 +82,7 @@ export function makeFakeHost(events: readonly EventEnvelope[] = []): FakeHost {
       return stored.slice(Math.max(0, index - before), index + after + 1);
     },
     grep: (query) => {
-      grepKeywords.push(query.keyword);
+      reads += 1;
       const keyword = query.keyword.toLowerCase();
       return stored
         .filter((item) => item.text.toLowerCase().includes(keyword))
@@ -91,7 +92,7 @@ export function makeFakeHost(events: readonly EventEnvelope[] = []): FakeHost {
   };
 
   return {
-    grepKeywords,
+    storeReads: () => reads,
     deferred,
     pushed,
     rangeQueries,

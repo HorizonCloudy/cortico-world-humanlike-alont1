@@ -1,0 +1,75 @@
+/**
+ * 壳测试的共用脚手架：包根、工具调用、结果读取、来信推送与延迟附注消费。
+ * world.test 与 idiom-pack.test 共用这一份，不各抄一套。
+ */
+import assert from 'node:assert/strict';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { ToolCallContext, ToolDef, ToolOutcome } from 'cortico/core/types.ts';
+import { TOOL_EXEC, TOOL_LIST } from '../../src/world.ts';
+import type { HumanlikeRemakeWorld } from '../../src/world.ts';
+import { noopLogger, type FakeHost } from './fake-host.ts';
+
+/** 壳包根：test/helpers/ 往上两级；全包只写这一份。 */
+export const PACKAGE_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+export const callContext = (role = 'sess-1'): ToolCallContext => ({ role, log: noopLogger });
+
+export function tool(world: HumanlikeRemakeWorld, name: string): ToolDef {
+  const found = world.tools().find((item) => item.name === name);
+  assert.ok(found, `工具 ${name} 不存在`);
+  return found;
+}
+
+export const callList = async (world: HumanlikeRemakeWorld, role = 'sess-1'): Promise<string | ToolOutcome> =>
+  tool(world, TOOL_LIST).handler({}, callContext(role));
+
+export const callExec = async (
+  world: HumanlikeRemakeWorld,
+  args: Record<string, unknown>,
+  role = 'sess-1',
+): Promise<string | ToolOutcome> => tool(world, TOOL_EXEC).handler(args, callContext(role));
+
+export const textOf = (outcome: string | ToolOutcome): string =>
+  typeof outcome === 'string' ? outcome : outcome.text;
+
+export const isFailed = (outcome: string | ToolOutcome): boolean =>
+  typeof outcome !== 'string' && outcome.failed === true;
+
+export interface PushOptions {
+  readonly meta?: Record<string, unknown>;
+  readonly senderKey?: string;
+  /** 写进 meta.sessionKey；宿主没有事件到 session 的映射，测试用它标明归属。 */
+  readonly sessionKey?: string;
+}
+
+/** 推一封真正进上下文的新来信。 */
+export async function pushIncoming(host: FakeHost, text: string, options: PushOptions = {}): Promise<void> {
+  const meta = {
+    ...options.meta,
+    ...(options.sessionKey === undefined ? {} : { sessionKey: options.sessionKey }),
+  };
+  await host.pushEvent({
+    type: 'test.message',
+    ts: new Date(0).toISOString(),
+    source: 'test',
+    text,
+    ...(options.senderKey === undefined ? {} : { senderKey: options.senderKey }),
+    ...(Object.keys(meta).length === 0 ? {} : { meta }),
+  });
+}
+
+/** 推一封来信并渲染下一条附注；没有命中时返回 null。 */
+export async function ask(host: FakeHost, text: string, options: PushOptions = {}): Promise<string | null> {
+  await pushIncoming(host, text, options);
+  const rendered = await host.renderNext();
+  return rendered ?? null;
+}
+
+/** 停掉世界后把队列里作废的附注项消费掉：作废项渲染成 null 且不再续挂。 */
+export async function drainStale(host: FakeHost): Promise<void> {
+  for (let guard = 0; guard < 8; guard += 1) {
+    const next = await host.renderNext();
+    if (next === undefined) return;
+  }
+}

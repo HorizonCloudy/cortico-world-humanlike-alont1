@@ -5,11 +5,31 @@
  */
 import { BUILTIN_IMPLEMENTATIONS } from 'humanlike-playbook-schema';
 import type { ImplementationInfo } from 'humanlike-playbook-schema';
-import type { WorldHost } from 'cortico/core/types.ts';
+import type { EventEnvelope, WorldHost } from 'cortico/core/types.ts';
+import { isIncomingEvent, isRequestEvent } from './turn.ts';
+
+/**
+ * 历史读取上界：不含。`cursor === beforeCursor` 的条目被排除。
+ * 这是语义上的具名类型，不只是一个裸 number：实现必须按「开区间上界」解释。
+ */
+export type BeforeCursor = number;
 
 /** 执行实现时可用的宿主事实；不含模型，也不含网络。 */
 export interface ImplementationContext {
   readonly host: WorldHost;
+  /** 当前工具调用所属会话（ToolCallContext.role）；只用于诊断与回执。 */
+  readonly sessionId: string;
+  /**
+   * 当前会话当轮来信的起始游标：历史读取的上界（不含）。
+   * 缺省表示无法确定边界；实现必须拒绝读取，而不是退化成整库可读。
+   */
+  readonly beforeCursor?: BeforeCursor;
+  /**
+   * 当前会话观察到过的发送者键。
+   * 事件信封没有 session id，senderKey（会话/频道键）是宿主能给出的最细粒度；
+   * 空集表示无法确定当前会话，实现必须拒绝读取。
+   */
+  readonly senderKeys: ReadonlySet<string>;
 }
 
 export interface ImplementationResult {
@@ -34,9 +54,26 @@ function sharedPermissions(id: string): readonly string[] {
   return info.permissions ?? [];
 }
 
+/** 回执里最多列几条命中；再多的用总数说明。 */
+const DISPLAY_LIMIT = 5;
+
 /**
- * 本地词典：只在当前会话的事件库里查词，不联网、不读别的会话。
- * 权限名与行为一一对应：dictionary.read_current_session。
+ * 从边界往前最多扫多少条事件。range 的 limit 从区间末尾取，所以先拿到的是最近的
+ * 历史窗口；窗口内先过滤再截断，不会因为更早的命中占满 limit 而误报「没查到」。
+ * 多个发送者键时宿主只支持单个 senderKey 过滤，窗口可能被别的发送者稀释；
+ * 这是宿主查询能力的折中，超过窗口的极老词条仍可能查不到。
+ */
+const HISTORY_SCAN_LIMIT = 500;
+
+const sameTerm = (text: string, term: string): boolean => text.toLowerCase().includes(term.toLowerCase());
+
+/**
+ * 本地词典：只查当前会话的事件库，不联网、不读别的会话。
+ *
+ * 会话范围：事件没有 session id，壳把该会话的 senderKeys 与历史边界交进来；
+ * 这里按 senderKeys 过滤，并按 beforeCursor（不含）排除当轮提问。
+ * 早先的提问/请求也排除（与 direct_request 同一套问句判定），不只排本批：
+ * 否则上一轮的问题会变成下一轮的「词条」。
  */
 const LOCAL_DICTIONARY: RegisteredImplementation = {
   id: 'builtin.local_dictionary',
@@ -47,12 +84,39 @@ const LOCAL_DICTIONARY: RegisteredImplementation = {
     if (typeof term !== 'string' || term.trim() === '') {
       throw new ImplementationArgError('term 必须是非空字符串');
     }
-    const hits = ctx.host.store.grep({ keyword: term, context: 0, limit: 5 });
-    const lines = hits.flatMap((hit) => hit.events.map((event) => `[${event.cursor}] ${event.text.slice(0, 200)}`));
+    const before = ctx.beforeCursor;
+    if (before === undefined || !Number.isSafeInteger(before) || before < 1) {
+      return {
+        text: `无法确定「${term}」的历史边界（当前会话没有当轮上下文），拒绝读取本地词典。`,
+      };
+    }
+    if (ctx.senderKeys.size === 0) {
+      return { text: '无法确定当前会话的发送者范围，拒绝读取本地词典。' };
+    }
+
+    // 只在边界之前、当前会话发送者的事件里找；origin 过滤掉内部来源。
+    const scanned: EventEnvelope[] = ctx.host.store.range({
+      toCursor: before - 1,
+      origin: 'external',
+      ...(ctx.senderKeys.size === 1 ? { senderKey: [...ctx.senderKeys][0] } : {}),
+      limit: HISTORY_SCAN_LIMIT,
+    });
+    const entries = scanned.filter(
+      (event) =>
+        event.cursor < before &&
+        isIncomingEvent(event) &&
+        ctx.senderKeys.has(event.senderKey ?? '') &&
+        !isRequestEvent(event) &&
+        sameTerm(event.text, term),
+    );
+    const shown = entries.slice(-DISPLAY_LIMIT);
+
+    const lines = shown.map((event) => `[${event.cursor}] ${event.text.slice(0, 200)}`);
     return {
-      text: lines.length === 0
-        ? `本地词典：当前会话没有找到「${term}」。`
-        : `本地词典：找到「${term}」：\n${lines.join('\n')}`,
+      text:
+        lines.length === 0
+          ? `本地没查到「${term}」：当前会话的本地词典里没有这个词条。这只说明本地没有记录，不代表它不存在或有别的意思。`
+          : `本地词典：找到「${term}」：\n${lines.join('\n')}`,
     };
   },
 };

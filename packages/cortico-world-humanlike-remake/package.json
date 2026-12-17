@@ -21,6 +21,7 @@
   },
   "files": [
     "src",
+    "packs",
     "describe.json",
     "README.md",
     "CHANGELOG.md"

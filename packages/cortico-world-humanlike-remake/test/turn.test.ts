@@ -12,8 +12,12 @@ import {
   TURN_TRIGGER_TOKENS,
   incomingEvents,
   isIncomingEvent,
+  isRequestEvent,
   messageText,
+  ownBodyOf,
   planEvaluated,
+  quotedTextOf,
+  turnContextsOf,
   turnTriggersOf,
 } from '../src/turn.ts';
 
@@ -112,9 +116,123 @@ test('turnTriggersOf：一批多封来信合并事实，不取最后一封', () 
   assert.equal(known.has('speaker_unknown'), false);
 });
 
+test('quotedTextOf：只认信封上明确标出的引用字段', () => {
+  assert.equal(quotedTextOf({ quote: '原话' }), '原话');
+  assert.equal(quotedTextOf({ quote: { text: '原话' } }), '原话');
+  assert.equal(quotedTextOf({ reply: { messageText: '原话' } }), '原话');
+  assert.equal(quotedTextOf({ quoted: '原话' }), '原话');
+  assert.equal(quotedTextOf({}), '');
+  assert.equal(quotedTextOf(undefined), '');
+  assert.equal(quotedTextOf({ quote: 42 }), '', '非字符串/对象不当引用');
+});
+
+test('ownBodyOf：正文去掉引用原话（全部出现，不只第一处）', () => {
+  assert.deepEqual(
+    ownBodyOf(makeEvent({ text: '[回复] 蓝灯是什么意思？', meta: { quote: '蓝灯是什么意思？' } })),
+    { text: '[回复]', quoted: true, ambiguous: false },
+  );
+  assert.deepEqual(
+    ownBodyOf(makeEvent({ text: '蓝灯是什么意思？', meta: { quote: '蓝灯是什么意思？' } })),
+    { text: '', quoted: true, ambiguous: false },
+  );
+  assert.deepEqual(ownBodyOf(makeEvent({ text: '普通正文' })), {
+    text: '普通正文',
+    quoted: false,
+    ambiguous: false,
+  });
+  // 同一句引用在正文里出现两次：两处都去掉，不留残片。
+  assert.equal(
+    ownBodyOf(makeEvent({ text: '蓝灯 蓝灯', meta: { quote: '蓝灯' } })).text,
+    '',
+  );
+  // 引用被括号包裹：剥掉括号后只剩括号，不算本人正文。
+  assert.equal(
+    ownBodyOf(makeEvent({ text: '「蓝灯是什么意思？」', meta: { quote: '蓝灯是什么意思？' } })).text,
+    '',
+  );
+});
+
+test('ownBodyOf：引用被截断或在正文里找不到时，不把整段当本人正文', () => {
+  const truncated = ownBodyOf(makeEvent({ text: '蓝灯是什么意思？我也想问', meta: { quote: '蓝灯是什么…' } }));
+  assert.deepEqual(truncated, { text: '', quoted: true, ambiguous: true });
+
+  const missing = ownBodyOf(makeEvent({ text: '蓝灯是什么意思？', meta: { quote: '完全不同的原话' } }));
+  assert.deepEqual(missing, { text: '', quoted: true, ambiguous: true });
+
+  // 反例：带省略号的引用不能被当成本人问句。
+  const triggers = turnTriggersOf(
+    incomingEvents([makeEvent({ text: '蓝灯是什么…我也想问？', meta: { quote: '蓝灯是什么…' } })]),
+  );
+  assert.equal(triggers.has('direct_request'), false);
+  assert.equal(triggers.has('quoted_only'), true);
+});
+
+test('turnTriggersOf：只引用别人的提问时 quoted_only，不把引用当成本人的请求', () => {
+  const quoteOnly = turnTriggersOf(
+    incomingEvents([makeEvent({ text: '蓝灯是什么意思？', meta: { quote: '蓝灯是什么意思？' } })]),
+  );
+  assert.equal(quoteOnly.has('quoted_only'), true);
+  assert.equal(quoteOnly.has('direct_request'), false);
+
+  const withOwn = turnTriggersOf(
+    incomingEvents([
+      makeEvent({ text: '蓝灯是什么意思？我也想问：为什么叫蓝灯？', meta: { quote: '蓝灯是什么意思？' } }),
+    ]),
+  );
+  assert.equal(withOwn.has('quoted_only'), false);
+  assert.equal(withOwn.has('direct_request'), true);
+});
+
+test('turnTriggersOf：direct_request 只认带问句/请求标记或显式 @ 的正文', () => {
+  const cases: Array<[string, EventEnvelope, boolean]> = [
+    ['疑问词', makeEvent({ text: '蓝灯是什么意思' }), true],
+    ['问号', makeEvent({ text: '在吗？' }), true],
+    ['请求', makeEvent({ text: '帮我查一下蓝灯' }), true],
+    ['私聊也要有标记', makeEvent({ text: '今天天气不错', senderKey: 'private:u-1' }), false],
+    ['私聊问句', makeEvent({ text: '今天天气怎么样？', senderKey: 'private:u-1' }), true],
+    ['群里 @', makeEvent({ text: '今天天气不错', senderKey: 'group:1', meta: { atMe: true } }), true],
+    ['普通闲聊', makeEvent({ text: '今天天气不错', senderKey: 'group:1' }), false],
+    ['闲聊带呢', makeEvent({ text: '今天天气不错呢', senderKey: 'group:1' }), false],
+    ['闲聊带吗', makeEvent({ text: '吃了吗', senderKey: 'group:1' }), false],
+    ['没什么', makeEvent({ text: '没什么', senderKey: 'group:1' }), false],
+    ['没什么意思', makeEvent({ text: '没什么意思', senderKey: 'group:1' }), false],
+  ];
+  for (const [name, event, expected] of cases) {
+    assert.equal(turnTriggersOf(incomingEvents([event])).has('direct_request'), expected, name);
+  }
+});
+
+test('isRequestEvent：与 direct_request 同一套判定，供词典排除早先提问', () => {
+  assert.equal(isRequestEvent(makeEvent({ text: '蓝灯是什么意思？' })), true);
+  assert.equal(isRequestEvent(makeEvent({ text: '今天天气不错' })), false);
+  // 只引用别人的提问：不是本人的请求。
+  assert.equal(isRequestEvent(makeEvent({ text: '蓝灯是什么意思？', meta: { quote: '蓝灯是什么意思？' } })), false);
+});
+
+test('turnContextsOf：按会话分组，senderKeys 按会话累积', () => {
+  const a1 = makeEvent({ cursor: 1, text: '在吗？', senderKey: 'group:1', meta: { sessionKey: 's-a' } });
+  const b = makeEvent({ cursor: 2, text: '天气不错', senderKey: 'private:2', meta: { sessionKey: 's-b' } });
+  const a2 = makeEvent({ cursor: 3, text: '', senderKey: 'group:1', meta: { sessionKey: 's-a' } });
+  const map = turnContextsOf([a1, b, a2]);
+
+  assert.deepEqual([...map.keys()].sort(), ['s-a', 's-b']);
+  assert.equal(map.get('s-a')?.fromCursor, 1);
+  assert.equal(map.get('s-a')?.lastCursor, 3);
+  assert.equal(map.get('s-a')?.triggers.has('direct_request'), true);
+  assert.equal(map.get('s-b')?.triggers.has('direct_request'), false);
+  assert.deepEqual([...(map.get('s-a')?.senderKeys ?? [])], ['group:1']);
+
+  // 同一会话的下一批：旧的发送者范围保留，新的并进来。
+  const again = turnContextsOf(
+    [makeEvent({ cursor: 4, text: 'x', senderKey: 'group:9', meta: { sessionKey: 's-a' } })],
+    map,
+  );
+  assert.deepEqual([...(again.get('s-a')?.senderKeys ?? [])].sort(), ['group:1', 'group:9']);
+});
+
 test('planEvaluated：引用无法评估的触发词一律不挂载并记入 unevaluable', () => {
   const modules = [
-    mod('quoted', { when: ['always'], unless: ['quoted_only'] }),
+    mod('quoted', { when: ['always'], unless: ['history_only'] }),
     mod('plain'),
     mod('invented', { when: ['invented'] }),
   ];
@@ -122,7 +240,7 @@ test('planEvaluated：引用无法评估的触发词一律不挂载并记入 une
   const { plan, unevaluable } = planEvaluated(modules, TURN_TRIGGER_TOKENS, facts);
 
   assert.deepEqual(plan.mounted.map((item) => item.id), ['plain']);
-  assert.deepEqual(unevaluable, [{ id: 'quoted', tokens: ['quoted_only'] }]);
+  assert.deepEqual(unevaluable, [{ id: 'quoted', tokens: ['history_only'] }]);
   // 词表外的词交给 planTurn 报 unknown_trigger，不抢诊断。
   assert.equal(plan.skipped.find((item) => item.id === 'invented')?.reason, 'unknown_trigger');
   assert.equal(unevaluable.some((item) => item.id === 'invented'), false);

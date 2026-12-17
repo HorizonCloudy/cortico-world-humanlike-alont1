@@ -1,7 +1,7 @@
 /**
  * 人味·重制壳：只对模型暴露 humanlike_list 与 humanlike_exec，这里只做编排。
  *
- * 本票的范围（#4、#5）：
+ * 本包的范围（#4、#5；#6 修正多会话与会话范围）：
  * - 从数据目录读包，静态校验后挂载；未启用/校验失败不挂载。
  * - list 只列当前可用能力；exec 每次都重新校验会话、发言人、包版本、实现、参数与授权。
  * - A 级授权台账（内存 + 设置文件）与最小回执去重。
@@ -10,6 +10,7 @@
  *   工具详细内容随 exec 回执按需返回。动态内容绝不进系统前缀。
  * - 触发词可评估性：模块引用本轮无法评估的词时不挂载（fail-closed），不再让
  *   unless 永不命中；纯提示词包只用 always，不受影响。
+ * - 当轮事实按会话分区：工具入口只取自己的那一份，不跨会话借用。
  *
  * 不在本票：三级授权与面板确认（#8）、完整回执（#10）。
  */
@@ -44,14 +45,14 @@ import {
   CONTEXT_FREE_TRIGGERS,
   CONTEXT_FREE_TRIGGER_TOKENS,
   TURN_SCAN_LIMIT,
-  TURN_TRIGGER_TOKENS,
   incomingEvents,
   latestCursorOf,
   planEvaluated,
+  sessionKeyOf,
+  turnContextsOf,
   turnNoteText,
-  turnTriggersOf,
 } from './turn.ts';
-import type { EvaluatedPlan, UnevaluableModule } from './turn.ts';
+import type { EvaluatedPlan, TurnContext, UnevaluableModule } from './turn.ts';
 import { isRecord, messageOf } from './util.ts';
 
 export const TOOL_LIST = 'humanlike_list';
@@ -115,15 +116,24 @@ export class HumanlikeRemakeWorld implements World {
   private readonly notePump = new TurnNotePump((host) => this.computeTurnNote(host));
   private host: WorldHost | undefined;
   private packState: PackLoadResult;
+  /** 当前挂载的包 id；变化时清空当轮上下文，不让旧包的触发事实进新包。 */
+  private activePackId: string;
   /**
    * 已经出过附注的最后一封来信游标。
    * 只按实际看到的来信推进，不按 latestCursor（它含尚未投递的事件）；
    * 游标回退（事件库重建）时对齐到新末尾，不长期不投递。
    */
   private lastNotedCursor: number | undefined;
+  /**
+   * 按会话分区的当轮事实。工具入口（list/exec）只取 ctx.role 对应的那一份：
+   * 别的会话的提问不能给它挂载，它的闲聊也不能挤掉别的会话。
+   * 切包、游标回退、无来信批次、断开宿主都会清空或失效。
+   */
+  private readonly turns = new Map<string, TurnContext>();
 
   constructor(opts: HumanlikeRemakeOptions) {
     this.opts = opts;
+    this.activePackId = opts.cfg.activePack.trim();
     const dir = join(opts.dataDir, DATA_NAMESPACE);
     this.ledger = new AuthorizationLedger(join(dir, 'settings.json'));
     this.receipts = new ReceiptStore(join(dir, 'receipts.json'));
@@ -139,10 +149,15 @@ export class HumanlikeRemakeWorld implements World {
     });
   }
 
-  /** 定时与启动时重读；配置热改后下一轮生效。 */
+  /** 定时与启动时重读；配置热改后下一轮生效。切包时清空当轮上下文。 */
   refresh(): void {
     this.ledger.refresh();
     this.packState = this.loadCurrentPack();
+    const activePack = this.opts.cfg.activePack.trim();
+    if (activePack !== this.activePackId) {
+      this.activePackId = activePack;
+      this.turns.clear();
+    }
     this.refreshPrefix();
   }
 
@@ -200,6 +215,16 @@ export class HumanlikeRemakeWorld implements World {
     return planEvaluated(pack.modules, evaluable, this.factsFor(pack, sessionId, triggers));
   }
 
+  /**
+   * 工具入口（list/exec）的触发上下文：只取当前会话（ToolCallContext.role）的那一份。
+   * 没有这一会话的当轮事实时返回 undefined，调用方退回无上下文词表；
+   * 绝不借用别的会话的触发事实。
+   */
+  private entryContext(ctx: ToolCallContext): TurnContext | undefined {
+    const key = typeof ctx.role === 'string' ? ctx.role.trim() : '';
+    return key === '' ? undefined : this.turns.get(key);
+  }
+
   private renderStaticPrefix(pack: LoadedPack): string {
     const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
     const parts: string[] = [];
@@ -246,25 +271,37 @@ export class HumanlikeRemakeWorld implements World {
     const incoming = incomingEvents(events);
     if (incoming.length === 0) {
       // 没有来信：推进到末尾是安全的（新事件的游标一定更大），避免每轮重扫。
+      // 这一批无法归属到任何会话，已有的当轮事实全部失效，免得下一轮借用。
       this.lastNotedCursor = latest;
+      this.turns.clear();
       return null;
     }
     this.lastNotedCursor = incoming.reduce((max, event) => Math.max(max, event.cursor), from);
+
+    // 按会话分组存事实：A 的提问与 B 的闲聊互不覆盖。
+    const contexts = turnContextsOf(incoming, this.turns);
+    for (const [key, context] of contexts) this.turns.set(key, context);
+
+    // 一次渲染只投一条附注：取本批最后一封来信所属的会话，别的会话只存不渲染，
+    // 不把 A 的正文投进 B 的上下文。
+    const current = contexts.get(sessionKeyOf(incoming[incoming.length - 1]));
+    if (current === undefined) return null;
     if (!this.packState.ok) return null;
 
     const pack = this.packState.pack;
     this.ledger.refresh();
-    const { plan } = this.planFor(pack, TURN_TRIGGER_TOKENS, turnTriggersOf(incoming));
+    const { plan } = this.planFor(pack, current.evaluable, current.triggers);
     return turnNoteText(pack.modules, pack.files, plan) ?? null;
   }
 
   /**
    * 游标基线：首次挂载或回退时对齐末尾，不追挂载前的历史。
-   * start 与附注渲染共用这一条，不各写一份。返回是否刚对齐。
+   * 回退说明事件库换过了，旧的当轮事实一律作废。start 与附注渲染共用这一条。
    */
   private alignBaseline(latest: number): boolean {
     if (this.lastNotedCursor !== undefined && this.lastNotedCursor <= latest) return false;
     this.lastNotedCursor = latest;
+    this.turns.clear();
     return true;
   }
 
@@ -355,10 +392,11 @@ export class HumanlikeRemakeWorld implements World {
 
     // 一次调用只刷新一次台账、只规划一次。
     this.ledger.refresh();
+    const turn = this.entryContext(ctx);
     const { plan, unevaluable } = this.planFor(
       pack,
-      CONTEXT_FREE_TRIGGER_TOKENS,
-      CONTEXT_FREE_TRIGGERS,
+      turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
+      turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
       session.id,
     );
     const lines: string[] = [];
@@ -412,10 +450,11 @@ export class HumanlikeRemakeWorld implements World {
 
     // 一次调用只刷新一次台账、只规划一次，后面都用这份结果。
     this.ledger.refresh();
+    const turn = this.entryContext(ctx);
     const { plan, unevaluable } = this.planFor(
       pack,
-      CONTEXT_FREE_TRIGGER_TOKENS,
-      CONTEXT_FREE_TRIGGERS,
+      turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
+      turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
       session.id,
     );
     const availability = this.checkAvailability(pack, plan, unevaluable, moduleId, toolId, session.id);
@@ -458,7 +497,13 @@ export class HumanlikeRemakeWorld implements World {
 
     let text: string;
     try {
-      const result = await availability.implementation.run(innerArgs, { host });
+      const result = await availability.implementation.run(innerArgs, {
+        host,
+        sessionId: session.id,
+        senderKeys: turn?.senderKeys ?? new Set<string>(),
+        // 只读历史时排除本批来信：提问里出现词本身不算词条。
+        ...(turn === undefined ? {} : { beforeCursor: turn.fromCursor }),
+      });
       // tool_receipt 通道按需返回：模块声明了它，详细说明就随这次回执一起给出。
       const detail = availability.module.inject.includes('tool_receipt')
         ? promptTextOf(availability.pack.files, availability.module.prompt)
@@ -558,10 +603,11 @@ export class HumanlikeRemakeWorld implements World {
 
   /* ── 生命周期 ────────────────────────────────────────────────── */
 
-  /** 断开宿主并作废旧附注：队列里还没渲染的项一律变成 null。 */
+  /** 断开宿主并作废旧附注：队列里还没渲染的项一律变成 null，各会话的当轮事实也一并失效。 */
   private detachHost(): void {
     this.notePump.detach();
     this.host = undefined;
+    this.turns.clear();
   }
 
   async start(host: WorldHost): Promise<void> {

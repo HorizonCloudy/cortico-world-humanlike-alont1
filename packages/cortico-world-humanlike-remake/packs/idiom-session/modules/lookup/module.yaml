@@ -1,0 +1,14 @@
+id: lookup
+when: [direct_request]
+inject: [turn_event, tool_receipt]
+priority: 10
+conflictGroup: term_lookup
+prompt: modules/lookup/prompt.md
+enabledBy: lookup.enabled
+tools:
+  - id: lookup_local
+    implementation: builtin.local_dictionary
+    permissions: [dictionary.read_current_session]
+    input: {term: string}
+    # 实现的返回值只有正文（ImplementationResult = {text}）；这里照实声明。
+    output: {text: string}

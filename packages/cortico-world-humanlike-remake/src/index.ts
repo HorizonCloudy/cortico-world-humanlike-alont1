@@ -61,6 +61,7 @@ export { HUMANLIKE_REMAKE_CONFIG_GROUP, HUMANLIKE_REMAKE_DEFAULTS } from './conf
 export type { HumanlikeRemakeSection } from './config.ts';
 export { HumanlikeRemakeWorld, TOOL_EXEC, TOOL_LIST } from './world.ts';
 export { AuthorizationLedger, authorizationKey } from './ledger.ts';
+export type { ShellSettingsFile } from './ledger.ts';
 export { readLegacyEnableGate } from './legacy.ts';
 export type { LegacyGate } from './legacy.ts';
 export { isInsideRoot, loadPack } from './loader.ts';

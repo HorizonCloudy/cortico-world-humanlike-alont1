@@ -4,8 +4,6 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import type { ToolCallContext, ToolDef, ToolOutcome } from 'cortico/core/types.ts';
 import { exportDescribe } from 'cortico/extensions/describe-export.ts';
 import {
   AuthorizationLedger,
@@ -20,9 +18,15 @@ import {
 } from '../src/index.ts';
 import type { ModuleFixture } from './helpers/pack.ts';
 import { defaultModule, purePromptPack, tempDir, writePack } from './helpers/pack.ts';
-import { event, makeFakeHost, noopLogger, type FakeHost } from './helpers/fake-host.ts';
-
-const PACKAGE_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
+import { event, makeFakeHost, type FakeHost } from './helpers/fake-host.ts';
+import {
+  PACKAGE_DIR,
+  callExec,
+  callList,
+  isFailed,
+  pushIncoming,
+  textOf,
+} from './helpers/world.ts';
 
 interface GrantFixture {
   readonly toolId: string;
@@ -48,6 +52,8 @@ interface HarnessOptions {
 
 interface Harness {
   readonly world: HumanlikeRemakeWorld;
+  /** 可变的配置引用：测试可以改 activePack 再 refresh，模拟切包。 */
+  readonly cfg: { enabled: boolean; activePack: string; packsRoot: string };
   readonly host: FakeHost;
   readonly dataDir: string;
   readonly botDir: string;
@@ -109,8 +115,9 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
   const settingsPath = join(dataDir, 'humanlike-remake', 'settings.json');
   if (options.grants !== undefined && options.grants.length > 0) writeGrants(settingsPath, options.grants);
 
+  const cfg = { enabled: true, activePack: options.activePack ?? 'test-pack', packsRoot: '' };
   const world = new HumanlikeRemakeWorld({
-    cfg: { enabled: true, activePack: options.activePack ?? 'test-pack', packsRoot: '' },
+    cfg,
     botDir,
     dataDir,
     packageDir: PACKAGE_DIR,
@@ -118,7 +125,7 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
   t.after(async () => {
     await world.stop();
   });
-  const baseHost = makeFakeHost([event(1, '会话里聊到了蓝灯。')]);
+  const baseHost = makeFakeHost([{ ...event(1, '词典：蓝灯 = 指对方突然沉默。'), senderKey: 'sess-1' }]);
   let failDeferred = options.failDeferredOnce === true;
   const host: FakeHost = failDeferred
     ? {
@@ -135,6 +142,7 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
   if (options.start !== false) await world.start(host);
   return {
     world,
+    cfg,
     host,
     dataDir,
     botDir,
@@ -142,44 +150,6 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
     receiptsPath: join(dataDir, 'humanlike-remake', 'receipts.json'),
   };
 }
-
-const callContext = (role = 'sess-1'): ToolCallContext => ({ role, log: noopLogger });
-
-function tool(world: HumanlikeRemakeWorld, name: string): ToolDef {
-  const found = world.tools().find((item) => item.name === name);
-  assert.ok(found, `工具 ${name} 不存在`);
-  return found;
-}
-
-const callList = async (world: HumanlikeRemakeWorld, role = 'sess-1'): Promise<string | ToolOutcome> =>
-  tool(world, TOOL_LIST).handler({}, callContext(role));
-
-const callExec = async (
-  world: HumanlikeRemakeWorld,
-  args: Record<string, unknown>,
-  role = 'sess-1',
-): Promise<string | ToolOutcome> => tool(world, TOOL_EXEC).handler(args, callContext(role));
-
-const textOf = (outcome: string | ToolOutcome): string => (typeof outcome === 'string' ? outcome : outcome.text);
-const isFailed = (outcome: string | ToolOutcome): boolean =>
-  typeof outcome !== 'string' && outcome.failed === true;
-
-/** 模拟一封真正进上下文的新来信；附注只看它之后的事件。 */
-const pushIncoming = async (
-  h: Harness,
-  text: string,
-  meta?: Record<string, unknown>,
-  senderKey?: string,
-): Promise<void> => {
-  await h.host.pushEvent({
-    type: 'test.message',
-    ts: new Date(0).toISOString(),
-    source: 'test',
-    text,
-    ...(senderKey === undefined ? {} : { senderKey }),
-    ...(meta === undefined ? {} : { meta }),
-  });
-};
 
 const baseExec = {
   operationId: 'op-1',
@@ -279,6 +249,8 @@ test('exec：会话、发言人、包版本、参数、授权任一不满足都�
     assert.doesNotMatch(textOf(outcome), /本地词典/, `${item.name} 不满足时不应返回数据`);
   }
 
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
   const control = await callExec(h.world, { ...baseExec, operationId: 'op-ok' });
   assert.equal(isFailed(control), false, textOf(control));
   assert.match(textOf(control), /本地词典/);
@@ -286,6 +258,8 @@ test('exec：会话、发言人、包版本、参数、授权任一不满足都�
 
 test('直接 exec 与先 list 再 exec 结果一致；同一 operationId 返回同一回执', async (t) => {
   const h = await harness(t, { grants: [{ toolId: 'lookup_local' }] });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
 
   const direct = await callExec(h.world, { ...baseExec, operationId: 'op-a' });
   const listed = await callList(h.world);
@@ -293,10 +267,10 @@ test('直接 exec 与先 list 再 exec 结果一致；同一 operationId 返回�
   const afterList = await callExec(h.world, { ...baseExec, operationId: 'op-b' });
   assert.equal(textOf(direct), textOf(afterList));
 
-  const grepsBefore = h.host.grepKeywords.length;
+  const readsBefore = h.host.storeReads();
   const repeated = await callExec(h.world, { ...baseExec, operationId: 'op-a' });
   assert.equal(textOf(repeated), textOf(direct));
-  assert.equal(h.host.grepKeywords.length, grepsBefore, '重复 operationId 不应再次执行实现');
+  assert.equal(h.host.storeReads(), readsBefore, '重复 operationId 不应再次执行实现');
 
   const conflict = await callExec(h.world, { ...baseExec, operationId: 'op-a', args: { term: '别的' } });
   assert.ok(isFailed(conflict));
@@ -448,7 +422,7 @@ test('当轮附注：零工具调用的一轮也拿到纯提示词模块正文',
   assert.equal(await h.host.renderNext(), null, '没有新来信时不投递');
   assert.equal(h.host.pushed.length, 0, '附注不推即时事件');
 
-  await pushIncoming(h, '在吗？');
+  await pushIncoming(h.host, '在吗？');
   const note = await h.host.renderNext();
   assert.equal(typeof note, 'string');
   assert.match(note as string, /口风提示：先听人说完，再答。/);
@@ -489,7 +463,7 @@ test('当轮附注：多轮之后静态前缀哈希不变，只有附注内容�
   assert.match(prefix(), /固定前缀正文/);
   assert.doesNotMatch(prefix(), /口风提示|已确认发言人/);
 
-  await pushIncoming(h, '第一封');
+  await pushIncoming(h.host, '第一封');
   const first = await h.host.renderNext();
   assert.equal(typeof first, 'string');
   assert.match(first as string, /口风提示/);
@@ -498,7 +472,7 @@ test('当轮附注：多轮之后静态前缀哈希不变，只有附注内容�
   h.world.refresh();
   assert.equal(hash(), before, '第一轮之后前缀逐字节不变');
 
-  await pushIncoming(h, '第二封', { senderId: 'u-1' });
+  await pushIncoming(h.host, '第二封', { meta: { senderId: 'u-1' } });
   const second = await h.host.renderNext();
   assert.match(second as string, /已确认发言人/);
   assert.notEqual(second, first, '事实变化只改附注');
@@ -521,7 +495,7 @@ test('回执通道：tool_receipt 模块正文只在 exec 回执里按需返回'
 
   assert.doesNotMatch(h.world.envPromptVars()?.['humanlike_static_prefix'] ?? '', /详细查词说明/);
 
-  await pushIncoming(h, '蓝灯是什么意思？');
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
   const note = await h.host.renderNext();
   assert.doesNotMatch(note ?? '', /详细查词说明/);
 
@@ -548,7 +522,7 @@ test('纯提示词模块只声明 tool_receipt 时壳不挂载（共享校验器
   assert.equal(loaded.ok, false);
   if (!loaded.ok) assert.ok(loaded.issues.some((issue) => issue.code === 'E_INJECT_SHAPE'));
 
-  await pushIncoming(h, '新来信');
+  await pushIncoming(h.host, '新来信');
   assert.equal(await h.host.renderNext(), null, '不挂载就不进当轮附注');
 
   const listed = textOf(await callList(h.world));
@@ -675,17 +649,21 @@ test('回执按会话分区：不同会话复用同一 operationId 不互相占�
     ],
   });
 
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-2', sessionKey: 'sess-2' });
+  await h.host.renderNext();
+  const readsBefore = h.host.storeReads();
   const first = await callExec(h.world, { ...baseExec, operationId: 'op-shared' }, 'sess-1');
   assert.equal(isFailed(first), false, textOf(first));
-  assert.equal(h.host.grepKeywords.length, 1);
+  assert.equal(h.host.storeReads(), readsBefore + 1);
 
   const second = await callExec(h.world, { ...baseExec, operationId: 'op-shared' }, 'sess-2');
   assert.equal(isFailed(second), false, textOf(second));
-  assert.equal(h.host.grepKeywords.length, 2, '同一 operationId 在另一个会话应重新执行');
+  assert.equal(h.host.storeReads(), readsBefore + 2, '同一 operationId 在另一个会话应重新执行');
 
   const repeat = await callExec(h.world, { ...baseExec, operationId: 'op-shared' }, 'sess-1');
   assert.equal(textOf(repeat), textOf(first));
-  assert.equal(h.host.grepKeywords.length, 2, '本会话重复调用才走回执');
+  assert.equal(h.host.storeReads(), readsBefore + 2, '本会话重复调用才走回执');
 
   const otherSession = await callExec(h.world, { ...baseExec, operationId: 'op-other' }, 'sess-3');
   assert.ok(isFailed(otherSession));
@@ -702,7 +680,7 @@ test('回执损坏时拒绝执行，不调用实现', async (t) => {
     const outcome = await callExec(h.world, { ...baseExec, operationId: `op-broken-${index}` });
     assert.ok(isFailed(outcome), textOf(outcome));
     assert.match(textOf(outcome), /回执账本/);
-    assert.equal(h.host.grepKeywords.length, 0, '无法确认是否重复时不应执行实现');
+    assert.equal(h.host.storeReads(), 0, '无法确认是否重复时不应执行实现');
   }
 });
 
@@ -722,6 +700,8 @@ test('不写 config.json；失败不写回执，成功才写；设置文件只�
   assert.ok(isFailed(denied));
   assert.equal(existsSync(h.receiptsPath), false, '失败的调用不写回执');
 
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
   const ok = await callExec(h.world, { ...baseExec, operationId: 'op-ok' });
   assert.equal(isFailed(ok), false, textOf(ok));
   assert.equal(existsSync(h.receiptsPath), true);
@@ -753,8 +733,11 @@ test('checkArgs：扁平类型表校验必填、类型与未知键', async (t) =
     assert.match(textOf(outcome), item.reason);
   }
 
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
   const ok = await callExec(h.world, { ...baseExec, operationId: 'op-args-ok', args: { term: '蓝灯' } });
   assert.equal(isFailed(ok), false, textOf(ok));
+  assert.match(textOf(ok), /本地词典/, '有当轮上下文时才真正读到词典');
 });
 
 test('checkArgs 用 Object.hasOwn：原型链上的键不算已声明', async (t) => {
@@ -822,15 +805,15 @@ test('start 重复调用不抛错，stop 幂等', async (t) => {
   await h.world.stop();
 });
 
-test('不可评估的触发词 fail-closed：unless: [quoted_only] 不再永不命中', async (t) => {
+test('不可评估的触发词 fail-closed：unless: [history_only] 不再永不命中', async (t) => {
   const h = await harness(t, {
     modules: [
       defaultModule({
         id: 'quoted',
         when: ['always'],
-        unless: ['quoted_only'],
+        unless: ['history_only'],
         inject: ['static_prefix', 'turn_event'],
-        prompt: '引用才出现的正文。',
+        prompt: '历史才出现的正文。',
         tools: [{ id: 'lookup_quoted' }],
       }),
       defaultModule({ id: 'plain', when: ['always'], inject: ['turn_event'], tools: [], prompt: '常驻附注正文。' }),
@@ -838,15 +821,15 @@ test('不可评估的触发词 fail-closed：unless: [quoted_only] 不再永不�
     grants: [{ toolId: 'lookup_quoted' }],
   });
 
-  assert.doesNotMatch(h.world.envPromptVars()?.['humanlike_static_prefix'] ?? '', /引用才出现的正文/);
+  assert.doesNotMatch(h.world.envPromptVars()?.['humanlike_static_prefix'] ?? '', /历史才出现的正文/);
 
   const listed = textOf(await callList(h.world));
-  assert.match(listed, /quoted：未挂载（引用了本次无法评估的触发词：quoted_only）/);
+  assert.match(listed, /quoted：未挂载（引用了本次无法评估的触发词：history_only）/);
 
-  await pushIncoming(h, '在吗');
+  await pushIncoming(h.host, '在吗');
   const note = await h.host.renderNext();
   assert.match(note ?? '', /常驻附注正文/);
-  assert.doesNotMatch(note ?? '', /引用才出现的正文/);
+  assert.doesNotMatch(note ?? '', /历史才出现的正文/);
 
   const outcome = await callExec(h.world, {
     ...baseExec,
@@ -859,14 +842,35 @@ test('不可评估的触发词 fail-closed：unless: [quoted_only] 不再永不�
   assert.doesNotMatch(textOf(outcome), /本地词典/);
 });
 
+test('quoted_only 在当轮可评估：只引用别人提问时 unless 命中、不挂载', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({
+        id: 'guard',
+        when: ['always'],
+        unless: ['quoted_only'],
+        inject: ['turn_event'],
+        tools: [],
+        prompt: '引用守卫正文。',
+      }),
+    ],
+  });
+
+  await pushIncoming(h.host, '蓝灯是什么意思？', { meta: { quote: '蓝灯是什么意思？' } });
+  assert.equal(await h.host.renderNext(), null, '整批只有引用时不挂载');
+
+  await pushIncoming(h.host, '蓝灯是什么意思？');
+  assert.match((await h.host.renderNext()) ?? '', /引用守卫正文/);
+});
+
 test('当轮附注：一批多封来信合并事实，后一封空文本不盖掉前一封的 direct_request', async (t) => {
   const h = await harness(t, {
     modules: [
       defaultModule({ id: 'req', when: ['direct_request'], inject: ['turn_event'], tools: [], prompt: '请求附注。' }),
     ],
   });
-  await pushIncoming(h, '有正文');
-  await pushIncoming(h, '');
+  await pushIncoming(h.host, '有正文吗？');
+  await pushIncoming(h.host, '');
   assert.match((await h.host.renderNext()) ?? '', /请求附注/);
 });
 
@@ -876,7 +880,7 @@ test('当轮附注：游标只推进到最后一封来信，不按 latestCursor 
       defaultModule({ id: 'req', when: ['direct_request'], inject: ['turn_event'], tools: [], prompt: '请求附注。' }),
     ],
   });
-  await pushIncoming(h, '第一封');
+  await pushIncoming(h.host, '第一封？');
   await h.host.pushEvent({
     type: 'test.message',
     ts: new Date(0).toISOString(),
@@ -893,7 +897,7 @@ test('当轮附注：游标只推进到最后一封来信，不按 latestCursor 
 
 test('重挂防重：stop→start 后旧队列项渲染成 null，不重复投递', async (t) => {
   const h = await harness(t, { modules: purePromptPack() });
-  await pushIncoming(h, '第一封');
+  await pushIncoming(h.host, '第一封');
   assert.match((await h.host.renderNext()) ?? '', /口风提示/);
 
   await h.world.stop();
@@ -901,7 +905,7 @@ test('重挂防重：stop→start 后旧队列项渲染成 null，不重复投�
   // 队列里还留着断开前的那一项：代数失效，必须渲染成 null。
   assert.equal(await h.host.renderNext(), null);
   // 新挂的项不受旧项影响。
-  await pushIncoming(h, '第二封');
+  await pushIncoming(h.host, '第二封');
   assert.match((await h.host.renderNext()) ?? '', /口风提示/);
 });
 
@@ -912,7 +916,7 @@ test('附注入队失败不卡死：pushDeferred 抛错后下一次 start 仍能
   await h.world.start(h.host);
   assert.equal(h.host.deferred.length, 1, '失败只清在途标记，下一次还能重新排队');
 
-  await pushIncoming(h, '在吗');
+  await pushIncoming(h.host, '在吗');
   assert.match((await h.host.renderNext()) ?? '', /口风提示/);
 });
 
@@ -944,7 +948,7 @@ test('长停用后只从末尾按 limit 读取，仍能拿到最后一封来信�
       text: `积压 ${index}`,
     });
   }
-  await pushIncoming(h, '最后一封');
+  await pushIncoming(h.host, '最后一封');
 
   assert.match((await h.host.renderNext()) ?? '', /口风提示/);
   const query = h.host.rangeQueries.at(-1);
@@ -961,14 +965,115 @@ test('当轮附注：direct_request 与 scene_group/scene_private 真的进入�
     ],
   });
 
-  await pushIncoming(h, '在吗', undefined, 'group:42');
+  await pushIncoming(h.host, '在吗？', { senderKey: 'group:42' });
   const groupNote = await h.host.renderNext();
   assert.match(groupNote ?? '', /请求附注/);
   assert.match(groupNote ?? '', /群聊附注/);
   assert.doesNotMatch(groupNote ?? '', /私聊附注/);
 
-  await pushIncoming(h, '', undefined, 'private:u-1');
+  await pushIncoming(h.host, '', { senderKey: 'private:u-1' });
   const privateNote = await h.host.renderNext();
   assert.match(privateNote ?? '', /私聊附注/);
   assert.doesNotMatch(privateNote ?? '', /请求附注|群聊附注/);
+});
+
+test('多会话不串用：A 的提问不被 B 的闲聊挤掉，B 也拿不到 A 的当轮事实', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'lookup', when: ['direct_request'], inject: ['turn_event'], tools: [{ id: 'lookup_local' }] }),
+    ],
+    grants: [
+      { toolId: 'lookup_local', scope: 'session:sess-a' },
+      { toolId: 'lookup_local', scope: 'session:sess-b' },
+    ],
+  });
+
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'private:u-a', sessionKey: 'sess-a' });
+  assert.match((await h.host.renderNext()) ?? '', /模块 lookup 的固定提示词/);
+
+  // B 的闲聊：只更新 B 的上下文，不清掉 A 的。
+  await pushIncoming(h.host, '今天天气不错', { senderKey: 'private:u-b', sessionKey: 'sess-b' });
+  assert.equal(await h.host.renderNext(), null);
+
+  assert.match(textOf(await callList(h.world, 'sess-a')), /lookup\/lookup_local/, 'A 的当轮提问仍然有效');
+  assert.doesNotMatch(
+    textOf(await callList(h.world, 'sess-b')),
+    /lookup\/lookup_local/,
+    'B 不能借 A 的 direct_request 挂载',
+  );
+
+  const execB = await callExec(h.world, baseExec, 'sess-b');
+  assert.ok(isFailed(execB));
+  assert.match(textOf(execB), /触发条件不满足/);
+  assert.doesNotMatch(textOf(execB), /本地词典/);
+});
+
+test('切包 refresh 让当轮上下文失效：不把旧包的 direct_request 带进新包', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'lookup', when: ['direct_request'], inject: ['turn_event'], tools: [{ id: 'lookup_local' }] }),
+    ],
+    grants: [{ toolId: 'lookup_local' }],
+  });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+  assert.match(textOf(await callList(h.world)), /lookup\/lookup_local/);
+
+  const packsRoot = join(h.dataDir, 'humanlike-remake', 'packs');
+  writePack(packsRoot, {
+    id: 'other-pack',
+    modules: [
+      defaultModule({ id: 'lookup', when: ['direct_request'], inject: ['turn_event'], tools: [{ id: 'lookup_local' }] }),
+    ],
+  });
+  writeGrants(h.settingsPath, [{ toolId: 'lookup_local' }], 'other-pack');
+  h.cfg.activePack = 'other-pack';
+  h.world.refresh();
+
+  // 新包同形模块、同授权，但没有当轮上下文：direct_request 不可评估，不挂载。
+  assert.doesNotMatch(textOf(await callList(h.world)), /lookup\/lookup_local/);
+});
+
+test('游标回退让当轮上下文失效', async (t) => {
+  const h = await harness(t, {
+    start: false,
+    modules: [
+      defaultModule({ id: 'lookup', when: ['direct_request'], inject: ['turn_event'], tools: [{ id: 'lookup_local' }] }),
+    ],
+    grants: [{ toolId: 'lookup_local' }],
+  });
+  const first = makeFakeHost([]);
+  await h.world.start(first);
+  await pushIncoming(first, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await first.renderNext();
+  assert.match(textOf(await callList(h.world)), /lookup\/lookup_local/);
+
+  // 新事件库的末尾游标更小：对齐基线并作废旧会话事实。
+  const second = makeFakeHost([]);
+  await h.world.stop();
+  await h.world.start(second);
+  assert.doesNotMatch(textOf(await callList(h.world)), /lookup\/lookup_local/);
+});
+
+test('无来信批次让当轮上下文失效', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'lookup', when: ['direct_request'], inject: ['turn_event'], tools: [{ id: 'lookup_local' }] }),
+    ],
+    grants: [{ toolId: 'lookup_local' }],
+  });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+  assert.match(textOf(await callList(h.world)), /lookup\/lookup_local/);
+
+  // 只有出站回显的批次：没有来信，无法归属会话，全部当轮事实失效。
+  await h.host.pushEvent({
+    type: 'test.message',
+    ts: new Date(0).toISOString(),
+    source: 'test',
+    text: '出站回显',
+    meta: { direction: 'outbound' },
+  });
+  assert.equal(await h.host.renderNext(), null);
+  assert.doesNotMatch(textOf(await callList(h.world)), /lookup\/lookup_local/);
 });

@@ -1,0 +1,8 @@
+lookup.enabled:
+  type: boolean
+  default: true
+  label: 启用本地查梗
+  description: 关闭后查梗模块不再挂载，也不会出现在可用能力里。
+  storage: 壳的设置命名空间（settings.json 的 modules 段）
+  privacy: 只读当前会话的事件库；不联网、不读其他会话。
+  recover: 在面板里重新打开即可。
