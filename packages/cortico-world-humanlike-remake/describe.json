@@ -63,6 +63,11 @@
       "tags": [
         "snapshot"
       ]
+    },
+    {
+      "type": "humanlike-remake.proactive",
+      "description": "壳调度器发出的主动联系：包只登记意图，只有在静默时段外、间隔与每日额度允许且授权通过时才发送；同一事件只发一次。",
+      "trigger": "flush"
     }
   ],
   "prompts": [

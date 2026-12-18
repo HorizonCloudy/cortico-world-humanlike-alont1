@@ -44,6 +44,7 @@ export type WritePhase =
   | 'note'
   | 'ledger'
   | 'pending'
+  | 'proactive'
   | 'panel';
 
 /** 写点复读发现写权已不在本世界：不写，且不得重试。 */

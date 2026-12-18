@@ -12,4 +12,6 @@ import type { ImplementationInfo } from './types.ts'
  */
 export const BUILTIN_IMPLEMENTATIONS: ReadonlyMap<string, ImplementationInfo> = new Map([
   ['builtin.local_dictionary', { permissions: ['dictionary.read_current_session'] }],
+  // 主动联系：只登记意图，不发送；真正发送由壳的调度器统一判定（B 级）。
+  ['builtin.proactive_intent', { permissions: ['proactive.contact'] }],
 ])

@@ -5,8 +5,10 @@
  */
 import { BUILTIN_IMPLEMENTATIONS } from 'humanlike-playbook-schema';
 import type { ImplementationInfo } from 'humanlike-playbook-schema';
-import type { EventEnvelope, WorldHost } from 'cortico/core/types.ts';
+import type { EventEnvelope, EventStoreReader } from 'cortico/core/types.ts';
 import { isIncomingEvent, isRequestEvent } from './turn.ts';
+import { parseProactiveDeclaration } from './proactive/declaration.ts';
+import type { ProactiveDeclaration, ProactiveEnqueue } from './proactive/types.ts';
 
 /**
  * 历史读取上界：不含。`cursor === beforeCursor` 的条目被排除。
@@ -16,9 +18,14 @@ export type BeforeCursor = number;
 
 /**
  * 执行实现时可用的宿主事实；不含模型，也不含网络。
+ *
+ * 只给只读事件库，不给整个 WorldHost：实现（因而任何包能绑定的能力）拿不到
+ * pushEvent 这类写入口。主动联系也只能经 enqueueProactive 登记意图，
+ * 真正发送由调度器统一判定。
  */
 export interface ImplementationContext {
-  readonly host: WorldHost;
+  /** 只读事件库；实现不能经这里推送事件或改写宿主状态。 */
+  readonly store: EventStoreReader;
   /** 当前工具调用所属会话（ToolCallContext.role）；只用于诊断与回执。 */
   readonly sessionId: string;
   /**
@@ -33,6 +40,11 @@ export interface ImplementationContext {
    */
   readonly senderKeys: ReadonlySet<string>;
   /**
+   * 登记一条主动联系意图（只登记，不发送）。
+   * 只有壳的调度入口提供；返回成功/失败与给人看的说明。
+   */
+  readonly enqueueProactive?: (declaration: ProactiveDeclaration) => ProactiveEnqueue;
+  /**
    * 宿主放弃本次调用时触发（关机、循环换代、跨进程代理超时）。
    * 耗时或会产生副作用的实现必须在提交副作用前检查它；中止后不得继续写。
    */
@@ -41,6 +53,11 @@ export interface ImplementationContext {
 
 export interface ImplementationResult {
   readonly text: string;
+  /**
+   * 确定失败且没有任何副作用：操作日志按失败回执收尾，允许换新 operationId 重试。
+   * 缺省是成功（有些实现用正文表达「无法完成」，例如只读查询的拒绝说明）。
+   */
+  readonly failed?: boolean;
 }
 
 /**
@@ -109,7 +126,7 @@ const LOCAL_DICTIONARY: RegisteredImplementation = {
     }
 
     // 只在边界之前、当前会话发送者的事件里找；origin 过滤掉内部来源。
-    const scanned: EventEnvelope[] = ctx.host.store.range({
+    const scanned: EventEnvelope[] = ctx.store.range({
       toCursor: before - 1,
       origin: 'external',
       ...(ctx.senderKeys.size === 1 ? { senderKey: [...ctx.senderKeys][0] } : {}),
@@ -135,7 +152,33 @@ const LOCAL_DICTIONARY: RegisteredImplementation = {
   },
 };
 
-const ALL: readonly RegisteredImplementation[] = [LOCAL_DICTIONARY];
+/**
+ * 主动联系意图：包唯一的「想联系」入口。
+ *
+ * 它只登记意图（内容、时机偏好、理由），不发送：调度器才是唯一持有 pushEvent 的一方，
+ * 静默时段、间隔、额度、退避与去重因此不可能被包绕开。
+ *
+ * 权限清单只从共享实现表取（builtin.proactive_intent → proactive.contact，B 级）：
+ * 工坊与壳用同一张表，同一个包在两边都能通过校验。
+ */
+const PROACTIVE_INTENT: RegisteredImplementation = {
+  id: 'builtin.proactive_intent',
+  description:
+    '声明一次主动联系的意图（内容、时机偏好、理由）。只登记、不发送；由壳的调度器在静默时段外、间隔与额度允许时统一发送。',
+  permissions: sharedPermissions('builtin.proactive_intent'),
+  async run(args, ctx) {
+    // 先校验、后登记：参数错误必须在任何写入之前抛出。
+    const parsed = parseProactiveDeclaration(args);
+    if (!parsed.ok) throw new ImplementationArgError(parsed.reason);
+    const enqueue = ctx.enqueueProactive;
+    if (enqueue === undefined) throw new ImplementationArgError('当前入口不支持主动联系意图');
+    const result = enqueue(parsed.value);
+    // 登记被拒（重复、队列满、台账不可写）是确定失败：不伪装成成功回执。
+    return result.ok ? { text: result.text } : { text: result.text, failed: true };
+  },
+};
+
+const ALL: readonly RegisteredImplementation[] = [LOCAL_DICTIONARY, PROACTIVE_INTENT];
 
 export const IMPLEMENTATIONS: ReadonlyMap<string, RegisteredImplementation> = new Map(
   ALL.map((implementation) => [implementation.id, implementation] as const),

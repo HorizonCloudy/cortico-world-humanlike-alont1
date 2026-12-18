@@ -10,6 +10,19 @@
 import type { ToolBinding } from 'humanlike-playbook-schema';
 import { isRecord } from './util.ts';
 
+/**
+ * 面板 RPC 的单字符串参数：数量、类型与非空都在这里判，不各写一份。
+ * what 是参数的人读名（eventKey、id 或授权键……）。
+ */
+export function oneStringArg(args: readonly unknown[], method: string, what: string): string {
+  if (args.length !== 1) throw new Error(`${method} 只接受一个参数（${what}）`);
+  const value = args[0];
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error(`${method} 的 ${what} 必须是非空字符串`);
+  }
+  return value.trim();
+}
+
 const TYPE_CHECKS: Record<string, (value: unknown) => boolean> = {
   string: (value) => typeof value === 'string',
   number: (value) => typeof value === 'number' && Number.isFinite(value),

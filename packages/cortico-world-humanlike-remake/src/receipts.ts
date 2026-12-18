@@ -14,7 +14,7 @@
  */
 import type { ToolRef } from './identity.ts';
 import { readJsonFile, writeJsonFile } from './io.ts';
-import { isRecord } from './util.ts';
+import { isRecord, optionalString } from './util.ts';
 
 /** 终态回执的保留上限；running/unknown 永不淘汰。 */
 export const RECEIPT_LIMIT = 500;
@@ -132,9 +132,6 @@ export function replayText(receipt: Receipt): string {
   const why = receipt.summary === '' ? '没有记录结果' : receipt.summary;
   return `上一次调用${policy.label}（${why}）。${policy.replay}`;
 }
-
-const optionalString = (value: unknown): string | undefined =>
-  typeof value === 'string' ? value : undefined;
 
 export interface ReceiptStoreOptions {
   /** 时间来源：transition 盖 updatedAt、首次写 createdAt。缺省系统时间。 */
@@ -392,7 +389,8 @@ const viewOf = (receipt: Receipt): ReceiptView => {
   return view;
 };
 
-const nonEmptyString = (value: unknown, name: string): string => {
+/** 面板参数：与台账解析的宽松读取不同，这里必须失败即抛。 */
+const requireNonEmptyString = (value: unknown, name: string): string => {
   if (typeof value !== 'string' || value.trim() === '') throw new Error(`${name} 必须是非空字符串`);
   return value.trim();
 };
@@ -429,8 +427,8 @@ export function invokeReceipts(store: ReceiptStore, method: string, args: unknow
 
   if (method === 'get') {
     if (args.length < 1 || args.length > 2) throw new Error('get 接受 operationId，可选 sessionId');
-    const operationId = nonEmptyString(args[0], 'operationId');
-    const sessionId = args.length === 2 ? nonEmptyString(args[1], 'sessionId') : undefined;
+    const operationId = requireNonEmptyString(args[0], 'operationId');
+    const sessionId = args.length === 2 ? requireNonEmptyString(args[1], 'sessionId') : undefined;
     return store.findByOperationId(operationId, sessionId).map((receipt) => ({
       ...viewOf(receipt),
       text: receipt.text,

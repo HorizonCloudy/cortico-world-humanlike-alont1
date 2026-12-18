@@ -11,7 +11,7 @@
  * 它们只是壳自己命名空间里的账本（不碰旧世界数据），丢了会让重启后把在途写误读成
  * 「还在跑」。写权闸保护的是共享状态与对外副作用，不是这份账本。
  */
-import type { ToolOutcome, WorldHost } from 'cortico/core/types.ts';
+import type { EventStoreReader, ToolOutcome } from 'cortico/core/types.ts';
 import type { Clock } from './clock.ts';
 import {
   receiptKey,
@@ -24,6 +24,7 @@ import {
   ImplementationArgError,
   type RegisteredImplementation,
 } from './registry.ts';
+import type { ProactiveDeclaration, ProactiveEnqueue } from './proactive/types.ts';
 import { TOOL_EXEC } from './text.ts';
 import type { TurnContext } from './turn.ts';
 import { isAborted, messageOf, raceAbort } from './util.ts';
@@ -58,11 +59,14 @@ export interface OperationContext {
   readonly base: ReceiptBase;
   readonly implementation: RegisteredImplementation;
   readonly args: Readonly<Record<string, unknown>>;
-  readonly host: WorldHost;
+  /** 只读事件库：实现只拿它，不拿整个宿主。 */
+  readonly store: EventStoreReader;
   readonly turn: TurnContext | undefined;
   readonly signal: AbortSignal | undefined;
   /** tool_receipt 通道：模块详细正文，随回执返回。 */
   readonly detail?: string;
+  /** 主动联系意图的登记入口（只登记、不发送）；由 World 注入。 */
+  readonly enqueueProactive?: (declaration: ProactiveDeclaration) => ProactiveEnqueue;
   /** C 级一次性令牌的焚毁动作；在「执行中」落盘、最后一次写权复读之后调用。 */
   readonly consumeToken?: () => void;
 }
@@ -172,7 +176,7 @@ export class OperationJournal {
   /* ── 状态机 ──────────────────────────────────────────────────── */
 
   private async run(context: OperationContext): Promise<ToolOutcome> {
-    const { base, implementation, args, host, turn, signal, detail, consumeToken } = context;
+    const { base, implementation, args, store, turn, signal, detail, enqueueProactive, consumeToken } = context;
 
     // 先落「执行中」：之后无论崩溃、超时还是失去写权，同一 operationId / 同一去重键都会
     // 按未知挡住重发。写不进去就说明写权或磁盘有问题，此时还没执行，可以直接拒绝。
@@ -220,9 +224,11 @@ export class OperationJournal {
     try {
       const outcome = await raceAbort(
         implementation.run(args, {
-          host,
+          // 实现只拿只读事件库，不拿整个宿主：没有 pushEvent 之类的写入口。
+          store,
           sessionId: base.sessionId,
           senderKeys: turn?.senderKeys ?? new Set<string>(),
+          ...(enqueueProactive === undefined ? {} : { enqueueProactive }),
           // 只读历史时排除本批来信：提问里出现词本身不算词条。
           ...(turn === undefined ? {} : { beforeCursor: turn.fromCursor }),
           ...(signal === undefined ? {} : { signal }),
@@ -232,6 +238,12 @@ export class OperationJournal {
       if (outcome.aborted) {
         this.settleUnknown(base, '调用在执行中被中止（超时或宿主放弃）');
         return execFailure(unknownResultText('调用在中途被中止（超时或宿主放弃）'));
+      }
+      // 实现自报「确定失败且没有副作用」：按失败收尾，允许换新 operationId 重试。
+      if (outcome.value.failed === true) {
+        const message = outcome.value.text;
+        this.settle('failed', base, message, summarize(message));
+        return execFailure(message);
       }
       text = detail === undefined ? outcome.value.text : `${detail}\n\n${outcome.value.text}`;
     } catch (error) {

@@ -48,6 +48,7 @@ import {
   type PanelEnvironment,
 } from './panel.ts';
 import { isRecord, messageOf } from '../util.ts';
+import { oneStringArg } from '../args.ts';
 
 /* ── 目标与决定 ─────────────────────────────────────────────────── */
 
@@ -86,15 +87,6 @@ interface PanelMethod {
   run(service: AuthorizationService, env: PanelEnvironment, args: unknown[]): unknown;
 }
 
-const oneString = (args: unknown[], method: string): string => {
-  if (args.length !== 1) throw new Error(`${method} 只接受一个参数（id 或授权键）`);
-  const value = args[0];
-  if (typeof value !== 'string' || value.trim() === '') {
-    throw new Error(`${method} 的参数必须是非空字符串`);
-  }
-  return value.trim();
-};
-
 const grantInput = (args: unknown[]): AGrantInput => {
   if (args.length !== 1 || !isRecord(args[0])) throw new Error('grant 只接受一个对象参数');
   const input = args[0];
@@ -122,10 +114,16 @@ const PANEL_METHODS: Readonly<Record<string, PanelMethod>> = {
   tools: { write: false, run: (_service, env) => env.tools() },
   confirm: {
     write: true,
-    run: (service, env, args) => service.confirm(oneString(args, 'confirm'), env.pack()),
+    run: (service, env, args) => service.confirm(oneStringArg(args, 'confirm', 'id 或授权键'), env.pack()),
   },
-  deny: { write: true, run: (service, _env, args) => service.deny(oneString(args, 'deny')) },
-  revoke: { write: true, run: (service, _env, args) => service.revoke(oneString(args, 'revoke')) },
+  deny: {
+    write: true,
+    run: (service, _env, args) => service.deny(oneStringArg(args, 'deny', 'id 或授权键')),
+  },
+  revoke: {
+    write: true,
+    run: (service, _env, args) => service.revoke(oneStringArg(args, 'revoke', 'id 或授权键')),
+  },
   grant: { write: true, run: (service, env, args) => service.grantSessionLevel(grantInput(args), env) },
   export: { write: false, run: (service) => service.exportState() },
 };

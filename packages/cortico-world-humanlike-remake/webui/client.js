@@ -1,5 +1,5 @@
 /**
- * 授权与回执面板的浏览器端产物（预构建 ESM，无 import）。
+ * 授权、回执与主动联系面板的浏览器端产物（预构建 ESM，无 import）。
  *
  * 宿主按 package.json 的 cortico.webUiClient 加载本文件，把 default 导出的
  * panels[panelId].mount(ctx) 挂到 World 页。这里只经 ctx.invoke 调壳的面板 RPC：
@@ -8,10 +8,14 @@
  * 授权面板方法（由壳的 AuthorizationService.invoke 提供）：
  * state / pending / grants / tools / confirm / deny / revoke / grant / export。
  * 回执面板方法（由壳的 ReceiptStore 查询提供）：state / recent / get。
+ * 主动联系面板方法（由壳的 invokeProactive 提供）：state / pending / history /
+ * feedback / cancel。反馈只从这里进，模型文本改不了退避计数；
+ * feedback 与 cancel 返回 {ok, text}，失败时按 ok=false 显示错误，不冒充成功。
  */
 
 const PANEL = 'authorization';
 const RECEIPTS = 'receipts';
+const PROACTIVE = 'proactive';
 
 function scopeText(scope) {
   if (!scope || typeof scope !== 'object') return '未知范围';
@@ -363,4 +367,149 @@ function mountReceipts(ctx) {
   void loadRecent();
 }
 
-export default { panels: { [PANEL]: { mount }, [RECEIPTS]: { mount: mountReceipts } } };
+function mountProactive(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '主动联系',
+    desc: '壳统一调度：静默时段、最小间隔、每日额度与婉拒退避都不可绕过；包只能登记意图。',
+  });
+  root.append(sheet.el);
+
+  const status = ui.msgline();
+  const summary = ui.h('div');
+  const pendingSection = ui.section('待发意图', '到点且硬限制允许时由调度器发送；这里可以撤销。');
+  const pendingList = ui.h('div');
+  pendingSection.append(pendingList);
+  const historySection = ui.section('最近记录', '接受会清零退避；婉拒会把下一次间隔拉长。');
+  const historyList = ui.h('div');
+  historySection.append(historyList);
+
+  const actions = ui.rowbar();
+  const refresh = ui.button('刷新', { size: 'sm', onClick: () => void load() });
+  actions.append(refresh, status);
+  sheet.body.append(actions, summary, pendingSection, historySection);
+
+  const { showError, showOk, call, act } = panelKit(ctx, status);
+
+  function renderSummary(state) {
+    summary.replaceChildren();
+    const cfg = state.config;
+    const interval = state.interval;
+    const lines = [
+      `时区 ${state.timezone} · 现在 ${state.now}`,
+      cfg === null
+        ? `配置不可用：${state.configError}`
+        : `开关 ${cfg.enabled ? '开' : '关'} · 静默 ${cfg.quietStart}–${cfg.quietEnd} · 基础间隔 ${cfg.minIntervalMinutes} 分钟 · 每日额度 ${cfg.dailyQuota} · 退避 ${cfg.backoffMinutes} 分钟`,
+      `今日已发 ${state.quota.used}/${state.quota.limit ?? '?'}（${state.quota.day ?? '未记录'}） · 连续婉拒 ${interval.declines} 次 · 当前间隔 ${interval.effectiveMinutes ?? '?'} 分钟`,
+      interval.nextAllowedAt === null ? '下一次：没有间隔限制' : `下一次最早：${interval.nextAllowedAt}`,
+      state.blockReason === null ? '现在可以发送。' : `现在不发送：${state.blockReason}`,
+    ];
+    for (const line of lines) summary.append(ui.h('div', null, line));
+  }
+
+  function renderPending(list) {
+    pendingList.replaceChildren();
+    if (list.length === 0) {
+      pendingList.append(ui.placeholder('没有待发意图。'));
+      return;
+    }
+    for (const intent of list) {
+      const row = ui.rowbar();
+      row.append(
+        ui.h('div', null, `${intent.id} · 事件 ${intent.eventKey} · 包 ${intent.pack.id}@${intent.pack.version}`),
+        ui.h('div', null, `${intent.reason} · 不早于 ${intent.notBefore ?? '无'} · 过期 ${intent.expiresAt ?? '无'}`),
+        ui.h('div', null, intent.content),
+      );
+      const cancel = ui.button('撤销', {
+        variant: 'danger',
+        size: 'sm',
+        onClick: () =>
+          act(cancel, async () => {
+            const result = await call('cancel', [intent.eventKey]);
+            if (!result.ok) {
+              showError(result.text);
+              return;
+            }
+            showOk(result.text);
+            await load();
+          }),
+      });
+      row.append(cancel);
+      pendingList.append(row);
+    }
+  }
+
+  function renderHistory(list) {
+    historyList.replaceChildren();
+    if (list.length === 0) {
+      historyList.append(ui.placeholder('还没有发送记录。'));
+      return;
+    }
+    // 与壳的 ProactiveRecordOutcome（src/proactive/state.ts）同一组含义；
+    // 浏览器端不能 import 壳代码，改动时两边一起改。
+    const OUTCOME_TEXT = {
+      sent: '已发送',
+      unknown: '结果未知',
+      dropped: '已丢弃',
+      cancelled: '已撤销',
+      declined: '已婉拒',
+    };
+    for (const record of list) {
+      const row = ui.rowbar();
+      row.append(
+        ui.pill(OUTCOME_TEXT[record.outcome] ?? String(record.outcome), record.outcome === 'sent' ? 'on' : 'off'),
+        ui.h(
+          'span',
+          null,
+          `${record.eventKey} · ${record.at}${record.cursor === undefined ? '' : ` · 游标 ${record.cursor}`}`,
+        ),
+        ui.h('div', null, record.note ?? record.reason),
+      );
+      if (record.outcome === 'sent' || record.outcome === 'unknown') {
+        for (const [label, accepted] of [['接受', true], ['婉拒', false]]) {
+          const button = ui.button(label, {
+            size: 'sm',
+            variant: accepted ? 'primary' : 'danger',
+            onClick: () =>
+              act(button, async () => {
+                const result = await call('feedback', [record.eventKey, accepted]);
+                if (!result.ok) {
+                  showError(result.text);
+                  return;
+                }
+                showOk(result.text);
+                await load();
+              }),
+          });
+          row.append(button);
+        }
+      }
+      historyList.append(row);
+    }
+  }
+
+  async function load() {
+    try {
+      // state 已带 pending 与 history，不再重复取；历史只显示最近 20 条（新的在前）。
+      const state = await call('state');
+      if (state.ledgerError !== null) showError(state.ledgerError);
+      else if (state.configError !== null) showError(state.configError);
+      else showOk(`待发 ${state.pending.length} 条 · 记录 ${state.history.length} 条`);
+      renderSummary(state);
+      renderPending(state.pending);
+      renderHistory([...state.history].slice(-20).reverse());
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  void load();
+}
+
+export default {
+  panels: {
+    [PANEL]: { mount },
+    [RECEIPTS]: { mount: mountReceipts },
+    [PROACTIVE]: { mount: mountProactive },
+  },
+};

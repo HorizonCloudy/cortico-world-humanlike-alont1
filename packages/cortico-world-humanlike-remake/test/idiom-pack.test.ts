@@ -88,7 +88,7 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
     activePack: options.activePack ?? IDIOM_PACK_ID,
     packsRoot: '',
   };
-  const world = new HumanlikeRemakeWorld({ cfg, botDir, dataDir, packageDir: PACKAGE_DIR });
+  const world = new HumanlikeRemakeWorld({ cfg, botDir, dataDir, packageDir: PACKAGE_DIR, timezone: 'UTC' });
   t.after(async () => {
     await world.stop();
   });
@@ -217,6 +217,7 @@ test('壳内往返：导入→启用→授权→触发→执行→返回→卸�
     botDir: h.botDir,
     dataDir: h.dataDir,
     packageDir: PACKAGE_DIR,
+    timezone: 'UTC',
   });
   await packedAway.start(h.host);
   assert.ok(
@@ -235,6 +236,7 @@ test('壳内往返：导入→启用→授权→触发→执行→返回→卸�
     botDir: h.botDir,
     dataDir: h.dataDir,
     packageDir: PACKAGE_DIR,
+    timezone: 'UTC',
   });
   await missing.start(h.host);
   assert.match(textOf(await callList(missing, SESSION_A)), /未挂载任何包：包不存在/);
@@ -248,6 +250,7 @@ test('壳内往返：导入→启用→授权→触发→执行→返回→卸�
     botDir: h.botDir,
     dataDir: h.dataDir,
     packageDir: PACKAGE_DIR,
+    timezone: 'UTC',
   });
   await reinstalled.start(h.host);
   assert.match((await askA(h.host, '蓝灯是什么意思？')) ?? '', /本地查梗/);

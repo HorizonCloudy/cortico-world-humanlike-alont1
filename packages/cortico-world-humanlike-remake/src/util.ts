@@ -3,6 +3,18 @@
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** 非空字符串，否则 undefined；解析台账/声明共用。 */
+export const nonEmptyString = (value: unknown): string | undefined =>
+  typeof value === 'string' && value !== '' ? value : undefined;
+
+/** 字符串，否则 undefined（宽松：只用来读可缺省字段）。 */
+export const optionalString = (value: unknown): string | undefined =>
+  typeof value === 'string' ? value : undefined;
+
+/** 缺省 → undefined；给了但不是字符串 → null（调用方据此拒绝整份输入）。 */
+export const strictOptionalString = (value: unknown): string | undefined | null =>
+  value === undefined ? undefined : typeof value === 'string' ? value : null;
+
 export const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 

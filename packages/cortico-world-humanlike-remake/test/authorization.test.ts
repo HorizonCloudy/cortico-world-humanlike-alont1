@@ -111,6 +111,7 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
       botDir,
       dataDir,
       packageDir: PACKAGE_DIR,
+      timezone: 'UTC',
       clock,
       ...(options.readLegacyGate === undefined ? {} : { readLegacyGate: options.readLegacyGate }),
       ...(options.levels === undefined

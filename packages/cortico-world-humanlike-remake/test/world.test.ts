@@ -10,6 +10,7 @@ import {
   AuthorizationLedger,
   HUMANLIKE_REMAKE,
   HumanlikeRemakeWorld,
+  PROACTIVE_PANEL,
   RECEIPTS_PANEL,
   TOOL_EXEC,
   TOOL_LIST,
@@ -117,6 +118,7 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
     botDir,
     dataDir,
     packageDir: PACKAGE_DIR,
+    timezone: 'UTC',
     ...(options.readLegacyGate === undefined ? {} : { readLegacyGate: options.readLegacyGate }),
     ...(options.implementations === undefined ? {} : { implementations: options.implementations }),
   });
@@ -206,7 +208,7 @@ test('定义与工具：id、中文文案、exec 标 write、授权面板已声�
   assert.equal(tools.find((item) => item.name === TOOL_EXEC)?.description, HUMANLIKE_REMAKE.describe?.tools[1]?.description);
 
   const decl = h.world.webUi();
-  assert.deepEqual(decl.panels?.map((panel) => panel.id), [AUTHORIZATION_PANEL, RECEIPTS_PANEL]);
+  assert.deepEqual(decl.panels?.map((panel) => panel.id), [AUTHORIZATION_PANEL, RECEIPTS_PANEL, PROACTIVE_PANEL]);
   assert.equal(typeof decl.invoke, 'function', '授权与回执 RPC 经 webUi().invoke 提供');
   const envDoc = decl.promptDocs?.find((doc) => doc.role === 'envPrompt');
   assert.ok(envDoc);
@@ -819,6 +821,7 @@ test('未知回执跨重启仍然生效：新实例读回 unknown，同一 opera
     botDir: h.botDir,
     dataDir: h.dataDir,
     packageDir: PACKAGE_DIR,
+    timezone: 'UTC',
   });
   t.after(async () => second.stop());
   await second.start(h.host);

@@ -2,7 +2,7 @@
  * 人味·重制壳：只对模型暴露 humanlike_list 与 humanlike_exec，这里只做编排。
  *
  * 本包的范围（#4、#5；#6 修正多会话与会话范围；#8 三级授权；#9 包覆盖与升级；
- * #10 写超时与回执查询）：
+ * #10 写超时与回执查询；#11 主动联系调度）：
  * - 从数据目录读包，静态校验后挂载；未启用/校验失败不挂载。
  * - 内置包（<packageDir>/packs）与用户包（数据目录）分开；同 id 默认内置包优先，
  *   只有显式替换批准且指纹一致的用户包才例外。
@@ -19,8 +19,8 @@
  * - 写操作先去重再执行：回执键 = 会话 + operationId，去重键 = 包 id+版本+模块+工具+会话+参数。
  *   执行前先落「执行中」，超时/中止/失去写权时保留「结果未知」：重投递只回记录，绝不重发副作用。
  *   回执生命周期在 operation-journal.ts，本文件只编排入口。
- *
- * 不在本票：主动联系调度（#11）。
+ * - 主动联系由壳统一调度：包只登记意图，发送、静默、间隔、额度、退避与去重都在
+ *   proactive/ 里判定，发送前还复核启用期与授权。
  */
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -71,6 +71,16 @@ import {
 } from './receipts.ts';
 import { OperationJournal, execFailure, execRejection } from './operation-journal.ts';
 import { IMPLEMENTATIONS, type RegisteredImplementation } from './registry.ts';
+import { PROACTIVE_PANEL, invokeProactive } from './proactive/panel.ts';
+import { ProactiveScheduler } from './proactive/scheduler.ts';
+import type {
+  ProactiveAuthorizationCheck,
+  ProactiveDeclaration,
+  ProactiveEnqueue,
+  ProactiveIntent,
+  ProactiveOutcome,
+} from './proactive/types.ts';
+import { proactiveView } from './proactive/view.ts';
 import { EXEC_TOOL_PARAMETERS, LIST_TOOL_PARAMETERS, TEXT, TOOL_EXEC, TOOL_LIST } from './text.ts';
 import { RefreshTicker } from './ticker.ts';
 import {
@@ -86,7 +96,7 @@ import {
   turnNoteText,
 } from './turn.ts';
 import type { EvaluatedPlan, TurnContext, UnevaluableModule } from './turn.ts';
-import { isAborted, isRecord } from './util.ts';
+import { isAborted, isRecord, messageOf } from './util.ts';
 
 export { TOOL_EXEC, TOOL_LIST };
 
@@ -99,6 +109,8 @@ export interface HumanlikeRemakeOptions {
   readonly botDir: string;
   readonly dataDir: string;
   readonly packageDir: string;
+  /** 宿主时区（WorldContext.timezone）：静默时段与每日额度按它算。宿主必填。 */
+  readonly timezone: string;
   /**
    * @internal 测试缝：旧世界启用位读取器；缺省读 <botDir>/config.json。
    * 它额外收到复读阶段，测试据此在「检查通过之后、提交之前」翻转启用位；
@@ -196,6 +208,8 @@ export class HumanlikeRemakeWorld implements World {
   private lastHolder: WriteHolder | undefined;
   /** 回执生命周期（在途、去重、结果未知）全在日志里；本类只编排入口。 */
   private readonly journal: OperationJournal;
+  /** 主动联系调度：唯一持有 pushEvent 的地方（见 proactive/scheduler.ts）。 */
+  private readonly proactive: ProactiveScheduler;
   /** 只读期间前缀不更新；恢复可写后在下一次取值时补刷新。 */
   private prefixSuspended = false;
 
@@ -228,6 +242,18 @@ export class HumanlikeRemakeWorld implements World {
       clock: this.clock,
       write: (what, phase, body) => this.writeThrough(what, phase, body),
     });
+    this.proactive = new ProactiveScheduler({
+      ledgerPath: join(dir, 'proactive.json'),
+      timezone: opts.timezone,
+      clock: this.clock,
+      // 每次判定都重读配置：热改下一轮生效，不缓存放宽限制。
+      config: () => this.opts.cfg.proactive,
+      canWrite: () => this.writerBlocked('proactive'),
+      currentPack: () => this.mountedPack(),
+      currentEnablement: () => this.enablement.id(),
+      // 发送前复核授权：撤销、过期、重启后旧意图不再发。
+      authorization: (intent) => this.checkProactiveAuthorization(intent),
+    });
     this.implementations = opts.implementations ?? IMPLEMENTATIONS;
     this.packState = this.loadCurrentPack();
     this.refreshPrefix();
@@ -256,6 +282,26 @@ export class HumanlikeRemakeWorld implements World {
     this.authorization.syncPack(this.mountedPack());
     this.refreshPrefix();
     this.refreshWriter();
+    // 每次刷新都让调度器看一眼：有意图、且静默/间隔/额度都允许时才发送。
+    this.pumpProactiveInBackground();
+  }
+
+  /**
+   * 调度器的发送尝试。生产的定时刷新与 start 用它；测试可直接 await 它，
+   * 不依赖真实定时器。没有宿主或已停止时什么都不做。
+   */
+  pumpProactive(): Promise<readonly ProactiveOutcome[]> {
+    const host = this.host;
+    if (host === undefined) return Promise.resolve([]);
+    return this.proactive.pump(host);
+  }
+
+  /** 后台发送：失败只记日志（调度器内部已 fail-closed，不重试副作用）。 */
+  private pumpProactiveInBackground(): void {
+    if (this.host === undefined) return;
+    void this.pumpProactive().catch((error: unknown) => {
+      this.host?.log.warn(`人味·重制：主动联系调度失败：${messageOf(error)}`);
+    });
   }
 
   /** 当前挂载的包身份；未挂载时为 undefined。 */
@@ -263,6 +309,29 @@ export class HumanlikeRemakeWorld implements World {
     return this.packState.ok
       ? { id: this.packState.pack.playbook.id, version: this.packState.pack.playbook.version }
       : undefined;
+  }
+
+  /**
+   * 发送前复核：意图登记时的启用期与授权必须仍然有效。
+   * 撤销、过期、宿主重启、包升级/卸载都不会再发（包/启用期由调度器的 prune 判）。
+   */
+  private checkProactiveAuthorization(intent: ProactiveIntent): ProactiveAuthorizationCheck {
+    const enablement = this.enablement.id();
+    if (enablement === undefined || intent.authorization.enablementId !== enablement) {
+      return { ok: false, reason: '授权所属启用期已结束（宿主重启或 stop）', disposition: 'drop' };
+    }
+    this.ledger.refresh();
+    const error = this.ledger.error();
+    if (error !== undefined) return { ok: false, reason: error, disposition: 'block' };
+    const tool = makeToolRef(intent.pack, intent.toolId, intent.moduleId);
+    if (!this.authorization.hasUsableGrant(tool, intent.authorization.level, intent.authorization.sessionId)) {
+      return {
+        ok: false,
+        reason: `${intent.authorization.level} 级授权已撤销、过期或已被使用`,
+        disposition: 'drop',
+      };
+    }
+    return { ok: true };
   }
 
   /** 工具需要哪一级授权：宿主核定，缺省按预审实现的权限；测试可注入判定器。 */
@@ -819,10 +888,20 @@ export class HumanlikeRemakeWorld implements World {
       base,
       implementation: availability.implementation,
       args: innerArgs,
-      host,
+      store: host.store,
       turn,
       signal: ctx.signal,
       ...(detail === undefined ? {} : { detail }),
+      // 主动联系意图的登记入口：实现只能登记，发送由调度器另行决定。
+      enqueueProactive: (declaration) =>
+        this.enqueueProactive(
+          declaration,
+          pack,
+          availability.module,
+          availability.binding,
+          session.id,
+          decision.level,
+        ),
       ...(token === undefined
         ? {}
         : {
@@ -831,6 +910,34 @@ export class HumanlikeRemakeWorld implements World {
             },
           }),
     });
+  }
+
+  /**
+   * 登记意图（不发送）：来源与授权身份在这里补齐，实现与包都拼不出别的来源。
+   * 授权身份记下级别、会话与启用期，发送前据此复核。
+   */
+  private enqueueProactive(
+    declaration: ProactiveDeclaration,
+    pack: LoadedPack,
+    module: ModuleManifest,
+    binding: ToolBinding,
+    sessionId: string,
+    level: AuthLevel,
+  ): ProactiveEnqueue {
+    const enablementId = this.enablement.id();
+    if (enablementId === undefined) {
+      return { ok: false, text: '未登记：当前没有启用期，无法绑定授权身份' };
+    }
+    return this.proactive.enqueue(
+      declaration,
+      {
+        pack: { id: pack.playbook.id, version: pack.playbook.version },
+        moduleId: module.id,
+        toolId: binding.id,
+        sessionId,
+      },
+      { level, sessionId, enablementId },
+    );
   }
 
   /* ── WebUI ────────────────────────────────────────────────────── */
@@ -843,7 +950,7 @@ export class HumanlikeRemakeWorld implements World {
     const shadow = this.shadowLamp();
     return {
       label: TEXT.label,
-      lamps: [this.packLamp(), this.prefixLamp(), writerLamp(gate), ...(shadow === undefined ? [] : [shadow])],
+      lamps: [this.packLamp(), this.prefixLamp(), writerLamp(gate), this.proactiveLamp(), ...(shadow === undefined ? [] : [shadow])],
       badges: [
         {
           label: '包',
@@ -853,6 +960,7 @@ export class HumanlikeRemakeWorld implements World {
           tone: this.packState.ok ? 'on' : 'off',
         },
         { label: '授权', value: this.ledger.list().length, tone: 'plain' },
+        this.proactiveBadge(),
         writerBadge(gate),
       ],
       // 面板与浏览器端产物（webui/client.js）成对声明：没有客户端时平台会警告。
@@ -866,6 +974,11 @@ export class HumanlikeRemakeWorld implements World {
           id: RECEIPTS_PANEL,
           title: '回执',
           description: '按 operationId 查回执（状态、时间、摘要），并列出最近若干条；结果未知的操作不会重发。',
+        },
+        {
+          id: PROACTIVE_PANEL,
+          title: '主动联系',
+          description: '查看静默时段、间隔、额度与待发意图；接受或婉拒一次联系，婉拒会拉长下一次间隔。',
         },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
@@ -896,6 +1009,19 @@ export class HumanlikeRemakeWorld implements World {
    */
   private async invoke(panel: string, method: string, args: unknown[]): Promise<unknown> {
     if (panel === RECEIPTS_PANEL) return invokeReceipts(this.receipts, method, args);
+    if (panel === PROACTIVE_PANEL) {
+      return invokeProactive(
+        this.proactive,
+        {
+          assertWritable: () => {
+            const blocked = this.writerBlocked('panel');
+            if (blocked !== undefined) throw new Error(`主动联系操作被拒：${blocked}`);
+          },
+        },
+        method,
+        args,
+      );
+    }
     return this.authorization.invoke(
       {
         pack: () => this.mountedPack(),
@@ -969,6 +1095,20 @@ export class HumanlikeRemakeWorld implements World {
     return { label: '前缀', state: 'offline', hint: snapshot.reason ?? '没有可注入的静态前缀' };
   }
 
+  /** 主动联系的状态灯：判定在 proactiveView，这里只做映射。 */
+  private proactiveLamp(): WorldLamp {
+    const view = proactiveView(this.proactive.status());
+    const state: WorldLamp['state'] =
+      view.state === 'error' ? 'error' : view.state === 'ready' ? 'online' : 'offline';
+    return { label: '主动联系', state, hint: view.hint };
+  }
+
+  /** 主动联系的徽标：与状态灯共用同一个 proactiveView 结论。 */
+  private proactiveBadge(): { label: string; value: string | number; tone: 'on' | 'off' | 'plain' } {
+    const view = proactiveView(this.proactive.status());
+    return { label: '主动联系', value: view.badgeValue, tone: view.badgeTone };
+  }
+
   /* ── 生命周期 ────────────────────────────────────────────────── */
 
   /** 断开宿主并作废旧附注：队列里还没渲染的项一律变成 null，各会话的当轮事实也一并失效。 */
@@ -988,6 +1128,8 @@ export class HumanlikeRemakeWorld implements World {
     // 启用期从 start 开始：B 级范围与 B/C 的单调过期锚点都绑它；stop 后失效。
     this.enablement.begin(this.clock.wallNow(), this.clock.monotonicMs());
     this.host = host;
+    // 新的启用期允许调度器发送；stop 时立刻收回。
+    this.proactive.attach();
     // 新的启用期重新计持有者变化，不在第一轮 refresh 里误报「写权回到本世界」。
     this.lastHolder = undefined;
     // 首次挂载或游标回退只记基线：不追挂载前的历史，也不因回退长期不投递。
@@ -999,6 +1141,8 @@ export class HumanlikeRemakeWorld implements World {
 
   async stop(): Promise<void> {
     this.ticker.stop();
+    // 先收回发送权，再断开宿主：在途 pump 的下一次检查不会再推送。
+    this.proactive.detach();
     this.detachHost();
     // 启用期结束：B 级授权与 B/C 待确认请求不再有效（文件里的旧记录下次读入也不匹配）。
     const previous = this.enablement.id();

@@ -5,6 +5,8 @@
 import type { WorldDefinition } from 'cortico/world.ts';
 import { HUMANLIKE_REMAKE_DEFAULTS, type HumanlikeRemakeSection } from './config.ts';
 import { WORLD_ID } from './identity.ts';
+import { PROACTIVE_DEFAULTS } from './proactive/config.ts';
+import { PROACTIVE_TYPE } from './proactive/types.ts';
 import { readLegacyEnableGate, writerGateOf } from './writer.ts';
 import { EXEC_SUMMARY, EXEC_TOOL_PARAMETERS, LIST_SUMMARY, LIST_TOOL_PARAMETERS, TEXT } from './text.ts';
 import { TURN_NOTE_TAGS, TURN_NOTE_TYPE } from './turn.ts';
@@ -13,7 +15,8 @@ import { HumanlikeRemakeWorld, TOOL_EXEC, TOOL_LIST } from './world.ts';
 export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
   id: WORLD_ID,
   label: TEXT.label,
-  defaults: () => ({ ...HUMANLIKE_REMAKE_DEFAULTS }),
+  // 嵌套的 proactive 默认段也要新对象：浅拷贝会让多个实例共享同一个对象。
+  defaults: () => ({ ...HUMANLIKE_REMAKE_DEFAULTS, proactive: { ...PROACTIVE_DEFAULTS } }),
   preflight: (ctx) => {
     // 第 1 点复读：preflight 与 start 各读一次，不共用一次判断。
     const gate = writerGateOf(readLegacyEnableGate(ctx.botDir));
@@ -25,6 +28,7 @@ export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
       botDir: ctx.botDir,
       dataDir: ctx.dataDir,
       packageDir: ctx.packageDir,
+      timezone: ctx.timezone,
     }),
   // 实例的 tools() 是这里的子集。
   describe: {
@@ -50,6 +54,12 @@ export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
         description: '随轮投递的模块附注：只在有新来信且命中模块时投递；不写系统前缀，不单独唤醒模型。',
         trigger: 'piggyback',
         tags: TURN_NOTE_TAGS,
+      },
+      {
+        type: PROACTIVE_TYPE,
+        description:
+          '壳调度器发出的主动联系：包只登记意图，只有在静默时段外、间隔与每日额度允许且授权通过时才发送；同一事件只发一次。',
+        trigger: 'flush',
       },
     ],
   },
@@ -123,3 +133,10 @@ export type { SemverParts } from './packs/semver.ts';
 export { overridesPath, readOverrides, writeOverrides } from './packs/overrides.ts';
 export type { OverridesSnapshot, PackOverrideRecord, PackOverridesFile } from './packs/overrides.ts';
 export { TURN_NOTE_TYPE } from './turn.ts';
+export { PROACTIVE_DEFAULTS, PROACTIVE_LIMITS } from './proactive/config.ts';
+export type { ProactiveConfig } from './proactive/config.ts';
+export { PROACTIVE_TYPE } from './proactive/types.ts';
+export type { ProactiveDeclaration, ProactiveOrigin, ProactiveOutcome } from './proactive/types.ts';
+export { PROACTIVE_PANEL } from './proactive/panel.ts';
+export { ProactiveScheduler } from './proactive/scheduler.ts';
+export type { ProactiveFeedbackResult, ProactiveSchedulerOptions } from './proactive/scheduler.ts';
