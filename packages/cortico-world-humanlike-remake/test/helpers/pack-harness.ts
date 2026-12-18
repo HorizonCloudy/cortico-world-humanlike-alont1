@@ -8,14 +8,16 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
+import type { ToolOutcome } from 'cortico/core/types.ts';
 import type { HumanlikeRemakeSection } from '../../src/index.ts';
-import { HumanlikeRemakeWorld } from '../../src/index.ts';
+import { HumanlikeRemakeWorld, moduleSwitchKey, sessionScope } from '../../src/index.ts';
 import type { Clock } from '../../src/clock.ts';
 import type { FetchPort } from '../../src/registry.ts';
 import { makeFakeHost } from './fake-host.ts';
 import type { FakeHost } from './fake-host.ts';
+import { writeSettings } from './grants.ts';
 import { tempDir } from './pack.ts';
-import { PACKAGE_DIR } from './world.ts';
+import { PACKAGE_DIR, ask, callExec, isFailed, textOf } from './world.ts';
 
 export interface PackHarness {
   readonly world: HumanlikeRemakeWorld;
@@ -84,4 +86,235 @@ export async function packHarness(t: TestContext, options: PackHarnessOptions): 
     settingsPath,
     stateRoot: join(dataDir, 'humanlike-remake', 'state'),
   };
+}
+
+/* ── 家族包通用夹具：emotion / social 只填差异，不各抄一套 ──────── */
+
+export interface FamilySettingsOptions {
+  readonly modules?: Readonly<Record<string, boolean>>;
+  readonly tools?: readonly string[];
+  readonly scopes?: readonly string[];
+  /** 包面板值（不带包 id；写入时由夹具加上）。 */
+  readonly panel?: Readonly<Record<string, unknown>>;
+}
+
+/** 一个家族包的身份与默认授权面。 */
+export interface FamilyPackSpec {
+  readonly packId: string;
+  readonly packVersion: string;
+  readonly readTools: readonly string[];
+  readonly defaultScopes: readonly string[];
+}
+
+/** 写家族包的壳设置：A 级只读授权、模块开关与面板值。 */
+export function writeFamilySettings(
+  path: string,
+  spec: FamilyPackSpec,
+  options: FamilySettingsOptions = {},
+  now?: Date,
+): void {
+  const scopes = options.scopes ?? spec.defaultScopes;
+  const tools = options.tools ?? spec.readTools;
+  const modules =
+    options.modules === undefined
+      ? undefined
+      : Object.fromEntries(
+          Object.entries(options.modules).map(([key, enabled]) => [
+            moduleSwitchKey(spec.packId, key),
+            enabled,
+          ]),
+        );
+  writeSettings(
+    path,
+    {
+      grants: scopes.flatMap((scope) =>
+        tools.map((toolId) => ({
+          packId: spec.packId,
+          packVersion: spec.packVersion,
+          toolId,
+          scope: sessionScope(scope),
+          level: 'A' as const,
+        })),
+      ),
+      ...(modules === undefined ? {} : { modules }),
+      ...(options.panel === undefined ? {} : { panel: { [spec.packId]: { ...options.panel } } }),
+    },
+    now,
+  );
+}
+
+export interface FamilyHarnessOptions extends FamilySettingsOptions, FamilyPackSpec {
+  readonly dataDirPrefix: string;
+  readonly botDirPrefix: string;
+  readonly activePack?: string;
+  readonly clock?: Clock;
+  readonly start?: boolean;
+  readonly events?: Parameters<typeof makeFakeHost>[0];
+  /** 注入网络端口被调用时的报错文案（同时证明默认路径不联网）。 */
+  readonly fetchError: string;
+  /** 访问 modelFacts 时的报错文案（同时证明默认路径不调模型）。 */
+  readonly modelError: string;
+}
+
+export interface FamilyHarness extends PackHarness {
+  /** 注入的网络端口被调用了几次；默认路径必须是 0。 */
+  readonly fetchCalls: () => number;
+}
+
+/** 家族包共用夹具：临时目录、设置文件、World、假宿主与启停只在这里一处。 */
+export async function familyPackHarness(
+  t: TestContext,
+  options: FamilyHarnessOptions,
+): Promise<FamilyHarness> {
+  let fetchCalls = 0;
+  const fetch: FetchPort = async () => {
+    fetchCalls += 1;
+    throw new Error(options.fetchError);
+  };
+  const base = makeFakeHost(options.events ?? []);
+  // 证明默认路径不调模型：任何 modelFacts 访问都直接炸掉。
+  const host: FakeHost = {
+    ...base,
+    modelFacts: {
+      model: () => {
+        throw new Error(options.modelError);
+      },
+      accepts: () => {
+        throw new Error(options.modelError);
+      },
+      contextWindow: () => {
+        throw new Error(options.modelError);
+      },
+    },
+  };
+  const harness = await packHarness(t, {
+    dataDirPrefix: options.dataDirPrefix,
+    botDirPrefix: options.botDirPrefix,
+    cfg: {
+      enabled: true,
+      activePack: options.activePack ?? options.packId,
+      packsRoot: '',
+    },
+    writeSettings: (path, now) =>
+      writeFamilySettings(
+        path,
+        {
+          packId: options.packId,
+          packVersion: options.packVersion,
+          readTools: options.readTools,
+          defaultScopes: options.defaultScopes,
+        },
+        options,
+        now,
+      ),
+    fetch,
+    host,
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
+    ...(options.start === undefined ? {} : { start: options.start }),
+  });
+  return { ...harness, fetchCalls: () => fetchCalls };
+}
+
+export interface FamilyAskOptions {
+  readonly senderKey: string;
+  readonly sessionKey: string;
+  readonly sender: string;
+  readonly at?: Date;
+  readonly blobs?: ReadonlyArray<{
+    handle: string;
+    mime: string;
+    name?: string;
+    fallbackText: string;
+  }>;
+}
+
+/** 家族包的来信：与普通 ask 同一路径，只是把发送者字段填齐。 */
+export const familyAsk = (
+  h: PackHarness,
+  text: string,
+  options: FamilyAskOptions,
+): Promise<string | null> =>
+  ask(h.host, text, {
+    senderKey: options.senderKey,
+    sessionKey: options.sessionKey,
+    meta: { sender: { openid: options.sender } },
+    ...(options.at === undefined ? {} : { ts: options.at.toISOString() }),
+    ...(options.blobs === undefined ? {} : { blobs: options.blobs }),
+  });
+
+export interface FamilyExecOverrides {
+  readonly operationId?: string;
+  readonly session?: string;
+}
+
+let familyOperationSeq = 0;
+const nextFamilyOperationId = (prefix: string): string =>
+  `op-${prefix}-${(familyOperationSeq += 1)}`;
+
+export const familyExecArgs = (
+  spec: Pick<FamilyPackSpec, 'packVersion'>,
+  moduleId: string,
+  toolId: string,
+  args: Record<string, unknown> = {},
+  overrides: FamilyExecOverrides = {},
+): Record<string, unknown> => ({
+  operationId: overrides.operationId ?? nextFamilyOperationId(toolId),
+  packVersion: spec.packVersion,
+  moduleId,
+  toolId,
+  args,
+});
+
+export const familyExec = (
+  h: PackHarness,
+  spec: FamilyPackSpec,
+  moduleId: string,
+  toolId: string,
+  args: Record<string, unknown> = {},
+  overrides: FamilyExecOverrides = {},
+): Promise<string | ToolOutcome> =>
+  callExec(h.world, familyExecArgs(spec, moduleId, toolId, args, overrides), overrides.session ?? spec.defaultScopes[0]);
+
+/** 授权面板 RPC（确认 B/C 级请求）。 */
+export function familyInvokePanel(h: PackHarness, method: string, args: unknown[] = []): Promise<unknown> {
+  const invoke = h.world.webUi().invoke;
+  if (invoke === undefined) throw new Error('壳没有面板 RPC');
+  return invoke('authorization', method, args);
+}
+
+/**
+ * B/C 级工具的完整确认流程：先拿待确认请求，再经面板确认，最后换新 operationId 执行。
+ * overrides.operationId 作为前缀，避开「operationId 已用于另一次调用」的去重拒绝。
+ */
+export async function familyAuthorizeAndExec(
+  h: PackHarness,
+  exec: (
+    toolId: string,
+    args: Record<string, unknown>,
+    overrides: FamilyExecOverrides,
+  ) => Promise<string | ToolOutcome>,
+  toolId: string,
+  args: Record<string, unknown>,
+  overrides: FamilyExecOverrides = {},
+): Promise<{ readonly before: string; readonly after: string }> {
+  const prefix = overrides.operationId ?? `op-${toolId}-${(familyOperationSeq += 1)}`;
+  const session = overrides.session ?? 'sess-a';
+  const first = await exec(toolId, args, { ...overrides, operationId: `${prefix}-ask` });
+  const pending = (await familyInvokePanel(h, 'pending')) as Array<{
+    id: string;
+    tool: { toolId: string };
+    scope: { kind: string; sessionId?: string };
+  }>;
+  const request = pending.find(
+    (item) =>
+      item.tool.toolId === toolId &&
+      (item.scope.kind !== 'session' || item.scope.sessionId === session),
+  );
+  if (request === undefined) {
+    if (isFailed(first)) throw new Error(`${toolId} 执行失败且没有待确认请求：${textOf(first)}`);
+    return { before: textOf(first), after: textOf(first) };
+  }
+  await familyInvokePanel(h, 'confirm', [request.id]);
+  const second = await exec(toolId, args, { ...overrides, operationId: `${prefix}-do` });
+  return { before: textOf(first), after: textOf(second) };
 }

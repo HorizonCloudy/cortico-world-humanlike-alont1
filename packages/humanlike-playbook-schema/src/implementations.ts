@@ -62,4 +62,10 @@ export const BUILTIN_IMPLEMENTATIONS: ReadonlyMap<string, ImplementationInfo> = 
   ['builtin.social_forget', { permissions: ['data.delete.social'] }],
   ['builtin.social_export', { permissions: ['session.read.social'] }],
   ['builtin.social_stats', { permissions: ['session.read.social'] }],
+  // 家族包 humanlike-emotion（#19）：读自己的情绪是 A 级，拨动/写情绪记忆是 B 级，
+  // 按人删除是 C 级。默认零模型、零联网。
+  ['builtin.emotion_now', { permissions: ['session.read.emotion'] }],
+  ['builtin.emotion_feel', { permissions: ['state.write.emotion'] }],
+  ['builtin.emotion_recall', { permissions: ['session.read.emotion'] }],
+  ['builtin.emotion_forget', { permissions: ['data.delete.emotion'] }],
 ])

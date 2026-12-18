@@ -7,6 +7,7 @@
  * - 工作场景只给群级摘要；quiet 场景一条都不给；
  * - 每条印象都带「印象，可能不准」的限定，不写成事实。
  */
+import { clampBudgetValue, truncateByLines } from '../shared.ts';
 import type { SocialScope } from './scope.ts';
 import { canSeeGroupProfile, canSeePersonProfile, groupIdOf, sceneAllows } from './scope.ts';
 import {
@@ -25,10 +26,9 @@ export interface SocialNoteOptions {
   readonly budget?: number;
 }
 
-/** 预算的原始夹取：面板与附注共用这一段。 */
+/** 预算的原始夹取：面板与附注共用这一段（夹取本体在 shared.ts，与 emotion 共用）。 */
 export function clampBudget(value: unknown): number {
-  const raw = typeof value === 'number' && Number.isFinite(value) ? value : SOCIAL_DEFAULT_BUDGET;
-  return Math.max(SOCIAL_MIN_BUDGET, Math.min(SOCIAL_MAX_BUDGET, Math.floor(raw)));
+  return clampBudgetValue(value, SOCIAL_MIN_BUDGET, SOCIAL_MAX_BUDGET, SOCIAL_DEFAULT_BUDGET);
 }
 
 /** 预算：先夹到 [min,max]，场景预设只在自己的上限内覆盖。 */
@@ -130,14 +130,6 @@ export function renderSocialNote(
   }
 
   if (lines.length === 0) return undefined;
-  // 硬上限：标题也算在预算里；预算连标题都放不下时截断标题，不整行超限。
-  if (HEADER.length > budget) return HEADER.slice(0, budget);
-  const kept: string[] = [HEADER];
-  let used = HEADER.length;
-  for (const line of lines) {
-    if (used + 1 + line.length > budget) break;
-    kept.push(line);
-    used += 1 + line.length;
-  }
-  return kept.join('\n');
+  // 硬上限：标题也算在预算里；与 emotion 共用同一段按行截断。
+  return truncateByLines(HEADER, lines, budget);
 }

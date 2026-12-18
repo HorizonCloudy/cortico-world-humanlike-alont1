@@ -1,0 +1,117 @@
+# humanlike-emotion 的声明式测试用例（由 #25 的测试运行器解释，本包不自带解释器）。
+# 形状与默认包一致：id 必填；settings/grants/input 是前置；expect 必须出现；forbid 禁止出现。
+# settings.modules 的键是包内面板键（emotion.enabled），settings.panel 是其余面板值
+# （emotion.scene 等）；壳存储时会加上包 id。
+# 全部使用合成数据：不涉及真实用户、不联网、不读本机。
+#
+# 带状态的差异（衰减、按人删除/导出、保留期、与 affinity 分离）需要预置情绪档案，
+# 而运行器（#25）还没有定义预置状态的用例字段；这部分在壳的
+# test/humanlike-emotion.test.ts 里用真实实现跑。本文件只声明不需要预置状态的路径。
+
+- id: emotion-hit-private-known-speaker
+  grants: [emotion_recall]
+  input: {text: '今天有点累', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [emotion], injected: [turn_event], injectedText: ['此刻的情绪：']}
+
+- id: emotion-hit-group-known-speaker
+  grants: [emotion_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [emotion], injected: [turn_event], injectedText: ['此刻的情绪：']}
+
+- id: emotion-unknown-speaker-still-mounts-without-person-line
+  grants: [emotion_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sessionKey: sess-a}
+  expect: {mounted: [emotion], injected: [turn_event]}
+  forbid: {injectedText: ['对这个人的感受']}
+
+- id: emotion-panel-disabled
+  settings: {modules: {emotion.enabled: false}}
+  grants: [emotion_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['此刻的情绪：']}
+
+# ── 场景预设：每个 -scene 差异各一条（不假定只差 UI） ──────────────
+
+- id: scene-default-private-injects
+  settings: {panel: {emotion.scene: default}}
+  grants: [emotion_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [emotion], injected: [turn_event]}
+
+- id: scene-default-group-injects
+  settings: {panel: {emotion.scene: default}}
+  grants: [emotion_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [emotion], injected: [turn_event]}
+
+- id: scene-group-hides-private
+  settings: {panel: {emotion.scene: group}}
+  grants: [emotion_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [emotion]}
+  forbid: {injectedText: ['## 这会儿的感觉', '此刻的情绪：']}
+
+- id: scene-group-injects-group
+  settings: {panel: {emotion.scene: group}}
+  grants: [emotion_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [emotion], injected: [turn_event]}
+
+- id: scene-private-hides-group
+  settings: {panel: {emotion.scene: private}}
+  grants: [emotion_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [emotion]}
+  forbid: {injectedText: ['## 这会儿的感觉', '此刻的情绪：']}
+
+- id: scene-private-injects-private
+  settings: {panel: {emotion.scene: private}}
+  grants: [emotion_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [emotion], injected: [turn_event]}
+
+- id: scene-quiet-injects-nothing
+  settings: {panel: {emotion.scene: quiet}}
+  grants: [emotion_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [emotion]}
+  forbid: {injectedText: ['## 这会儿的感觉', '此刻的情绪：']}
+
+- id: emotion-work-scene-no-person-line
+  grants: [emotion_recall]
+  input: {text: '这段源码报错，帮我看看堆栈', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [emotion]}
+  forbid: {injectedText: ['对这个人的感受']}
+
+# ── 工具授权：敏感操作不借别的授权 ─────────────────────────────────
+
+- id: emotion-now-needs-own-grant
+  grants: []
+  input: {tool: emotion_now, args: {}}
+  expect: {receiptContains: ['未授权']}
+
+- id: emotion-feel-needs-own-grant
+  grants: [emotion_now]
+  input: {tool: emotion_feel, args: {axis: joy}}
+  expect: {receiptContains: ['未授权']}
+
+- id: emotion-recall-needs-own-grant
+  grants: [emotion_now]
+  input: {tool: emotion_recall, args: {query: '上次'}}
+  expect: {receiptContains: ['未授权']}
+
+- id: emotion-forget-needs-own-grant
+  grants: [emotion_recall]
+  input: {tool: emotion_forget, args: {person: u-a}}
+  expect: {receiptContains: ['未授权']}
+
+- id: emotion-feel-rejects-empty-axis
+  grants: [emotion_feel]
+  input: {tool: emotion_feel, args: {}}
+  expect: {receiptContains: ['参数不合法']}
+
+- id: emotion-feel-rejects-person-in-group
+  grants: [emotion_feel]
+  input: {tool: emotion_feel, args: {axis: joy, person: u-b}, senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {receiptContains: ['person 只在本人私聊里可用']}

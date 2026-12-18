@@ -22,6 +22,7 @@ import { LOCAL_DICTIONARY } from './implementations/local-dictionary.ts';
 import { PROACTIVE_INTENT } from './implementations/proactive-intent.ts';
 import { MEMORY_IMPLEMENTATIONS, MEMORY_TURN_NOTE } from './implementations/memory.ts';
 import { SOCIAL_IMPLEMENTATIONS, socialTurnNote as SOCIAL_TURN_NOTE } from './implementations/social.ts';
+import { EMOTION_IMPLEMENTATIONS, emotionTurnNote as EMOTION_TURN_NOTE } from './implementations/emotion.ts';
 import { ImplementationArgError } from './implementations/shared.ts';
 
 // 错误形状的唯一来源在 implementations/shared.ts（实现先于本文件加载，不能反向引用）；
@@ -224,8 +225,18 @@ export interface TurnNoteContext {
   readonly timezone: string;
 }
 
-/** 返回要追加到当轮附注的正文；没有内容返回 undefined。必须是纯读、同步、确定性。 */
-export type TurnNoteProvider = (ctx: TurnNoteContext) => string | undefined;
+/** 提供者的附加决定：除了动态正文，还可以要求本模块的静态正文也不注入。 */
+export interface TurnNoteDecision {
+  readonly text?: string;
+  /** 场景不允许时连模块静态正文一起收掉（quiet、场景与谈话种类不符）。 */
+  readonly suppressStatic?: boolean;
+}
+
+/**
+ * 返回要追加到当轮附注的正文；没有内容返回 undefined。必须是纯读、同步、确定性。
+ * 返回对象时可以额外声明 suppressStatic，用来让场景预设也裁掉模块的静态正文。
+ */
+export type TurnNoteProvider = (ctx: TurnNoteContext) => string | TurnNoteDecision | undefined;
 
 /**
  * 当轮附注的动态提供者：实现 id → 渲染函数。
@@ -234,11 +245,13 @@ export type TurnNoteProvider = (ctx: TurnNoteContext) => string | undefined;
  *
  * memory 的附注挂在 `builtin.memory_recall` 上：它是模块「文本记忆」启用的标志性工具，
  * 附注内容由 MEMORY_TURN_NOTE 统一渲染（与 memory_recall 的检索管线同源），
- * 不按单个工具各写一份。social 同理挂在 `builtin.social_recall` 上。
+ * 不按单个工具各写一份。social 同理挂在 `builtin.social_recall` 上，
+ * emotion 挂在 `builtin.emotion_recall` 上（场景预设还可以要求收掉静态正文）。
  */
 export const TURN_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
   ['builtin.memory_recall', MEMORY_TURN_NOTE],
   ['builtin.social_recall', SOCIAL_TURN_NOTE],
+  ['builtin.emotion_recall', EMOTION_TURN_NOTE],
 ]);
 
 const ALL: readonly RegisteredImplementation[] = [
@@ -273,6 +286,8 @@ const ALL: readonly RegisteredImplementation[] = [
   ...MEMORY_IMPLEMENTATIONS,
   // 家族包 humanlike-social（#18）：画像、审核与隐私裁剪；零模型、零联网。
   ...SOCIAL_IMPLEMENTATIONS,
+  // 家族包 humanlike-emotion（#19）：八轴、归因、按人衰减与情绪记忆；零模型、零联网。
+  ...EMOTION_IMPLEMENTATIONS,
 ];
 
 export const IMPLEMENTATIONS: ReadonlyMap<string, RegisteredImplementation> = new Map(

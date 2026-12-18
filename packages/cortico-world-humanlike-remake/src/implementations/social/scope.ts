@@ -9,13 +9,10 @@
  *   私聊里不注入任何私人画像。
  * - 黑名单（人/群）在分析入口就跳过：不建画像、不记词条、不进审核。
  */
-import {
-  conversationKeyOf,
-  groupKeyOf,
-  privateKeyOf,
-} from '../shared.ts';
+import { personVisibleIn, sceneAllows, sceneOf, speakerScopeOf } from '../shared.ts';
 import type { ChannelKind, SceneName, SocialScopeLike } from './types.ts';
-import { SCENE_NAMES } from './types.ts';
+
+export { sceneAllows, sceneOf };
 
 export type { ChannelKind };
 
@@ -61,10 +58,6 @@ export interface SocialScope extends SocialScopeLike {
   readonly scene: SceneName;
 }
 
-export function sceneOf(value: unknown): SceneName {
-  return SCENE_NAMES.find((name) => name === value) ?? 'default';
-}
-
 export function socialScopeOf(
   senderKeys: ReadonlySet<string>,
   speakers: ReadonlySet<string>,
@@ -72,40 +65,29 @@ export function socialScopeOf(
   sessionId: string,
   scene: SceneName = 'default',
 ): SocialScope {
-  const group = groupKeyOf(senderKeys);
-  const direct = privateKeyOf(senderKeys);
-  const person = speakers.size === 1 ? [...speakers][0] : undefined;
+  const base = speakerScopeOf(senderKeys, speakers, triggers, sessionId);
   return {
-    conversationKey: conversationKeyOf(senderKeys, sessionId),
+    conversationKey: base.conversationKey,
     senderKeys,
     speakers,
-    channelKind: group !== undefined ? 'group' : direct !== undefined ? 'private' : 'unknown',
-    ...(group === undefined ? {} : { group }),
-    ...(person === undefined ? {} : { person }),
-    work: triggers.has('scene_work'),
+    channelKind: base.channel,
+    ...(base.group === undefined ? {} : { group: base.group }),
+    ...(base.person === undefined ? {} : { person: base.person }),
+    work: base.work,
     scene,
   };
 }
 
-/**
- * 这个场景预设在本次谈话里允不允许注入。
- * - default：私聊与群聊都注入；工作场景仍只给群级。
- * - group：只在群聊（含工作群）。
- * - private：只在私聊，且不是工作场景。
- * - quiet：完全不注入（工具照常可用）。
- */
-export function sceneAllows(scene: SceneName, channelKind: ChannelKind, work: boolean): boolean {
-  if (scene === 'quiet') return false;
-  if (scene === 'group') return channelKind === 'group';
-  if (scene === 'private') return channelKind === 'private' && !work;
-  // default：工作场景的私聊不注入任何私人画像。
-  return channelKind === 'group' || (channelKind === 'private' && !work);
-}
-
 /** 私人画像只在本人私聊里可见（群聊、工作场景、他人私聊都不行）。 */
 export function canSeePersonProfile(scope: SocialScope, personId: string): boolean {
-  if (scope.work || scope.channelKind !== 'private') return false;
-  return scope.person !== undefined && scope.person === personId;
+  return personVisibleIn(
+    {
+      work: scope.work,
+      channel: scope.channelKind ?? 'unknown',
+      ...(scope.person === undefined ? {} : { person: scope.person }),
+    },
+    personId,
+  );
 }
 
 /**
@@ -113,8 +95,14 @@ export function canSeePersonProfile(scope: SocialScope, personId: string): boole
  * 但不依赖完整的 SocialScope（面板与渲染只需要最小形状）。
  */
 export function personScopeVisible(scope: SocialScopeLike, personId: string): boolean {
-  if (scope.work || scope.channelKind !== 'private') return false;
-  return scope.person !== undefined && scope.person === personId;
+  return personVisibleIn(
+    {
+      work: scope.work,
+      channel: scope.channelKind ?? 'unknown',
+      ...(scope.person === undefined ? {} : { person: scope.person }),
+    },
+    personId,
+  );
 }
 
 /** 群级摘要只在当前群会话里可见；工作场景允许（它只有群级事实）。 */

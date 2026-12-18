@@ -111,6 +111,7 @@ import {
 import { personProfileOf } from './implementations/affinity.ts';
 import { MEMORY_PANEL, MEMORY_PANEL_FACTS, MEMORY_RETENTION_DAYS, invokeMemoryPanel } from './implementations/memory.ts';
 import { SOCIAL_MODULE_SWITCH_KEY, SOCIAL_PANEL, invokeSocialPanel } from './implementations/social.ts';
+import { EMOTION_MODULE_SWITCH_KEY, EMOTION_PANEL, invokeEmotionPanel } from './implementations/emotion.ts';
 import { ModuleStateStore } from './state.ts';
 import { PROACTIVE_PANEL, invokeProactive } from './proactive/panel.ts';
 import { ProactiveScheduler } from './proactive/scheduler.ts';
@@ -135,7 +136,6 @@ import {
   planEvaluated,
   sessionKeyOf,
   turnContextsOf,
-  turnNoteText,
 } from './turn.ts';
 import type { EvaluatedPlan, TurnContext, UnevaluableModule } from './turn.ts';
 import { isAborted, isRecord, messageOf, stableJson } from './util.ts';
@@ -736,19 +736,18 @@ export class HumanlikeRemakeWorld implements World {
     this.ledger.refresh();
     // 按本批来信所属会话规划：挂载与动态附注的授权判据一致，不借别的会话的授权。
     const { plan } = this.planFor(pack, current.evaluable, current.triggers, current.sessionKey);
-    const sections: string[] = [];
-    const base = turnNoteText(pack.modules, pack.files, plan);
-    if (base !== undefined) sections.push(base);
-    sections.push(...this.dynamicNoteSections(pack, plan, current, incoming));
+    const sections = this.noteSections(pack, plan, current, incoming);
     return sections.length === 0 ? null : sections.join('\n\n');
   }
 
   /**
-   * 实现的动态附注：模块声明 turn_event 且绑定的实现登记了提供者时，壳把提供者的
-   * 输出追加在模块静态正文之后。只读当前会话事实与本模块状态；不写档案、不推事件。
+   * 按模块顺序收集附注：先静态正文，再动态补充。
+   * 模块声明 turn_event 且绑定的实现登记了提供者时，壳把提供者的输出追加在静态正文之后；
+   * 提供者返回 suppressStatic 时静态正文也不注入（场景预设可以裁定整段收掉）。
+   * 只读当前会话事实与本模块状态；不写档案、不推事件。
    * 没有可用授权时不渲染：附注也是读取，按同一份授权判据 fail-closed。
    */
-  private dynamicNoteSections(
+  private noteSections(
     pack: LoadedPack,
     plan: TurnPlan,
     current: TurnContext,
@@ -764,27 +763,38 @@ export class HumanlikeRemakeWorld implements World {
           TURN_NOTE_PROVIDERS.has(tool.implementation) &&
           this.toolUsable(pack, module, tool, current.sessionKey),
       );
-      if (binding === undefined) continue;
-      const provider = TURN_NOTE_PROVIDERS.get(binding.implementation);
-      if (provider === undefined) continue;
-      const text = provider({
-        sessionKey: current.sessionKey,
-        senderKeys: current.senderKeys,
-        speakerIds: current.speakerIds,
-        triggers: current.triggers,
-        latestText,
-        // 渲染路径只读：守卫直接拒绝任何写入，不碰写权也不产生副作用。
-        state: new ModuleStateStore(
-          this.stateRoot(),
-          pack.playbook.id,
-          module.id,
-          () => '当轮附注渲染只读，不写模块状态',
-        ),
-        now: this.clock.wallNow(),
-        timezone: this.opts.timezone,
-        panel: this.panelPortOf(pack),
-      });
-      if (text !== undefined && text.trim() !== '') sections.push(text.trim());
+      let suppressStatic = false;
+      let dynamic: string | undefined;
+      if (binding !== undefined) {
+        const provider = TURN_NOTE_PROVIDERS.get(binding.implementation);
+        if (provider !== undefined) {
+          const result = provider({
+            sessionKey: current.sessionKey,
+            senderKeys: current.senderKeys,
+            speakerIds: current.speakerIds,
+            triggers: current.triggers,
+            latestText,
+            // 渲染路径只读：守卫直接拒绝任何写入，不碰写权也不产生副作用。
+            state: new ModuleStateStore(
+              this.stateRoot(),
+              pack.playbook.id,
+              module.id,
+              () => '当轮附注渲染只读，不写模块状态',
+            ),
+            now: this.clock.wallNow(),
+            timezone: this.opts.timezone,
+            panel: this.panelPortOf(pack),
+          });
+          if (typeof result === 'string') dynamic = result;
+          else if (result !== undefined) {
+            dynamic = result.text;
+            suppressStatic = result.suppressStatic === true;
+          }
+        }
+      }
+      const staticText = promptTextOf(pack.files, module.prompt);
+      if (!suppressStatic && staticText !== undefined) sections.push(staticText);
+      if (dynamic !== undefined && dynamic.trim() !== '') sections.push(dynamic.trim());
     }
     return sections;
   }
@@ -1244,6 +1254,12 @@ export class HumanlikeRemakeWorld implements World {
           description:
             '查看人物与群画像、梗/黑话审核队列与词典；切换场景预设，设置黑名单、保留期与注入预算；按人导出或删除，或清空全部。',
         },
+        {
+          id: EMOTION_PANEL,
+          title: '情绪',
+          description:
+            '查看八轴状态、按人感受与情绪记忆；切换场景预设，设置保留期与注入预算；按人导出或删除，或清空全部。',
+        },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
       config: [HUMANLIKE_REMAKE_CONFIG_GROUP],
@@ -1288,6 +1304,7 @@ export class HumanlikeRemakeWorld implements World {
     }
     if (panel === MEMORY_PANEL) return this.invokeMemoryPanel(method, args);
     if (panel === SOCIAL_PANEL) return this.invokeSocialPanel(method, args);
+    if (panel === EMOTION_PANEL) return this.invokeEmotionPanel(method, args);
     // 旧配置与旧档的一次性导入（#15）：预览只读；导入与回滚是写操作，
     // 由导入服务在每个写点前复读写权，失去写权时停止并保留现场。
     if (panel === AUTHORIZATION_PANEL && Object.hasOwn(LEGACY_IMPORT_METHODS, method)) {
@@ -1414,6 +1431,54 @@ export class HumanlikeRemakeWorld implements World {
             throw new Error(`模块开关请走授权面板的 setModule：${key}`);
           }
           if (!defaults.has(key)) throw new Error(`未声明的社交面板键：${key}`);
+          this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
+          this.refresh();
+        },
+        pack: () => ({
+          id: pack.playbook.id,
+          version: pack.playbook.version,
+          moduleId: module.id,
+          mounted: plan.mounted.some((item) => item.id === module.id),
+        }),
+      },
+      method,
+      args,
+    );
+  }
+
+  /**
+   * 情绪面板：状态存档仍走本包本模块的命名空间，写权守卫与工具写同一个闸。
+   * 面板值（场景预设、保留期、预算）落壳自己的 settings.json panel 段，
+   * 只接受本包 fields.yaml 声明过的键。
+   */
+  private invokeEmotionPanel(method: string, args: unknown[]): unknown {
+    if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
+    const pack = this.packState.pack;
+    const module = pack.modules.find((item) =>
+      item.tools.some((tool) => tool.implementation.startsWith('builtin.emotion_')),
+    );
+    if (module === undefined) throw new Error('当前包没有情绪模块');
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, new Set(['speaker_known']));
+    return invokeEmotionPanel(
+      {
+        state: new ModuleStateStore(
+          this.stateRoot(),
+          pack.playbook.id,
+          module.id,
+          () => this.writerBlocked('panel'),
+        ),
+        now: () => this.clock.wallNow().getTime(),
+        assertWritable: () => {
+          const blocked = this.writerBlocked('panel');
+          if (blocked !== undefined) throw new Error(`情绪操作被拒：${blocked}`);
+        },
+        panel: (key) => this.panelPortOf(pack)(key),
+        setPanel: (key, value) => {
+          if ((key as string) === EMOTION_MODULE_SWITCH_KEY) {
+            throw new Error(`模块开关请走授权面板的 setModule：${key}`);
+          }
+          if (!defaults.has(key)) throw new Error(`未声明的情绪面板键：${key}`);
           this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
           this.refresh();
         },

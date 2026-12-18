@@ -494,3 +494,56 @@ test('记忆面板：挂载读状态与三段列表，点「刷新」再次走 s
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls.filter(([method]) => method === 'status').length, 2);
 });
+
+test('情绪面板：挂载读 snapshot，设置保存走 setScene / setRetention / setBudget', async () => {
+  const buttons = new Map<string, { onClick?: () => Promise<void> }>();
+  const calls: Array<[string, unknown[]]> = [];
+  const ui = {
+    h: () => stubNode(),
+    sheet: () => ({ el: stubNode(), body: stubNode(), note: stubNode(), desc: null }),
+    section: () => stubNode(),
+    rowbar: () => stubNode(),
+    button: (label: string, options?: { onClick?: () => Promise<void> }) => {
+      buttons.set(label, options ?? {});
+      return stubNode();
+    },
+    msgline: () => stubNode(),
+    placeholder: () => stubNode(),
+    input: () => stubNode(),
+    select: () => stubNode(),
+    field: (_label: string, control: unknown) => control,
+    disable: () => ({ dispose: () => {} }),
+  };
+  const snapshot = {
+    pack: null,
+    scene: 'default',
+    scenes: ['default', 'group', 'private', 'quiet'],
+    retentionDays: 180,
+    budgetChars: 320,
+    facts: { llm: 'off', network: 'off' },
+    counts: { people: 0, memories: 0, tombstones: 0, regulation: 0 },
+    people: [],
+    memories: [],
+  };
+  const ctx = {
+    ui,
+    root: stubNode(),
+    invoke: async (method: string, args: unknown[] = []) => {
+      calls.push([method, args]);
+      if (method === 'snapshot') return snapshot;
+      return { text: '已保存', scene: 'default', days: 180, chars: 320 };
+    },
+  };
+  await client.panels['emotion']?.mount(ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(calls.some(([method]) => method === 'snapshot'), '挂载先读 snapshot');
+
+  await buttons.get('保存场景')!.onClick!();
+  await buttons.get('保存保留期')!.onClick!();
+  await buttons.get('保存预算')!.onClick!();
+  await new Promise((resolve) => setImmediate(resolve));
+  const methods = calls.map(([method]) => method);
+  assert.ok(methods.includes('setScene'));
+  assert.ok(methods.includes('setRetention'));
+  assert.ok(methods.includes('setBudget'));
+});

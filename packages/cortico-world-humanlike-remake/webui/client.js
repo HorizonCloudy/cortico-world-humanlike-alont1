@@ -1532,6 +1532,249 @@ function mountSocial(ctx) {
   void load();
 }
 
+const EMOTION = 'emotion';
+
+/**
+ * 情绪面板：状态、按人感受、情绪记忆、场景/保留期/预算设置与导出、删除。
+ * 所有文字都经 ui.h/textContent；不读文件、不联网、不调模型。
+ */
+function mountEmotion(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '情绪',
+    desc: '本地情绪档案：零模型、零联网。按人的感受只在本人私聊里使用；删除不可恢复。',
+  });
+  root.append(sheet.el);
+  const status = ui.msgline();
+  const { showError, showOk, call, act } = panelKit(ctx, status);
+  const actions = ui.rowbar();
+  const refresh = ui.button('刷新', { size: 'sm', onClick: () => act(refresh, load) });
+  actions.append(refresh, status);
+
+  const statusSection = ui.section('状态', '计数与设置都由壳报告，浏览器端不另算一份。');
+  const statusBody = ui.h('div');
+  statusSection.append(statusBody);
+
+  const peopleSection = ui.section('按人感受', '最近活跃的人；轴值只显示档位词。');
+  const peopleBody = ui.h('div');
+  peopleSection.append(peopleBody);
+
+  const memoriesSection = ui.section('情绪记忆', '最近的事件归因；检索只在本机做关键词匹配。');
+  const memoriesBody = ui.h('div');
+  let query = '';
+  const queryInput = ui.input({
+    value: '',
+    placeholder: '关键词（可空）',
+    onInput: (value) => {
+      query = value;
+    },
+  });
+  const searchButton = ui.button('搜索', { size: 'sm', onClick: () => act(searchButton, loadMemories) });
+  const searchRow = ui.rowbar();
+  searchRow.append(ui.field('查询', queryInput), searchButton);
+  memoriesSection.append(searchRow, memoriesBody);
+
+  const settingsSection = ui.section('场景、保留期与预算', '保存后立即生效；模块开关请到授权面板。');
+  const settingsBody = ui.h('div');
+  settingsSection.append(settingsBody);
+
+  const maintenanceSection = ui.section('维护与删除', '删除不可恢复；导出只处理一个明确的人。');
+  const maintenanceBody = ui.h('div');
+  let person = '';
+  const personInput = ui.input({
+    value: '',
+    placeholder: '人物 id（导出/删除用）',
+    onInput: (value) => {
+      person = value;
+    },
+  });
+  const maintenanceRow = ui.rowbar();
+  const exportButton = ui.button('导出此人', {
+    size: 'sm',
+    onClick: () =>
+      act(exportButton, async () => {
+        const bundle = await call('exportPerson', [person.trim()]);
+        download(`humanlike-emotion-${person.trim() || 'person'}-${Date.now()}.json`, bundle);
+        showOk(`已导出 ${person.trim() || '（空 id）'}。`);
+      }),
+  });
+  const deleteButton = ui.button('删除此人', {
+    size: 'sm',
+    variant: 'danger',
+    onClick: () =>
+      act(deleteButton, async () => {
+        if (person.trim() === '') throw new Error('先填一个当前私聊对象的人物 id');
+        if (typeof confirm === 'function' && !confirm(`删除 ${person.trim()} 的全部情绪数据？不可恢复。`)) return;
+        const result = await call('deletePerson', [person.trim()]);
+        showOk(result.text);
+        await load();
+      }),
+  });
+  const maintainButton = ui.button('维护', {
+    size: 'sm',
+    onClick: () =>
+      act(maintainButton, async () => {
+        const result = await call('maintain');
+        showOk(result.text);
+        await load();
+      }),
+  });
+  const clearButton = ui.button('清空全部', {
+    size: 'sm',
+    variant: 'danger',
+    onClick: () =>
+      act(clearButton, async () => {
+        if (typeof confirm === 'function' && !confirm('清空全部情绪档案、感受与墓碑？不可恢复。')) return;
+        const result = await call('deleteAll', [true]);
+        showOk(result.text);
+        await load();
+      }),
+  });
+  maintenanceRow.append(personInput, exportButton, deleteButton, maintainButton, clearButton);
+  maintenanceBody.append(maintenanceRow);
+  maintenanceSection.append(maintenanceBody);
+
+  sheet.body.append(actions, statusSection, peopleSection, memoriesSection, settingsSection, maintenanceSection);
+
+  function download(name, value) {
+    const blob = new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function renderStatus(state) {
+    statusBody.replaceChildren();
+    const lines = [
+      state.pack === null
+        ? '没有挂载包。'
+        : `包 ${state.pack.id}@${state.pack.version} · 模块 ${state.pack.moduleId} · ${state.pack.mounted ? '已挂载' : '未挂载'}`,
+      `按人感受 ${state.counts.people} · 情绪记忆 ${state.counts.memories} · 墓碑 ${state.counts.tombstones} · 调节日志 ${state.counts.regulation}`,
+      `场景预设 ${state.scene} · 保留 ${state.retentionDays} 天 · 注入预算 ${state.budgetChars} 字`,
+      `零模型 ${state.facts.llm === 'off' ? '是' : '否'} · 零联网 ${state.facts.network === 'off' ? '是' : '否'}`,
+    ];
+    for (const line of lines) statusBody.append(ui.h('div', null, line));
+  }
+
+  function renderPeople(list) {
+    peopleBody.replaceChildren();
+    if (list.length === 0) {
+      peopleBody.append(ui.placeholder('还没有按人的感受。'));
+      return;
+    }
+    for (const item of list) {
+      peopleBody.append(
+        ui.h('div', null, `${item.id} · 样本 ${item.samples} · ${new Date(item.at).toISOString()}${item.summary === '' ? '' : ` · ${item.summary}`}`),
+      );
+    }
+  }
+
+  function renderMemories(list) {
+    memoriesBody.replaceChildren();
+    if (list.length === 0) {
+      memoriesBody.append(ui.placeholder('没有情绪记忆。'));
+      return;
+    }
+    for (const item of list) {
+      memoriesBody.append(
+        ui.h(
+          'div',
+          null,
+          `[${item.id}] ${new Date(item.at).toISOString()} ${item.label}${item.why === '' ? '' : ` · 因为：${item.why}`}${item.personId === null ? '' : ` · 人：${item.personId}`}${item.groupId === null ? '' : ` · 群：${item.groupId}`}`,
+        ),
+      );
+    }
+  }
+
+  function renderSettings(state) {
+    settingsBody.replaceChildren();
+    let scene = state.scene;
+    let retention = state.retentionDays;
+    let budget = state.budgetChars;
+    const sceneSelect = ui.select({
+      value: state.scene,
+      options: state.scenes.map((name) => ({ value: name, label: name })),
+      onChange: (value) => {
+        scene = value;
+      },
+    });
+    const sceneButton = ui.button('保存场景', {
+      size: 'sm',
+      onClick: () =>
+        act(sceneButton, async () => {
+          const result = await call('setScene', [scene]);
+          showOk(result.text);
+          await load();
+        }),
+    });
+    const retentionInput = ui.input({
+      value: String(state.retentionDays),
+      placeholder: '保留天数（7–3650）',
+      onInput: (value) => {
+        retention = Number(value);
+      },
+    });
+    const retentionButton = ui.button('保存保留期', {
+      size: 'sm',
+      onClick: () =>
+        act(retentionButton, async () => {
+          const result = await call('setRetention', [retention]);
+          showOk(result.text);
+          await load();
+        }),
+    });
+    const budgetInput = ui.input({
+      value: String(state.budgetChars),
+      placeholder: '注入预算（80–1200 字）',
+      onInput: (value) => {
+        budget = Number(value);
+      },
+    });
+    const budgetButton = ui.button('保存预算', {
+      size: 'sm',
+      onClick: () =>
+        act(budgetButton, async () => {
+          const result = await call('setBudget', [budget]);
+          showOk(result.text);
+          await load();
+        }),
+    });
+    settingsBody.append(
+      ui.field('场景预设', sceneSelect),
+      sceneButton,
+      ui.field('保留天数', retentionInput),
+      retentionButton,
+      ui.field('注入预算', budgetInput),
+      budgetButton,
+    );
+  }
+
+  async function loadMemories() {
+    try {
+      renderMemories(await call('memories', [query]));
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  async function load() {
+    try {
+      const state = await call('snapshot');
+      renderStatus(state);
+      renderPeople(state.people);
+      renderMemories(state.memories);
+      renderSettings(state);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  void load();
+}
+
 export default {
   panels: {
     [PANEL]: { mount },
@@ -1539,5 +1782,6 @@ export default {
     [PROACTIVE]: { mount: mountProactive },
     [MEMORY]: { mount: mountMemory },
     [SOCIAL]: { mount: mountSocial },
+    [EMOTION]: { mount: mountEmotion },
   },
 };

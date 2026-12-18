@@ -93,9 +93,8 @@ export type ReviewKind = (typeof REVIEW_KINDS)[number];
 export const TOPIC_STATUSES = ['main', 'tangent', 'closed'] as const;
 export type TopicStatus = (typeof TOPIC_STATUSES)[number];
 
-/** 场景预设：同包内的面板预设，不是独立包。 */
-export const SCENE_NAMES = ['default', 'group', 'private', 'quiet'] as const;
-export type SceneName = (typeof SCENE_NAMES)[number];
+/** 场景预设：同包内的面板预设，不是独立包；名字表在 shared.ts 与 emotion 共用。 */
+export { SCENE_NAMES, type SceneName } from '../shared.ts';
 
 /** 谈话的种类：由发送者键决定，不是谈话键本身。 */
 export type ChannelKind = 'private' | 'group' | 'unknown';

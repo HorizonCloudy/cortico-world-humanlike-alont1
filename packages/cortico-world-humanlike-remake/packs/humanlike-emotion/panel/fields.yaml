@@ -1,0 +1,66 @@
+# 家族包 humanlike-emotion 的面板字段（声明式）。
+# 值由壳保存在自己的设置里（settings.json：开关在 modules 段、其余在 panel 段，键含包 id；
+# 见 ADR 0003），不进宿主配置。每项都写：类型、默认、说明、存储、隐私影响、恢复办法。
+#
+# 场景预设（-scene 并入同包，不是独立包）：裁剪「注入什么」，不改情绪本身与工具：
+#   default  私聊与群聊都注入；私聊带对人的感受，群聊只有群级
+#   group    只在群聊注入；私聊里连模块的静态说明也不注入
+#   private  只在私聊注入（工作场景除外）；群聊里连静态说明也不注入
+#   quiet    完全不注入，含静态说明（工具照常可手动调用）
+# 工作场景只裁私人内容：静态的情绪说明保留，按人感受与私人记忆不注入。
+# 每个预设的差异在 tests/cases.yaml 各有一条用例，壳的 test/humanlike-emotion.test.ts 也各跑一条。
+
+emotion.enabled:
+  type: boolean
+  default: true
+  label: 情绪
+  description: >-
+    八轴情绪、按半衰期自然消退、事件归因与按人保存的情绪记忆。只调节她自己的语气与话量，
+    不替别人判断感受，默认零模型调用、零联网。关闭后不挂载情绪模块，工具也不可用；已记的档案不删。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: >-
+    只读写壳自己的状态目录（state/humanlike-emotion/emotion）。按人按会话分作用域：
+    按人的感受只在本人私聊里可见，群聊只有群级，工作场景不注入私人内容。
+    不联网、不调模型、不读本机；与交情分（affinity）是两份档案，互不写入。
+  recover: 在面板里重新打开即可；已有情绪档案与授权不受影响。
+
+emotion.scene:
+  type: enum
+  values: [default, group, private, quiet]
+  default: default
+  label: 场景预设
+  description: >-
+    同包内的面板预设：default 私聊与群聊都注入；group 只在群聊；private 只在私聊；quiet 完全不注入。
+    场景与谈话种类不符（或 quiet）时，模块的静态说明与动态附注一起收掉；工作场景只收私人内容。
+    只影响注入，不影响情绪状态、衰减、归因与工具。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只决定注入哪些内容；不改变读取范围，不联网、不采集。
+  recover: 选回 default 即可。
+  dependsOn: [emotion.enabled]
+
+emotion.retentionDays:
+  type: number
+  min: 7
+  max: 3650
+  default: 180
+  label: 保留天数
+  description: >-
+    超过这些天没有活动的情绪记忆、按人感受、墓碑与调节日志，在下次写入或删除时清理。
+    读路径只过滤，不返回超期内容。墓碑只留标识与时间，同样超期清理。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 保留期越长，本机上留的情绪档案越多；数据从不离开本机。
+  recover: 改回 180 并保存；已清理的数据不会回来。
+  dependsOn: [emotion.enabled]
+
+emotion.promptBudget:
+  type: number
+  min: 80
+  max: 1200
+  default: 320
+  label: 注入预算（字）
+  description: >-
+    当轮情绪附注的硬上限（含标题）；超出按行截断，不拆行。quiet 预设不注入，与预算无关。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只限制注入长度，不改变读取范围。
+  recover: 改回 320 并保存。
+  dependsOn: [emotion.enabled]

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 家族包 humanlike-emotion（#19）：八轴情绪、事件归因、按人衰减与情绪记忆。四个工具（`emotion_now` / `emotion_feel` / `emotion_recall` / `emotion_forget`）、面板 `emotion` 与浏览器端 mount；数据在 `state/humanlike-emotion/emotion/index.json`；零模型调用、零联网。
+- 隐私与作用域：`emotion_forget {all}` 只删当前作用域可见的记录（含无 `personId` 的会话记忆），工作场景只清群级，身份不明时给明确回执而不是抛错；按人感受只在本人私聊、非工作场景、且是当前唯一发言人时读写，不自动把情绪算到对方头上。
+- 正确性：保留期清理不写墓碑；写路径按最近活跃/样本数裁剪按人上限；导出上限 200 条并说明；检索有最低相关度，空查询与不相干查询不再凑数；delta 0 不刷新衰减起点、不加样本、文案如实；场景预设同时裁静态正文；坏档时附注跳过并标记，工具路径仍报错。
+- 结构：八轴规格/衰减/档位/活性与 feeling 共用 `implementations/axes.ts`；作用域、场景、按人可见、预算/保留期夹取、按行截断与 social 共用 `shared.ts`；家族包测试夹具参数化为 `familyPackHarness`；`compareId` 改用 `util.compareCodePoints`；`AXIS_KEYS` 由规格派生；导出类型命名 `EmotionExportBundle` / `EmotionRetentionReport`；`emotion_recall` 删掉未使用的 `person` 参数。
 - 家族包 humanlike-social（#18）：社交画像、梗/黑话与审核队列。九个工具、面板 `social` 与浏览器端 mount；数据在 `state/humanlike-social/social/index.json`，单装 social（没有 memory 包）也能用，检索走共享层的 BM25 关键词模式，零模型调用、零联网。
 - 隐私与正确性：按人的画像/词条/审核项只在本人私聊可见，工作场景与群聊（哪怕只有一个发言人）都不列；工作私聊的 `social_recall` 不再带出本人画像；群内部梗只收群作用域条目。
 - 删除彻底：群聚合从按人分开的成员贡献重算（词频、风格、消息数、摘要），上限淘汰与保留期清理走同一条删除路径；保留期覆盖风格卡与词统计；按人导出不再截断 JSON。

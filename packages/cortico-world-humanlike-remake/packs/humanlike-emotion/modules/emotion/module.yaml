@@ -1,0 +1,54 @@
+# 状态命名空间：humanlike-emotion/emotion（按人/按群分作用域；卸载不删档）
+# 数据：<dataDir>/humanlike-remake/state/humanlike-emotion/emotion/index.json
+# 与 memory 包不共享状态，与 affinity 的交情分也是两份档案：情绪读写给自己的感受，不写分数。
+id: emotion
+when: [always]
+unless: []
+inject: [turn_event, tool_receipt]
+priority: 50
+prompt: modules/emotion/prompt.md
+enabledBy: emotion.enabled
+tools:
+  - id: emotion_now
+    implementation: builtin.emotion_now
+    permissions: [session.read.emotion]
+    input: {type: object, properties: {}, additionalProperties: false}
+    output: {text: string}
+  - id: emotion_feel
+    implementation: builtin.emotion_feel
+    permissions: [state.write.emotion]
+    input:
+      type: object
+      properties:
+        axis:
+          type: string
+          enum: [joy, trust, fear, surprise, sadness, disgust, anger, anticipation]
+        delta: {type: number}
+        why: {type: string}
+        person: {type: string}
+        evidence: {type: string}
+      required: [axis]
+      additionalProperties: false
+    output: {text: string}
+  - id: emotion_recall
+    implementation: builtin.emotion_recall
+    permissions: [session.read.emotion]
+    input:
+      type: object
+      properties:
+        query: {type: string}
+        k: {type: integer}
+        export: {type: boolean}
+      additionalProperties: false
+    output: {text: string}
+  - id: emotion_forget
+    implementation: builtin.emotion_forget
+    permissions: [data.delete.emotion]
+    input:
+      type: object
+      properties:
+        id: {type: string}
+        person: {type: string}
+        all: {type: boolean}
+      additionalProperties: false
+    output: {text: string}

@@ -18,6 +18,18 @@ import { createHash } from 'node:crypto';
 import type { ImplementationContext, ImplementationResult, RegisteredImplementation } from '../registry.ts';
 import { parseProactiveDeclaration } from '../proactive/declaration.ts';
 import {
+  AXIS_BY_KEY,
+  AXIS_SPECS,
+  activeAxes,
+  axisMapOf,
+  axisSpecOf,
+  band,
+  decayedValue,
+  snapshotAxes,
+  type AxisKey,
+  type AxisMap,
+} from './axes.ts';
+import {
   ImplementationArgError,
   argText,
   clamp,
@@ -37,41 +49,6 @@ const NOTE_CAP = 20;
 /** 闲置阈值：最近一封来信不足这么久，就不算闲置，不允许登记唤醒。 */
 const IDLE_MIN_MS = 30 * 60_000;
 
-const AXIS_KEYS = ['joy', 'trust', 'fear', 'surprise', 'sadness', 'disgust', 'anger', 'anticipation'] as const;
-type AxisKey = (typeof AXIS_KEYS)[number];
-
-interface AxisSpec {
-  readonly key: AxisKey;
-  readonly label: string;
-  /** 平静时的基线。 */
-  readonly base: number;
-  /** 半衰期（分钟）：超过基线的那部分多久减半。 */
-  readonly halfLife: number;
-  /** 偏高时她自己的状态，一句话。 */
-  readonly up: string;
-}
-
-/** 顺序即情绪轮顺序；键名是稳定标识，改动属于状态格式变更。 */
-const AXES: readonly AxisSpec[] = [
-  { key: 'joy', label: '喜悦', base: 0.12, halfLife: 30, up: '松快，话变多，愿意接梗' },
-  { key: 'trust', label: '信任', base: 0.15, halfLife: 720, up: '心里踏实，说话不设防' },
-  { key: 'fear', label: '不安', base: 0.02, halfLife: 25, up: '怕说错、怕被丢下，往回缩' },
-  { key: 'surprise', label: '惊讶', base: 0.02, halfLife: 6, up: '被惊到，还没回过神' },
-  { key: 'sadness', label: '难过', base: 0.05, halfLife: 300, up: '沉，话少，不想解释' },
-  { key: 'disgust', label: '厌恶', base: 0.03, halfLife: 150, up: '看不上，懒得理，不想接' },
-  { key: 'anger', label: '愤怒', base: 0.03, halfLife: 12, up: '想顶回去，话短而硬' },
-  { key: 'anticipation', label: '期待', base: 0.10, halfLife: 25, up: '等着，惦记，想去看一眼' },
-];
-
-const AXIS_BY_KEY: ReadonlyMap<string, AxisSpec> = new Map(AXES.map((axis) => [axis.key, axis]));
-
-interface AxisEntry {
-  /** 最后一次拨动后的值（0–1）。 */
-  value: number;
-  /** 最后一次拨动的时刻（epoch ms）。 */
-  at: number;
-}
-
 interface FeelingNote {
   at: string;
   axis: AxisKey;
@@ -80,21 +57,11 @@ interface FeelingNote {
 
 interface FeelingData {
   version: 1;
-  axes: Partial<Record<AxisKey, AxisEntry>>;
+  axes: AxisMap;
   notes: FeelingNote[];
 }
 
 const emptyData = (): FeelingData => ({ version: STATE_VERSION, axes: {}, notes: [] });
-
-function entryOf(value: unknown): AxisEntry | undefined {
-  const record = recordOf(value);
-  if (record === undefined) return undefined;
-  const at = record['at'];
-  const level = record['value'];
-  if (typeof at !== 'number' || !Number.isFinite(at)) return undefined;
-  if (typeof level !== 'number' || !Number.isFinite(level)) return undefined;
-  return { value: clamp(level, 0, 1), at };
-}
 
 function noteOf(value: unknown): FeelingNote | undefined {
   const record = recordOf(value);
@@ -108,48 +75,11 @@ function noteOf(value: unknown): FeelingNote | undefined {
 function load(ctx: ImplementationContext): FeelingData {
   const record = loadState(ctx, STATE_NAME, STATE_VERSION);
   if (record === undefined) return emptyData();
-  const rawAxes = recordOf(record['axes']) ?? {};
-  const axes: Partial<Record<AxisKey, AxisEntry>> = {};
-  for (const axis of AXES) {
-    const entry = entryOf(rawAxes[axis.key]);
-    if (entry !== undefined) axes[axis.key] = entry;
-  }
+  const axes = axisMapOf(record['axes']);
   const notes = Array.isArray(record['notes'])
     ? record['notes'].flatMap((item) => noteOf(item) ?? []).slice(0, NOTE_CAP)
     : [];
   return { version: STATE_VERSION, axes, notes };
-}
-
-/** 按半衰期把一条轴衰减到 now：只有超过基线的部分会退。 */
-function decayed(axis: AxisSpec, entry: AxisEntry | undefined, nowMs: number): number {
-  if (entry === undefined) return axis.base;
-  const elapsedMinutes = Math.max(0, (nowMs - entry.at) / 60_000);
-  const excess = entry.value - axis.base;
-  if (excess === 0) return axis.base;
-  const left = excess * 2 ** (-elapsedMinutes / axis.halfLife);
-  return clamp(axis.base + left, 0, 1);
-}
-
-/** 全部轴衰减到 now；返回 key → 值。 */
-function snapshot(data: FeelingData, nowMs: number): Map<string, number> {
-  return new Map(AXES.map((axis) => [axis.key, decayed(axis, data.axes[axis.key], nowMs)]));
-}
-
-/** 值的档位：只说高低，不给数字。 */
-function band(value: number): string {
-  if (value >= 0.6) return '高';
-  if (value >= 0.35) return '中';
-  if (value >= 0.15) return '低';
-  return '';
-}
-
-/** 明显高于基线的轴，按超出量排序。 */
-function activeAxes(values: ReadonlyMap<string, number>): Array<{ axis: AxisSpec; value: number; excess: number }> {
-  return AXES.flatMap((axis) => {
-    const value = values.get(axis.key) ?? axis.base;
-    const excess = value - axis.base;
-    return excess >= 0.05 ? [{ axis, value, excess }] : [];
-  }).sort((a, b) => b.excess - a.excess);
 }
 
 export const FEELING_NOW: RegisteredImplementation = {
@@ -159,7 +89,7 @@ export const FEELING_NOW: RegisteredImplementation = {
   permissions: permissionsOf('builtin.feeling_now'),
   async run(_args, ctx): Promise<ImplementationResult> {
     const data = load(ctx);
-    const values = snapshot(data, nowOf(ctx.now).getTime());
+    const values = snapshotAxes(data.axes, nowOf(ctx.now).getTime());
     const active = activeAxes(values);
     const dominant = active[0];
     const latest = data.notes[0];
@@ -169,9 +99,9 @@ export const FEELING_NOW: RegisteredImplementation = {
           ? '此刻情绪：平稳，没有哪条明显起来。'
           : `此刻情绪：${active
               .slice(0, 4)
-              .map(({ axis, value }) => `${axis.label}${band(value)}`)
+              .map(({ label, value }) => `${label}${band(value)}`)
               .join('、')}。`,
-        dominant === undefined ? '' : `最明显的是${dominant.axis.label}：${dominant.axis.up}。`,
+        dominant === undefined ? '' : `最明显的是${dominant.label}：${dominant.up}。`,
         latest === undefined
           ? ''
           : `最近一次拨动：${AXIS_BY_KEY.get(latest.axis)?.label ?? latest.axis}${latest.why === '' ? '' : `（因为：${latest.why}）`}。`,
@@ -190,9 +120,9 @@ export const FEELING_FEEL: RegisteredImplementation = {
   permissions: permissionsOf('builtin.feeling_feel'),
   async run(args, ctx): Promise<ImplementationResult> {
     const axisKey = argText(args['axis']);
-    const axis = AXIS_BY_KEY.get(axisKey);
+    const axis = axisSpecOf(axisKey);
     if (axis === undefined) {
-      throw new ImplementationArgError(`axis 只能是 ${AXES.map((item) => item.key).join('、')}`);
+      throw new ImplementationArgError(`axis 只能是 ${AXIS_SPECS.map((item) => item.key).join('、')}`);
     }
     const rawDelta = args['delta'];
     if (rawDelta !== undefined && (typeof rawDelta !== 'number' || !Number.isFinite(rawDelta) || Math.abs(rawDelta) > 1)) {
@@ -204,7 +134,7 @@ export const FEELING_FEEL: RegisteredImplementation = {
     const now = nowOf(ctx.now);
     const nowMs = now.getTime();
     const data = load(ctx);
-    const current = decayed(axis, data.axes[axis.key], nowMs);
+    const current = decayedValue(axis, data.axes[axis.key], nowMs);
     const next = clamp(current + delta, 0, 1);
     data.axes[axis.key] = { value: next, at: nowMs };
     if (why !== '') {

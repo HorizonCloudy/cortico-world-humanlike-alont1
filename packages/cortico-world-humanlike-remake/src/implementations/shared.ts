@@ -29,6 +29,77 @@ export class ImplementationArgError extends Error {
   override readonly name = 'ImplementationArgError';
 }
 
+/**
+ * 家族包共用的场景预设名：emotion 与 social 从这一份取，不各写一份。
+ * 预设只裁剪「注入什么」，不改状态与工具。
+ */
+export const SCENE_NAMES = ['default', 'group', 'private', 'quiet'] as const;
+export type SceneName = (typeof SCENE_NAMES)[number];
+
+/** 场景预设归一：未知值落回 default，不抛错。 */
+export function sceneOf(value: unknown): SceneName {
+  return SCENE_NAMES.find((name) => name === value) ?? 'default';
+}
+
+/** 谈话的种类：由发送者键决定，不是谈话键本身。 */
+export type ChannelKind = 'private' | 'group' | 'unknown';
+
+/**
+ * 这个场景预设在本次谈话里允不允许注入动态内容。
+ * - default：私聊与群聊都注入；工作场景的私聊不注入私人内容；
+ * - group：只在群聊；
+ * - private：只在私聊，且不是工作场景；
+ * - quiet：完全不注入（工具照常可用）。
+ */
+export function sceneAllows(scene: SceneName, channel: ChannelKind, work: boolean): boolean {
+  if (scene === 'quiet') return false;
+  if (scene === 'group') return channel === 'group';
+  if (scene === 'private') return channel === 'private' && !work;
+  return channel === 'group' || (channel === 'private' && !work);
+}
+
+/** 按人的内容是否在当前作用域可见：本人私聊、非工作场景、且是这一批唯一发言人。 */
+export function personVisibleIn(
+  scope: { readonly work: boolean; readonly channel: ChannelKind; readonly person?: string },
+  personId: string,
+): boolean {
+  if (scope.work || scope.channel !== 'private') return false;
+  return scope.person !== undefined && scope.person === personId;
+}
+
+/** 保留天数夹取：非数字用 fallback；数字夹到 [7,3650] 的整数。 */
+export function clampRetentionDays(value: unknown, fallback: number): number {
+  const raw = typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  return Math.max(7, Math.min(3650, Math.floor(raw)));
+}
+
+/** 注入预算的原始夹取：非数字用 fallback；数字夹到 [min,max] 的整数。上下限由各包给。 */
+export function clampBudgetValue(
+  value: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  const raw = typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  return Math.max(min, Math.min(max, Math.floor(raw)));
+}
+
+/**
+ * 按行截断的硬预算：标题也算在预算里；预算连标题都放不下时只截标题，
+ * 不整行超限。附注渲染共用这一段，不各写一遍。
+ */
+export function truncateByLines(header: string, lines: readonly string[], budget: number): string {
+  if (header.length > budget) return header.slice(0, budget);
+  const kept: string[] = [header];
+  let used = header.length;
+  for (const line of lines) {
+    if (used + 1 + line.length > budget) break;
+    kept.push(line);
+    used += 1 + line.length;
+  }
+  return kept.join('\n');
+}
+
 /** 字符串参数：去首尾空白；非字符串返回空串。 */
 export function argText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
@@ -140,6 +211,37 @@ export function conversationKeyOf(senderKeys: ReadonlySet<string>, fallback: str
   const group = groupKeyOf(senderKeys);
   if (group !== undefined) return group;
   return privateKeyOf(senderKeys) ?? fallback;
+}
+
+/**
+ * 由当轮事实得到的最小作用域：谈话键、谈话种类、唯一发言人、当前群与工作场景。
+ * emotion 与 social 在这份之上各自加自己的字段，不各写一遍推导。
+ */
+export interface SpeakerScope {
+  readonly conversationKey: string;
+  readonly channel: ChannelKind;
+  /** 唯一可确定的当前发言人；一批里有多个就不猜。 */
+  readonly person?: string;
+  readonly group?: string;
+  readonly work: boolean;
+}
+
+export function speakerScopeOf(
+  senderKeys: ReadonlySet<string>,
+  speakers: ReadonlySet<string>,
+  triggers: ReadonlySet<string>,
+  sessionId: string,
+): SpeakerScope {
+  const group = groupKeyOf(senderKeys);
+  const direct = privateKeyOf(senderKeys);
+  const person = speakers.size === 1 ? [...speakers][0] : undefined;
+  return {
+    conversationKey: conversationKeyOf(senderKeys, sessionId),
+    channel: group !== undefined ? 'group' : direct !== undefined ? 'private' : 'unknown',
+    ...(person === undefined ? {} : { person }),
+    ...(group === undefined ? {} : { group }),
+    work: triggers.has('scene_work'),
+  };
 }
 
 /**
