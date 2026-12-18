@@ -94,13 +94,31 @@ export const EXPORT_TOOL_PARAMETERS: Record<string, unknown> = {
   additionalProperties: false,
 };
 
+/**
+ * 导入来源四选一：bundle（本地文件）、text（粘贴）、ffa（FFA 信封）、url（网址）。
+ * url 在共享守卫落地前只返回「尚未支持」，不自己发请求。
+ */
 export const IMPORT_TOOL_PARAMETERS: Record<string, unknown> = {
   type: 'object',
   properties: {
     bundle: {
       type: 'string',
       description:
-        '单文件包路径：相对路径按工坊导出目录解析；绝对路径视为用户明确给定。只读这一个文件。',
+        '本地单文件包路径：相对路径按工坊导出目录解析；绝对路径视为用户明确给定。与 text / ffa / url 四选一。',
+    },
+    text: {
+      type: 'string',
+      description: '粘贴的单文件包文本（与 bundle 文件相同的 JSON 内容）。与 bundle / ffa / url 四选一。',
+    },
+    ffa: {
+      type: ['string', 'object'],
+      description:
+        'FFA 内容包信封（JSON 字符串或对象）：取其文本作为单文件包；信封声明 sha256 时先核对，不符就拒绝。与 bundle / text / url 四选一。',
+    },
+    url: {
+      type: 'string',
+      description:
+        '网址导入：尚未支持（等共享守卫落地），会明确拒绝且不发任何请求。与 bundle / text / ffa 四选一。',
     },
     name: {
       type: 'string',
@@ -111,6 +129,5 @@ export const IMPORT_TOOL_PARAMETERS: Record<string, unknown> = {
       description: '目标草稿已存在时是否覆盖。默认 false：同 id 覆盖必须显式确认。',
     },
   },
-  required: ['bundle'],
   additionalProperties: false,
 };

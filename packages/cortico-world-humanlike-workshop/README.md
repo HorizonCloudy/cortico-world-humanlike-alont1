@@ -20,26 +20,46 @@
 | `workshop_validate` | 对 `files`（路径 + 文本）或 `draft`（草稿目录）跑共享校验器，返回「通过」或逐条 code、文件、字段与原因。 |
 | `workshop_preview` | 对 `files` 或 `draft` 加一轮事件事实（`triggers`，可选 `disabled` / `unauthorized`）跑共享 `planTurn`：`static_prefix` 按开包事实单独规划，`turn_event` / `tool_receipt` 按本轮事实；返回挂载模块、各通道会注入的文本、成本估计、冲突与跳过原因。 |
 | `workshop_export` | 对 `files` 或 `draft` 重跑共享校验器，通过后打成一个单文件 bundle；`out` 是目标路径，已存在时必须 `overwrite: true`。 |
-| `workshop_import` | 读一个 bundle，核格式版本、清单哈希与包内容，再写进草稿目录；`name` 省略时用包 id，目标已存在时必须 `overwrite: true`。 |
+| `workshop_import` | 读一个单文件包，核格式版本、清单哈希、包内容与包元信息，再写进草稿目录。来源四选一：`bundle`（本地文件）、`text`（粘贴）、`ffa`（FFA 信封）、`url`（网址，尚未支持，明确拒绝）。`name` 省略时用包 id，目标已存在时必须 `overwrite: true`。 |
 
 ## 单文件包与跨包往返
 
 `workshop_export` 写出的是一个 JSON bundle（无外部依赖，不需要 tar / 压缩）：
 
 - `format: "humanlike-workshop-bundle"` 与 `formatVersion`：导入时先核这两个；版本不兼容会同时给出
-  当前支持版本和下一步。
+  当前支持版本和下一步。当前写出的是 2（带可选的 `packMeta`），仍能读 1（旧 bundle 的摘要按它
+  自己的版本重算，不变）。更新的 bundle 带新字段时，旧工坊报的是版本错误，而不是「未知字段」。
 - `createdWith`：导出方的工坊名与共享 schema / World API 版本，只是诊断信息，**不进摘要**；
   工坊升级后同一份包的摘要不变。
 - `pack`：包 id、版本与清单声明的 `schemaVersion` / `hostApi`；导入时与包根清单逐项核对。
 - `files`：相对包根的路径与原文，必须按路径码点严格排序且不得重复，否则 `E_BUNDLE_SHAPE`。
-- `manifest.digest`：对 `format`、`formatVersion`、`pack`、`files` 四段按固定形状序列化后的 sha256。
-  不是对任意对象做「稳定 JSON」：字段顺序写死、字符串走 JSON 转义，所以键序重排不影响摘要，
-  也不会被整数样式的键、`__proto__`、`undefined`、`Date`、`BigInt` 改掉结果。
+- `packMeta`（可选，v2 起）：包根元信息 `author` / `credits` / `license` / `homepage` 的副本。
+  有它时进摘要（v1 旧 bundle 没有这个字段，摘要完全不变）；导入时与包根清单逐项核对，
+  不一致以 `E_BUNDLE_SHAPE` 拒绝，避免回执显示一份、草稿里是另一份。
+  `credits` 按集合比较（顺序不同不算不一致），`author` 按顺序比较。
+- `manifest.digest`：对 `format`、`formatVersion`、`pack`、`files`（以及存在时的 `packMeta`）
+  按固定形状序列化后的 sha256。不是对任意对象做「稳定 JSON」：字段顺序写死、字符串走 JSON 转义，
+  所以键序重排不影响摘要，也不会被整数样式的键、`__proto__`、`undefined`、`Date`、`BigInt` 改掉结果。
 
-导入顺序：路径守卫 → 读文件（上限见下）→ 格式 / 版本 / 形状 / 格式不变量 → 清单哈希 →
-共享 `validatePack` → 包身份一致（id、version、schemaVersion、hostApi）→ 未被清单引用的文件检查 →
-覆盖确认 → staging 副本复核 → 换入草稿目录。任何一步失败都不会留下半套草稿；同 id 覆盖必须显式
-`overwrite: true`。
+导入来源四选一，之后都走同一条管线：
+
+- `bundle`：本地单文件包路径（相对导出目录或用户给定的绝对路径）。
+- `text`：直接粘贴的包文本。
+- `ffa`：FFA 内容包信封（JSON 字符串或对象），字段口径抄自壳的 `parseFfaBundle`：
+  认 `content` / `text` / `body` 与 `files[]`、`entries[]` 里的 `content` / `text`，
+  多段以空行连接并 `trim()`；`origin` 与 `title` 按壳的上限截断（120 / 60 字符）；
+  信封带 `sha256` 时按取出的文本（UTF-8）核对，不符就拒绝。
+  壳的实现在 `packages/cortico-world-humanlike-remake/src/implementations/corpus/ffa.ts`；
+  工坊不 import 它，只复制最小解析，并在源码注释里写明对应文件与版本。
+- `url`：网址导入**尚未支持**：等壳的网址守卫抽到共享包后接入。工坊只返回
+  `E_BUNDLE_UNSUPPORTED` 与「尚未支持：等共享守卫落地」，不发任何请求，也不另写一份更弱的守卫。
+
+导入顺序：取来源文本（文件路径守卫 / 粘贴与 FFA 的字节上限 / FFA 的 sha256）→
+格式 / 版本 / 形状 / 格式不变量 → 清单哈希 → 共享 `validatePack` →
+包身份一致（id、version、schemaVersion、hostApi）→ 未被清单引用的文件检查 →
+包元信息一致（bundle 头与包根清单）→ 覆盖确认 → staging 副本复核 → 换入草稿目录。
+任何一步失败都不会留下半套草稿；同 id 覆盖必须显式 `overwrite: true`，拒绝时会先显示待导入包的
+作者与许可。
 
 - 换入前会再次复核目标与 staging 仍落在草稿根内，不只依赖建目录时的一次检查。
 - 覆盖导入的旧草稿备份如果清理失败，成功文本会给出备份路径，不假装已清理。
@@ -52,8 +72,8 @@
 读者不会读到半份文件；`overwrite: false` 时提交前会再核一次目标是否存在。
 
 往返闭环在工坊测试里真实调用壳的 `PackManager.plan` / `apply`：工坊导出 → 工坊导入草稿 →
-壳预览并安装。源草稿、bundle、壳预览与装好的包四处逐字节一致；装好后从壳的目录再导出，
-清单摘要不变；同一份坏包在工坊导入与壳 plan 两端得到同一组共享错误码。
+壳预览并安装。bundle、壳预览与装好的包三处逐字节一致（源草稿只在导出写入的作者行上不同）；
+装好后从壳的目录再导出，清单摘要不变；同一份坏包在工坊导入与壳 plan 两端得到同一组共享错误码。
 壳只在工坊的 devDependencies 里（`workspace:*`，仅测试用），不是运行时依赖。
 
 ## 预览与成本口径
@@ -83,6 +103,11 @@
   `workshop_import` 的 `bundle` 给相对路径时按它解析。
 - 配置项 `worlds.humanlike-workshop.draftsRoot`：留空用缺省；相对路径按数据目录解析，且解析后必须仍在数据目录内；
   绝对路径视为用户明确给定的目录，原样使用。
+- 配置项 `worlds.humanlike-workshop.author`：制作者身份（GitHub / FFA handle），写进导出包的 `author`。
+  留空时只从本机已有的配置推导：gh 已登录账号（只读 `~/.config/gh/hosts.yml` 或 Windows 的
+  `%APPDATA%\GitHub CLI\hosts.yml`）→ git `user.name` → `user.email` 的本地部分 →
+  FFA 本地凭据文件。全程不联网、不启动进程；仍然为空时导出会以 `E_BUNDLE_AUTHOR` 明确提示填写，
+  不编造一个名字。
 - 只有工坊启用（`worlds.humanlike-workshop.enabled=true`）时才读草稿目录、才写工坊数据目录；
   未启用时 `workshop_validate` 与 `workshop_preview` 仍可处理直接传入的 `files`，
   `workshop_export` 仍可写用户明确给定的绝对路径，但不碰数据目录。
@@ -99,7 +124,8 @@
 - `E_BUNDLE_*`：导出 / 导入（`workshop_export` / `workshop_import`）：
   `E_BUNDLE_JSON`、`E_BUNDLE_SHAPE`、`E_BUNDLE_FORMAT`、`E_BUNDLE_VERSION`、`E_BUNDLE_HASH`、
   `E_BUNDLE_PACK`（唯一带共享校验器逐条 `issues` 的码）、`E_BUNDLE_PATH`、`E_BUNDLE_NOT_FOUND`、
-  `E_BUNDLE_LIMIT`、`E_BUNDLE_TARGET`、`E_BUNDLE_WRITE`、`E_BUNDLE_CANCELLED`。
+  `E_BUNDLE_LIMIT`、`E_BUNDLE_TARGET`、`E_BUNDLE_UNSUPPORTED`（网址导入尚未支持）、
+  `E_BUNDLE_AUTHOR`（制作者身份为空，导出前必须填写）、`E_BUNDLE_WRITE`、`E_BUNDLE_CANCELLED`。
 - 共享校验器的 `E_*`（`E_PATH_ESCAPE`、`E_FILE_TYPE`、`E_VERSION_SCHEMA` 等）只在
   `E_BUNDLE_PACK` 之后逐条列出，不另外包一层。
 
@@ -115,7 +141,22 @@
   `E_BUNDLE_PATH`、`E_BUNDLE_NOT_FOUND` 等）与原因。
 - 导出 / 导入只收发数据文件：导出前重校验并算哈希，导入后重新校验落盘副本；
   不写设置、台账、待确认队列等运行时数据，也不写密钥。
+- FFA 信封只当 JSON 数据解析：不联网、不碰凭据；网址导入不实现，连请求都不发。
 - 本 World 不调模型、不出网；只在导出目标、bundle 与草稿目录读写数据文件。
+
+## 署名与致谢
+
+- 导出时把 `worlds.humanlike-workshop.author`（或本机推导出的身份）写进包根 `author`；
+  `credits` 固定为去重后的 `[HorizonCloudy, ALonT1, …源包声明的 author 与 credits]`，
+  前两项始终在前。源包的 `author` 与当前制作者相同时不重复追加（author 字段已写明）；
+  源包 `credits` 里显式列出的名字一律保留，只去重、不删除，因此「导出 → 导入 → 再导出」保持稳定。
+- 导入第三方包时，它自己的 `author` / `credits` / `license` / `homepage` 原样保留并在回执里显示，
+  不改写、不据为己有；没有声明就不显示，不编造。
+- `workshop_template` 与导出用同一份身份推导：配置为空时也从本机 gh / git / FFA 配置取名字；
+  都没有时留空键并注明导出前必须填写。骨架自带 `credits: [HorizonCloudy, ALonT1]`。
+- 工坊自身：原「人味」项目 [alont123/cortico-world-humanlike-alont1](https://github.com/alont123/cortico-world-humanlike-alont1)
+  的作者 ALonT1（MIT），重制与工坊由 HorizonCloudy 维护。MIT 全文与两行版权声明
+  （`Copyright (c) 2026 alont1`、`Copyright (c) 2026 HorizonCloudy`）见 `LICENSE`，来源说明见 `NOTICE`。
 
 ## 开发
 

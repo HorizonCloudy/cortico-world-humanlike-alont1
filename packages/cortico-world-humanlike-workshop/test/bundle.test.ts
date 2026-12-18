@@ -15,6 +15,7 @@ import {
   readdirSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -26,9 +27,11 @@ import {
   TOOL_EXPORT,
   TOOL_IMPORT,
   buildBundle,
+  parseBundle,
   readDraft,
   templateFiles,
 } from '../src/index.ts';
+import { bundleDigest, type BundleContent } from '../src/bundle.ts';
 import { call, callContext, harness, isFailed, textOf } from './helpers/harness.ts';
 import { tempDir, writeDraft } from './helpers/draft.ts';
 import {
@@ -88,8 +91,9 @@ test('导出 → 导入：文件逐字节一致，再导出清单哈希不变', 
   const restored = readDraft(h.draftsRoot, 'restored');
   assert.equal(restored.ok, true);
   if (!restored.ok) return;
-  // 逐字节：路径与原文都相等，不是只比字段数。
-  assert.deepEqual(sortFiles(restored.files), sortFiles(firstPack()));
+  // 逐字节：路径与原文都相等，不是只比字段数。导出会把作者与致谢写进包根，
+  // 所以基准是 bundle 里的内容（也就是导入前的同一份），不是未改写的源草稿。
+  assert.deepEqual(sortFiles(restored.files), sortFiles(first.files));
 
   const again = await call(h.world, TOOL_EXPORT, { draft: 'restored', out: 'again.bundle.json' });
   assert.equal(isFailed(again), false, textOf(again));
@@ -147,13 +151,16 @@ test('格式版本不兼容：先报版本，不动包内容', async (t) => {
   await call(h.world, TOOL_EXPORT, { draft: 'demo', out: 'demo.bundle.json' });
   const bundlePath = join(exportsDir(h.dataDir), 'demo.bundle.json');
 
-  const newer = readBundleFile(bundlePath);
+  // 更新的 bundle 还会带新字段：版本检查必须先于形状检查，报版本而不是「未知字段」。
+  const newer = readBundleFile(bundlePath) as JsonBundle & { futureField?: string };
   newer.formatVersion = BUNDLE_FORMAT_VERSION + 1;
+  newer.futureField = 'x';
   writeBundleFile(bundlePath, newer);
   const newerOutcome = await call(h.world, TOOL_IMPORT, { bundle: 'demo.bundle.json', name: 'x' });
   assert.ok(isFailed(newerOutcome));
   assert.match(textOf(newerOutcome), /\[E_BUNDLE_VERSION\]/);
-  assert.match(textOf(newerOutcome), new RegExp(`只支持 ${BUNDLE_FORMAT_VERSION}`));
+  assert.match(textOf(newerOutcome), /本工坊支持/);
+  assert.doesNotMatch(textOf(newerOutcome), /E_BUNDLE_SHAPE/);
 
   const otherFormat = readBundleFile(bundlePath);
   otherFormat.format = 'something-else';
@@ -164,6 +171,83 @@ test('格式版本不兼容：先报版本，不动包内容', async (t) => {
   assert.match(textOf(formatOutcome), /\[E_BUNDLE_FORMAT\]/);
 
   assert.equal(existsSync(join(h.draftsRoot, 'x')), false);
+});
+
+/* ── 形状不对：未知顶层字段、坏 manifest 都拒绝 ────────────────── */
+
+/** 手造一份 v1 旧 bundle（没有 packMeta），摘要按 v1 的固定形状算。 */
+function v1BundleText(): string {
+  const content: BundleContent = {
+    format: BUNDLE_FORMAT,
+    formatVersion: 1,
+    createdWith: { workshop: 'cortico-world-humanlike-workshop', schemaVersion: 1, worldApi: 6 },
+    pack: {
+      id: samplePlaybook.id,
+      version: samplePlaybook.version,
+      schemaVersion: samplePlaybook.schemaVersion,
+      hostApi: samplePlaybook.hostApi,
+    },
+    files: sortFiles(firstPack()),
+  };
+  const digest = bundleDigest(content);
+  return `${JSON.stringify({ ...content, manifest: { algorithm: 'sha256', digest } }, null, 2)}\n`;
+}
+
+test('v1 旧 bundle 仍可导入，摘要按它自己的版本不变', async (t) => {
+  const h = await harness(t);
+  const text = v1BundleText();
+  const path = join(outsideDir(t), 'v1.bundle.json');
+  writeFileSync(path, text, 'utf8');
+  const declared = (JSON.parse(text) as { manifest: { digest: string } }).manifest.digest;
+
+  const parsed = parseBundle(text);
+  assert.equal(parsed.ok, true, parsed.ok ? '' : parsed.reason);
+  if (parsed.ok) {
+    assert.equal(parsed.bundle.formatVersion, 1);
+    assert.equal(parsed.bundle.manifest.digest, declared, 'v1 摘要不能被 v2 的算法改写');
+  }
+
+  const outcome = await call(h.world, TOOL_IMPORT, { bundle: path, name: 'v1' });
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+  assert.match(textOf(outcome), /格式版本：1/);
+  assert.match(textOf(outcome), new RegExp(declared));
+});
+
+test('v1 声明带 packMeta：明确拒绝，不按 v2 猜', async (t) => {
+  const h = await harness(t);
+  const content = JSON.parse(v1BundleText()) as Record<string, unknown>;
+  const withMeta = { ...content, packMeta: { author: 'A' } };
+  const path = join(outsideDir(t), 'v1-meta.bundle.json');
+  writeFileSync(path, `${JSON.stringify(withMeta, null, 2)}\n`, 'utf8');
+
+  const outcome = await call(h.world, TOOL_IMPORT, { bundle: path, name: 'v1-meta' });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /\[E_BUNDLE_SHAPE\]/);
+  assert.match(textOf(outcome), /没有 packMeta/);
+});
+
+test('packMeta 形状：空数组与未知字段都拒绝', async (t) => {
+  const h = await harness(t);
+  const dir = outsideDir(t);
+
+  const empty = { ...buildBundle(firstPack(), samplePlaybook), packMeta: { author: [] } };
+  const emptyPath = join(dir, 'empty.bundle.json');
+  writeBundleFile(emptyPath, empty);
+  const emptyOutcome = await call(h.world, TOOL_IMPORT, { bundle: emptyPath, name: 'empty' });
+  assert.ok(isFailed(emptyOutcome));
+  assert.match(textOf(emptyOutcome), /\[E_BUNDLE_SHAPE\]/);
+  assert.match(textOf(emptyOutcome), /非空字符串数组/);
+
+  const unknown = {
+    ...buildBundle(firstPack(), samplePlaybook),
+    packMeta: { author: 'A', surprise: 'x' },
+  };
+  const unknownPath = join(dir, 'unknown.bundle.json');
+  writeBundleFile(unknownPath, unknown);
+  const unknownOutcome = await call(h.world, TOOL_IMPORT, { bundle: unknownPath, name: 'unknown' });
+  assert.ok(isFailed(unknownOutcome));
+  assert.match(textOf(unknownOutcome), /\[E_BUNDLE_SHAPE\]/);
+  assert.match(textOf(unknownOutcome), /未知字段：surprise/);
 });
 
 test('形状不对：未知顶层字段、坏 manifest 都拒绝', async (t) => {
@@ -290,7 +374,7 @@ test('嵌套草稿名：父目录在草稿根内建好', async (t) => {
   const restored = readDraft(h.draftsRoot, 'nested/deep');
   assert.equal(restored.ok, true);
   if (!restored.ok) return;
-  assert.deepEqual(sortFiles(restored.files), sortFiles(firstPack()));
+  assert.deepEqual(sortFiles(restored.files), sortFiles(readBundleFile(out).files));
 });
 
 test('导出目标已存在：默认拒绝，overwrite=true 才覆盖', async (t) => {
@@ -389,6 +473,9 @@ test('导入路径守卫：相对路径越界、绝对路径、UNC 都拒绝', a
   assert.ok(isFailed(unc));
   assert.match(textOf(unc), /\[E_BUNDLE_PATH\]/);
   assert.match(textOf(unc), /UNC 或设备路径/);
+
+  // 拒绝路径不留空目录：草稿根是这些调用建的就回收。
+  assert.equal(existsSync(h.draftsRoot), false);
 });
 
 test('导入目标符号链接越界：拒绝且不写', async (t) => {
@@ -411,12 +498,13 @@ test('导入目标符号链接越界：拒绝且不写', async (t) => {
   assert.match(textOf(outcome), /草稿根之外/);
 });
 
-test('导出的相对目标越界：拒绝写', async (t) => {
+test('导出的相对目标越界：拒绝写，也不留空的导出目录', async (t) => {
   const h = await harness(t);
   const outcome = await call(h.world, TOOL_EXPORT, { files: firstPack(), out: '../escape.json' });
   assert.ok(isFailed(outcome));
   assert.match(textOf(outcome), /\[E_BUNDLE_PATH\]/);
   assert.equal(existsSync(join(h.dataDir, 'humanlike-workshop', 'escape.json')), false);
+  assert.equal(existsSync(join(h.dataDir, 'humanlike-workshop')), false);
 });
 
 /* ── 启用位与参数 ──────────────────────────────────────────────── */
@@ -534,6 +622,7 @@ test('键序重排不影响清单摘要：同一份包仍能导入', async (t) =
   writeBundleFile(bundlePath, {
     manifest: { digest: bundle.manifest.digest, algorithm: bundle.manifest.algorithm },
     files: bundle.files.map((file) => ({ text: file.text, path: file.path })),
+    ...(bundle.packMeta === undefined ? {} : { packMeta: bundle.packMeta }),
     pack: {
       hostApi: bundle.pack.hostApi,
       schemaVersion: bundle.pack.schemaVersion,

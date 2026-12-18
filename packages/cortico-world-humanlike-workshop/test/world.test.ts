@@ -386,8 +386,21 @@ test('webUi：配置组用 worlds.humanlike-workshop.* 路径，状态面板可�
   assert.equal(decl.config?.[0]?.id, 'world:humanlike-workshop');
   assert.deepEqual(Object.keys(decl.config?.[0]?.schema.properties ?? {}), [
     'worlds.humanlike-workshop.draftsRoot',
+    'worlds.humanlike-workshop.author',
   ]);
-  const state = (await decl.invoke?.('status', 'state', [])) as { world: string; draftsRoot: string };
+  const panel = decl.panels?.[0];
+  assert.match(panel?.description ?? '', /author/);
+  assert.match(panel?.description ?? '', /authorSource/);
+  const identityLamp = decl.lamps?.find((lamp) => lamp.label === '身份');
+  assert.match(identityLamp?.hint ?? '', /手填/);
+  const state = (await decl.invoke?.('status', 'state', [])) as {
+    world: string;
+    draftsRoot: string;
+    author: string;
+    authorSource: string;
+  };
   assert.equal(state.world, 'humanlike-workshop');
   assert.equal(state.draftsRoot, h.draftsRoot);
+  assert.equal(state.author, 'workshop-tester');
+  assert.equal(state.authorSource, 'config');
 });

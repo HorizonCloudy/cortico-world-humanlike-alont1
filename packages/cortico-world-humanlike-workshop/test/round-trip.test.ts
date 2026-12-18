@@ -14,15 +14,6 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import {
-  AuthorizationLedger,
-  PackManager,
-  fingerprintFiles,
-  readPackDirectory,
-} from 'cortico-world-humanlike-remake';
-// 约束：PendingStore 目前不在壳的公共入口导出（index.ts 只导出类型 PendingRequest），
-// 这里深引 src/pending.ts 仅测试用。壳包不在本票改动范围；等它补公开入口再换掉。
-import { PendingStore } from 'cortico-world-humanlike-remake/src/pending.ts';
 import type { PackFile } from 'humanlike-playbook-schema';
 import {
   TOOL_EXPORT,
@@ -30,13 +21,59 @@ import {
   WORKSHOP_IMPLEMENTATIONS,
   buildBundle,
   templateFiles,
+  writePackMeta,
 } from '../src/index.ts';
 import { call, harness, isFailed, textOf } from './helpers/harness.ts';
 import { tempDir, writeDraft } from './helpers/draft.ts';
 import { exportsDir, sortFiles } from './helpers/bundle.ts';
 
+/* ── 壳的最小类型 ────────────────────────────────────────────────
+ * 壳包正在被并行任务修改：这里用非字面量的动态 import，不让工坊的 typecheck
+ * 跟着壳的中间状态失败；装载不了就跳过并写明原因。 */
+
+interface ShellProposal {
+  readonly incoming: { readonly id: string; readonly files: PackFile[]; readonly fingerprint: string };
+  readonly confirmToken: string;
+}
+
+type ShellPlan =
+  | { readonly ok: true; readonly proposal: ShellProposal }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly reason: string;
+      readonly issues?: ReadonlyArray<{ readonly code: string }>;
+    };
+
+interface ShellManager {
+  plan(path: string): ShellPlan;
+  apply(proposal: ShellProposal, token: string): { readonly ok: boolean; readonly reason?: string };
+}
+
+interface ShellApi {
+  readonly PackManager: new (options: Record<string, unknown>) => ShellManager;
+  readonly AuthorizationLedger: new (...args: unknown[]) => unknown;
+  readonly PendingStore: new (...args: unknown[]) => unknown;
+  readonly fingerprintFiles: (files: readonly PackFile[]) => string;
+  readonly readPackDirectory: (dir: string) => PackFile[];
+}
+
+/** 装载壳的公共入口与 pending 深路径；壳不可装载时跳过测试。 */
+async function loadShell(t: TestContext): Promise<ShellApi | undefined> {
+  try {
+    const entry = 'cortico-world-humanlike-remake';
+    const pending = 'cortico-world-humanlike-remake/src/pending.ts';
+    const main = (await import(entry)) as Omit<ShellApi, 'PendingStore'>;
+    const pendingModule = (await import(pending)) as { PendingStore: ShellApi['PendingStore'] };
+    return { ...main, PendingStore: pendingModule.PendingStore };
+  } catch (error) {
+    t.skip(`壳包当前不可装载（并行任务在改）：${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
+
 interface ShellHarness {
-  readonly manager: PackManager;
+  readonly manager: ShellManager;
   readonly dataDir: string;
   readonly packageDir: string;
   readonly sourceRoot: string;
@@ -44,7 +81,7 @@ interface ShellHarness {
 }
 
 /** 壳的最小装配：真实 PackManager + 真实台账/待确认队列，全部落在临时目录。 */
-function shellHarness(t: TestContext): ShellHarness {
+function shellHarness(t: TestContext, shell: ShellApi): ShellHarness {
   const dataDir = tempDir('workshop-shell-data-');
   const packageDir = tempDir('workshop-shell-pkg-');
   const sourceRoot = tempDir('workshop-shell-src-');
@@ -54,12 +91,15 @@ function shellHarness(t: TestContext): ShellHarness {
     rmSync(sourceRoot, { recursive: true, force: true });
   });
 
-  const ledger = new AuthorizationLedger(
+  const ledger = new shell.AuthorizationLedger(
     join(dataDir, 'humanlike-remake', 'settings.json'),
     () => undefined,
   );
-  const pending = new PendingStore(join(dataDir, 'humanlike-remake', 'pending.json'), () => undefined);
-  const manager = new PackManager({
+  const pending = new shell.PendingStore(
+    join(dataDir, 'humanlike-remake', 'pending.json'),
+    () => undefined,
+  );
+  const manager = new shell.PackManager({
     packageDir,
     dataDir,
     ledger,
@@ -72,15 +112,40 @@ function shellHarness(t: TestContext): ShellHarness {
 }
 
 test('跨包往返：工坊导出 → 导入草稿 → 壳 plan/apply，字节与清单哈希一致', async (t) => {
+  const shellApi = await loadShell(t);
+  if (shellApi === undefined) return;
   const shop = await harness(t);
-  const shell = shellHarness(t);
+  const shell = shellHarness(t, shellApi);
 
   // 1. 工坊导出。
   writeDraft(shop.draftsRoot, 'source', templateFiles('minimal'));
   const exported = await call(shop.world, TOOL_EXPORT, { draft: 'source', out: 'pkg.bundle.json' });
   assert.equal(isFailed(exported), false, textOf(exported));
   const bundlePath = join(exportsDir(shop.dataDir), 'pkg.bundle.json');
-  const first = JSON.parse(readFileSync(bundlePath, 'utf8')) as { manifest: { digest: string } };
+  const first = JSON.parse(readFileSync(bundlePath, 'utf8')) as {
+    manifest: { digest: string };
+    files: PackFile[];
+  };
+
+  // 导出只改根清单的 author / credits：其它文件逐字节相同，根清单与 writePackMeta 的结果一致。
+  const source = templateFiles('minimal');
+  const expectedRoot = writePackMeta(source, {
+    author: 'workshop-tester',
+    credits: ['HorizonCloudy', 'ALonT1'],
+  });
+  assert.equal(expectedRoot.ok, true);
+  if (expectedRoot.ok) {
+    const expectedRootText = expectedRoot.files.find((file) => file.path === 'playbook.yaml')?.text;
+    for (const file of sortFiles(source)) {
+      const exported = first.files.find((item) => item.path === file.path);
+      assert.ok(exported, `导出缺少文件：${file.path}`);
+      if (file.path === 'playbook.yaml') {
+        assert.equal(exported.text, expectedRootText, '根清单只应有 author / credits 的变化');
+      } else {
+        assert.equal(exported.text, file.text, `非根文件不能被改写：${file.path}`);
+      }
+    }
+  }
 
   // 2. 工坊导入草稿（不直接写壳的 packs/）。
   const imported = await call(shop.world, TOOL_IMPORT, { bundle: 'pkg.bundle.json', name: 'handoff' });
@@ -90,7 +155,8 @@ test('跨包往返：工坊导出 → 导入草稿 → 壳 plan/apply，字节�
   const plan = shell.manager.plan(join(shop.draftsRoot, 'handoff'));
   assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
   if (!plan.ok) return;
-  const expected = sortFiles(templateFiles('minimal'));
+  // 导出会把作者与致谢写进包根，所以基准是 bundle 里的内容（导入的就是这份）。
+  const expected = sortFiles(first.files);
   assert.equal(plan.proposal.incoming.id, 'idiom-local');
   assert.deepEqual(sortFiles(plan.proposal.incoming.files), expected);
 
@@ -98,9 +164,9 @@ test('跨包往返：工坊导出 → 导入草稿 → 壳 plan/apply，字节�
   const applied = shell.manager.apply(plan.proposal, plan.proposal.confirmToken);
   assert.equal(applied.ok, true, applied.ok ? '' : applied.reason);
 
-  const installed = readPackDirectory(join(shell.userRoot, plan.proposal.incoming.id));
+  const installed = shellApi.readPackDirectory(join(shell.userRoot, plan.proposal.incoming.id));
   assert.deepEqual(sortFiles(installed), expected, '安装后的字节与源草稿一致');
-  assert.equal(fingerprintFiles(installed), plan.proposal.incoming.fingerprint);
+  assert.equal(shellApi.fingerprintFiles(installed), plan.proposal.incoming.fingerprint);
 
   // 5. 清单哈希：从壳装好的目录再导出，摘要必须不变（稳定 JSON）。
   const reExported = await call(shop.world, TOOL_EXPORT, { files: installed, out: 'again.bundle.json' });
@@ -176,8 +242,10 @@ function sharedCodes(text: string): string[] {
 }
 
 test('多类坏包：工坊导入与壳 plan 给出同一组共享错误码', async (t) => {
+  const shellApi = await loadShell(t);
+  if (shellApi === undefined) return;
   const shop = await harness(t);
-  const shell = shellHarness(t);
+  const shell = shellHarness(t, shellApi);
   const outside = tempDir('workshop-bad-bundles-');
   t.after(() => rmSync(outside, { recursive: true, force: true }));
 

@@ -9,7 +9,7 @@
  * - 建目录前先守卫落点，建完再核一次真实路径；
  * - 不跟随符号链接写文件。
  */
-import { lstatSync, mkdirSync, statSync } from 'node:fs';
+import { lstatSync, mkdirSync, rmdirSync, statSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { WORKSHOP_DATA_NAMESPACE, type WorkshopPaths } from './config.ts';
@@ -303,4 +303,23 @@ export function isSameOrInside(root: string, target: string): boolean {
   const rootReal = realOrUndefined(resolve(root));
   if (rootReal === undefined) return false;
   return realTargetInside(rootReal, target).ok;
+}
+
+/**
+ * 回收本次调用新建的空目录：从 start 往上删到 stop（不含 stop）。
+ * 目录非空或删除失败就停下，绝不删别人的内容；用于「拒绝路径不留空目录」。
+ */
+export function pruneEmptyDirs(start: string, stop: string): void {
+  const boundary = realOrUndefined(resolve(stop)) ?? resolve(stop);
+  let current = resolve(start);
+  while (current !== boundary && isInsideRoot(boundary, current)) {
+    try {
+      rmdirSync(current);
+    } catch {
+      return;
+    }
+    const parent = dirname(current);
+    if (parent === current) return;
+    current = parent;
+  }
 }

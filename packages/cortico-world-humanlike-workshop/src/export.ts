@@ -1,12 +1,16 @@
 /**
  * workshop_export：把一组包文件或草稿打成一个可分发的单文件。
  *
- * 顺序是固定的：
- * 1. 路径归一化、去重、按码点排序（不合法就 E_BUNDLE_PATH，不写任何东西）。
- * 2. 跑共享 validatePack；不通过就拒绝，什么都不写。
- * 3. 组 bundle 并算清单 sha256，核字节上限。
- * 4. 目标路径走守卫（相对路径落在导出目录，绝对路径视为用户明确给定）。
- * 5. 目标已存在时必须显式 overwrite；提交前再复核一次，写同目录临时文件后 rename。
+ * 顺序是固定的（与下面代码一致）：
+ * 1. 制作者身份：author 为空就明确拒绝（E_BUNDLE_AUTHOR），不编造。
+ * 2. 路径归一化、去重、按码点排序（不合法就 E_BUNDLE_PATH，不写任何东西）。
+ * 3. 跑共享 validatePack；不通过就拒绝，什么都不写。
+ * 4. 未被清单引用的文件检查（运行时数据不打包）。
+ * 5. 把 author 写进包根清单，credits 归一为 [HorizonCloudy, ALonT1, …源包作者与致谢]。
+ * 6. 重校验改写后的包，再组 bundle、算清单 sha256、核字节上限。
+ * 7. 目标路径走守卫（相对路径落在导出目录，绝对路径视为用户明确给定）；
+ *    目标已存在时必须显式 overwrite。
+ * 8. 提交前再复核一次，写同目录临时文件后 rename。
  *
  * 只写这一个 bundle 文件：不写设置、台账、待确认队列等任何运行时数据，也不写密钥。
  */
@@ -30,13 +34,18 @@ import {
   ensureExportsRoot,
   ensureParentInside,
   entryExists,
+  exportsRootOf,
   guardWritableFile,
+  pruneEmptyDirs,
 } from './bundle-files.ts';
 import { messageOf } from './errors.ts';
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts';
+import { mergeCredits, readPackMeta, writePackMeta, type PackMeta } from './pack-meta.ts';
 
 export interface ExportPackOptions {
   readonly files: readonly PackFile[];
+  /** 制作者身份；空字符串表示没填，导出前明确拒绝而不是编造一个。 */
+  readonly author: string;
   /** 目标文件路径：相对路径按导出目录解析；绝对路径视为用户明确给定。 */
   readonly out: string;
   readonly overwrite: boolean;
@@ -52,6 +61,10 @@ export interface ExportSuccess {
   readonly out: string;
   readonly digest: string;
   readonly formatVersion: number;
+  /** 实际写进包根清单的制作者身份。 */
+  readonly author: string;
+  /** 写出包的元信息（author / credits / license / homepage）。 */
+  readonly meta: PackMeta;
 }
 
 export type ExportResult = ExportSuccess | BundleFailure;
@@ -92,9 +105,17 @@ function writeAtomically(target: string, text: string, overwrite: boolean): Bund
   }
 }
 
-/** 导出：先归一化并校验，再打包，最后原子写一个文件。 */
+/** 导出：先归一化并校验，再写作者信息、重校验、打包，最后原子写一个文件。 */
 export function exportPack(options: ExportPackOptions): ExportResult {
   if (options.signal?.aborted) return cancelledFailure();
+
+  const author = options.author.trim();
+  if (author === '') {
+    return bundleFailure(
+      BUNDLE_ERROR_CODES.AUTHOR,
+      '作者未填写：请在 worlds.humanlike-workshop.author 填你的 GitHub / FFA handle 后再导出（不编造一个名字）',
+    );
+  }
 
   const normalized = normalizeBundleFiles(options.files);
   if (!normalized.ok) return normalized;
@@ -122,7 +143,29 @@ export function exportPack(options: ExportPackOptions): ExportResult {
 
   if (options.signal?.aborted) return cancelledFailure();
 
-  const bundle = buildBundle(normalized.files, validation.playbook);
+  // 作者与致谢写进包根清单：author 是制作者身份，credits 固定叠加 ALonT1 与源包声明。
+  const sourceMeta = readPackMeta(normalized.files);
+  const credits = mergeCredits(author, sourceMeta);
+  const attributed = writePackMeta(normalized.files, { author, credits });
+  if (!attributed.ok) {
+    return bundleFailure(BUNDLE_ERROR_CODES.SHAPE, `写包根元信息失败：${attributed.reason}`);
+  }
+
+  // 改写后再校验一次：不假设「只是加了两行」就一定合法。
+  const revalidation = validatePack(
+    { files: attributed.files },
+    { implementations: WORKSHOP_IMPLEMENTATIONS },
+  );
+  if (!revalidation.ok) {
+    return bundleFailure(
+      BUNDLE_ERROR_CODES.PACK,
+      `写入作者信息后包校验失败（${revalidation.issues.length} 处），拒绝导出`,
+      revalidation.issues,
+    );
+  }
+
+  const meta = readPackMeta(attributed.files);
+  const bundle = buildBundle(attributed.files, revalidation.playbook, meta);
   const text = bundleText(bundle);
   const size = utf8Length(text);
   if (size > MAX_BUNDLE_BYTES) {
@@ -138,33 +181,47 @@ export function exportPack(options: ExportPackOptions): ExportResult {
   // 相对路径写进工坊自己的导出目录；绝对路径是用户明确给定的位置。
   const relative = !isAbsolute(out);
   let root: string;
+  let createdParent: string | undefined;
+  let settle = (failure: BundleFailure): BundleFailure => failure;
   if (relative) {
+    const exportsPath = exportsRootOf(options.dataDir);
+    const exportsExisted = entryExists(exportsPath);
     const exportsRoot = ensureExportsRoot(options.dataDir);
     if (!exportsRoot.ok) return exportsRoot;
     root = exportsRoot.path;
+    // 拒绝路径不留空目录：这次调用建出的导出目录 / 子目录在失败时回收。
+    settle = (failure) => {
+      if (createdParent !== undefined) pruneEmptyDirs(createdParent, resolve(options.dataDir));
+      if (!exportsExisted) pruneEmptyDirs(root, resolve(options.dataDir));
+      return failure;
+    };
   } else {
     root = dirname(resolve(out));
   }
 
   const target = guardWritableFile(relative ? resolve(root, out) : resolve(out), root, '导出文件');
-  if (!target.ok) return target;
+  if (!target.ok) return settle(target);
   if (target.exists && !options.overwrite) {
-    return bundleFailure(
-      BUNDLE_ERROR_CODES.TARGET,
-      `导出文件已存在：${target.path}；要覆盖请显式传 overwrite: true`,
+    return settle(
+      bundleFailure(
+        BUNDLE_ERROR_CODES.TARGET,
+        `导出文件已存在：${target.path}；要覆盖请显式传 overwrite: true`,
+      ),
     );
   }
 
-  if (options.signal?.aborted) return cancelledFailure();
+  if (options.signal?.aborted) return settle(cancelledFailure());
 
   // 绝对路径不替用户建目录；相对路径允许在导出目录内建子目录。
   if (relative) {
+    const parent = dirname(target.path);
+    if (!entryExists(parent)) createdParent = parent;
     const parentProblem = ensureParentInside(target, root);
-    if (parentProblem !== undefined) return parentProblem;
+    if (parentProblem !== undefined) return settle(parentProblem);
   }
 
   const writeProblem = writeAtomically(target.path, text, options.overwrite);
-  if (writeProblem !== undefined) return writeProblem;
+  if (writeProblem !== undefined) return settle(writeProblem);
 
   return {
     ok: true,
@@ -174,5 +231,7 @@ export function exportPack(options: ExportPackOptions): ExportResult {
     out: target.path,
     digest: bundle.manifest.digest,
     formatVersion: bundle.formatVersion,
+    author,
+    meta,
   };
 }

@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- `workshop_import`（#29）来源扩到四选一：本地文件 `bundle`、粘贴文本 `text`、FFA 内容包信封 `ffa`、
+  网址 `url`。前三种走同一条管线（格式/版本/哈希 → `validatePack` → 身份 → 元信息 → 覆盖确认 →
+  staging → 换入）；网址导入**尚未支持**，只返回 `E_BUNDLE_UNSUPPORTED` 与
+  「尚未支持：等共享守卫落地」，不发请求、不另写弱守卫。
+- FFA 信封解析只复制壳的最小口径（`parseFfaBundle` / `verifyFfaSha`，见
+  `packages/cortico-world-humanlike-remake/src/implementations/corpus/ffa.ts`），
+  不 import 壳；`origin` / `title` 按壳的上限截断，带 `sha256` 时按取出的文本核对，
+  不符以 `E_BUNDLE_HASH` 拒绝。
+- 包根元信息（`author` / `credits` / `license` / `homepage`）改用与共享校验器同一个 `yaml`
+  解析器（不再维护手写子集）：嵌套映射等读不懂的写法当作未声明，`...` 之后的旧写法也能补读。
+  单文件 bundle 升到 `formatVersion: 2`（`packMeta` 进摘要），仍读 v1 旧包且摘要不变。
+- 写包根元信息逐字节保留原文件：混合换行不被统一、末尾无换行不被补，新字段插在 `...` 之前。
+- 导出把制作者身份写进包根 `author`，`credits` 归一为去重的
+  `[HorizonCloudy, ALonT1, …源包 author 与 credits]`；源包 `credits` 里显式列出的名字只去重、
+  不删除。制作者身份由 `worlds.humanlike-workshop.author` 配置，留空时只从本机 gh / git / FFA
+  本地凭据推导（不联网），仍为空则以 `E_BUNDLE_AUTHOR` 明确提示填写。
+- `workshop_template` 与导出共用同一份身份推导（配置为空时也用本机推导），骨架的 author /
+  credits 由同一份 `renderMetaBlock` 生成。
+- 新增 `LICENSE`（MIT 原文 + ALonT1 与 HorizonCloudy 两行版权）与 `NOTICE`（原项目、重制者、
+  第三方包的处理方式），`package.json` 的 `files` 一并包含它们。
+- 新增测试：本地 / 粘贴 / FFA 三种来源、网址明确拒绝、坏哈希 / 坏版本 / 坏 YAML / 坏 FFA 拒绝且不落盘、
+  元信息解析与写入幂等、credits 合并与重复导入不重复、身份推导（git / gh / FFA / 手填覆盖）、
+  导出 → 导入 → 再导出摘要不变。
 - `workshop_preview`（#23）：`static_prefix` 按开包事实（`always` + `speaker_unknown` + 停用/未授权）
   单独规划，`turn_event` / `tool_receipt` 按本轮事实；只在当轮触发词下挂载的 `static_prefix`
   模块会显式警告「本轮不会进前缀，要等重新开包」。

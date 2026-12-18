@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import type { ToolCallContext, ToolDef, ToolOutcome } from 'cortico/core/types.ts';
 import { HumanlikeWorkshopWorld } from '../../src/index.ts';
+import type { IdentityOptions } from '../../src/index.ts';
 import { makeFakeHost, noopLogger } from './fake-host.ts';
 import { tempDir } from './draft.ts';
 
@@ -17,14 +18,23 @@ export interface Harness {
 export interface HarnessOptions {
   enabled?: boolean;
   draftsRoot?: string;
+  /** 制作者身份；默认给一个测试用 handle，空字符串用来测「未填写」。 */
+  author?: string;
+  /** 身份推导的来源覆盖：测试不读真实的家目录与仓库配置。 */
+  identity?: IdentityOptions;
 }
 
 export async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Harness> {
   const dataDir = tempDir('humanlike-workshop-');
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const world = new HumanlikeWorkshopWorld({
-    cfg: { enabled: options.enabled ?? true, draftsRoot: options.draftsRoot ?? '' },
+    cfg: {
+      enabled: options.enabled ?? true,
+      draftsRoot: options.draftsRoot ?? '',
+      author: options.author ?? 'workshop-tester',
+    },
     dataDir,
+    ...(options.identity === undefined ? {} : { identity: options.identity }),
   });
   t.after(async () => {
     await world.stop();

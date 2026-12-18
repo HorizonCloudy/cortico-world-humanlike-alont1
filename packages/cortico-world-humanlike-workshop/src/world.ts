@@ -7,10 +7,11 @@
  * - workshop_preview（#23）：给定包文件或草稿与事件事实，用共享 planTurn 分别规划
  *   开包时的静态前缀与本轮的附注/回执，返回挂载模块、各通道会注入的文本、
  *   每条通道的字符数/字节数/近似 token、冲突与跳过原因。
- * - workshop_export（#24）：先重跑校验器，再把包打成一个带格式版本与清单 sha256 的
- *   JSON 单文件；只写目标文件，不写运行时数据与密钥。
- * - workshop_import（#24）：读单文件，核格式版本、清单哈希与包内容，再写进草稿目录
- *   （不直接写壳的 packs/）；同 id 覆盖必须显式确认。
+ * - workshop_export（#24）：先重跑校验器，把制作者身份与致谢写进包根清单，再把包打成一个
+ *   带格式版本与清单 sha256 的 JSON 单文件；只写目标文件，不写运行时数据与密钥。
+ * - workshop_import（#24 / #29）：读本地文件、粘贴文本或 FFA 信封，核格式版本、清单哈希、
+ *   包内容与包元信息，再写进草稿目录（不直接写壳的 packs/）；同 id 覆盖必须显式确认。
+ *   网址导入尚未支持：等共享守卫落地，工具只返回明确原因，不发请求。
  *
  * 安全边界：草稿与包文件只当数据读（只读数据类扩展名），绝不 import/eval/vm 包内文件；
  * 路径走 realpath 前缀守卫，符号链接越界一律拒绝。
@@ -39,9 +40,22 @@ import { BUNDLE_ERROR_CODES, type BundleFailure } from './bundle.ts';
 import { readDraft } from './draft.ts';
 import { CANCELLED_MESSAGE } from './errors.ts';
 import { exportPack } from './export.ts';
+import {
+  AUTHOR_SOURCE_LABELS,
+  effectiveAuthor,
+  type AuthorIdentity,
+  type IdentityOptions,
+} from './identity.ts';
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts';
-import { importBundle } from './import.ts';
+import {
+  IMPORT_SOURCE_ARG,
+  importBundle,
+  urlImportFailure,
+  type ImportSource,
+  type ImportSourceKind,
+} from './import.ts';
 import { failureText, issueLine } from './issues.ts';
+import { formatPackMeta } from './pack-meta.ts';
 import { DRAFT_ERROR_CODES } from './paths.ts';
 import {
   EXPORT_TOOL_PARAMETERS,
@@ -76,10 +90,17 @@ export const PREVIEW_TOOL_DESCRIPTION =
   '在共享规划器上预览一轮：给定包文件或草稿与触发事实，返回会挂载的模块、各注入通道会进入的文本、每条通道的字符数与近似 token、冲突与跳过原因。static_prefix 按开包事实单独规划，turn_event 与 tool_receipt 按本轮事实。只读数据文件，绝不执行包内代码。';
 
 export const EXPORT_TOOL_DESCRIPTION =
-  '把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。';
+  '把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，把制作者身份写进包根 author、把致谢归一为 credits（HorizonCloudy、ALonT1 在前，再叠加源包声明的作者）；author 为空时明确提示填写，不编造。不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。';
 
 export const IMPORT_TOOL_DESCRIPTION =
-  '读入一个单文件包，核验格式版本、清单哈希与包内容，再写入草稿目录（不直接写壳的 packs/）。目标草稿已存在时必须显式确认覆盖；包外路径一律拒绝。';
+  '读入一个单文件包并写入草稿目录（不直接写壳的 packs/）：来源是本地文件、粘贴文本、FFA 内容包信封或网址（网址在共享守卫落地前明确返回「尚未支持」，不发请求）。核验格式版本、清单哈希、包内容与包元信息，并显示包作者与许可。目标草稿已存在时必须显式确认覆盖；包外路径一律拒绝。';
+
+/** 来源类型的中文名；FFA 额外带上信封声明的 origin。 */
+const SOURCE_LABELS: Record<ImportSourceKind, (origin?: string) => string> = {
+  file: () => '本地文件',
+  paste: () => '粘贴文本',
+  ffa: (origin) => (origin === undefined ? 'FFA 信封' : `FFA 信封（${origin}）`),
+};
 
 /* ── 工具返回 ───────────────────────────────────────────────────── */
 
@@ -171,6 +192,8 @@ function parseFacts(args: Record<string, unknown>): ParsedFacts {
 export interface HumanlikeWorkshopOptions {
   readonly cfg: HumanlikeWorkshopSection;
   readonly dataDir: string;
+  /** 身份推导的来源覆盖（测试用）；省略时读真实的家目录、当前目录与环境。 */
+  readonly identity?: IdentityOptions;
 }
 
 export class HumanlikeWorkshopWorld implements World {
@@ -180,6 +203,11 @@ export class HumanlikeWorkshopWorld implements World {
 
   constructor(opts: HumanlikeWorkshopOptions) {
     this.opts = opts;
+  }
+
+  /** 制作者身份：手填优先，其次本机可读的 git / gh / FFA 配置；都不联网。 */
+  private authorIdentity(): AuthorIdentity {
+    return effectiveAuthor(this.opts.cfg.author, this.opts.identity ?? {});
   }
 
   /** 工坊不注入任何环境前缀。 */
@@ -247,7 +275,8 @@ export class HumanlikeWorkshopWorld implements World {
     if (!isTemplateKind(kind)) {
       return failed(`kind 必须是 ${TEMPLATE_KINDS.join(' 或 ')}，现在是 ${String(kind)}`);
     }
-    return ok(templateText(kind));
+    // 与导出同一份身份推导：手填优先，其次本机 gh / git / FFA 配置。
+    return ok(templateText(kind, this.authorIdentity().author));
   }
 
   private validate(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
@@ -364,26 +393,69 @@ export class HumanlikeWorkshopWorld implements World {
       out: out.value,
       overwrite: overwrite.value,
       dataDir: this.opts.dataDir,
+      author: this.authorIdentity().author,
       ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
     });
     if (!result.ok) return failed(bundleFailureText(result));
+    const meta = formatPackMeta(result.meta);
     return ok(
       bundleSuccessText(
         `导出完成：包 ${result.id}@${result.version}，文件 ${result.files} 个 → ${result.out}`,
         result,
-      ),
+      ) + (meta === '' ? '' : `\n${meta}`),
     );
   }
 
   private import(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
     if (ctx.signal?.aborted) return cancelled(BUNDLE_ERROR_CODES.CANCELLED);
 
-    const extra = unknownArgs(args, ['bundle', 'name', 'overwrite']);
+    const sourceKeys = [...Object.values(IMPORT_SOURCE_ARG), 'url'] as const;
+    const extra = unknownArgs(args, [...sourceKeys, 'name', 'overwrite']);
     if (extra !== undefined) {
-      return failed(`未知参数：${extra}；${TOOL_IMPORT} 只接受 bundle、name、overwrite`);
+      return failed(
+        `未知参数：${extra}；${TOOL_IMPORT} 只接受 ${[...sourceKeys, 'name', 'overwrite'].join('、')}`,
+      );
     }
-    const bundleArg = stringArg(args, 'bundle');
-    if (!bundleArg.ok) return failed(bundleArg.reason);
+    const given = sourceKeys.filter((key) => args[key] !== undefined);
+    if (given.length !== 1) {
+      return failed(`${sourceKeys.join('、')} 必须给且只给一个`);
+    }
+
+    const sourceKey = given[0];
+    if (sourceKey === undefined) {
+      return failed(`${sourceKeys.join('、')} 必须给且只给一个`);
+    }
+    if (sourceKey === 'url') {
+      const url = stringArg(args, 'url');
+      if (!url.ok) return failed(url.reason);
+      // 共享守卫还没落地：不发请求，也不另写一份更弱的守卫。
+      return failed(bundleFailureText(urlImportFailure()));
+    }
+
+    let source: ImportSource;
+    if (sourceKey === 'bundle') {
+      const bundle = stringArg(args, 'bundle');
+      if (!bundle.ok) return failed(bundle.reason);
+      source = { kind: 'file', bundlePath: bundle.value };
+    } else if (sourceKey === 'text') {
+      const text = stringArg(args, 'text');
+      if (!text.ok) return failed(text.reason);
+      source = { kind: 'paste', text: text.value };
+    } else if (sourceKey === 'ffa') {
+      const ffa = args['ffa'];
+      if (typeof ffa === 'string') {
+        if (ffa.trim() === '') return failed('ffa 必须是非空字符串或对象');
+        source = { kind: 'ffa', envelope: ffa };
+      } else if (isRecord(ffa)) {
+        source = { kind: 'ffa', envelope: ffa };
+      } else {
+        return failed('ffa 必须是 FFA 信封 JSON 字符串或对象');
+      }
+    } else {
+      const unreachable: never = sourceKey;
+      return failed(`未知导入来源：${String(unreachable)}`);
+    }
+
     const name = args['name'];
     if (name !== undefined && (typeof name !== 'string' || name.trim() === '')) {
       return failed('name 必须是非空字符串');
@@ -400,7 +472,7 @@ export class HumanlikeWorkshopWorld implements World {
     if (!resolved.ok) return failed(`[${resolved.code}] ${resolved.reason}`);
 
     const result = importBundle({
-      bundlePath: bundleArg.value,
+      source,
       ...(name === undefined ? {} : { name: name as string }),
       overwrite: overwrite.value,
       paths: resolved.paths,
@@ -411,18 +483,23 @@ export class HumanlikeWorkshopWorld implements World {
       result.backup !== undefined && !result.backup.removed
         ? `\n旧草稿备份未清理：${result.backup.path}（请手工删除）`
         : '';
+    const sourceLabel = SOURCE_LABELS[result.kind](
+      result.kind === 'ffa' ? result.origin : undefined,
+    );
+    const meta = formatPackMeta(result.meta);
     return ok(
       bundleSuccessText(
         `导入完成：包 ${result.id}@${result.version}，文件 ${result.files} 个 → ${result.draft}${
           result.replaced ? '（已覆盖同路径草稿）' : ''
-        }`,
+        }；来源：${sourceLabel}`,
         result,
-      ) + backupNote,
+      ) + (meta === '' ? '' : `\n${meta}`) + backupNote,
     );
   }
 
   webUi(language?: Language): WorldWebUiDecl {
     void language;
+    const identity = this.authorIdentity();
     return {
       label: '人味工坊',
       lamps: [
@@ -431,8 +508,22 @@ export class HumanlikeWorkshopWorld implements World {
           state: this.opts.cfg.enabled ? 'online' : 'offline',
           hint: this.opts.cfg.enabled ? '已启用' : '未启用（不读草稿目录）',
         },
+        {
+          label: '身份',
+          state: identity.author === '' ? 'offline' : 'online',
+          hint:
+            identity.author === ''
+              ? '未填写，导出前会提示'
+              : `${identity.author}（${AUTHOR_SOURCE_LABELS[identity.source]}）`,
+        },
       ],
-      panels: [{ id: 'status', title: '状态', description: '启用状态与草稿目录。' }],
+      panels: [
+        {
+          id: 'status',
+          title: '状态',
+          description: '启用状态、草稿目录、制作者身份（author）与来源（authorSource）。',
+        },
+      ],
       config: [HUMANLIKE_WORKSHOP_CONFIG_GROUP],
       invoke: async (panel, method) => this.invoke(panel, method),
     };
@@ -442,11 +533,14 @@ export class HumanlikeWorkshopWorld implements World {
     if (panel !== 'status') throw new Error(`未知面板：${panel}`);
     if (method !== 'state') throw new Error(`未知方法：${method}`);
     const root = resolveDraftsRoot(this.opts.dataDir, this.opts.cfg.draftsRoot);
+    const identity = this.authorIdentity();
     return {
       world: this.id,
       enabled: this.opts.cfg.enabled,
       draftsRoot: root.ok ? root.path : null,
       ...(root.ok ? {} : { draftsRootError: { code: root.code, reason: root.reason } }),
+      author: identity.author,
+      authorSource: identity.source,
       implementations: [...WORKSHOP_IMPLEMENTATIONS.keys()],
     };
   }

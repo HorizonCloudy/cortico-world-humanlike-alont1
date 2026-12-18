@@ -20,11 +20,17 @@ export interface HumanlikeWorkshopSection {
   enabled: boolean;
   /** 草稿根目录；空 = <dataDir>/humanlike-workshop/drafts。相对路径按数据目录解析。 */
   draftsRoot: string;
+  /**
+   * 制作者身份（GitHub / FFA handle）；空 = 从本机 git / gh / FFA 本地凭据推导。
+   * 导出前仍为空就明确拒绝，不编造。
+   */
+  author: string;
 }
 
 export const HUMANLIKE_WORKSHOP_DEFAULTS: HumanlikeWorkshopSection = {
   enabled: false,
   draftsRoot: '',
+  author: '',
 };
 
 export type DraftsRootResult =
@@ -119,6 +125,13 @@ export const HUMANLIKE_WORKSHOP_CONFIG_GROUP: ConfigGroup = {
         title: '草稿目录',
         description:
           '留空时用数据目录下的 humanlike-workshop/drafts；相对路径按数据目录解析且不能越出数据目录；绝对路径原样使用。',
+        'x-hot': true,
+      },
+      'worlds.humanlike-workshop.author': {
+        type: 'string',
+        title: '制作者身份',
+        description:
+          '写进导出包的 author：GitHub 或 FFA 的 handle。留空时只从本机已有的 git / gh / FFA 本地凭据推导（不联网）；仍为空则导出前提示填写，不编造。',
         'x-hot': true,
       },
     },

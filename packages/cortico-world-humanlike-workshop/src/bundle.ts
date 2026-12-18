@@ -18,6 +18,15 @@
 import { createHash } from 'node:crypto';
 import { MAX_FILE_BYTES, SCHEMA_VERSION, WORLD_API, normalizePath } from 'humanlike-playbook-schema';
 import { CANCELLED_MESSAGE } from './errors.ts';
+import type { PackMeta } from './pack-meta.ts';
+import {
+  PACK_META_FIELDS,
+  PACK_META_KEYS,
+  ROOT_FILE_PATH,
+  canonicalPackMeta,
+  packMetaDigestText,
+  packMetaProblem,
+} from './pack-meta.ts';
 import type {
   HostApi,
   ModuleManifest,
@@ -27,7 +36,15 @@ import type {
 } from 'humanlike-playbook-schema';
 
 export const BUNDLE_FORMAT = 'humanlike-workshop-bundle';
-export const BUNDLE_FORMAT_VERSION = 1;
+/**
+ * 当前写出的格式版本。
+ * - v1：没有 packMeta。
+ * - v2：可选的 packMeta（包根元信息副本，进摘要）。
+ * 读取仍接受 v1（旧 bundle 照常导入，摘要按它自己的版本重算）。
+ */
+export const BUNDLE_FORMAT_VERSION = 2;
+/** 仍能读的最低版本。 */
+export const MIN_BUNDLE_FORMAT_VERSION = 1;
 export const BUNDLE_MANIFEST_ALGORITHM = 'sha256';
 export const WORKSHOP_PACKAGE_NAME = 'cortico-world-humanlike-workshop';
 
@@ -63,6 +80,10 @@ export const BUNDLE_ERROR_CODES = {
   LIMIT: 'E_BUNDLE_LIMIT',
   /** 目标已存在，需要显式覆盖确认。 */
   TARGET: 'E_BUNDLE_TARGET',
+  /** 来源类型本工坊还没支持（目前是网址导入：等共享守卫落地）。 */
+  UNSUPPORTED: 'E_BUNDLE_UNSUPPORTED',
+  /** 制作者身份为空：导出前必须填写 author，不编造。 */
+  AUTHOR: 'E_BUNDLE_AUTHOR',
   /** 写盘失败。 */
   WRITE: 'E_BUNDLE_WRITE',
   /** 宿主放弃了本次调用。 */
@@ -139,6 +160,11 @@ export interface BundleContent {
   readonly createdWith: BundleCreatedWith;
   readonly pack: BundlePack;
   readonly files: readonly BundleFile[];
+  /**
+   * 包根元信息（author / credits / license / homepage）的副本。
+   * 可选（v1 没有）：有则进摘要，导入时再与包根清单核对。
+   */
+  readonly packMeta?: PackMeta;
 }
 
 export interface BundleManifest {
@@ -172,8 +198,9 @@ export function sortBundleFiles(files: readonly BundleFile[]): BundleFile[] {
 const quote = (value: string): string => JSON.stringify(value);
 
 /**
- * 摘要覆盖的固定形状：format、formatVersion、pack、files。
+ * 摘要覆盖的固定形状：format、formatVersion、pack、files，以及可选的 packMeta。
  * 字段顺序写死；createdWith 不进摘要（只是诊断元信息）。
+ * packMeta 只在存在时追加在末尾，所以没有它的旧 bundle 摘要完全不变。
  */
 function digestText(content: BundleContent): string {
   const files = content.files
@@ -184,20 +211,24 @@ function digestText(content: BundleContent): string {
     `,"version":${quote(content.pack.version)}` +
     `,"schemaVersion":${JSON.stringify(content.pack.schemaVersion)}` +
     `,"hostApi":${JSON.stringify(content.pack.hostApi)}}`;
+  const packMeta =
+    content.packMeta === undefined ? '' : `,"packMeta":${packMetaDigestText(content.packMeta)}`;
   return (
     `{"format":${quote(content.format)}` +
     `,"formatVersion":${JSON.stringify(content.formatVersion)}` +
     `,"pack":${pack}` +
-    `,"files":[${files}]}`
+    `,"files":[${files}]${packMeta}}`
   );
 }
 
+/** packMeta 的固定键序：同一份元信息永远同一段文本。 */
 /* ── 构建与摘要 ─────────────────────────────────────────────────── */
 
 /** 内容对象：manifest 之外的全部字段。 */
 export function bundleContentOf(
   files: readonly BundleFile[],
   pack: BundlePack,
+  packMeta?: PackMeta,
 ): BundleContent {
   return {
     format: BUNDLE_FORMAT,
@@ -209,6 +240,7 @@ export function bundleContentOf(
     },
     pack,
     files: sortBundleFiles(files),
+    ...(packMeta === undefined ? {} : { packMeta: canonicalPackMeta(packMeta) }),
   };
 }
 
@@ -220,14 +252,23 @@ export function bundleDigest(content: BundleContent): string {
 /**
  * 组一份 bundle。这里不校验包内容：调用方（导出）先跑 validatePack；
  * 导入侧无论如何都会重新校验，低层函数留给测试构造坏包。
+ * packMeta 可选：给了就进摘要，导入时再与包根清单核对。
  */
-export function buildBundle(files: readonly BundleFile[], playbook: Playbook): Bundle {
-  const content = bundleContentOf(files, {
-    id: playbook.id,
-    version: playbook.version,
-    schemaVersion: playbook.schemaVersion,
-    hostApi: playbook.hostApi,
-  });
+export function buildBundle(
+  files: readonly BundleFile[],
+  playbook: Playbook,
+  packMeta?: PackMeta,
+): Bundle {
+  const content = bundleContentOf(
+    files,
+    {
+      id: playbook.id,
+      version: playbook.version,
+      schemaVersion: playbook.schemaVersion,
+      hostApi: playbook.hostApi,
+    },
+    packMeta,
+  );
   return { ...content, manifest: { algorithm: BUNDLE_MANIFEST_ALGORITHM, digest: bundleDigest(content) } };
 }
 
@@ -254,6 +295,30 @@ function unknownKeys(record: Record<string, unknown>, allowed: readonly string[]
 
 type Verified = { readonly ok: true; readonly bundle: Bundle } | BundleFailure;
 
+type PackMetaRead = { readonly ok: true; readonly meta: PackMeta } | BundleFailure;
+
+type MutableMeta = { -readonly [K in keyof PackMeta]: PackMeta[K] };
+
+/** packMeta 的形状：只认字段表里的键，取值规则也由字段表定义（空数组不算声明）。 */
+function readBundlePackMeta(raw: unknown): PackMetaRead {
+  if (!isRecord(raw)) return bundleFailure(BUNDLE_ERROR_CODES.SHAPE, 'packMeta 必须是对象');
+  const extra = unknownKeys(raw, PACK_META_KEYS);
+  if (extra.length > 0) {
+    return bundleFailure(BUNDLE_ERROR_CODES.SHAPE, `packMeta 有未知字段：${extra.join('、')}`);
+  }
+
+  const meta: MutableMeta = {};
+  for (const field of PACK_META_FIELDS) {
+    if (!Object.hasOwn(raw, field.key)) continue;
+    const value = raw[field.key];
+    const problem = packMetaProblem(field.key, value);
+    if (problem !== undefined) return bundleFailure(BUNDLE_ERROR_CODES.SHAPE, problem);
+    Object.assign(meta, { [field.key]: Array.isArray(value) ? [...value] : value });
+  }
+  return { ok: true, meta };
+}
+
+
 /** 格式不变量：files 必须按路径码点严格排序，且不得有重复路径。 */
 function filesInvariant(files: readonly BundleFile[]): BundleFailure | undefined {
   for (let index = 1; index < files.length; index += 1) {
@@ -276,6 +341,7 @@ function filesInvariant(files: readonly BundleFile[]): BundleFailure | undefined
 
 /**
  * 核验一份已解析的 bundle：format → formatVersion → 形状 → 格式不变量 → 清单哈希。
+ * 版本先于形状：更新的 bundle 带新字段时，旧工坊报的是版本错误，而不是「未知字段」。
  * 不做包内容校验（那需要共享实现表，由导入侧接着跑 validatePack）。
  */
 export function verifyBundle(raw: unknown): Verified {
@@ -287,14 +353,28 @@ export function verifyBundle(raw: unknown): Verified {
       `不认识的包文件格式：${String(raw['format'])}；本工坊只认 ${BUNDLE_FORMAT}`,
     );
   }
-  if (raw['formatVersion'] !== BUNDLE_FORMAT_VERSION) {
+  const formatVersion = raw['formatVersion'];
+  if (
+    typeof formatVersion !== 'number' ||
+    !Number.isInteger(formatVersion) ||
+    formatVersion < MIN_BUNDLE_FORMAT_VERSION ||
+    formatVersion > BUNDLE_FORMAT_VERSION
+  ) {
     return bundleFailure(
       BUNDLE_ERROR_CODES.VERSION,
-      `包文件格式版本 ${String(raw['formatVersion'])} 不兼容：本工坊只支持 ${BUNDLE_FORMAT_VERSION}。请升级工坊，或让导出方按 ${BUNDLE_FORMAT_VERSION} 重新导出。`,
+      `包文件格式版本 ${String(formatVersion)} 不兼容：本工坊支持 ${MIN_BUNDLE_FORMAT_VERSION}–${BUNDLE_FORMAT_VERSION}。请升级工坊，或让导出方按 ${BUNDLE_FORMAT_VERSION} 重新导出。`,
     );
   }
 
-  const extra = unknownKeys(raw, ['format', 'formatVersion', 'createdWith', 'pack', 'files', 'manifest']);
+  const extra = unknownKeys(raw, [
+    'format',
+    'formatVersion',
+    'createdWith',
+    'pack',
+    'files',
+    'packMeta',
+    'manifest',
+  ]);
   if (extra.length > 0) return bundleFailure(BUNDLE_ERROR_CODES.SHAPE, `bundle 有未知字段：${extra.join('、')}`);
 
   const createdWith = raw['createdWith'];
@@ -343,6 +423,20 @@ export function verifyBundle(raw: unknown): Verified {
   const invariant = filesInvariant(parsedFiles);
   if (invariant !== undefined) return invariant;
 
+  let packMeta: PackMeta | undefined;
+  if (Object.hasOwn(raw, 'packMeta')) {
+    // packMeta 是 v2 才有的字段：v1 里出现它说明版本号被改错了，明确拒绝。
+    if (formatVersion < 2) {
+      return bundleFailure(
+        BUNDLE_ERROR_CODES.SHAPE,
+        `formatVersion ${formatVersion} 没有 packMeta 字段；带包元信息的 bundle 必须是 formatVersion 2 以上`,
+      );
+    }
+    const readMeta = readBundlePackMeta(raw['packMeta']);
+    if (!readMeta.ok) return readMeta;
+    packMeta = readMeta.meta;
+  }
+
   const manifest = raw['manifest'];
   if (!isRecord(manifest)) return bundleFailure(BUNDLE_ERROR_CODES.SHAPE, 'manifest 必须是对象');
   const manifestExtra = unknownKeys(manifest, ['algorithm', 'digest']);
@@ -361,7 +455,8 @@ export function verifyBundle(raw: unknown): Verified {
 
   const content: BundleContent = {
     format: BUNDLE_FORMAT,
-    formatVersion: BUNDLE_FORMAT_VERSION,
+    // 按文件自己声明的版本重算摘要：v1 旧包读进来摘要不变。
+    formatVersion,
     createdWith: {
       workshop: createdWith['workshop'],
       schemaVersion: createdWith['schemaVersion'],
@@ -374,6 +469,7 @@ export function verifyBundle(raw: unknown): Verified {
       hostApi: pack['hostApi'] as HostApi,
     },
     files: parsedFiles,
+    ...(packMeta === undefined ? {} : { packMeta: canonicalPackMeta(packMeta) }),
   };
   const actual = bundleDigest(content);
   if (actual !== manifest['digest']) {
@@ -434,9 +530,6 @@ export function normalizeBundleFiles(files: readonly BundleFile[]): NormalizedBu
 export function bundleFiles(bundle: Bundle): PackFile[] {
   return bundle.files.map((file) => ({ path: file.path, text: file.text }));
 }
-
-/** 包根清单的固定文件名（共享常量 ROOT_FILE 没有从公共入口导出，这里按公开契约写死）。 */
-const ROOT_FILE_PATH = 'playbook.yaml';
 
 /**
  * 未被清单引用的文件。草稿目录或 bundle 里混进运行时数据（settings.json、pending.json 等）
