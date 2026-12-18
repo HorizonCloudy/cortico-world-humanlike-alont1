@@ -17,7 +17,8 @@ test('describe：CRLF 检出的提示词生成与 LF 相同的产物', (t) => {
   symlinkSync(join(root, 'node_modules'), join(fixture, 'node_modules'), 'junction')
 
   const generate = () => {
-    execFileSync(process.execPath, ['--import', 'tsx', 'scripts/describe.ts'], { cwd: fixture, timeout: 10_000 })
+    // 全量并行时子进程可能被挤到 10s 以上，这里验的是产物一致，不是速度。
+    execFileSync(process.execPath, ['--import', 'tsx', 'scripts/describe.ts'], { cwd: fixture, timeout: 60_000 })
     return readFileSync(join(fixture, 'describe.json'), 'utf8')
   }
   const promptFile = join(fixture, 'src', 'ENV_PROMPT.md')

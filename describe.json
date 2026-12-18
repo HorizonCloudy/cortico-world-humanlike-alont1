@@ -189,7 +189,7 @@
               "person",
               "game"
             ],
-            "description": "term=词/梗，person=群友，game=群里在玩的游戏（key 写游戏名）。"
+            "description": "term=词/梗，person=群友，game=群里在玩的游戏（key 写游戏名）。forget 时用来区分同 key 的多个 kind。"
           },
           "key": {
             "type": "string",
@@ -209,11 +209,11 @@
           },
           "canonical": {
             "type": "string",
-            "description": "可选。正本在哪，比如 affinity:123456、直播道具表。本条只是引用或补充时填。"
+            "description": "可选。正本在哪，比如 affinity:123456、直播道具表。本条只是引用或补充时填；传空串可清掉旧值。"
           },
           "source": {
             "type": "string",
-            "description": "可选。这条理解的材料来源：链接、截图名、档案名。"
+            "description": "可选。这条理解的材料来源：链接、截图名、档案名；传空串可清掉旧值。"
           },
           "force": {
             "type": "boolean",
@@ -1238,7 +1238,7 @@
               "person",
               "game"
             ],
-            "description": "term=词/梗，person=群友，game=群里在玩的游戏（key 写游戏名）。"
+            "description": "term=词/梗，person=群友，game=群里在玩的游戏（key 写游戏名）。forget 时用来区分同 key 的多个 kind。"
           },
           "key": {
             "type": "string",
@@ -1258,11 +1258,11 @@
           },
           "canonical": {
             "type": "string",
-            "description": "可选。正本在哪，比如 affinity:123456、直播道具表。本条只是引用或补充时填。"
+            "description": "可选。正本在哪，比如 affinity:123456、直播道具表。本条只是引用或补充时填；传空串可清掉旧值。"
           },
           "source": {
             "type": "string",
-            "description": "可选。这条理解的材料来源：链接、截图名、档案名。"
+            "description": "可选。这条理解的材料来源：链接、截图名、档案名；传空串可清掉旧值。"
           },
           "force": {
             "type": "boolean",

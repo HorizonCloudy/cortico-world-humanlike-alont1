@@ -133,8 +133,16 @@ test('learn：归一化保留标点差异，全角半角视为同一 key', async
   const sharp = await note({ kind: 'term', key: 'C#', meaning: '另一门语言' })
   assert.match(sharp, /记住了/)
   await note({ kind: 'term', key: 'ＱＱ', meaning: '即时通讯' })
-  const dup = await note({ kind: 'term', key: 'QQ', meaning: '同一个东西' })
+  const dup = await note({ kind: 'term', key: 'QQ', meaning: '覆盖' })
   assert.match(dup, /\[duplicate\]/)
+  // force 合并进归一化同名的既有条目，不并存两份；之后 recall/forget 也按同一身份找到它。
+  const forced = await note({ kind: 'term', key: 'QQ', meaning: '覆盖', force: true })
+  assert.match(forced, /更新了/)
+  const list = await tool('humanlike_learn_recall')({ query: 'ｑｑ' })
+  assert.match(list, /覆盖/)
+  assert.doesNotMatch(list, /即时通讯/)
+  const gone = await tool('humanlike_learn_forget')({ key: 'qq' })
+  assert.match(gone, /删掉了1条/)
 })
 
 test('learn：人物笔记对照只读档案，档案已有的硬拦，补充时附正本提示', async (t) => {
@@ -310,3 +318,32 @@ for (const affinity of [true, false]) {
     assert.equal(readFileSync(profileFile, 'utf8'), originalProfile)
   })
 }
+
+test('learn：canonical/source 可显式清空，usage 空白仍保留', async (t) => {
+  const { tool } = makeLearn(t)
+  const note = tool('humanlike_learn_note')
+  const recall = tool('humanlike_learn_recall')
+  await note({ kind: 'term', key: 'k', meaning: 'm', canonical: 'affinity:1', source: '截图', usage: '原用法' })
+  await note({ kind: 'term', key: 'k', meaning: 'm2', canonical: '', source: '' })
+  const list = await recall({})
+  assert.doesNotMatch(list, /正本：affinity:1/)
+  assert.doesNotMatch(list, /来源：截图/)
+  assert.match(list, /用法：原用法/)
+})
+
+test('learn：满额时 force 更新归一化同名条目而不是拒绝', async (t) => {
+  const { tool } = makeLearn(t, { maxNotes: 1 })
+  const note = tool('humanlike_learn_note')
+  await note({ kind: 'term', key: 'AB', meaning: '旧' })
+  const forced = await note({ kind: 'term', key: 'ＡＢ', meaning: '新', force: true })
+  assert.match(forced, /更新了/)
+  assert.doesNotMatch(forced, /\[capacity\]/)
+})
+
+test('learn：人物档案比对也覆盖 usage', async (t) => {
+  const { tool } = makeLearn(t, {}, { personProfile: (id) => (id === '123456' ? { avoid: '别提加班' } : null) })
+  const viaUsage = await tool('humanlike_learn_note')({
+    kind: 'person', key: '123456', meaning: '同事', usage: '别提加班',
+  })
+  assert.match(viaUsage, /\[duplicate\]/)
+})
