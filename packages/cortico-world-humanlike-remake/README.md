@@ -11,6 +11,7 @@
   - `pending.json`：**待确认队列**（A/B/C 请求、状态、决定时间、确认后对应的授权键）。面板确认/拒绝时写它；执行 C 级后作废对应请求。
   - `receipts.json`：**回执账本 v2**：每条含会话 + operationId、去重键、工具身份（包 id/版本、模块、工具）、状态（`running` / `succeeded` / `failed` / `unknown`）、创建与更新时间、摘要和结果正文。
   - `proactive.json`：**主动联系台账**：待发意图（含登记时的包身份、启用期与授权级别/会话）、已提醒或婉拒的事件键、发送历史、最后一次发送/婉拒时刻、连续婉拒次数与当日额度。读失败或任一条坏记录（含解析不出的时间/日期）都让整个调度 fail-closed（不登记、不发送），不当成空台账。
+  - `import/`：**旧档一次性导入**的产物（#15）。`humanlike/<文件名>` 是旧档副本（原样保留，卸载也不删），`snapshot.json` 是导入前的现场快照（设置文件是否存在与逐键原值、每个副本的原字节、已完成的写入记录），回滚成功后删除。
 
 ## 授权（#8）
 
@@ -41,11 +42,12 @@
 - 待确认列表：确认 / 拒绝；
 - 已授权列表：撤销；
 - 模块开关：逐项停用 / 启用（有效值含预设矩阵）；
-- 场景与面板：八预设（先预览再确认，可撤销）、rpBoost、自定义提示词、导入旧档、精简工具面、成本预览与逐项恢复默认；
+- 场景与面板：八预设（先预览再确认，可撤销）、rpBoost、自定义提示词、迁移旧档（只记录选择）、精简工具面、成本预览与逐项恢复默认；
+- 旧档导入：预览、带令牌确认、回滚上一次导入（独立一段，见「旧配置与旧档导入」）；
 - A 级授予：工具、会话 id、期限；
 - 导出备份（设置与待确认队列的 JSON）。
 
-面板 RPC 方法：`state`、`pending`、`grants`、`tools`、`confirm`、`deny`、`revoke`、`grant`、`export`、`modules`、`setModule`，以及 #14 的预设与偏好方法 `panel`、`previewPreset`、`applyPreset`、`undoPreset`、`setPanelValue`、`resetPanelValue`（成本预览随 `panel` 返回，不单设 RPC）。写方法都过写权闸；只读时 confirm/deny/revoke/grant/setModule/applyPreset/undoPreset/setPanelValue/resetPanelValue 被拒且不落盘。恢复（import）推迟到 #27「交付记录与回滚文档」。
+面板 RPC 方法：`state`、`pending`、`grants`、`tools`、`confirm`、`deny`、`revoke`、`grant`、`export`、`modules`、`setModule`，以及 #14 的预设与偏好方法 `panel`、`previewPreset`、`applyPreset`、`undoPreset`、`setPanelValue`、`resetPanelValue`（成本预览随 `panel` 返回，不单设 RPC），和 #15 的旧档导入方法 `previewLegacyImport`、`importLegacy`、`rollbackLegacy`（见下节）。写方法都过写权闸；只读时 confirm/deny/revoke/grant/setModule/applyPreset/undoPreset/setPanelValue/resetPanelValue/importLegacy/rollbackLegacy 被拒且不落盘。备份的恢复（restore）推迟到 #27「交付记录与回滚文档」。
 
 另有 `receipts` 回执面板（只读，不过写权闸）：`state`（路径、条数、读取错误）、`recent([limit])`（最近若干条，含状态/时间/摘要）、`get(operationId[, sessionId])`（带完整结果正文与错误）。状态标签与壳的 `RECEIPT_STATUS_POLICY` 同一文案；浏览器端产物不能 import 壳代码，改动时两边一起改。
 
@@ -164,7 +166,7 @@
 - **本机观察（real）**：默认关闭且每次调用都要 C 级确认。`real_env` 只读系统、架构、内核三项；`real_desk` 在当前壳入口没有窗口/进程能力时明确说读不到，不假装看见，也不写状态。
 - **状态是跨会话长期资料**：voice 样本与 learn 笔记按包共用一档（不按会话分区），提示词与面板都写明这一点；affinity/together 等按会话或发言人分键，不混为一谈。
 
-未做：声明式测试运行器（`tests/cases.yaml` 由 #25 解释，本包不自带解释器）；各模块的细参数（条数上限、是否带精力等）仍没有读取方，所以没有列进 `panel/fields.yaml`，等壳接上读取方再加；旧配置与旧档的一次性导入（#15）只留了 `migrateLegacyData` 面板值，还没有执行流程。
+未做：声明式测试运行器（`tests/cases.yaml` 由 #25 解释，本包不自带解释器）；各模块的细参数（条数上限、是否带精力等）仍没有读取方，所以没有列进 `panel/fields.yaml`，等壳接上读取方再加；旧配置与旧档的一次性导入（#15）已由壳的 `LegacyImporter` 提供，见「旧配置与旧档导入」一节。
 
 ## 八预设与面板（#14）
 
@@ -182,7 +184,7 @@
 
 - **只改有效选择，不写回开关**：`modules` 段里的显式值一个都不改；切回 custom 时用户原来的开关原样生效。
 - **显式关闭永远优先**：预设矩阵选中的模块，只要被明确关过就不挂载；显式开启也不能把矩阵之外的模块加回来（light_chat 因此保持零子模块）。
-- **旧预设映射**：旧档的 custom/companion/group/strong_model 原名保留；旧布尔 `rpBoost` 映射成 `use`（true）或 `off`（false）；未知预设按 custom，显式模块开关（含 false）原样保留。
+- **旧预设映射**：旧档的 custom/companion/group/strong_model 原名保留；旧 `rpBoost` 按旧世界的最终语义映射（`resolveRpBoost` + `custom.json` 的 `rpBoostMode`，见 #15 节），不是简单的 true→use/false→off；未知预设按 custom，显式模块开关（含 false）原样保留。
 - **首次明确启用且无旧配置**：preset=custom、rpBoost=use、compactTools=true、migrateLegacyData=false、customPrompt 为空。
 - **切换前预览**：`previewPreset` 列出模块与工具的增减、数据留存（不删任何档案）、网络与后台行为变化，并发出 5 分钟内有效的一次性令牌；`applyPreset` 带令牌才保存，只写 preset；`undoPreset` 回到上一次预设（撤销在本次启用期内有效，重启后不可用）。
 - **面板字段**：preset、各模块 `enabled`、rpBoost（use/append/replace/off）、customPrompt（≤3000 字）、migrateLegacyData（只记录选择，导入流程另行）、compactTools（旧配置兼容，不增加顶层工具）、costPreview（成本预览开关；预览本身按有效选择估算模块/工具/前缀 token）。每项在 `panel/fields.yaml` 写明类型、默认、范围/枚举、说明、依赖、保存位置、隐私影响与恢复办法；`resetPanelValue` 逐项恢复默认。
@@ -190,6 +192,21 @@
 - **rpBoost 与基础语感**：包根 `style` 指向 `style/base.md`。use 只用内置语感；append 内置 + 自定义；replace 有自定义时只用自定义；off 不用内置、只留自定义。strong_model 强制关闭内置语感。用户完全替代内置语感时，always.md 的提醒仍保留（它只放硬规则）。旧布尔 `rpBoost=true` 在有自定义提示词时映射成 append（不静默丢弃它），没有时才是 use；未知值一律 off。面板与切换预览会显示当前模式会不会真的用上自定义提示词。
 - **面板值变更即新的启用状态**：rpBoost、customPrompt 等面板值进入静态前缀，运行期可改；每次保存都显式失效前缀缓存并重算（`refreshPrefix`），不把旧前缀留给下一轮。这是 ADR 0004「同一启用期内逐字节稳定」的已知例外：稳定的是两次面板变更之间，不是整个启用期。
 - **非默认包**：预设矩阵只属于 `humanlike-default`。别的包上预设选择与撤销在 UI 隐藏、对应 RPC 直接拒绝；rpBoost、customPrompt 与模块开关仍可调，面板的模块、有效选择与成本按该包自己的模块表计算，不套用默认包的 `MODULE_IDS`。
+
+## 旧配置与旧档导入（#15）
+
+一次性导入，只读旧世界、只写新命名空间。旧配置是 `<botDir>/config.json` 的 `worlds.humanlike` 段；旧档读 `<dataDir>/humanlike/`，以及数据目录根上的旧白名单文件（照仓根 `src/migrate.ts` 的 `MODULE_FILES`：affinity/learn/life/together/mind/real/pulse/custom.json；`humanlike/` 有同名文件时以它为准）。更早的 `humanlike-lite/`、`humanlike-legacy/` 不读，只在预览的来源清单里列出是否存在。旧目录一个字节都不写，`worlds.humanlike` 段也不改。链路是 `previewLegacyImport`（只读）→ `importLegacy(token)`（确认）→ `rollbackLegacy`（回滚）。
+
+- **导入的是什么**：旧档文件只做**归档**（原字节复制到 `import/humanlike/`）+ **配置映射**。模块状态格式不同，**不做自动转换**；新壳的模块运行时也不读这些归档文件（模块从 Playbook 包与自己的新状态目录读）。如果票面要求导入后运行时可读，这一票只完成一半：归档与配置映射完成，状态格式转换未做。
+- **预览**：列出每个旧配置项的处置（导入到哪个新键、映射值，或跳过的原因）、模块选择（预设矩阵与显式开关，导入前/后的有效值）、旧档文件清单（名、来源目录、字节、条数摘要）、导入目录里将被覆盖的副本、与现有新设置的冲突，以及不会导入的项。敏感数据单列：`real.json`（本机窗口/进程观察）与 `learn.json`（联网学习的查询词与来源）不导入；未知文件、目录与链接也不导入。`modules` 里不属于旧模块表的键列进「不导入」。非默认包不套默认包预设矩阵：预览按实际行为强制 custom。预览不改任何文件；读目录失败返回 `ok:false`，不抛给面板。
+- **确认**：一次性令牌，绑定来源指纹、包 id 与预览时的新侧设置快照，5 分钟有效；来源或面板/模块设置在预览后变化就拒绝，要求重新预览。确认后先写快照 `import/snapshot.json`（设置文件的存在性、逐键原值、每个目标文件的原字节），再写设置（`panel` 段与 `modules` 段）和 `import/humanlike/<文件名>` 副本。每成功一步就把结构化记录追加进快照的 `written`。
+- **取消/未确认**：不改任何文件（测试逐字节断言）。
+- **显式关闭项**：旧 `modules.<id>` 的每个显式布尔值（含 `false`）原样写入 `modules` 段，预设矩阵不覆盖显式关闭；缺失的模块键不写，由新包默认值与预设决定。
+- **映射**：preset 同名导入（未知按 custom）；rpBoost 按旧世界 `resolveRpBoost` 与养成台 `custom.json` 的 `rpBoostMode` 推导最终是否注入内置语感（strong_model 强制关闭；显式 `rpBoost: false` 不被 `custom.json` 的默认 append 覆盖），再映射成 use/append/replace/off；customPrompt 取养成台优先、配置兜底（≤3000 字，截断时预览只给长度并提示）；compactTools、migrateLegacyData 原值导入（后者只记录选择）。旧模块细项配置（affinity、learn、life 等）不导入：新壳从 Playbook 包读取。
+- **路径与链接**：所有写目标、快照里的相对路径都必须真实落在数据目录内；导入目录或路径上被放符号链接/联接点时拒绝写入，不跟到旧命名空间。
+- **中途失去写权**：每个写点前复读 `worlds.humanlike.enabled`；失去写权就停止，不回滚、不重试，返回原因、已写清单与快照路径；写权恢复后可回滚。
+- **回滚**：逐键撤销本次导入写过的设置，不整份覆盖设置文件：导入后改过的 `costPreview` 等其它键保留；旧档副本恢复原字节，最后才删快照。回滚的每个写点也复读写权，失去写权时停止并保留现场；失败时快照保留，可重试。
+- **重复导入**：「完成」按快照的 `written` 判断，不拿当前磁盘内容反推（只导入文件、设置文件不存在时也算完成；中途停下但目标值原本相同仍算未完成）。同一来源且导入结果未被改动时直接返回「已导入过」；来源变了、导入结果被改过或预览后设置变了则明确拒绝，先回滚再导入。
 
 ## 开发
 
@@ -201,7 +218,7 @@ pnpm --filter cortico-world-humanlike-remake test
 
 ## 未做（后续票）
 
-- 授权设置的恢复/导入（#27）；导出已在面板里。
+- 授权设置的恢复（#27）；导出已在面板里。
 - 转发、历史等更细的来信归一化：还没有真实事件形状，模块引用这些词时按不可评估不挂载。
 - 跨包往返（#24）与声明式测试运行器（#25）。
 - 宿主实机验证（#10 只在假宿主与包内测试里验证了超时、中止与回执）。

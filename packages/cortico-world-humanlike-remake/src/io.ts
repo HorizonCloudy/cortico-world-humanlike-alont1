@@ -26,6 +26,16 @@ export function readJsonFile(path: string): JsonReadResult {
   }
 }
 
+/** 读原字节；文件不存在返回 null，其它错误照常抛出（备份与回滚共用）。 */
+export function readBytesOrNull(path: string): Buffer | null {
+  try {
+    return readFileSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
 export function writeJsonFile(path: string, value: unknown): void {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;

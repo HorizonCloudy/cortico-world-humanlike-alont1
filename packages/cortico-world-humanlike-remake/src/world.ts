@@ -36,13 +36,14 @@ import type {
 } from 'cortico/core/types.ts';
 import { SKIP_REASON_TEXT, BYTES_PER_TOKEN, panelDefaults, utf8Length } from 'humanlike-playbook-schema';
 import type { ModuleManifest, ToolBinding, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
-import { checkArgs } from './args.ts';
+import { checkArgs, oneStringArg } from './args.ts';
 import { promptTextOf } from './channels.ts';
 import { HUMANLIKE_REMAKE_CONFIG_GROUP, type HumanlikeRemakeSection } from './config.ts';
 import { DATA_NAMESPACE, ENV_PROMPT_KEY, WORLD_ID, toolIdProblem, toolRef as makeToolRef, type PackIdentity, type ToolRef } from './identity.ts';
 import { AuthorizationLedger } from './ledger.ts';
 import {
   DEFAULT_PACK_ID,
+  MODULE_IDS,
   PRESET_NAMES,
   PRESET_MODULES,
   PRESET_TITLES,
@@ -89,6 +90,7 @@ import {
   type WriterGate,
 } from './writer.ts';
 import { loadPack, builtinPacksRoot, type LoadedPack, type PackLoadResult } from './loader.ts';
+import { LegacyImporter } from './legacy-importer.ts';
 import { TurnNotePump } from './note-pump.ts';
 import { StaticPrefixCache } from './prefix.ts';
 import {
@@ -125,7 +127,7 @@ import {
   turnNoteText,
 } from './turn.ts';
 import type { EvaluatedPlan, TurnContext, UnevaluableModule } from './turn.ts';
-import { isAborted, isRecord, messageOf } from './util.ts';
+import { isAborted, isRecord, messageOf, stableJson } from './util.ts';
 
 export { TOOL_EXEC, TOOL_LIST };
 
@@ -178,16 +180,6 @@ function sessionOf(ctx: ToolCallContext): SessionCheck {
   return id === '' ? { ok: false, reason: '没有当前会话 id，无法确定授权范围' } : { ok: true, id };
 }
 
-/** 稳定 JSON：对象键排序，保证同一参数得到同一个去重键。 */
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (isRecord(value)) {
-    const keys = Object.keys(value).sort();
-    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
-  }
-  return JSON.stringify(value) ?? 'null';
-}
-
 type Availability =
   | {
       readonly ok: true;
@@ -221,6 +213,27 @@ const PRESET_PANEL_METHODS: ReadonlySet<string> = new Set([
   'resetPanelValue',
 ]);
 
+/**
+ * 旧配置与旧档的一次性导入（#15）：预览只读，导入/回滚都过写权闸。
+ * 现场保留与回滚语义在 legacy-importer.ts，面板只做这一张表的分派。
+ */
+const LEGACY_IMPORT_METHODS: Readonly<
+  Record<
+    string,
+    {
+      readonly refreshAfter: boolean;
+      readonly run: (legacy: LegacyImporter, args: unknown[]) => unknown;
+    }
+  >
+> = {
+  previewLegacyImport: { refreshAfter: false, run: (legacy) => legacy.preview() },
+  importLegacy: {
+    refreshAfter: true,
+    run: (legacy, args) => legacy.import(oneStringArg(args, 'importLegacy', '预览令牌')),
+  },
+  rollbackLegacy: { refreshAfter: true, run: (legacy) => legacy.rollback() },
+};
+
 /* ── World ──────────────────────────────────────────────────────── */
 
 export class HumanlikeRemakeWorld implements World {
@@ -235,6 +248,8 @@ export class HumanlikeRemakeWorld implements World {
   private readonly ledger: AuthorizationLedger;
   private readonly pending: PendingStore;
   private readonly authorization: AuthorizationService;
+  /** 旧配置与旧档的一次性导入：只读旧命名空间，只写壳自己的设置与导入目录。 */
+  private readonly legacy: LegacyImporter;
   private readonly receipts: ReceiptStore;
   private readonly implementations: ReadonlyMap<string, RegisteredImplementation>;
   private readonly prefix = new StaticPrefixCache();
@@ -304,6 +319,21 @@ export class HumanlikeRemakeWorld implements World {
       pending: this.pending,
       clock: this.clock,
       enablement: () => this.enablement.get(),
+    });
+    // 导入只写壳自己的命名空间；写权守卫与其它写点共用同一道闸，每个写点前复读。
+    this.legacy = new LegacyImporter({
+      botDir: opts.botDir,
+      dataDir: opts.dataDir,
+      packId: () => (this.packState.ok ? this.packState.pack.playbook.id : DEFAULT_PACK_ID),
+      ledger: this.ledger,
+      guard: () => this.writerBlocked('panel'),
+      clock: this.clock,
+      moduleIds: () =>
+        this.packState.ok ? this.packState.pack.modules.map((module) => module.id) : MODULE_IDS,
+      moduleDefaults: () =>
+        this.packState.ok
+          ? panelDefaults(this.packState.pack.files, this.packState.pack.playbook.panel)
+          : new Map(),
     });
     this.receipts = new ReceiptStore(join(dir, 'receipts.json'), {
       now: () => this.clock.wallNow(),
@@ -889,7 +919,7 @@ export class HumanlikeRemakeWorld implements World {
     // 面板文案改动也不会让旧回执失配。
     const dedupeKey = createHash('sha256')
       .update(
-        canonicalJson([
+        stableJson([
           pack.playbook.id,
           pack.playbook.version,
           moduleId,
@@ -1128,6 +1158,14 @@ export class HumanlikeRemakeWorld implements World {
         method,
         args,
       );
+    }
+    // 旧配置与旧档的一次性导入（#15）：预览只读；导入与回滚是写操作，
+    // 由导入服务在每个写点前复读写权，失去写权时停止并保留现场。
+    if (panel === AUTHORIZATION_PANEL && Object.hasOwn(LEGACY_IMPORT_METHODS, method)) {
+      const entry = LEGACY_IMPORT_METHODS[method];
+      const result = entry.run(this.legacy, args);
+      if (entry.refreshAfter) this.refresh();
+      return result;
     }
     // 预设与面板偏好由壳自己处理（读写设置文件的 panel 段），不经过授权服务。
     if (panel === AUTHORIZATION_PANEL && PRESET_PANEL_METHODS.has(method)) {

@@ -287,3 +287,101 @@ test('场景面板：未确认的预设选择不被刷新重置；选择变化�
   presetSelect()?.options.onChange?.('roleplay');
   assert.ok(!containsTag(scenes!, 'pre'), '改变选择后旧预览不再显示');
 });
+
+test('旧档导入控件：预览 → 带令牌导入 → 回滚，都调已有的 RPC', async () => {
+  const sections = new Map<string, TaggedNode>();
+  const buttons = new Map<string, { onClick?: () => unknown }>();
+  const calls: Array<{ method: string; args: unknown }> = [];
+  const ui = {
+    h: (tag: string) => taggedNode(tag),
+    sheet: () => ({ el: taggedNode(), body: taggedNode(), note: taggedNode(), desc: null }),
+    section: (title: string) => {
+      const node = taggedNode('section');
+      sections.set(title, node);
+      return node;
+    },
+    rowbar: () => taggedNode('row'),
+    button: (label: string, options?: { onClick?: () => unknown }) => {
+      buttons.set(label, options ?? {});
+      return taggedNode('button');
+    },
+    msgline: () => taggedNode(),
+    pill: () => taggedNode(),
+    placeholder: () => taggedNode(),
+    input: () => taggedNode(),
+    select: () => taggedNode(),
+    field: (_label: string, control: unknown) => control as TaggedNode,
+    disable: () => ({ dispose: () => {} }),
+  };
+  const preview = {
+    ok: true,
+    summary: '将导入 1 项面板设置、0 个模块开关、1 个旧档文件。',
+    token: 'tok-1',
+    expiresAt: '2026-12-18T00:05:00.000Z',
+    previousImport: undefined,
+    configItems: [
+      { key: 'worlds.humanlike.preset', value: 'daily', action: 'import', target: 'panel.preset', mapped: 'daily' },
+    ],
+    files: [{ name: 'affinity.json', origin: 'C:/old/humanlike', bytes: 2, sha256: 'x', summary: 'people 1 键' }],
+    skippedFiles: [],
+    overwrites: [],
+    conflicts: [],
+    notes: ['说明'],
+    modules: {
+      presetBefore: 'custom',
+      presetAfter: 'custom',
+      matrix: null,
+      explicitBefore: {},
+      explicit: {},
+      effectiveBefore: {},
+      effectiveAfter: { affinity: true },
+    },
+  };
+  const ctx = {
+    ui,
+    root: taggedNode(),
+    invoke: async (method: string, args: unknown) => {
+      calls.push({ method, args });
+      if (method === 'state') {
+        return { pack: null, enablement: null, clock: 'now', ledgerError: null, pendingError: null };
+      }
+      if (method === 'panel') {
+        return {
+          pack: null,
+          preset: 'custom',
+          presets: [],
+          rpBoostOptions: [],
+          resetKeys: [],
+          panelDefaults: {},
+          modules: [],
+          effective: [],
+          cost: null,
+          undoAvailable: false,
+        };
+      }
+      if (method === 'previewLegacyImport') return preview;
+      if (method === 'importLegacy') return { ok: true, text: '已导入。' };
+      if (method === 'rollbackLegacy') return { ok: true, text: '已回滚。' };
+      return [];
+    },
+  };
+
+  await client.panels['authorization']?.mount(ctx);
+  await flush();
+  assert.ok(sections.has('旧档导入'), '授权面板里有旧档导入段');
+
+  await buttons.get('预览旧档')?.onClick?.();
+  await flush();
+  assert.ok(calls.some((call) => call.method === 'previewLegacyImport'));
+  assert.ok(buttons.has('确认导入'), '预览后出现确认导入');
+  assert.ok(buttons.has('取消预览'));
+
+  await buttons.get('确认导入')?.onClick?.();
+  await flush();
+  const imported = calls.find((call) => call.method === 'importLegacy');
+  assert.deepEqual(imported?.args, ['tok-1'], '导入必须带预览令牌');
+
+  await buttons.get('回滚上次导入')?.onClick?.();
+  await flush();
+  assert.ok(calls.some((call) => call.method === 'rollbackLegacy'));
+});

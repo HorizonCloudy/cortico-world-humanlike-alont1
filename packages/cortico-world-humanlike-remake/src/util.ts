@@ -1,4 +1,5 @@
 /** 壳内共用的小判定与排序，不依赖宿主与共享包。 */
+import { createHash } from 'node:crypto';
 
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -17,6 +18,24 @@ export const strictOptionalString = (value: unknown): string | undefined | null 
 
 export const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
+
+/** 内容摘要：来源指纹、旧档文件与快照比较共用这一份，不在各处各写一遍。 */
+export const sha256 = (value: Buffer | string): string =>
+  createHash('sha256').update(value).digest('hex');
+
+/**
+ * 稳定 JSON：对象键排序后再序列化。
+ * 同一内容永远得到同一个字符串，用于去重键、来源指纹与「值变没变」的比较；
+ * 不依赖文件或对象里的键顺序。
+ */
+export function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  if (isRecord(value)) {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
 
 /**
  * 按 Unicode 码点比较字符串：排序结果不随 locale 变化。

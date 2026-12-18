@@ -268,6 +268,39 @@ export class AuthorizationLedger {
     return { ...this.modules };
   }
 
+  /** 某个包的模块开关：面板键（不含包 id 前缀）→ 显式布尔值。 */
+  moduleSettings(packId: string): Record<string, boolean> {
+    const prefix = `${packId}/`;
+    const out: Record<string, boolean> = {};
+    for (const [key, value] of Object.entries(this.modules)) {
+      if (key.startsWith(prefix)) out[key.slice(prefix.length)] = value;
+    }
+    return out;
+  }
+
+  /** 三段是否都为空：回滚据此决定要不要删掉本次导入新建的设置文件。 */
+  isEmpty(): boolean {
+    return (
+      this.entries.size === 0 &&
+      Object.keys(this.modules).length === 0 &&
+      Object.keys(this.panel).length === 0
+    );
+  }
+
+  /**
+   * 确保设置文件存在：只在文件缺失时落最小骨架，绝不覆盖已有内容。
+   * 返回是否真的新建了文件（回滚据此按「原本不存在」处理）。
+   */
+  ensureSettingsFile(now: Date = this.clock.wallNow()): boolean {
+    this.refresh(now);
+    const read = readJsonFile(this.path);
+    if (read.ok || !read.missing) return false;
+    this.assertWritable();
+    writeJsonFile(this.path, { version: 1, authorizedTools: [] });
+    this.refresh(now);
+    return true;
+  }
+
   /** 三段快照一次取齐：授权、模块开关与包面板值。 */
   snapshot(): SettingsSnapshot {
     return {
@@ -336,6 +369,20 @@ export class AuthorizationLedger {
       result: enabled,
       modules: { ...modules, [key]: enabled },
     }));
+  }
+
+  /**
+   * 删掉一个模块开关（回滚到「原本没有显式值」）。
+   * 键本来就不存在时不落盘；与 setModule 同一个写入口与前置检查。
+   */
+  clearModule(packId: string, panelKey: string, now: Date = this.clock.wallNow()): boolean {
+    const key = moduleSwitchKey(packId, panelKey);
+    return this.writeSettings(now, ({ modules }) => {
+      if (!Object.hasOwn(modules, key)) return { result: false };
+      const next = { ...modules };
+      delete next[key];
+      return { result: true, modules: next };
+    });
   }
 
   /** 当前台账里的全部记录（含已过期的）；判定请用 isAuthorized / hasLiveGrant。 */

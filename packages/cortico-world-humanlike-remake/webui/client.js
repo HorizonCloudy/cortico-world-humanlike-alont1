@@ -12,6 +12,8 @@
  * 预设与面板偏好（由壳的 invoke 提供）：panel / previewPreset / applyPreset /
  * undoPreset / setPanelValue / resetPanelValue。预设切换必须预览后带令牌确认，可撤销。
  * 下拉选项、可恢复键与默认值都由 panel 下发，浏览器端不另抄一份。
+ * 旧配置与旧档导入（由壳的 LegacyImporter 提供）：previewLegacyImport / importLegacy /
+ * rollbackLegacy。预览只读；导入必须带预览令牌；回滚撤销上一次导入。
  * 回执面板方法（由壳的 ReceiptStore 查询提供）：state / recent / get。
  * 主动联系面板方法（由壳的 invokeProactive 提供）：state / pending / history /
  * feedback / cancel。反馈只从这里进，模型文本改不了退避计数；
@@ -117,16 +119,26 @@ function mount(ctx) {
   const scenesBody = ui.h('div');
   scenesSection.append(scenesBody);
 
+  // #15：旧配置与旧档一次性导入。预览只读，导入带令牌，回滚撤销上一次导入。
+  const legacySection = ui.section(
+    '旧档导入',
+    '从旧世界 humanlike 读配置与旧档：预览只读，确认后只写新命名空间，可回滚。敏感文件不会被导入。',
+  );
+  const legacyBody = ui.h('div');
+  legacySection.append(legacyBody);
+
   const grantSection = ui.section('授予 A 级授权', 'A 级只覆盖一个会话；TTL 按 A 级上限封顶。');
   const grantForm = ui.h('div');
   grantSection.append(grantForm);
 
-  sheet.body.append(pendingSection, grantsSection, scenesSection, modulesSection, grantSection);
+  sheet.body.append(pendingSection, grantsSection, scenesSection, legacySection, modulesSection, grantSection);
 
   let tools = [];
   let formState = { toolId: '', sessionId: '', ttlMs: 60 * 60 * 1000 };
   let panelState = null;
   let presetPreview = null;
+  // 预览结果连同一次性令牌留在内存里：导入必须带同一个令牌，刷新页面即作废。
+  let legacyPreview = null;
   // 用户在下拉里选了但还没确认的预设：刷新面板时不能把它重置回当前值。
   let wantedPreset = 'custom';
   let wantedDirty = false;
@@ -410,6 +422,141 @@ function mount(ctx) {
     }
   }
 
+  /**
+   * 旧档导入区：预览 → 带令牌确认 → 回滚。
+   * 预览结果只放内存；导入/回滚后刷新面板状态，旧预览的令牌立即丢弃。
+   */
+  function renderLegacy() {
+    legacyBody.replaceChildren();
+    const row = ui.rowbar();
+    const previewButton = ui.button('预览旧档', {
+      size: 'sm',
+      onClick: () =>
+        act(previewButton, async () => {
+          const result = await call('previewLegacyImport');
+          if (result && result.ok) {
+            legacyPreview = result;
+            showOk(result.summary);
+          } else {
+            legacyPreview = null;
+            showError(result?.error ?? '预览失败');
+          }
+          renderLegacy();
+        }),
+    });
+    row.append(previewButton);
+
+    if (legacyPreview !== null) {
+      const importButton = ui.button('确认导入', {
+        variant: 'primary',
+        size: 'sm',
+        onClick: () =>
+          act(importButton, async () => {
+            const result = await call('importLegacy', [legacyPreview.token]);
+            legacyPreview = null;
+            if (result && result.ok) showOk(result.text);
+            else showError(result?.text ?? '导入失败');
+            renderLegacy();
+            await load();
+          }),
+      });
+      const cancelButton = ui.button('取消预览', {
+        size: 'sm',
+        onClick: () => {
+          legacyPreview = null;
+          renderLegacy();
+        },
+      });
+      row.append(importButton, cancelButton);
+    }
+
+    const rollbackButton = ui.button('回滚上次导入', {
+      variant: 'danger',
+      size: 'sm',
+      onClick: () =>
+        act(rollbackButton, async () => {
+          const result = await call('rollbackLegacy');
+          if (result && result.ok) showOk(result.text);
+          else showError(result?.text ?? '回滚失败');
+          legacyPreview = null;
+          renderLegacy();
+          await load();
+        }),
+    });
+    row.append(rollbackButton);
+    legacyBody.append(row);
+
+    if (legacyPreview === null) {
+      legacyBody.append(ui.placeholder('还没有预览。预览只读，不改任何文件。'));
+      return;
+    }
+
+    const p = legacyPreview;
+    legacyBody.append(ui.placeholder(`${p.summary} 令牌在 ${p.expiresAt} 前有效。`));
+    if (p.previousImport !== undefined && p.previousImport !== null) {
+      legacyBody.append(
+        ui.placeholder(
+          `上次导入 ${p.previousImport.importId}（${p.previousImport.complete ? '已完成' : '未完成'}）：再次导入前需先回滚。`,
+        ),
+      );
+    }
+
+    const blocks = [
+      [
+        '配置映射',
+        p.configItems.map(
+          (item) =>
+            `${item.key} → ${
+              item.action === 'import'
+                ? `${item.target} = ${JSON.stringify(item.mapped)}`
+                : '不导入'
+            }${item.reason === undefined ? '' : `（${item.reason}）`}`,
+        ),
+      ],
+      [
+        '旧档文件',
+        p.files.map((file) => `${file.name}（${file.bytes} 字节，来自 ${file.origin}）：${file.summary}`),
+      ],
+      [
+        '不导入的文件',
+        p.skippedFiles.map((file) => `${file.name}：${file.reason}`),
+      ],
+      [
+        '将被覆盖的副本',
+        p.overwrites.map(
+          (file) => `${file.name}（现有 ${file.bytes} 字节${file.sameContent ? '，内容相同' : ''}）`,
+        ),
+      ],
+      [
+        '冲突',
+        p.conflicts.map(
+          (item) =>
+            `${item.target}：现有 ${JSON.stringify(item.current)} → 旧档 ${JSON.stringify(item.incoming)}`,
+        ),
+      ],
+      ['说明', [...p.notes]],
+    ];
+    for (const [title, lines] of blocks) {
+      if (lines.length === 0) continue;
+      const block = ui.h('div');
+      block.append(ui.h('strong', null, title));
+      for (const line of lines) block.append(ui.h('div', null, line));
+      legacyBody.append(block);
+    }
+
+    const modules = p.modules;
+    const effective = Object.entries(modules.effectiveAfter)
+      .filter(([, on]) => on === true)
+      .map(([id]) => id);
+    legacyBody.append(
+      ui.placeholder(
+        `模块：预设 ${modules.presetBefore} → ${modules.presetAfter}；导入后有效模块 ${
+          effective.length === 0 ? '无' : effective.join('、')
+        }。`,
+      ),
+    );
+  }
+
   async function saveSetting(key, value) {
     await call('setPanelValue', [{ key, value }]);
     showOk(`${key} 已保存。`);
@@ -508,6 +655,7 @@ function mount(ctx) {
       renderScenes();
       renderModules(panel && Array.isArray(panel.modules) ? panel.modules : []);
       renderGrantForm();
+      renderLegacy();
     } catch (error) {
       showError(error);
     }

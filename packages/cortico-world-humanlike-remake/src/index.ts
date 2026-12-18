@@ -125,6 +125,29 @@ export { readLegacyEnableGate } from './writer.ts';
 export type { LegacyGate } from './writer.ts';
 export { isInsideRoot, loadPack, locatePack, readPackDirectory, realTargetInside, toolIdProblemIn, builtinPacksRoot } from './loader.ts';
 export type { LoadedPack, PackLocation, PackLocationResult, PackOrigin, ShadowedPack } from './loader.ts';
+export { LegacyImporter } from './legacy-importer.ts';
+export type {
+  LegacyConfigItem,
+  LegacyConflict,
+  LegacyDataFile,
+  LegacyImportDone,
+  LegacyImportError,
+  LegacyImportPreview,
+  LegacyImportResult,
+  LegacyImportSource,
+  LegacyImportStopped,
+  LegacyModuleSelection,
+  LegacyOverwrite,
+  LegacyPreviousImport,
+  LegacyPreviewResult,
+  LegacyRestoredRecord,
+  LegacyRollbackDone,
+  LegacyRollbackResult,
+  LegacyRollbackStopped,
+  LegacySkippedFile,
+  LegacyUnreadLocation,
+  LegacyWrittenRecord,
+} from './legacy-importer.ts';
 export { PackManager } from './packs/manager.ts';
 export type {
   PackAction,

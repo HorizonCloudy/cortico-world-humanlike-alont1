@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 旧配置与旧档一次性导入（#15）：`LegacyImporter` 只读 `<botDir>/config.json` 的 `worlds.humanlike` 段与 `<dataDir>/humanlike/` 旧档，只写新命名空间（设置文件的 panel/modules 段与 `humanlike-remake/import/humanlike/` 副本），旧目录与旧配置段一字节不动。
+- 三步流程：`previewLegacyImport` 只读列出映射项、模块选择、文件摘要、冲突与不导入项（real/learn 敏感数据单列）并发一次性令牌；`importLegacy(token)` 核对来源指纹后先写快照再逐项写，每个写点复读写权；`rollbackLegacy` 按快照恢复原字节。
+- 显式关闭项（false）原样导入、不被预设矩阵覆盖；缺失的模块键不写；preset/rpBoost/customPrompt 按旧世界口径映射（养成台提示词优先，布尔 rpBoost 有提示词时映射 append）。
+- 中途失去写权或写盘失败：停止、保留现场（已写部分 + 快照）、可回滚，不自动重试；同一来源重复导入幂等，来源或导入后设置变化则明确拒绝，先回滚再导入。
+
 - 八预设与面板（#14）：`src/presets.ts` 是矩阵与策略的运行时唯一实现，声明式副本见 `packs/humanlike-default/panel/fields.yaml`。light_chat 无子模块；roleplay 为 voice、feeling；daily 为 affinity、life、together、pulse、feeling；autonomous 再加 mind、clock；custom 初始五项；companion、strong_model 同 custom 初始（strong_model 关闭内置语感）；group 为 affinity、learn、life、pulse。
 - 预设只改变有效选择，不写回独立开关：`modules` 段的显式值一个都不改，切回 custom 原样生效；显式关闭永远优先（矩阵选中的模块被明确关过也不挂载），显式开启不能加回矩阵之外的模块。旧档的 preset 值与布尔 `rpBoost`（true → use；有自定义提示词时 → append，不静默丢弃；false → off）原样映射，未知预设按 custom、未知 rpBoost 按 off。
 - 面板非开关值存进壳设置文件的 `panel` 段（按包分层，ADR 0003）：preset、rpBoost（use/append/replace/off）、customPrompt（≤3000 字）、migrateLegacyData（只记录选择）、compactTools（旧配置兼容）、costPreview（成本预览开关）。首次启用且无旧配置时：custom、rpBoost=use、compactTools=true、migrateLegacyData=false、customPrompt 为空。
