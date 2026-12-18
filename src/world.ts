@@ -310,32 +310,30 @@ export class HumanlikeWorld implements World {
     }
 
     const modules: Module[] = []
+    let affinityMod: AffinityWorld | undefined
     if (enabled.affinity) {
-      modules.push({
-        id: 'affinity',
-        label: '情绪与交情',
-        world: new AffinityWorld({
-          cfg: cfg.affinity,
-          dataDir: moduleDataDir,
-          timezone,
-          onMoodImpact: (delta, reason, isFavored) => {
-            this.bus.emit('affinity:moodImpact', { delta, reason, isFavored })
-          },
-          scoreWeight: feelingMod
-            ? async (delta) => {
-                const weight = await feelingMod.affinityWeight(delta)
-                if (Math.abs(weight - lastAffinityWeight) >= 0.02) {
-                  lastAffinityWeight = weight
-                  feelingMod.logLink('feeling→affinity', `此刻情绪让这次${delta > 0 ? '加分' : '扣分'} ×${Math.round(weight * 100) / 100}`)
-                }
-                return weight
+      affinityMod = new AffinityWorld({
+        cfg: cfg.affinity,
+        dataDir: moduleDataDir,
+        timezone,
+        onMoodImpact: (delta, reason, isFavored) => {
+          this.bus.emit('affinity:moodImpact', { delta, reason, isFavored })
+        },
+        scoreWeight: feelingMod
+          ? async (delta) => {
+              const weight = await feelingMod.affinityWeight(delta)
+              if (Math.abs(weight - lastAffinityWeight) >= 0.02) {
+                lastAffinityWeight = weight
+                feelingMod.logLink('feeling→affinity', `此刻情绪让这次${delta > 0 ? '加分' : '扣分'} ×${Math.round(weight * 100) / 100}`)
               }
-            : undefined,
-          onEmotionAdded: (input) => {
-            this.bus.emit('affinity:emotionAdded', input)
-          },
-        }),
+              return weight
+            }
+          : undefined,
+        onEmotionAdded: (input) => {
+          this.bus.emit('affinity:emotionAdded', input)
+        },
       })
+      modules.push({ id: 'affinity', label: '情绪与交情', world: affinityMod })
     }
     if (enabled.life) {
       modules.push({
@@ -378,7 +376,17 @@ export class HumanlikeWorld implements World {
     })
     if (pulseMod) modules.push({ id: 'pulse', label: '心境与精力', world: pulseMod })
     if (feelingMod) modules.push({ id: 'feeling', label: '内在情绪', world: feelingMod })
-    if (enabled.learn) modules.push({ id: 'learn', label: '学过的东西', world: new LearnWorld({ cfg: cfg.learn, dataDir: moduleDataDir, timezone }) })
+    if (enabled.learn) modules.push({
+      id: 'learn',
+      label: '学过的东西',
+      world: new LearnWorld({
+        cfg: cfg.learn,
+        dataDir: moduleDataDir,
+        timezone,
+        // 同包内的真实正本：只读窄接口，learn 不直接依赖 AffinityWorld。
+        personProfile: (id) => affinityMod?.personProfile(id) ?? null,
+      }),
+    })
     if (enabled.clock) modules.push({ id: 'clock', label: '时间感', world: new ClockWorld({ cfg: cfg.clock, timezone, rhythm: this.rhythm }) })
     if (enabled.real) modules.push({ id: 'real', label: '看得见的', world: new RealWorld({ cfg: cfg.real, dataDir, timezone, botDir: options.botDir, consolePort: options.consolePort }) })
     if (enabled.voice) modules.push({
