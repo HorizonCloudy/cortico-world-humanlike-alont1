@@ -141,6 +141,86 @@
         "read"
       ],
       "summary": "预览触发、注入与成本"
+    },
+    {
+      "name": "workshop_export",
+      "description": "把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "files": {
+            "type": "array",
+            "description": "包文件集合：相对包根的路径与原文。与 draft 二选一。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "相对包根的路径，只用 / 分隔。"
+                },
+                "text": {
+                  "type": "string",
+                  "description": "文件原文。"
+                }
+              },
+              "required": [
+                "path",
+                "text"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "draft": {
+            "type": "string",
+            "description": "草稿目录：相对草稿根的名字，或用户明确给定的绝对目录。与 files 二选一；仅在工坊启用时读取。"
+          },
+          "out": {
+            "type": "string",
+            "description": "目标文件路径：相对路径按工坊导出目录（数据目录下的 humanlike-workshop/exports）解析；绝对路径视为用户明确给定。"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "目标文件已存在时是否覆盖。默认 false：已存在就拒绝。"
+          }
+        },
+        "required": [
+          "out"
+        ],
+        "additionalProperties": false
+      },
+      "tags": [
+        "write"
+      ],
+      "summary": "校验后导出为单文件包"
+    },
+    {
+      "name": "workshop_import",
+      "description": "读入一个单文件包，核验格式版本、清单哈希与包内容，再写入草稿目录（不直接写壳的 packs/）。目标草稿已存在时必须显式确认覆盖；包外路径一律拒绝。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "bundle": {
+            "type": "string",
+            "description": "单文件包路径：相对路径按工坊导出目录解析；绝对路径视为用户明确给定。只读这一个文件。"
+          },
+          "name": {
+            "type": "string",
+            "description": "目标草稿名（草稿根下的相对路径）。省略时用包 id。"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "目标草稿已存在时是否覆盖。默认 false：同 id 覆盖必须显式确认。"
+          }
+        },
+        "required": [
+          "bundle"
+        ],
+        "additionalProperties": false
+      },
+      "tags": [
+        "write"
+      ],
+      "summary": "核验后导入到草稿目录"
     }
   ],
   "events": []

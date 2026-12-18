@@ -1,7 +1,7 @@
 /**
- * 四个只读工具的参数声明。
+ * 六个工具的参数声明（四个只读 + 导出 / 导入）。
  *
- * 包输入（files / draft）由 validate 与 preview 共用同一形状，但两条工具 schema
+ * 包输入（files / draft）由 validate、preview 与 export 共用同一形状，但各工具 schema
  * 不能共享同一批嵌套对象引用：`packInputProperties()` 每次调用都新建一份。
  */
 import { TEMPLATE_KINDS } from './templates.ts';
@@ -73,5 +73,44 @@ export const PREVIEW_TOOL_PARAMETERS: Record<string, unknown> = {
     disabled: stringListProperty('被停用的模块 id（重复项只算一次）。'),
     unauthorized: stringListProperty('当前未授权的模块 id（重复项只算一次）。'),
   },
+  additionalProperties: false,
+};
+
+export const EXPORT_TOOL_PARAMETERS: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    ...packInputProperties(),
+    out: {
+      type: 'string',
+      description:
+        '目标文件路径：相对路径按工坊导出目录（数据目录下的 humanlike-workshop/exports）解析；绝对路径视为用户明确给定。',
+    },
+    overwrite: {
+      type: 'boolean',
+      description: '目标文件已存在时是否覆盖。默认 false：已存在就拒绝。',
+    },
+  },
+  required: ['out'],
+  additionalProperties: false,
+};
+
+export const IMPORT_TOOL_PARAMETERS: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    bundle: {
+      type: 'string',
+      description:
+        '单文件包路径：相对路径按工坊导出目录解析；绝对路径视为用户明确给定。只读这一个文件。',
+    },
+    name: {
+      type: 'string',
+      description: '目标草稿名（草稿根下的相对路径）。省略时用包 id。',
+    },
+    overwrite: {
+      type: 'boolean',
+      description: '目标草稿已存在时是否覆盖。默认 false：同 id 覆盖必须显式确认。',
+    },
+  },
+  required: ['bundle'],
   additionalProperties: false,
 };

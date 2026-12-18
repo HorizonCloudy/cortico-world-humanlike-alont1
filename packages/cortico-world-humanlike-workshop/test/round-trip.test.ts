@@ -1,0 +1,208 @@
+/**
+ * 跨包往返（Seam 3）：工坊导出 → 工坊导入草稿 → 壳 PackManager.plan/apply。
+ *
+ * 工坊包在 devDependencies 里以 workspace:* 引用壳，仅测试用；这不是运行时依赖，
+ * 也不会让工坊 import 壳的实现（壳在这里是被测的另一端）。
+ *
+ * 断言：
+ * - 往返字节：源草稿、bundle、壳预览、装好的包四处逐字节一致；
+ * - 清单哈希：装好后从壳的目录再导出，工坊清单摘要不变；
+ * - 两端校验：同一份坏包，工坊导入与壳 plan 给出同一组共享错误码。
+ */
+import assert from 'node:assert/strict';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import {
+  AuthorizationLedger,
+  PackManager,
+  fingerprintFiles,
+  readPackDirectory,
+} from 'cortico-world-humanlike-remake';
+// 约束：PendingStore 目前不在壳的公共入口导出（index.ts 只导出类型 PendingRequest），
+// 这里深引 src/pending.ts 仅测试用。壳包不在本票改动范围；等它补公开入口再换掉。
+import { PendingStore } from 'cortico-world-humanlike-remake/src/pending.ts';
+import type { PackFile } from 'humanlike-playbook-schema';
+import {
+  TOOL_EXPORT,
+  TOOL_IMPORT,
+  WORKSHOP_IMPLEMENTATIONS,
+  buildBundle,
+  templateFiles,
+} from '../src/index.ts';
+import { call, harness, isFailed, textOf } from './helpers/harness.ts';
+import { tempDir, writeDraft } from './helpers/draft.ts';
+import { exportsDir, sortFiles } from './helpers/bundle.ts';
+
+interface ShellHarness {
+  readonly manager: PackManager;
+  readonly dataDir: string;
+  readonly packageDir: string;
+  readonly sourceRoot: string;
+  readonly userRoot: string;
+}
+
+/** 壳的最小装配：真实 PackManager + 真实台账/待确认队列，全部落在临时目录。 */
+function shellHarness(t: TestContext): ShellHarness {
+  const dataDir = tempDir('workshop-shell-data-');
+  const packageDir = tempDir('workshop-shell-pkg-');
+  const sourceRoot = tempDir('workshop-shell-src-');
+  t.after(() => {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(packageDir, { recursive: true, force: true });
+    rmSync(sourceRoot, { recursive: true, force: true });
+  });
+
+  const ledger = new AuthorizationLedger(
+    join(dataDir, 'humanlike-remake', 'settings.json'),
+    () => undefined,
+  );
+  const pending = new PendingStore(join(dataDir, 'humanlike-remake', 'pending.json'), () => undefined);
+  const manager = new PackManager({
+    packageDir,
+    dataDir,
+    ledger,
+    pending,
+    assertWritable: () => undefined,
+    // 两端传入同一张实现表，才谈得上「同一份包同一结果」。
+    implementations: WORKSHOP_IMPLEMENTATIONS,
+  });
+  return { manager, dataDir, packageDir, sourceRoot, userRoot: join(dataDir, 'humanlike-remake', 'packs') };
+}
+
+test('跨包往返：工坊导出 → 导入草稿 → 壳 plan/apply，字节与清单哈希一致', async (t) => {
+  const shop = await harness(t);
+  const shell = shellHarness(t);
+
+  // 1. 工坊导出。
+  writeDraft(shop.draftsRoot, 'source', templateFiles('minimal'));
+  const exported = await call(shop.world, TOOL_EXPORT, { draft: 'source', out: 'pkg.bundle.json' });
+  assert.equal(isFailed(exported), false, textOf(exported));
+  const bundlePath = join(exportsDir(shop.dataDir), 'pkg.bundle.json');
+  const first = JSON.parse(readFileSync(bundlePath, 'utf8')) as { manifest: { digest: string } };
+
+  // 2. 工坊导入草稿（不直接写壳的 packs/）。
+  const imported = await call(shop.world, TOOL_IMPORT, { bundle: 'pkg.bundle.json', name: 'handoff' });
+  assert.equal(isFailed(imported), false, textOf(imported));
+
+  // 3. 壳预览：看到的字节与源草稿一致。
+  const plan = shell.manager.plan(join(shop.draftsRoot, 'handoff'));
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  const expected = sortFiles(templateFiles('minimal'));
+  assert.equal(plan.proposal.incoming.id, 'idiom-local');
+  assert.deepEqual(sortFiles(plan.proposal.incoming.files), expected);
+
+  // 4. 壳应用：装进用户包目录。
+  const applied = shell.manager.apply(plan.proposal, plan.proposal.confirmToken);
+  assert.equal(applied.ok, true, applied.ok ? '' : applied.reason);
+
+  const installed = readPackDirectory(join(shell.userRoot, plan.proposal.incoming.id));
+  assert.deepEqual(sortFiles(installed), expected, '安装后的字节与源草稿一致');
+  assert.equal(fingerprintFiles(installed), plan.proposal.incoming.fingerprint);
+
+  // 5. 清单哈希：从壳装好的目录再导出，摘要必须不变（稳定 JSON）。
+  const reExported = await call(shop.world, TOOL_EXPORT, { files: installed, out: 'again.bundle.json' });
+  assert.equal(isFailed(reExported), false, textOf(reExported));
+  const second = JSON.parse(
+    readFileSync(join(exportsDir(shop.dataDir), 'again.bundle.json'), 'utf8'),
+  ) as { manifest: { digest: string } };
+  assert.equal(second.manifest.digest, first.manifest.digest);
+});
+
+/** 包根元信息：坏包改的是文件内容，bundle 头仍按这份声明。 */
+const PACK = {
+  id: 'idiom-local',
+  version: '0.1.0',
+  schemaVersion: 1,
+  hostApi: 6,
+  modules: ['modules/lookup/module.yaml'],
+};
+
+interface BadCase {
+  readonly label: string;
+  readonly files: PackFile[];
+}
+
+/** 多类坏包：每一类都应当同时被工坊导入与壳 plan 拒绝，且共享错误码相同。 */
+function badCases(): BadCase[] {
+  const minimal = templateFiles('minimal');
+  const edit = (path: string, change: (text: string) => string): PackFile[] =>
+    minimal.map((file) => (file.path === path ? { ...file, text: change(file.text) } : file));
+  return [
+    {
+      label: 'schema-version',
+      files: edit('playbook.yaml', (text) => text.replace('schemaVersion: 1', 'schemaVersion: 9')),
+    },
+    {
+      label: 'host-api',
+      files: edit('playbook.yaml', (text) => text.replace('hostApi: 6', 'hostApi: 7')),
+    },
+    {
+      label: 'path-escape',
+      files: edit('playbook.yaml', (text) =>
+        text.replace('modules: [modules/lookup/module.yaml]', 'modules: [../escape.yaml]'),
+      ),
+    },
+    {
+      label: 'executable',
+      files: [...minimal, { path: 'run.sh', text: 'rm -rf /\n' }],
+    },
+    {
+      label: 'dup-module-id',
+      files: [
+        ...edit('playbook.yaml', (text) =>
+          text.replace(
+            'modules: [modules/lookup/module.yaml]',
+            'modules: [modules/lookup/module.yaml, modules/lookup/extra.yaml]',
+          ),
+        ),
+        {
+          path: 'modules/lookup/extra.yaml',
+          text: 'id: lookup\nwhen: [always]\ninject: [turn_event]\nprompt: modules/lookup/prompt.md\ntools: []\n',
+        },
+      ],
+    },
+  ];
+}
+
+/** 失败文本里的共享错误码（去掉工坊自己的外层 E_BUNDLE_PACK）。 */
+function sharedCodes(text: string): string[] {
+  return [...text.matchAll(/\[(E_[A-Z_]+)\]/g)]
+    .map((match) => match[1] ?? '')
+    .filter((code) => code !== 'E_BUNDLE_PACK')
+    .sort();
+}
+
+test('多类坏包：工坊导入与壳 plan 给出同一组共享错误码', async (t) => {
+  const shop = await harness(t);
+  const shell = shellHarness(t);
+  const outside = tempDir('workshop-bad-bundles-');
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+
+  for (const badCase of badCases()) {
+    const bundle = buildBundle(badCase.files, PACK);
+    const bundlePath = join(outside, `${badCase.label}.bundle.json`);
+    writeFileSync(bundlePath, JSON.stringify(bundle), 'utf8');
+
+    // 工坊端：导入时由共享校验器拒绝，错误码嵌在 E_BUNDLE_PACK 之后。
+    const workshopOutcome = await call(shop.world, TOOL_IMPORT, {
+      bundle: bundlePath,
+      name: `bad-${badCase.label}`,
+    });
+    assert.ok(isFailed(workshopOutcome), badCase.label);
+    const workshopText = textOf(workshopOutcome);
+    assert.match(workshopText, /\[E_BUNDLE_PACK\]/, badCase.label);
+
+    // 壳端：同一组文件写进目录，plan 必须报 invalid-pack 并附同一组共享错误码。
+    const plan = shell.manager.plan(
+      writeDraft(shell.sourceRoot, `bad-${badCase.label}`, badCase.files),
+    );
+    assert.equal(plan.ok, false, badCase.label);
+    if (plan.ok) continue;
+    assert.equal(plan.code, 'invalid-pack', badCase.label);
+    const shellCodes = (plan.issues ?? []).map((issue) => issue.code).sort();
+    assert.deepEqual(sharedCodes(workshopText), shellCodes, badCase.label);
+  }
+});

@@ -14,6 +14,8 @@ import type { PackFile } from 'humanlike-playbook-schema';
 import {
   HUMANLIKE_WORKSHOP,
   TEMPLATE_KINDS,
+  TOOL_EXPORT,
+  TOOL_IMPORT,
   TOOL_PREVIEW,
   TOOL_SCHEMA,
   TOOL_TEMPLATE,
@@ -62,22 +64,26 @@ function sharedFixture(): PackFile[] {
   ];
 }
 
-test('定义与 describe.json 一致：四个只读工具，不含 export / import', () => {
+test('定义与 describe.json 一致：四个只读工具 + 导出 / 导入', () => {
   const raw = readFileSync(join(PACKAGE_DIR, 'describe.json'), 'utf8');
   const onDisk = JSON.parse(raw) as { tools: unknown; events: unknown };
   assert.deepEqual(onDisk.tools, JSON.parse(JSON.stringify(HUMANLIKE_WORKSHOP.describe?.tools)));
   assert.deepEqual(onDisk.events, JSON.parse(JSON.stringify(HUMANLIKE_WORKSHOP.describe?.events)));
 
   const names = (HUMANLIKE_WORKSHOP.describe?.tools ?? []).map((item) => item.name);
-  assert.deepEqual(names, [TOOL_SCHEMA, TOOL_TEMPLATE, TOOL_VALIDATE, TOOL_PREVIEW]);
-  for (const absent of ['workshop_export', 'workshop_import']) {
-    assert.doesNotMatch(raw, new RegExp(absent), `${absent} 还没实现，不应出现在 describe`);
-  }
+  assert.deepEqual(names, [
+    TOOL_SCHEMA,
+    TOOL_TEMPLATE,
+    TOOL_VALIDATE,
+    TOOL_PREVIEW,
+    TOOL_EXPORT,
+    TOOL_IMPORT,
+  ]);
   assert.equal(HUMANLIKE_WORKSHOP.id, 'humanlike-workshop');
   assert.equal(HUMANLIKE_WORKSHOP.label, '人味工坊');
 });
 
-test('四个工具都能在假宿主上跑', async (t) => {
+test('六个工具都能在假宿主上跑', async (t) => {
   const h = await harness(t);
 
   const schema = textOf(await call(h.world, TOOL_SCHEMA));
@@ -102,21 +108,38 @@ test('四个工具都能在假宿主上跑', async (t) => {
   // 不能只断言「有静态前缀」这种恒真文案：要看到真正挂载的模块与非零正文。
   assert.match(previewText, /- lookup（通道：turn_event/);
   assert.match(previewText, /turn_event（当轮事件附注）：1 条，[1-9]\d* 字符/);
+
+  const out = join(h.dataDir, 'smoke.bundle.json');
+  const exported = await call(h.world, TOOL_EXPORT, { files: minimalPackFiles(), out });
+  assert.equal(isFailed(exported), false, textOf(exported));
+  const imported = await call(h.world, TOOL_IMPORT, { bundle: out, name: 'smoke' });
+  assert.equal(isFailed(imported), false, textOf(imported));
 });
 
-test('四个工具统一返回 ToolOutcome 对象', async (t) => {
+test('六个工具统一返回 ToolOutcome 对象', async (t) => {
   const h = await harness(t);
+  const out = join(h.dataDir, 'outcome.bundle.json');
+  await call(h.world, TOOL_EXPORT, { files: minimalPackFiles(), out });
   const cases: Array<[string, Record<string, unknown>]> = [
     [TOOL_SCHEMA, {}],
     [TOOL_TEMPLATE, { kind: 'family' }],
     [TOOL_VALIDATE, { files: minimalPackFiles() }],
     [TOOL_PREVIEW, { files: minimalPackFiles(), triggers: ['direct_request'] }],
+    [TOOL_EXPORT, { files: minimalPackFiles(), out: join(h.dataDir, 'outcome-2.bundle.json') }],
+    [TOOL_IMPORT, { bundle: out, name: 'outcome' }],
   ];
   for (const [name, args] of cases) {
     const outcome = await call(h.world, name, args);
     assert.equal(typeof outcome, 'object', `${name} 应返回 ToolOutcome`);
     assert.equal(typeof (outcome as ToolOutcome).text, 'string', `${name} 应有 text`);
+    // 不能只看「有 text」：这六个调用在这个夹具里都该成功。
+    assert.equal(isFailed(outcome), false, `${name}: ${textOf(outcome)}`);
   }
+  assert.match(
+    textOf(await call(h.world, TOOL_EXPORT, { files: minimalPackFiles(), out: join(h.dataDir, 'outcome-3.bundle.json') })),
+    /导出完成/,
+  );
+  assert.match(textOf(await call(h.world, TOOL_IMPORT, { bundle: out, name: 'outcome-2' })), /导入完成/);
 
   const badTemplate = await call(h.world, TOOL_TEMPLATE, { kind: 'nope' });
   assert.ok(isFailed(badTemplate));
@@ -341,6 +364,7 @@ test('signal 已中止时不读草稿', async (t) => {
     callContext({ signal: controller.signal }),
   );
   assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /\[E_DRAFT_CANCELLED\]/);
   assert.match(textOf(outcome), /已取消/);
   assert.doesNotMatch(textOf(outcome), /不存在/);
 });

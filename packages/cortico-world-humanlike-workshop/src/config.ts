@@ -79,6 +79,34 @@ export function resolveDraftsRoot(dataDir: string, draftsRoot: string): DraftsRo
   return { ok: true, path: target };
 }
 
+/**
+ * 导出 / 导入共用的路径值对象：数据目录、草稿根，以及草稿根是不是用户明确给定的绝对路径。
+ * 来源判定只在这里做一次，调用方不再各自 `isAbsolute(cfg.draftsRoot)`。
+ */
+export interface WorkshopPaths {
+  readonly dataDir: string;
+  readonly draftsRoot: string;
+  readonly draftsRootIsUserAbsolute: boolean;
+}
+
+export type WorkshopPathsResult =
+  | { readonly ok: true; readonly paths: WorkshopPaths }
+  | ({ readonly ok: false } & DraftFailure);
+
+/** 解析草稿根并带上来源判定；失败沿用 resolveDraftsRoot 的 E_DRAFT_* 码。 */
+export function resolveWorkshopPaths(dataDir: string, draftsRoot: string): WorkshopPathsResult {
+  const root = resolveDraftsRoot(dataDir, draftsRoot);
+  if (!root.ok) return root;
+  return {
+    ok: true,
+    paths: {
+      dataDir: resolve(dataDir),
+      draftsRoot: root.path,
+      draftsRootIsUserAbsolute: isAbsolute(draftsRoot.trim()),
+    },
+  };
+}
+
 export const HUMANLIKE_WORKSHOP_CONFIG_GROUP: ConfigGroup = {
   id: 'world:humanlike-workshop',
   owner: 'world:humanlike-workshop',

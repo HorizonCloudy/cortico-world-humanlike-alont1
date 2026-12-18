@@ -6,6 +6,7 @@ import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, isAbsolute, join, resolve } from 'node:path';
 import { ALLOWED_FILE_EXTENSIONS, MAX_FILE_BYTES } from 'humanlike-playbook-schema';
 import type { PackFile } from 'humanlike-playbook-schema';
+import { CANCELLED_MESSAGE } from './errors.ts';
 import {
   DRAFT_ERROR_CODES,
   draftFailure,
@@ -36,10 +37,8 @@ class DraftReadError extends Error {
   }
 }
 
-const CANCEL_MESSAGE = '已取消：宿主放弃了本次调用';
-
 const cancelledError = (): DraftReadError =>
-  new DraftReadError(DRAFT_ERROR_CODES.CANCELLED, CANCEL_MESSAGE);
+  new DraftReadError(DRAFT_ERROR_CODES.CANCELLED, CANCELLED_MESSAGE);
 
 /**
  * 递归读草稿目录。每一项都先取真实路径，确认真实路径仍在边界之内再读；
@@ -105,7 +104,7 @@ function readDraftFiles(boundaryReal: string, signal?: AbortSignal): PackFile[] 
  */
 export function readDraft(draftsRoot: string, draft: string, signal?: AbortSignal): DraftRead {
   if (signal?.aborted) {
-    return { ok: false, ...draftFailure(DRAFT_ERROR_CODES.CANCELLED, CANCEL_MESSAGE) };
+    return { ok: false, ...draftFailure(DRAFT_ERROR_CODES.CANCELLED, CANCELLED_MESSAGE) };
   }
 
   const name = draft.trim();

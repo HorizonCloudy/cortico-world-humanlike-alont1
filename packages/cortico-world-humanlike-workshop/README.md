@@ -1,10 +1,11 @@
 # cortico-world-humanlike-workshop
 
-人味工坊：独立的 Cortico World，给包作者提供 schema 说明、包骨架、静态校验与一轮预览。
-它与壳（`cortico-world-humanlike-remake`）引用同一份 `humanlike-playbook-schema`、同一个
-`validatePack` 入口与同一个 `planTurn` 规划器；跳过原因文案、路径归一化与字节口径也从共享包取。
-在两边使用同一张实现表时，同一份包得到同一结果。
-两包之间零 import：工坊不引用壳的任何实现。
+人味工坊：独立的 Cortico World，给包作者提供 schema 说明、包骨架、静态校验、一轮预览与
+单文件导出 / 导入。它与壳（`cortico-world-humanlike-remake`）引用同一份
+`humanlike-playbook-schema`、同一个 `validatePack` 入口与同一个 `planTurn` 规划器；
+跳过原因文案、路径归一化与字节口径也从共享包取。在两边使用同一张实现表时，同一份包得到同一结果。
+两包之间零运行时 import：工坊不引用壳的任何实现（壳只在工坊的测试里作 devDependency，
+用于验证「工坊导出 → 壳导入」的往返）。
 
 - World id：`humanlike-workshop`
 - World API：6（`cortico.api`）
@@ -18,8 +19,42 @@
 | `workshop_template` | `kind=minimal` 给最小可校验包，`kind=family` 给家族模块骨架；返回路径与内容。 |
 | `workshop_validate` | 对 `files`（路径 + 文本）或 `draft`（草稿目录）跑共享校验器，返回「通过」或逐条 code、文件、字段与原因。 |
 | `workshop_preview` | 对 `files` 或 `draft` 加一轮事件事实（`triggers`，可选 `disabled` / `unauthorized`）跑共享 `planTurn`：`static_prefix` 按开包事实单独规划，`turn_event` / `tool_receipt` 按本轮事实；返回挂载模块、各通道会注入的文本、成本估计、冲突与跳过原因。 |
+| `workshop_export` | 对 `files` 或 `draft` 重跑共享校验器，通过后打成一个单文件 bundle；`out` 是目标路径，已存在时必须 `overwrite: true`。 |
+| `workshop_import` | 读一个 bundle，核格式版本、清单哈希与包内容，再写进草稿目录；`name` 省略时用包 id，目标已存在时必须 `overwrite: true`。 |
 
-`export` / `import`（#24）不在本版本，也不写进 `describe`。
+## 单文件包与跨包往返
+
+`workshop_export` 写出的是一个 JSON bundle（无外部依赖，不需要 tar / 压缩）：
+
+- `format: "humanlike-workshop-bundle"` 与 `formatVersion`：导入时先核这两个；版本不兼容会同时给出
+  当前支持版本和下一步。
+- `createdWith`：导出方的工坊名与共享 schema / World API 版本，只是诊断信息，**不进摘要**；
+  工坊升级后同一份包的摘要不变。
+- `pack`：包 id、版本与清单声明的 `schemaVersion` / `hostApi`；导入时与包根清单逐项核对。
+- `files`：相对包根的路径与原文，必须按路径码点严格排序且不得重复，否则 `E_BUNDLE_SHAPE`。
+- `manifest.digest`：对 `format`、`formatVersion`、`pack`、`files` 四段按固定形状序列化后的 sha256。
+  不是对任意对象做「稳定 JSON」：字段顺序写死、字符串走 JSON 转义，所以键序重排不影响摘要，
+  也不会被整数样式的键、`__proto__`、`undefined`、`Date`、`BigInt` 改掉结果。
+
+导入顺序：路径守卫 → 读文件（上限见下）→ 格式 / 版本 / 形状 / 格式不变量 → 清单哈希 →
+共享 `validatePack` → 包身份一致（id、version、schemaVersion、hostApi）→ 未被清单引用的文件检查 →
+覆盖确认 → staging 副本复核 → 换入草稿目录。任何一步失败都不会留下半套草稿；同 id 覆盖必须显式
+`overwrite: true`。
+
+- 换入前会再次复核目标与 staging 仍落在草稿根内，不只依赖建目录时的一次检查。
+- 覆盖导入的旧草稿备份如果清理失败，成功文本会给出备份路径，不假装已清理。
+- 包里的文件必须被根清单或模块引用：混进草稿或 bundle 的运行时数据（`settings.json`、
+  `pending.json` 等）会被 `E_BUNDLE_PACK` 拒绝，不会被打进包或写进草稿。
+
+字节上限：`MAX_BUNDLE_BYTES` 是 256 MiB。共享校验器允许的包正文最多 128 MiB
+（256 个文件 × 512 KiB），JSON 转义还会膨胀（换行 2 倍、控制字符最多 6 倍）；极端病态内容仍可能
+超过上限，此时**导出与导入**都会以 `E_BUNDLE_LIMIT` 拒绝。导出先写同目录临时文件再 rename，
+读者不会读到半份文件；`overwrite: false` 时提交前会再核一次目标是否存在。
+
+往返闭环在工坊测试里真实调用壳的 `PackManager.plan` / `apply`：工坊导出 → 工坊导入草稿 →
+壳预览并安装。源草稿、bundle、壳预览与装好的包四处逐字节一致；装好后从壳的目录再导出，
+清单摘要不变；同一份坏包在工坊导入与壳 plan 两端得到同一组共享错误码。
+壳只在工坊的 devDependencies 里（`workspace:*`，仅测试用），不是运行时依赖。
 
 ## 预览与成本口径
 
@@ -41,13 +76,32 @@
   当轮上下文，按开包事实规划。预览给出目录与 `list` 回执的字符数 / 字节数 / 近似 token；
   冷启动没有可估算的固定正文，只说明、不编数字。
 
-## 草稿目录
+## 草稿目录与导出目录
 
-- 缺省：`<dataDir>/humanlike-workshop/drafts`。
+- 草稿根缺省：`<dataDir>/humanlike-workshop/drafts`。
+- 导出目录：`<dataDir>/humanlike-workshop/exports`；`workshop_export` 的 `out` 与
+  `workshop_import` 的 `bundle` 给相对路径时按它解析。
 - 配置项 `worlds.humanlike-workshop.draftsRoot`：留空用缺省；相对路径按数据目录解析，且解析后必须仍在数据目录内；
   绝对路径视为用户明确给定的目录，原样使用。
-- 只有工坊启用（`worlds.humanlike-workshop.enabled=true`）时才读草稿目录；未启用时 `workshop_validate`
-  与 `workshop_preview` 仍可处理直接传入的 `files`，但不碰磁盘。
+- 只有工坊启用（`worlds.humanlike-workshop.enabled=true`）时才读草稿目录、才写工坊数据目录；
+  未启用时 `workshop_validate` 与 `workshop_preview` 仍可处理直接传入的 `files`，
+  `workshop_export` 仍可写用户明确给定的绝对路径，但不碰数据目录。
+- 绝对路径是用户明确给定的位置：导出以其父目录为边界，导入 bundle 以父目录为边界；
+  目标经符号链接跑到边界之外一律拒绝。UNC 与设备路径在解析前拒绝。
+
+## 错误码分工
+
+调用方按码分支，不按原因文案分支：
+
+- `E_DRAFT_*`：草稿目录读取（`workshop_validate` / `workshop_preview` 的 `draft` 输入）：
+  `E_DRAFT_ROOT`、`E_DRAFT_PATH`、`E_DRAFT_NOT_FOUND`、`E_DRAFT_NOT_DIRECTORY`、
+  `E_DRAFT_LIMIT`、`E_DRAFT_READ`、`E_DRAFT_CANCELLED`。
+- `E_BUNDLE_*`：导出 / 导入（`workshop_export` / `workshop_import`）：
+  `E_BUNDLE_JSON`、`E_BUNDLE_SHAPE`、`E_BUNDLE_FORMAT`、`E_BUNDLE_VERSION`、`E_BUNDLE_HASH`、
+  `E_BUNDLE_PACK`（唯一带共享校验器逐条 `issues` 的码）、`E_BUNDLE_PATH`、`E_BUNDLE_NOT_FOUND`、
+  `E_BUNDLE_LIMIT`、`E_BUNDLE_TARGET`、`E_BUNDLE_WRITE`、`E_BUNDLE_CANCELLED`。
+- 共享校验器的 `E_*`（`E_PATH_ESCAPE`、`E_FILE_TYPE`、`E_VERSION_SCHEMA` 等）只在
+  `E_BUNDLE_PACK` 之后逐条列出，不另外包一层。
 
 ## 安全边界
 
@@ -57,8 +111,11 @@
 - 相对草稿根的名字走两段路径守卫：先词法前缀（拒 `..`），再 realpath 前缀（拒符号链接越界）。
 - 用户明确给定的绝对目录以自身为根，内部每个条目仍逐个走 realpath 前缀守卫；
   UNC 与设备路径（`\\server\share`、`\\?\`、`\\.\`）在解析前拒绝，避免触发网络访问。
-- 路径守卫失败返回稳定错误码（`E_DRAFT_ROOT`、`E_DRAFT_PATH`、`E_DRAFT_NOT_FOUND` 等）与原因。
-- 本 World 不调模型、不出网、不写文件。
+- 路径守卫失败返回稳定错误码（`E_DRAFT_ROOT`、`E_DRAFT_PATH`、`E_DRAFT_NOT_FOUND`、
+  `E_BUNDLE_PATH`、`E_BUNDLE_NOT_FOUND` 等）与原因。
+- 导出 / 导入只收发数据文件：导出前重校验并算哈希，导入后重新校验落盘副本；
+  不写设置、台账、待确认队列等运行时数据，也不写密钥。
+- 本 World 不调模型、不出网；只在导出目标、bundle 与草稿目录读写数据文件。
 
 ## 开发
 

@@ -1,0 +1,651 @@
+/**
+ * 导出 / 导入（#24）：
+ * - 往返字节与清单哈希一致；
+ * - 哈希不符、格式版本不兼容、包外引用、坏 YAML 都被拒绝；
+ * - 同 id 覆盖草稿必须显式确认；
+ * - 导出不写运行时数据，导入只写草稿目录；
+ * - 路径守卫（../、绝对路径、符号链接越界、UNC）不放松。
+ * 全部用临时目录与合成包，不调模型、不出网、不执行包内代码。
+ */
+import assert from 'node:assert/strict';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import type { PackFile } from 'humanlike-playbook-schema';
+import {
+  BUNDLE_FORMAT,
+  BUNDLE_FORMAT_VERSION,
+  TOOL_EXPORT,
+  TOOL_IMPORT,
+  buildBundle,
+  readDraft,
+  templateFiles,
+} from '../src/index.ts';
+import { call, callContext, harness, isFailed, textOf } from './helpers/harness.ts';
+import { tempDir, writeDraft } from './helpers/draft.ts';
+import {
+  exportsDir,
+  readBundleFile,
+  sortFiles,
+  walkTree,
+  writeBundleFile,
+  type JsonBundle,
+} from './helpers/bundle.ts';
+
+/* ── 夹具 ───────────────────────────────────────────────────────── */
+
+const firstPack = (): PackFile[] => templateFiles('minimal');
+
+/** 一份能通过校验的包根元信息，配 buildBundle 构造坏包用。 */
+const samplePlaybook = {
+  id: 'idiom-local',
+  version: '0.1.0',
+  schemaVersion: 1,
+  hostApi: 6,
+  modules: ['modules/lookup/module.yaml'],
+};
+
+const outsideDir = (t: TestContext, prefix = 'humanlike-workshop-bundle-'): string => {
+  const dir = tempDir(prefix);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+
+/* ── 往返 ───────────────────────────────────────────────────────── */
+
+test('导出 → 导入：文件逐字节一致，再导出清单哈希不变', async (t) => {
+  const h = await harness(t);
+  writeDraft(h.draftsRoot, 'demo', firstPack());
+
+  const exported = await call(h.world, TOOL_EXPORT, { draft: 'demo', out: 'demo.bundle.json' });
+  assert.equal(isFailed(exported), false, textOf(exported));
+  assert.match(textOf(exported), /清单 sha256：[0-9a-f]{64}/);
+
+  const bundlePath = join(exportsDir(h.dataDir), 'demo.bundle.json');
+  const first = readBundleFile(bundlePath);
+  assert.equal(first.format, BUNDLE_FORMAT);
+  assert.equal(first.formatVersion, BUNDLE_FORMAT_VERSION);
+  assert.equal(first.manifest.algorithm, 'sha256');
+  assert.deepEqual(
+    first.files.map((file) => file.path),
+    sortFiles(firstPack()).map((file) => file.path),
+    'bundle 内的文件按路径排序',
+  );
+
+  const imported = await call(h.world, TOOL_IMPORT, { bundle: 'demo.bundle.json', name: 'restored' });
+  assert.equal(isFailed(imported), false, textOf(imported));
+  assert.match(textOf(imported), /导入完成：包 idiom-local@0\.1\.0/);
+  assert.match(textOf(imported), /清单 sha256：[0-9a-f]{64}/);
+
+  const restored = readDraft(h.draftsRoot, 'restored');
+  assert.equal(restored.ok, true);
+  if (!restored.ok) return;
+  // 逐字节：路径与原文都相等，不是只比字段数。
+  assert.deepEqual(sortFiles(restored.files), sortFiles(firstPack()));
+
+  const again = await call(h.world, TOOL_EXPORT, { draft: 'restored', out: 'again.bundle.json' });
+  assert.equal(isFailed(again), false, textOf(again));
+  const againPath = join(exportsDir(h.dataDir), 'again.bundle.json');
+  const second = readBundleFile(againPath);
+  assert.equal(second.manifest.digest, first.manifest.digest, '同一内容的稳定 JSON 摘要必须相同');
+  assert.equal(
+    readFileSync(againPath, 'utf8'),
+    readFileSync(bundlePath, 'utf8'),
+    '同一内容再导出必须逐字节一致',
+  );
+});
+
+test('文件集合 + 绝对目标路径也能导出（不需要草稿与启用）', async (t) => {
+  const h = await harness(t, { enabled: false });
+  const outside = outsideDir(t);
+  const out = join(outside, 'inline.bundle.json');
+
+  const exported = await call(h.world, TOOL_EXPORT, { files: firstPack(), out });
+  assert.equal(isFailed(exported), false, textOf(exported));
+  assert.equal(existsSync(out), true);
+  assert.equal(readBundleFile(out).pack['id'], 'idiom-local');
+
+  // 没有草稿根，也不该写任何数据目录内容（文件与目录都不留）。
+  assert.deepEqual(walkTree(h.dataDir), { files: [], dirs: [] });
+});
+
+/* ── 拒绝：哈希、版本、形状 ──────────────────────────────────────── */
+
+test('清单哈希不符：拒绝导入，不写草稿也不留 staging', async (t) => {
+  const h = await harness(t);
+  writeDraft(h.draftsRoot, 'demo', firstPack());
+  await call(h.world, TOOL_EXPORT, { draft: 'demo', out: 'demo.bundle.json' });
+
+  const bundlePath = join(exportsDir(h.dataDir), 'demo.bundle.json');
+  const bundle = readBundleFile(bundlePath);
+  bundle.files[0].text += '\n偷偷改一行\n';
+  writeBundleFile(bundlePath, bundle);
+
+  const outcome = await call(h.world, TOOL_IMPORT, { bundle: 'demo.bundle.json', name: 'tampered' });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /\[E_BUNDLE_HASH\]/);
+  assert.match(textOf(outcome), /清单哈希不符/);
+  assert.equal(existsSync(join(h.draftsRoot, 'tampered')), false);
+  assert.equal(
+    readdirSync(h.draftsRoot).some((name) => name.startsWith('.import-')),
+    false,
+    '失败后不留 staging',
+  );
+});
+
+test('格式版本不兼容：先报版本，不动包内容', async (t) => {
+  const h = await harness(t);
+  writeDraft(h.draftsRoot, 'demo', firstPack());
+  await call(h.world, TOOL_EXPORT, { draft: 'demo', out: 'demo.bundle.json' });
+  const bundlePath = join(exportsDir(h.dataDir), 'demo.bundle.json');
+
+  const newer = readBundleFile(bundlePath);
+  newer.formatVersion = BUNDLE_FORMAT_VERSION + 1;
+  writeBundleFile(bundlePath, newer);
+  const newerOutcome = await call(h.world, TOOL_IMPORT, { bundle: 'demo.bundle.json', name: 'x' });
+  assert.ok(isFailed(newerOutcome));
+  assert.match(textOf(newerOutcome), /\[E_BUNDLE_VERSION\]/);
+  assert.match(textOf(newerOutcome), new RegExp(`只支持 ${BUNDLE_FORMAT_VERSION}`));
+
+  const otherFormat = readBundleFile(bundlePath);
+  otherFormat.format = 'something-else';
+  otherFormat.formatVersion = BUNDLE_FORMAT_VERSION;
+  writeBundleFile(bundlePath, otherFormat);
+  const formatOutcome = await call(h.world, TOOL_IMPORT, { bundle: 'demo.bundle.json', name: 'x' });
+  assert.ok(isFailed(formatOutcome));
+  assert.match(textOf(formatOutcome), /\[E_BUNDLE_FORMAT\]/);
+
+  assert.equal(existsSync(join(h.draftsRoot, 'x')), false);
+});
+
+test('形状不对：未知顶层字段、坏 manifest 都拒绝', async (t) => {
+  const h = await harness(t);
+  writeDraft(h.draftsRoot, 'demo', firstPack());
+  await call(h.world, TOOL_EXPORT, { draft: 'demo', out: 'demo.bundle.json' });
+  const bundlePath = join(exportsDir(h.dataDir), 'demo.bundle.json');
+
+  const extra = readBundleFile(bundlePath) as JsonBundle & { surprise?: string };
+  extra.surprise = 'x';
+  writeBundleFile(bundlePath, extra);
+  const extraOutcome = await call(h.world, TOOL_IMPORT, { bundle: 'demo.bundle.json', name: 'x' });
+  assert.ok(isFailed(extraOutcome));
+  assert.match(textOf(extraOutcome), /\[E_BUNDLE_SHAPE\]/);
+  assert.match(textOf(extraOutcome), /未知字段：surprise/);
+
+  // 先造一份干净 bundle，再只改 digest：否则上一步的 surprise 字段会让断言因错误原因通过。
+  writeBundleFile(bundlePath, buildBundle(firstPack(), samplePlaybook));
+  const badManifest = readBundleFile(bundlePath);
+  badManifest.manifest.digest = 'not-a-digest';
+  writeBundleFile(bundlePath, badManifest);
+  const manifestOutcome = await call(h.world, TOOL_IMPORT, { bundle: 'demo.bundle.json', name: 'x' });
+  assert.ok(isFailed(manifestOutcome));
+  assert.match(textOf(manifestOutcome), /\[E_BUNDLE_SHAPE\]/);
+  assert.match(textOf(manifestOutcome), /manifest\.digest/);
+});
+
+/* ── 拒绝：包内容 ───────────────────────────────────────────────── */
+
+test('包外引用：共享校验器报 E_PATH_ESCAPE，导入不落盘', async (t) => {
+  const h = await harness(t);
+  const outside = outsideDir(t);
+  const bundle = buildBundle([{ path: '../escape.yaml', text: 'x: 1\n' }], samplePlaybook);
+  const path = join(outside, 'escape.bundle.json');
+  writeBundleFile(path, bundle);
+
+  const outcome = await call(h.world, TOOL_IMPORT, { bundle: path, name: 'bad' });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /\[E_BUNDLE_PACK\]/);
+  assert.match(textOf(outcome), /E_PATH_ESCAPE/);
+  assert.equal(existsSync(join(h.draftsRoot, 'bad')), false);
+});
+
+test('坏 YAML：导入拒绝；导出也不写目标文件', async (t) => {
+  const h = await harness(t);
+  const outside = outsideDir(t);
+  const bundle = buildBundle([{ path: 'playbook.yaml', text: 'id: [unclosed\n' }], samplePlaybook);
+  const path = join(outside, 'broken.bundle.json');
+  writeBundleFile(path, bundle);
+
+  const imported = await call(h.world, TOOL_IMPORT, { bundle: path, name: 'bad' });
+  assert.ok(isFailed(imported));
+  assert.match(textOf(imported), /\[E_BUNDLE_PACK\]/);
+  assert.match(textOf(imported), /E_YAML_PARSE/);
+
+  const out = join(outside, 'never-written.json');
+  const exported = await call(h.world, TOOL_EXPORT, {
+    files: [{ path: 'playbook.yaml', text: 'id: [unclosed\n' }],
+    out,
+  });
+  assert.ok(isFailed(exported));
+  assert.match(textOf(exported), /\[E_BUNDLE_PACK\]/);
+  assert.match(textOf(exported), /E_YAML_PARSE/);
+  assert.equal(existsSync(out), false, '校验失败时不能留下半份导出文件');
+});
+
+test('身份不一致：bundle 声明的包 id/版本与包根清单不符就拒绝', async (t) => {
+  const h = await harness(t);
+  const outside = outsideDir(t);
+  const bundle = buildBundle(firstPack(), { ...samplePlaybook, id: 'other-pack' });
+  const path = join(outside, 'mismatch.bundle.json');
+  writeBundleFile(path, bundle);
+
+  const outcome = await call(h.world, TOOL_IMPORT, { bundle: path, name: 'bad' });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /\[E_BUNDLE_SHAPE\]/);
+  assert.match(textOf(outcome), /包身份不一致/);
+});
+
+/* ── 覆盖确认 ──────────────────────────────────────────────────── */
+
+test('同 id 覆盖草稿必须显式确认，确认后内容真的换新', async (t) => {
+  const h = await harness(t);
+  writeDraft(h.draftsRoot, 'demo', firstPack());
+  await call(h.world, TOOL_EXPORT, { draft: 'demo', out: 'v1.bundle.json' });
+
+  const first = await call(h.world, TOOL_IMPORT, { bundle: 'v1.bundle.json', name: 'copy' });
+  assert.equal(isFailed(first), false, textOf(first));
+
+  const refused = await call(h.world, TOOL_IMPORT, { bundle: 'v1.bundle.json', name: 'copy' });
+  assert.ok(isFailed(refused));
+  assert.match(textOf(refused), /\[E_BUNDLE_TARGET\]/);
+  assert.match(textOf(refused), /idiom-local@0\.1\.0/);
+  assert.match(textOf(refused), /overwrite: true/);
+
+  // 改一份内容再导出：覆盖后必须是新字节。
+  const changed = firstPack().map((file) =>
+    file.path === 'modules/lookup/prompt.md' ? { ...file, text: '改过的提示词。\n' } : file,
+  );
+  const changedBundle = buildBundle(changed, samplePlaybook);
+  writeBundleFile(join(exportsDir(h.dataDir), 'v2.bundle.json'), changedBundle);
+
+  const overwritten = await call(h.world, TOOL_IMPORT, {
+    bundle: 'v2.bundle.json',
+    name: 'copy',
+    overwrite: true,
+  });
+  assert.equal(isFailed(overwritten), false, textOf(overwritten));
+  assert.match(textOf(overwritten), /已覆盖同路径草稿/);
+  assert.equal(
+    readFileSync(join(h.draftsRoot, 'copy', 'modules', 'lookup', 'prompt.md'), 'utf8'),
+    '改过的提示词。\n',
+  );
+});
+
+test('嵌套草稿名：父目录在草稿根内建好', async (t) => {
+  const h = await harness(t);
+  const outside = outsideDir(t);
+  const out = join(outside, 'pkg.bundle.json');
+  await call(h.world, TOOL_EXPORT, { files: firstPack(), out });
+
+  const imported = await call(h.world, TOOL_IMPORT, { bundle: out, name: 'nested/deep' });
+  assert.equal(isFailed(imported), false, textOf(imported));
+  const restored = readDraft(h.draftsRoot, 'nested/deep');
+  assert.equal(restored.ok, true);
+  if (!restored.ok) return;
+  assert.deepEqual(sortFiles(restored.files), sortFiles(firstPack()));
+});
+
+test('导出目标已存在：默认拒绝，overwrite=true 才覆盖', async (t) => {
+  const h = await harness(t);
+  const first = await call(h.world, TOOL_EXPORT, { files: firstPack(), out: 'same.bundle.json' });
+  assert.equal(isFailed(first), false, textOf(first));
+
+  const refused = await call(h.world, TOOL_EXPORT, { files: firstPack(), out: 'same.bundle.json' });
+  assert.ok(isFailed(refused));
+  assert.match(textOf(refused), /\[E_BUNDLE_TARGET\]/);
+  assert.match(textOf(refused), /overwrite: true/);
+
+  const allowed = await call(h.world, TOOL_EXPORT, {
+    files: firstPack(),
+    out: 'same.bundle.json',
+    overwrite: true,
+  });
+  assert.equal(isFailed(allowed), false, textOf(allowed));
+});
+
+/* ── 写入范围 ──────────────────────────────────────────────────── */
+
+test('导出只写目标文件：不写运行时数据与密钥', async (t) => {
+  const h = await harness(t);
+  const exported = await call(h.world, TOOL_EXPORT, { files: firstPack(), out: 'inline.bundle.json' });
+  assert.equal(isFailed(exported), false, textOf(exported));
+
+  assert.deepEqual(walkTree(h.dataDir), {
+    files: ['humanlike-workshop/exports/inline.bundle.json'],
+    dirs: ['humanlike-workshop', 'humanlike-workshop/exports'],
+  });
+  const text = readFileSync(join(exportsDir(h.dataDir), 'inline.bundle.json'), 'utf8');
+  assert.doesNotMatch(text, /apiKey|api_key|secret|password/i);
+  // 包里只有那组数据文件，没有 settings / pending / 台账。
+  const bundle = readBundleFile(join(exportsDir(h.dataDir), 'inline.bundle.json'));
+  assert.deepEqual(
+    bundle.files.map((file) => file.path).sort(),
+    firstPack().map((file) => file.path).sort(),
+  );
+});
+
+test('导入只写草稿目录：不写壳的 packs/ 与任何运行时文件', async (t) => {
+  const h = await harness(t);
+  const outside = outsideDir(t);
+  const out = join(outside, 'pkg.bundle.json');
+  await call(h.world, TOOL_EXPORT, { files: firstPack(), out });
+
+  const imported = await call(h.world, TOOL_IMPORT, { bundle: out, name: 'only-draft' });
+  assert.equal(isFailed(imported), false, textOf(imported));
+
+  const written = walkTree(h.dataDir);
+  assert.ok(written.files.length > 0);
+  const draftPrefix = 'humanlike-workshop/drafts/only-draft';
+  for (const file of written.files) {
+    assert.ok(file.startsWith(`${draftPrefix}/`), `只允许写草稿目录，实际写了文件：${file}`);
+  }
+  for (const dir of written.dirs) {
+    assert.ok(
+      dir === 'humanlike-workshop' ||
+        dir === 'humanlike-workshop/drafts' ||
+        dir === draftPrefix ||
+        dir.startsWith(`${draftPrefix}/`),
+      `只允许写草稿目录，实际写了目录：${dir}`,
+    );
+  }
+  assert.equal(existsSync(join(h.dataDir, 'humanlike-remake')), false, '不能碰壳的包目录');
+});
+
+/* ── 路径守卫 ──────────────────────────────────────────────────── */
+
+test('导入路径守卫：相对路径越界、绝对路径、UNC 都拒绝', async (t) => {
+  const h = await harness(t);
+  const outside = outsideDir(t);
+  const out = join(outside, 'pkg.bundle.json');
+  await call(h.world, TOOL_EXPORT, { files: firstPack(), out });
+
+  const escape = await call(h.world, TOOL_IMPORT, { bundle: '../outside.bundle.json', name: 'x' });
+  assert.ok(isFailed(escape));
+  assert.match(textOf(escape), /\[E_BUNDLE_PATH\]/);
+  assert.match(textOf(escape), /越出导出目录/);
+
+  const absoluteName = await call(h.world, TOOL_IMPORT, { bundle: out, name: join(outside, 'draft') });
+  assert.ok(isFailed(absoluteName));
+  assert.match(textOf(absoluteName), /\[E_BUNDLE_PATH\]/);
+  assert.match(textOf(absoluteName), /不接受绝对路径/);
+
+  const parentEscape = await call(h.world, TOOL_IMPORT, { bundle: out, name: '../escape' });
+  assert.ok(isFailed(parentEscape));
+  assert.match(textOf(parentEscape), /\[E_BUNDLE_PATH\]/);
+
+  const rootItself = await call(h.world, TOOL_IMPORT, { bundle: out, name: '.' });
+  assert.ok(isFailed(rootItself));
+  assert.match(textOf(rootItself), /不能是草稿根本身/);
+
+  const unc = await call(h.world, TOOL_IMPORT, { bundle: '\\\\server\\share\\x.json' });
+  assert.ok(isFailed(unc));
+  assert.match(textOf(unc), /\[E_BUNDLE_PATH\]/);
+  assert.match(textOf(unc), /UNC 或设备路径/);
+});
+
+test('导入目标符号链接越界：拒绝且不写', async (t) => {
+  const h = await harness(t);
+  const outside = outsideDir(t);
+  const out = join(outside, 'pkg.bundle.json');
+  await call(h.world, TOOL_EXPORT, { files: firstPack(), out });
+
+  mkdirSync(h.draftsRoot, { recursive: true });
+  try {
+    symlinkSync(outside, join(h.draftsRoot, 'sneaky'), 'junction');
+  } catch (error) {
+    t.skip(`本机不能创建目录联接：${error instanceof Error ? error.message : String(error)}`);
+    return;
+  }
+
+  const outcome = await call(h.world, TOOL_IMPORT, { bundle: out, name: 'sneaky' });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /\[E_BUNDLE_PATH\]/);
+  assert.match(textOf(outcome), /草稿根之外/);
+});
+
+test('导出的相对目标越界：拒绝写', async (t) => {
+  const h = await harness(t);
+  const outcome = await call(h.world, TOOL_EXPORT, { files: firstPack(), out: '../escape.json' });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /\[E_BUNDLE_PATH\]/);
+  assert.equal(existsSync(join(h.dataDir, 'humanlike-workshop', 'escape.json')), false);
+});
+
+/* ── 启用位与参数 ──────────────────────────────────────────────── */
+
+test('未启用：相对导出与导入都拒绝，绝对导出仍可用', async (t) => {
+  const h = await harness(t, { enabled: false });
+  const outside = outsideDir(t);
+
+  const relative = await call(h.world, TOOL_EXPORT, { files: firstPack(), out: 'x.json' });
+  assert.ok(isFailed(relative));
+  assert.match(textOf(relative), /未启用/);
+
+  const absolute = await call(h.world, TOOL_EXPORT, { files: firstPack(), out: join(outside, 'x.json') });
+  assert.equal(isFailed(absolute), false, textOf(absolute));
+
+  const imported = await call(h.world, TOOL_IMPORT, { bundle: join(outside, 'x.json') });
+  assert.ok(isFailed(imported));
+  assert.match(textOf(imported), /未启用/);
+});
+
+test('未知参数与错误类型显式拒绝', async (t) => {
+  const h = await harness(t);
+
+  const exportExtra = await call(h.world, TOOL_EXPORT, { files: firstPack(), out: 'x.json', extra: 1 });
+  assert.ok(isFailed(exportExtra));
+  assert.match(textOf(exportExtra), /未知参数：extra/);
+
+  const importExtra = await call(h.world, TOOL_IMPORT, { bundle: 'x.json', extra: 1 });
+  assert.ok(isFailed(importExtra));
+  assert.match(textOf(importExtra), /未知参数：extra/);
+
+  const noOut = await call(h.world, TOOL_EXPORT, { files: firstPack() });
+  assert.ok(isFailed(noOut));
+  assert.match(textOf(noOut), /out 必须是非空字符串/);
+
+  const badOverwrite = await call(h.world, TOOL_EXPORT, {
+    files: firstPack(),
+    out: 'x.json',
+    overwrite: 'yes',
+  });
+  assert.ok(isFailed(badOverwrite));
+  assert.match(textOf(badOverwrite), /overwrite 必须是布尔值/);
+
+  const both = await call(h.world, TOOL_EXPORT, { files: firstPack(), draft: 'x', out: 'x.json' });
+  assert.ok(isFailed(both));
+  assert.match(textOf(both), /只能给一个/);
+});
+
+test('signal 已中止：导出与导入都不动磁盘', async (t) => {
+  const h = await harness(t);
+  const controller = new AbortController();
+  controller.abort();
+  const ctx = callContext({ signal: controller.signal });
+
+  const exported = await call(h.world, TOOL_EXPORT, { files: firstPack(), out: 'x.json' }, ctx);
+  assert.ok(isFailed(exported));
+  assert.match(textOf(exported), /\[E_BUNDLE_CANCELLED\]/);
+  assert.match(textOf(exported), /已取消/);
+  assert.equal(existsSync(join(exportsDir(h.dataDir), 'x.json')), false);
+
+  const imported = await call(h.world, TOOL_IMPORT, { bundle: 'x.json' }, ctx);
+  assert.ok(isFailed(imported));
+  assert.match(textOf(imported), /\[E_BUNDLE_CANCELLED\]/);
+  assert.match(textOf(imported), /已取消/);
+});
+
+/* ── 格式不变量与摘要 ──────────────────────────────────────────── */
+
+test('files 未按码点排序或路径重复：格式不变量拒绝', async (t) => {
+  const h = await harness(t);
+  const outside = outsideDir(t);
+  const path = join(outside, 'invariant.bundle.json');
+  const clean = buildBundle(firstPack(), samplePlaybook);
+
+  writeBundleFile(path, { ...clean, files: [...clean.files].reverse() });
+  const unsorted = await call(h.world, TOOL_IMPORT, { bundle: path, name: 'x' });
+  assert.ok(isFailed(unsorted));
+  assert.match(textOf(unsorted), /\[E_BUNDLE_SHAPE\]/);
+  assert.match(textOf(unsorted), /按路径码点排序/);
+
+  const first = clean.files[0];
+  assert.ok(first);
+  writeBundleFile(path, { ...clean, files: [first, { ...first }] });
+  const duplicate = await call(h.world, TOOL_IMPORT, { bundle: path, name: 'x' });
+  assert.ok(isFailed(duplicate));
+  assert.match(textOf(duplicate), /\[E_BUNDLE_SHAPE\]/);
+  assert.match(textOf(duplicate), /重复路径/);
+});
+
+test('清单哈希覆盖路径：只改路径也拒绝', async (t) => {
+  const h = await harness(t);
+  writeDraft(h.draftsRoot, 'demo', firstPack());
+  await call(h.world, TOOL_EXPORT, { draft: 'demo', out: 'demo.bundle.json' });
+  const bundlePath = join(exportsDir(h.dataDir), 'demo.bundle.json');
+
+  const bundle = readBundleFile(bundlePath);
+  const first = bundle.files[0];
+  assert.ok(first);
+  first.path = `renamed/${first.path}`;
+  bundle.files = sortFiles(bundle.files);
+  writeBundleFile(bundlePath, bundle);
+
+  const outcome = await call(h.world, TOOL_IMPORT, { bundle: 'demo.bundle.json', name: 'x' });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /\[E_BUNDLE_HASH\]/);
+});
+
+test('键序重排不影响清单摘要：同一份包仍能导入', async (t) => {
+  const h = await harness(t);
+  writeDraft(h.draftsRoot, 'demo', firstPack());
+  await call(h.world, TOOL_EXPORT, { draft: 'demo', out: 'demo.bundle.json' });
+  const bundlePath = join(exportsDir(h.dataDir), 'demo.bundle.json');
+  const bundle = readBundleFile(bundlePath);
+
+  writeBundleFile(bundlePath, {
+    manifest: { digest: bundle.manifest.digest, algorithm: bundle.manifest.algorithm },
+    files: bundle.files.map((file) => ({ text: file.text, path: file.path })),
+    pack: {
+      hostApi: bundle.pack.hostApi,
+      schemaVersion: bundle.pack.schemaVersion,
+      version: bundle.pack.version,
+      id: bundle.pack.id,
+    },
+    createdWith: {
+      worldApi: bundle.createdWith.worldApi,
+      schemaVersion: bundle.createdWith.schemaVersion,
+      workshop: bundle.createdWith.workshop,
+    },
+    formatVersion: bundle.formatVersion,
+    format: bundle.format,
+  });
+
+  const imported = await call(h.world, TOOL_IMPORT, { bundle: 'demo.bundle.json', name: 'reordered' });
+  assert.equal(isFailed(imported), false, textOf(imported));
+});
+
+test('createdWith 只是元信息：改它不影响摘要', async (t) => {
+  const h = await harness(t);
+  writeDraft(h.draftsRoot, 'demo', firstPack());
+  await call(h.world, TOOL_EXPORT, { draft: 'demo', out: 'demo.bundle.json' });
+  const bundlePath = join(exportsDir(h.dataDir), 'demo.bundle.json');
+
+  const bundle = readBundleFile(bundlePath);
+  bundle.createdWith.workshop = 'older-workshop';
+  bundle.createdWith.schemaVersion = 0;
+  writeBundleFile(bundlePath, bundle);
+
+  const imported = await call(h.world, TOOL_IMPORT, { bundle: 'demo.bundle.json', name: 'older' });
+  assert.equal(isFailed(imported), false, textOf(imported));
+});
+
+/* ── 运行时数据混入 ────────────────────────────────────────────── */
+
+test('草稿混入运行数据：导出拒绝，不把 settings.json 打进包', async (t) => {
+  const h = await harness(t);
+  writeDraft(h.draftsRoot, 'mixed', [
+    ...firstPack(),
+    { path: 'settings.json', text: '{"apiKey":"sk-secret"}\n' },
+  ]);
+
+  const outcome = await call(h.world, TOOL_EXPORT, { draft: 'mixed', out: 'mixed.bundle.json' });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /\[E_BUNDLE_PACK\]/);
+  assert.match(textOf(outcome), /settings\.json/);
+  assert.equal(existsSync(join(exportsDir(h.dataDir), 'mixed.bundle.json')), false);
+});
+
+test('bundle 混入运行数据：导入拒绝，不落草稿', async (t) => {
+  const h = await harness(t);
+  const outside = outsideDir(t);
+  const path = join(outside, 'runtime.bundle.json');
+  writeBundleFile(
+    path,
+    buildBundle(
+      [...firstPack(), { path: 'pending.json', text: '{"queue":[]}\n' }],
+      samplePlaybook,
+    ),
+  );
+
+  const outcome = await call(h.world, TOOL_IMPORT, { bundle: path, name: 'runtime' });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /\[E_BUNDLE_PACK\]/);
+  assert.match(textOf(outcome), /pending\.json/);
+  assert.equal(existsSync(join(h.draftsRoot, 'runtime')), false);
+});
+
+/* ── 符号链接与 UNC ────────────────────────────────────────────── */
+
+test('导出目标：符号链接与 UNC 都拒绝', async (t) => {
+  const h = await harness(t);
+  const outside = outsideDir(t);
+  const link = join(h.dataDir, 'linked');
+  try {
+    symlinkSync(outside, link, 'junction');
+  } catch (error) {
+    t.skip(`本机不能创建目录联接：${error instanceof Error ? error.message : String(error)}`);
+    return;
+  }
+
+  const linked = await call(h.world, TOOL_EXPORT, { files: firstPack(), out: link });
+  assert.ok(isFailed(linked));
+  assert.match(textOf(linked), /\[E_BUNDLE_PATH\]/);
+  assert.equal(existsSync(join(outside, 'x.json')), false);
+
+  const unc = await call(h.world, TOOL_EXPORT, {
+    files: firstPack(),
+    out: '\\\\server\\share\\x.json',
+  });
+  assert.ok(isFailed(unc));
+  assert.match(textOf(unc), /\[E_BUNDLE_PATH\]/);
+  assert.match(textOf(unc), /UNC 或设备路径/);
+});
+
+test('读取 bundle 的路径经符号链接越界：拒绝', async (t) => {
+  const h = await harness(t);
+  const outside = outsideDir(t);
+  writeBundleFile(join(outside, 'pkg.bundle.json'), buildBundle(firstPack(), samplePlaybook));
+
+  const exports = exportsDir(h.dataDir);
+  mkdirSync(exports, { recursive: true });
+  try {
+    symlinkSync(outside, join(exports, 'evil'), 'junction');
+  } catch (error) {
+    t.skip(`本机不能创建目录联接：${error instanceof Error ? error.message : String(error)}`);
+    return;
+  }
+
+  const outcome = await call(h.world, TOOL_IMPORT, { bundle: 'evil/pkg.bundle.json', name: 'x' });
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /\[E_BUNDLE_PATH\]/);
+  assert.match(textOf(outcome), /允许目录之外/);
+});

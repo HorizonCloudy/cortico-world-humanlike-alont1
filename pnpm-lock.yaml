@@ -64,6 +64,9 @@ importers:
       cortico:
         specifier: ^0.2.16
         version: 0.2.21(bare-buffer@3.7.4)
+      cortico-world-humanlike-remake:
+        specifier: workspace:*
+        version: link:../cortico-world-humanlike-remake
       tsx:
         specifier: ^4.19.2
         version: 4.23.15

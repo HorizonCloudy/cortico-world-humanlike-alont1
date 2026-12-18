@@ -12,7 +12,24 @@
 - 包级 `always` 用判别联合区分「模块」与「常驻导航」，不再用哨兵字符串。
 - `workshop_validate` 与 `workshop_preview` 共用 `failureText` 与包输入读取；两个工具的 schema
   各自新建包输入形状，不共享嵌套对象。
-- 未包含：导出/导入（#24）。
+- `workshop_export` / `workshop_import`（#24）：单文件 JSON bundle（`formatVersion` + 稳定 JSON 的
+  清单 sha256），导入先核格式版本与哈希、再跑共享校验器，写入草稿目录而不是壳的 `packs/`；
+  同 id 覆盖必须显式确认，包外路径与符号链接越界一律拒绝。
+- 跨包往返测试在工坊包内真实调用壳的 `PackManager.plan/apply`：壳作为 devDependency
+  （`workspace:*`）仅测试用，不是运行时依赖，`pnpm-lock.yaml` 随之更新。
+- 导出只写目标文件，导入只写草稿目录：不写设置、台账、待确认队列等运行时数据，也不写密钥。
+- 导出改为同目录临时文件 + rename，覆盖检查与提交之间再复核；目标已存在且未确认时不会半途覆盖。
+- 清单摘要改为对固定形状（`format` / `formatVersion` / `pack` / `files`）序列化：
+  `createdWith` 只作元信息不进摘要；键序重排不影响摘要；不再向外暴露通用的 `canonicalJson`。
+- `files` 必须按路径码点严格排序且不得重复；`pack` 头的 `schemaVersion` / `hostApi` 与包根清单逐项核对。
+- `BundleFailure` 改为判别联合：只有 `E_BUNDLE_PACK` 带 `issues`；路径归一化失败报 `E_BUNDLE_PATH`。
+- 未被清单引用的文件（运行时数据、杂项）在导出与导入时拒绝，不再默默打进包。
+- `MAX_BUNDLE_BYTES` 从 64 MiB 上调到 256 MiB，覆盖共享校验器允许的 128 MiB 正文与 JSON 转义余量；
+  README 写明剩余边界与 `E_BUNDLE_LIMIT`。
+- 导出 / 导入目标与 staging 的边界守卫统一为「先守卫、再建目录、建后复核」；
+  realpath 之后的 stat / lstat 失败折成 `E_BUNDLE_*`，不再让 ENOENT 逃出 handler。
+- 导入拆出 staging、复核与 `commitDraft`（备份 / 回滚），成功结果回报旧草稿备份是否已清理。
+- 取消统一为带码：草稿读取 `E_DRAFT_CANCELLED`，导出 / 导入 `E_BUNDLE_CANCELLED`。
 
 ## 0.1.0
 

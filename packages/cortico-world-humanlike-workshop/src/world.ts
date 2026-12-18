@@ -1,5 +1,5 @@
 /**
- * 人味工坊 World：四个只读工具。
+ * 人味工坊 World：四个只读工具 + 导出 / 导入。
  *
  * - workshop_schema：共享包的版本常量、触发词表、注入通道、面板字段类型与错误码表。
  * - workshop_template：生成一个能被共享校验器通过的包骨架（minimal / family）。
@@ -7,11 +7,15 @@
  * - workshop_preview（#23）：给定包文件或草稿与事件事实，用共享 planTurn 分别规划
  *   开包时的静态前缀与本轮的附注/回执，返回挂载模块、各通道会注入的文本、
  *   每条通道的字符数/字节数/近似 token、冲突与跳过原因。
+ * - workshop_export（#24）：先重跑校验器，再把包打成一个带格式版本与清单 sha256 的
+ *   JSON 单文件；只写目标文件，不写运行时数据与密钥。
+ * - workshop_import（#24）：读单文件，核格式版本、清单哈希与包内容，再写进草稿目录
+ *   （不直接写壳的 packs/）；同 id 覆盖必须显式确认。
  *
- * 安全边界：草稿只当数据读（只读数据类扩展名），绝不 import/eval/vm 包内文件；
- * 草稿路径走 realpath 前缀守卫，符号链接越界一律拒绝。
- * 不在本票：导出/导入（#24）。
+ * 安全边界：草稿与包文件只当数据读（只读数据类扩展名），绝不 import/eval/vm 包内文件；
+ * 路径走 realpath 前缀守卫，符号链接越界一律拒绝。
  */
+import { isAbsolute } from 'node:path';
 import type { Language } from 'cortico/core/language.ts';
 import type {
   ToolCallContext,
@@ -28,12 +32,20 @@ import {
   HUMANLIKE_WORKSHOP_CONFIG_GROUP,
   HUMANLIKE_WORKSHOP_DEFAULTS,
   resolveDraftsRoot,
+  resolveWorkshopPaths,
   type HumanlikeWorkshopSection,
 } from './config.ts';
+import { BUNDLE_ERROR_CODES, type BundleFailure } from './bundle.ts';
 import { readDraft } from './draft.ts';
+import { CANCELLED_MESSAGE } from './errors.ts';
+import { exportPack } from './export.ts';
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts';
-import { failureText } from './issues.ts';
+import { importBundle } from './import.ts';
+import { failureText, issueLine } from './issues.ts';
+import { DRAFT_ERROR_CODES } from './paths.ts';
 import {
+  EXPORT_TOOL_PARAMETERS,
+  IMPORT_TOOL_PARAMETERS,
   PREVIEW_TOOL_PARAMETERS,
   SCHEMA_TOOL_PARAMETERS,
   TEMPLATE_TOOL_PARAMETERS,
@@ -48,6 +60,8 @@ export const TOOL_SCHEMA = 'workshop_schema';
 export const TOOL_TEMPLATE = 'workshop_template';
 export const TOOL_VALIDATE = 'workshop_validate';
 export const TOOL_PREVIEW = 'workshop_preview';
+export const TOOL_EXPORT = 'workshop_export';
+export const TOOL_IMPORT = 'workshop_import';
 
 export const SCHEMA_TOOL_DESCRIPTION =
   '只读查看人味 Playbook schema：World API 与清单格式版本、触发词表、注入通道、面板字段类型、错误码表。不读任何文件。';
@@ -61,6 +75,12 @@ export const VALIDATE_TOOL_DESCRIPTION =
 export const PREVIEW_TOOL_DESCRIPTION =
   '在共享规划器上预览一轮：给定包文件或草稿与触发事实，返回会挂载的模块、各注入通道会进入的文本、每条通道的字符数与近似 token、冲突与跳过原因。static_prefix 按开包事实单独规划，turn_event 与 tool_receipt 按本轮事实。只读数据文件，绝不执行包内代码。';
 
+export const EXPORT_TOOL_DESCRIPTION =
+  '把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。';
+
+export const IMPORT_TOOL_DESCRIPTION =
+  '读入一个单文件包，核验格式版本、清单哈希与包内容，再写入草稿目录（不直接写壳的 packs/）。目标草稿已存在时必须显式确认覆盖；包外路径一律拒绝。';
+
 /* ── 工具返回 ───────────────────────────────────────────────────── */
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -70,7 +90,42 @@ const ok = (text: string): ToolOutcome => ({ text });
 
 const failed = (text: string): ToolOutcome => ({ text, failed: true });
 
-const cancelled = (): ToolOutcome => failed('已取消：宿主放弃了本次调用');
+/** 取消只有一种表现：带码。草稿读取用 E_DRAFT_CANCELLED，导出 / 导入用 E_BUNDLE_CANCELLED。 */
+const cancelled = (code: string): ToolOutcome => failed(`[${code}] ${CANCELLED_MESSAGE}`);
+
+/** 导出 / 导入失败：稳定错误码 + 原因；只有 E_BUNDLE_PACK 才逐条列共享错误码。 */
+function bundleFailureText(failure: BundleFailure): string {
+  const head = `[${failure.code}] ${failure.reason}`;
+  if (failure.code !== BUNDLE_ERROR_CODES.PACK || failure.issues.length === 0) return head;
+  return `${head}\n${failure.issues.map(issueLine).join('\n')}`;
+}
+
+/** 导出 / 导入成功：第一行人话，第二行格式版本与清单摘要。 */
+function bundleSuccessText(
+  head: string,
+  result: { readonly formatVersion: number; readonly digest: string },
+): string {
+  return [head, `格式版本：${result.formatVersion}；清单 sha256：${result.digest}`].join('\n');
+}
+
+type Arg<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: string };
+
+/** 必填非空字符串参数。 */
+function stringArg(args: Record<string, unknown>, field: string): Arg<string> {
+  const value = args[field];
+  if (typeof value !== 'string' || value.trim() === '') {
+    return { ok: false, reason: `${field} 必须是非空字符串` };
+  }
+  return { ok: true, value };
+}
+
+/** 可选布尔参数：省略为 false，给了就必须是布尔值。 */
+function booleanArg(args: Record<string, unknown>, field: string): Arg<boolean> {
+  const value = args[field];
+  if (value === undefined) return { ok: true, value: false };
+  if (typeof value !== 'boolean') return { ok: false, reason: `${field} 必须是布尔值` };
+  return { ok: true, value };
+}
 
 /** parameters 声明了 additionalProperties:false，handler 必须同样显式拒绝未知键。 */
 function unknownArgs(args: Record<string, unknown>, allowed: readonly string[]): string | undefined {
@@ -167,6 +222,20 @@ export class HumanlikeWorkshopWorld implements World {
         tags: ['read'],
         handler: async (args, ctx) => this.preview(args, ctx),
       },
+      {
+        name: TOOL_EXPORT,
+        description: EXPORT_TOOL_DESCRIPTION,
+        parameters: EXPORT_TOOL_PARAMETERS,
+        tags: ['write'],
+        handler: async (args, ctx) => this.export(args, ctx),
+      },
+      {
+        name: TOOL_IMPORT,
+        description: IMPORT_TOOL_DESCRIPTION,
+        parameters: IMPORT_TOOL_PARAMETERS,
+        tags: ['write'],
+        handler: async (args, ctx) => this.import(args, ctx),
+      },
     ];
   }
 
@@ -182,7 +251,7 @@ export class HumanlikeWorkshopWorld implements World {
   }
 
   private validate(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
-    if (ctx.signal?.aborted) return cancelled();
+    if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
 
     const extra = unknownArgs(args, ['files', 'draft']);
     if (extra !== undefined) {
@@ -193,7 +262,7 @@ export class HumanlikeWorkshopWorld implements World {
     if (!input.ok) return failed(input.reason);
     const files = input.files;
 
-    if (ctx.signal?.aborted) return cancelled();
+    if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
 
     const result = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS });
     if (!result.ok) return failed(failureText(result.issues));
@@ -248,7 +317,7 @@ export class HumanlikeWorkshopWorld implements World {
   }
 
   private preview(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
-    if (ctx.signal?.aborted) return cancelled();
+    if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
 
     const extra = unknownArgs(args, ['files', 'draft', 'triggers', 'disabled', 'unauthorized']);
     if (extra !== undefined) {
@@ -263,11 +332,93 @@ export class HumanlikeWorkshopWorld implements World {
     const input = this.packInput(args['files'], args['draft'], ctx);
     if (!input.ok) return failed(input.reason);
 
-    if (ctx.signal?.aborted) return cancelled();
+    if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
 
     const result = previewPack(input.files, parsed.facts);
     if (!result.ok) return failed(failureText(result.issues));
     return ok(renderPreview(result));
+  }
+
+  private export(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
+    if (ctx.signal?.aborted) return cancelled(BUNDLE_ERROR_CODES.CANCELLED);
+
+    const extra = unknownArgs(args, ['files', 'draft', 'out', 'overwrite']);
+    if (extra !== undefined) {
+      return failed(`未知参数：${extra}；${TOOL_EXPORT} 只接受 files、draft、out、overwrite`);
+    }
+    const out = stringArg(args, 'out');
+    if (!out.ok) return failed(out.reason);
+    const overwrite = booleanArg(args, 'overwrite');
+    if (!overwrite.ok) return failed(overwrite.reason);
+    if (!isAbsolute(out.value.trim()) && !this.opts.cfg.enabled) {
+      return failed(
+        '工坊未启用（worlds.humanlike-workshop.enabled=false），不写工坊数据目录；请先启用，或把 out 写成绝对路径',
+      );
+    }
+
+    const input = this.packInput(args['files'], args['draft'], ctx);
+    if (!input.ok) return failed(input.reason);
+
+    const result = exportPack({
+      files: input.files,
+      out: out.value,
+      overwrite: overwrite.value,
+      dataDir: this.opts.dataDir,
+      ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+    });
+    if (!result.ok) return failed(bundleFailureText(result));
+    return ok(
+      bundleSuccessText(
+        `导出完成：包 ${result.id}@${result.version}，文件 ${result.files} 个 → ${result.out}`,
+        result,
+      ),
+    );
+  }
+
+  private import(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
+    if (ctx.signal?.aborted) return cancelled(BUNDLE_ERROR_CODES.CANCELLED);
+
+    const extra = unknownArgs(args, ['bundle', 'name', 'overwrite']);
+    if (extra !== undefined) {
+      return failed(`未知参数：${extra}；${TOOL_IMPORT} 只接受 bundle、name、overwrite`);
+    }
+    const bundleArg = stringArg(args, 'bundle');
+    if (!bundleArg.ok) return failed(bundleArg.reason);
+    const name = args['name'];
+    if (name !== undefined && (typeof name !== 'string' || name.trim() === '')) {
+      return failed('name 必须是非空字符串');
+    }
+    const overwrite = booleanArg(args, 'overwrite');
+    if (!overwrite.ok) return failed(overwrite.reason);
+
+    if (!this.opts.cfg.enabled) {
+      return failed(
+        '工坊未启用（worlds.humanlike-workshop.enabled=false），不写草稿目录；请先启用',
+      );
+    }
+    const resolved = resolveWorkshopPaths(this.opts.dataDir, this.opts.cfg.draftsRoot);
+    if (!resolved.ok) return failed(`[${resolved.code}] ${resolved.reason}`);
+
+    const result = importBundle({
+      bundlePath: bundleArg.value,
+      ...(name === undefined ? {} : { name: name as string }),
+      overwrite: overwrite.value,
+      paths: resolved.paths,
+      ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+    });
+    if (!result.ok) return failed(bundleFailureText(result));
+    const backupNote =
+      result.backup !== undefined && !result.backup.removed
+        ? `\n旧草稿备份未清理：${result.backup.path}（请手工删除）`
+        : '';
+    return ok(
+      bundleSuccessText(
+        `导入完成：包 ${result.id}@${result.version}，文件 ${result.files} 个 → ${result.draft}${
+          result.replaced ? '（已覆盖同路径草稿）' : ''
+        }`,
+        result,
+      ) + backupNote,
+    );
   }
 
   webUi(language?: Language): WorldWebUiDecl {
@@ -342,6 +493,20 @@ export const HUMANLIKE_WORKSHOP: WorldDefinition<HumanlikeWorkshopSection> = {
         parameters: PREVIEW_TOOL_PARAMETERS,
         tags: ['read'],
         summary: '预览触发、注入与成本',
+      },
+      {
+        name: TOOL_EXPORT,
+        description: EXPORT_TOOL_DESCRIPTION,
+        parameters: EXPORT_TOOL_PARAMETERS,
+        tags: ['write'],
+        summary: '校验后导出为单文件包',
+      },
+      {
+        name: TOOL_IMPORT,
+        description: IMPORT_TOOL_DESCRIPTION,
+        parameters: IMPORT_TOOL_PARAMETERS,
+        tags: ['write'],
+        summary: '核验后导入到草稿目录',
       },
     ],
     events: [],
