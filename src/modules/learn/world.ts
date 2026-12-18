@@ -211,13 +211,9 @@ export class LearnWorld implements World {
     };
   }
 
-  /** 满额回执：说清楚没写、最早的是哪些、下一步怎么腾位置。 */
-  private capacityMessage(key: string, near: Note[]): string {
-    const oldest = this.notes.slice(0, 5).map((n) => this.noteLabel(n)).join('、');
-    const nearHint = near.length ? `\n相近条目：${near.slice(0, 5).map((n) => this.noteLabel(n)).join('、')}` : '';
-    return `[capacity] 学习笔记已满（${this.notes.length}/${this.opts.cfg.maxNotes}），没有写入：${key}。\n`
-      + `最早记的 5 条：${oldest}${nearHint}\n`
-      + '先 humanlike_learn_recall 看原文，再 humanlike_learn_forget key=<...> kind=<...> 腾位置。';
+  /** 满额回执：只说容量和这次没写入；整理与否交给用户决定。 */
+  private capacityMessage(key: string): string {
+    return `[capacity] 学习笔记已满（${this.notes.length}/${this.opts.cfg.maxNotes}），这次没有写入：${key}。已有条目的更新不受影响。`;
   }
 
   // ── 文本 ────────────────────────────────────────────────────────────────
@@ -339,7 +335,7 @@ export class LearnWorld implements World {
           for (const probe of [meaning, usageArg ?? '']) {
             const m = normalizeNoteKey(probe);
             if (m && profile.fields.some((f) => normalizeNoteKey(f) === m)) {
-              return `[duplicate] 人物档案里已有：${profile.text}\n这条不必再存；确需补充请换一种说法，或 force: true 并在 canonical 里写 affinity:${key}。`;
+              return '[duplicate] 人物档案里已有这条。\n不必再存；确需补充请换一种说法，或 force: true。';
             }
           }
         }
@@ -349,7 +345,7 @@ export class LearnWorld implements World {
             return `[duplicate] 已有同主题条目：${exact.slice(0, 3).map((n) => this.noteLabel(n)).join('、')}。\n`
               + '若确是同一件事，先 humanlike_learn_recall 看旧内容，合并后改记（同 kind 同 key 会覆盖）；若只是重名，加 force: true。';
           }
-          if (!twin && this.notes.length >= this.opts.cfg.maxNotes) return this.capacityMessage(key, near);
+          if (!twin && this.notes.length >= this.opts.cfg.maxNotes) return this.capacityMessage(key);
         }
 
         // force 会把归一化同名的 twin 合并掉，所以省略字段从 old ?? twin 取。
@@ -367,7 +363,7 @@ export class LearnWorld implements World {
         const lines = [
           `${replaced ? '更新了' : '记住了'}：${label} —— ${meaning.slice(0, 60)}`,
           usageArg ? `（用法也记下了：${usageArg.slice(0, 60)}）` : '',
-          profile.text ? `（人物档案正本：${profile.text}；只记档案里没有的补充，可用 canonical="affinity:${key}" 标明正本）` : '',
+          profile.text ? '（已对照人物档案：只记档案里没有的补充。）' : '',
           near.length ? `（相近条目：${near.slice(0, 3).map((n) => this.noteLabel(n)).join('、')}；若同一件事请先合并）` : '',
           '已存下，需要时用 humanlike_learn_recall 读取。',
         ].filter(Boolean);
@@ -430,11 +426,17 @@ export class LearnWorld implements World {
         if (kind && !kinds.includes(kind)) {
           return `「${key}」没有 ${kind} 类的记录。现有：${kinds.join('、')}。`;
         }
-        const before = this.notes.length;
-        const doomed = (n: Note) => sameNoteKey(n.key, key) && (kind === null || n.kind === kind);
-        this.notes = this.notes.filter((n) => !doomed(n));
+        const inScope = hits.filter((n) => kind === null || n.kind === kind);
+        // 同类里优先原文精确匹配：旧档可能并存 AB / ＡＢ，不能一次全删。
+        const literal = inScope.filter((n) => n.key === key);
+        const targets = literal.length ? literal : inScope;
+        if (!literal.length && targets.length > 1) {
+          return `[ambiguous] 「${key}」匹配到 ${targets.length} 条同类笔记：${targets.map((n) => this.noteLabel(n)).join('、')}。请用原文 key 指定。`;
+        }
+        const doomed = new Set(targets);
+        this.notes = this.notes.filter((n) => !doomed.has(n));
         this.save();
-        return `删掉了${before - this.notes.length}条「${key}」${kind ? `（${kind}）` : ''}。`;
+        return `删掉了${targets.length}条：${targets.map((n) => this.noteLabel(n)).join('、')}。`;
       },
     };
   }

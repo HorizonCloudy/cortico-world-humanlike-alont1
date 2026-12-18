@@ -87,7 +87,7 @@ test('learn：满额拒绝新 key，不静默丢最旧；更新同 key 仍可用
   await note({ kind: 'term', key: '乙', meaning: '二' })
   const refused = await note({ kind: 'term', key: '丙', meaning: '三' })
   assert.match(refused, /已满/)
-  assert.match(refused, /甲/)
+  assert.match(refused, /没有写入：丙/)
   const list = await recall({})
   assert.match(list, /「甲」/)
   assert.match(list, /「乙」/)
@@ -156,8 +156,9 @@ test('learn：人物笔记对照只读档案，档案已有的硬拦，补充时
   const short = await note({ kind: 'person', key: '123456', meaning: '猫子' })
   assert.match(short, /记住了/)
   const extra = await note({ kind: 'person', key: '123456', meaning: '最近在学吉他' })
-  assert.match(extra, /人物档案正本/)
-  assert.match(extra, /阿明/)
+  assert.match(extra, /已对照人物档案/)
+  // 档案字段只用于本地比对，不回显给模型。
+  assert.doesNotMatch(extra, /阿明|别提加班|夜猫子/)
 })
 
 test('learn：单字档案字段也做精确拦截', async (t) => {
@@ -232,7 +233,7 @@ test('learn：force 不能越过容量限制，删除唯一类别后可重新记
   await note({ kind: 'term', key: '抽象', meaning: '旧释义' })
   const result = await note({ kind: 'term', key: '抽象话', meaning: '新释义', force: true })
   assert.match(result, /^\[capacity\]/)
-  assert.match(result, /相近条目：.*「抽象」/)
+  assert.match(result, /没有写入：抽象话/)
   const original = await reopen().tool('humanlike_learn_recall')({})
   assert.match(original, /旧释义/)
   assert.doesNotMatch(original, /新释义/)
@@ -372,4 +373,28 @@ test('learn：force 合并归一化同名条目时保留省略字段', async (t)
   assert.match(list, /正本：affinity:1/)
   assert.match(list, /来源：截图/)
   assert.match(list, /群聊/)
+})
+
+test('learn：旧档同类异写并存时，forget 优先原文，匹配不唯一则报歧义', async (t) => {
+  const dir = scratch(t, 'humanlike-learn-legacy-dupe-')
+  writeFileSync(join(dir, 'learn.json'), JSON.stringify({
+    version: 1,
+    notes: [
+      { kind: 'term', key: 'AB', meaning: '半角释义', usage: '', from: '旧档', at: '2026-01-01T00:00:00+08:00' },
+      { kind: 'term', key: 'ＡＢ', meaning: '全角释义', usage: '', from: '旧档', at: '2026-01-01T00:00:00+08:00' },
+    ],
+  }), 'utf8')
+  const { tool } = makeLearn(t, {}, {}, dir)
+  const forget = tool('humanlike_learn_forget')
+  const recall = tool('humanlike_learn_recall')
+  const amb = await forget({ key: 'a b', kind: 'term' })
+  assert.match(amb, /\[ambiguous\]/)
+  assert.match(amb, /2 条/)
+  let list = await recall({})
+  assert.match(list, /半角释义/)
+  assert.match(list, /全角释义/)
+  assert.match(await forget({ key: 'AB', kind: 'term' }), /删掉了1条/)
+  list = await recall({})
+  assert.doesNotMatch(list, /半角释义/)
+  assert.match(list, /全角释义/)
 })
