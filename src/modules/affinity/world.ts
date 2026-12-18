@@ -1190,6 +1190,17 @@ export class AffinityWorld implements World {
     return parts.length ? `当前对象备注：${parts.join('；')}。` : '';
   }
 
+  /** 只读人物档案简报：称呼、雷点、标签。没有记录或全空时返回 null。 */
+  personProfile(account: string): { callAs?: string; avoid?: string; tags: string[] } | null {
+    const acc = normalizeAccountId(account);
+    if (!acc) return null;
+    const p = this.data.people[acc];
+    if (!p) return null;
+    const tags = (p.tags ?? []).slice(0, 6);
+    if (!p.callAs && !p.avoid && !tags.length) return null;
+    return { callAs: p.callAs, avoid: p.avoid, tags };
+  }
+
   /** 返回群内 45 分钟 TTL 内的短期气氛备注（过期自动静默，零 token 占用）。 */
   groupMoodHint(groupId: string, nowMs = Date.now()): string {
     const gid = normalizeAccountId(groupId);

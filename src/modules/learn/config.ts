@@ -2,7 +2,7 @@
 import type { ConfigGroup } from 'cortico/core/types.ts';
 
 export interface LearnConfigSection {
-  /** 最多存多少条笔记，超了丢最旧的 */
+  /** 最多存多少条笔记，满了拒绝新条目（先合并或删除） */
   maxNotes: number;
   /** 兼容旧配置。现只在前缀显示笔记数量。 */
   injectCount: number;
@@ -29,7 +29,7 @@ export const LEARN_CONFIG_GROUP: ConfigGroup = {
     properties: {
       'worlds.learn.maxNotes': {
         type: 'integer', title: '最多记多少条', minimum: 10, maximum: 1000,
-        'x-suffix': '条', 'x-hot': true, description: '超了丢最旧的。',
+        'x-suffix': '条', 'x-hot': true, description: '满了先合并或删除；再记新词条会被拒绝。',
       },
       'worlds.learn.injectCount': {
         type: 'integer', title: '旧版前缀条数（兼容项）', minimum: 0, maximum: 50,
