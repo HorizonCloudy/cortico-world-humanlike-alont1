@@ -27,4 +27,20 @@ export const BUILTIN_IMPLEMENTATIONS: ReadonlyMap<string, ImplementationInfo> = 
   ['builtin.mind_resolve', { permissions: ['state.write.mind'] }],
   ['builtin.pulse_now', { permissions: ['session.read.pulse'] }],
   ['builtin.pulse_update', { permissions: ['state.write.pulse'] }],
+  // 默认包 humanlike-default 的其余五个模块（#13）。
+  // 读自己的状态走 session.read（A，与上面五个同口径）；写状态 B；
+  // 采集/唤醒/联网都是单独的能力，默认没有授权；feeling_wake 与 proactive_intent
+  // 共用 proactive.contact（同一个权限面，不因为两个工具而拆成两条）。
+  ['builtin.voice_summary', { permissions: ['session.read.voice'] }],
+  ['builtin.voice_collect', { permissions: ['state.write.voice'] }],
+  ['builtin.feeling_now', { permissions: ['session.read.feeling'] }],
+  ['builtin.feeling_feel', { permissions: ['state.write.feeling'] }],
+  ['builtin.feeling_wake', { permissions: ['proactive.contact'] }],
+  ['builtin.clock_now', { permissions: ['session.read.clock'] }],
+  ['builtin.learn_recall', { permissions: ['session.read.learn'] }],
+  ['builtin.learn_note', { permissions: ['state.write.learn'] }],
+  ['builtin.learn_query', { permissions: ['network.search'] }],
+  // 本机观察是 C 级：每次调用都要单独确认，默认没有常驻授权。
+  ['builtin.real_desk', { permissions: ['local.window'] }],
+  ['builtin.real_env', { permissions: ['local.env'] }],
 ])

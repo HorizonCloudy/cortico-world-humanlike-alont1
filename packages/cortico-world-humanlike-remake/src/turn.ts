@@ -60,6 +60,7 @@ export const TURN_SCAN_LIMIT = 200;
 export const TURN_TRIGGER_TOKENS: ReadonlySet<string> = new Set([
   'always',
   'direct_request',
+  'time_related',
   'quoted_only',
   'speaker_known',
   'speaker_unknown',
@@ -225,6 +226,20 @@ export function isWorkRequest(text: string): boolean {
 }
 
 /**
+ * 时间/时段/日期的封闭标记集：只在本人正文里出现这些词时记 time_related。
+ * 故意不收裸的「早」「晚」「点」「号」：早安、来晚了、差点、三号仓库 都不是在问时间。
+ * 数字加量词（3点、12号）单独认；中文数字只认「三点」「一点半」这类钟点，
+ * 「一点小事」不算。
+ */
+const TIME_RELATED_WORDS =
+  /(?:现在|今天|明天|昨天|前天|后天|今晚|明早|早上|早晨|上午|中午|下午|傍晚|晚上|夜里|深夜|凌晨|清晨|周末|这周|本周|下周|上周|星期|礼拜|什么时候|多久|多长时间|时间|日期|时差|倒计时|\d{1,2}\s*[点号]|[零二两三四五六七八九十]{1,3}\s*点|一点(?:半|钟|整)|半点|半小时|小时|分钟|秒钟)/;
+
+/** 本人正文是否与时间有关；turnTriggersOf 用它记 time_related。 */
+export function isTimeRelated(text: string): boolean {
+  return TIME_RELATED_WORDS.test(text);
+}
+
+/**
  * 明确的疑问/请求用词。故意不收裸的「呢」「吗」「什么」「啥」「谁」「多少」：
  * 「今天天气不错呢」「没什么」这类闲聊不该被当成请求。只保留一问就成立的说法。
  */
@@ -333,6 +348,7 @@ export function turnTriggersOf(incoming: readonly EventEnvelope[]): ReadonlySet<
     if (body.text !== '') {
       hasOwnBody = true;
       if (asksDirectly(body.text, event.meta)) triggers.add('direct_request');
+      if (isTimeRelated(body.text)) triggers.add('time_related');
       if (isWorkRequest(body.text)) triggers.add('scene_work');
     }
     if (body.quoted) quoted = true;
@@ -380,6 +396,11 @@ export interface TurnContext {
    * 不接受模型自报的名字。
    */
   readonly speakerIds: ReadonlySet<string>;
+  /**
+   * 本批来信里最晚的信封时刻（EventEnvelope.ts）；时间戳都解析不了时为 undefined。
+   * 闲置判定用它，不用进程时钟去猜「多久没来了」。
+   */
+  readonly lastIncomingAt?: Date;
 }
 
 /**
@@ -403,11 +424,14 @@ export function turnContextsOf(
     const senderKeys = new Set<string>(previous?.get(sessionKey)?.senderKeys ?? []);
     // 发言人只取本批：上一批的人不是当前发言人。
     const speakerIds = new Set<string>();
+    let lastIncomingMs: number | undefined;
     for (const event of group) {
       const senderKey = typeof event.senderKey === 'string' ? event.senderKey.trim() : '';
       if (senderKey !== '') senderKeys.add(senderKey);
       const speaker = speakerOf(event.meta);
       if (speaker !== '') speakerIds.add(speaker);
+      const ms = Date.parse(event.ts);
+      if (Number.isFinite(ms)) lastIncomingMs = lastIncomingMs === undefined ? ms : Math.max(lastIncomingMs, ms);
     }
     contexts.set(sessionKey, {
       sessionKey,
@@ -417,6 +441,7 @@ export function turnContextsOf(
       evaluable: TURN_TRIGGER_TOKENS,
       senderKeys,
       speakerIds,
+      ...(lastIncomingMs === undefined ? {} : { lastIncomingAt: new Date(lastIncomingMs) }),
     });
   }
   return contexts;

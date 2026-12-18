@@ -129,3 +129,107 @@
 - id: uninstall-keeps-archive
   uninstall: true
   expect: {stateFilesRemain: ['affinity/bonds.json', 'life/life.json', 'together/threads.json', 'mind/mind.json', 'pulse/pulse.json']}
+
+# ── #13：voice、feeling、clock、learn、real ──────────────────────────
+
+- id: voice-hit-private
+  grants: [voice_summary]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [voice], injectedText: ['口风：']}
+
+- id: voice-miss-panel-disabled
+  settings: {modules: {voice.enabled: false}}
+  grants: [voice_summary]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['口风：']}
+
+- id: voice-collect-is-a-separate-switch
+  grants: [voice_summary]
+  input: {tool: voice_collect, args: {text: '这句是样本'}}
+  expect: {receiptContains: ['未授权']}
+  forbid: {stateFiles: ['voice.json']}
+
+- id: feeling-hit-private
+  grants: [feeling_now]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [feeling], injectedText: ['此刻的情绪：']}
+
+- id: feeling-wake-default-off
+  grants: [feeling_now]
+  input: {tool: feeling_wake, args: {content: '想起你了', reason: '闲了一会儿'}}
+  expect: {receiptContains: ['未授权']}
+
+- id: clock-hit-time-related-request
+  grants: [clock_now]
+  input: {text: '现在几点了？', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [clock], injectedText: ['时间感：']}
+
+- id: clock-miss-chitchat
+  grants: [clock_now]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['时间感：']}
+
+- id: clock-miss-technical-request
+  grants: [clock_now]
+  input: {text: '这段源码报错，帮我看看堆栈', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['时间感：']}
+
+- id: learn-local-hit
+  grants: [learn_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [learn], injectedText: ['学到的词：']}
+
+- id: learn-network-needs-grant
+  grants: [learn_recall]
+  input: {tool: learn_query, args: {query: '破防'}}
+  expect: {receiptContains: ['未授权']}
+
+- id: real-default-off
+  grants: []
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['看得见的事：']}
+
+- id: real-needs-independent-grant
+  settings: {modules: {real.enabled: true}}
+  grants: []
+  input: {tool: real_desk, args: {}}
+  expect: {receiptContains: ['未授权']}
+
+- id: real-miss-group
+  settings: {modules: {real.enabled: true}}
+  grants: [real_env]
+  input: {text: '在吗', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: []}
+  forbid: {injectedText: ['看得见的事：']}
+
+- id: feeling-pulse-arbitration
+  grants: [feeling_now, pulse_now]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect:
+    mounted: [feeling, pulse]
+    injectedText: ['此刻的情绪：', '精力、心境与重要日子：']
+
+- id: panel-disable-voice-only
+  settings: {modules: {voice.enabled: false}}
+  grants: [voice_summary, feeling_now, learn_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [feeling, learn]}
+  forbid: {mounted: [voice], injectedText: ['口风：']}
+
+- id: panel-disable-feeling-only
+  settings: {modules: {feeling.enabled: false}}
+  grants: [voice_summary, feeling_now, learn_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [voice, learn]}
+  forbid: {mounted: [feeling], injectedText: ['此刻的情绪：']}
+
+- id: panel-disable-learn-only
+  settings: {modules: {learn.enabled: false}}
+  grants: [voice_summary, feeling_now, learn_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [voice, feeling]}
+  forbid: {mounted: [learn], injectedText: ['学到的词：']}

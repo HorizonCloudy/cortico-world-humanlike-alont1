@@ -41,5 +41,6 @@ export type {
   ValidationIssue,
   ValidationResult,
 } from './types.ts'
+export { panelDefaults } from './panel.ts'
 export { normalizePath, validatePack } from './validate.ts'
 export type { PathResult } from './validate.ts'

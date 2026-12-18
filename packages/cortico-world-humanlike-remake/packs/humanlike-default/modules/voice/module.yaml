@@ -1,0 +1,29 @@
+# 状态命名空间：humanlike-default/voice（<dataDir>/humanlike-remake/state/ 下；卸载不删档）
+# 样本是跨会话的长期资料：按包共用一档，不按会话分区（提示词与面板都写明了隐私影响）。
+# 采集是单独的能力：voice_collect 走 state.write.voice（B 级），默认没有授权，
+# 每次启用期都要在面板单独确认；voice_summary 只读已有样本（A 级会话范围）。
+# 没有授权时模块照样可以挂载（只读工具可用），但采集工具不可用、不自动收集聊天。
+# 群聊不裁剪：口风是「怎么说」，在群里同样适用；采集仍要单独授权，不会自动收群聊。
+id: voice
+when: [always]
+unless: []
+inject: [turn_event, tool_receipt]
+priority: 45
+prompt: modules/voice/prompt.md
+enabledBy: voice.enabled
+tools:
+  - id: voice_summary
+    implementation: builtin.voice_summary
+    permissions: [session.read.voice]
+    input: {type: object, properties: {}, additionalProperties: false}
+    output: {text: string}
+  - id: voice_collect
+    implementation: builtin.voice_collect
+    permissions: [state.write.voice]
+    input:
+      type: object
+      properties:
+        text: {type: string}
+        clear: {type: boolean}
+      additionalProperties: false
+    output: {text: string}

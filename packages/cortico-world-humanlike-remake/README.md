@@ -148,18 +148,21 @@
 
 `enabled` 默认 `true`：主动联系是「人味」的核心行为，默认开着才像有人会主动想起你；静默时段、最小间隔与每日额度已经限住打扰，不想收可以在配置里关掉（关掉后意图仍可登记，但不会发送）。
 
-## 默认包 humanlike-default（#12）
+## 默认包 humanlike-default（#12、#13）
 
-随壳分发在 `<packageDir>/packs/humanlike-default/`，首次启用且没有别的配置时是默认挂载的包。初始选中的五项（v6 的 custom 初始集）：affinity、life、together、mind、pulse。
+随壳分发在 `<packageDir>/packs/humanlike-default/`，首次启用且没有别的配置时是默认挂载的包。初始选中的五项（v6 的 custom 初始集）：affinity、life、together、mind、pulse；#13 又加了 voice、feeling、clock、learn（默认开）与 real（默认关）。
 
 - **数据布局**：模块状态在 `<dataDir>/humanlike-remake/state/<包 id>/<模块 id>/<名>.json`（命名空间由 `moduleNamespace(packId, moduleId)` 构造，两段都复用共享的 `PACK_ID_PATTERN`）。按包 id 分层：包升级沿用同一份档案，卸载包不删档；实现只拿到自己模块的命名空间。
 - **身份与作用域**：affinity 的 person/group 只接受当前会话里实际发言人的稳定 id 与当前群键（`ctx.speakerIds` / `ctx.senderKeys`），引用文本、昵称、别处的人一律拒绝；读也只读当前会话能确定的对象，A 级授权不变成跨会话读取。同名者靠 id 区分，不合并。
-- **面板开关**：授权面板的 `modules` / `setModule` 逐项停用或启用；存储键是 `moduleSwitchKey(包 id, 面板键)`，切包不沿用上一包的停用状态。停用只影响挂载与注入，档案和授权记录保留（`setModule` 只改 `modules` 段）。
-- **群聊裁剪**：pulse 声明 `unless: [scene_group]`。v6 §6.1 的旧 group 预设把 pulse 列为选中模块，但选中不等于当轮挂载（选中、挂载、授权是三件事）：群聊不把她的私人精力/心境带进去，代价是群里 pulse 工具也不可用。这个取舍由测试钉住。
+- **面板开关与默认值**：授权面板的 `modules` / `setModule` 逐项停用或启用；存储键是 `moduleSwitchKey(包 id, 面板键)`，切包不沿用上一包的停用状态。判定顺序是「设置文件里的显式值 → 包面板声明的 `default` → 启用」：`real.enabled` 的 `default: false` 因此真正生效。停用只影响挂载与注入，档案和授权记录保留（`setModule` 只改 `modules` 段）。
+- **群聊裁剪**：pulse、mind、together 声明 `unless: [scene_group]`。v6 §6.1 的旧 group 预设把它们列为选中模块，但选中不等于当轮挂载（选中、挂载、授权是三件事）：群聊不带进私人精力/心境/念头/共同经历，代价是群里对应工具也不可用。这个取舍由测试钉住。feeling、learn、voice 不裁剪：语气和学词在群里同样适用，各自的敏感工具仍要单独授权；real 也排除群聊（本机信息不进多人场合）。
 - **不报内部数值**：pulse 回执只说档位和一句提示，不给精力百分比或剩余分钟；短期心境不替代长期关系。
-- **主动联系**：life 绑定 `builtin.proactive_intent`（工具 `life_contact`），只登记意图；静默时段、间隔、每日额度与婉拒退避由壳调度器判定，包绕不过去。
+- **主动联系**：life 绑定 `builtin.proactive_intent`（工具 `life_contact`），feeling 的闲置唤醒绑定 `builtin.feeling_wake`，都只登记意图；静默时段、间隔、每日额度与婉拒退避由壳调度器判定，包绕不过去。闲置唤醒还要求最近一封来信超过 30 分钟，活跃时直接拒绝登记。
+- **联网（learn）**：`learn_query` 走壳注入的网络端口（生产是全局 `fetch`，测试是假实现），只请求 `https://zh.wikipedia.org` 允许清单、带 8s 超时、不重试、不跟随重定向、响应有 64 KiB 上限；默认没有 B 级授权。查询词先与当前会话原话核对，无法核对（没有当轮边界或发送者范围）时也拒绝外发，不跳过核对。核对是尽力而为：只比当前会话最近 200 条、逐字包含。
+- **本机观察（real）**：默认关闭且每次调用都要 C 级确认。`real_env` 只读系统、架构、内核三项；`real_desk` 在当前壳入口没有窗口/进程能力时明确说读不到，不假装看见，也不写状态。
+- **状态是跨会话长期资料**：voice 样本与 learn 笔记按包共用一档（不按会话分区），提示词与面板都写明这一点；affinity/together 等按会话或发言人分键，不混为一谈。
 
-未做：声明式测试运行器（`tests/cases.yaml` 由 #25 解释，本包不自带解释器）；除 `enabled` 以外的面板参数（条数上限、是否带精力等）没有读取方，所以没有列进 `panel/fields.yaml`，等壳接上读取方再加。
+未做：声明式测试运行器（`tests/cases.yaml` 由 #25 解释，本包不自带解释器）；除 `enabled`（及其 `default`）以外的面板参数（条数上限、是否带精力等）没有读取方，所以没有列进 `panel/fields.yaml`，等壳接上读取方再加。
 
 ## 开发
 

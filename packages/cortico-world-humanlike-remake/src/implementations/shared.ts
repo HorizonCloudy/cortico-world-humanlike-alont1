@@ -6,7 +6,9 @@
  * registry 原样再导出它，外部（operation-journal、测试）的导入路径不变。
  */
 import { BUILTIN_IMPLEMENTATIONS } from 'humanlike-playbook-schema';
-import type { ImplementationContext } from '../registry.ts';
+import type { EventEnvelope } from 'cortico/core/types.ts';
+import type { ImplementationContext, ImplementationResult } from '../registry.ts';
+import type { ProactiveDeclaration } from '../proactive/types.ts';
 import { isRecord } from '../util.ts';
 
 /**
@@ -134,7 +136,10 @@ export function currentGroupOf(senderKeys: ReadonlySet<string>, raw: unknown): s
   return canonical;
 }
 
-/** 调用时刻：宿主给出时用它的，单测直接调用时退回系统时钟。 */
+/** 调用时刻：宿主给出时用它的。
+ *
+ * 只有直接调用实现（单测、诊断脚本）才缺 ctx.now 而退回系统时钟；生产路径一定传，
+ * 所以退回只影响测试/诊断里的默认值估算，不参与任何生产判定。 */
 export function nowOf(now: Date | undefined): Date {
   return now ?? new Date();
 }
@@ -144,27 +149,101 @@ export function timezoneOf(timezone: string | undefined): string {
   return timezone === undefined || timezone.trim() === '' ? 'UTC' : timezone;
 }
 
-/** 指定时区的本地日期（YYYY-MM-DD）。 */
-export function localDate(now: Date, timezone: string): string {
-  return new Intl.DateTimeFormat('en-CA', {
+/** 宿主时区下的一份时间事实；日期、钟点、星期只解析一次。 */
+export interface LocalParts {
+  /** YYYY-MM-DD。 */
+  readonly date: string;
+  /** 中文日期：12月18日。 */
+  readonly monthDay: string;
+  /** HH:MM（24 小时制）。 */
+  readonly clock: string;
+  readonly weekday: string;
+  /** 0–23。 */
+  readonly hour: number;
+  /** 0–59。 */
+  readonly minute: number;
+}
+
+/** 指定时区的日期、时刻与星期；全部来自 Intl，不依赖进程本地时区。 */
+export function localParts(now: Date, timezone: string): LocalParts {
+  const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: timezone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  }).format(now);
-}
-
-/** 指定时区的本地小时（0–23，小数按分钟折算）。 */
-export function localHour(now: Date, timezone: string): number {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
     hour: '2-digit',
     minute: '2-digit',
     hourCycle: 'h23',
   }).formatToParts(now);
-  const hour = Number(parts.find((part) => part.type === 'hour')?.value ?? '0');
-  const minute = Number(parts.find((part) => part.type === 'minute')?.value ?? '0');
-  return hour + minute / 60;
+  const get = (type: Intl.DateTimeFormatPartTypes): string =>
+    parts.find((part) => part.type === type)?.value ?? '';
+  const month = get('month');
+  const day = get('day');
+  const hour = Number(get('hour')) % 24;
+  const minute = Number(get('minute'));
+  return {
+    date: `${get('year')}-${month}-${day}`,
+    monthDay: `${Number(month)}月${Number(day)}日`,
+    clock: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+    weekday: new Intl.DateTimeFormat('zh-CN', { timeZone: timezone, weekday: 'short' }).format(now),
+    hour,
+    minute,
+  };
+}
+
+/** 指定时区的本地日期（YYYY-MM-DD）。 */
+export function localDate(now: Date, timezone: string): string {
+  return localParts(now, timezone).date;
+}
+
+/** 指定时区的本地小时（0–23，小数按分钟折算）。 */
+export function localHour(now: Date, timezone: string): number {
+  const parts = localParts(now, timezone);
+  return parts.hour + parts.minute / 60;
+}
+
+/** 按会话读事件库的结果：要么是窗口内的事件，要么是拒绝读取的原因。 */
+export type SessionScan =
+  | { readonly ok: true; readonly events: readonly EventEnvelope[] }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * 当前会话在当轮边界之前的最近事件窗口；所有「按会话读事件库」的实现共用。
+ *
+ * 边界必须是安全整数且 ≥ 1，发送者范围必须非空：任一条件不满足就拒绝读取，
+ * 不退化成整库可读。limit 从区间末尾取，窗口内先过滤再截断，调用方自己再按
+ * 来信/请求/发送者过滤，不各写一套边界校验。
+ */
+export function scanSessionEvents(ctx: ImplementationContext, limit: number): SessionScan {
+  const before = ctx.beforeCursor;
+  if (before === undefined || !Number.isSafeInteger(before) || before < 1) {
+    return { ok: false, reason: '无法确定当前会话的历史边界（没有当轮上下文），拒绝读取事件库。' };
+  }
+  if (ctx.senderKeys.size === 0) {
+    return { ok: false, reason: '无法确定当前会话的发送者范围，拒绝读取事件库。' };
+  }
+  const events = ctx.store.range({
+    toCursor: before - 1,
+    origin: 'external',
+    ...(ctx.senderKeys.size === 1 ? { senderKey: [...ctx.senderKeys][0] } : {}),
+    limit,
+  });
+  return { ok: true, events: events.filter((event) => event.cursor < before) };
+}
+
+/**
+ * 登记主动联系意图：通用工具与 feeling 的闲置唤醒共用这一份收口。
+ * 入口不支持是参数错误（确定失败，无副作用）；登记被拒（重复、队列满、台账不可写）
+ * 是确定失败，不伪装成成功回执；真正发送仍由调度器决定。
+ */
+export function registerProactive(
+  ctx: ImplementationContext,
+  declaration: ProactiveDeclaration,
+): ImplementationResult {
+  const enqueue = ctx.enqueueProactive;
+  if (enqueue === undefined) throw new ImplementationArgError('当前入口不支持主动联系意图');
+  const result = enqueue(declaration);
+  return result.ok ? { text: result.text } : { text: result.text, failed: true };
 }
 
 /** 两个本地日期（YYYY-MM-DD）之间差几天；用于重要日子的临近日。 */

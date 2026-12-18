@@ -5,7 +5,7 @@
  */
 import { BUILTIN_IMPLEMENTATIONS } from 'humanlike-playbook-schema';
 import type { ImplementationInfo } from 'humanlike-playbook-schema';
-import type { EventEnvelope, EventStoreReader } from 'cortico/core/types.ts';
+import type { EventStoreReader } from 'cortico/core/types.ts';
 import { isIncomingEvent, isRequestEvent } from './turn.ts';
 import { parseProactiveDeclaration } from './proactive/declaration.ts';
 import type { ProactiveDeclaration, ProactiveEnqueue } from './proactive/types.ts';
@@ -15,7 +15,12 @@ import { LIFE_NOW, LIFE_UPDATE } from './implementations/life.ts';
 import { TOGETHER_NOTE, TOGETHER_RECALL } from './implementations/together.ts';
 import { MIND_LIST, MIND_REGISTER, MIND_RESOLVE } from './implementations/mind.ts';
 import { PULSE_NOW, PULSE_UPDATE } from './implementations/pulse.ts';
-import { ImplementationArgError, permissionsOf } from './implementations/shared.ts';
+import { VOICE_COLLECT, VOICE_SUMMARY } from './implementations/voice.ts';
+import { FEELING_FEEL, FEELING_NOW, FEELING_WAKE } from './implementations/feeling.ts';
+import { CLOCK_NOW } from './implementations/clock.ts';
+import { LEARN_NOTE, LEARN_QUERY, LEARN_RECALL } from './implementations/learn.ts';
+import { REAL_DESK, REAL_ENV } from './implementations/real.ts';
+import { ImplementationArgError, permissionsOf, registerProactive, scanSessionEvents } from './implementations/shared.ts';
 
 // 错误形状的唯一来源在 implementations/shared.ts（实现先于本文件加载，不能反向引用）；
 // 对外仍从 registry 导入，operation-journal 与测试的用法不变。
@@ -26,6 +31,22 @@ export { ImplementationArgError };
  * 这是语义上的具名类型，不只是一个裸 number：实现必须按「开区间上界」解释。
  */
 export type BeforeCursor = number;
+
+/** 网络响应的最小形状：只取状态与正文，不暴露头、流或全局对象。 */
+export interface FetchResponseLike {
+  readonly ok: boolean;
+  readonly status: number;
+  text(): Promise<string>;
+}
+
+/**
+ * 网络端口：实现不直接摸全局 fetch，由壳注入。
+ * 生产是全局 fetch，测试是假实现；调用方自己负责 https 允许清单、超时与「不重试」。
+ */
+export type FetchPort = (
+  url: string,
+  init: { readonly signal?: AbortSignal; readonly redirect?: 'error' },
+) => Promise<FetchResponseLike>;
 
 /**
  * 执行实现时可用的宿主事实；不含模型，也不含网络。
@@ -70,6 +91,16 @@ export interface ImplementationContext {
   readonly now?: Date;
   /** 宿主时区（WorldContext.timezone）；缺省 UTC，单测不依赖本机时区。 */
   readonly timezone?: string;
+  /**
+   * 网络端口；入口不提供时为 undefined，联网实现必须如实说不可用，绝不摸全局 fetch。
+   * 生产由壳注入全局 fetch，测试注入假实现。
+   */
+  readonly fetch?: FetchPort;
+  /**
+   * 本批来信里最晚的信封时刻；闲置判定用它。
+   * 缺省表示无法确定最近活跃时间，实现必须拒绝而不是当成「一直闲置」。
+   */
+  readonly lastActivityAt?: Date;
   /**
    * 宿主放弃本次调用时触发（关机、循环换代、跨进程代理超时）。
    * 耗时或会产生副作用的实现必须在提交副作用前检查它；中止后不得继续写。
@@ -128,26 +159,12 @@ const LOCAL_DICTIONARY: RegisteredImplementation = {
       // 只校验、不读不写：满足 ImplementationArgError「副作用之前抛出」的契约。
       throw new ImplementationArgError('term 必须是非空字符串');
     }
-    const before = ctx.beforeCursor;
-    if (before === undefined || !Number.isSafeInteger(before) || before < 1) {
-      return {
-        text: `无法确定「${term}」的历史边界（当前会话没有当轮上下文），拒绝读取本地词典。`,
-      };
-    }
-    if (ctx.senderKeys.size === 0) {
-      return { text: '无法确定当前会话的发送者范围，拒绝读取本地词典。' };
-    }
+    // 边界校验只有 shared.scanSessionEvents 一份：安全整数、≥1、发送者范围非空。
+    const scan = scanSessionEvents(ctx, HISTORY_SCAN_LIMIT);
+    if (!scan.ok) return { text: `${scan.reason}无法查「${term}」的本地词典。` };
 
-    // 只在边界之前、当前会话发送者的事件里找；origin 过滤掉内部来源。
-    const scanned: EventEnvelope[] = ctx.store.range({
-      toCursor: before - 1,
-      origin: 'external',
-      ...(ctx.senderKeys.size === 1 ? { senderKey: [...ctx.senderKeys][0] } : {}),
-      limit: HISTORY_SCAN_LIMIT,
-    });
-    const entries = scanned.filter(
+    const entries = scan.events.filter(
       (event) =>
-        event.cursor < before &&
         isIncomingEvent(event) &&
         ctx.senderKeys.has(event.senderKey ?? '') &&
         !isRequestEvent(event) &&
@@ -183,11 +200,8 @@ const PROACTIVE_INTENT: RegisteredImplementation = {
     // 先校验、后登记：参数错误必须在任何写入之前抛出。
     const parsed = parseProactiveDeclaration(args);
     if (!parsed.ok) throw new ImplementationArgError(parsed.reason);
-    const enqueue = ctx.enqueueProactive;
-    if (enqueue === undefined) throw new ImplementationArgError('当前入口不支持主动联系意图');
-    const result = enqueue(parsed.value);
-    // 登记被拒（重复、队列满、台账不可写）是确定失败：不伪装成成功回执。
-    return result.ok ? { text: result.text } : { text: result.text, failed: true };
+    // 登记收口与 feeling 的闲置唤醒共用一份（shared.registerProactive）。
+    return registerProactive(ctx, parsed.value);
   },
 };
 
@@ -206,6 +220,18 @@ const ALL: readonly RegisteredImplementation[] = [
   MIND_RESOLVE,
   PULSE_NOW,
   PULSE_UPDATE,
+  // 默认包 humanlike-default 的其余五个模块（#13）。
+  VOICE_SUMMARY,
+  VOICE_COLLECT,
+  FEELING_NOW,
+  FEELING_FEEL,
+  FEELING_WAKE,
+  CLOCK_NOW,
+  LEARN_RECALL,
+  LEARN_NOTE,
+  LEARN_QUERY,
+  REAL_DESK,
+  REAL_ENV,
 ];
 
 export const IMPLEMENTATIONS: ReadonlyMap<string, RegisteredImplementation> = new Map(

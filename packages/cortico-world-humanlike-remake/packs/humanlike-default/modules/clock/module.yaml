@@ -1,0 +1,17 @@
+# 状态命名空间：humanlike-default/clock（无状态：只用宿主时间与时区，不写状态）
+# 只在「直接问事/请求」且「与时间有关」的一轮挂载（direct_request + time_related，两者都满足）：
+# 闲聊、技术请求或与时间无关的问题不注入时间。
+# 时间来源是 ctx.now 与 ctx.timezone（宿主已有），不另建时间源、不读本机时钟。
+id: clock
+when: [direct_request, time_related]
+unless: []
+inject: [turn_event, tool_receipt]
+priority: 5
+prompt: modules/clock/prompt.md
+enabledBy: clock.enabled
+tools:
+  - id: clock_now
+    implementation: builtin.clock_now
+    permissions: [session.read.clock]
+    input: {type: object, properties: {}, additionalProperties: false}
+    output: {text: string}

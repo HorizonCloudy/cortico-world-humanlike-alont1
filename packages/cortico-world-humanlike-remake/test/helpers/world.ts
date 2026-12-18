@@ -51,6 +51,8 @@ export interface PushOptions {
   readonly senderKey?: string;
   /** 写进 meta.sessionKey；宿主没有事件到 session 的映射，测试用它标明归属。 */
   readonly sessionKey?: string;
+  /** 信封时刻；缺省用 epoch 0（多数测试不关心时间，闲置判定需要时显式给）。 */
+  readonly ts?: string;
 }
 
 /** 推一封真正进上下文的新来信。 */
@@ -61,7 +63,7 @@ export async function pushIncoming(host: FakeHost, text: string, options: PushOp
   };
   await host.pushEvent({
     type: 'test.message',
-    ts: new Date(0).toISOString(),
+    ts: options.ts ?? new Date(0).toISOString(),
     source: 'test',
     text,
     ...(options.senderKey === undefined ? {} : { senderKey: options.senderKey }),

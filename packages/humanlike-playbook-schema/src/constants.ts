@@ -38,6 +38,8 @@ export const ALLOWED_FILE_EXTENSIONS: readonly string[] = ['.md', '.markdown', '
 export const TRIGGER_VOCABULARY: readonly string[] = [
   'always',
   'direct_request',
+  // 本轮本人正文与时间/时段/日期有关；由壳的当轮归一化判定，纯提示词包不依赖它。
+  'time_related',
   'quoted_only',
   'forwarded_only',
   'history_only',

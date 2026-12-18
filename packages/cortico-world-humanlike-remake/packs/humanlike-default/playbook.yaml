@@ -8,6 +8,11 @@ modules:
   - modules/mind/module.yaml
   - modules/pulse/module.yaml
   - modules/life/module.yaml
+  - modules/voice/module.yaml
+  - modules/feeling/module.yaml
+  - modules/clock/module.yaml
+  - modules/learn/module.yaml
+  - modules/real/module.yaml
 panel: panel/fields.yaml
 tests: tests/cases.yaml
 always: always.md

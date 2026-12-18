@@ -5,11 +5,13 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
+import assert from 'node:assert/strict';
 import type { ToolOutcome } from 'cortico/core/types.ts';
 import { moduleSwitchKey, sessionScope } from '../../src/index.ts';
 import type { HumanlikeRemakeSection } from '../../src/index.ts';
 import { HumanlikeRemakeWorld } from '../../src/index.ts';
 import type { Clock } from '../../src/clock.ts';
+import type { FetchPort } from '../../src/registry.ts';
 import { makeFakeHost } from './fake-host.ts';
 import type { FakeHost } from './fake-host.ts';
 import { writeSettings } from './grants.ts';
@@ -34,6 +36,33 @@ export const READ_TOOLS = [
   'pulse_now',
 ] as const;
 
+/** 各模块提示词开头唯一的标记句；测试只按它判断「正文有没有进通道」。 */
+export const MODULE_MARKERS: Readonly<Record<string, string>> = {
+  affinity: '交情：',
+  life: '作息：',
+  together: '一起经历过的事：',
+  mind: '惦记的事：',
+  pulse: '精力、心境与重要日子：',
+  voice: '口风：',
+  feeling: '此刻的情绪：',
+  clock: '时间感：',
+  learn: '学到的词：',
+  real: '看得见的事：',
+};
+
+export function assertInjected(note: string | null, module: string): void {
+  const marker = MODULE_MARKERS[module];
+  assert.ok(marker !== undefined, `未知模块：${module}`);
+  assert.ok(note !== null, `${module}：本轮应有附注`);
+  assert.ok(note.includes(marker), `${module} 的正文应进入附注：\n${note}`);
+}
+
+export function assertNotInjected(note: string | null, module: string): void {
+  const marker = MODULE_MARKERS[module];
+  assert.ok(marker !== undefined, `未知模块：${module}`);
+  assert.ok(note === null || !note.includes(marker), `${module} 不应注入：\n${note ?? ''}`);
+}
+
 export interface DefaultHarness {
   readonly world: HumanlikeRemakeWorld;
   readonly cfg: HumanlikeRemakeSection;
@@ -53,6 +82,8 @@ export interface HarnessOptions {
   readonly packageDir?: string;
   /** 注入时钟：实现拿到的 now 与授权过期都按它算，测试不依赖系统时间。 */
   readonly clock?: Clock;
+  /** 注入网络端口：联网实现用它，测试不出网。 */
+  readonly fetch?: FetchPort;
   readonly start?: boolean;
 }
 
@@ -132,6 +163,7 @@ export async function harness(t: TestContext, options: HarnessOptions = {}): Pro
     packageDir: options.packageDir ?? PACKAGE_DIR,
     timezone: 'UTC',
     ...(options.clock === undefined ? {} : { clock: options.clock }),
+    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
   });
   t.after(async () => {
     await world.stop();
@@ -149,16 +181,18 @@ export async function harness(t: TestContext, options: HarnessOptions = {}): Pro
   };
 }
 
-/** 私聊来信：发言人可认。 */
+/** 私聊来信：发言人可认。at 给信封时刻（闲置判定等需要）。 */
 export const askPrivate = (
   h: DefaultHarness,
   text: string,
   meta: Record<string, unknown> = {},
+  at?: Date,
 ): Promise<string | null> =>
   ask(h.host, text, {
     senderKey: SENDER_A,
     sessionKey: SESSION_A,
     meta: { sender: { openid: 'u-a' }, ...meta },
+    ...(at === undefined ? {} : { ts: at.toISOString() }),
   });
 
 /** 群聊来信：发言人可认，会话与发送者键都是群。 */
@@ -210,6 +244,8 @@ export function invokePanel(h: DefaultHarness, method: string, args: unknown[] =
 /**
  * B 级写工具的完整确认流程：先拿到待确认请求，再经面板确认，最后换新 operationId 执行。
  * 返回第一次（未授权）与第二次（已授权）的回执正文。
+ * overrides.operationId 作为前缀：同一模块在同一测试里走两次流程时，用不同前缀避开
+ * 「operationId 已用于另一次调用」的去重拒绝。
  */
 export async function authorizeAndExec(
   h: DefaultHarness,
@@ -218,12 +254,13 @@ export async function authorizeAndExec(
   args: Record<string, unknown>,
   overrides: ExecOverrides = {},
 ): Promise<{ readonly before: string; readonly after: string }> {
-  const first = await exec(h, moduleId, toolId, args, { ...overrides, operationId: `op-${moduleId}-ask` });
+  const prefix = overrides.operationId ?? `op-${moduleId}`;
+  const first = await exec(h, moduleId, toolId, args, { ...overrides, operationId: `${prefix}-ask` });
   const pending = (await invokePanel(h, 'pending')) as Array<{ id: string; tool: { toolId: string } }>;
   const request = pending.find((item) => item.tool.toolId === toolId);
   if (request === undefined) throw new Error(`没有 ${toolId} 的待确认请求：${textOf(first)}`);
   await invokePanel(h, 'confirm', [request.id]);
-  const second = await exec(h, moduleId, toolId, args, { ...overrides, operationId: `op-${moduleId}-do` });
+  const second = await exec(h, moduleId, toolId, args, { ...overrides, operationId: `${prefix}-do` });
   return { before: textOf(first), after: textOf(second) };
 }
 

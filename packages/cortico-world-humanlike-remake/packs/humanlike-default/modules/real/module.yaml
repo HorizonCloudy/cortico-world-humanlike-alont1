@@ -1,0 +1,23 @@
+# 状态命名空间：humanlike-default/real（无状态：不写任何本机信息）
+# 默认关闭：real.enabled 的面板 default 是 false，壳在没写过设置时按它判定，模块不挂载。
+# 即使显式打开，两个工具都是 C 级（local.*）：每次调用都要在面板单独确认，没有常驻授权。
+# 群聊不挂载（unless: scene_group）：本机信息不进多人场合，这是硬保证，不靠提示词自觉。
+# 能力：real_env 只读系统/架构/内核三项；real_desk 当前入口没有窗口/进程能力，如实说读不到。
+id: real
+when: [always]
+unless: [scene_group]
+inject: [turn_event, tool_receipt]
+priority: 1
+prompt: modules/real/prompt.md
+enabledBy: real.enabled
+tools:
+  - id: real_desk
+    implementation: builtin.real_desk
+    permissions: [local.window]
+    input: {type: object, properties: {}, additionalProperties: false}
+    output: {text: string}
+  - id: real_env
+    implementation: builtin.real_env
+    permissions: [local.env]
+    input: {type: object, properties: {}, additionalProperties: false}
+    output: {text: string}

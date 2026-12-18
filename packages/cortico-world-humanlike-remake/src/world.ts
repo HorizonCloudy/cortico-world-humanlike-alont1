@@ -34,7 +34,7 @@ import type {
   WorldLamp,
   WorldWebUiDecl,
 } from 'cortico/core/types.ts';
-import { SKIP_REASON_TEXT } from 'humanlike-playbook-schema';
+import { SKIP_REASON_TEXT, panelDefaults } from 'humanlike-playbook-schema';
 import type { ModuleManifest, ToolBinding, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
 import { checkArgs } from './args.ts';
 import { channelTexts, promptTextOf } from './channels.ts';
@@ -70,7 +70,7 @@ import {
   type ReceiptBase,
 } from './receipts.ts';
 import { OperationJournal, execFailure, execRejection } from './operation-journal.ts';
-import { IMPLEMENTATIONS, type RegisteredImplementation } from './registry.ts';
+import { IMPLEMENTATIONS, type FetchPort, type RegisteredImplementation } from './registry.ts';
 import { ModuleStateStore } from './state.ts';
 import { PROACTIVE_PANEL, invokeProactive } from './proactive/panel.ts';
 import { ProactiveScheduler } from './proactive/scheduler.ts';
@@ -105,6 +105,9 @@ const OPERATION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const PACK_REFRESH_MS = 5000;
 const ENV_PREFIX_VAR = 'humanlike_static_prefix';
 
+/** 生产网络端口：只转发到全局 fetch，实现拿不到别的全局对象。 */
+const GLOBAL_FETCH: FetchPort = (url, init) => globalThis.fetch(url, init);
+
 export interface HumanlikeRemakeOptions {
   readonly cfg: HumanlikeRemakeSection;
   readonly botDir: string;
@@ -130,6 +133,11 @@ export interface HumanlikeRemakeOptions {
    * 只在测试里用来模拟慢实现/超时，生产不传。
    */
   readonly implementations?: ReadonlyMap<string, RegisteredImplementation>;
+  /**
+   * @internal 测试缝：网络端口；缺省用全局 fetch。
+   * 只在测试里注入假实现，生产不传。
+   */
+  readonly fetch?: FetchPort;
 }
 
 /* ── 小工具 ───────────────────────────────────────────────────────── */
@@ -179,6 +187,8 @@ export class HumanlikeRemakeWorld implements World {
 
   private readonly opts: HumanlikeRemakeOptions;
   private readonly clock: Clock;
+  /** 网络端口：生产全局 fetch，测试注入假实现；实现只经它联网。 */
+  private readonly fetchPort: FetchPort;
   /** 一次 start–stop 的启用期：B 级范围与 B/C 的单调过期锚点都绑它。 */
   private readonly enablement = new EnablementState();
   private readonly ledger: AuthorizationLedger;
@@ -217,6 +227,7 @@ export class HumanlikeRemakeWorld implements World {
   constructor(opts: HumanlikeRemakeOptions) {
     this.opts = opts;
     this.clock = opts.clock ?? SYSTEM_CLOCK;
+    this.fetchPort = opts.fetch ?? GLOBAL_FETCH;
     this.activePackId = opts.cfg.activePack.trim();
     const dir = join(opts.dataDir, DATA_NAMESPACE);
     // 授权台账与待确认队列都在壳自己的命名空间里，不进包目录。
@@ -420,11 +431,12 @@ export class HumanlikeRemakeWorld implements World {
   ): TurnFacts {
     if (pack === undefined) return { triggers };
 
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
     const disabledModules = new Set<string>();
     const unauthorizedModules = new Set<string>();
     for (const module of pack.modules) {
       // 开关按包分层：同名面板键在别的包里被停用，不影响本包。
-      if (module.enabledBy !== undefined && this.ledger.isModuleDisabled(pack.playbook.id, module.enabledBy)) {
+      if (module.enabledBy !== undefined && !this.moduleEnabled(pack, module.enabledBy, defaults)) {
         disabledModules.add(module.id);
       }
       if (module.tools.length === 0) continue;
@@ -905,6 +917,7 @@ export class HumanlikeRemakeWorld implements World {
       ),
       now: this.clock.wallNow(),
       timezone: this.opts.timezone,
+      fetch: this.fetchPort,
       ...(detail === undefined ? {} : { detail }),
       // 主动联系意图的登记入口：实现只能登记，发送由调度器另行决定。
       enqueueProactive: (declaration) =>
@@ -1041,6 +1054,7 @@ export class HumanlikeRemakeWorld implements World {
         pack: () => this.mountedPack(),
         tools: () => this.panelTools(),
         moduleKeys: () => this.panelModuleKeys(),
+        moduleDefaults: () => this.moduleDefaults(),
         assertWritable: () => {
           const blocked = this.writerBlocked('panel');
           if (blocked !== undefined) throw new Error(`授权操作被拒：${blocked}`);
@@ -1050,6 +1064,26 @@ export class HumanlikeRemakeWorld implements World {
       method,
       args,
     );
+  }
+
+  /**
+   * 模块开关的最终判定：设置文件里的显式值优先，其次是包面板声明的 default，
+   * 都没有时启用。real.enabled 的 default: false 因此真正生效，而不只是文档。
+   */
+  private moduleEnabled(
+    pack: LoadedPack,
+    panelKey: string,
+    defaults: ReadonlyMap<string, unknown> = panelDefaults(pack.files, pack.playbook.panel),
+  ): boolean {
+    const explicit = this.ledger.moduleSetting(pack.playbook.id, panelKey);
+    if (explicit !== undefined) return explicit;
+    return defaults.get(panelKey) !== false;
+  }
+
+  /** 当前包面板字段声明的默认值；包没挂载或没有 panel 时为空表。 */
+  private moduleDefaults(): ReadonlyMap<string, unknown> {
+    if (!this.packState.ok) return new Map();
+    return panelDefaults(this.packState.pack.files, this.packState.pack.playbook.panel);
   }
 
   /**

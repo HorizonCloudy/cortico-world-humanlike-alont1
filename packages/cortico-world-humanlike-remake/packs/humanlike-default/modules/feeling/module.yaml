@@ -1,0 +1,44 @@
+# 状态命名空间：humanlike-default/feeling（<dataDir>/humanlike-remake/state/ 下；卸载不删档）
+# 闲置唤醒是单独的主动联系工具：feeling_wake 走 proactive.contact（B 级），默认没有授权；
+# 最近还有来信（不足闲置阈值）时实现直接拒绝登记，只登记意图，发送由壳的调度器决定。
+# feeling 与 pulse 同时挂载时按 priority 排序（35 > 20）；仲裁规则只写在 always.md 一处。
+# 群聊不裁剪：情绪只调节她自己的语气，在群里同样适用；feeling_wake 仍是单独授权。
+id: feeling
+when: [always]
+unless: []
+inject: [turn_event, tool_receipt]
+priority: 35
+prompt: modules/feeling/prompt.md
+enabledBy: feeling.enabled
+tools:
+  - id: feeling_now
+    implementation: builtin.feeling_now
+    permissions: [session.read.feeling]
+    input: {type: object, properties: {}, additionalProperties: false}
+    output: {text: string}
+  - id: feeling_feel
+    implementation: builtin.feeling_feel
+    permissions: [state.write.feeling]
+    input:
+      type: object
+      properties:
+        axis:
+          type: string
+          enum: [joy, trust, fear, surprise, sadness, disgust, anger, anticipation]
+        delta: {type: number}
+        why: {type: string}
+      required: [axis]
+      additionalProperties: false
+    output: {text: string}
+  - id: feeling_wake
+    implementation: builtin.feeling_wake
+    permissions: [proactive.contact]
+    input:
+      type: object
+      properties:
+        content: {type: string}
+        reason: {type: string}
+        notBefore: {type: string}
+      required: [content, reason]
+      additionalProperties: false
+    output: {text: string}

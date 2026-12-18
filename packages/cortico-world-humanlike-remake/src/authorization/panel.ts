@@ -23,6 +23,11 @@ export interface PanelEnvironment {
   readonly tools: () => readonly PanelTool[];
   /** 当前包模块声明过的面板键（enabledBy），模块开关面板只列这些。 */
   readonly moduleKeys: () => readonly string[];
+  /**
+   * 当前包面板字段声明的默认值（键 → default）。
+   * 设置文件里没写过该键时用它判定开关；例如 real.enabled 默认 false。
+   */
+  readonly moduleDefaults: () => ReadonlyMap<string, unknown>;
   /** 写权不在本世界时抛错。 */
   readonly assertWritable: () => void;
 }

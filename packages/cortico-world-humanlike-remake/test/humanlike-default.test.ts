@@ -1,5 +1,5 @@
 /**
- * 默认包 humanlike-default 的壳内测试：五个模块的挂载、正文通道、逐项停用与状态档案。
+ * 默认包 humanlike-default 的壳内测试：十个模块的挂载、正文通道、逐项停用与状态档案。
  * 全部用合成数据与假宿主；不调模型、不出网、不读本机。
  *
  * 覆盖票 #12 的验收：
@@ -8,6 +8,7 @@
  * - 面板可逐项停用；
  * - 群聊/私聊/工作场景的裁剪；
  * - 有状态模块重启后状态还在、卸载不删档。
+ * #13 的其余五个模块（voice、feeling、clock、learn、real）见 humanlike-default-rest.test.ts。
  */
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -26,10 +27,14 @@ import {
   DEFAULT_PACK_ID,
   DEFAULT_PACK_VERSION,
   GROUP_SESSION,
+  MODULE_MARKERS,
+  READ_TOOLS,
   SESSION_A,
   askGroup,
   askPrivate,
   askUnknown,
+  assertInjected,
+  assertNotInjected,
   authorizeAndExec,
   emptyPackageDir,
   exec,
@@ -39,28 +44,12 @@ import {
 import { tempDir } from './helpers/pack.ts';
 import { PACKAGE_DIR, callList, isFailed, textOf } from './helpers/world.ts';
 
-/** 各模块提示词开头唯一的标记句；测试只按它判断「正文有没有进通道」。 */
-const MARKERS: Readonly<Record<string, string>> = {
-  affinity: '交情：',
-  life: '作息：',
-  together: '一起经历过的事：',
-  mind: '惦记的事：',
-  pulse: '精力、心境与重要日子：',
-};
-
 const MODULES = ['affinity', 'life', 'together', 'mind', 'pulse'] as const;
+/** #13 的五个模块：与 custom 初始五项并列在同一个包里。 */
+const LATER_MODULES = ['voice', 'feeling', 'clock', 'learn', 'real'] as const;
+const ALL_MODULES = [...MODULES, ...LATER_MODULES] as const;
 
-const assertInjected = (note: string | null, module: string): void => {
-  assert.ok(note !== null, `${module}：本轮应有附注`);
-  assert.ok(note.includes(MARKERS[module]!), `${module} 的正文应进入附注：\n${note}`);
-};
-
-const assertNotInjected = (note: string | null, module: string): void => {
-  const marker = MARKERS[module]!;
-  assert.ok(note === null || !note.includes(marker), `${module} 不应注入：\n${note ?? ''}`);
-};
-
-test('默认包通过共享校验器：五个模块、面板与测试文件都合规', () => {
+test('默认包通过共享校验器：十个模块、面板与测试文件都合规', () => {
   const files = readPackDirectory(DEFAULT_PACK_DIR);
   const result = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });
   assert.equal(
@@ -74,7 +63,7 @@ test('默认包通过共享校验器：五个模块、面板与测试文件都�
   assert.equal(result.playbook.panel, 'panel/fields.yaml');
   assert.equal(result.playbook.tests, 'tests/cases.yaml');
   assert.equal(result.playbook.always, 'always.md');
-  assert.deepEqual(result.modules.map((module) => module.id).sort(), [...MODULES].sort());
+  assert.deepEqual(result.modules.map((module) => module.id).sort(), [...ALL_MODULES].sort());
   for (const module of result.modules) {
     assert.equal(module.enabledBy, `${module.id}.enabled`, `${module.id} 的面板键`);
     assert.ok(module.inject.includes('turn_event'), `${module.id} 至少走当轮附注`);
@@ -158,8 +147,10 @@ test('工具回执通道：exec 返回模块正文与实际结果', async (t) =>
   assert.match(textOf(outcome), /还没有 u-a 的交情记录/, '并附上真实查询结果，不编造');
 });
 
-test('有状态模块：重启后状态还在，卸载不删档', async (t) => {
-  const h = await harness(t);
+test('有状态模块：重启后状态还在，卸载不删档（前五个与 voice/feeling/learn）', async (t) => {
+  const h = await harness(t, {
+    readTools: [...READ_TOOLS, 'voice_summary', 'feeling_now', 'learn_recall'],
+  });
   await askPrivate(h, '在吗');
 
   const writes = [
@@ -168,9 +159,12 @@ test('有状态模块：重启后状态还在，卸载不删档', async (t) => {
     ['together', 'together_note', { text: '一起修好了测试', thread: true }, '记下了'],
     ['mind', 'mind_register', { text: '明天问面试结果', why: '她紧张' }, '记好了 [m1]'],
     ['pulse', 'pulse_update', { mood: '开心', reason: '被夸了' }, '记下心境'],
+    ['voice', 'voice_collect', { text: '这句是跨重启的样本' }, '收下了 1 句新样本'],
+    ['feeling', 'feeling_feel', { axis: 'joy', delta: 0.8 }, '拨了一下喜悦'],
+    ['learn', 'learn_note', { kind: 'term', key: '破防', meaning: '防线被击穿' }, '记住了'],
   ] as const;
   for (const [module, tool, args, success] of writes) {
-    const { after } = await authorizeAndExec(h, module, tool, args);
+    const { after } = await authorizeAndExec(h, module, tool, args, { operationId: `op-write-${module}` });
     assert.ok(after.includes(success), `${module} 写入应成功：${after}`);
   }
 
@@ -198,6 +192,9 @@ test('有状态模块：重启后状态还在，卸载不删档', async (t) => {
     ['together', 'together_recall', {}, /一起修好了测试/],
     ['mind', 'mind_list', {}, /明天问面试结果/],
     ['pulse', 'pulse_now', {}, /开心/],
+    ['voice', 'voice_summary', {}, /口风参考/],
+    ['feeling', 'feeling_now', {}, /喜悦高/],
+    ['learn', 'learn_recall', { query: '破防' }, /破防/],
   ] as const;
   for (const [module, tool, args, pattern] of reads) {
     const outcome = await exec(h2, module, tool, args, { operationId: `op-read-${module}` });
@@ -229,6 +226,9 @@ test('有状态模块：重启后状态还在，卸载不删档', async (t) => {
     'together/threads.json',
     'mind/mind.json',
     'pulse/pulse.json',
+    'voice/voice.json',
+    'feeling/feeling.json',
+    'learn/learn.json',
   ];
   for (const rel of archived) {
     assert.equal(
@@ -294,7 +294,7 @@ test('静态前缀负例：五个模块的正文只走当轮附注，不混进�
   const prefix = vars['humanlike_static_prefix'] ?? '';
   assert.match(prefix, /说话像一个真正在听的人/, 'always.md 进前缀');
   for (const module of MODULES) {
-    assert.ok(!prefix.includes(MARKERS[module]!), `${module} 的正文不进静态前缀：\n${prefix}`);
+    assert.ok(!prefix.includes(MODULE_MARKERS[module]!), `${module} 的正文不进静态前缀：\n${prefix}`);
   }
 });
 
@@ -306,7 +306,7 @@ test('工具回执负例：实现报参数错时不附模块正文，也不落�
     followAfter: '不是时间',
   });
   assert.match(after, /参数不合法/);
-  assert.ok(!after.includes(MARKERS['together']!), '失败回执不附模块正文');
+  assert.ok(!after.includes(MODULE_MARKERS['together']!), '失败回执不附模块正文');
   assert.equal(
     existsSync(join(h.stateRoot, DEFAULT_PACK_ID, 'together', 'threads.json')),
     false,
@@ -321,17 +321,21 @@ test('停用后工具不可调用：不返回数据，也不附模块正文', as
   const outcome = await exec(h, 'affinity', 'affinity_lookup', { person: 'u-a' }, { operationId: 'op-disabled' });
   assert.equal(isFailed(outcome), true);
   assert.match(textOf(outcome), /已停用/);
-  assert.ok(!textOf(outcome).includes(MARKERS['affinity']!), '停用后不返回模块正文');
+  assert.ok(!textOf(outcome).includes(MODULE_MARKERS['affinity']!), '停用后不返回模块正文');
 });
 
-test('面板模块开关恰好五个键，且都默认启用', async (t) => {
+test('面板模块开关：十个模块的键都在；壳按 fields.yaml 的 default 显示 real 默认关闭', async (t) => {
   const h = await harness(t);
   const modules = (await invokePanel(h, 'modules')) as Array<{ key: string; enabled: boolean }>;
   assert.deepEqual(
     modules.map((item) => item.key).sort(),
-    MODULES.map((module) => `${module}.enabled`).sort(),
+    ALL_MODULES.map((module) => `${module}.enabled`).sort(),
   );
-  assert.ok(modules.every((item) => item.enabled));
+  // 没写过设置时按包声明的默认值：real 默认关，其余九个默认开。
+  for (const module of [...MODULES, 'voice', 'feeling', 'clock', 'learn'] as const) {
+    assert.equal(modules.find((item) => item.key === `${module}.enabled`)?.enabled, true, module);
+  }
+  assert.equal(modules.find((item) => item.key === 'real.enabled')?.enabled, false, 'real 默认关');
 });
 
 test('面板模块开关：台账读不了时报错，不显示成全部启用', async (t) => {
@@ -413,7 +417,7 @@ test('交情身份：引用里的名字、同名者、别处的人都不误记',
   const quoted = await exec(h, 'affinity', 'affinity_lookup', { person: '小明' }, { operationId: 'op-quoted' });
   assert.equal(isFailed(quoted), true);
   assert.match(textOf(quoted), /当前会话里实际发言的人/);
-  assert.ok(!textOf(quoted).includes(MARKERS['affinity']!));
+  assert.ok(!textOf(quoted).includes(MODULE_MARKERS['affinity']!));
 
   const first = await authorizeAndExec(h, 'affinity', 'affinity_update', { person: 'u-a', callAs: '同名' });
   assert.match(first.after, /记下了/);

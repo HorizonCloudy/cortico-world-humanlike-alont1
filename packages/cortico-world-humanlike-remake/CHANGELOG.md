@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- 默认包 humanlike-default（#13）：voice、feeling、clock、learn、real 五个模块绑定预审实现并写明提示词；每模块正例与反例都有测试。
+- 模块开关按面板默认值：壳按「设置文件显式值 → 包面板 `default` → 启用」判定，`real.enabled` 的 `default: false` 真正生效（此前只写在 fields.yaml 里）。
+- `time_related` 进共享触发词表：当轮归一化识别时间词，clock 改为 `when: [direct_request, time_related]`，技术请求与纯陈述不再注入时间。
+- learn 联网走壳注入的网络端口（生产全局 `fetch`）：https 允许清单、8s 超时、不重试、不跟随重定向、64 KiB 响应上限；私人内容核对在无法核对时 fail-closed，不跳过。
+- real_env 给出最小真实观察（系统/架构/内核）；real_desk 在没有窗口/进程入口时明确说读不到；real 用 `unless: [scene_group]` 硬性排除群聊。
+- feeling 闲置唤醒检查最近来信时间：不足 30 分钟拒绝登记；上下文新增 `lastActivityAt`（来自当轮信封时刻）。
+- voice 采集回执只报真正新增的句数；voice/learn 的状态明确写成跨会话长期资料（按包共用，不按会话分区）。
+- feeling/pulse 仲裁规则收进 always.md 一处；feeling 的 why 真的在 `feeling_now` 里读出来；轴键改为封闭类型并过滤旧档里的未知轴；wake 先去空白再算事件键。
+- learn 的 `why` 参数删掉（没有读取方）；`learn_recall` 区分「没有记录」与「这个类别没有记录」；按会话读事件库的边界校验收敛到 `scanSessionEvents`。
+- clock 的日期/钟点改从共享 `localParts` 取，不再重复一套 Intl。
 - 默认包 humanlike-default（#12）：affinity、life、together、mind、pulse 五个模块绑定预审实现并写明提示词；custom 初始五项、逐项停用、群聊/工作场景裁剪都有正反例。
 - 模块状态改存 `<dataDir>/humanlike-remake/state/<包 id>/<模块 id>/`（`moduleNamespace` 构造，段名复用 `PACK_ID_PATTERN`）；包升级沿用、卸载不删档。
 - 面板新增 `modules` / `setModule`：模块开关按包分层（`moduleSwitchKey`），切包不沿用上一包；`setModule` 只改 `modules` 段，授权记录原样保留；台账读不了时面板报错，不显示成全部启用。

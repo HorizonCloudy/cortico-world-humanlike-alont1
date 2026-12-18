@@ -128,7 +128,10 @@ const PANEL_METHODS: Readonly<Record<string, PanelMethod>> = {
   export: { write: false, run: (service) => service.exportState() },
   // 包面板的模块开关：值存在壳设置文件的 modules 段（ADR 0003），逐项可停用。
   // 存储键含包 id：切包不沿用上一包的停用状态。
-  modules: { write: false, run: (service, env) => service.moduleStates(env.pack(), env.moduleKeys()) },
+  modules: {
+    write: false,
+    run: (service, env) => service.moduleStates(env.pack(), env.moduleKeys(), env.moduleDefaults()),
+  },
   setModule: {
     write: true,
     run: (service, env, args) => service.setModule(args, env.pack(), env.moduleKeys()),
@@ -468,12 +471,14 @@ export class AuthorizationService {
   }
 
   /**
-   * 面板的模块开关：只列当前包声明过的键；没写过设置的一律启用。
+   * 面板的模块开关：只列当前包声明过的键。
+   * 优先级：设置文件里的显式值 → 包面板声明的 default → 启用。
    * 台账读不了时直接报错，不把「读不到停用记录」显示成全部启用。
    */
   moduleStates(
     pack: PackIdentity | undefined,
     keys: readonly string[],
+    defaults: ReadonlyMap<string, unknown> = new Map(),
   ): Array<{ key: string; enabled: boolean }> {
     if (pack === undefined) return [];
     this.ledger.refresh();
@@ -481,7 +486,7 @@ export class AuthorizationService {
     if (error !== undefined) throw new Error(error);
     return [...new Set(keys)].map((key) => ({
       key,
-      enabled: !this.ledger.isModuleDisabled(pack.id, key),
+      enabled: this.ledger.moduleSetting(pack.id, key) ?? defaults.get(key) !== false,
     }));
   }
 

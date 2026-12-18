@@ -225,9 +225,18 @@ export class AuthorizationLedger {
     };
   }
 
-  /** 包内面板键是否被显式停用；缺失按启用。键按包分层，不跨包共用。 */
+  /**
+   * 面板键的显式开关；从没写过设置时 undefined（由包声明的面板默认值决定）。
+   * 键按包分层，不跨包共用。
+   */
+  moduleSetting(packId: string, panelKey: string): boolean | undefined {
+    const value = this.modules[moduleSwitchKey(packId, panelKey)];
+    return typeof value === 'boolean' ? value : undefined;
+  }
+
+  /** 包内面板键是否被显式停用；缺失按启用（不看包默认值，调用方需要时自行合并）。 */
   isModuleDisabled(packId: string, panelKey: string): boolean {
-    return this.modules[moduleSwitchKey(packId, panelKey)] === false;
+    return this.moduleSetting(packId, panelKey) === false;
   }
 
   /** 模块开关的当前快照（导出/备份用）；键是含包 id 的存储键。 */
@@ -237,6 +246,9 @@ export class AuthorizationLedger {
 
   /**
    * 面板逐项停用/启用：只改 modules 段，授权记录原样保留（重新启用不需要再授权）。
+   *
+   * 显式 true 也写进文件：包默认值可能是 false（如 real.enabled），删键会被读回默认关，
+   * 用户刚打开就被静默关掉。写 true 让「显式值 → 包默认 → 启用」的优先级可判定。
    *
    * 「原样」是字面意思：写完先重读磁盘上的设置文件，只替换 modules，
    * authorizedTools（含本版本解析不了、尚未过期的记录）逐字段照抄，
@@ -248,8 +260,7 @@ export class AuthorizationLedger {
     this.assertReadable();
     const key = moduleSwitchKey(packId, panelKey);
     const next = { ...this.modules };
-    if (enabled) delete next[key];
-    else next[key] = false;
+    next[key] = enabled;
 
     this.assertWritable();
     const raw = readJsonFile(this.path);

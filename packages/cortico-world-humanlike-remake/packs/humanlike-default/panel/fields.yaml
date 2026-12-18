@@ -1,11 +1,14 @@
 # 默认包 humanlike-default 的面板字段（声明式）。
 # 值由壳保存在自己的设置里（settings.json 的 modules 段，见 ADR 0003），不进宿主配置。
 # 每项都写：类型、默认、说明、存储、隐私影响、恢复办法。
-# 五个 <模块>.enabled 就是默认选中的五项（v6 的 custom 初始集），默认全为 true；
+# 前五个 <模块>.enabled 就是默认选中的五项（v6 的 custom 初始集），默认全为 true；
+# 后五个是 #13 的模块开关：voice、feeling、clock、learn 默认开，real 默认关。
+# 壳按「设置文件里的显式值 → 这里的 default → 启用」判定开关：real.enabled 的
+# default: false 在没写过设置时真正生效，不只是写在文档里。
 # 逐项停用后该模块不挂载、不注入，但它的档案与授权记录都保留，重新启用即可恢复。
 #
-# 这里只列真正生效的键：壳目前只读 enabled。条数上限、是否带精力等参数没有读取方，
-# 写了 default/type 也不会生效，所以不列（等壳接上读取方再加），不让包作者误以为改默认值有用。
+# 这里只列真正生效的键：壳只读 enabled 键（以及它的 default）。条数上限、是否带精力等参数
+# 没有读取方，写了 default/type 也不会生效，所以不列（等壳接上读取方再加）。
 
 affinity.enabled:
   type: boolean
@@ -51,3 +54,48 @@ pulse.enabled:
   storage: 壳的 settings.json（modules 段，键含包 id）
   privacy: 只读写壳自己的状态目录（state/humanlike-default/pulse）；不观察本机、不联网。
   recover: 在面板里重新打开即可；记录保留。
+
+voice.enabled:
+  type: boolean
+  default: true
+  label: 口风
+  description: 只参考样本的节奏，不照抄原句。采集是另一项能力：voice_collect 需要 B 级单独授权，默认关闭；没有授权时不收集任何聊天。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: 只读写壳自己的状态目录（state/humanlike-default/voice）；样本只来自显式传入的文本，不扫事件库、不联网、不外发。样本按包共用，不按会话分区（跨会话的长期资料）。
+  recover: 在面板里重新打开即可；样本保留。想停采集只需不授予 voice_collect。
+
+feeling.enabled:
+  type: boolean
+  default: true
+  label: 情绪
+  description: 八轴情绪，只调节自身表达，不替他人判断感受。闲置唤醒是另一项能力：feeling_wake 需要 B 级单独授权，默认关闭。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: 只读写壳自己的状态目录（state/humanlike-default/feeling）；不观察本机、不联网，不记录别人的情绪结论。
+  recover: 在面板里重新打开即可；八轴状态保留。
+
+clock.enabled:
+  type: boolean
+  default: true
+  label: 时间感
+  description: 复用宿主时间，只在与时间、时段、日期相关的问题里补充；不另建时间源。关闭后不挂载该模块。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: 不读写任何状态；只用宿主已经提供的时间与时区，不读本机时钟、不联网。
+  recover: 在面板里重新打开即可。
+
+learn.enabled:
+  type: boolean
+  default: true
+  label: 学到的词
+  description: 本地学习笔记。联网查询是另一项能力：learn_query 需要 B 级单独授权，默认关闭；没有授权时只查本地笔记。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: 只读写壳自己的状态目录（state/humanlike-default/learn）；查询词会先与当前会话原话比对，无法核对时不外发。笔记按包共用，不按会话分区（跨会话的长期资料）。
+  recover: 在面板里重新打开即可；笔记保留。
+
+real.enabled:
+  type: boolean
+  default: false
+  label: 看得见的事
+  description: 本机窗口、进程与环境。默认关闭；两项工具都是 C 级，每次调用都要在面板单独确认，没有独立授权时读不到任何本机信息。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: 不写状态；只在 C 级逐次授权内读取。real_env 只读系统、架构、内核三项；real_desk 当前入口没有窗口能力，授权后也如实说读不到。不联网、不进群聊。
+  recover: 默认保持关闭；需要时在面板打开并在每次调用时确认，随时拒绝或撤销。
