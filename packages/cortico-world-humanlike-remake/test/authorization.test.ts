@@ -484,7 +484,7 @@ test('只读时 confirm/deny 被拒且不落盘：队列文件逐字节不变', 
   assert.equal(pending?.status, 'pending', '恢复可写后仍是未处理');
 });
 
-test('待确认队列每次操作重读：外部把请求改成 denied，exec 立即看到', async (t) => {
+test('待确认队列每次操作重读：外部手改请求被完整性校验拒绝', async (t) => {
   const h = await harness(t, {
     modules: [guardedModule(['net_query'])],
     levels: { net_query: 'B' },
@@ -503,7 +503,7 @@ test('待确认队列每次操作重读：外部把请求改成 denied，exec �
 
   const after = await callExec(h.world, execArgs('net_query', 'op-x2'));
   assert.ok(isFailed(after));
-  assert.match(textOf(after), /已被拒绝/, '不靠构造时的内存快照');
+  assert.match(textOf(after), /\[WL-GUARD\] 台账完整性异常/, '外部手改不生效，且明确报完整性异常');
 });
 
 test('待确认请求的过期也看单调时钟：墙上时钟被拨回也过期', async (t) => {
@@ -735,9 +735,13 @@ test('待确认队列在自有命名空间，不进包目录；文件坏时拒�
   const readsBefore = h.host.storeReads();
   const broken = await callExec(restarted, execArgs('local_peek', 'op-d2'));
   assert.ok(isFailed(broken));
-  assert.match(textOf(broken), /待确认队列不可读/);
+  // 外部把队列写坏也是「不是本面板写入」的改动：启动基线先转只读并报告差异。
+  assert.match(textOf(broken), /(待确认队列不可读|启动基线异常)/);
   assert.equal(h.host.storeReads(), readsBefore, '读不了队列就不执行实现');
-  await assert.rejects(() => h.invoke('confirm', 'anything'), /待确认队列不可读/);
+  await assert.rejects(
+    () => h.invoke('confirm', 'anything'),
+    /(待确认队列不可读|授权操作被拒)/,
+  );
 });
 
 test('授权台账坏时 fail-closed：A 与 B 都拒绝，且不新建待确认请求', async (t) => {

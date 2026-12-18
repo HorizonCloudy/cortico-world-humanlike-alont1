@@ -220,6 +220,11 @@ test('壳内往返：导入→启用→授权→触发→执行→返回→卸�
     timezone: 'UTC',
   });
   await packedAway.start(h.host);
+  // 包目录被删是「不是本面板写入」的改动：先转只读并报告差异，人工确认后才继续。
+  assert.match(textOf(await callList(packedAway, SESSION_A)), /启动基线异常/);
+  const invokeAway = packedAway.webUi().invoke;
+  assert.ok(invokeAway);
+  await invokeAway('authorization', 'acceptBaseline', []);
   assert.ok(
     textOf(await callList(packedAway, SESSION_A)).includes(`${IDIOM_PACK_ID}@${IDIOM_PACK_VERSION}`),
     '用户副本删掉后回落到内置包',
@@ -253,6 +258,10 @@ test('壳内往返：导入→启用→授权→触发→执行→返回→卸�
     timezone: 'UTC',
   });
   await reinstalled.start(h.host);
+  // 重装包目录同样改了「已挂载包清单」：人工确认基线后再继续。
+  const invokeReinstalled = reinstalled.webUi().invoke;
+  assert.ok(invokeReinstalled);
+  await invokeReinstalled('authorization', 'acceptBaseline', []);
   assert.match((await askA(h.host, '蓝灯是什么意思？')) ?? '', /本地查梗/);
 
   const readsBefore = h.host.storeReads();

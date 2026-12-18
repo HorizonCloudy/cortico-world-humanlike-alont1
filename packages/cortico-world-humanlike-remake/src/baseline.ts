@@ -1,0 +1,320 @@
+/**
+ * 启动基线：把「上次记住的世界」与「这次启动看到的世界」比一比。
+ *
+ * 记录五项哈希：worlds.<id> 配置段、settings.json、pending.json、overrides.json、
+ * 已挂载包清单。本面板自己的写入会即时更新基线（noteWrite），所以剩下能造成差异的，
+ * 就是 shell / 编辑器 / 别的进程对这些文件的改动。
+ *
+ * 发现差异 → 本 World 转只读并报告差异；人在面板核对后可以确认并重建基线。
+ * 基线本身带 HMAC：只改基线不改文件（或反过来）都会被发现。
+ *
+ * 不假装：同一账户能改文件的人通常也能读密钥；基线让改动可见，不是不可绕过的边界。
+ */
+import { readdirSync, readFileSync } from 'node:fs';
+import { readJsonFile, writeJsonFile } from './io.ts';
+import {
+  integrityError,
+  isIntegrityMarker,
+  type IntegrityMarker,
+  type RecordIntegrity,
+} from './integrity.ts';
+import { isRecord, messageOf, sha256, stableJson } from './util.ts';
+
+/** 基线条目；顺序固定，面板与测试都按它。 */
+export const BASELINE_ITEMS = ['config', 'settings', 'pending', 'overrides', 'packs'] as const;
+export type BaselineItem = (typeof BASELINE_ITEMS)[number];
+
+export const BASELINE_ITEM_TITLES: Readonly<Record<BaselineItem, string>> = {
+  config: 'worlds 配置段',
+  settings: '授权台账 settings.json',
+  pending: '待确认队列 pending.json',
+  overrides: '替换台账 overrides.json',
+  packs: '已挂载包清单',
+};
+
+export const BASELINE_ITEM_HINTS: Readonly<Record<BaselineItem, string>> = {
+  config: '确认这次配置改动是你做的；若不是，先停用可疑 World，再在面板重建基线。',
+  settings: '确认这次面板/授权改动是你做的；若不是，检查 settings.json 的来源后再重建基线。',
+  pending: '确认队列改动是你处理的；若不是，拒绝可疑请求并检查 pending.json。',
+  overrides: '替换台账只应由包管理写入；若不是你操作，先检查用户包再重建基线。',
+  packs: '包目录被增删或当前包被换过；确认是你安装/升级的包后再重建基线。',
+};
+
+export interface BaselineDifference {
+  readonly item: BaselineItem;
+  readonly before: string;
+  readonly after: string;
+  readonly hint: string;
+}
+
+/**
+ * 基线状态：
+ * - unchecked：还没到 start 检查。
+ * - ok：与记录一致（note 说明首次建立/重建）。
+ * - anomaly：不一致，已转只读，等人工确认。
+ */
+export type BaselineSnapshot =
+  | { readonly state: 'unchecked'; readonly reason: string }
+  | {
+      readonly state: 'ok';
+      readonly checkedAt: string;
+      readonly items: Readonly<Record<BaselineItem, string>>;
+      readonly note?: string;
+    }
+  | {
+      readonly state: 'anomaly';
+      readonly checkedAt?: string;
+      readonly reason: string;
+      readonly differences: readonly BaselineDifference[];
+    };
+
+/** 基线文件：marker + 五项哈希 + 自己的签名。 */
+export interface BaselineFile extends IntegrityMarker {
+  createdAt: string;
+  updatedAt: string;
+  items: Record<BaselineItem, string>;
+  mac: string;
+}
+
+export interface StartupBaselineOptions {
+  readonly path: string;
+  readonly integrity: RecordIntegrity;
+  /** 现场计算一项的哈希；必须确定性，且不写任何文件。 */
+  readonly compute: (item: BaselineItem) => string;
+  /** 写权守卫（只含旧世界启用位；基线异常本身不拦重建）。 */
+  readonly canWrite: () => string | undefined;
+  /** 时间来源；缺省系统时间。 */
+  readonly now?: () => Date;
+}
+
+/** 短哈希：差异报告里只显示前 12 位，不刷屏也不暴露整份内容。 */
+const short = (value: string): string =>
+  value.length <= 16 ? value : `${value.slice(0, 12)}…`;
+
+export class StartupBaseline {
+  /** 基线文件路径。 */
+  readonly path: string;
+  private readonly integrity: RecordIntegrity;
+  private readonly compute: (item: BaselineItem) => string;
+  private readonly canWrite: () => string | undefined;
+  private readonly now: () => Date;
+  private current: BaselineSnapshot = { state: 'unchecked', reason: '尚未检查启动基线' };
+
+  constructor(options: StartupBaselineOptions) {
+    this.path = options.path;
+    this.integrity = options.integrity;
+    this.compute = options.compute;
+    this.canWrite = options.canWrite;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  snapshot(): BaselineSnapshot {
+    return this.current;
+  }
+
+  /** 差异存在时给写点的拒绝原因；没有差异时 undefined。 */
+  blockReason(): string | undefined {
+    const current = this.current;
+    if (current.state !== 'anomaly') return undefined;
+    const detail =
+      current.differences.length === 0
+        ? current.reason
+        : `${current.reason}（${current.differences
+            .map(
+              (diff) =>
+                `${BASELINE_ITEM_TITLES[diff.item]}：${short(diff.before)} → ${short(diff.after)}`,
+            )
+            .join('；')}）`;
+    return `[WL-GUARD] 启动基线异常：${detail}。已转只读；人工操作建议：核对差异，确认是你自己的改动后在面板「安全」里重建基线。`;
+  }
+
+  /**
+   * 启动时比对：
+   * - 没有基线 → 首次建立（信任当前状态，之后任何变化都要解释）。
+   * - 基线读不懂/签名不符 → 异常（不猜哪一部分可信）。
+   * - 任一项哈希变化 → 异常并列出差异。
+   */
+  check(): BaselineSnapshot {
+    const now = this.now();
+    const read = readJsonFile(this.path);
+    if (!read.ok) {
+      if (read.missing) return this.establish('首次建立启动基线', now);
+      this.current = {
+        state: 'anomaly',
+        reason: `启动基线不可读：${read.reason}`,
+        differences: [],
+      };
+      return this.current;
+    }
+    if (!isRecord(read.value) || !isIntegrityMarker(read.value) || !isRecord(read.value['items'])) {
+      this.current = {
+        state: 'anomaly',
+        reason: integrityError('启动基线的形状不对', '核对文件来源后重建基线'),
+        differences: [],
+      };
+      return this.current;
+    }
+    const file = read.value as unknown as BaselineFile;
+    if (this.integrity.verify(read.value) !== 'ok') {
+      this.current = {
+        state: 'anomaly',
+        checkedAt: now.toISOString(),
+        reason: integrityError(
+          '启动基线的签名不符（基线可能被同时改写）',
+          '恢复备份；核对当前文件后重建基线',
+        ),
+        differences: [],
+      };
+      return this.current;
+    }
+
+    const differences: BaselineDifference[] = [];
+    for (const item of BASELINE_ITEMS) {
+      const before = typeof file.items[item] === 'string' ? file.items[item] : '缺记录';
+      const after = this.safeCompute(item);
+      if (before !== after) {
+        differences.push({ item, before, after, hint: BASELINE_ITEM_HINTS[item] });
+      }
+    }
+    if (differences.length > 0) {
+      this.current = {
+        state: 'anomaly',
+        checkedAt: now.toISOString(),
+        reason: `与上次记录的基线不一致：${differences
+          .map((diff) => BASELINE_ITEM_TITLES[diff.item])
+          .join('、')}`,
+        differences,
+      };
+      return this.current;
+    }
+    this.current = {
+      state: 'ok',
+      checkedAt: now.toISOString(),
+      items: { ...file.items },
+    };
+    return this.current;
+  }
+
+  /**
+   * 人工确认后重建基线：把当前状态记为新基线，清掉只读原因。
+   * 只受旧世界启用位约束，不受基线异常本身约束（否则永远恢复不了）。
+   */
+  accept(): BaselineSnapshot {
+    const blocked = this.canWrite();
+    if (blocked !== undefined) throw new Error(`重建启动基线被拒：${blocked}`);
+    const now = this.now();
+    const previous = this.readValid();
+    const items = this.computeAll();
+    this.write(items, now, previous);
+    this.current = {
+      state: 'ok',
+      checkedAt: now.toISOString(),
+      items,
+      note: '人工确认后已重建基线',
+    };
+    return this.current;
+  }
+
+  /**
+   * 本面板刚写完一项：把该项的新哈希记进基线。
+   * 只在基线状态为 ok 时更新：异常期间不洗掉差异，先让人看见。
+   */
+  noteWrite(items: readonly BaselineItem[]): void {
+    if (items.length === 0) return;
+    if (this.current.state !== 'ok') return;
+    const blocked = this.canWrite();
+    if (blocked !== undefined) return;
+    const previous = this.readValid();
+    if (previous === undefined) return;
+    const next: Record<BaselineItem, string> = { ...previous.items };
+    let changed = false;
+    for (const item of items) {
+      const value = this.safeCompute(item);
+      if (next[item] !== value) {
+        next[item] = value;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    this.write(next, this.now(), previous);
+    this.current = { ...this.current, items: next };
+  }
+
+  private safeCompute(item: BaselineItem): string {
+    try {
+      return this.compute(item);
+    } catch (error) {
+      return `compute-error:${messageOf(error)}`;
+    }
+  }
+
+  private computeAll(): Record<BaselineItem, string> {
+    const items = {} as Record<BaselineItem, string>;
+    for (const item of BASELINE_ITEMS) items[item] = this.safeCompute(item);
+    return items;
+  }
+
+  private establish(note: string, now: Date): BaselineSnapshot {
+    const items = this.computeAll();
+    this.write(items, now, undefined);
+    this.current = { state: 'ok', checkedAt: now.toISOString(), items, note };
+    return this.current;
+  }
+
+  /** 读一份签名有效的基线；读不懂就 undefined（不拿坏文件当底稿）。 */
+  private readValid(): BaselineFile | undefined {
+    const read = readJsonFile(this.path);
+    if (!read.ok || !isRecord(read.value)) return undefined;
+    if (!isIntegrityMarker(read.value) || !isRecord(read.value['items'])) return undefined;
+    if (this.integrity.verify(read.value) !== 'ok') return undefined;
+    return read.value as unknown as BaselineFile;
+  }
+
+  private write(
+    items: Record<BaselineItem, string>,
+    now: Date,
+    previous: BaselineFile | undefined,
+  ): void {
+    const body = {
+      version: 1 as const,
+      algorithm: 'hmac-sha256' as const,
+      createdAt: previous?.createdAt ?? now.toISOString(),
+      updatedAt: now.toISOString(),
+      items,
+    };
+    writeJsonFile(this.path, this.integrity.sign(body));
+  }
+}
+
+/* ── 现场哈希的小工具：World 只组合，不各写一套读法 ───────────────── */
+
+/** 文件字节的哈希；缺失与读不了分开记，不把两者混成空串。 */
+export function fileDigest(path: string): string {
+  try {
+    return `sha256:${sha256(readFileSync(path))}`;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? 'unknown';
+    return code === 'ENOENT' ? 'missing' : `unreadable:${code}`;
+  }
+}
+
+/** 从 JSON 文件里取一段再哈希；读不了时把原因记进哈希值。 */
+export function jsonSectionDigest(path: string, pick: (value: unknown) => unknown): string {
+  const read = readJsonFile(path);
+  if (!read.ok) return read.missing ? 'missing' : `unreadable:${read.reason}`;
+  try {
+    return `sha256:${sha256(stableJson(pick(read.value)))}`;
+  } catch (error) {
+    return `unrepresentable:${messageOf(error)}`;
+  }
+}
+
+/** 目录下的条目名（排序）；目录不存在或读不了时为空表。 */
+export function directoryNames(path: string | undefined): string[] {
+  if (path === undefined || path === '') return [];
+  try {
+    return readdirSync(path).sort();
+  } catch {
+    return [];
+  }
+}

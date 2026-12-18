@@ -20,6 +20,12 @@
 import { readJsonFile, writeJsonFile } from './io.ts';
 import type { Clock } from './clock.ts';
 import { SYSTEM_CLOCK } from './clock.ts';
+import {
+  integrityError,
+  isIntegrityMarker,
+  type IntegrityMarker,
+  type RecordIntegrity,
+} from './integrity.ts';
 import { isAuthLevel, LEVEL_POLICY, type AuthLevel } from './authorization/levels.ts';
 import {
   isAuthorizationScope,
@@ -73,6 +79,14 @@ export interface ShellSettingsFile {
   modules?: Record<string, boolean>;
   /** 包 id → 面板键 → 原值（只收 JSON 对象里的标量/数组/对象）。 */
   panel?: Record<string, Record<string, unknown>>;
+  /** 非数组段的逐项签名；数组记录的签名在每条记录的 mac 字段上。 */
+  integrity?: SettingsIntegrity;
+}
+
+/** settings.json 的完整性标记：marker 本身 + modules/panel 每项的 HMAC。 */
+export interface SettingsIntegrity extends IntegrityMarker {
+  modules?: Record<string, string>;
+  panel?: Record<string, Record<string, string>>;
 }
 
 /** 设置文件里由本壳管理的三段快照（导出、备份与断言用）。 */
@@ -99,6 +113,13 @@ export interface LedgerOptions {
   readonly clock?: Clock;
   /** 当前启用期 id；B/C 记录只在这一启用期内有效。 */
   readonly enablementId?: () => string | undefined;
+  /**
+   * 记录完整性：给了就逐条签名并校验；不给保持旧行为（只有单元测试的裸构造）。
+   * 生产由 World 传入，密钥来自 ctx.secret() 或 0600 本地密钥文件。
+   */
+  readonly integrity?: RecordIntegrity;
+  /** 落盘成功后的通知：启动基线据此更新自己的记录，不把本面板的写入当成外部改动。 */
+  readonly onWrite?: () => void;
 }
 
 export class AuthorizationLedger {
@@ -107,16 +128,24 @@ export class AuthorizationLedger {
   private readonly guard: LedgerWriteGuard;
   private readonly clock: Clock;
   private readonly enablementId: () => string | undefined;
+  private readonly integrity: RecordIntegrity | undefined;
+  private readonly onWrite: (() => void) | undefined;
   private entries = new Map<string, AuthorizationGrant>();
   private modules: Record<string, boolean> = {};
   private panel: Record<string, Record<string, unknown>> = {};
   private lastError: string | undefined;
+  /** 读到了没有签名的旧文件：一次性导入，下一次写入时签名。 */
+  private legacyUnsigned = false;
+  /** 本次实例已经见过签名文件：之后签名被整体移除要拒绝，而不是当旧档再导入。 */
+  private sawSigned = false;
 
   constructor(settingsPath: string, guard: LedgerWriteGuard, options: LedgerOptions = {}) {
     this.path = settingsPath;
     this.guard = guard;
     this.clock = options.clock ?? SYSTEM_CLOCK;
     this.enablementId = options.enablementId ?? (() => undefined);
+    this.integrity = options.integrity;
+    this.onWrite = options.onWrite;
     this.refresh();
   }
 
@@ -130,6 +159,7 @@ export class AuthorizationLedger {
    */
   refresh(now: Date = this.clock.wallNow()): void {
     this.lastError = undefined;
+    this.legacyUnsigned = false;
     const read = readJsonFile(this.path);
     if (!read.ok) {
       this.entries = new Map();
@@ -147,6 +177,18 @@ export class AuthorizationLedger {
       this.panel = {};
       this.lastError = '授权台账不是合法设置文件：authorizedTools 必须是数组';
       return;
+    }
+
+    // 完整性先于解析：被改过的记录不能先进入内存再被丢掉。
+    if (this.integrity !== undefined) {
+      const problem = this.checkIntegrity(parsed, list);
+      if (problem !== undefined) {
+        this.entries = new Map();
+        this.modules = {};
+        this.panel = {};
+        this.lastError = problem;
+        return;
+      }
     }
 
     const nowMs = now.getTime();
@@ -176,6 +218,135 @@ export class AuthorizationLedger {
       }
     }
     this.panel = panel;
+  }
+
+  /**
+   * 整份设置文件的完整性判定：
+   * - 有记录签名不符 → 拒绝整份文件；
+   * - 已签名与未签名混在一起 → 拒绝（有人在剥离签名）；
+   * - 完全没有签名 → 旧档，一次性导入，下一次写入时签名；
+   * - marker 在时，modules/panel 的每个条目都必须有对应签名，且键集一致
+   *   （多一条 = 被加过，少一条 = 被删过）。
+   */
+  private checkIntegrity(parsed: unknown, list: readonly unknown[]): string | undefined {
+    const integrity = this.integrity;
+    if (integrity === undefined) return undefined;
+    const rawMarker = isRecord(parsed) ? parsed['integrity'] : undefined;
+    if (rawMarker !== undefined && !isIntegrityMarker(rawMarker)) {
+      return integrityError(
+        '设置文件的完整性标记形状不对',
+        '恢复备份；或在面板重新授权一次以重写设置文件',
+      );
+    }
+    const marker = rawMarker === undefined ? undefined : (rawMarker as SettingsIntegrity);
+
+    let signed = 0;
+    let missing = 0;
+    for (const item of list) {
+      if (!isRecord(item)) continue;
+      const verdict = integrity.verify(item);
+      if (verdict === 'invalid') {
+        return integrityError(
+          '设置文件里有授权记录的签名不符（记录被改过）',
+          '在面板撤销可疑授权并重新确认；不要手改 settings.json',
+        );
+      }
+      if (verdict === 'missing') missing += 1;
+      else signed += 1;
+    }
+    if (missing > 0 && (signed > 0 || marker !== undefined)) {
+      return integrityError(
+        '设置文件里有授权记录缺少签名（与已签名记录混在一起）',
+        '恢复备份；或删除该记录后在面板重新授权',
+      );
+    }
+    if (signed > 0 && marker === undefined) {
+      return integrityError(
+        '授权记录有签名，但文件缺少完整性标记',
+        '恢复备份；或在面板重新授权一次以重写设置文件',
+      );
+    }
+    if (signed === 0 && marker === undefined) {
+      if (this.sawSigned) {
+        return integrityError(
+          '设置文件的签名被整体移除',
+          '恢复备份；若确认是旧档，请重启后让壳一次性导入并签名',
+        );
+      }
+      // 纯旧档（可能带一批无签名记录）：一次性导入，下一次写入时签名。
+      this.legacyUnsigned = true;
+      return undefined;
+    }
+
+    const modules = isRecord(parsed) ? parsed['modules'] : undefined;
+    if (!isRecord(modules) && marker?.modules !== undefined && Object.keys(marker.modules).length > 0) {
+      return integrityError('模块开关的签名还在但整段不见了', '恢复备份；或在面板重新保存一次');
+    }
+    const moduleProblem = this.checkMap(modules, marker?.modules, '模块开关', (key, value) => ({
+      key,
+      value,
+    }));
+    if (moduleProblem !== undefined) return moduleProblem;
+
+    const panel = isRecord(parsed) ? parsed['panel'] : undefined;
+    if (isRecord(panel)) {
+      for (const [packId, values] of Object.entries(panel)) {
+        if (!isRecord(values)) continue;
+        const problem = this.checkMap(
+          values,
+          marker?.panel?.[packId],
+          `包 ${packId} 的面板值`,
+          (key, value) => ({ packId, key, value }),
+        );
+        if (problem !== undefined) return problem;
+      }
+      for (const packId of Object.keys(marker?.panel ?? {})) {
+        if (!Object.hasOwn(panel, packId)) {
+          return integrityError(
+            `面板值 ${packId} 的签名还在但整段不见了`,
+            '恢复备份；或在面板重新保存一次',
+          );
+        }
+      }
+    } else if (marker?.panel !== undefined && Object.keys(marker.panel).length > 0) {
+      return integrityError('面板值的签名还在但整段不见了', '恢复备份；或在面板重新保存一次');
+    }
+
+    this.sawSigned = true;
+    return undefined;
+  }
+
+  /** 一段键值表的逐项签名核对；键集必须与签名表完全一致。 */
+  private checkMap(
+    values: unknown,
+    macs: Record<string, string> | undefined,
+    what: string,
+    recordOf: (key: string, value: unknown) => Record<string, unknown>,
+  ): string | undefined {
+    const integrity = this.integrity;
+    if (integrity === undefined) return undefined;
+    if (!isRecord(values) || Object.keys(values).length === 0) return undefined;
+    if (macs === undefined) {
+      return integrityError(`${what}缺少完整性签名`, '恢复备份；或在面板重新保存一次');
+    }
+    for (const [key, value] of Object.entries(values)) {
+      const mac = macs[key];
+      if (typeof mac !== 'string') {
+        return integrityError(
+          `${what} ${key} 缺少签名（条目可能被加过）`,
+          '在面板核对后重新保存；不要手改设置文件',
+        );
+      }
+      if (mac !== integrity.mac(recordOf(key, value))) {
+        return integrityError(`${what} ${key} 的签名不符（条目被改过）`, '恢复备份；或在面板重新保存');
+      }
+    }
+    for (const key of Object.keys(macs)) {
+      if (!Object.hasOwn(values, key)) {
+        return integrityError(`${what} ${key} 的签名还在但条目不见了`, '恢复备份；或在面板重新保存');
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -296,7 +467,30 @@ export class AuthorizationLedger {
     const read = readJsonFile(this.path);
     if (read.ok || !read.missing) return false;
     this.assertWritable();
-    writeJsonFile(this.path, { version: 1, authorizedTools: [] });
+    const body: Record<string, unknown> = { version: 1, authorizedTools: [] };
+    this.sealBody(body);
+    writeJsonFile(this.path, body);
+    this.onWrite?.();
+    this.refresh(now);
+    return true;
+  }
+
+  /**
+   * 旧的无签名台账：一次性导入并签名（同一份内容，不丢记录）。
+   * 只在完整性开启、读到纯旧档、且当前可写时执行；返回是否迁移了。
+   * 调用方（World.start）负责记录日志；迁移失败不掩盖原始内容。
+   */
+  sealLegacy(now: Date = this.clock.wallNow()): boolean {
+    if (this.integrity === undefined) return false;
+    this.refresh(now);
+    if (this.lastError !== undefined || !this.legacyUnsigned) return false;
+    this.assertWritable();
+    const raw = readJsonFile(this.path);
+    if (!raw.ok || !isRecord(raw.value)) return false;
+    const body: Record<string, unknown> = { ...raw.value };
+    this.sealBody(body);
+    writeJsonFile(this.path, body);
+    this.onWrite?.();
     this.refresh(now);
     return true;
   }
@@ -346,7 +540,9 @@ export class AuthorizationLedger {
       if (Object.keys(value).length === 0) delete body[key];
       else body[key] = value;
     }
+    this.sealBody(body);
     writeJsonFile(this.path, body);
+    this.onWrite?.();
     if (change.modules !== undefined) this.modules = change.modules;
     if (change.panel !== undefined) this.panel = change.panel;
     return change.result;
@@ -570,14 +766,81 @@ export class AuthorizationLedger {
   /** 先落盘、后更新内存：守卫拒绝或写盘失败时内存不变。 */
   private commit(next: Map<string, AuthorizationGrant>, modules: Record<string, boolean> = this.modules): void {
     this.assertWritable();
-    const body: ShellSettingsFile = {
+    const integrity = this.integrity;
+    const body: Record<string, unknown> = {
       version: 1,
-      authorizedTools: [...next.values()],
+      authorizedTools: [...next.values()].map((grant) =>
+        integrity === undefined
+          ? grant
+          : integrity.sign(grant as unknown as Record<string, unknown>),
+      ),
       ...(Object.keys(modules).length === 0 ? {} : { modules }),
       ...(Object.keys(this.panel).length === 0 ? {} : { panel: this.panel }),
     };
+    this.sealBody(body);
     writeJsonFile(this.path, body);
+    this.onWrite?.();
     this.entries = next;
     this.modules = modules;
+  }
+
+  /**
+   * 落盘前统一签名：数组记录逐条，modules/panel 逐项，marker 记算法。
+   * 已有的坏签名在这里再挡一次（刷新与落盘之间文件可能被换过），
+   * 不把被改过的记录重新签成「合法」。
+   */
+  private sealBody(body: Record<string, unknown>): void {
+    const integrity = this.integrity;
+    if (integrity === undefined) return;
+
+    const list = body['authorizedTools'];
+    if (Array.isArray(list)) {
+      const sealed: unknown[] = [];
+      for (const item of list) {
+        if (!isRecord(item)) {
+          sealed.push(item);
+          continue;
+        }
+        const verdict = integrity.verify(item);
+        if (verdict === 'invalid') {
+          throw new Error(
+            integrityError('要写回的授权记录签名不符', '先恢复备份；不要手改 settings.json'),
+          );
+        }
+        if (verdict === 'missing' && this.sawSigned) {
+          throw new Error(
+            integrityError('要写回的授权记录缺少签名', '先恢复备份；不要手改 settings.json'),
+          );
+        }
+        sealed.push(verdict === 'ok' ? item : integrity.sign(item));
+      }
+      body['authorizedTools'] = sealed;
+    }
+
+    const modules = isRecord(body['modules']) ? body['modules'] : undefined;
+    const panel = isRecord(body['panel']) ? body['panel'] : undefined;
+    const marker: SettingsIntegrity = { version: 1, algorithm: 'hmac-sha256' };
+    if (modules !== undefined) {
+      marker.modules = Object.fromEntries(
+        Object.entries(modules).map(([key, value]) => [key, integrity.mac({ key, value })]),
+      );
+    }
+    if (panel !== undefined) {
+      marker.panel = Object.fromEntries(
+        Object.entries(panel).map(([packId, values]) => [
+          packId,
+          isRecord(values)
+            ? Object.fromEntries(
+                Object.entries(values).map(([key, value]) => [
+                  key,
+                  integrity.mac({ packId, key, value }),
+                ]),
+              )
+            : {},
+        ]),
+      );
+    }
+    body['integrity'] = marker;
+    this.sawSigned = true;
   }
 }

@@ -96,6 +96,15 @@ function mount(ctx) {
   actions.append(ui.button('刷新', { size: 'sm', onClick: () => void load() }), exportButton, status);
   sheet.body.append(actions);
 
+  // 安全区：canary 次数、台账完整性密钥来源、启动基线与部署风险。
+  // 只读告警；唯一的写操作是「确认并重建基线」（人工核对差异之后）。
+  const securitySection = ui.section(
+    '安全',
+    '只读告警：防护 canary、启动基线与部署风险。基线与记录不一致时本 World 转只读，核对差异后可重建基线。',
+  );
+  const securityBody = ui.h('div');
+  securitySection.append(securityBody);
+
   const pendingSection = ui.section('待确认', '确认或拒绝后立即生效；同一请求只处理一次。');
   const pendingList = ui.h('div');
   pendingSection.append(pendingList);
@@ -131,7 +140,15 @@ function mount(ctx) {
   const grantForm = ui.h('div');
   grantSection.append(grantForm);
 
-  sheet.body.append(pendingSection, grantsSection, scenesSection, legacySection, modulesSection, grantSection);
+  sheet.body.append(
+    securitySection,
+    pendingSection,
+    grantsSection,
+    scenesSection,
+    legacySection,
+    modulesSection,
+    grantSection,
+  );
 
   let tools = [];
   let formState = { toolId: '', sessionId: '', ttlMs: 60 * 60 * 1000 };
@@ -259,6 +276,82 @@ function mount(ctx) {
       });
       row.append(toggle);
       modulesList.append(row);
+    }
+  }
+
+  /**
+   * 安全区：canary 次数、密钥来源、启动基线与部署风险。
+   * 基线异常时给出差异与「确认并重建基线」；其余全部只读。
+   */
+  function renderSecurity() {
+    securityBody.replaceChildren();
+    if (!panelState || typeof panelState !== 'object') {
+      securityBody.append(ui.placeholder('面板状态尚未加载。'));
+      return;
+    }
+    const guard = panelState.guard;
+    if (guard) {
+      securityBody.append(
+        ui.placeholder(
+          `防护 canary：[WL-GUARD] 已出现 ${guard.count} 次` +
+            (guard.lastSource ? `（最近：${guard.lastSource}，${guard.lastAt}）` : '') +
+            `。${guard.error ?? '计数带签名，被改过会报错。'}`,
+        ),
+      );
+    }
+    const integrity = panelState.integrity;
+    if (integrity) {
+      securityBody.append(
+        ui.placeholder(
+          integrity.source === 'host-secret'
+            ? '台账完整性密钥：宿主 secret（不进文件、日志与导出）。'
+            : `台账完整性密钥：本地密钥文件（0600）。${integrity.warning ?? ''}`,
+        ),
+      );
+    }
+
+    const baseline = panelState.baseline;
+    if (baseline && baseline.state === 'anomaly') {
+      const diffs = (baseline.differences ?? [])
+        .map((diff) => `${diff.item}：${diff.before} → ${diff.after}\n  ${diff.hint}`)
+        .join('\n');
+      const accept = ui.button('确认并重建基线', {
+        variant: 'primary',
+        size: 'sm',
+        onClick: () =>
+          act(accept, async () => {
+            await call('acceptBaseline');
+            showOk('已重建启动基线。');
+            await load();
+          }),
+      });
+      const row = ui.rowbar();
+      row.append(ui.h('pre', null, `${baseline.reason}\n${diffs}`), accept);
+      securityBody.append(row);
+    } else if (baseline && baseline.state === 'ok') {
+      securityBody.append(
+        ui.placeholder(`启动基线：${baseline.note ?? '与记录一致'}（${baseline.checkedAt}）。`),
+      );
+    } else if (baseline) {
+      securityBody.append(ui.placeholder(`启动基线：${baseline.reason ?? baseline.state}。`));
+    }
+
+    if (panelState.riskError) {
+      securityBody.append(ui.placeholder(`部署风险读取失败：${panelState.riskError}`));
+    }
+    const risks = Array.isArray(panelState.risks) ? panelState.risks : [];
+    if (risks.length === 0) {
+      securityBody.append(
+        ui.placeholder('部署风险：未启用 workspace / world-operator / peer-stream。'),
+      );
+    }
+    for (const risk of risks) {
+      const row = ui.rowbar();
+      row.append(
+        ui.pill('已启用', 'off'),
+        ui.h('div', null, `${risk.title}：${risk.risk}\n关闭方法：${risk.disable}`),
+      );
+      securityBody.append(row);
     }
   }
 
@@ -652,6 +745,7 @@ function mount(ctx) {
       else showOk(`包 ${pack} · 启用期 ${state.enablement ?? '未开始'} · ${state.clock}`);
       renderPending(pending);
       renderGrants(grants);
+      renderSecurity();
       renderScenes();
       renderModules(panel && Array.isArray(panel.modules) ? panel.modules : []);
       renderGrantForm();

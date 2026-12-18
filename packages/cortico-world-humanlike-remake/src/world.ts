@@ -90,7 +90,13 @@ import {
   type WritePhase,
   type WriterGate,
 } from './writer.ts';
-import { loadPack, builtinPacksRoot, type LoadedPack, type PackLoadResult } from './loader.ts';
+import {
+  loadPack,
+  builtinPacksRoot,
+  resolvePacksRoot,
+  type LoadedPack,
+  type PackLoadResult,
+} from './loader.ts';
 import { LegacyImporter } from './legacy-importer.ts';
 import { TurnNotePump } from './note-pump.ts';
 import { StaticPrefixCache } from './prefix.ts';
@@ -124,6 +130,17 @@ import {
   retentionDaysOf as humanizerRetentionDaysOf,
 } from './implementations/humanizer.ts';
 import { ModuleStateStore } from './state.ts';
+import { RecordIntegrity, resolveIntegrityKey } from './integrity.ts';
+import { GuardCanary } from './guard.ts';
+import {
+  StartupBaseline,
+  directoryNames,
+  fileDigest,
+  jsonSectionDigest,
+  type BaselineItem,
+  type BaselineSnapshot,
+} from './baseline.ts';
+import { readDeploymentRisks } from './risks.ts';
 import { PROACTIVE_PANEL, invokeProactive } from './proactive/panel.ts';
 import { ProactiveScheduler } from './proactive/scheduler.ts';
 import type {
@@ -149,7 +166,7 @@ import {
   turnContextsOf,
 } from './turn.ts';
 import type { EvaluatedPlan, TurnContext, UnevaluableModule } from './turn.ts';
-import { isAborted, isRecord, messageOf, stableJson } from './util.ts';
+import { isAborted, isRecord, messageOf, sha256, stableJson } from './util.ts';
 
 export { TOOL_EXEC, TOOL_LIST };
 
@@ -190,6 +207,11 @@ export interface HumanlikeRemakeOptions {
    * 只在测试里注入假实现，生产不传。
    */
   readonly fetch?: FetchPort;
+  /**
+   * 宿主密钥读取（WorldContext.secret）：完整性签名用它。
+   * 缺省或返回空串时退回 0600 本地密钥文件，并明确告警。
+   */
+  readonly secret?: (name: string) => string;
 }
 
 /* ── 小工具 ───────────────────────────────────────────────────────── */
@@ -233,6 +255,9 @@ const PRESET_PANEL_METHODS: ReadonlySet<string> = new Set([
   'undoPreset',
   'setPanelValue',
   'resetPanelValue',
+  // 安全区：只读查询与「人工确认后重建基线」。
+  'baseline',
+  'acceptBaseline',
 ]);
 
 /**
@@ -267,6 +292,14 @@ export class HumanlikeRemakeWorld implements World {
   private readonly fetchPort: FetchPort;
   /** 一次 start–stop 的启用期：B 级范围与 B/C 的单调过期锚点都绑它。 */
   private readonly enablement = new EnablementState();
+  /** 记录完整性：台账、队列、回执、计数与基线共用一套密钥。 */
+  private readonly integrity: RecordIntegrity;
+  /** 密钥来源告警（不含密钥）；start 时写日志，面板也显示。 */
+  private readonly integrityWarning: string | undefined;
+  /** [WL-GUARD] canary：只观测与计数，不拦任何操作。 */
+  private readonly guard: GuardCanary;
+  /** 启动基线：记录上次状态，发现外部改动时转只读。 */
+  private readonly baseline: StartupBaseline;
   private readonly ledger: AuthorizationLedger;
   private readonly pending: PendingStore;
   private readonly authorization: AuthorizationService;
@@ -295,6 +328,8 @@ export class HumanlikeRemakeWorld implements World {
   private readonly turns = new Map<string, TurnContext>();
   /** 上一次复查看到的写权持有者，只在变化时记一条日志，避免定时复查刷屏。 */
   private lastHolder: WriteHolder | undefined;
+  /** canary 已统计到的事件游标：同一封来信只计一次（读取带 limit 时区间可能重叠）。 */
+  private lastGuardCursor = 0;
   /** 回执生命周期（在途、去重、结果未知）全在日志里；本类只编排入口。 */
   private readonly journal: OperationJournal;
   /** 主动联系调度：唯一持有 pushEvent 的地方（见 proactive/scheduler.ts）。 */
@@ -326,15 +361,33 @@ export class HumanlikeRemakeWorld implements World {
     this.fetchPort = opts.fetch ?? GLOBAL_FETCH;
     this.activePackId = opts.cfg.activePack.trim();
     const dir = join(opts.dataDir, DATA_NAMESPACE);
+    // 密钥优先来自宿主 secret；拿不到时退回 0600 本地密钥文件并告警。
+    const resolvedKey = resolveIntegrityKey({
+      dataDir: opts.dataDir,
+      ...(opts.secret === undefined ? {} : { secret: opts.secret }),
+    });
+    const integrity = new RecordIntegrity(resolvedKey);
+    this.integrity = integrity;
+    this.integrityWarning = resolvedKey.warning;
+    this.guard = new GuardCanary(join(dir, 'guard.json'), {
+      integrity,
+      now: () => this.clock.wallNow(),
+      canWrite: () => this.writerBlocked('guard'),
+    });
     // 授权台账与待确认队列都在壳自己的命名空间里，不进包目录。
     const enablementId = () => this.enablement.id();
     this.ledger = new AuthorizationLedger(join(dir, 'settings.json'), () => this.writerBlocked('ledger'), {
       clock: this.clock,
       enablementId,
+      integrity,
+      // 本面板写入后同步基线：不让自己的改动在下次启动变成「异常」。
+      onWrite: () => this.baseline.noteWrite(['settings']),
     });
     this.pending = new PendingStore(join(dir, 'pending.json'), () => this.writerBlocked('pending'), {
       clock: this.clock,
       enablementId,
+      integrity,
+      onWrite: () => this.baseline.noteWrite(['pending']),
     });
     this.authorization = new AuthorizationService({
       ledger: this.ledger,
@@ -359,6 +412,7 @@ export class HumanlikeRemakeWorld implements World {
     });
     this.receipts = new ReceiptStore(join(dir, 'receipts.json'), {
       now: () => this.clock.wallNow(),
+      integrity,
     });
     this.journal = new OperationJournal({
       receipts: this.receipts,
@@ -379,7 +433,89 @@ export class HumanlikeRemakeWorld implements World {
     });
     this.implementations = opts.implementations ?? IMPLEMENTATIONS;
     this.packState = this.loadCurrentPack();
+    // 基线在包状态之后建立（包清单要读当前包），在第一次 refreshPrefix 之前
+    // （写权判定会问它有没有异常）。
+    this.baseline = new StartupBaseline({
+      path: join(dir, 'baseline.json'),
+      integrity,
+      compute: (item) => this.baselineItem(item),
+      canWrite: () => this.writerBlockedLegacyOnly('panel'),
+      now: () => this.clock.wallNow(),
+    });
     this.refreshPrefix();
+  }
+
+  /* ── 启动基线 ────────────────────────────────────────────────── */
+
+  /** 一项现场哈希：只读文件，不写任何东西。 */
+  private baselineItem(item: BaselineItem): string {
+    const dir = join(this.opts.dataDir, DATA_NAMESPACE);
+    switch (item) {
+      case 'config':
+        return jsonSectionDigest(join(this.opts.botDir, 'config.json'), (value) => {
+          if (!isRecord(value)) return { shape: typeof value };
+          const worlds = value['worlds'];
+          if (!isRecord(worlds)) return { worlds: worlds === undefined ? 'absent' : 'not-object' };
+          const section = worlds[WORLD_ID];
+          return section === undefined ? { section: 'absent' } : section;
+        });
+      case 'settings':
+        return fileDigest(join(dir, 'settings.json'));
+      case 'pending':
+        return fileDigest(join(dir, 'pending.json'));
+      case 'overrides':
+        return fileDigest(join(dir, 'overrides.json'));
+      case 'packs':
+        // 只记包目录清单：启用的包 id 在 config 段里，已经在同一份基线中。
+        return `sha256:${sha256(
+          stableJson({
+            builtin: directoryNames(builtinPacksRoot(this.opts.packageDir)),
+            user: directoryNames(resolvePacksRoot(this.opts.dataDir, this.opts.cfg.packsRoot)),
+          }),
+        )}`;
+    }
+  }
+
+  /**
+   * 启动时比对基线；不一致就保留异常状态（写权判定据此转只读）。
+   * 只有一致或首次建立时才做旧档迁移：异常期间不把可疑内容签成合法。
+   */
+  private checkStartupBaseline(host: WorldHost): void {
+    const snapshot = this.baseline.check();
+    if (snapshot.state === 'anomaly') {
+      host.log.warn(`人味·重制：${this.baseline.blockReason() ?? snapshot.reason}`);
+      return;
+    }
+    if (snapshot.state === 'ok' && snapshot.note !== undefined) {
+      host.log.info(`人味·重制：${snapshot.note}`);
+    }
+    this.sealLegacyStores(host);
+  }
+
+  /** 旧的无签名文件：一次性导入并签名；失败只告警，不掩盖原始内容。 */
+  private sealLegacyStores(host: WorldHost): void {
+    const stores: ReadonlyArray<readonly [string, { sealLegacy(): boolean }]> = [
+      ['授权台账', this.ledger],
+      ['待确认队列', this.pending],
+      ['回执账本', this.receipts],
+      ['防护计数', this.guard],
+    ];
+    for (const [what, store] of stores) {
+      try {
+        if (store.sealLegacy()) host.log.info(`人味·重制：${what}的旧档已一次性导入并签名`);
+      } catch (error) {
+        host.log.warn(`人味·重制：${what}的旧档迁移失败：${messageOf(error)}`);
+      }
+    }
+  }
+
+  /** 面板重建基线：人工确认后把当前状态记为新基线，清掉只读原因。 */
+  private acceptBaselineRpc(): BaselineSnapshot {
+    const blocked = this.writerBlockedLegacyOnly('panel');
+    if (blocked !== undefined) throw new Error(`重建启动基线被拒：${blocked}`);
+    const snapshot = this.baseline.accept();
+    this.refresh();
+    return snapshot;
   }
 
   private loadCurrentPack(): PackLoadResult {
@@ -535,8 +671,22 @@ export class HumanlikeRemakeWorld implements World {
    * 再读一次。两次读取之间旧世界可能被启用，所以不能只判一次。
    */
   private writerGate(phase: WritePhase): WriterGate {
+    const gate = this.writerGateLegacyOnly(phase);
+    // 启动基线异常：即使旧世界没启用，也转只读，直到人在面板确认。
+    const baseline = this.baseline?.blockReason();
+    if (baseline === undefined) return gate;
+    return { state: 'blocked', holder: gate.holder, reason: baseline };
+  }
+
+  /** 只看旧世界启用位：重建基线这类「从只读里恢复」的操作不能被基线异常自己挡住。 */
+  private writerGateLegacyOnly(phase: WritePhase): WriterGate {
     const read = this.opts.readLegacyGate ?? readLegacyEnableGate;
     return writerGateOf(read(this.opts.botDir, phase));
+  }
+
+  private writerBlockedLegacyOnly(phase: WritePhase): string | undefined {
+    const gate = this.writerGateLegacyOnly(phase);
+    return gate.state === 'blocked' ? gate.reason : undefined;
   }
 
   /** 不可写时返回原因；可写时 undefined。所有读写路径共用。 */
@@ -770,6 +920,14 @@ export class HumanlikeRemakeWorld implements World {
       toCursor: latest,
       limit: TURN_SCAN_LIMIT,
     });
+    // 事件里的 canary 也计数：别的 World 的内容、导入包与模型输出都可能带这个标记。
+    // 按游标去重：读取带 limit 时相邻批次的区间可能重叠，同一封来信只计一次。
+    if (latest < this.lastGuardCursor) this.lastGuardCursor = 0;
+    for (const item of events) {
+      if (item.cursor <= this.lastGuardCursor) continue;
+      this.guard.observe(typeof item.text === 'string' ? item.text : '', `event:${item.type}`);
+      this.lastGuardCursor = Math.max(this.lastGuardCursor, item.cursor);
+    }
     const incoming = incomingEvents(events);
     if (incoming.length === 0) {
       // 没有来信：推进到末尾是安全的（新事件的游标一定更大），避免每轮重扫。
@@ -961,7 +1119,7 @@ export class HumanlikeRemakeWorld implements World {
         description: TEXT.listDesc,
         parameters: LIST_TOOL_PARAMETERS,
         tags: ['read'],
-        handler: async (_args, ctx) => this.list(ctx),
+        handler: async (_args, ctx) => this.observeGuard(await this.list(ctx), 'tool:humanlike_list'),
       },
       {
         name: TOOL_EXEC,
@@ -969,9 +1127,19 @@ export class HumanlikeRemakeWorld implements World {
         // exec 会跑可能改变外部状态的实现，按写权标注；list 只读。
         parameters: EXEC_TOOL_PARAMETERS,
         tags: ['write'],
-        handler: async (args, ctx) => this.exec(args, ctx),
+        handler: async (args, ctx) =>
+          this.observeGuard(await this.exec(args, ctx), 'tool:humanlike_exec'),
       },
     ];
+  }
+
+  /**
+   * 工具回执里的 [WL-GUARD] 计数：只观测，不改结果。
+   * 计数写盘失败不抛错（snapshot 里会带原因），不能因为统计坏了让工具失败。
+   */
+  private observeGuard<T extends string | ToolOutcome>(result: T, source: string): T {
+    this.guard.observe(typeof result === 'string' ? result : result.text, source);
+    return result;
   }
 
   private list(ctx: ToolCallContext): string {
@@ -1284,9 +1452,27 @@ export class HumanlikeRemakeWorld implements World {
     // 面板每次请求都复读启用位：持有者与只读原因要显示当下的状态。
     const gate = this.writerGate('panel');
     const shadow = this.shadowLamp();
+    const risks = readDeploymentRisks(this.opts.botDir);
+    const guard = this.guard.snapshot();
     return {
       label: TEXT.label,
-      lamps: [this.packLamp(), this.prefixLamp(), writerLamp(gate), this.proactiveLamp(), ...(shadow === undefined ? [] : [shadow])],
+      lamps: [
+        this.packLamp(),
+        this.prefixLamp(),
+        writerLamp(gate),
+        this.proactiveLamp(),
+        this.baselineLamp(),
+        {
+          label: '部署风险',
+          state: risks.error !== undefined || risks.risks.length > 0 ? 'error' : 'online',
+          hint:
+            risks.error ??
+            (risks.risks.length === 0
+              ? '未启用 workspace / world-operator / peer-stream'
+              : risks.risks.map((item) => `${item.id} 已启用：${item.disable}`).join('；')),
+        },
+        ...(shadow === undefined ? [] : [shadow]),
+      ],
       badges: [
         {
           label: '包',
@@ -1298,6 +1484,9 @@ export class HumanlikeRemakeWorld implements World {
         { label: '授权', value: this.ledger.list().length, tone: 'plain' },
         this.proactiveBadge(),
         writerBadge(gate),
+        // [WL-GUARD] canary：被尝试控制的累计次数；大于 0 时用告警色。
+        { label: '防护', value: guard.count, tone: guard.count > 0 ? 'off' : 'plain' },
+        { label: '部署风险', value: risks.risks.length, tone: risks.risks.length > 0 ? 'off' : 'plain' },
       ],
       // 面板与浏览器端产物（webui/client.js）成对声明：没有客户端时平台会警告。
       panels: [
@@ -1409,6 +1598,10 @@ export class HumanlikeRemakeWorld implements World {
       if (method === 'undoPreset') return this.undoPresetRpc();
       if (method === 'setPanelValue') return this.setPanelValueRpc(args);
       if (method === 'resetPanelValue') return this.resetPanelValueRpc(args);
+      if (method === 'baseline') {
+        return { snapshot: this.baseline.snapshot(), blocked: this.baseline.blockReason() ?? null };
+      }
+      if (method === 'acceptBaseline') return this.acceptBaselineRpc();
       throw new Error(`未知的面板方法：${method}`);
     }
     return this.authorization.invoke(
@@ -1776,6 +1969,22 @@ export class HumanlikeRemakeWorld implements World {
    * 没有挂载包时也给一份空状态，面板不用为 null 单独分支；
    * 共享常量一律返回副本，调用方改它不会污染下一次请求。
    */
+  /** 安全区的只读快照：canary、基线、部署风险与密钥来源；不含密钥本身。 */
+  private hardeningSnapshot(): Record<string, unknown> {
+    const deployment = readDeploymentRisks(this.opts.botDir);
+    return {
+      guard: this.guard.snapshot(),
+      baseline: this.baseline.snapshot(),
+      baselineBlocked: this.baseline.blockReason() ?? null,
+      risks: deployment.risks,
+      riskError: deployment.error ?? null,
+      integrity: {
+        source: this.integrity.source,
+        warning: this.integrity.warning ?? null,
+      },
+    };
+  }
+
   private panelSnapshot(): Record<string, unknown> {
     const shared = {
       presets: PRESET_NAMES.map((name) => ({ name, title: PRESET_TITLES[name] })),
@@ -1783,6 +1992,8 @@ export class HumanlikeRemakeWorld implements World {
       // 浏览器端不再自带一份键表：可恢复项与默认值都由壳下发。
       resetKeys: PANEL_SETTING_KEYS.filter((key) => key !== 'preset'),
       panelDefaults: clonePanelSettings(PANEL_SETTINGS_DEFAULTS),
+      // 安全区：canary、基线、部署风险与密钥来源。只读，恢复基线是单独的方法。
+      ...this.hardeningSnapshot(),
     };
     if (!this.packState.ok) {
       const settings = clonePanelSettings(PANEL_SETTINGS_DEFAULTS);
@@ -2108,6 +2319,22 @@ export class HumanlikeRemakeWorld implements World {
     };
   }
 
+  /** 启动基线状态灯：异常时显示原因与恢复方式。 */
+  private baselineLamp(): WorldLamp {
+    const snapshot = this.baseline.snapshot();
+    if (snapshot.state === 'anomaly') {
+      return {
+        label: '基线',
+        state: 'error',
+        hint: this.baseline.blockReason() ?? snapshot.reason,
+      };
+    }
+    if (snapshot.state === 'ok') {
+      return { label: '基线', state: 'online', hint: snapshot.note ?? '启动基线与记录一致' };
+    }
+    return { label: '基线', state: 'offline', hint: snapshot.reason };
+  }
+
   private prefixLamp(): WorldLamp {
     const snapshot = this.prefix.get();
     if (snapshot.status === 'ok') {
@@ -2156,6 +2383,9 @@ export class HumanlikeRemakeWorld implements World {
     // 启用期从 start 开始：B 级范围与 B/C 的单调过期锚点都绑它；stop 后失效。
     this.enablement.begin(this.clock.wallNow(), this.clock.monotonicMs());
     this.host = host;
+    if (this.integrityWarning !== undefined) host.log.warn(this.integrityWarning);
+    // 先比对基线，再迁移旧档：异常期间不把可疑内容签成合法。
+    this.checkStartupBaseline(host);
     // 新的启用期允许调度器发送；stop 时立刻收回。
     this.proactive.attach();
     // 新的启用期重新计持有者变化，不在第一轮 refresh 里误报「写权回到本世界」。

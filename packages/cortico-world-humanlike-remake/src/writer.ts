@@ -47,7 +47,9 @@ export type WritePhase =
   | 'ledger'
   | 'pending'
   | 'proactive'
-  | 'panel';
+  | 'panel'
+  // [WL-GUARD] canary 计数落盘。
+  | 'guard';
 
 /** 写点复读发现写权已不在本世界：不写，且不得重试。 */
 export class WriteBlocked extends Error {

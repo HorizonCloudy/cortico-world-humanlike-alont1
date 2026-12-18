@@ -13,6 +13,12 @@ import type { Clock } from './clock.ts';
 import { SYSTEM_CLOCK } from './clock.ts';
 import { readJsonFile, writeJsonFile } from './io.ts';
 import {
+  integrityError,
+  isIntegrityMarker,
+  type IntegrityMarker,
+  type RecordIntegrity,
+} from './integrity.ts';
+import {
   LEVEL_POLICY,
   isAuthLevel,
   type AuthLevel,
@@ -46,6 +52,8 @@ export interface PendingRequest {
 export interface PendingFile {
   version: 1;
   pending: PendingRequest[];
+  /** 有它就表示文件已签名；每条请求的签名在各自的 mac 字段上。 */
+  integrity?: IntegrityMarker;
 }
 
 /** 写队列前的守卫：返回原因即拒写（写权不在本世界时由壳传入）。 */
@@ -58,6 +66,10 @@ export interface PendingOptions {
   readonly clock?: Clock;
   /** 当前启用期 id；B 请求与单调锚点只在同一启用期内有效。 */
   readonly enablementId?: () => string | undefined;
+  /** 记录完整性：给了就逐条签名并校验；生产由 World 传入。 */
+  readonly integrity?: RecordIntegrity;
+  /** 落盘成功后的通知：启动基线据此更新。 */
+  readonly onWrite?: () => void;
 }
 
 export interface PendingCreateInput {
@@ -73,20 +85,29 @@ export class PendingStore {
   private readonly guard: PendingWriteGuard;
   private readonly clock: Clock;
   private readonly enablementId: () => string | undefined;
+  private readonly integrity: RecordIntegrity | undefined;
+  private readonly onWrite: (() => void) | undefined;
   private entries = new Map<string, PendingRequest>();
   private loadError: string | undefined;
+  /** 旧的无签名文件：一次性导入，下一次写入时签名。 */
+  private legacyUnsigned = false;
+  /** 本次实例见过签名文件：之后签名被整体移除要拒绝。 */
+  private sawSigned = false;
 
   constructor(pendingPath: string, guard: PendingWriteGuard, options: PendingOptions = {}) {
     this.path = pendingPath;
     this.guard = guard;
     this.clock = options.clock ?? SYSTEM_CLOCK;
     this.enablementId = options.enablementId ?? (() => undefined);
+    this.integrity = options.integrity;
+    this.onWrite = options.onWrite;
     this.refresh();
   }
 
   /** 每次操作前重读：外部改动（面板、另一个进程）不被内存快照盖住。 */
   refresh(): void {
     this.loadError = undefined;
+    this.legacyUnsigned = false;
     const read = readJsonFile(this.path);
     if (!read.ok) {
       this.entries = new Map();
@@ -99,6 +120,14 @@ export class PendingStore {
       this.loadError = '待确认队列不是合法设置文件：pending 必须是数组';
       return;
     }
+    if (this.integrity !== undefined) {
+      const problem = this.checkIntegrity(read.value, list);
+      if (problem !== undefined) {
+        this.entries = new Map();
+        this.loadError = problem;
+        return;
+      }
+    }
     const next = new Map<string, PendingRequest>();
     for (const item of list) {
       const request = this.parseRequest(item);
@@ -110,6 +139,55 @@ export class PendingStore {
       next.set(request.id, request);
     }
     this.entries = next;
+  }
+
+  /**
+   * 整份队列的完整性判定；与授权台账同一口径：
+   * 签名不符或签名被剥离 → 拒绝整份文件；纯旧档 → 一次性导入。
+   */
+  private checkIntegrity(file: unknown, list: readonly unknown[]): string | undefined {
+    const integrity = this.integrity;
+    if (integrity === undefined) return undefined;
+    const rawMarker = isRecord(file) ? file['integrity'] : undefined;
+    if (rawMarker !== undefined && !isIntegrityMarker(rawMarker)) {
+      return integrityError(
+        '待确认队列的完整性标记形状不对',
+        '恢复备份；或删除 pending.json 后重新发起请求',
+      );
+    }
+    let signed = 0;
+    let missing = 0;
+    for (const item of list) {
+      if (!isRecord(item)) continue;
+      const verdict = integrity.verify(item);
+      if (verdict === 'invalid') {
+        return integrityError(
+          '待确认队列里有请求的签名不符（记录被改过）',
+          '恢复备份；或删除 pending.json 后重新发起请求',
+        );
+      }
+      if (verdict === 'missing') missing += 1;
+      else signed += 1;
+    }
+    if (missing > 0 && (signed > 0 || rawMarker !== undefined)) {
+      return integrityError(
+        '待确认队列里有请求缺少签名（与已签名记录混在一起）',
+        '恢复备份；或删除 pending.json 后重新发起请求',
+      );
+    }
+    if (signed > 0 && rawMarker === undefined) {
+      return integrityError('请求有签名但文件缺少完整性标记', '恢复备份；或重新发起请求');
+    }
+    if (signed === 0 && rawMarker === undefined) {
+      if (this.sawSigned) {
+        return integrityError('待确认队列的签名被整体移除', '恢复备份；或重新发起请求');
+      }
+      // 纯旧档（可能带一批无签名请求）：一次性导入，下一次写入时签名。
+      this.legacyUnsigned = true;
+      return undefined;
+    }
+    this.sawSigned = true;
+    return undefined;
   }
 
   private parseRequest(item: unknown): PendingRequest | undefined {
@@ -148,7 +226,9 @@ export class PendingStore {
     if (item['enablementId'] !== undefined && typeof item['enablementId'] !== 'string') {
       return undefined;
     }
-    return item as unknown as PendingRequest;
+    // 签名只在落盘格式里：内存记录不带 mac，面板、导出与日志都看不到它。
+    const { mac: _mac, ...body } = item;
+    return body as unknown as PendingRequest;
   }
 
   error(): string | undefined {
@@ -300,9 +380,48 @@ export class PendingStore {
     }
     const kept = [...next.values()].slice(-KEEP_LIMIT);
     const pruned = new Map(kept.map((request) => [request.id, request] as const));
-    const body: PendingFile = { version: 1, pending: kept };
+    const integrity = this.integrity;
+    const body: PendingFile = {
+      version: 1,
+      pending: kept.map((request) =>
+        integrity === undefined
+          ? request
+          : (integrity.sign(request as unknown as Record<string, unknown>) as unknown as PendingRequest),
+      ),
+      ...(integrity === undefined ? {} : { integrity: { version: 1, algorithm: 'hmac-sha256' } }),
+    };
     writeJsonFile(this.path, body);
+    this.onWrite?.();
     this.entries = pruned;
+    this.legacyUnsigned = false;
+    this.sawSigned = integrity !== undefined;
+  }
+
+  /**
+   * 旧的无签名队列：一次性导入并签名（记录原样保留，不丢请求）。
+   * 只在完整性开启、读到纯旧档时执行；返回是否迁移了。
+   */
+  sealLegacy(): boolean {
+    const integrity = this.integrity;
+    if (integrity === undefined) return false;
+    this.refresh();
+    if (this.loadError !== undefined || !this.legacyUnsigned) return false;
+    const blocked = this.guard();
+    if (blocked !== undefined) return false;
+    const raw = readJsonFile(this.path);
+    if (!raw.ok || !isRecord(raw.value) || !Array.isArray(raw.value['pending'])) return false;
+    const sealed = raw.value['pending'].map((item) =>
+      isRecord(item) ? integrity.sign(item) : item,
+    );
+    const body: PendingFile = {
+      version: 1,
+      pending: sealed as PendingRequest[],
+      integrity: { version: 1, algorithm: 'hmac-sha256' },
+    };
+    writeJsonFile(this.path, body);
+    this.onWrite?.();
+    this.refresh();
+    return true;
   }
 }
 

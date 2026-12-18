@@ -1179,7 +1179,11 @@ test('撤销授权后不返回旧成功结果：回执重放排在授权检查�
   assert.equal(isFailed(first), false, textOf(first));
   assert.match(textOf(first), /本地词典/);
 
-  writeGrants(h.settingsPath, []);
+  // 撤销走面板 RPC（外部手改设置文件会被台账完整性拒绝）。
+  const invoke = h.world.webUi().invoke;
+  assert.ok(invoke);
+  const grants = (await invoke(AUTHORIZATION_PANEL, 'grants', [])) as Array<{ key: string }>;
+  for (const grant of grants) await invoke(AUTHORIZATION_PANEL, 'revoke', [grant.key]);
   h.world.refresh();
   const again = await callExec(h.world, { ...baseExec, operationId: 'op-revoked' });
   assert.ok(isFailed(again), textOf(again));

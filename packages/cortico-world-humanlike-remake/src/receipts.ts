@@ -14,6 +14,12 @@
  */
 import type { ToolRef } from './identity.ts';
 import { readJsonFile, writeJsonFile } from './io.ts';
+import {
+  integrityError,
+  isIntegrityMarker,
+  type IntegrityMarker,
+  type RecordIntegrity,
+} from './integrity.ts';
 import { isRecord, optionalString } from './util.ts';
 
 /** 终态回执的保留上限；running/unknown 永不淘汰。 */
@@ -114,6 +120,8 @@ export interface ReceiptPatch {
 interface ReceiptFile {
   version: 2;
   receipts: Receipt[];
+  /** 有它就表示文件已签名；每条回执的签名在各自的 mac 字段上。 */
+  integrity?: IntegrityMarker;
 }
 
 /** 回执的主键：会话 + operationId。会话之间不互相占位。 */
@@ -138,6 +146,8 @@ export interface ReceiptStoreOptions {
   readonly now?: () => Date;
   /** 终态回执的保留上限；缺省 RECEIPT_LIMIT。测试可调小。 */
   readonly limit?: number;
+  /** 记录完整性：给了就逐条签名并校验；生产由 World 传入。 */
+  readonly integrity?: RecordIntegrity;
 }
 
 export class ReceiptStore {
@@ -145,14 +155,20 @@ export class ReceiptStore {
   readonly path: string;
   private readonly now: () => Date;
   private readonly limit: number;
+  private readonly integrity: RecordIntegrity | undefined;
   private entries = new Map<string, Receipt>();
   private loaded = false;
   private loadError: string | undefined;
+  /** 旧的无签名账本：一次性导入，下一次写入时签名。 */
+  private legacyUnsigned = false;
+  /** 本次实例见过签名文件：之后签名被整体移除要拒绝。 */
+  private sawSigned = false;
 
   constructor(receiptsPath: string, options: ReceiptStoreOptions = {}) {
     this.path = receiptsPath;
     this.now = options.now ?? (() => new Date());
     this.limit = options.limit ?? RECEIPT_LIMIT;
+    this.integrity = options.integrity;
   }
 
   /** 当前读取错误；没有就 undefined。读失败不缓存，文件修好后这里会变回 undefined。 */
@@ -237,11 +253,52 @@ export class ReceiptStore {
     next.delete(key);
     next.set(key, receipt);
     const kept = this.trim([...next.values()]);
-    const body: ReceiptFile = { version: 2, receipts: kept };
+    const integrity = this.integrity;
+    const body: ReceiptFile = {
+      version: 2,
+      receipts: kept.map((item) =>
+        integrity === undefined
+          ? item
+          : (integrity.sign(item as unknown as Record<string, unknown>) as unknown as Receipt),
+      ),
+      ...(integrity === undefined ? {} : { integrity: { version: 1, algorithm: 'hmac-sha256' } }),
+    };
     writeJsonFile(this.path, body);
     this.entries = new Map(
       kept.map((item) => [receiptKey(item.sessionId, item.operationId), item] as const),
     );
+    this.legacyUnsigned = false;
+    this.sawSigned = integrity !== undefined;
+  }
+
+  /**
+   * 旧的无签名账本：一次性导入并签名。
+   * version 1 的记录先按解析结果升级成 version 2（状态、工具身份），再签名。
+   * 只在完整性开启、读到纯旧档时执行；返回是否迁移了。
+   */
+  sealLegacy(): boolean {
+    const integrity = this.integrity;
+    if (integrity === undefined) return false;
+    // 先看原文件：没有账本时不要因为「迁移」而把空账本读进缓存，
+    // 否则之后出现的损坏文件会被当成已加载而忽略。
+    const peek = readJsonFile(this.path);
+    if (!peek.ok || !isRecord(peek.value) || !Array.isArray(peek.value['receipts'])) return false;
+    this.load();
+    if (this.loadError !== undefined || !this.legacyUnsigned) return false;
+    const kept = this.trim([...this.entries.values()]);
+    const body: ReceiptFile = {
+      version: 2,
+      receipts: kept.map(
+        (item) =>
+          integrity.sign(item as unknown as Record<string, unknown>) as unknown as Receipt,
+      ),
+      integrity: { version: 1, algorithm: 'hmac-sha256' },
+    };
+    writeJsonFile(this.path, body);
+    this.loaded = true;
+    this.legacyUnsigned = false;
+    this.sawSigned = true;
+    return true;
   }
 
   /**
@@ -262,6 +319,7 @@ export class ReceiptStore {
     if (this.loaded) return;
     // 每次尝试都重新判定：上一次的错误不缓存，文件修好后能恢复。
     this.loadError = undefined;
+    this.legacyUnsigned = false;
     const read = readJsonFile(this.path);
     if (!read.ok) {
       if (read.missing) {
@@ -286,6 +344,13 @@ export class ReceiptStore {
       this.loadError = '回执账本不是合法设置文件：receipts 必须是数组';
       return;
     }
+    if (this.integrity !== undefined) {
+      const problem = this.checkIntegrity(read.value, list);
+      if (problem !== undefined) {
+        this.loadError = problem;
+        return;
+      }
+    }
     const next = new Map<string, Receipt>();
     for (const item of list) {
       const receipt = this.parseReceipt(item, version);
@@ -297,6 +362,52 @@ export class ReceiptStore {
     }
     this.entries = next;
     this.loaded = true;
+  }
+
+  /**
+   * 整份账本的完整性判定；与授权台账同一口径：
+   * 签名不符或签名被剥离 → 拒绝执行（无法确认是否重复）；纯旧档 → 一次性导入。
+   */
+  private checkIntegrity(file: Record<string, unknown>, list: readonly unknown[]): string | undefined {
+    const integrity = this.integrity;
+    if (integrity === undefined) return undefined;
+    const rawMarker = file['integrity'];
+    if (rawMarker !== undefined && !isIntegrityMarker(rawMarker)) {
+      return integrityError('回执账本的完整性标记形状不对', '恢复备份；或删除 receipts.json 后重试');
+    }
+    let signed = 0;
+    let missing = 0;
+    for (const item of list) {
+      if (!isRecord(item)) continue;
+      const verdict = integrity.verify(item);
+      if (verdict === 'invalid') {
+        return integrityError(
+          '回执账本里有记录的签名不符（记录被改过）',
+          '恢复备份；或删除 receipts.json（会失去去重历史）后重试',
+        );
+      }
+      if (verdict === 'missing') missing += 1;
+      else signed += 1;
+    }
+    if (missing > 0 && (signed > 0 || rawMarker !== undefined)) {
+      return integrityError(
+        '回执账本里有记录缺少签名（与已签名记录混在一起）',
+        '恢复备份；或删除 receipts.json 后重试',
+      );
+    }
+    if (signed > 0 && rawMarker === undefined) {
+      return integrityError('回执有签名但文件缺少完整性标记', '恢复备份；或删除 receipts.json 后重试');
+    }
+    if (signed === 0 && rawMarker === undefined) {
+      if (this.sawSigned) {
+        return integrityError('回执账本的签名被整体移除', '恢复备份；或删除 receipts.json 后重试');
+      }
+      // 纯旧档（可能带一批无签名回执）：一次性导入，下一次写入时签名。
+      this.legacyUnsigned = true;
+      return undefined;
+    }
+    this.sawSigned = true;
+    return undefined;
   }
 
   /**

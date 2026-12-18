@@ -522,10 +522,9 @@ test('切到安静预设后：已登记的主动联系意图被丢弃，不再�
 
 test('非默认包面板：模块与成本按它自己的模块表算；预设 UI 与 RPC 一致拒绝', async (t) => {
   const h = await harness(t, { activePack: 'idiom-session' });
-  // idiom 包自己的面板偏好（不是默认包的）。
-  const saved = settingsJson(h);
-  saved.panel = { ...(saved.panel ?? {}), 'idiom-session': { rpBoost: 'replace', customPrompt: '我的语感' } };
-  writeFileSync(h.settingsPath, JSON.stringify(saved));
+  // idiom 包自己的面板偏好（不是默认包的）：经面板写入，不手改设置文件。
+  await invokePanel(h, 'setPanelValue', [{ key: 'rpBoost', value: 'replace' }]);
+  await invokePanel(h, 'setPanelValue', [{ key: 'customPrompt', value: '我的语感' }]);
   h.world.refresh();
 
   const panelValues = (await invokePanel(h, 'panel')) as Record<string, any>;

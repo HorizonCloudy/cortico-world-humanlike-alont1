@@ -29,6 +29,8 @@ export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
       dataDir: ctx.dataDir,
       packageDir: ctx.packageDir,
       timezone: ctx.timezone,
+      // 完整性签名密钥优先来自部署 .env；拿不到时壳退回 0600 本地密钥文件并告警。
+      secret: (name) => ctx.secret(name),
     }),
   // 实例的 tools() 是这里的子集。
   describe: {
@@ -184,3 +186,24 @@ export type { ProactiveDeclaration, ProactiveOrigin, ProactiveOutcome } from './
 export { PROACTIVE_PANEL } from './proactive/panel.ts';
 export { ProactiveScheduler } from './proactive/scheduler.ts';
 export type { ProactiveFeedbackResult, ProactiveSchedulerOptions } from './proactive/scheduler.ts';
+export {
+  GUARD_INTEGRITY_PREFIX,
+  INTEGRITY_SECRET_NAME,
+  RecordIntegrity,
+  integrityError,
+  resolveIntegrityKey,
+} from './integrity.ts';
+export type { IntegrityKey, IntegrityVerdict } from './integrity.ts';
+export { GUARD_MARKER, GuardCanary, countGuardMarkers } from './guard.ts';
+export type { GuardSnapshot } from './guard.ts';
+export {
+  BASELINE_ITEMS,
+  BASELINE_ITEM_TITLES,
+  StartupBaseline,
+  directoryNames,
+  fileDigest,
+  jsonSectionDigest,
+} from './baseline.ts';
+export type { BaselineDifference, BaselineItem, BaselineSnapshot } from './baseline.ts';
+export { RISK_WORLDS, readDeploymentRisks } from './risks.ts';
+export type { DeploymentRisk, DeploymentRiskReport } from './risks.ts';
