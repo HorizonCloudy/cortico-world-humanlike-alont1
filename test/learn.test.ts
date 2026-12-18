@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 
+import { HUMANLIKE_DEFAULTS } from '../src/config.ts'
+import { HumanlikeWorld } from '../src/world.ts'
 import { AFFINITY_DEFAULTS } from '../src/modules/affinity/config.ts'
 import { AffinityWorld } from '../src/modules/affinity/world.ts'
 import { LEARN_DEFAULTS, type LearnConfigSection } from '../src/modules/learn/config.ts'
@@ -94,12 +96,12 @@ test('learn：满额拒绝新 key，不静默丢最旧；更新同 key 仍可用
   assert.match(updated, /更新了/)
 })
 
-test('learn：同 key 更新不清空 canonical/source/from', async (t) => {
+test('learn：同 key 更新保留省略的 usage/canonical/source/from', async (t) => {
   const { tool } = makeLearn(t)
   const note = tool('humanlike_learn_note')
   await note({
     kind: 'person', key: '42', meaning: '旧说法', from: '群聊',
-    canonical: 'affinity:42', source: '截图',
+    usage: '用于群聊', canonical: 'affinity:42', source: '截图',
   })
   await note({ kind: 'person', key: '42', meaning: '新说法' })
   const list = await tool('humanlike_learn_recall')({})
@@ -107,7 +109,8 @@ test('learn：同 key 更新不清空 canonical/source/from', async (t) => {
   assert.doesNotMatch(list, /旧说法/)
   assert.match(list, /正本：affinity:42/)
   assert.match(list, /来源：截图/)
-  assert.match(list, /群聊/)
+  assert.match(list, /用法：用于群聊/)
+  assert.match(list, /（群聊 ·/)
 })
 
 test('learn：规范化 key 相同时硬拦，force 放行，模糊匹配只提示', async (t) => {
@@ -176,12 +179,12 @@ test('learn：前缀块空时零占用，有笔记后显示 N/M', async (t) => {
   assert.match(world.toPromptBlock(), /1\/1/)
 })
 
-test('affinity.personProfile：账号归一化、空记录返回 null、tags 截断到 6', (t) => {
-  const dir = scratch(t, 'humanlike-aff-')
+function seedAffinity(dir: string) {
   const at = '2026-01-01T00:00:00+08:00'
   writeFileSync(join(dir, 'affinity.json'), JSON.stringify({
     version: 1,
     people: {
+      '654321': { score: 10, msgs: 1, best: 10, firstAt: at, lastAt: at, note: '内部备注' },
       '123456': {
         score: 10, msgs: 1, best: 10, firstAt: at, lastAt: at, note: '',
         callAs: '阿明', avoid: '别提加班',
@@ -189,10 +192,121 @@ test('affinity.personProfile：账号归一化、空记录返回 null、tags 截
       },
     },
   }), 'utf8')
+}
+
+test('affinity.personProfile：只返回公开字段，标签副本最多六项', (t) => {
+  const dir = scratch(t, 'humanlike-aff-')
+  seedAffinity(dir)
   const aff = new AffinityWorld({ dataDir: dir, timezone: 'Asia/Shanghai', cfg: { ...AFFINITY_DEFAULTS } })
   const p = aff.personProfile(' 123456 ')
   assert.ok(p)
-  assert.equal(p.callAs, '阿明')
-  assert.equal(p.tags.length, 6)
+  assert.deepEqual(p, { callAs: '阿明', avoid: '别提加班', tags: ['a', 'b', 'c', 'd', 'e', 'f'] })
+  p.tags.splice(0, 1, 'changed')
+  assert.deepEqual(aff.personProfile('123456')?.tags, ['a', 'b', 'c', 'd', 'e', 'f'])
+  assert.equal(aff.personProfile('654321'), null)
   assert.equal(aff.personProfile('999999'), null)
+  assert.equal(aff.personProfile('0'), null)
 })
+
+test('learn：force 不能越过容量限制，删除唯一类别后可重新记入', async (t) => {
+  const { tool, reopen } = makeLearn(t, { maxNotes: 1 })
+  const note = tool('humanlike_learn_note')
+  await note({ kind: 'term', key: '抽象', meaning: '旧释义' })
+  const result = await note({ kind: 'term', key: '抽象话', meaning: '新释义', force: true })
+  assert.match(result, /^\[capacity\]/)
+  assert.match(result, /相近条目：.*「抽象」/)
+  const original = await reopen().tool('humanlike_learn_recall')({})
+  assert.match(original, /旧释义/)
+  assert.doesNotMatch(original, /新释义/)
+
+  assert.match(await tool('humanlike_learn_forget')({ key: '抽象' }), /删掉了1条/)
+  assert.match(await note({ kind: 'term', key: '抽象话', meaning: '新释义' }), /^记住了/)
+  const saved = await reopen().tool('humanlike_learn_recall')({})
+  assert.match(saved, /新释义/)
+  assert.doesNotMatch(saved, /旧释义/)
+})
+
+test('learn：降低容量后更新条目不会淘汰已有笔记', async (t) => {
+  const dir = scratch(t, 'humanlike-learn-capacity-')
+  const { tool } = makeLearn(t, { maxNotes: 2 }, {}, dir)
+  await tool('humanlike_learn_note')({ kind: 'term', key: '甲', meaning: '旧释义' })
+  await tool('humanlike_learn_note')({ kind: 'term', key: '乙', meaning: '保留释义' })
+
+  const reduced = makeLearn(t, { maxNotes: 1 }, {}, dir)
+  assert.match(reduced.world.toPromptBlock(), /2\/1/)
+  assert.match(await reduced.tool('humanlike_learn_note')({
+    kind: 'term', key: '甲', meaning: '更新释义',
+  }), /^更新了/)
+  const saved = await reduced.reopen().tool('humanlike_learn_recall')({})
+  assert.match(saved, /更新释义/)
+  assert.match(saved, /保留释义/)
+  assert.doesNotMatch(saved, /旧释义/)
+})
+
+test('learn：显式提供的新引用替换旧值，空白用法仍保留', async (t) => {
+  const { tool, reopen } = makeLearn(t)
+  const note = tool('humanlike_learn_note')
+  const entry = { kind: 'term', key: '梗', meaning: '释义' }
+  await note({ ...entry, canonical: '旧档案', source: '旧截图', usage: '原用法' })
+  assert.match(await note({ ...entry, canonical: ' 新档案 ', source: ' 新链接 ', usage: '  ' }), /^更新了/)
+  const saved = await reopen().tool('humanlike_learn_recall')({})
+  assert.match(saved, /正本：新档案 · 来源：新链接/)
+  assert.match(saved, /用法：原用法/)
+  assert.doesNotMatch(saved, /旧档案|旧截图/)
+})
+
+test('learn：同类异写也按大小写和词中空白去重，单字不触发相近提示', async (t) => {
+  const { tool, reopen } = makeLearn(t)
+  const note = tool('humanlike_learn_note')
+  await note({ kind: 'term', key: 'GG', meaning: '原释义' })
+  assert.match(await note({ kind: 'term', key: 'g g', meaning: '不应保存' }), /^\[duplicate\]/)
+  const single = await note({ kind: 'term', key: 'G', meaning: '单字母' })
+  assert.match(single, /^记住了/)
+  assert.doesNotMatch(single, /相近条目/)
+  const saved = await reopen().tool('humanlike_learn_recall')({})
+  assert.match(saved, /原释义/)
+  assert.doesNotMatch(saved, /不应保存/)
+})
+
+test('learn：更新同类同名条目时不受已确认的跨类别重名影响', async (t) => {
+  const { tool, reopen } = makeLearn(t, { maxNotes: 2 })
+  const note = tool('humanlike_learn_note')
+  await note({ kind: 'term', key: '星河', meaning: '旧用语' })
+  await note({ kind: 'game', key: '星河', meaning: '同名游戏', force: true })
+  assert.match(await note({ kind: 'term', key: '星河', meaning: '新用语' }), /^更新了/)
+  const saved = await reopen().tool('humanlike_learn_recall')({})
+  assert.match(saved, /新用语/)
+  assert.match(saved, /同名游戏/)
+  assert.doesNotMatch(saved, /旧用语/)
+})
+
+for (const affinity of [true, false]) {
+  test(`learn：组合根在 affinity=${affinity} 时对照人物档案`, async (t) => {
+    const dataDir = scratch(t, 'humanlike-learn-world-')
+    const moduleDir = join(dataDir, 'humanlike')
+    mkdirSync(moduleDir)
+    seedAffinity(moduleDir)
+    const profileFile = join(moduleDir, 'affinity.json')
+    const originalProfile = readFileSync(profileFile, 'utf8')
+    const world = new HumanlikeWorld({
+      cfg: {
+        ...HUMANLIKE_DEFAULTS,
+        compactTools: false,
+        modules: {
+          affinity, learn: true, life: false, clock: false, together: false,
+          mind: false, real: false, pulse: false, voice: false, feeling: false,
+        },
+      },
+      dataDir,
+      timezone: 'Asia/Shanghai',
+    })
+    const note = world.tools().find((tool) => tool.name === 'humanlike_learn_note')
+    assert.ok(note)
+    const entry = { kind: 'person', key: '123456', meaning: '别 提 加 班' }
+    assert.match(String(await note.handler(entry, {} as never)), affinity ? /^\[duplicate\]/ : /^记住了/)
+    if (affinity) {
+      assert.match(String(await note.handler({ ...entry, force: true }, {} as never)), /^记住了/)
+    }
+    assert.equal(readFileSync(profileFile, 'utf8'), originalProfile)
+  })
+}
