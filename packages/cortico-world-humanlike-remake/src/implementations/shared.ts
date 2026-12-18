@@ -1,5 +1,8 @@
 /**
- * 五个默认模块的实现共用的小工具：错误形状、参数清洗、时间与文本。
+ * 实现层共用的小工具：错误形状、参数清洗、场景预设、时间、文本与隐私核对。
+ *
+ * 默认包的模块与各家族包（memory / social / emotion / corpus）都从这里取，
+ * 同一规则不各写一份。
  *
  * `ImplementationArgError` 定义在这里而不是 registry：
  * 实现在 registry 之前加载，从 registry 反向引入会形成运行时环。
@@ -9,6 +12,7 @@ import { BUILTIN_IMPLEMENTATIONS } from 'humanlike-playbook-schema';
 import type { EventEnvelope } from 'cortico/core/types.ts';
 import type { ImplementationContext, ImplementationResult } from '../registry.ts';
 import type { ProactiveDeclaration } from '../proactive/types.ts';
+import { isIncomingEvent } from '../turn.ts';
 import { isRecord } from '../util.ts';
 
 /**
@@ -44,18 +48,42 @@ export function sceneOf(value: unknown): SceneName {
 /** 谈话的种类：由发送者键决定，不是谈话键本身。 */
 export type ChannelKind = 'private' | 'group' | 'unknown';
 
+/** 场景判定的完整结果：允不允许注入、以及是不是「场景本身就不对」。 */
+export interface SceneMatch {
+  readonly allows: boolean;
+  /**
+   * 场景与谈话种类不符（含 quiet）：调用方据此把模块的静态正文也收掉。
+   * 工作场景的私聊只算「不注入私人内容」，不算不符，静态正文保留。
+   */
+  readonly mismatch: boolean;
+}
+
 /**
- * 这个场景预设在本次谈话里允不允许注入动态内容。
+ * 这个场景预设在本次谈话里的判定。
  * - default：私聊与群聊都注入；工作场景的私聊不注入私人内容；
  * - group：只在群聊；
  * - private：只在私聊，且不是工作场景；
  * - quiet：完全不注入（工具照常可用）。
  */
+export function sceneMatchOf(scene: SceneName, channel: ChannelKind, work: boolean): SceneMatch {
+  const mismatch =
+    scene === 'quiet' ||
+    (scene === 'group' && channel !== 'group') ||
+    (scene === 'private' && channel !== 'private');
+  const allows =
+    scene === 'quiet'
+      ? false
+      : scene === 'group'
+        ? channel === 'group'
+        : scene === 'private'
+          ? channel === 'private' && !work
+          : channel === 'group' || (channel === 'private' && !work);
+  return { allows, mismatch };
+}
+
+/** 只要布尔结果的调用方用这一份；判定仍只有 sceneMatchOf 一处。 */
 export function sceneAllows(scene: SceneName, channel: ChannelKind, work: boolean): boolean {
-  if (scene === 'quiet') return false;
-  if (scene === 'group') return channel === 'group';
-  if (scene === 'private') return channel === 'private' && !work;
-  return channel === 'group' || (channel === 'private' && !work);
+  return sceneMatchOf(scene, channel, work).allows;
 }
 
 /** 按人的内容是否在当前作用域可见：本人私聊、非工作场景、且是这一批唯一发言人。 */
@@ -117,6 +145,19 @@ export function round1(value: number): number {
 
 export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+/** 香农熵（bit）：分布越散越高；空分布是 0。social 与 corpus 的邻字熵共用这一份。 */
+export function entropy(counts: Iterable<number>): number {
+  const values = [...counts].filter((count) => count > 0);
+  const total = values.reduce((sum, count) => sum + count, 0);
+  if (total <= 0) return 0;
+  let result = 0;
+  for (const count of values) {
+    const p = count / total;
+    result -= p * Math.log2(p);
+  }
+  return result;
 }
 
 export function recordOf(value: unknown): Record<string, unknown> | undefined {
@@ -380,4 +421,73 @@ export function daysBetween(from: string, to: string): number {
     return Date.UTC(year ?? 1970, (month ?? 1) - 1, day ?? 1);
   };
   return Math.round((parse(to) - parse(from)) / 86_400_000);
+}
+
+/** 查询词达到这个长度才与聊天原话比对：太短的词（「吗」「好」）本来就会出现在任何句子里。 */
+const LEAK_MIN = 8;
+/** 原话前多少个字就足以认出：比对前缀而不是整条，长消息也能命中。 */
+const LEAK_PREFIX = 24;
+/** 百分号解码最多解几层：`%2520` 这类多层编码也要还原。 */
+const LEAK_DECODE_LAYERS = 3;
+
+/**
+ * 百分号解码一层：只解合法的 %XX 序列，坏序列原样保留。
+ * URL 里的私人原话通常是 encodeURIComponent 的结果，比较前必须还原。
+ */
+function decodePercentOnce(text: string): string {
+  return text.replace(/(?:%[0-9a-fA-F]{2})+/g, (chunk) => {
+    try {
+      return decodeURIComponent(chunk);
+    } catch {
+      return chunk;
+    }
+  });
+}
+
+/** 原文与逐层解码后的形态都参与比对（去重、保持顺序）。 */
+function leakCandidates(text: string): string[] {
+  const out = [text];
+  let current = text;
+  for (let layer = 0; layer < LEAK_DECODE_LAYERS; layer += 1) {
+    const next = decodePercentOnce(current);
+    if (next === current || out.includes(next)) break;
+    out.push(next);
+    current = next;
+  }
+  return out;
+}
+
+/**
+ * 要发出去的文字里有没有当前会话的私人原话。只读当前会话、只做比对，不发出去。
+ * 无法核对（没有历史边界或发送者范围）时 fail-closed：不把没核对过的文字发出去，
+ * 而不是跳过核对。learn_query 与 corpus 的网址导入共用这一份口径。
+ *
+ * 比对前先做百分号解码（最多三层），所以 URL 编码不绕过这一关。
+ * 这是尽力而为的边界：只比对当前会话窗口内的最近 200 条来信、逐字包含，
+ * 抓不到改写、缩写、别的会话或更早的原话；真正的保护是
+ * 「只把要查的那个词/地址本身放进去」。
+ */
+export function privateLeakOf(ctx: ImplementationContext, text: string): string | undefined {
+  const scan = scanSessionEvents(ctx, 200);
+  if (!scan.ok) {
+    return `无法核对是否含当前会话的私人原话（${scan.reason}）不把它发出去。只查本地数据，或换成要查的那个词本身。`;
+  }
+  const candidates = leakCandidates(text);
+  for (const event of scan.events) {
+    if (!isIncomingEvent(event)) continue;
+    if (!ctx.senderKeys.has(event.senderKey ?? '')) continue;
+    const message = event.text.replace(/\s+/g, ' ').trim();
+    for (const candidate of candidates) {
+      if (
+        message.length >= LEAK_MIN &&
+        candidate.includes(message.slice(0, Math.min(message.length, LEAK_PREFIX)))
+      ) {
+        return '这里面像是带着当前会话的私人原话，不把它发出去。只查本地数据，或换成要查的那个词本身。';
+      }
+      if (candidate.length >= LEAK_MIN && message.includes(candidate)) {
+        return '它与当前会话里的一条原话重合，不把它发出去。只查本地数据，或换成要查的那个词本身。';
+      }
+    }
+  }
+  return undefined;
 }

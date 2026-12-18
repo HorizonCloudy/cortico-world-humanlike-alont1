@@ -28,7 +28,6 @@ import type {
   PersonProfile,
   RegisteredImplementation,
 } from '../registry.ts';
-import { isIncomingEvent } from '../turn.ts';
 import { messageOf } from '../util.ts';
 import {
   ImplementationArgError,
@@ -38,9 +37,9 @@ import {
   loadState,
   nowOf,
   permissionsOf,
+  privateLeakOf,
   recordOf,
   saveState,
-  scanSessionEvents,
   stringField,
 } from './shared.ts';
 
@@ -58,8 +57,6 @@ const CANONICAL_MAX = 120;
 const SOURCE_MAX = 300;
 /** 满额回执里列出的最旧条目数。 */
 const OLDEST_SHOWN = 5;
-/** 查询词达到这个长度才与聊天原话比对：太短的词（「吗」「好」）本来就会出现在任何句子里。 */
-const LEAK_MIN = 8;
 /** 联网超时：一次调用最多等这么久，超时即失败，不重试。 */
 const FETCH_TIMEOUT_MS = 8_000;
 /** 响应字节上限：超过就丢弃，不把整个页面读进上下文。 */
@@ -461,30 +458,6 @@ export const LEARN_FORGET: RegisteredImplementation = {
     return { text: `删掉了${before - data.notes.length}条「${key}」${kind === undefined ? '' : `（${kind}）`}。` };
   },
 };
-
-/**
- * 查询词里有没有当前会话的私人原话。只读当前会话、只做比对，不发出去。
- * 无法核对（没有历史边界或发送者范围）时 fail-closed：不把没核对过的查询词发出去，
- * 而不是跳过核对。边界见文件头：最近 200 条、逐字包含、只管当前会话。
- */
-function privateLeakOf(ctx: ImplementationContext, query: string): string | undefined {
-  const scan = scanSessionEvents(ctx, 200);
-  if (!scan.ok) {
-    return `无法核对查询词是否含当前会话的私人原话（${scan.reason}）不把它发出去。只查本地笔记，或换成要查的那个词本身。`;
-  }
-  for (const event of scan.events) {
-    if (!isIncomingEvent(event)) continue;
-    if (!ctx.senderKeys.has(event.senderKey ?? '')) continue;
-    const text = event.text.replace(/\s+/g, ' ').trim();
-    if (text.length >= LEAK_MIN && query.includes(text.slice(0, Math.min(text.length, 24)))) {
-      return `查询词里像是带着当前会话的私人原话，不把它发出去。只查本地笔记，或换成要查的那个词本身。`;
-    }
-    if (query.length >= LEAK_MIN && text.includes(query)) {
-      return `查询词与当前会话里的一条原话重合，不把它发出去。只查本地笔记，或换成要查的那个词本身。`;
-    }
-  }
-  return undefined;
-}
 
 /** 只允许 https + 允许清单里的主机；解析不了的目标一律不发。 */
 function allowedTarget(url: string): boolean {

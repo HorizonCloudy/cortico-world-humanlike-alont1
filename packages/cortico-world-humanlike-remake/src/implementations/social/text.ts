@@ -6,8 +6,12 @@
  * - 新词发现只用可解释的统计量（PMI × 左右熵 × 群特异性 × 爆发度）；
  * - 情绪是词典计分 + 笑声上下文，不假装是模型判断。
  */
+import { entropy } from '../shared.ts';
 import type { StyleFingerprint } from './types.ts';
 import { DAY_MS, SOCIAL_MAX_NEIGHBORS, SOCIAL_TOPIC_LABEL_MAX } from './types.ts';
+
+// 香农熵与 corpus 共用 shared.ts 的一份实现；这里保留导出，旧的导入路径不变。
+export { entropy };
 
 const SEGMENTER: Intl.Segmenter | null =
   typeof Intl !== 'undefined' && 'Segmenter' in Intl
@@ -172,19 +176,6 @@ export function pmi(countA: number, countB: number, countAB: number, total: numb
   const pA = countA / total;
   const pB = countB / total;
   return Math.max(0, Math.log2(pAB / (pA * pB)));
-}
-
-/** 香农熵（bit）：分布越散越高；空分布是 0。 */
-export function entropy(counts: Iterable<number>): number {
-  const values = [...counts].filter((count) => count > 0);
-  const total = values.reduce((sum, count) => sum + count, 0);
-  if (total <= 0) return 0;
-  let result = 0;
-  for (const count of values) {
-    const p = count / total;
-    result -= p * Math.log2(p);
-  }
-  return result;
 }
 
 /** 左右邻接分布里取熵较保守的一侧：两边都得像边界才算新词。 */

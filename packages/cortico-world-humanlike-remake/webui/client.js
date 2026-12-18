@@ -1775,6 +1775,163 @@ function mountEmotion(ctx) {
   void load();
 }
 
+const CORPUS = 'corpus';
+
+/**
+ * 语料面板：来源与容量、场景/保留期/预算、保留期维护。
+ * 所有文字都经 ui.h/textContent；不读文件、不联网、不调模型。
+ */
+function mountCorpus(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '语料库',
+    desc: '本地导入的语料资料库：零模型。工具侧的导出与删除只作用于自己导入的部分。',
+  });
+  root.append(sheet.el);
+  const status = ui.msgline();
+  const { showError, showOk, call, act } = panelKit(ctx, status);
+  const actions = ui.rowbar();
+  const refresh = ui.button('刷新', { size: 'sm', onClick: () => act(refresh, load) });
+  actions.append(refresh, status);
+
+  const statusSection = ui.section('状态', '计数与设置都由壳报告，浏览器端不另算一份。');
+  const statusBody = ui.h('div');
+  statusSection.append(statusBody);
+
+  const sourcesSection = ui.section('来源', '最近 50 个来源；原文只在数据目录里，这里只显示元信息。');
+  const sourcesBody = ui.h('div');
+  sourcesSection.append(sourcesBody);
+
+  const settingsSection = ui.section('场景、保留期与预算', '保存后立即生效；模块开关请到授权面板。');
+  const settingsBody = ui.h('div');
+  settingsSection.append(settingsBody);
+
+  const maintenanceSection = ui.section('维护', '按保留期清理来源、段落与墓碑；不可恢复。');
+  const maintenanceBody = ui.h('div');
+  const maintainButton = ui.button('立即维护', {
+    size: 'sm',
+    onClick: () =>
+      act(maintainButton, async () => {
+        const result = await call('maintain');
+        showOk(result.text);
+        await load();
+      }),
+  });
+  maintenanceBody.append(maintainButton);
+  maintenanceSection.append(maintenanceBody);
+
+  sheet.body.append(actions, statusSection, sourcesSection, settingsSection, maintenanceSection);
+
+  function renderStatus(state) {
+    statusBody.replaceChildren();
+    const lines = [
+      state.pack === null
+        ? '没有挂载包。'
+        : `包 ${state.pack.id}@${state.pack.version} · 模块 ${state.pack.moduleId} · ${state.pack.mounted ? '已挂载' : '未挂载'}`,
+      state.discarded === undefined
+        ? null
+        : `旧档不可用：${state.discarded}（已保留原档，写入会被拒绝）`,
+      `来源 ${state.counts.sources} · 段落 ${state.counts.paragraphs} · 墓碑 ${state.counts.tombstones} · 共 ${state.counts.chars} 字 · 超期 ${state.counts.expired}`,
+      `场景预设 ${state.scene} · 保留 ${state.retentionDays} 天 · 注入预算 ${state.budgetChars} 字`,
+      `零模型 ${state.facts.llm === 'off' ? '是' : '否'} · 零联网 ${state.facts.network === 'off' ? '是' : '否'}`,
+    ].filter((line) => line !== null);
+    for (const line of lines) statusBody.append(ui.h('div', null, line));
+  }
+
+  function renderSources(list) {
+    sourcesBody.replaceChildren();
+    if (list.length === 0) {
+      sourcesBody.append(ui.placeholder('还没有导入任何语料。'));
+      return;
+    }
+    for (const item of list) {
+      sourcesBody.append(
+        ui.h(
+          'div',
+          null,
+          `[${item.id}] ${item.label} · ${item.kind} · ${item.origin} · ${item.paragraphs} 段/${item.chars} 字 · ${new Date(item.at).toISOString()}${item.owner === null ? '' : ` · 导入者 ${item.owner}`}`,
+        ),
+      );
+    }
+  }
+
+  function renderSettings(state) {
+    settingsBody.replaceChildren();
+    let scene = state.scene;
+    let retention = state.retentionDays;
+    let budget = state.budgetChars;
+    const sceneSelect = ui.select({
+      value: state.scene,
+      options: state.scenes.map((name) => ({ value: name, label: name })),
+      onChange: (value) => {
+        scene = value;
+      },
+    });
+    const sceneButton = ui.button('保存场景', {
+      size: 'sm',
+      onClick: () =>
+        act(sceneButton, async () => {
+          const result = await call('setScene', [scene]);
+          showOk(result.text);
+          await load();
+        }),
+    });
+    const retentionInput = ui.input({
+      value: String(state.retentionDays),
+      placeholder: '保留天数（7–3650）',
+      onInput: (value) => {
+        retention = Number(value);
+      },
+    });
+    const retentionButton = ui.button('保存保留期', {
+      size: 'sm',
+      onClick: () =>
+        act(retentionButton, async () => {
+          const result = await call('setRetention', [retention]);
+          showOk(result.text);
+          await load();
+        }),
+    });
+    const budgetInput = ui.input({
+      value: String(state.budgetChars),
+      placeholder: '注入预算（80–1200 字）',
+      onInput: (value) => {
+        budget = Number(value);
+      },
+    });
+    const budgetButton = ui.button('保存预算', {
+      size: 'sm',
+      onClick: () =>
+        act(budgetButton, async () => {
+          const result = await call('setBudget', [budget]);
+          showOk(result.text);
+          await load();
+        }),
+    });
+    settingsBody.append(
+      ui.field('场景预设', sceneSelect),
+      sceneButton,
+      ui.field('保留天数', retentionInput),
+      retentionButton,
+      ui.field('注入预算', budgetInput),
+      budgetButton,
+    );
+  }
+
+  async function load() {
+    try {
+      const state = await call('snapshot');
+      renderStatus(state);
+      renderSources(state.sources);
+      renderSettings(state);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  void load();
+}
+
 export default {
   panels: {
     [PANEL]: { mount },
@@ -1783,5 +1940,6 @@ export default {
     [MEMORY]: { mount: mountMemory },
     [SOCIAL]: { mount: mountSocial },
     [EMOTION]: { mount: mountEmotion },
+    [CORPUS]: { mount: mountCorpus },
   },
 };

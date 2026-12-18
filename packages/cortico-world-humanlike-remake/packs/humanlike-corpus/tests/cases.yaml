@@ -1,0 +1,108 @@
+# humanlike-corpus 的声明式测试用例（由 #25 的测试运行器解释，本包不自带解释器）。
+# 形状与默认包一致：id 必填；settings/grants/input 是前置；expect 必须出现；forbid 禁止出现。
+# settings.modules 的键是包内面板键（corpus.enabled），settings.panel 是其余面板值
+# （corpus.scene 等）；壳存储时会加上包 id。
+# 全部使用合成数据：不涉及真实用户、不联网、不读本机。
+#
+# 语料的写入→召回→注入闭环需要预置状态，而运行器（#25）还没有定义预置状态的用例字段；
+# 这部分在壳的 test/humanlike-corpus.test.ts 里用真实实现跑（四种导入源、路径/网址守卫、
+# 场景预设、BM25 命中与未命中、统计只给派生值、按来源删除、保留期、零模型零网络）。
+# 本文件只声明不需要预置状态的路径。
+
+# ── 默认关闭 ─────────────────────────────────────────────────────
+
+- id: corpus-default-off
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+
+- id: corpus-panel-disabled
+  settings: {modules: {corpus.enabled: false}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['语料：']}
+
+- id: corpus-enabled-known-speaker
+  settings: {modules: {corpus.enabled: true}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [corpus], injected: [turn_event]}
+
+- id: corpus-enabled-unknown-speaker
+  settings: {modules: {corpus.enabled: true}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sessionKey: sess-a}
+  expect: {mounted: []}
+
+# ── 场景预设：每个 -scene 差异各一条（不假定只差 UI） ──────────────
+
+- id: scene-default-injects-private
+  settings: {modules: {corpus.enabled: true}, panel: {corpus.scene: default}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [corpus], injected: [turn_event]}
+
+- id: scene-group-hides-private
+  settings: {modules: {corpus.enabled: true}, panel: {corpus.scene: group}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [corpus]}
+  forbid: {injectedText: ['语料：']}
+
+- id: scene-group-injects-group
+  settings: {modules: {corpus.enabled: true}, panel: {corpus.scene: group}}
+  grants: [corpus_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [corpus], injected: [turn_event]}
+
+- id: scene-private-hides-group
+  settings: {modules: {corpus.enabled: true}, panel: {corpus.scene: private}}
+  grants: [corpus_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [corpus]}
+  forbid: {injectedText: ['语料：']}
+
+- id: scene-private-injects-private
+  settings: {modules: {corpus.enabled: true}, panel: {corpus.scene: private}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [corpus], injected: [turn_event]}
+
+- id: scene-quiet-injects-nothing
+  settings: {modules: {corpus.enabled: true}, panel: {corpus.scene: quiet}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [corpus]}
+  forbid: {injectedText: ['语料：']}
+
+# ── 工具授权：敏感操作不借别的授权 ─────────────────────────────────
+
+- id: corpus-recall-needs-own-grant
+  settings: {modules: {corpus.enabled: true}}
+  input: {tool: corpus_recall, args: {query: '口风'}}
+  expect: {receiptContains: ['未授权']}
+
+- id: corpus-import-paste-needs-own-grant
+  settings: {modules: {corpus.enabled: true}}
+  grants: [corpus_recall]
+  input: {tool: corpus_import_paste, args: {text: '一段语料'}}
+  expect: {receiptContains: ['未授权']}
+
+- id: corpus-import-local-needs-own-grant
+  settings: {modules: {corpus.enabled: true}}
+  grants: [corpus_recall]
+  input: {tool: corpus_import_local, args: {path: '/tmp/corpus.txt'}}
+  expect: {receiptContains: ['未授权']}
+
+- id: corpus-import-url-needs-own-grant
+  settings: {modules: {corpus.enabled: true}}
+  grants: [corpus_recall]
+  input: {tool: corpus_import_url, args: {url: 'https://example.com/corpus.txt'}}
+  expect: {receiptContains: ['未授权']}
+
+- id: corpus-forget-needs-own-grant
+  settings: {modules: {corpus.enabled: true}}
+  grants: [corpus_recall]
+  input: {tool: corpus_forget, args: {all: true}}
+  expect: {receiptContains: ['未授权']}

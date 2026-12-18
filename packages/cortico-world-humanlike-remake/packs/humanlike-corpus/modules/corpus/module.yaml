@@ -1,0 +1,114 @@
+# 状态命名空间：humanlike-corpus/corpus（语料按包归档；卸载不删档）
+# 数据：<dataDir>/humanlike-remake/state/humanlike-corpus/corpus/index.json
+# 原文只存在数据目录，绝不写进安装目录（packageDir）；统计只返回派生值。
+# 折中（不是完全的按人隔离）：每条来源记着导入者的会话/人物；召回对同包共享
+# （用户显式导入的资料库，不是他人画像），导出与删除只作用于自己导入的部分；
+# 面板维护能看到全库。完全按人隔离会让群聊用不到别人导入的语料，因此不做。
+id: corpus
+when: [speaker_known]
+inject: [turn_event, tool_receipt]
+priority: 50
+prompt: modules/corpus/prompt.md
+enabledBy: corpus.enabled
+tools:
+  - id: corpus_import_local
+    implementation: builtin.corpus_import_local
+    permissions: [local.file, state.write.corpus]
+    input:
+      type: object
+      properties:
+        path:
+          type: string
+          description: 用户给的本地文本文件的绝对路径；相对路径、目录与二进制文件一律拒绝
+        title: {type: string}
+      required: [path]
+      additionalProperties: false
+    output: {text: string}
+  - id: corpus_import_url
+    implementation: builtin.corpus_import_url
+    permissions: [network.fetch, state.write.corpus]
+    input:
+      type: object
+      properties:
+        url:
+          type: string
+          description: http/https 公网地址；内网、localhost 与逐跳重定向到内网的地址都拒绝
+        title: {type: string}
+      required: [url]
+      additionalProperties: false
+    output: {text: string}
+  - id: corpus_import_paste
+    implementation: builtin.corpus_import_paste
+    permissions: [state.write.corpus]
+    input:
+      type: object
+      properties:
+        text: {type: string}
+        title: {type: string}
+      required: [text]
+      additionalProperties: false
+    output: {text: string}
+  - id: corpus_import_ffa
+    implementation: builtin.corpus_import_ffa
+    permissions: [local.file, state.write.corpus]
+    input:
+      type: object
+      properties:
+        path:
+          type: string
+          description: 本地 FFA 内容包文件的绝对路径（与 json 二选一）
+        json:
+          type: string
+          description: 直接粘贴的 FFA 内容包 JSON（与 path 二选一）
+        title: {type: string}
+      additionalProperties: false
+    output: {text: string}
+  - id: corpus_recall
+    implementation: builtin.corpus_recall
+    permissions: [session.read.corpus]
+    input:
+      type: object
+      properties:
+        query: {type: string}
+        k: {type: integer}
+      required: [query]
+      additionalProperties: false
+    output: {text: string}
+  - id: corpus_stats
+    implementation: builtin.corpus_stats
+    permissions: [session.read.corpus]
+    input:
+      type: object
+      properties:
+        source: {type: string}
+      additionalProperties: false
+    output: {text: string}
+  - id: corpus_terms
+    implementation: builtin.corpus_terms
+    permissions: [session.read.corpus]
+    input:
+      type: object
+      properties:
+        query: {type: string}
+        k: {type: integer}
+      additionalProperties: false
+    output: {text: string}
+  - id: corpus_export
+    implementation: builtin.corpus_export
+    permissions: [session.read.corpus]
+    input:
+      type: object
+      properties:
+        source: {type: string}
+      additionalProperties: false
+    output: {text: string}
+  - id: corpus_forget
+    implementation: builtin.corpus_forget
+    permissions: [data.delete.corpus]
+    input:
+      type: object
+      properties:
+        source: {type: string}
+        all: {type: boolean}
+      additionalProperties: false
+    output: {text: string}

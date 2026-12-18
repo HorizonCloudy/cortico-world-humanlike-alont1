@@ -150,10 +150,14 @@ export interface FamilyHarnessOptions extends FamilySettingsOptions, FamilyPackS
   readonly clock?: Clock;
   readonly start?: boolean;
   readonly events?: Parameters<typeof makeFakeHost>[0];
+  /** 自定义网络端口（例如需要记录每次请求的家族包）；缺省是一调就抛的端口。 */
+  readonly fetch?: FetchPort;
+  /** 自定义宿主替身（例如要计数 modelFacts 访问）；缺省是 modelFacts 一碰就抛的宿主。 */
+  readonly host?: FakeHost;
   /** 注入网络端口被调用时的报错文案（同时证明默认路径不联网）。 */
-  readonly fetchError: string;
+  readonly fetchError?: string;
   /** 访问 modelFacts 时的报错文案（同时证明默认路径不调模型）。 */
-  readonly modelError: string;
+  readonly modelError?: string;
 }
 
 export interface FamilyHarness extends PackHarness {
@@ -167,26 +171,30 @@ export async function familyPackHarness(
   options: FamilyHarnessOptions,
 ): Promise<FamilyHarness> {
   let fetchCalls = 0;
-  const fetch: FetchPort = async () => {
-    fetchCalls += 1;
-    throw new Error(options.fetchError);
-  };
+  const fetch: FetchPort =
+    options.fetch ??
+    (async () => {
+      fetchCalls += 1;
+      throw new Error(options.fetchError ?? '家族包默认路径不应联网');
+    });
   const base = makeFakeHost(options.events ?? []);
   // 证明默认路径不调模型：任何 modelFacts 访问都直接炸掉。
-  const host: FakeHost = {
-    ...base,
-    modelFacts: {
-      model: () => {
-        throw new Error(options.modelError);
+  const modelError = options.modelError ?? '家族包默认路径不应调模型';
+  const host: FakeHost =
+    options.host ?? {
+      ...base,
+      modelFacts: {
+        model: () => {
+          throw new Error(modelError);
+        },
+        accepts: () => {
+          throw new Error(modelError);
+        },
+        contextWindow: () => {
+          throw new Error(modelError);
+        },
       },
-      accepts: () => {
-        throw new Error(options.modelError);
-      },
-      contextWindow: () => {
-        throw new Error(options.modelError);
-      },
-    },
-  };
+    };
   const harness = await packHarness(t, {
     dataDirPrefix: options.dataDirPrefix,
     botDirPrefix: options.botDirPrefix,

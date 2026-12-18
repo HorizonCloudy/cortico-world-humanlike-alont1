@@ -44,6 +44,19 @@
 - **场景预设**：`default`/`group`/`private`/`quiet`。场景与谈话种类不符或 quiet 时，模块的静态说明与动态附注一起收掉；工作场景只收私人内容，静态说明保留。预设只改注入，不改档案。
 - **导出**：一次最多 200 条并说明截断。数据出口保留三位小数轴值；普通回执（now/recall/feel）只给档位词。
 
+## 家族包：语料库（humanlike-corpus，#20）
+
+内置包 `packs/humanlike-corpus/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `corpus`，九个工具：`corpus_import_local`、`corpus_import_url`、`corpus_import_paste`、`corpus_import_ffa`、`corpus_recall`、`corpus_stats`、`corpus_terms`、`corpus_export`、`corpus_forget`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `corpus`。
+
+- **数据**：`<dataDir>/humanlike-remake/state/humanlike-corpus/corpus/index.json`。原文只在数据目录；整档原子替换；删除留墓碑（判别联合：按来源或整库），只留时间与段数，不留正文。
+- **导入**：四种来源（本地绝对路径、http/https、粘贴、FFA 内容包）。单次 512 KiB、总量 2M 字、来源与段落都有上限；超限拒绝新导入，不淘汰旧语料。四种导入都写状态，所以都声明 `state.write.corpus`；本地文件与删除另要 C 级逐次确认。
+- **联网**：只用壳注入的网络端口；只 http/https，拒绝内网与 localhost。地址按解析后的字节判定：IPv4 映射/兼容 IPv6、NAT64、6to4、Teredo 里内嵌的 IPv4 与 `fec0::/10` 都算私有，不靠字符串前缀。逐跳复核重定向，8s 超时、不重试、512 KiB 上限。请求前与拿到响应后各解析核对一次；DNS 解析与真正连接之间的换地址（TOCTOU）无法经只接受 URL 的 fetch 端口完全绑定，这是已知残余风险，不声称完全绑定。
+- **私人原话**：与 learn 同一口径；比对前做百分号解码（最多三层），URL 编码不绕过。仍是尽力而为：只比当前会话最近 200 条、逐字包含。
+- **导入者作用域（折中，不是完全按人隔离）**：每条来源记导入者的谈话键与可确定的人物。召回对同包共享（这是用户显式导入的资料库，不是他人画像）；`corpus_export` 与 `corpus_forget` 只作用于自己导入的部分；面板维护能看到全库。完全按人隔离会让群聊用不到别人导入的语料，所以不做。
+- **隐私**：统计只给派生值，梗词只给候选；零模型调用。保留期由写入、删除与面板维护清理，读路径只过滤。
+- **旧档**：版本不符时整档原样保留并拒绝写入（不拿空档覆盖）；备份/处理旧档或升级壳之后才能继续写。
+- **FFA Hub**：旧变体的票据/列表/下载/用量流程没有移植，是有意的行为缩减，理由是不把凭据放进包里。这里只解析内容包 JSON。
+
 ## 授权（#8）
 
 三级授权，级别由宿主按预审实现的权限核定（包自报的权限不作数；未知权限一律最严 C）。

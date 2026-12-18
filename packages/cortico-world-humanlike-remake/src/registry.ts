@@ -23,6 +23,7 @@ import { PROACTIVE_INTENT } from './implementations/proactive-intent.ts';
 import { MEMORY_IMPLEMENTATIONS, MEMORY_TURN_NOTE } from './implementations/memory.ts';
 import { SOCIAL_IMPLEMENTATIONS, socialTurnNote as SOCIAL_TURN_NOTE } from './implementations/social.ts';
 import { EMOTION_IMPLEMENTATIONS, emotionTurnNote as EMOTION_TURN_NOTE } from './implementations/emotion.ts';
+import { CORPUS_IMPLEMENTATIONS, corpusTurnNote as CORPUS_TURN_NOTE } from './implementations/corpus.ts';
 import { ImplementationArgError } from './implementations/shared.ts';
 
 // 错误形状的唯一来源在 implementations/shared.ts（实现先于本文件加载，不能反向引用）；
@@ -39,6 +40,11 @@ export type BeforeCursor = number;
 export interface FetchResponseLike {
   readonly ok: boolean;
   readonly status: number;
+  /**
+   * 响应头的最小形状（可选）：重定向的 location 与 content-length 需要它。
+   * 没有头时按「不知道」处理，不猜。
+   */
+  readonly headers?: { get(name: string): string | null };
   text(): Promise<string>;
 }
 
@@ -68,11 +74,12 @@ export interface IncomingImageBlob {
 
 /**
  * 网络端口：实现不直接摸全局 fetch，由壳注入。
- * 生产是全局 fetch，测试是假实现；调用方自己负责 https 允许清单、超时与「不重试」。
+ * 生产是全局 fetch，测试是假实现；调用方自己负责地址守卫、超时、字节上限与「不重试」。
+ * redirect 由调用方决定：'error' 不跟随；'manual' 手动逐跳复核（重定向地址也要过守卫）。
  */
 export type FetchPort = (
   url: string,
-  init: { readonly signal?: AbortSignal; readonly redirect?: 'error' },
+  init: { readonly signal?: AbortSignal; readonly redirect?: 'error' | 'manual' },
 ) => Promise<FetchResponseLike>;
 
 /**
@@ -252,6 +259,7 @@ export const TURN_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Ma
   ['builtin.memory_recall', MEMORY_TURN_NOTE],
   ['builtin.social_recall', SOCIAL_TURN_NOTE],
   ['builtin.emotion_recall', EMOTION_TURN_NOTE],
+  ['builtin.corpus_recall', CORPUS_TURN_NOTE],
 ]);
 
 const ALL: readonly RegisteredImplementation[] = [
@@ -288,6 +296,8 @@ const ALL: readonly RegisteredImplementation[] = [
   ...SOCIAL_IMPLEMENTATIONS,
   // 家族包 humanlike-emotion（#19）：八轴、归因、按人衰减与情绪记忆；零模型、零联网。
   ...EMOTION_IMPLEMENTATIONS,
+  // 家族包 humanlike-corpus（#20）：四种导入源、BM25 召回、口风统计与梗词候选；零模型。
+  ...CORPUS_IMPLEMENTATIONS,
 ];
 
 export const IMPLEMENTATIONS: ReadonlyMap<string, RegisteredImplementation> = new Map(

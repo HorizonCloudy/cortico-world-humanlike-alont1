@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 家族包 humanlike-corpus（#20）：语料导入（本地、网址、粘贴、FFA）、BM25 段落召回、口风统计与梗词候选。九个工具、面板 `corpus` 与浏览器端 mount；数据在 `state/humanlike-corpus/corpus/index.json`；零模型。
+- 安全：内网判定按解析后的字节做（IPv4 映射/兼容 IPv6、NAT64、6to4、Teredo 内嵌 IPv4 与 `fec0::/10` 都不放过，`HOSTED_DEVICES` 改名 `LOCAL_HOSTNAMES`）；私人原话核对前先百分号解码（最多三层）；FFA 信封的 title/origin 按上限截断；单次导入上限对四种来源统一执行；请求前检查中止信号，`text()` 与 abort 赛跑；拿到响应后再解析核对一次（TOCTOU 残余风险写进文档）。
+- 正确性与隐私：版本不符时保留原档并拒绝写入；`corpus_terms` 区分空库与查询无匹配；先清理保留期再核容量；四种导入统一声明 `state.write.corpus`；每条来源记导入者，导出/删除只作用于自己导入的部分（召回仍共享，README 写明折中理由）；面板 RPC（snapshot/setScene/setRetention/setBudget/maintain）补齐场景、保留期与预算的写入面。
+- 结构：`corpus/import.ts` 拆成 `text/local/url/ffa.ts`；口风统计与梗词挖掘拆成 `style.ts`/`terms.ts`，香农熵移进 `shared.ts`；四种导入收进 `runImport`，读写路径分别有 `openForRead`/`openForWrite`；保留期过滤抽 `pruneTo`，附注窗口用 `scanWindowOf`；`CorpusDoc` 改名 `CorpusParagraph`（字段 `paragraphs`，状态版本 2），墓碑改判别联合；来源/段落 id 由 `sourceIdOf`/`sequenceOf` 一对函数管理；`RetentionWindow` 收拢保留期参数；场景判定由 `sceneMatchOf` 一次给出；测试夹具改用 `familyPackHarness`。
 - 家族包 humanlike-emotion（#19）：八轴情绪、事件归因、按人衰减与情绪记忆。四个工具（`emotion_now` / `emotion_feel` / `emotion_recall` / `emotion_forget`）、面板 `emotion` 与浏览器端 mount；数据在 `state/humanlike-emotion/emotion/index.json`；零模型调用、零联网。
 - 隐私与作用域：`emotion_forget {all}` 只删当前作用域可见的记录（含无 `personId` 的会话记忆），工作场景只清群级，身份不明时给明确回执而不是抛错；按人感受只在本人私聊、非工作场景、且是当前唯一发言人时读写，不自动把情绪算到对方头上。
 - 正确性：保留期清理不写墓碑；写路径按最近活跃/样本数裁剪按人上限；导出上限 200 条并说明；检索有最低相关度，空查询与不相干查询不再凑数；delta 0 不刷新衰减起点、不加样本、文案如实；场景预设同时裁静态正文；坏档时附注跳过并标记，工具路径仍报错。

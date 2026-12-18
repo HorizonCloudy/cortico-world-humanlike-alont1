@@ -68,4 +68,17 @@ export const BUILTIN_IMPLEMENTATIONS: ReadonlyMap<string, ImplementationInfo> = 
   ['builtin.emotion_feel', { permissions: ['state.write.emotion'] }],
   ['builtin.emotion_recall', { permissions: ['session.read.emotion'] }],
   ['builtin.emotion_forget', { permissions: ['data.delete.emotion'] }],
+  // 家族包 humanlike-corpus（#20）：读本地语料是 A 级；写语料（四种导入）是 B 级；
+  // 本地文件与删除是 C 级；网址导入另加联网（B 级）且默认关闭。
+  // 四种导入都写状态，所以都声明 state.write.corpus（module.yaml 同一口径）。
+  // corpus_export 虽然只读，但导出含原文，且只导出调用者自己导入的部分（不做跨人转手）。
+  ['builtin.corpus_import_local', { permissions: ['local.file', 'state.write.corpus'] }],
+  ['builtin.corpus_import_url', { permissions: ['network.fetch', 'state.write.corpus'] }],
+  ['builtin.corpus_import_paste', { permissions: ['state.write.corpus'] }],
+  ['builtin.corpus_import_ffa', { permissions: ['local.file', 'state.write.corpus'] }],
+  ['builtin.corpus_recall', { permissions: ['session.read.corpus'] }],
+  ['builtin.corpus_stats', { permissions: ['session.read.corpus'] }],
+  ['builtin.corpus_terms', { permissions: ['session.read.corpus'] }],
+  ['builtin.corpus_export', { permissions: ['session.read.corpus'] }],
+  ['builtin.corpus_forget', { permissions: ['data.delete.corpus'] }],
 ])

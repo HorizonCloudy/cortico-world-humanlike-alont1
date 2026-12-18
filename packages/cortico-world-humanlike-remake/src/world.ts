@@ -112,6 +112,7 @@ import { personProfileOf } from './implementations/affinity.ts';
 import { MEMORY_PANEL, MEMORY_PANEL_FACTS, MEMORY_RETENTION_DAYS, invokeMemoryPanel } from './implementations/memory.ts';
 import { SOCIAL_MODULE_SWITCH_KEY, SOCIAL_PANEL, invokeSocialPanel } from './implementations/social.ts';
 import { EMOTION_MODULE_SWITCH_KEY, EMOTION_PANEL, invokeEmotionPanel } from './implementations/emotion.ts';
+import { CORPUS_PANEL, invokeCorpusPanel } from './implementations/corpus.ts';
 import { ModuleStateStore } from './state.ts';
 import { PROACTIVE_PANEL, invokeProactive } from './proactive/panel.ts';
 import { ProactiveScheduler } from './proactive/scheduler.ts';
@@ -1260,6 +1261,12 @@ export class HumanlikeRemakeWorld implements World {
           description:
             '查看八轴状态、按人感受与情绪记忆；切换场景预设，设置保留期与注入预算；按人导出或删除，或清空全部。',
         },
+        {
+          id: CORPUS_PANEL,
+          title: '语料库',
+          description:
+            '查看已导入的来源与容量；切换场景预设，设置保留期与注入预算；按保留期维护。工具侧的导出与删除只作用于自己导入的部分。',
+        },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
       config: [HUMANLIKE_REMAKE_CONFIG_GROUP],
@@ -1305,6 +1312,7 @@ export class HumanlikeRemakeWorld implements World {
     if (panel === MEMORY_PANEL) return this.invokeMemoryPanel(method, args);
     if (panel === SOCIAL_PANEL) return this.invokeSocialPanel(method, args);
     if (panel === EMOTION_PANEL) return this.invokeEmotionPanel(method, args);
+    if (panel === CORPUS_PANEL) return this.invokeCorpusPanel(method, args);
     // 旧配置与旧档的一次性导入（#15）：预览只读；导入与回滚是写操作，
     // 由导入服务在每个写点前复读写权，失去写权时停止并保留现场。
     if (panel === AUTHORIZATION_PANEL && Object.hasOwn(LEGACY_IMPORT_METHODS, method)) {
@@ -1479,6 +1487,55 @@ export class HumanlikeRemakeWorld implements World {
             throw new Error(`模块开关请走授权面板的 setModule：${key}`);
           }
           if (!defaults.has(key)) throw new Error(`未声明的情绪面板键：${key}`);
+          this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
+          this.refresh();
+        },
+        pack: () => ({
+          id: pack.playbook.id,
+          version: pack.playbook.version,
+          moduleId: module.id,
+          mounted: plan.mounted.some((item) => item.id === module.id),
+        }),
+      },
+      method,
+      args,
+    );
+  }
+
+  /**
+   * 语料面板：状态存档仍走本包本模块的命名空间，写权守卫与工具写同一个闸。
+   * 面板值（场景预设、保留期、预算）落壳自己的 settings.json panel 段，
+   * 只接受本包 fields.yaml 声明过的键。
+   */
+  private invokeCorpusPanel(method: string, args: unknown[]): unknown {
+    if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
+    const pack = this.packState.pack;
+    const module = pack.modules.find((item) =>
+      item.tools.some((tool) => tool.implementation.startsWith('builtin.corpus_')),
+    );
+    if (module === undefined) throw new Error('当前包没有语料模块');
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, new Set(['speaker_known']));
+    return invokeCorpusPanel(
+      {
+        state: new ModuleStateStore(
+          this.stateRoot(),
+          pack.playbook.id,
+          module.id,
+          () => this.writerBlocked('panel'),
+        ),
+        now: () => this.clock.wallNow().getTime(),
+        assertWritable: () => {
+          const blocked = this.writerBlocked('panel');
+          if (blocked !== undefined) throw new Error(`语料操作被拒：${blocked}`);
+        },
+        panel: (key) => this.panelPortOf(pack)(key),
+        setPanel: (key, value) => {
+          // 模块开关属于 modules 段：写进 panel 段会被静默忽略，所以在这里明确拒绝。
+          if ((key as string) === 'corpus.enabled') {
+            throw new Error(`模块开关请走授权面板的 setModule：${key}`);
+          }
+          if (!defaults.has(key)) throw new Error(`未声明的语料面板键：${key}`);
           this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
           this.refresh();
         },

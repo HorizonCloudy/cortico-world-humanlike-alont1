@@ -1,0 +1,72 @@
+# 家族包 humanlike-corpus 的面板字段（声明式）。
+# 值由壳保存在自己的设置里（settings.json：开关在 modules 段、其余在 panel 段，键含包 id；
+# 见 ADR 0003），不进宿主配置。每项都写：类型、默认、说明、存储、隐私影响、恢复办法。
+#
+# 场景预设（-scene 并入同包，不是独立包）：只裁剪「注入什么」，不改导入、检索与统计：
+#   default  私聊与群聊都注入（工作场景的私聊不注入）
+#   group    只在群聊注入
+#   private  只在私聊注入（工作场景除外）
+#   quiet    完全不注入，含静态说明（工具照常可手动调用）
+# 每个预设的差异在 tests/cases.yaml 各有一条用例，壳的 test/humanlike-corpus.test.ts 也各跑一条。
+
+corpus.enabled:
+  type: boolean
+  default: false
+  label: 语料库
+  description: >-
+    导入本地语料（本地文件、网址、粘贴、FFA 内容包），按段落做 BM25 召回，并派生口风统计与梗词候选。
+    默认关闭：打开后才挂载模块。默认零模型调用；网址导入是联网能力，要单独授权。
+    关闭后不挂载语料模块，工具也不可用；已导入的语料不删。
+  default_reason: >-
+    与 memory/social/emotion 不同，这个包存的是用户导入的原文（最高敏感度），
+    且只有用户显式给了文件、网址或文本才有内容可读；默认关闭让原文在用户第一次明确导入前
+    不进入任何提示路径。打开它不导入任何东西，导入仍是单独的 B/C 级动作。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: >-
+    原文只读写壳自己的状态目录（state/humanlike-corpus/corpus），绝不写进安装目录；
+    不调模型、不读本机（本地文件导入只读用户显式给出的那一个绝对路径）。
+    网址导入要单独授权，只走 http/https 公网地址，拒绝内网与 localhost，逐跳复核重定向，
+    带超时与字节上限，且绝不把当前会话的私人原话放进请求。
+  recover: 在面板里重新打开即可；已导入的语料与授权不受影响。
+
+corpus.scene:
+  type: enum
+  values: [default, group, private, quiet]
+  default: default
+  label: 场景预设
+  description: >-
+    同包内的面板预设：default 私聊与群聊都注入；group 只在群聊；private 只在私聊；quiet 完全不注入。
+    场景与谈话种类不符（或 quiet）时，模块的静态说明与动态附注一起收掉；工作场景只收私人内容。
+    只影响注入，不影响导入、召回、统计与删除。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只决定注入哪些语料片段；不改变读取范围，不联网、不采集。
+  recover: 选回 default 即可。
+  dependsOn: [corpus.enabled]
+
+corpus.retentionDays:
+  type: number
+  min: 7
+  max: 3650
+  default: 180
+  label: 保留天数
+  description: >-
+    超过这些天没有活动的来源与段落，在下次导入、删除或语料面板的「维护」时清理
+    （维护是写操作，需要写权）。读路径只过滤，不返回超期内容。
+    墓碑只留来源标识与时间，同样超期清理。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 保留期越长，本机上留的语料越多；数据从不离开本机。
+  recover: 改回 180 并保存；已清理的数据不会回来。
+  dependsOn: [corpus.enabled]
+
+corpus.promptBudget:
+  type: number
+  min: 80
+  max: 1200
+  default: 400
+  label: 注入预算（字）
+  description: >-
+    当轮召回片段的硬上限；超出按行截断，不拆行。片段本身每条也有长度上限。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只限制注入长度，不改变读取范围。
+  recover: 改回 400 并保存。
+  dependsOn: [corpus.enabled]

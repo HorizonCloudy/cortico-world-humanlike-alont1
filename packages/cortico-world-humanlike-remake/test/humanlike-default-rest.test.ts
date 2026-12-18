@@ -83,7 +83,7 @@ interface FetchResponseLike {
 
 interface FakeFetch {
   readonly port: FetchPort;
-  readonly calls: Array<{ url: string; redirect?: 'error' }>;
+  readonly calls: Array<{ url: string; redirect?: 'error' | 'manual' }>;
 }
 
 const wikiOk = async (): Promise<FetchResponseLike> => ({
@@ -98,7 +98,7 @@ const wikiOk = async (): Promise<FetchResponseLike> => ({
 function makeFakeFetch(
   respond: (url: string, init: { signal?: AbortSignal }) => Promise<FetchResponseLike> = wikiOk,
 ): FakeFetch {
-  const calls: Array<{ url: string; redirect?: 'error' }> = [];
+  const calls: Array<{ url: string; redirect?: 'error' | 'manual' }> = [];
   const port: FetchPort = async (url, init) => {
     calls.push({ url, ...(init.redirect === undefined ? {} : { redirect: init.redirect }) });
     return respond(url, init);
