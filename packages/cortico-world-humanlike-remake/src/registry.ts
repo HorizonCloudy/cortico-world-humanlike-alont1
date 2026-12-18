@@ -21,6 +21,7 @@ import { REAL_DESK, REAL_ENV } from './implementations/real.ts';
 import { LOCAL_DICTIONARY } from './implementations/local-dictionary.ts';
 import { PROACTIVE_INTENT } from './implementations/proactive-intent.ts';
 import { MEMORY_IMPLEMENTATIONS, MEMORY_TURN_NOTE } from './implementations/memory.ts';
+import { SOCIAL_IMPLEMENTATIONS, socialTurnNote as SOCIAL_TURN_NOTE } from './implementations/social.ts';
 import { ImplementationArgError } from './implementations/shared.ts';
 
 // 错误形状的唯一来源在 implementations/shared.ts（实现先于本文件加载，不能反向引用）；
@@ -90,6 +91,12 @@ export interface PersonProfile {
  * pushEvent 这类写入口。主动联系也只能经 enqueueProactive 登记意图，
  * 真正发送由调度器统一判定。
  */
+/**
+ * 读取本包面板值的只读端口：键是包内面板键（如 social.scene）。
+ * 键类型可以收窄（PanelPort<'social.scene' | …>），实现不能写。
+ */
+export type PanelPort<Key extends string = string> = (key: Key) => unknown;
+
 export interface ImplementationContext {
   /** 只读事件库；实现不能经这里推送事件或改写宿主状态。 */
   readonly store: EventStoreReader;
@@ -153,6 +160,11 @@ export interface ImplementationContext {
    */
   readonly personProfile?: (person: string) => PersonProfile | null;
   /**
+   * 本包面板里的原始偏好（只读）：键是包内面板键（如 social.scene），
+   * 缺省或没有这一项时返回 undefined。壳按包分层保存，实现读不到别的包的值。
+   */
+  readonly panel?: PanelPort;
+  /**
    * 本批来信里最晚的信封时刻；闲置判定用它。
    * 缺省表示无法确定最近活跃时间，实现必须拒绝而不是当成「一直闲置」。
    */
@@ -206,6 +218,8 @@ export interface TurnNoteContext {
   readonly latestText: string;
   /** 本模块的状态存储；渲染路径只读。 */
   readonly state: Pick<ImplementationState, 'read'>;
+  /** 本包面板里的原始偏好（只读）；缺省时实现按默认值处理。 */
+  readonly panel?: PanelPort;
   readonly now: Date;
   readonly timezone: string;
 }
@@ -220,10 +234,11 @@ export type TurnNoteProvider = (ctx: TurnNoteContext) => string | undefined;
  *
  * memory 的附注挂在 `builtin.memory_recall` 上：它是模块「文本记忆」启用的标志性工具，
  * 附注内容由 MEMORY_TURN_NOTE 统一渲染（与 memory_recall 的检索管线同源），
- * 不按单个工具各写一份。
+ * 不按单个工具各写一份。social 同理挂在 `builtin.social_recall` 上。
  */
 export const TURN_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
   ['builtin.memory_recall', MEMORY_TURN_NOTE],
+  ['builtin.social_recall', SOCIAL_TURN_NOTE],
 ]);
 
 const ALL: readonly RegisteredImplementation[] = [
@@ -256,6 +271,8 @@ const ALL: readonly RegisteredImplementation[] = [
   REAL_ENV,
   // 家族包 humanlike-memory（#16）：索引、检索与注入同源，工具只做薄封装。
   ...MEMORY_IMPLEMENTATIONS,
+  // 家族包 humanlike-social（#18）：画像、审核与隐私裁剪；零模型、零联网。
+  ...SOCIAL_IMPLEMENTATIONS,
 ];
 
 export const IMPLEMENTATIONS: ReadonlyMap<string, RegisteredImplementation> = new Map(

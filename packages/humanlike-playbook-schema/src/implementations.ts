@@ -51,4 +51,15 @@ export const BUILTIN_IMPLEMENTATIONS: ReadonlyMap<string, ImplementationInfo> = 
   ['builtin.memory_inspect', { permissions: ['session.read.memory'] }],
   ['builtin.memory_stats', { permissions: ['session.read.memory'] }],
   ['builtin.memory_forget', { permissions: ['data.delete.memory'] }],
+  // 家族包 humanlike-social（#18）：观察/写画像与审核是 B 级，读印象是 A 级，
+  // 删除（含按人删除）是 C 级。默认零模型、零联网。
+  ['builtin.social_observe', { permissions: ['state.write.social'] }],
+  ['builtin.social_profile', { permissions: ['session.read.social'] }],
+  ['builtin.social_recall', { permissions: ['session.read.social'] }],
+  ['builtin.social_review', { permissions: ['session.read.social'] }],
+  ['builtin.social_approve', { permissions: ['state.write.social'] }],
+  ['builtin.social_reject', { permissions: ['state.write.social'] }],
+  ['builtin.social_forget', { permissions: ['data.delete.social'] }],
+  ['builtin.social_export', { permissions: ['session.read.social'] }],
+  ['builtin.social_stats', { permissions: ['session.read.social'] }],
 ])

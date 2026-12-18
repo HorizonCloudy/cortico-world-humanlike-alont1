@@ -110,6 +110,7 @@ import {
 } from './registry.ts';
 import { personProfileOf } from './implementations/affinity.ts';
 import { MEMORY_PANEL, MEMORY_PANEL_FACTS, MEMORY_RETENTION_DAYS, invokeMemoryPanel } from './implementations/memory.ts';
+import { SOCIAL_MODULE_SWITCH_KEY, SOCIAL_PANEL, invokeSocialPanel } from './implementations/social.ts';
 import { ModuleStateStore } from './state.ts';
 import { PROACTIVE_PANEL, invokeProactive } from './proactive/panel.ts';
 import { ProactiveScheduler } from './proactive/scheduler.ts';
@@ -781,6 +782,7 @@ export class HumanlikeRemakeWorld implements World {
         ),
         now: this.clock.wallNow(),
         timezone: this.opts.timezone,
+        panel: this.panelPortOf(pack),
       });
       if (text !== undefined && text.trim() !== '') sections.push(text.trim());
     }
@@ -1139,6 +1141,8 @@ export class HumanlikeRemakeWorld implements World {
       // 附件句柄解析：实现只能读已有附件，不能保存新附件。
       blob: (handle) => host.blob(handle),
       ...(personProfile === undefined ? {} : { personProfile }),
+      // 本包面板值（scene、optOut、retentionDays、promptBudget）只读端口。
+      panel: this.panelPortOf(pack),
       ...(detail === undefined ? {} : { detail }),
       // 主动联系意图的登记入口：实现只能登记，发送由调度器另行决定。
       enqueueProactive: (declaration) =>
@@ -1234,6 +1238,12 @@ export class HumanlikeRemakeWorld implements World {
           description:
             '查看记忆后端状态，搜索与过滤，固定/编辑/合并/删除/看邻域；人物向量、关系边与审核队列；重建、压缩、导出、导入与清空。',
         },
+        {
+          id: SOCIAL_PANEL,
+          title: '社交画像',
+          description:
+            '查看人物与群画像、梗/黑话审核队列与词典；切换场景预设，设置黑名单、保留期与注入预算；按人导出或删除，或清空全部。',
+        },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
       config: [HUMANLIKE_REMAKE_CONFIG_GROUP],
@@ -1277,6 +1287,7 @@ export class HumanlikeRemakeWorld implements World {
       );
     }
     if (panel === MEMORY_PANEL) return this.invokeMemoryPanel(method, args);
+    if (panel === SOCIAL_PANEL) return this.invokeSocialPanel(method, args);
     // 旧配置与旧档的一次性导入（#15）：预览只读；导入与回滚是写操作，
     // 由导入服务在每个写点前复读写权，失去写权时停止并保留现场。
     if (panel === AUTHORIZATION_PANEL && Object.hasOwn(LEGACY_IMPORT_METHODS, method)) {
@@ -1370,6 +1381,55 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /**
+   * 社交画像面板：状态存档仍走本包本模块的命名空间，写权守卫与工具写同一个闸。
+   * 面板值（场景预设、黑名单、保留期、预算）落壳自己的 settings.json panel 段，
+   * 只接受本包 fields.yaml 声明过的键。
+   */
+  private invokeSocialPanel(method: string, args: unknown[]): unknown {
+    if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
+    const pack = this.packState.pack;
+    const module = pack.modules.find((item) =>
+      item.tools.some((tool) => tool.implementation.startsWith('builtin.social_')),
+    );
+    if (module === undefined) throw new Error('当前包没有社交画像模块');
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, new Set(['speaker_known']));
+    return invokeSocialPanel(
+      {
+        state: new ModuleStateStore(
+          this.stateRoot(),
+          pack.playbook.id,
+          module.id,
+          () => this.writerBlocked('panel'),
+        ),
+        now: () => this.clock.wallNow().getTime(),
+        assertWritable: () => {
+          const blocked = this.writerBlocked('panel');
+          if (blocked !== undefined) throw new Error(`社交操作被拒：${blocked}`);
+        },
+        panel: (key) => this.panelPortOf(pack)(key),
+        setPanel: (key, value) => {
+          // 模块开关属于 modules 段：写进 panel 段会被静默忽略，所以在这里明确拒绝。
+          if ((key as string) === SOCIAL_MODULE_SWITCH_KEY) {
+            throw new Error(`模块开关请走授权面板的 setModule：${key}`);
+          }
+          if (!defaults.has(key)) throw new Error(`未声明的社交面板键：${key}`);
+          this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
+          this.refresh();
+        },
+        pack: () => ({
+          id: pack.playbook.id,
+          version: pack.playbook.version,
+          moduleId: module.id,
+          mounted: plan.mounted.some((item) => item.id === module.id),
+        }),
+      },
+      method,
+      args,
+    );
+  }
+
+  /**
    * 模块开关的最终判定：
    * - custom：设置文件里的显式值 → 包面板声明的 default → 启用；
    * - 其它预设：矩阵选中且未被显式关闭（显式开启不能加回矩阵之外）。
@@ -1391,6 +1451,18 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /* ── 预设与面板偏好 ───────────────────────────────────────────── */
+
+  /**
+   * 面板值只读端口：显式保存的值优先，否则取包面板声明的 default。
+   * 实现（工具/附注）据此读 scene 等偏好，不直接摸设置文件。
+   */
+  private panelPortOf(pack: LoadedPack): (key: string) => unknown {
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    return (key) => {
+      const values = this.ledger.panelValues(pack.playbook.id);
+      return Object.hasOwn(values, key) ? values[key] : defaults.get(key);
+    };
+  }
 
   /**
    * 当前包的面板偏好。

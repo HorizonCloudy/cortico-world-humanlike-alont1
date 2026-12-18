@@ -1266,11 +1266,278 @@ function mountMemory(ctx) {
   void load();
 }
 
+const SOCIAL = 'social';
+
+/**
+ * 社交画像面板：状态、人物、审核队列、场景/隐私设置、导出与删除。
+ * 所有文字都经 ui.h/textContent；不读文件、不联网、不调模型。
+ */
+function mountSocial(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '社交画像',
+    desc: '本地统计：零模型、零联网。候选只有审核批准后才进提示词；按人的数据只在本人私聊里使用。',
+  });
+  root.append(sheet.el);
+  const status = ui.msgline();
+  const { showError, showOk, call, act } = panelKit(ctx, status);
+  const actions = ui.rowbar();
+  const refresh = ui.button('刷新', { size: 'sm', onClick: () => act(refresh, load) });
+  actions.append(refresh, status);
+
+  const statusSection = ui.section('状态', '计数与设置都由壳报告，浏览器端不另算一份。');
+  const statusBody = ui.h('div');
+  statusSection.append(statusBody);
+
+  const peopleSection = ui.section('人物', '最近活跃的画像；删除一个人会同时扣掉他在群统计里的贡献。');
+  const peopleBody = ui.h('div');
+  peopleSection.append(peopleBody);
+
+  const reviewSection = ui.section('审核队列', '批准后才进提示词；拒绝后同一个词不再提议。');
+  const reviewBody = ui.h('div');
+  reviewSection.append(reviewBody);
+
+  const settingsSection = ui.section('场景、隐私与预算', '保存后立即生效；模块开关请到授权面板。');
+  const settingsBody = ui.h('div');
+  settingsSection.append(settingsBody);
+
+  const maintenanceSection = ui.section('维护与删除', '删除不可恢复；导出只处理一个明确的人。');
+  const maintenanceBody = ui.h('div');
+  let person = '';
+  const personInput = ui.input({
+    value: '',
+    placeholder: '人物 id（导出/删除用）',
+    onInput: (value) => {
+      person = value;
+    },
+  });
+  const maintenanceRow = ui.rowbar();
+  const exportButton = ui.button('导出此人', {
+    size: 'sm',
+    onClick: () =>
+      act(exportButton, async () => {
+        const bundle = await call('exportPerson', [person.trim()]);
+        download(`humanlike-social-${person.trim() || 'person'}-${Date.now()}.json`, bundle);
+        showOk(`已导出 ${person.trim() || '（空 id）'}。`);
+      }),
+  });
+  const deleteButton = ui.button('删除此人', {
+    size: 'sm',
+    variant: 'danger',
+    onClick: () =>
+      act(deleteButton, async () => {
+        if (person.trim() === '') throw new Error('先填一个当前私聊对象的人物 id');
+        if (typeof confirm === 'function' && !confirm(`删除 ${person.trim()} 的全部社交数据？不可恢复。`)) return;
+        const result = await call('deletePerson', [person.trim()]);
+        showOk(result.text);
+        await load();
+      }),
+  });
+  const maintainButton = ui.button('维护', {
+    size: 'sm',
+    onClick: () =>
+      act(maintainButton, async () => {
+        const result = await call('maintain');
+        showOk(result.text);
+        await load();
+      }),
+  });
+  const clearButton = ui.button('清空全部', {
+    size: 'sm',
+    variant: 'danger',
+    onClick: () =>
+      act(clearButton, async () => {
+        if (typeof confirm === 'function' && !confirm('清空全部社交档案、审核与墓碑？不可恢复。')) return;
+        const result = await call('deleteAll', [true]);
+        showOk(result.text);
+        await load();
+      }),
+  });
+  maintenanceRow.append(personInput, exportButton, deleteButton, maintainButton, clearButton);
+  maintenanceBody.append(maintenanceRow);
+  maintenanceSection.append(maintenanceBody);
+
+  sheet.body.append(
+    actions,
+    statusSection,
+    peopleSection,
+    reviewSection,
+    settingsSection,
+    maintenanceSection,
+  );
+
+  function download(name, value) {
+    const blob = new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function renderStatus(state) {
+    statusBody.replaceChildren();
+    const lines = [
+      state.pack === null
+        ? '没有挂载包。'
+        : `包 ${state.pack.id}@${state.pack.version} · 模块 ${state.pack.moduleId} · ${state.pack.mounted ? '已挂载' : '未挂载'}`,
+      `人物 ${state.counts.people} · 群 ${state.counts.groups} · 话题 ${state.counts.topics} · 词条 ${state.counts.lexicon}（已批准 ${state.counts.approved}）`,
+      `审核 待 ${state.counts.pending} · 已拒绝 ${state.counts.rejected} · 墓碑 ${state.counts.tombstones}`,
+      `场景预设 ${state.scene} · 注入预算 ${state.budgetChars} 字 · 保留 ${state.retentionDays} 天 · 黑名单 ${state.optOut === '' ? '（空）' : state.optOut}`,
+      `零模型 ${state.facts.llm === 'off' ? '是' : '否'} · 零联网 ${state.facts.network === 'off' ? '是' : '否'} · 审核必过 ${state.facts.reviewRequired ? '是' : '否'}`,
+    ];
+    for (const line of lines) statusBody.append(ui.h('div', null, line));
+  }
+
+  function renderPeople(list) {
+    peopleBody.replaceChildren();
+    if (list.length === 0) {
+      peopleBody.append(ui.placeholder('还没有人物画像。'));
+      return;
+    }
+    for (const item of list) {
+      peopleBody.append(
+        ui.h('div', null, `${item.id}${item.name === item.id ? '' : `（${item.name}）`} · ${item.messages} 句 · ${item.summary}`),
+      );
+    }
+  }
+
+  function renderReview(list) {
+    reviewBody.replaceChildren();
+    if (list.length === 0) {
+      reviewBody.append(ui.placeholder('没有待审核的候选。'));
+      return;
+    }
+    for (const item of list) {
+      const row = ui.rowbar();
+      row.append(
+        ui.h('div', null, `[${item.id}] 「${item.term}」 · ${item.kind} · 置信度 ${item.confidence} · ${item.scope}:${item.scopeId}`),
+        ui.h('div', null, item.context.length === 0 ? '' : `语境：${item.context.join(' / ')}`),
+      );
+      for (const [label, method] of [
+        ['批准', 'approve'],
+        ['拒绝', 'reject'],
+      ]) {
+        const button = ui.button(label, {
+          size: 'sm',
+          variant: label === '批准' ? 'primary' : 'danger',
+          onClick: () =>
+            act(button, async () => {
+              await call(method, [item.id]);
+              showOk(`已${label} ${item.id}。`);
+              await load();
+            }),
+        });
+        row.append(button);
+      }
+      reviewBody.append(row);
+    }
+  }
+
+  function renderSettings(state) {
+    settingsBody.replaceChildren();
+    let scene = state.scene;
+    let optOut = state.optOut;
+    let retention = state.retentionDays;
+    let budget = state.budgetChars;
+    const sceneSelect = ui.select({
+      value: state.scene,
+      options: state.scenes.map((name) => ({ value: name, label: name })),
+      onChange: (value) => {
+        scene = value;
+      },
+    });
+    const sceneButton = ui.button('保存场景', {
+      size: 'sm',
+      onClick: () =>
+        act(sceneButton, async () => {
+          const result = await call('setScene', [scene]);
+          showOk(result.text);
+          await load();
+        }),
+    });
+    const optOutInput = ui.input({
+      value: state.optOut,
+      placeholder: '黑名单：人/群 id，用竖线分隔',
+      onInput: (value) => {
+        optOut = value;
+      },
+    });
+    const optOutButton = ui.button('保存黑名单', {
+      size: 'sm',
+      onClick: () =>
+        act(optOutButton, async () => {
+          const result = await call('setOptOut', [optOut]);
+          showOk(result.text);
+          await load();
+        }),
+    });
+    const retentionInput = ui.input({
+      value: String(state.retentionDays),
+      placeholder: '保留天数（7–3650）',
+      onInput: (value) => {
+        retention = Number(value);
+      },
+    });
+    const retentionButton = ui.button('保存保留期', {
+      size: 'sm',
+      onClick: () =>
+        act(retentionButton, async () => {
+          const result = await call('setRetention', [retention]);
+          showOk(result.text);
+          await load();
+        }),
+    });
+    const budgetInput = ui.input({
+      value: String(state.budgetChars),
+      placeholder: '注入预算（80–2000 字）',
+      onInput: (value) => {
+        budget = Number(value);
+      },
+    });
+    const budgetButton = ui.button('保存预算', {
+      size: 'sm',
+      onClick: () =>
+        act(budgetButton, async () => {
+          const result = await call('setBudget', [budget]);
+          showOk(result.text);
+          await load();
+        }),
+    });
+    settingsBody.append(
+      ui.field('场景预设', sceneSelect),
+      sceneButton,
+      ui.field('黑名单', optOutInput),
+      optOutButton,
+      ui.field('保留天数', retentionInput),
+      retentionButton,
+      ui.field('注入预算', budgetInput),
+      budgetButton,
+    );
+  }
+
+  async function load() {
+    try {
+      const state = await call('snapshot');
+      renderStatus(state);
+      renderPeople(state.people);
+      renderReview(state.pending);
+      renderSettings(state);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  void load();
+}
+
 export default {
   panels: {
     [PANEL]: { mount },
     [RECEIPTS]: { mount: mountReceipts },
     [PROACTIVE]: { mount: mountProactive },
     [MEMORY]: { mount: mountMemory },
+    [SOCIAL]: { mount: mountSocial },
   },
 };

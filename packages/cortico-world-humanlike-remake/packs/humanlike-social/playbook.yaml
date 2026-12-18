@@ -1,0 +1,8 @@
+id: humanlike-social
+version: '0.1.0'
+schemaVersion: 1
+hostApi: 6
+modules:
+  - modules/social/module.yaml
+panel: panel/fields.yaml
+tests: tests/cases.yaml

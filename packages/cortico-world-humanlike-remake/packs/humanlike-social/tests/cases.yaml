@@ -1,0 +1,102 @@
+# humanlike-social 的声明式测试用例（由 #25 的测试运行器解释，本包不自带解释器）。
+# 形状与默认包一致：id 必填；settings/grants/input 是前置；expect 必须出现；forbid 禁止出现。
+# settings.modules 的键是包内面板键（social.enabled），settings.panel 是其余面板值
+# （social.scene 等）；壳存储时会加上包 id。
+# 全部使用合成数据：不涉及真实用户、不联网、不读本机。
+#
+# 画像/审核的写入→批准→注入闭环需要预置状态，而运行器（#25）还没有定义预置状态的用例字段；
+# 这部分在壳的 test/humanlike-social.test.ts 里用真实实现跑（单装、隐私、审核、删除/导出、
+# 保留期、群级裁剪、零网络）。本文件只声明不需要预置状态的路径。
+
+- id: social-hit-private-known-speaker
+  grants: [social_recall]
+  input: {text: '今天想喝点茶', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [social], injected: [turn_event]}
+
+- id: social-hit-group-known-speaker
+  grants: [social_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [social], injected: [turn_event]}
+
+- id: social-miss-unknown-speaker
+  grants: [social_recall]
+  input: {text: '今天想喝点茶', senderKey: 'private:u-a', sessionKey: sess-a}
+  expect: {mounted: [], injected: []}
+
+- id: social-panel-disabled
+  settings: {modules: {social.enabled: false}}
+  grants: [social_recall]
+  input: {text: '今天想喝点茶', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['社交印象']}
+
+# ── 场景预设：每个 -scene 差异各一条（不假定只差 UI） ──────────────
+
+- id: scene-default-injects-private-and-group
+  settings: {panel: {social.scene: default}}
+  grants: [social_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [social], injected: [turn_event]}
+
+- id: scene-group-hides-private
+  settings: {panel: {social.scene: group}}
+  grants: [social_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [social]}
+  forbid: {injectedText: ['社交印象']}
+
+- id: scene-group-injects-group
+  settings: {panel: {social.scene: group}}
+  grants: [social_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [social], injected: [turn_event]}
+
+- id: scene-private-hides-group
+  settings: {panel: {social.scene: private}}
+  grants: [social_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [social]}
+  forbid: {injectedText: ['社交印象']}
+
+- id: scene-private-injects-private
+  settings: {panel: {social.scene: private}}
+  grants: [social_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [social], injected: [turn_event]}
+
+- id: scene-quiet-injects-nothing
+  settings: {panel: {social.scene: quiet}}
+  grants: [social_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [social]}
+  forbid: {injectedText: ['社交印象']}
+
+- id: social-work-scene-no-private-block
+  grants: [social_recall]
+  input: {text: '这段源码报错，帮我看看堆栈', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [social]}
+  forbid: {injectedText: ['对方：']}
+
+# ── 工具授权：敏感操作不借别的授权 ─────────────────────────────────
+
+- id: social-observe-needs-own-grant
+  grants: [social_recall]
+  input: {tool: social_observe, args: {}}
+  expect: {receiptContains: ['未授权']}
+
+- id: social-approve-needs-own-grant
+  grants: [social_review]
+  input: {tool: social_approve, args: {id: r1}}
+  expect: {receiptContains: ['未授权']}
+
+- id: social-forget-needs-own-grant
+  grants: [social_recall]
+  input: {tool: social_forget, args: {person: u-a}}
+  expect: {receiptContains: ['未授权']}
+
+# 群聊里 export 走的是「只能导当前私聊对象」这条拒绝（没有可导出的个人画像），
+# 不是「缺 person 参数」；期望按实际行为写。
+- id: social-export-needs-person
+  grants: [social_export]
+  input: {tool: social_export, args: {}, senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {receiptContains: ['只能导当前私聊对象']}

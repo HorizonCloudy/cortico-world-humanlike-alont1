@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- 家族包 humanlike-social（#18）：社交画像、梗/黑话与审核队列。九个工具、面板 `social` 与浏览器端 mount；数据在 `state/humanlike-social/social/index.json`，单装 social（没有 memory 包）也能用，检索走共享层的 BM25 关键词模式，零模型调用、零联网。
+- 隐私与正确性：按人的画像/词条/审核项只在本人私聊可见，工作场景与群聊（哪怕只有一个发言人）都不列；工作私聊的 `social_recall` 不再带出本人画像；群内部梗只收群作用域条目。
+- 删除彻底：群聚合从按人分开的成员贡献重算（词频、风格、消息数、摘要），上限淘汰与保留期清理走同一条删除路径；保留期覆盖风格卡与词统计；按人导出不再截断 JSON。
+- 作用域与预算：`social_stats` 只报当前作用域的计数；注入预算把标题与首行一起算进硬上限；保留期上下限在工具与面板之间共用同一对常量。
+- 面板：`social` 面板新增浏览器端 mount；面板键收成 `SocialPanelKey` 联合类型，模块开关（`social.enabled`）只能走 `setModule`；工具参数越界改为拒绝（不再静默夹取）。
+- 风格卡由统计写入（人/群各一张）；谈话键与 `channelKind` 改名，`ScopeKey` 判别联合统一解析/格式化；BM25 移到共享层 `implementations/bm25.ts`；面板参数校验与 memory 面板共用 `panel-args.ts`。
 - learn（默认包）：满额改为拒绝新条目（回执 N/M、按 `at` 的最早 5 条、相近条目与合并/删除指引），不再静默丢最旧；`force` 不越过满额，同 kind 同 key 的更新不受影响。`Note` 新增可选 `canonical`/`source`：recall 显示，更新省略时保留，`null` 显式清空（空串与超长直接拒绝）。同主题 key 归一化（NFKC、小写、去空白、保留标点）：完全相等硬拦且 `force` 可越过，互相包含只提示；同 kind 同 key 原文仍是覆盖，不同 kind/写法时文案明说不会覆盖。person 笔记对照同包 affinity 档案（`ImplementationContext.personProfile` 只读端口，`personId` 归一化）：档案已有字段硬拦且 `force` 不越过。新增 `learn_forget`：同 key 跨 kind 必须给 kind，非法 kind 报错，key 归一化比较。
 - 家族包 humanlike-memory（#17）：图片模式与文本记录同一条索引。有字节时内容哈希是 sha256 前缀，没有解码器/字节时退回上下文哈希；标签来自显式 tags、表情与旁边文字，不做 OCR、不做 CLIP，不存像素本体。`ImplementationContext` 新增只读 `blob` 端口（只解析已有附件句柄，不提供保存入口），自动选图只认当轮来信的附件。
 - 关系向量：人物整体质心与分面质心（style/topics/emotion/humor/stickers）、关系边（同群、回复链、@、共同梗，只存可解释计数与证据）、ISO 周快照与 drift 提示（最近关系变冷/变热、互动变多/变少、话题漂移）。记录先按 id 排序再累加，重建幂等。

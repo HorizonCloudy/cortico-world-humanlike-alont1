@@ -1,0 +1,103 @@
+# 状态命名空间：humanlike-social/social（按人按群分作用域；卸载不删档）
+# 数据：<dataDir>/humanlike-remake/state/humanlike-social/social/index.json
+id: social
+when: [speaker_known]
+inject: [turn_event, tool_receipt]
+priority: 55
+prompt: modules/social/prompt.md
+enabledBy: social.enabled
+tools:
+  - id: social_observe
+    implementation: builtin.social_observe
+    permissions: [state.write.social]
+    input:
+      type: object
+      properties:
+        limit:
+          type: integer
+          description: 最多读多少条历史来信（1~2000，默认 500）；只读当前会话、当轮之前的来信
+      additionalProperties: false
+    output: {text: string}
+  - id: social_profile
+    implementation: builtin.social_profile
+    permissions: [session.read.social]
+    input:
+      type: object
+      properties:
+        person:
+          type: string
+          description: 当前会话里实际发言人的稳定 id；不填时私聊默认对方、群聊只看群级
+      additionalProperties: false
+    output: {text: string}
+  - id: social_recall
+    implementation: builtin.social_recall
+    permissions: [session.read.social]
+    input:
+      type: object
+      properties:
+        query: {type: string}
+        k: {type: integer}
+      required: [query]
+      additionalProperties: false
+    output: {text: string}
+  - id: social_review
+    implementation: builtin.social_review
+    permissions: [session.read.social]
+    input:
+      type: object
+      properties:
+        k: {type: integer}
+      additionalProperties: false
+    output: {text: string}
+  - id: social_approve
+    implementation: builtin.social_approve
+    permissions: [state.write.social]
+    input:
+      type: object
+      properties:
+        id: {type: string}
+        meaning: {type: string}
+      required: [id]
+      additionalProperties: false
+    output: {text: string}
+  - id: social_reject
+    implementation: builtin.social_reject
+    permissions: [state.write.social]
+    input:
+      type: object
+      properties:
+        id: {type: string}
+      required: [id]
+      additionalProperties: false
+    output: {text: string}
+  - id: social_forget
+    implementation: builtin.social_forget
+    permissions: [data.delete.social]
+    input:
+      type: object
+      properties:
+        person:
+          type: string
+          description: 当前私聊对话对象的稳定 id；群聊里必须显式指出当前发言人
+        all:
+          type: boolean
+          description: true 时清空全部社交档案（不可恢复）
+      additionalProperties: false
+    output: {text: string}
+  - id: social_export
+    implementation: builtin.social_export
+    permissions: [session.read.social]
+    input:
+      type: object
+      properties:
+        person: {type: string}
+      additionalProperties: false
+    output: {text: string}
+  - id: social_stats
+    implementation: builtin.social_stats
+    permissions: [session.read.social]
+    input:
+      type: object
+      properties: {}
+      additionalProperties: false
+    output: {text: string}

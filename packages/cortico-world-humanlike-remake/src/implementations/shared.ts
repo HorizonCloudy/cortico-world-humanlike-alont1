@@ -125,6 +125,23 @@ export function groupKeyOf(senderKeys: ReadonlySet<string>): string | undefined 
   return [...senderKeys].filter((key) => key.startsWith('group:')).sort()[0];
 }
 
+/** 唯一的私聊键：只有一个 private: 发送者时才是它；多个私聊键时不猜。 */
+export function privateKeyOf(senderKeys: ReadonlySet<string>): string | undefined {
+  const keys = [...senderKeys].filter((key) => key.startsWith('private:')).sort();
+  return keys.length === 1 ? keys[0] : undefined;
+}
+
+/**
+ * 谈话键：群聊取群键，私聊取唯一的私聊键；都没有（或私聊键不唯一）时退回宿主会话键。
+ * 不唯一时退回是保守的：不把某个人的私聊记忆挂到别人的会话上。
+ * memory 与 social 共用这一份，不各写一套。
+ */
+export function conversationKeyOf(senderKeys: ReadonlySet<string>, fallback: string): string {
+  const group = groupKeyOf(senderKeys);
+  if (group !== undefined) return group;
+  return privateKeyOf(senderKeys) ?? fallback;
+}
+
 /**
  * 当前会话所在的群键（group:<id>）。
  *

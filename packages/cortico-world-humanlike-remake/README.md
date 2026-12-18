@@ -22,6 +22,16 @@
 - **作用域**：私聊按人跨会话；群聊群级 + 本群内当前发言人；工作场景只给群级（附注与工具同一规则）。保留期 180 天，超期在写入与 `memory_stats` 时清理。
 - **隐私**：入库前压成单行并脱敏；按人删除（`memory_forget {person}`）与按人导出（`memory_inspect {person, export}`）；默认 hash 嵌入，零模型调用、零联网。
 
+## 家族包：社交画像（humanlike-social，#18）
+
+内置包 `packs/humanlike-social/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `social`，九个工具：`social_observe`、`social_profile`、`social_recall`、`social_review`、`social_approve`、`social_reject`、`social_forget`、`social_export`、`social_stats`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `social`。
+
+- **数据**：`<dataDir>/humanlike-remake/state/humanlike-social/social/index.json`。群词条统计按人分开存（`terms.<群>.<词>.byPerson`），群级聚合由成员贡献现算：删除一个人时，群摘要、词频、风格与消息数一起重算，不留残影。
+- **两个键**：宿主会话键只用于授权与回执；谈话键由发送者键派生（群 `group:<id>`、私聊 `private:<人>`），用 `parseScopeKey`/`formatScopeKey` 解析，不手写前缀拼接。
+- **作用域**：私聊画像只在本人私聊里注入/检索；群聊只给群级摘要；工作场景只给群级，按人的审核项与词条不列、不批、不注入；quiet 预设完全不注入。场景预设只改注入，不改统计。
+- **审核**：候选先进队列，面板或工具批准后才进提示词；拒绝后同一个词不再提议。
+- **隐私**：黑名单（人/群）在观察入口跳过，已有档案不会自动删除，要在面板里按人删除；按人删除与导出都有测试，删除后不可检索；零模型调用、零联网（BM25 关键词检索）。
+
 ## 授权（#8）
 
 三级授权，级别由宿主按预审实现的权限核定（包自报的权限不作数；未知权限一律最严 C）。

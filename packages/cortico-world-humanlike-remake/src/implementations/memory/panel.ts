@@ -11,6 +11,7 @@
  */
 import type { ImplementationState } from '../../state.ts';
 import { isRecord } from '../../util.ts';
+import { boolArg, intArg, noArgs, numberArg, textArg } from '../panel-args.ts';
 import { clipText, compareId, cosine, hashEmbed, memoryHash, normalizeImportance, redactMemoryText } from './embedding.ts';
 import {
   MEMORY_HALF_LIFE_DAYS,
@@ -63,32 +64,6 @@ interface Method {
   readonly write: boolean;
   run(env: MemoryPanelEnvironment, args: unknown[]): unknown;
 }
-
-const noArgs = (args: unknown[], method: string): void => {
-  if (args.length !== 0) throw new Error(`${method} 不接受参数`);
-};
-
-const textArg = (value: unknown, what: string): string => {
-  if (typeof value !== 'string' || value.trim() === '') throw new Error(`${what} 必须是非空字符串`);
-  return value.trim();
-};
-
-const numberArg = (value: unknown, what: string, min: number, max: number): number => {
-  if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`${what} 必须是数字`);
-  if (value < min || value > max) throw new Error(`${what} 必须在 ${min}–${max} 之间`);
-  return value;
-};
-
-const intArg = (value: unknown, what: string, min: number, max: number): number => {
-  if (typeof value !== 'number' || !Number.isInteger(value)) throw new Error(`${what} 必须是整数`);
-  if (value < min || value > max) throw new Error(`${what} 必须在 ${min}–${max} 之间`);
-  return value;
-};
-
-const boolArg = (value: unknown, what: string): boolean => {
-  if (typeof value !== 'boolean') throw new Error(`${what} 必须是布尔值`);
-  return value;
-};
 
 function requireData(env: MemoryPanelEnvironment): MemoryData {
   const archive = readMemoryArchive(env.state.read(MEMORY_STATE_NAME));

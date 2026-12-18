@@ -11,7 +11,9 @@
  *   （不把私聊内容带进群）。
  * - 工作/技术场景：只给群级记录；任何按人的私人记忆都不读、不删。
  */
-import { groupKeyOf } from '../shared.ts';
+import { conversationKeyOf, groupKeyOf } from '../shared.ts';
+
+export { conversationKeyOf };
 import { MEMORY_DIM, compareId, l2Normalize } from './embedding.ts';
 import {
   DAY_MS,
@@ -29,17 +31,6 @@ export interface MemoryScope {
   readonly group?: string;
   /** 工作/技术场景：不给任何私人（按人）记忆。 */
   readonly work: boolean;
-}
-
-/**
- * 谈话键：群聊取群键，私聊取唯一的私聊键；都没有（或私聊键不唯一）时退回宿主会话键。
- * 不唯一时退回是保守的：不把某个人的私聊记忆挂到别人的会话上。
- */
-export function conversationKeyOf(senderKeys: ReadonlySet<string>, fallback: string): string {
-  const group = groupKeyOf(senderKeys);
-  if (group !== undefined) return group;
-  const direct = [...senderKeys].filter((key) => key.startsWith('private:')).sort();
-  return direct.length === 1 ? direct[0]! : fallback;
 }
 
 export function memoryScopeOf(
