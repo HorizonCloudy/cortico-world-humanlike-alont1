@@ -16,6 +16,25 @@ export function promptTextOf(
   return text.trim();
 }
 
+/**
+ * 已挂载且声明了某通道的模块，按计划里的挂载顺序。
+ * 静态前缀、当轮附注与动态附注遍历共用这一份，不各写一遍 channel 过滤。
+ */
+export function mountedModulesOfChannel(
+  modules: readonly ModuleManifest[],
+  plan: TurnPlan,
+  channel: InjectionChannel,
+): ModuleManifest[] {
+  const byId = new Map(modules.map((module) => [module.id, module] as const));
+  const out: ModuleManifest[] = [];
+  for (const mounted of plan.mounted) {
+    if (!mounted.channels.includes(channel)) continue;
+    const module = byId.get(mounted.id);
+    if (module !== undefined) out.push(module);
+  }
+  return out;
+}
+
 /** 某一注入通道的正文集合，按计划里的挂载顺序用空行拼接。 */
 export function channelTexts(
   modules: readonly ModuleManifest[],
@@ -23,12 +42,8 @@ export function channelTexts(
   plan: TurnPlan,
   channel: InjectionChannel,
 ): string | undefined {
-  const byId = new Map(modules.map((module) => [module.id, module] as const));
   const parts: string[] = [];
-  for (const mounted of plan.mounted) {
-    if (!mounted.channels.includes(channel)) continue;
-    const module = byId.get(mounted.id);
-    if (module === undefined) continue;
+  for (const module of mountedModulesOfChannel(modules, plan, channel)) {
     const text = promptTextOf(files, module.prompt);
     if (text !== undefined) parts.push(text);
   }

@@ -26,6 +26,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { Language } from 'cortico/core/language.ts';
 import type {
+  EventEnvelope,
   ToolCallContext,
   ToolDef,
   ToolOutcome,
@@ -37,7 +38,7 @@ import type {
 import { SKIP_REASON_TEXT, BYTES_PER_TOKEN, panelDefaults, utf8Length } from 'humanlike-playbook-schema';
 import type { ModuleManifest, ToolBinding, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
 import { checkArgs, oneStringArg } from './args.ts';
-import { promptTextOf } from './channels.ts';
+import { mountedModulesOfChannel, promptTextOf } from './channels.ts';
 import { HUMANLIKE_REMAKE_CONFIG_GROUP, type HumanlikeRemakeSection } from './config.ts';
 import { DATA_NAMESPACE, ENV_PROMPT_KEY, WORLD_ID, toolIdProblem, toolRef as makeToolRef, type PackIdentity, type ToolRef } from './identity.ts';
 import { AuthorizationLedger } from './ledger.ts';
@@ -100,7 +101,7 @@ import {
   type ReceiptBase,
 } from './receipts.ts';
 import { OperationJournal, execFailure, execRejection } from './operation-journal.ts';
-import { IMPLEMENTATIONS, type FetchPort, type RegisteredImplementation } from './registry.ts';
+import { IMPLEMENTATIONS, TURN_NOTE_PROVIDERS, type FetchPort, type RegisteredImplementation } from './registry.ts';
 import { ModuleStateStore } from './state.ts';
 import { PROACTIVE_PANEL, invokeProactive } from './proactive/panel.ts';
 import { ProactiveScheduler } from './proactive/scheduler.ts';
@@ -121,6 +122,7 @@ import {
   incomingEvents,
   latestCursorOf,
   missingTriggerTokens,
+  ownBodyOf,
   planEvaluated,
   sessionKeyOf,
   turnContextsOf,
@@ -617,6 +619,11 @@ export class HumanlikeRemakeWorld implements World {
     return key === '' ? undefined : this.turns.get(key);
   }
 
+  /** 模块状态的根目录：附注渲染与工具执行共用同一处，不各拼一次路径。 */
+  private stateRoot(): string {
+    return join(this.opts.dataDir, DATA_NAMESPACE, 'state');
+  }
+
   private renderStaticPrefix(pack: LoadedPack): string {
     const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
     const mounted = new Set(plan.mounted.map((module) => module.id));
@@ -651,8 +658,7 @@ export class HumanlikeRemakeWorld implements World {
     const latest = latestCursorOf(host);
     if (latest === undefined) return null;
     // 首次挂载或游标回退：只立基线，不追历史，也不因回退长期不投递。
-    if (this.alignBaseline(latest)) return null;
-    const from = this.lastNotedCursor;
+    const from = this.alignBaseline(latest);
     if (from === undefined || latest === from) return null;
 
     const events = host.store.range({
@@ -679,23 +685,84 @@ export class HumanlikeRemakeWorld implements World {
     // 不把 A 的正文投进 B 的上下文。
     const current = contexts.get(sessionKeyOf(incoming[incoming.length - 1]));
     if (current === undefined) return null;
-    if (!this.packState.ok) return null;
+    return this.renderTurnNote(host, current, incoming);
+  }
 
+  /** 一个会话的附注：模块静态正文 + 各实现的动态补充。 */
+  private renderTurnNote(
+    host: WorldHost,
+    current: TurnContext,
+    incoming: readonly EventEnvelope[],
+  ): string | null {
+    if (!this.packState.ok) return null;
     const pack = this.packState.pack;
     this.ledger.refresh();
-    const { plan } = this.planFor(pack, current.evaluable, current.triggers);
-    return turnNoteText(pack.modules, pack.files, plan) ?? null;
+    // 按本批来信所属会话规划：挂载与动态附注的授权判据一致，不借别的会话的授权。
+    const { plan } = this.planFor(pack, current.evaluable, current.triggers, current.sessionKey);
+    const sections: string[] = [];
+    const base = turnNoteText(pack.modules, pack.files, plan);
+    if (base !== undefined) sections.push(base);
+    sections.push(...this.dynamicNoteSections(pack, plan, current, incoming));
+    return sections.length === 0 ? null : sections.join('\n\n');
+  }
+
+  /**
+   * 实现的动态附注：模块声明 turn_event 且绑定的实现登记了提供者时，壳把提供者的
+   * 输出追加在模块静态正文之后。只读当前会话事实与本模块状态；不写档案、不推事件。
+   * 没有可用授权时不渲染：附注也是读取，按同一份授权判据 fail-closed。
+   */
+  private dynamicNoteSections(
+    pack: LoadedPack,
+    plan: TurnPlan,
+    current: TurnContext,
+    incoming: readonly EventEnvelope[],
+  ): string[] {
+    const latest = incoming[incoming.length - 1];
+    const latestText = latest === undefined ? '' : ownBodyOf(latest).text;
+    const sections: string[] = [];
+    for (const module of mountedModulesOfChannel(pack.modules, plan, 'turn_event')) {
+      // 提供者也是读取：按本批来信所属的会话判定授权，不借用别的会话的常驻授权。
+      const binding = module.tools.find(
+        (tool) =>
+          TURN_NOTE_PROVIDERS.has(tool.implementation) &&
+          this.toolUsable(pack, module, tool, current.sessionKey),
+      );
+      if (binding === undefined) continue;
+      const provider = TURN_NOTE_PROVIDERS.get(binding.implementation);
+      if (provider === undefined) continue;
+      const text = provider({
+        sessionKey: current.sessionKey,
+        senderKeys: current.senderKeys,
+        speakerIds: current.speakerIds,
+        triggers: current.triggers,
+        latestText,
+        // 渲染路径只读：守卫直接拒绝任何写入，不碰写权也不产生副作用。
+        state: new ModuleStateStore(
+          this.stateRoot(),
+          pack.playbook.id,
+          module.id,
+          () => '当轮附注渲染只读，不写模块状态',
+        ),
+        now: this.clock.wallNow(),
+        timezone: this.opts.timezone,
+      });
+      if (text !== undefined && text.trim() !== '') sections.push(text.trim());
+    }
+    return sections;
   }
 
   /**
    * 游标基线：首次挂载或回退时对齐末尾，不追挂载前的历史。
+   * 返回可继续读取的起点；刚立基线时返回 undefined（本批不渲染）。
    * 回退说明事件库换过了，旧的当轮事实一律作废。start 与附注渲染共用这一条。
    */
-  private alignBaseline(latest: number): boolean {
-    if (this.lastNotedCursor !== undefined && this.lastNotedCursor <= latest) return false;
+  private alignBaseline(latest: number): number | undefined {
+    if (this.lastNotedCursor !== undefined && this.lastNotedCursor <= latest) {
+      return this.lastNotedCursor;
+    }
     this.lastNotedCursor = latest;
     this.turns.clear();
-    return true;
+    return undefined;
   }
 
   private establishBaseline(host: WorldHost): void {
@@ -1017,7 +1084,7 @@ export class HumanlikeRemakeWorld implements World {
       signal: ctx.signal,
       // 模块状态：只给本包本模块的命名空间，写入受写权与中止信号约束。
       state: new ModuleStateStore(
-        join(this.opts.dataDir, DATA_NAMESPACE, 'state'),
+        this.stateRoot(),
         pack.playbook.id,
         availability.module.id,
         () => {

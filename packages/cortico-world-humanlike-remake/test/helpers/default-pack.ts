@@ -2,20 +2,16 @@
  * humanlike-default 的测试夹具：临时数据目录、假宿主、默认授权与包内往返调用。
  * 合成数据：不涉及真实用户、不联网、不读本机。
  */
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ToolOutcome } from 'cortico/core/types.ts';
 import { moduleSwitchKey, sessionScope } from '../../src/index.ts';
-import type { HumanlikeRemakeSection } from '../../src/index.ts';
-import { HumanlikeRemakeWorld } from '../../src/index.ts';
 import type { Clock } from '../../src/clock.ts';
 import type { FetchPort } from '../../src/registry.ts';
-import { makeFakeHost } from './fake-host.ts';
-import type { FakeHost } from './fake-host.ts';
 import { writeSettings } from './grants.ts';
-import { tempDir } from './pack.ts';
+import { packHarness, type PackHarness } from './pack-harness.ts';
 import { PACKAGE_DIR, ask, callExec, textOf } from './world.ts';
 
 export const DEFAULT_PACK_ID = 'humanlike-default';
@@ -63,15 +59,7 @@ export function assertNotInjected(note: string | null, module: string): void {
   assert.ok(note === null || !note.includes(marker), `${module} 不应注入：\n${note ?? ''}`);
 }
 
-export interface DefaultHarness {
-  readonly world: HumanlikeRemakeWorld;
-  readonly cfg: HumanlikeRemakeSection;
-  readonly host: FakeHost;
-  readonly dataDir: string;
-  readonly botDir: string;
-  readonly settingsPath: string;
-  readonly stateRoot: string;
-}
+export type DefaultHarness = PackHarness;
 
 export interface HarnessOptions {
   readonly modules?: Readonly<Record<string, boolean>>;
@@ -130,60 +118,31 @@ export function writeDefaultSettings(
   );
 }
 
-/** 旧世界未启用：写权放行。 */
-export function writeWritableGate(botDir: string): void {
-  writeFileSync(join(botDir, 'config.json'), JSON.stringify({ worlds: { humanlike: { enabled: false } } }));
-}
-
 export async function harness(t: TestContext, options: HarnessOptions = {}): Promise<DefaultHarness> {
-  const dataDir = tempDir('humanlike-default-');
-  const botDir = tempDir('humanlike-default-bot-');
-  t.after(() => {
-    rmSync(dataDir, { recursive: true, force: true });
-    rmSync(botDir, { recursive: true, force: true });
-  });
-
-  writeWritableGate(botDir);
-  const settingsPath = join(dataDir, 'humanlike-remake', 'settings.json');
-  writeDefaultSettings(
-    settingsPath,
-    {
-      ...(options.modules === undefined ? {} : { modules: options.modules }),
-      ...(options.packPanel === undefined ? {} : { packPanel: options.packPanel }),
-      ...(options.readTools === undefined ? {} : { tools: options.readTools }),
-      ...(options.scopes === undefined ? {} : { scopes: options.scopes }),
+  return packHarness(t, {
+    dataDirPrefix: 'humanlike-default-',
+    botDirPrefix: 'humanlike-default-bot-',
+    cfg: {
+      enabled: true,
+      activePack: options.activePack ?? DEFAULT_PACK_ID,
+      packsRoot: '',
     },
-    options.clock?.wallNow(),
-  );
-
-  const cfg: HumanlikeRemakeSection = {
-    enabled: true,
-    activePack: options.activePack ?? DEFAULT_PACK_ID,
-    packsRoot: '',
-  };
-  const world = new HumanlikeRemakeWorld({
-    cfg,
-    botDir,
-    dataDir,
-    packageDir: options.packageDir ?? PACKAGE_DIR,
-    timezone: 'UTC',
+    writeSettings: (path, now) =>
+      writeDefaultSettings(
+        path,
+        {
+          ...(options.modules === undefined ? {} : { modules: options.modules }),
+          ...(options.packPanel === undefined ? {} : { packPanel: options.packPanel }),
+          ...(options.readTools === undefined ? {} : { tools: options.readTools }),
+          ...(options.scopes === undefined ? {} : { scopes: options.scopes }),
+        },
+        now,
+      ),
+    ...(options.packageDir === undefined ? {} : { packageDir: options.packageDir }),
     ...(options.clock === undefined ? {} : { clock: options.clock }),
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+    ...(options.start === undefined ? {} : { start: options.start }),
   });
-  t.after(async () => {
-    await world.stop();
-  });
-  const host = makeFakeHost();
-  if (options.start !== false) await world.start(host);
-  return {
-    world,
-    cfg,
-    host,
-    dataDir,
-    botDir,
-    settingsPath,
-    stateRoot: join(dataDir, 'humanlike-remake', 'state'),
-  };
 }
 
 /** 私聊来信：发言人可认。at 给信封时刻（闲置判定等需要）。 */

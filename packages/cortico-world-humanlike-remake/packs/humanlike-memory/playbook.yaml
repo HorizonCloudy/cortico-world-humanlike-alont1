@@ -1,0 +1,8 @@
+id: humanlike-memory
+version: '0.1.0'
+schemaVersion: 1
+hostApi: 6
+modules:
+  - modules/memory/module.yaml
+panel: panel/fields.yaml
+tests: tests/cases.yaml

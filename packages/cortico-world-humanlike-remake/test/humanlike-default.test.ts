@@ -252,6 +252,7 @@ test('五个实现的反例：坏参数在任何写入之前被拒绝', async ()
     sessionId: 'sess-a',
     senderKeys: new Set<string>(),
     speakerIds: new Set<string>(),
+    triggers: new Set<string>(),
   };
   const cases = [
     ['builtin.affinity_update', {}, /person 或 group/],

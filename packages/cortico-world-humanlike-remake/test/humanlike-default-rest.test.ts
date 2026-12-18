@@ -281,7 +281,7 @@ test('learn 联网：无法核对时 fail-closed，不跳过核对', async () =>
   assert.ok(implementation !== undefined);
   const outcome = await implementation.run(
     { query: '破防' },
-    { store: makeFakeHost().store, sessionId: 'sess-a', senderKeys: new Set(), speakerIds: new Set(), fetch: fake.port },
+    { store: makeFakeHost().store, sessionId: 'sess-a', senderKeys: new Set(), speakerIds: new Set(), triggers: new Set(), fetch: fake.port },
   );
   assert.equal(outcome.failed, true);
   assert.match(outcome.text, /无法核对/);
@@ -449,6 +449,7 @@ test('feeling：情绪按半衰期自己淡下去，回执只给档位不给数�
     sessionId: 'sess-a',
     senderKeys: new Set<string>(),
     speakerIds: new Set<string>(),
+    triggers: new Set<string>(),
     state,
     now,
     timezone: 'UTC',
@@ -574,6 +575,7 @@ test('实现参数反例：坏参数在任何写入之前被拒绝', async () =>
     sessionId: 'sess-a',
     senderKeys: new Set<string>(),
     speakerIds: new Set<string>(),
+    triggers: new Set<string>(),
   };
   const cases = [
     ['builtin.voice_collect', {}, /text 至少给一句/],

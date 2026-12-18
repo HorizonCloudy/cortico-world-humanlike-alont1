@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- 家族包 humanlike-memory（#16）：文本记忆闭环（写入、检索、注入同源）。默认 hash 嵌入（纯 JS、零模型调用、零网络），向量模型 id 带特征版本（`hash-v2-384`）：算法升级后旧档不混用，并按版本/维度/模型不符说明丢弃原因。
+- 两个键分开口径：宿主会话键（`ToolCallContext.role` / 附注 `sessionKey`）只用于授权与回执；记录归档与作用域用发送者键派生的谈话键（群 `group:<id>`、私聊 `private:<人>`），工具写入的会话与附注读取的会话一致。当轮附注的读取按本批来信所属会话判定授权，不借用别的会话的常驻授权。
+- 作用域：私聊按人跨会话；群聊群级 + 本群内当前发言人；工作场景只给群级，附注与 `recall`/`stats`/`inspect`/`forget all` 同一规则。`ImplementationContext` 新增当轮触发事实 `triggers`。
+- 隐私与正确性：入库正文压成单行并脱敏（密钥、邮箱、链接、证件号、手机号、长数字），注入、导出与状态文件都不含原文；墓碑带作用域字段并按作用域统计；上限淘汰后确认新记录仍在，不在就如实回「没留下」；保留期在写入与 `memory_stats` 维护时清理；`memory_inspect` 按 id 回正文（带长度上限）；`memory_forget all` 明确为「私聊按人跨会话」。
+- 记忆实现拆成 `src/implementations/memory/{embedding,store,scope,retrieve,note,tools}.ts`，`memory.ts` 只做出口；本地词典与主动联系实现移出 `registry.ts`。
+
 - 旧配置与旧档一次性导入（#15）：`LegacyImporter` 只读 `<botDir>/config.json` 的 `worlds.humanlike` 段与 `<dataDir>/humanlike/` 旧档，只写新命名空间（设置文件的 panel/modules 段与 `humanlike-remake/import/humanlike/` 副本），旧目录与旧配置段一字节不动。
 - 三步流程：`previewLegacyImport` 只读列出映射项、模块选择、文件摘要、冲突与不导入项（real/learn 敏感数据单列）并发一次性令牌；`importLegacy(token)` 核对来源指纹后先写快照再逐项写，每个写点复读写权；`rollbackLegacy` 按快照恢复原字节。
 - 显式关闭项（false）原样导入、不被预设矩阵覆盖；缺失的模块键不写；preset/rpBoost/customPrompt 按旧世界口径映射（养成台提示词优先，布尔 rpBoost 有提示词时映射 append）。

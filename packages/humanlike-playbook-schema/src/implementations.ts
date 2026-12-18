@@ -43,4 +43,11 @@ export const BUILTIN_IMPLEMENTATIONS: ReadonlyMap<string, ImplementationInfo> = 
   // 本机观察是 C 级：每次调用都要单独确认，默认没有常驻授权。
   ['builtin.real_desk', { permissions: ['local.window'] }],
   ['builtin.real_env', { permissions: ['local.env'] }],
+  // 家族包 humanlike-memory（#16）：读自己的记忆是 A 级，写记忆是 B 级，
+  // 删除（含按人删除）是 C 级，每次都要单独确认。
+  ['builtin.memory_remember', { permissions: ['state.write.memory'] }],
+  ['builtin.memory_recall', { permissions: ['session.read.memory'] }],
+  ['builtin.memory_inspect', { permissions: ['session.read.memory'] }],
+  ['builtin.memory_stats', { permissions: ['session.read.memory'] }],
+  ['builtin.memory_forget', { permissions: ['data.delete.memory'] }],
 ])

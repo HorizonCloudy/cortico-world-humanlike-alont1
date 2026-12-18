@@ -241,6 +241,7 @@ export class OperationJournal {
           sessionId: base.sessionId,
           senderKeys: turn?.senderKeys ?? new Set<string>(),
           speakerIds: turn?.speakerIds ?? new Set<string>(),
+          triggers: turn?.triggers ?? new Set<string>(),
           ...(state === undefined ? {} : { state }),
           ...(now === undefined ? {} : { now }),
           ...(timezone === undefined ? {} : { timezone }),

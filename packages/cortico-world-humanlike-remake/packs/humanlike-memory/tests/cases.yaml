@@ -1,0 +1,58 @@
+# humanlike-memory 的声明式测试用例（由 #25 的测试运行器解释，本包不自带解释器）。
+# 形状与默认包一致：id 必填；settings/grants/input 是前置；expect 必须出现；forbid 禁止出现。
+# settings.modules 的键是包内面板键（memory.enabled）；壳存储时会加上包 id。
+# 全部使用合成数据：不涉及真实用户、不联网、不读本机。
+#
+# 动态往事块（## 记得的相关往事）需要有已写入的记忆。本文件不预置档案：测试运行器（#25）
+# 还没有定义预置状态/记忆的用例字段，凭空加键只会让运行器猜语义。写入→检索→注入、
+# 脱敏、保留期与作用域裁剪都在壳的 test/humanlike-memory.test.ts 里用真实实现跑。
+
+- id: memory-hit-private-known-speaker
+  grants: [memory_recall]
+  input: {text: '今天想喝点茶', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [memory], injected: [turn_event], injectedText: ['记忆：']}
+
+- id: memory-hit-group-known-speaker
+  grants: [memory_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [memory], injected: [turn_event]}
+
+- id: memory-miss-unknown-speaker
+  grants: [memory_recall]
+  input: {text: '今天想喝点茶', senderKey: 'private:u-a', sessionKey: sess-a}
+  expect: {mounted: [], injected: []}
+
+- id: memory-panel-disabled
+  settings: {modules: {memory.enabled: false}}
+  grants: [memory_recall]
+  input: {text: '今天想喝点茶', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['记忆：']}
+
+- id: memory-remember-writes
+  grants: [memory_remember]
+  input: {tool: memory_remember, args: {text: '对方喜欢乌龙茶'}}
+  expect: {receiptContains: ['记好了 [m1]']}
+  forbid: {receiptContains: ['失败']}
+
+- id: memory-remember-rejects-empty
+  grants: [memory_remember]
+  input: {tool: memory_remember, args: {text: ''}}
+  expect: {receiptContains: ['参数不合法']}
+  forbid: {stateFiles: ['memory/index.json']}
+
+- id: memory-forget-needs-own-grant
+  grants: [memory_recall]
+  input: {tool: memory_forget, args: {id: m1}}
+  expect: {receiptContains: ['未授权']}
+
+- id: memory-inspect-needs-target
+  grants: [memory_inspect]
+  input: {tool: memory_inspect, args: {}}
+  expect: {receiptContains: ['参数不合法']}
+
+- id: memory-work-scene-no-private-block
+  grants: [memory_recall]
+  input: {text: '这段源码报错，帮我看看堆栈', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [memory]}
+  forbid: {injectedText: ['## 记得的相关往事']}

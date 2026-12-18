@@ -6,8 +6,6 @@
 import { BUILTIN_IMPLEMENTATIONS } from 'humanlike-playbook-schema';
 import type { ImplementationInfo } from 'humanlike-playbook-schema';
 import type { EventStoreReader } from 'cortico/core/types.ts';
-import { isIncomingEvent, isRequestEvent } from './turn.ts';
-import { parseProactiveDeclaration } from './proactive/declaration.ts';
 import type { ProactiveDeclaration, ProactiveEnqueue } from './proactive/types.ts';
 import type { ImplementationState } from './state.ts';
 import { AFFINITY_LOOKUP, AFFINITY_UPDATE } from './implementations/affinity.ts';
@@ -20,7 +18,10 @@ import { FEELING_FEEL, FEELING_NOW, FEELING_WAKE } from './implementations/feeli
 import { CLOCK_NOW } from './implementations/clock.ts';
 import { LEARN_NOTE, LEARN_QUERY, LEARN_RECALL } from './implementations/learn.ts';
 import { REAL_DESK, REAL_ENV } from './implementations/real.ts';
-import { ImplementationArgError, permissionsOf, registerProactive, scanSessionEvents } from './implementations/shared.ts';
+import { LOCAL_DICTIONARY } from './implementations/local-dictionary.ts';
+import { PROACTIVE_INTENT } from './implementations/proactive-intent.ts';
+import { MEMORY_IMPLEMENTATIONS, MEMORY_TURN_NOTE } from './implementations/memory.ts';
+import { ImplementationArgError } from './implementations/shared.ts';
 
 // 错误形状的唯一来源在 implementations/shared.ts（实现先于本文件加载，不能反向引用）；
 // 对外仍从 registry 导入，operation-journal 与测试的用法不变。
@@ -78,6 +79,11 @@ export interface ImplementationContext {
    */
   readonly speakerIds: ReadonlySet<string>;
   /**
+   * 当轮触发事实（direct_request、scene_group、scene_work……），来自当前会话的当轮上下文。
+   * 工具入口没有当轮上下文时为空集；需要场景裁剪的实现按它判断，不自己猜。
+   */
+  readonly triggers: ReadonlySet<string>;
+  /**
    * 登记一条主动联系意图（只登记，不发送）。
    * 只有壳的调度入口提供；返回成功/失败与给人看的说明。
    */
@@ -128,82 +134,47 @@ export interface RegisteredImplementation extends ImplementationInfo {
   run(args: Readonly<Record<string, unknown>>, ctx: ImplementationContext): Promise<ImplementationResult>;
 }
 
-/** 回执里最多列几条命中；再多的用总数说明。 */
-const DISPLAY_LIMIT = 5;
+/**
+ * 当轮附注里由实现补的动态内容。
+ *
+ * 附注只能看到当前会话的事实，不拿整个宿主：实现拿不到 pushEvent，也就不能借附注
+ * 写事件或改宿主状态。状态存储只用于读取（渲染路径不写档案）。
+ */
+export interface TurnNoteContext {
+  /**
+   * 本批来信所属会话（宿主会话键）：授权按它判定，与 exec 的 ToolCallContext.role 同一套键。
+   * 数据归档不用它，用发送者键派生的谈话键（见 memory.ts）。
+   */
+  readonly sessionKey: string;
+  /** 当前会话的发送者键；群聊时含 group: 前缀。 */
+  readonly senderKeys: ReadonlySet<string>;
+  /** 本批来信里的发言人 id（信封 sender 归一化）。 */
+  readonly speakerIds: ReadonlySet<string>;
+  /** 当轮能评估的触发事实（direct_request、scene_group、scene_work……）。 */
+  readonly triggers: ReadonlySet<string>;
+  /** 本批最后一封来信的本人正文：检索的查询。 */
+  readonly latestText: string;
+  /** 本模块的状态存储；渲染路径只读。 */
+  readonly state: Pick<ImplementationState, 'read'>;
+  readonly now: Date;
+  readonly timezone: string;
+}
+
+/** 返回要追加到当轮附注的正文；没有内容返回 undefined。必须是纯读、同步、确定性。 */
+export type TurnNoteProvider = (ctx: TurnNoteContext) => string | undefined;
 
 /**
- * 从边界往前最多扫多少条事件。range 的 limit 从区间末尾取，所以先拿到的是最近的
- * 历史窗口；窗口内先过滤再截断，不会因为更早的命中占满 limit 而误报「没查到」。
- * 多个发送者键时宿主只支持单个 senderKey 过滤，窗口可能被别的发送者稀释；
- * 这是宿主查询能力的折中，超过窗口的极老词条仍可能查不到。
- */
-const HISTORY_SCAN_LIMIT = 500;
-
-const sameTerm = (text: string, term: string): boolean => text.toLowerCase().includes(term.toLowerCase());
-
-/**
- * 本地词典：只查当前会话的事件库，不联网、不读别的会话。
+ * 当轮附注的动态提供者：实现 id → 渲染函数。
+ * 模块声明 turn_event 且绑定了这里的实现时，壳在静态正文之后追加它的输出。
+ * 键与 IMPLEMENTATIONS 同源（加载期对账）；没有登记的实现不产生动态附注。
  *
- * 会话范围：事件没有 session id，壳把该会话的 senderKeys 与历史边界交进来；
- * 这里按 senderKeys 过滤，并按 beforeCursor（不含）排除当轮提问。
- * 早先的提问/请求也排除（与 direct_request 同一套问句判定），不只排本批：
- * 否则上一轮的问题会变成下一轮的「词条」。
+ * memory 的附注挂在 `builtin.memory_recall` 上：它是模块「文本记忆」启用的标志性工具，
+ * 附注内容由 MEMORY_TURN_NOTE 统一渲染（与 memory_recall 的检索管线同源），
+ * 不按单个工具各写一份。
  */
-const LOCAL_DICTIONARY: RegisteredImplementation = {
-  id: 'builtin.local_dictionary',
-  description: '在当前会话事件里查一个词，返回命中片段；不联网、不读其他会话。',
-  permissions: permissionsOf('builtin.local_dictionary'),
-  async run(args, ctx) {
-    const term = args['term'];
-    if (typeof term !== 'string' || term.trim() === '') {
-      // 只校验、不读不写：满足 ImplementationArgError「副作用之前抛出」的契约。
-      throw new ImplementationArgError('term 必须是非空字符串');
-    }
-    // 边界校验只有 shared.scanSessionEvents 一份：安全整数、≥1、发送者范围非空。
-    const scan = scanSessionEvents(ctx, HISTORY_SCAN_LIMIT);
-    if (!scan.ok) return { text: `${scan.reason}无法查「${term}」的本地词典。` };
-
-    const entries = scan.events.filter(
-      (event) =>
-        isIncomingEvent(event) &&
-        ctx.senderKeys.has(event.senderKey ?? '') &&
-        !isRequestEvent(event) &&
-        sameTerm(event.text, term),
-    );
-    const shown = entries.slice(-DISPLAY_LIMIT);
-
-    const lines = shown.map((event) => `[${event.cursor}] ${event.text.slice(0, 200)}`);
-    return {
-      text:
-        lines.length === 0
-          ? `本地没查到「${term}」：当前会话的本地词典里没有这个词条。这只说明本地没有记录，不代表它不存在或有别的意思。`
-          : `本地词典：找到「${term}」：\n${lines.join('\n')}`,
-    };
-  },
-};
-
-/**
- * 主动联系意图：包唯一的「想联系」入口。
- *
- * 它只登记意图（内容、时机偏好、理由），不发送：调度器才是唯一持有 pushEvent 的一方，
- * 静默时段、间隔、额度、退避与去重因此不可能被包绕开。
- *
- * 权限清单只从共享实现表取（builtin.proactive_intent → proactive.contact，B 级）：
- * 工坊与壳用同一张表，同一个包在两边都能通过校验。
- */
-const PROACTIVE_INTENT: RegisteredImplementation = {
-  id: 'builtin.proactive_intent',
-  description:
-    '声明一次主动联系的意图（内容、时机偏好、理由）。只登记、不发送；由壳的调度器在静默时段外、间隔与额度允许时统一发送。',
-  permissions: permissionsOf('builtin.proactive_intent'),
-  async run(args, ctx) {
-    // 先校验、后登记：参数错误必须在任何写入之前抛出。
-    const parsed = parseProactiveDeclaration(args);
-    if (!parsed.ok) throw new ImplementationArgError(parsed.reason);
-    // 登记收口与 feeling 的闲置唤醒共用一份（shared.registerProactive）。
-    return registerProactive(ctx, parsed.value);
-  },
-};
+export const TURN_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
+  ['builtin.memory_recall', MEMORY_TURN_NOTE],
+]);
 
 const ALL: readonly RegisteredImplementation[] = [
   LOCAL_DICTIONARY,
@@ -232,11 +203,18 @@ const ALL: readonly RegisteredImplementation[] = [
   LEARN_QUERY,
   REAL_DESK,
   REAL_ENV,
+  // 家族包 humanlike-memory（#16）：索引、检索与注入同源，工具只做薄封装。
+  ...MEMORY_IMPLEMENTATIONS,
 ];
 
 export const IMPLEMENTATIONS: ReadonlyMap<string, RegisteredImplementation> = new Map(
   ALL.map((implementation) => [implementation.id, implementation] as const),
 );
+
+// 附注提供者也与实现表对账：没有运行时的 id 在加载期失败，不让附注静默落空。
+for (const id of TURN_NOTE_PROVIDERS.keys()) {
+  if (!IMPLEMENTATIONS.has(id)) throw new Error(`当轮附注提供者 ${id} 没有运行时实现`);
+}
 
 // 共享表登记了实现，壳就必须有对应运行时；缺一个在加载期就失败，不让包在校验通过后运行时落空。
 // 权限也必须与共享表逐项一致：壳按运行时声明核定级别，工坊按共享表校验，两者一分歧

@@ -1,0 +1,68 @@
+# 状态命名空间：humanlike-memory/memory（按人按会话分作用域；卸载不删档）
+id: memory
+when: [speaker_known]
+inject: [turn_event, tool_receipt]
+priority: 60
+prompt: modules/memory/prompt.md
+enabledBy: memory.enabled
+tools:
+  - id: memory_remember
+    implementation: builtin.memory_remember
+    permissions: [state.write.memory]
+    input:
+      type: object
+      properties:
+        text: {type: string}
+        person:
+          type: string
+          description: 当前会话里实际发言人的稳定 id；私聊不填时默认就是对方，群聊不填按群级记
+        importance:
+          type: number
+          description: 0~1；不填时按启发式估算
+      required: [text]
+      additionalProperties: false
+    output: {text: string}
+  - id: memory_recall
+    implementation: builtin.memory_recall
+    permissions: [session.read.memory]
+    input:
+      type: object
+      properties:
+        query: {type: string}
+        k: {type: integer}
+      required: [query]
+      additionalProperties: false
+    output: {text: string}
+  - id: memory_inspect
+    implementation: builtin.memory_inspect
+    permissions: [session.read.memory]
+    input:
+      type: object
+      properties:
+        id: {type: string}
+        person: {type: string}
+        export: {type: boolean}
+        limit: {type: integer}
+      additionalProperties: false
+    output: {text: string}
+  - id: memory_stats
+    implementation: builtin.memory_stats
+    permissions: [session.read.memory]
+    input:
+      type: object
+      properties: {}
+      additionalProperties: false
+    output: {text: string}
+  - id: memory_forget
+    implementation: builtin.memory_forget
+    permissions: [data.delete.memory]
+    input:
+      type: object
+      properties:
+        id: {type: string}
+        person: {type: string}
+        group: {type: string}
+        all: {type: boolean}
+        compact: {type: boolean}
+      additionalProperties: false
+    output: {text: string}

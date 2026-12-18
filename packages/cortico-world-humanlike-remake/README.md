@@ -13,6 +13,15 @@
   - `proactive.json`：**主动联系台账**：待发意图（含登记时的包身份、启用期与授权级别/会话）、已提醒或婉拒的事件键、发送历史、最后一次发送/婉拒时刻、连续婉拒次数与当日额度。读失败或任一条坏记录（含解析不出的时间/日期）都让整个调度 fail-closed（不登记、不发送），不当成空台账。
   - `import/`：**旧档一次性导入**的产物（#15）。`humanlike/<文件名>` 是旧档副本（原样保留，卸载也不删），`snapshot.json` 是导入前的现场快照（设置文件是否存在与逐键原值、每个副本的原字节、已完成的写入记录），回滚成功后删除。
 
+## 家族包：文本记忆（humanlike-memory，#16）
+
+内置包 `packs/humanlike-memory/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `memory`，五个工具：`memory_remember`、`memory_recall`、`memory_inspect`、`memory_stats`、`memory_forget`；注入走 `turn_event` 与 `tool_receipt` 两条通道。
+
+- **数据**：`<dataDir>/humanlike-remake/state/humanlike-memory/memory/index.json`。整档原子替换；删除是墓碑（正文立即消失，只留标识与作用域字段），压缩墓碑走 `memory_forget {compact:true}`。
+- **两个键**：宿主会话键（`ToolCallContext.role` / 附注 `sessionKey`）只用于授权与回执；谈话键由发送者键派生（群 `group:<id>`、私聊 `private:<人>`），用于记录归档与作用域过滤。定义在 `src/implementations/memory.ts`。
+- **作用域**：私聊按人跨会话；群聊群级 + 本群内当前发言人；工作场景只给群级（附注与工具同一规则）。保留期 180 天，超期在写入与 `memory_stats` 时清理。
+- **隐私**：入库前压成单行并脱敏；按人删除（`memory_forget {person}`）与按人导出（`memory_inspect {person, export}`）；默认 hash 嵌入，零模型调用、零联网。
+
 ## 授权（#8）
 
 三级授权，级别由宿主按预审实现的权限核定（包自报的权限不作数；未知权限一律最严 C）。

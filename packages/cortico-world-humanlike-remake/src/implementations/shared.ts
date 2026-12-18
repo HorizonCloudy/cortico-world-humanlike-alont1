@@ -118,6 +118,14 @@ export function currentPersonOf(
 }
 
 /**
+ * 当前会话的群键（group:<id>）：发送者键里第一个群键，没有就是 undefined。
+ * 多个群键时取码点最小者，结果确定；私聊没有群。所有模块共用这一份提取。
+ */
+export function groupKeyOf(senderKeys: ReadonlySet<string>): string | undefined {
+  return [...senderKeys].filter((key) => key.startsWith('group:')).sort()[0];
+}
+
+/**
  * 当前会话所在的群键（group:<id>）。
  *
  * group 只接受当前会话的发送者键；私聊没有群，任何群参数都拒绝（那是跨会话读取）。
@@ -126,11 +134,11 @@ export function currentPersonOf(
 export function currentGroupOf(senderKeys: ReadonlySet<string>, raw: unknown): string {
   const group = argText(raw);
   if (group === '') return '';
-  const groups = [...senderKeys].filter((key) => key.startsWith('group:')).sort();
+  const current = groupKeyOf(senderKeys);
   const canonical = group.startsWith('group:') ? group : `group:${group}`;
-  if (!groups.includes(canonical)) {
+  if (current !== canonical) {
     throw new ImplementationArgError(
-      `group 只能是当前会话所在的群（${groups.length === 0 ? '当前是私聊，没有群' : groups.join('、')}）`,
+      `group 只能是当前会话所在的群（${current ?? '当前是私聊，没有群'}）`,
     );
   }
   return canonical;
