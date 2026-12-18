@@ -177,7 +177,7 @@
     },
     {
       "name": "humanlike_learn_note",
-      "description": "把学到的东西记下来。**必须是你在对话里真的懂了的东西**，不要照抄搜索结果的释义。kind=term 记词／梗；kind=person 记群友（谁是谁、什么脾气、跟谁要好）。同一个词再记会覆盖旧的。",
+      "description": "把学到的东西记下来。**必须是你在对话里真的懂了的东西**，不要照抄搜索结果的释义。kind=term 记词／梗；kind=person 记群友（谁是谁、什么脾气、跟谁要好）。同一个词再记会覆盖旧的。记之前先归类：人物资料以人物档案为准，玩法以游戏说明为准，这里只记梗和用法。",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -189,7 +189,7 @@
               "person",
               "game"
             ],
-            "description": "term=词/梗，person=群友，game=群里在玩的游戏（key 写游戏名）。"
+            "description": "term=词/梗，person=群友，game=群里在玩的游戏（key 写游戏名）。forget 时用来区分同 key 的多个 kind。"
           },
           "key": {
             "type": "string",
@@ -206,6 +206,18 @@
           "from": {
             "type": "string",
             "description": "从哪学的，比如「B站+贴吧」「群里截图」或「群里听来的」。"
+          },
+          "canonical": {
+            "type": "string",
+            "description": "可选。正本在哪，比如 affinity:123456、直播道具表。本条只是引用或补充时填；传空串可清掉旧值。"
+          },
+          "source": {
+            "type": "string",
+            "description": "可选。这条理解的材料来源：链接、截图名、档案名；传空串可清掉旧值。"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "可选。确认和已有条目不是同一件事时，越过重复提示（不越过满额限制）。"
           }
         },
         "required": [
@@ -254,6 +266,15 @@
           "key": {
             "type": "string",
             "description": "要删掉的词或账号标识。"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "term",
+              "person",
+              "game"
+            ],
+            "description": "可选。同一个 key 在多个 kind 里都有时必须给，避免误删。"
           }
         },
         "required": [
@@ -1187,7 +1208,7 @@
     },
     {
       "name": "humanlike_learn",
-      "description": "联网学梗与口语笔记管理工具（action=search/note/recall/forget）。",
+      "description": "联网学梗与口语笔记管理工具（action=search/note/recall/forget）。人物看档案，玩法看游戏说明，学梗只补本群用法。",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -1217,7 +1238,7 @@
               "person",
               "game"
             ],
-            "description": "term=词/梗，person=群友，game=群里在玩的游戏（key 写游戏名）。"
+            "description": "term=词/梗，person=群友，game=群里在玩的游戏（key 写游戏名）。forget 时用来区分同 key 的多个 kind。"
           },
           "key": {
             "type": "string",
@@ -1234,6 +1255,18 @@
           "from": {
             "type": "string",
             "description": "从哪学的，比如「B站+贴吧」「群里截图」或「群里听来的」。"
+          },
+          "canonical": {
+            "type": "string",
+            "description": "可选。正本在哪，比如 affinity:123456、直播道具表。本条只是引用或补充时填；传空串可清掉旧值。"
+          },
+          "source": {
+            "type": "string",
+            "description": "可选。这条理解的材料来源：链接、截图名、档案名；传空串可清掉旧值。"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "可选。确认和已有条目不是同一件事时，越过重复提示（不越过满额限制）。"
           }
         },
         "required": [

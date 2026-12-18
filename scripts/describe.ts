@@ -16,7 +16,11 @@ const scratchDir = mkdtempSync(join(tmpdir(), 'humanlike-describe-'))
 try {
   const file = await exportDescribe('world', HUMANLIKE as never, { scratchDir, packageDir: root })
   if (!file) throw new Error('HUMANLIKE 缺少 describe 声明')
-  writeFileSync(join(root, 'describe.json'), JSON.stringify(file, null, 2) + '\n', 'utf8')
+  // 检出平台的行尾（core.autocrlf）会随提示词原文带进产物，同一份源码在 LF/CRLF
+  // 检出的机器上会生成不同 describe.json。归一化解码后的字符串再序列化，
+  // 不碰本来就以 \r\n 两个字符结尾的文本。
+  const json = JSON.stringify(file, (_key, value) => typeof value === 'string' ? value.replace(/\r\n/g, '\n') : value, 2) + '\n'
+  writeFileSync(join(root, 'describe.json'), json, 'utf8')
   console.log(`describe.json: tools ${file.tools?.length ?? 0}, events ${file.events?.length ?? 0}, prompts ${file.prompts?.length ?? 0}`)
 } finally {
   rmSync(scratchDir, { recursive: true, force: true })
