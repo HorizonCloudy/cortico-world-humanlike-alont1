@@ -143,6 +143,98 @@
       "summary": "预览触发、注入与成本"
     },
     {
+      "name": "workshop_test",
+      "description": "解释包里的 tests/cases.yaml（共享封闭语法；方言由根清单 testsSyntax 决定，缺省 closed）并只跑纯静态子集：validatePack 的错误码、planTurn 的挂载/跳过/冲突、挂载模块的注入正文与通道、成本。词表里归为运行时的键（fixture、settings / grants、input.text / sender / tool、工具回执、状态文件等）需要壳的真实状态，逐条列为「需要壳运行时」跳过，不假装跑过。counterexamples=true 时同时跑工坊自维护的坏包反例集（独立阶段；不通过说明运行器自身有 bug）。只读数据文件，绝不执行包内代码。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "files": {
+            "type": "array",
+            "description": "包文件集合：相对包根的路径与原文。与 draft 二选一。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "相对包根的路径，只用 / 分隔。"
+                },
+                "text": {
+                  "type": "string",
+                  "description": "文件原文。"
+                }
+              },
+              "required": [
+                "path",
+                "text"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "draft": {
+            "type": "string",
+            "description": "草稿目录：相对草稿根的名字，或用户明确给定的绝对目录。与 files 二选一；仅在工坊启用时读取。"
+          },
+          "counterexamples": {
+            "type": "boolean",
+            "description": "同时跑工坊自维护的坏包反例集（独立于包作者自测）。任何一条不符预期都说明运行器自身有 bug。默认 false。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": "跑静态用例与工坊反例集"
+    },
+    {
+      "name": "workshop_pack",
+      "description": "先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "files": {
+            "type": "array",
+            "description": "包文件集合：相对包根的路径与原文。与 draft 二选一。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "相对包根的路径，只用 / 分隔。"
+                },
+                "text": {
+                  "type": "string",
+                  "description": "文件原文。"
+                }
+              },
+              "required": [
+                "path",
+                "text"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "draft": {
+            "type": "string",
+            "description": "草稿目录：相对草稿根的名字，或用户明确给定的绝对目录。与 files 二选一；仅在工坊启用时读取。"
+          },
+          "out": {
+            "type": "string",
+            "description": "目标目录（不是文件名）：分发文件固定命名为 <id>-<version>.humanlike.json。省略 = 工坊导出目录；相对路径按导出目录解析；绝对路径视为用户明确给定（目录必须已存在）。"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "目标已存在时是否覆盖。默认 false：已存在就拒绝。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "tags": [
+        "write"
+      ],
+      "summary": "分发命名打包并列未绑定能力"
+    },
+    {
       "name": "workshop_export",
       "description": "把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，把制作者身份写进包根 author、把致谢归一为 credits（HorizonCloudy、ALonT1 在前，再叠加源包声明的作者）；author 为空时明确提示填写，不编造。不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。",
       "parameters": {
@@ -180,7 +272,7 @@
           },
           "overwrite": {
             "type": "boolean",
-            "description": "目标文件已存在时是否覆盖。默认 false：已存在就拒绝。"
+            "description": "目标已存在时是否覆盖。默认 false：已存在就拒绝。"
           }
         },
         "required": [

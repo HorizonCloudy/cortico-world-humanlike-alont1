@@ -11,7 +11,7 @@
 - World API：6（`cortico.api`）
 - 包名：`cortico-world-humanlike-workshop`
 
-## 工具（v1）
+## 工具
 
 | 工具 | 作用 |
 |---|---|
@@ -19,6 +19,8 @@
 | `workshop_template` | `kind=minimal` 给最小可校验包，`kind=family` 给家族模块骨架；返回路径与内容。 |
 | `workshop_validate` | 对 `files`（路径 + 文本）或 `draft`（草稿目录）跑共享校验器，返回「通过」或逐条 code、文件、字段与原因。 |
 | `workshop_preview` | 对 `files` 或 `draft` 加一轮事件事实（`triggers`，可选 `disabled` / `unauthorized`）跑共享 `planTurn`：`static_prefix` 按开包事实单独规划，`turn_event` / `tool_receipt` 按本轮事实；返回挂载模块、各通道会注入的文本、成本估计、冲突与跳过原因。 |
+| `workshop_test` | 解释 `tests/cases.yaml` 的封闭语法，只跑纯静态子集：校验错误码、挂载/跳过/冲突、注入文本与通道、成本；每条用例给通过/失败/跳过与原因。`fixture` 里的运行时键需要壳的真实状态，逐条跳过并说明。`counterexamples: true` 时同时跑工坊反例集。 |
+| `workshop_pack` | 先校验，再打成固定命名的分发文件 `<id>-<version>.humanlike.json`（`out` 是目录，默认导出目录），返回清单 sha256、字节数与未绑定能力清单。已存在时必须 `overwrite: true`。 |
 | `workshop_export` | 对 `files` 或 `draft` 重跑共享校验器，通过后打成一个单文件 bundle；`out` 是目标路径，已存在时必须 `overwrite: true`。 |
 | `workshop_import` | 读一个单文件包，核格式版本、清单哈希、包内容与包元信息，再写进草稿目录。来源四选一：`bundle`（本地文件）、`text`（粘贴）、`ffa`（FFA 信封）、`url`（网址，尚未支持，明确拒绝）。`name` 省略时用包 id，目标已存在时必须 `overwrite: true`。 |
 
@@ -95,6 +97,72 @@
 - 基线与 `list` 回执：即使没有模块挂载，模块目录、`list` 回执与冷启动仍然计成本。`list` 没有
   当轮上下文，按开包事实规划。预览给出目录与 `list` 回执的字符数 / 字节数 / 近似 token；
   冷启动没有可估算的固定正文，只说明、不编数字。
+
+## 测试用例语法（封闭语法 closed；方言由包声明）
+
+`tests/cases.yaml` 是一个数组，每项：
+
+```yaml
+- id: 必填且唯一
+  # 顶层运行时键：壳的前置 / 场景；声明了就让整条用例跳过
+  settings: {modules: {memory.enabled: true}}
+  grants: [memory_recall]
+  restart: true
+  uninstall: true
+  input:
+    # 静态：喂给共享 planTurn 的事实
+    facts: [direct_request]        # 触发词数组（必须是词表成员）
+    disabledModules: [memory]      # 被停用的模块 id
+    unauthorizedModules: [memory]  # 未授权的模块 id
+    # 运行时：壳才解释；声明了就让整条用例跳过
+    text: '在吗'
+    senderKey: private:u-a
+    sender: {openid: u-a}
+    sessionKey: sess-a
+    tool: memory_recall
+    args: {query: x}
+  fixture:  # 运行时：需要壳的真实状态；工坊不执行，整条用例跳过
+    preset: custom
+    panel: {memory.enabled: true}
+    # 还可写 effective、pendingTools、availableTools、undo、toolsCalled
+  expect:   # 必须出现
+    mounted: [memory]              # 静态：期望恰好这一组挂载
+    skipped: [other]               # 静态：期望恰好这一组跳过
+    channels: [turn_event]         # 静态：期望恰好这一组注入通道
+    injected: [turn_event]         # 静态：实际注入的通道（家族包用这个写法）
+    injectedText: ['记忆：']        # 静态：每一条都必须在注入正文里出现
+    validationCodes: [E_...]       # 静态：每一个都必须是已知错误码且出现在校验错误里
+    # 运行时：preset、effective、panel、preview、undo、receiptContains、
+    # stateFiles、stateFilesRemain、afterRestartReceiptContains
+  forbid:   # 禁止出现；键与 expect 相同（另有 availableTools、pendingTools、prefixContains）
+    mounted: [ghost]
+```
+
+- 方言是包自身的属性：根清单的可选字段 `testsSyntax: closed | legacy`，缺省 `closed`。
+  壳与工坊的所有入口（validate / test / pack / import / export / preview）都调同一个
+  `validatePack`，没有调用点开关；同一份包在两边得到同一结果。
+- `legacy` 只查 id 必填与唯一，留给旧包过渡；工坊测试运行器对 legacy 包整体标成跳过并说明原因。
+- `closed` 下每个键都在共享词表里登记为静态或运行时：静态键由工坊复算，运行时键让整条
+  用例跳过并逐条列名，不假装跑过。六个家族包现有的 `tests/cases.yaml` 全部落在词表内。
+- 未知段、未知键、类型不对、值不在词表里（触发词、错误码、注入通道）都让校验失败。
+- `expect` 的 `mounted` / `skipped` / `channels` / `injected` 按集合比较，
+  `injectedText` / `validationCodes` 按包含；`forbid` 是排除。
+- 包校验失败时，没有 `expect.validationCodes` 的用例不会被 `forbid` 抵消：包级问题始终报出。
+- 只有 id、没有任何断言的用例不算跑过（报「0 条断言」）；空用例文件同样是包级问题。
+- `workshop_test` 带 `counterexamples: true` 时另跑工坊自维护的坏包反例集；它是独立阶段，
+  作者用例缺失、坏 YAML 或语法错都照常跑，任何一条不符预期都报「运行器 bug」。
+
+## 打包与导出的分工
+
+两者共用同一条管线（`bundle-pipeline.ts`：校验、署名、重校验、清单摘要、目标守卫与原子写），
+区别只在落点与回执：
+
+- `workshop_export`：`out` 是**文件路径**，可以是任意名字与位置（相对路径按导出目录）。
+- `workshop_pack`：`out` 是**目录**（相对路径按导出目录解析，子目录会被建出来），文件固定叫
+  `<id>-<version>.humanlike.json`；回执额外列出未绑定能力（实现不在共享预审表、附注提供者被
+  当工具绑、面板键没有读取方）。壳自己直接读取的面板键（preset、rpBoost、customPrompt、
+  migrateLegacyData、compactTools、costPreview）算有读取方。未绑定能力只是分发提示，
+  不改变「包是否合法」的判定。
 
 ## 草稿目录与导出目录
 

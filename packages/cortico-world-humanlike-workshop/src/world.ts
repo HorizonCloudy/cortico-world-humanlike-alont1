@@ -1,12 +1,20 @@
 /**
- * 人味工坊 World：四个只读工具 + 导出 / 导入。
+ * 人味工坊 World：五个只读工具 + 三个写工具（打包、导出、导入）。
+ *
+ * 只读（tags: ['read']）：workshop_schema、workshop_template、workshop_validate、
+ * workshop_preview、workshop_test。
+ * 写入（tags: ['write']）：workshop_pack、workshop_export、workshop_import。
  *
  * - workshop_schema：共享包的版本常量、触发词表、注入通道、面板字段类型与错误码表。
  * - workshop_template：生成一个能被共享校验器通过的包骨架（minimal / family）。
- * - workshop_validate：对文件集合或草稿目录跑共享校验器，逐条返回 code+file+field+message。
+ * - workshop_validate：对文件集合或草稿目录跑共享校验器（含测试用例的封闭语法），
+ *   逐条返回 code+file+field+message。
  * - workshop_preview（#23）：给定包文件或草稿与事件事实，用共享 planTurn 分别规划
  *   开包时的静态前缀与本轮的附注/回执，返回挂载模块、各通道会注入的文本、
  *   每条通道的字符数/字节数/近似 token、冲突与跳过原因。
+ * - workshop_test（#25）：解释 tests/cases.yaml 的纯静态子集（校验错误码、挂载/跳过/冲突、
+ *   注入文本与通道、成本）；fixture 里的运行时键列为「需要壳运行时」跳过；可选跑工坊反例集。
+ * - workshop_pack（#25）：先校验，再打成固定命名的分发文件并列出未绑定能力。
  * - workshop_export（#24）：先重跑校验器，把制作者身份与致谢写进包根清单，再把包打成一个
  *   带格式版本与清单 sha256 的 JSON 单文件；只写目标文件，不写运行时数据与密钥。
  * - workshop_import（#24 / #29）：读本地文件、粘贴文本或 FFA 信封，核格式版本、清单哈希、
@@ -55,25 +63,32 @@ import {
   type ImportSourceKind,
 } from './import.ts';
 import { failureText, issueLine } from './issues.ts';
+import { packBundle, unboundLabel } from './pack.ts';
+import { isRecord } from './pack-files.ts';
 import { formatPackMeta } from './pack-meta.ts';
 import { DRAFT_ERROR_CODES } from './paths.ts';
 import {
   EXPORT_TOOL_PARAMETERS,
   IMPORT_TOOL_PARAMETERS,
+  PACK_TOOL_PARAMETERS,
   PREVIEW_TOOL_PARAMETERS,
   SCHEMA_TOOL_PARAMETERS,
   TEMPLATE_TOOL_PARAMETERS,
+  TEST_TOOL_PARAMETERS,
   VALIDATE_TOOL_PARAMETERS,
 } from './parameters.ts';
 import { previewPack } from './preview.ts';
 import { renderPreview } from './preview-render.ts';
 import { schemaText } from './schema.ts';
+import { renderTestRun, runPackTests } from './test-runner.ts';
 import { TEMPLATE_KINDS, isTemplateKind, templateText } from './templates.ts';
 
 export const TOOL_SCHEMA = 'workshop_schema';
 export const TOOL_TEMPLATE = 'workshop_template';
 export const TOOL_VALIDATE = 'workshop_validate';
 export const TOOL_PREVIEW = 'workshop_preview';
+export const TOOL_TEST = 'workshop_test';
+export const TOOL_PACK = 'workshop_pack';
 export const TOOL_EXPORT = 'workshop_export';
 export const TOOL_IMPORT = 'workshop_import';
 
@@ -88,6 +103,12 @@ export const VALIDATE_TOOL_DESCRIPTION =
 
 export const PREVIEW_TOOL_DESCRIPTION =
   '在共享规划器上预览一轮：给定包文件或草稿与触发事实，返回会挂载的模块、各注入通道会进入的文本、每条通道的字符数与近似 token、冲突与跳过原因。static_prefix 按开包事实单独规划，turn_event 与 tool_receipt 按本轮事实。只读数据文件，绝不执行包内代码。';
+
+export const TEST_TOOL_DESCRIPTION =
+  '解释包里的 tests/cases.yaml（共享封闭语法；方言由根清单 testsSyntax 决定，缺省 closed）并只跑纯静态子集：validatePack 的错误码、planTurn 的挂载/跳过/冲突、挂载模块的注入正文与通道、成本。词表里归为运行时的键（fixture、settings / grants、input.text / sender / tool、工具回执、状态文件等）需要壳的真实状态，逐条列为「需要壳运行时」跳过，不假装跑过。counterexamples=true 时同时跑工坊自维护的坏包反例集（独立阶段；不通过说明运行器自身有 bug）。只读数据文件，绝不执行包内代码。';
+
+export const PACK_TOOL_DESCRIPTION =
+  '先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。';
 
 export const EXPORT_TOOL_DESCRIPTION =
   '把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，把制作者身份写进包根 author、把致谢归一为 credits（HorizonCloudy、ALonT1 在前，再叠加源包声明的作者）；author 为空时明确提示填写，不编造。不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。';
@@ -104,9 +125,6 @@ const SOURCE_LABELS: Record<ImportSourceKind, (origin?: string) => string> = {
 
 /* ── 工具返回 ───────────────────────────────────────────────────── */
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
 const ok = (text: string): ToolOutcome => ({ text });
 
 const failed = (text: string): ToolOutcome => ({ text, failed: true });
@@ -121,12 +139,14 @@ function bundleFailureText(failure: BundleFailure): string {
   return `${head}\n${failure.issues.map(issueLine).join('\n')}`;
 }
 
-/** 导出 / 导入成功：第一行人话，第二行格式版本与清单摘要。 */
+/** 导出 / 打包 / 导入成功：第一行人话，第二行格式版本、清单摘要与（有则）字节数。 */
 function bundleSuccessText(
   head: string,
-  result: { readonly formatVersion: number; readonly digest: string },
+  result: { readonly formatVersion: number; readonly digest: string; readonly bytes?: number },
 ): string {
-  return [head, `格式版本：${result.formatVersion}；清单 sha256：${result.digest}`].join('\n');
+  const parts = [`格式版本：${result.formatVersion}`, `清单 sha256：${result.digest}`];
+  if (result.bytes !== undefined) parts.push(`字节数：${result.bytes}`);
+  return [head, parts.join('；')].join('\n');
 }
 
 type Arg<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: string };
@@ -251,6 +271,20 @@ export class HumanlikeWorkshopWorld implements World {
         handler: async (args, ctx) => this.preview(args, ctx),
       },
       {
+        name: TOOL_TEST,
+        description: TEST_TOOL_DESCRIPTION,
+        parameters: TEST_TOOL_PARAMETERS,
+        tags: ['read'],
+        handler: async (args, ctx) => this.test(args, ctx),
+      },
+      {
+        name: TOOL_PACK,
+        description: PACK_TOOL_DESCRIPTION,
+        parameters: PACK_TOOL_PARAMETERS,
+        tags: ['write'],
+        handler: async (args, ctx) => this.pack(args, ctx),
+      },
+      {
         name: TOOL_EXPORT,
         description: EXPORT_TOOL_DESCRIPTION,
         parameters: EXPORT_TOOL_PARAMETERS,
@@ -287,12 +321,13 @@ export class HumanlikeWorkshopWorld implements World {
       return failed(`未知参数：${extra}；${TOOL_VALIDATE} 只接受 files 或 draft`);
     }
 
-    const input = this.packInput(args['files'], args['draft'], ctx);
+    const input = this.readPackFiles(args['files'], args['draft'], ctx);
     if (!input.ok) return failed(input.reason);
     const files = input.files;
 
     if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
 
+    // 方言来自包根清单（testsSyntax）：这里不传任何覆盖，壳与工坊同一入口同一结果。
     const result = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS });
     if (!result.ok) return failed(failureText(result.issues));
     return ok(
@@ -304,7 +339,7 @@ export class HumanlikeWorkshopWorld implements World {
    * files / draft 的统一读取与守卫：validate 与 preview 共用同一套路径检查。
    * 只读数据文件，绝不执行包内代码。
    */
-  private packInput(
+  private readPackFiles(
     filesArg: unknown,
     draftArg: unknown,
     ctx: ToolCallContext,
@@ -358,7 +393,7 @@ export class HumanlikeWorkshopWorld implements World {
     const parsed = parseFacts(args);
     if (!parsed.ok) return failed(parsed.reason);
 
-    const input = this.packInput(args['files'], args['draft'], ctx);
+    const input = this.readPackFiles(args['files'], args['draft'], ctx);
     if (!input.ok) return failed(input.reason);
 
     if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
@@ -368,30 +403,116 @@ export class HumanlikeWorkshopWorld implements World {
     return ok(renderPreview(result));
   }
 
-  private export(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
-    if (ctx.signal?.aborted) return cancelled(BUNDLE_ERROR_CODES.CANCELLED);
+  private test(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
+    if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
 
-    const extra = unknownArgs(args, ['files', 'draft', 'out', 'overwrite']);
+    const extra = unknownArgs(args, ['files', 'draft', 'counterexamples']);
     if (extra !== undefined) {
-      return failed(`未知参数：${extra}；${TOOL_EXPORT} 只接受 files、draft、out、overwrite`);
+      return failed(`未知参数：${extra}；${TOOL_TEST} 只接受 files、draft、counterexamples`);
     }
-    const out = stringArg(args, 'out');
-    if (!out.ok) return failed(out.reason);
-    const overwrite = booleanArg(args, 'overwrite');
-    if (!overwrite.ok) return failed(overwrite.reason);
-    if (!isAbsolute(out.value.trim()) && !this.opts.cfg.enabled) {
-      return failed(
-        '工坊未启用（worlds.humanlike-workshop.enabled=false），不写工坊数据目录；请先启用，或把 out 写成绝对路径',
-      );
-    }
+    const counterexamples = booleanArg(args, 'counterexamples');
+    if (!counterexamples.ok) return failed(counterexamples.reason);
 
-    const input = this.packInput(args['files'], args['draft'], ctx);
+    const input = this.readPackFiles(args['files'], args['draft'], ctx);
     if (!input.ok) return failed(input.reason);
 
+    const result = runPackTests(input.files, {
+      counterexamples: counterexamples.value,
+      ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+    });
+    const text = renderTestRun(result);
+    return result.ok ? ok(text) : failed(text);
+  }
+
+  /**
+   * pack / export 共用的参数骨架：未知键、out、overwrite、启用检查与包输入读取。
+   * outRequired=true 时 out 必填（export）；否则省略 / 空 = 导出目录（pack）。
+   */
+  private bundleArgs(
+    args: Record<string, unknown>,
+    ctx: ToolCallContext,
+    options: { readonly tool: string; readonly outRequired: boolean },
+  ):
+    | { readonly ok: true; readonly files: PackFile[]; readonly out: string; readonly overwrite: boolean }
+    | { readonly ok: false; readonly outcome: ToolOutcome } {
+    const extra = unknownArgs(args, ['files', 'draft', 'out', 'overwrite']);
+    if (extra !== undefined) {
+      return {
+        ok: false,
+        outcome: failed(`未知参数：${extra}；${options.tool} 只接受 files、draft、out、overwrite`),
+      };
+    }
+
+    let out = '';
+    if (args['out'] !== undefined) {
+      const parsed = stringArg(args, 'out');
+      if (!parsed.ok) return { ok: false, outcome: failed(parsed.reason) };
+      out = parsed.value;
+    } else if (options.outRequired) {
+      return { ok: false, outcome: failed('out 必须是非空字符串') };
+    }
+    const overwrite = booleanArg(args, 'overwrite');
+    if (!overwrite.ok) return { ok: false, outcome: failed(overwrite.reason) };
+    const trimmed = out.trim();
+    if ((trimmed === '' || !isAbsolute(trimmed)) && !this.opts.cfg.enabled) {
+      return {
+        ok: false,
+        outcome: failed(
+          options.outRequired
+            ? '工坊未启用（worlds.humanlike-workshop.enabled=false），不写工坊数据目录；请先启用，或把 out 写成绝对路径'
+            : '工坊未启用（worlds.humanlike-workshop.enabled=false），不写工坊数据目录；请先启用，或把 out 写成已存在的绝对目录',
+        ),
+      };
+    }
+
+    const input = this.readPackFiles(args['files'], args['draft'], ctx);
+    if (!input.ok) return { ok: false, outcome: failed(input.reason) };
+    return { ok: true, files: input.files, out, overwrite: overwrite.value };
+  }
+
+  private pack(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
+    if (ctx.signal?.aborted) return cancelled(BUNDLE_ERROR_CODES.CANCELLED);
+    const parsed = this.bundleArgs(args, ctx, { tool: TOOL_PACK, outRequired: false });
+    if (!parsed.ok) return parsed.outcome;
+
+    const result = packBundle({
+      files: parsed.files,
+      outDir: parsed.out,
+      overwrite: parsed.overwrite,
+      dataDir: this.opts.dataDir,
+      author: this.authorIdentity().author,
+      ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+    });
+    if (!result.ok) return failed(bundleFailureText(result));
+
+    const lines = [
+      bundleSuccessText(
+        `打包完成：包 ${result.id}@${result.version}，文件 ${result.files} 个 → ${result.file}`,
+        result,
+      ),
+    ];
+    const meta = formatPackMeta(result.meta);
+    if (meta !== '') lines.push(meta);
+    if (result.unbound.length === 0) {
+      lines.push('未绑定能力：无');
+    } else {
+      lines.push(`未绑定能力（${result.unbound.length} 项）：`);
+      for (const item of result.unbound) {
+        lines.push(`- [${item.kind}] ${unboundLabel(item)}：${item.reason}`);
+      }
+    }
+    return ok(lines.join('\n'));
+  }
+
+  private export(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
+    if (ctx.signal?.aborted) return cancelled(BUNDLE_ERROR_CODES.CANCELLED);
+    const parsed = this.bundleArgs(args, ctx, { tool: TOOL_EXPORT, outRequired: true });
+    if (!parsed.ok) return parsed.outcome;
+
     const result = exportPack({
-      files: input.files,
-      out: out.value,
-      overwrite: overwrite.value,
+      files: parsed.files,
+      out: parsed.out,
+      overwrite: parsed.overwrite,
       dataDir: this.opts.dataDir,
       author: this.authorIdentity().author,
       ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
@@ -587,6 +708,20 @@ export const HUMANLIKE_WORKSHOP: WorldDefinition<HumanlikeWorkshopSection> = {
         parameters: PREVIEW_TOOL_PARAMETERS,
         tags: ['read'],
         summary: '预览触发、注入与成本',
+      },
+      {
+        name: TOOL_TEST,
+        description: TEST_TOOL_DESCRIPTION,
+        parameters: TEST_TOOL_PARAMETERS,
+        tags: ['read'],
+        summary: '跑静态用例与工坊反例集',
+      },
+      {
+        name: TOOL_PACK,
+        description: PACK_TOOL_DESCRIPTION,
+        parameters: PACK_TOOL_PARAMETERS,
+        tags: ['write'],
+        summary: '分发命名打包并列未绑定能力',
       },
       {
         name: TOOL_EXPORT,

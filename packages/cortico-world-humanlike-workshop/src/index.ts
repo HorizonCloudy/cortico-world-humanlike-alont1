@@ -15,9 +15,11 @@ export {
   HumanlikeWorkshopWorld,
   TOOL_EXPORT,
   TOOL_IMPORT,
+  TOOL_PACK,
   TOOL_PREVIEW,
   TOOL_SCHEMA,
   TOOL_TEMPLATE,
+  TOOL_TEST,
   TOOL_VALIDATE,
 } from './world.ts';
 export type { IdentityOptions } from './identity.ts';
@@ -35,3 +37,31 @@ export {
   compareCodePoints,
   parseBundle,
 } from './bundle.ts';
+export { DEFAULT_CASES_PATH, renderTestRun, runCounterexamples, runPackTests } from './test-runner.ts';
+export type {
+  CaseCost,
+  CaseResult,
+  CaseStatus,
+  CounterexampleResult,
+  TestRunOptions,
+  TestRunResult,
+  TestRunSummary,
+} from './test-runner.ts';
+export {
+  SHELL_PANEL_KEYS,
+  packBundle,
+  packFileName,
+  unboundCapabilities,
+  unboundLabel,
+} from './pack.ts';
+export type { PackOptions, PackResult, PackSuccess, UnboundCapability } from './pack.ts';
+export { prepareBundle, resolveBundleTarget } from './bundle-pipeline.ts';
+export type {
+  BundleTarget,
+  BundleTargetMode,
+  BundleTargetOptions,
+  BundleTargetResult,
+  PrepareBundleOptions,
+  PrepareBundleResult,
+  PreparedBundle,
+} from './bundle-pipeline.ts';

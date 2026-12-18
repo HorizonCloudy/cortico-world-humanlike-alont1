@@ -13,6 +13,36 @@ export {
   WORLD_API,
 } from './constants.ts'
 export type { ErrorCode, InjectionChannel, InjectionDelivery, PanelFieldType } from './constants.ts'
+export {
+  DEFAULT_TEST_CASE_SYNTAX,
+  TEST_CASE_ASSERT_SPECS,
+  TEST_CASE_FIXTURE_SPECS,
+  TEST_CASE_INPUT_SPECS,
+  TEST_CASE_PLAN_KEYS,
+  TEST_CASE_SECTION_KEYS,
+  TEST_CASE_SECTION_SPECS,
+  TEST_CASE_SECTIONS,
+  TEST_CASE_STATIC_ASSERT_KEYS,
+  TEST_CASE_SYNTAXES,
+  TEST_CASE_TOP_RUNTIME_KEYS,
+  checkTestCases,
+  isTestCaseSyntax,
+} from './cases.ts'
+export type {
+  StaticInput,
+  TestCase,
+  TestCaseAssertions,
+  TestCaseCheck,
+  TestCaseInput,
+  TestCaseIssue,
+  TestCaseIssueCode,
+  TestCaseKeyClass,
+  TestCaseKeySpec,
+  TestCaseSection,
+  TestCaseSyntax,
+  TestCaseTopRuntimeKey,
+  TestCaseValueRule,
+} from './cases.ts'
 export { BYTES_PER_TOKEN, utf8Length } from './measure.ts'
 export { SKIP_REASON_TEXT } from './text.ts'
 export { BUILTIN_IMPLEMENTATIONS, BUILTIN_TURN_NOTE_PROVIDERS } from './implementations.ts'
@@ -35,12 +65,12 @@ export type {
   PackSource,
   PanelField,
   Playbook,
-  TestCase,
   ToolBinding,
   ValidateOptions,
   ValidationIssue,
   ValidationResult,
 } from './types.ts'
-export { panelDefaults } from './panel.ts'
+export { panelDefaults, panelDependencies, panelEntries } from './panel.ts'
+export type { PanelEntry } from './panel.ts'
 export { normalizePath, validatePack } from './validate.ts'
 export type { PathResult } from './validate.ts'

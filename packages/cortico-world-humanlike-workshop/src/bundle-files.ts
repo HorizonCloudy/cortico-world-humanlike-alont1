@@ -7,10 +7,13 @@
  * - 绝对路径是用户明确给定的位置，以它的父目录为边界，目标经符号链接跑到父目录之外就拒绝；
  * - UNC 与设备路径在解析前拒绝，避免 realpath 触发网络访问；
  * - 建目录前先守卫落点，建完再核一次真实路径；
- * - 不跟随符号链接写文件。
+ * - 不跟随符号链接写文件；
+ * - 落盘统一走 writeAtomically（同目录临时文件 + rename）：读者要么看到旧文件，
+ *   要么看到完整的新文件，不会读到半份；overwrite=false 时提交前再核一次目标是否存在。
  */
-import { lstatSync, mkdirSync, rmdirSync, statSync } from 'node:fs';
+import { lstatSync, mkdirSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { WORKSHOP_DATA_NAMESPACE, type WorkshopPaths } from './config.ts';
 import {
@@ -321,5 +324,47 @@ export function pruneEmptyDirs(start: string, stop: string): void {
     const parent = dirname(current);
     if (parent === current) return;
     current = parent;
+  }
+}
+
+function cleanupTemp(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // 临时文件清理失败不掩盖原始错误；rename 成功后它本来也已不存在。
+  }
+}
+
+/**
+ * 同目录临时文件 + rename：读者要么看到旧文件，要么看到完整的新文件，不会读到半份。
+ * overwrite=false 时在提交前再核一次目标是否存在，把守卫与提交之间的窗口缩到最小；
+ * 两步之间仍有极短竞态（没有跨平台的「不覆盖 rename」），这是已知且接受的残余。
+ *
+ * 导出与打包共用这一份，不各写一遍。
+ */
+export function writeAtomically(
+  target: string,
+  text: string,
+  overwrite: boolean,
+): BundleFailure | undefined {
+  const temp = join(dirname(target), `.${basename(target)}.tmp-${randomBytes(6).toString('hex')}`);
+  try {
+    writeFileSync(temp, text, { encoding: 'utf8', flag: 'wx' });
+  } catch (error) {
+    return writeFailure(`写目标文件失败：${messageOf(error)}`);
+  }
+  try {
+    if (!overwrite && entryExists(target)) {
+      return bundleFailure(
+        BUNDLE_ERROR_CODES.TARGET,
+        `目标文件在写入前出现了：${target}；要覆盖请显式传 overwrite: true`,
+      );
+    }
+    renameSync(temp, target);
+    return undefined;
+  } catch (error) {
+    return writeFailure(`写目标文件失败：${messageOf(error)}`);
+  } finally {
+    cleanupTemp(temp);
   }
 }

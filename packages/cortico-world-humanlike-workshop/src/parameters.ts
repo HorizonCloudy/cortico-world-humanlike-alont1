@@ -1,8 +1,9 @@
 /**
- * 六个工具的参数声明（四个只读 + 导出 / 导入）。
+ * 八个工具的参数声明（五个只读：schema / template / validate / preview / test；
+ * 三个写：pack / export / import）。
  *
- * 包输入（files / draft）由 validate、preview 与 export 共用同一形状，但各工具 schema
- * 不能共享同一批嵌套对象引用：`packInputProperties()` 每次调用都新建一份。
+ * 包输入（files / draft）由 validate、preview、test、pack 与 export 共用同一形状，
+ * 但各工具 schema 不能共享同一批嵌套对象引用：`packInputProperties()` 每次调用都新建一份。
  */
 import { TEMPLATE_KINDS } from './templates.ts';
 
@@ -26,6 +27,23 @@ export function packInputProperties(): Record<string, unknown> {
       type: 'string',
       description:
         '草稿目录：相对草稿根的名字，或用户明确给定的绝对目录。与 files 二选一；仅在工坊启用时读取。',
+    },
+  };
+}
+
+/**
+ * out / overwrite 的共用基础声明：pack 与 export 只在 out 的含义上不同，
+ * 各自展开后再覆盖 description，不把同一段声明抄两遍。
+ */
+function bundleTargetProperties(): {
+  out: Record<string, unknown>;
+  overwrite: Record<string, unknown>;
+} {
+  return {
+    out: { type: 'string' },
+    overwrite: {
+      type: 'boolean',
+      description: '目标已存在时是否覆盖。默认 false：已存在就拒绝。',
     },
   };
 }
@@ -80,17 +98,41 @@ export const EXPORT_TOOL_PARAMETERS: Record<string, unknown> = {
   type: 'object',
   properties: {
     ...packInputProperties(),
+    ...bundleTargetProperties(),
     out: {
       type: 'string',
       description:
         '目标文件路径：相对路径按工坊导出目录（数据目录下的 humanlike-workshop/exports）解析；绝对路径视为用户明确给定。',
     },
-    overwrite: {
-      type: 'boolean',
-      description: '目标文件已存在时是否覆盖。默认 false：已存在就拒绝。',
-    },
   },
   required: ['out'],
+  additionalProperties: false,
+};
+
+export const TEST_TOOL_PARAMETERS: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    ...packInputProperties(),
+    counterexamples: {
+      type: 'boolean',
+      description:
+        '同时跑工坊自维护的坏包反例集（独立于包作者自测）。任何一条不符预期都说明运行器自身有 bug。默认 false。',
+    },
+  },
+  additionalProperties: false,
+};
+
+export const PACK_TOOL_PARAMETERS: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    ...packInputProperties(),
+    ...bundleTargetProperties(),
+    out: {
+      type: 'string',
+      description:
+        '目标目录（不是文件名）：分发文件固定命名为 <id>-<version>.humanlike.json。省略 = 工坊导出目录；相对路径按导出目录解析；绝对路径视为用户明确给定（目录必须已存在）。',
+    },
+  },
   additionalProperties: false,
 };
 

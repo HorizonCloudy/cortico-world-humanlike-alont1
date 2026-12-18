@@ -54,12 +54,14 @@ export function minimalPackFiles(): PackFile[] {
     {
       path: 'tests/cases.yaml',
       text: [
+        '# 封闭语法：id 必填且唯一；input / fixture / expect / forbid 只允许共享词表里的键。',
         '- id: hit',
-        "  input: {text: '蓝灯是什么意思？'}",
-        '  expect: {found: true}',
+        '  input: {facts: [direct_request]}',
+        "  expect: {mounted: [lookup], channels: [turn_event], injectedText: ['只查当前会话的本地词典']}",
         '- id: quote',
-        "  input: {text: '他刚才这么问的', quote: '蓝灯是什么意思？'}",
-        '  expect: {mounts: []}',
+        '  input: {facts: [direct_request, quoted_only]}',
+        '  expect: {mounted: []}',
+        '  forbid: {channels: [turn_event]}',
         '',
       ].join('\n'),
     },

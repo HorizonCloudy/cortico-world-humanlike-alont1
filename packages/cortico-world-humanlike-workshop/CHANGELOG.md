@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+- 用例方言改成包自身的属性：根清单可选字段 `testsSyntax: closed | legacy`（缺省 `closed`，
+  取值不在枚举里报 `E_ROOT_FIELD`）。删除 `ValidateOptions.testCaseSyntax` 调用点开关；
+  壳与工坊所有入口（validate / test / pack / import / export / preview）都无覆盖地调用
+  同一个 `validatePack`。`legacy` 只查 id 必填与唯一，留给旧包过渡。
+- 封闭词表补齐六个家族包实际使用的键，并把每个键分成静态（工坊可跑）或运行时（整条用例
+  跳过并逐条列名）：顶层 `settings` / `grants` / `restart` / `uninstall`，`input.text` /
+  `senderKey` / `sender` / `sessionKey` / `tool` / `args`，`expect` / `forbid` 的
+  `injected`、`receiptContains`、`stateFiles`、`stateFilesRemain`、`afterRestartReceiptContains`、
+  `preset`、`effective`、`panel`、`preview`、`undo`、`availableTools`、`pendingTools`、
+  `prefixContains`。值层面也封闭：触发词、错误码、注入通道必须是词表成员。
+- `workshop_test`：反例集是独立阶段，作者用例缺失 / 坏 YAML / 语法错时照常跑；
+  包校验失败不再被 `forbid.validationCodes` 掩盖；只有 id 的用例判「0 条断言」，
+  空用例文件是包级问题；`mounted` / `skipped` 引用的模块必须在包里；失败回执带包 id 与版本；
+  legacy 包整体跳过并说明原因。用例结果改用词表里带类型的用例，运行器不再重复防御形状。
+- `workshop_pack`：相对 `out` 真正生效（`resolve(导出根, out)`，子目录会被建出来，不再是
+  「实测 out: 'sub' 仍写到导出根」）。目标解析与导出共用一份（`bundle-pipeline.ts`），
+  修掉两份拷贝在相对 out、空 out、错误措辞与 out 含义上的分叉。
+- 未绑定能力：面板读取方补上壳自己直接读取的键（preset、rpBoost、customPrompt、
+  migrateLegacyData、compactTools、costPreview），不再误报；`UnboundCapability` 改成判别联合，
+  工具用 module/tool 两段、面板键用 key，不再一个字符串承载两类。经工具回执只能看到
+  `panel_key`（校验器已拒绝其它两类），另两类由单元测试直接覆盖。
+- 打包回执去掉与 `meta.author` 重复的 `author`；`PackOptions.out` 改名 `outDir`，
+  `PackSuccess.out` 改名 `file`；排序改用 `compareCodePoints`。
+- `prepareBundle` 抽出导出 / 打包共用的校验、署名、重校验与组 bundle；成功回执统一为
+  「格式版本；清单 sha256；字节数」。
+- 错误文案变化：目标已存在统一为「<导出文件|分发文件>已存在：…；要覆盖请显式传
+  overwrite: true」；打包 / 导出失败沿用共享管线，不再各写一份。
+- `workshop_test`（#25）：解释 `tests/cases.yaml` 的共享封闭语法，只跑纯静态子集
+  （`validatePack` 错误码、`planTurn` 的挂载/跳过/冲突、注入正文与通道、成本），
+  每条用例输出通过/失败/跳过与原因，失败定位到 id 与字段。`fixture` 里的运行时键
+  （preset、effective、panel、pendingTools、availableTools、undo、toolsCalled）逐条列为
+  「需要壳运行时」跳过，不假装跑过。`counterexamples: true` 时同时跑工坊自维护的反例集
+  （独立于包作者自测；不通过说明运行器自身有 bug）。
+- 共享校验器新增封闭用例语法（`checkTestCases`）：`input` / `fixture` / `expect` / `forbid`
+  只允许词表里的键，未知键、未知段、类型不对都报；`validatePack` 通过
+  `testCaseSyntax: 'closed'` 启用。壳与尚未迁移的家族包仍用默认的 `legacy`（只查 id），
+  现有包照常加载；工坊的 validate / test / pack 用 `closed`。
+- `workshop_pack`（#25）：先校验再打成固定命名的分发文件
+  `<id>-<version>.humanlike.json`（默认写导出目录），返回清单 sha256、字节数与未绑定能力清单
+  （实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 `workshop_export` 的分工：
+  export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。
 - `workshop_import`（#29）来源扩到四选一：本地文件 `bundle`、粘贴文本 `text`、FFA 内容包信封 `ffa`、
   网址 `url`。前三种走同一条管线（格式/版本/哈希 → `validatePack` → 身份 → 元信息 → 覆盖确认 →
   staging → 换入）；网址导入**尚未支持**，只返回 `E_BUNDLE_UNSUPPORTED` 与

@@ -20,6 +20,11 @@ export interface Playbook {
    * 壳决定是否注入、以及它与其它提示词如何合并；没有这个字段的包不提供基础语感。
    */
   style?: string
+  /**
+   * 测试用例语法方言（根清单的可选字段 testsSyntax）。
+   * 缺省是封闭语法（closed）；旧包显式写 legacy 才退回只查 id。
+   */
+  testsSyntax?: 'closed' | 'legacy'
 }
 
 export interface ToolBinding {
@@ -56,11 +61,6 @@ export interface PanelField {
   max?: number
   values?: readonly string[]
   dependsOn?: readonly string[]
-}
-
-export interface TestCase {
-  id: string
-  [key: string]: unknown
 }
 
 /** 一个包文件：相对包根的路径与原文。 */

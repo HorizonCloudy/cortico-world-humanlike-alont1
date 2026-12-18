@@ -9,6 +9,39 @@
  */
 import { parse } from 'yaml'
 
+/** 面板文档的一条：键与字段声明（字段声明可能是任何形状，由调用方判定）。 */
+export interface PanelEntry {
+  readonly key: string
+  readonly field: unknown
+}
+
+/**
+ * 已解析的面板文档 → 键值条目；不是「键 → 字段声明」的对象时返回 undefined。
+ * 校验器（判形状与引用）与工坊（判读取方）共用这一份，不各自解析一遍。
+ */
+export function panelEntries(parsed: unknown): PanelEntry[] | undefined {
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  return Object.entries(parsed as Record<string, unknown>).map(([key, field]) => ({ key, field }))
+}
+
+/** 面板字段声明里 dependsOn 指向的键（去重，按首次出现顺序）。 */
+export function panelDependencies(entries: readonly PanelEntry[]): string[] {
+  const dependencies: string[] = []
+  for (const entry of entries) {
+    if (entry.field === null || typeof entry.field !== 'object' || Array.isArray(entry.field)) {
+      continue
+    }
+    const dependsOn = (entry.field as Record<string, unknown>)['dependsOn']
+    if (!Array.isArray(dependsOn)) continue
+    for (const dependency of dependsOn) {
+      if (typeof dependency === 'string' && !dependencies.includes(dependency)) {
+        dependencies.push(dependency)
+      }
+    }
+  }
+  return dependencies
+}
+
 /** 面板键 → 字段声明里的 default（原样，可能是 boolean、string、number）。 */
 export function panelDefaults(
   files: ReadonlyMap<string, string>,

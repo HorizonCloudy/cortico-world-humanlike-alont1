@@ -4,6 +4,15 @@
  */
 import { parse } from 'yaml'
 import {
+  DEFAULT_TEST_CASE_SYNTAX,
+  TEST_CASE_SYNTAXES,
+  checkTestCases,
+  isTestCaseSyntax,
+  type TestCaseSyntax,
+} from './cases.ts'
+import { isNonEmptyString, isRecord, isStringArray } from './guards.ts'
+import { panelEntries } from './panel.ts'
+import {
   ALLOWED_FILE_EXTENSIONS,
   ERROR_CODES,
   INJECTION_CHANNELS,
@@ -60,15 +69,6 @@ const createCtx = (): Ctx => {
     },
   }
 }
-
-const isRecord = (value: unknown): value is JsonObject =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
-const isStringArray = (value: unknown): value is string[] =>
-  Array.isArray(value) && value.every((item) => typeof item === 'string')
-
-const isNonEmptyString = (value: unknown): value is string =>
-  typeof value === 'string' && value.trim().length > 0
 
 export type PathResult =
   | { ok: true; path: string }
@@ -285,13 +285,12 @@ function validatePanelField(field: JsonObject, file: string, key: string, ctx: C
 
 function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): Set<string> {
   const keys = new Set<string>()
-  const panel = readYaml(files, path, ctx)
-  if (!isRecord(panel)) {
+  const entries = panelEntries(readYaml(files, path, ctx))
+  if (entries === undefined) {
     ctx.add(ERROR_CODES.PANEL_SHAPE, '面板必须是「键 → 字段声明」的对象', path)
     return keys
   }
-  const fields: Array<[string, JsonObject]> = []
-  for (const [key, field] of Object.entries(panel)) {
+  for (const { key, field } of entries) {
     if (!PANEL_KEY_PATTERN.test(key)) {
       ctx.add(ERROR_CODES.PANEL_FIELD, `面板键不合法：${key}`, path, key)
       continue
@@ -302,10 +301,10 @@ function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): Set<
       continue
     }
     validatePanelField(field, path, key, ctx)
-    fields.push([key, field])
   }
-  for (const [key, field] of fields) {
-    if (!Array.isArray(field.dependsOn)) continue
+  // dependsOn 的引用检查：键集合已知后统一做，不假设字段声明本身一定合法。
+  for (const { key, field } of entries) {
+    if (!isRecord(field) || !Array.isArray(field.dependsOn)) continue
     for (const dep of field.dependsOn) {
       if (typeof dep === 'string' && !keys.has(dep)) {
         ctx.add(ERROR_CODES.PANEL_FIELD, `dependsOn 指向的面板键不存在：${dep}`, path, key)
@@ -315,24 +314,31 @@ function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): Set<
   return keys
 }
 
-function validateTestCases(files: Map<string, string>, path: string, ctx: Ctx): void {
+/**
+ * 测试用例文件：形状与词表由 cases.ts 的 checkTestCases 统一解释，
+ * 方言来自包根清单（testsSyntax），不是调用方的开关。
+ * 这里只把用例层的问题码映射成共享错误码。
+ */
+function validateTestCases(
+  files: Map<string, string>,
+  path: string,
+  ctx: Ctx,
+  syntax: TestCaseSyntax,
+): void {
   const cases = readYaml(files, path, ctx)
   if (!Array.isArray(cases)) {
     ctx.add(ERROR_CODES.TESTS_SHAPE, '测试用例必须是数组', path)
     return
   }
-  const ids = new Set<string>()
-  cases.forEach((item, index) => {
-    if (!isRecord(item) || !isNonEmptyString(item.id)) {
-      ctx.add(ERROR_CODES.TESTS_SHAPE, '每个用例必须有非空 id', path, `[${index}].id`)
-      return
-    }
-    if (ids.has(item.id)) {
-      ctx.add(ERROR_CODES.DUP_TEST_ID, `用例 id 重复：${item.id}`, path, `[${index}].id`)
-      return
-    }
-    ids.add(item.id)
-  })
+  const check = checkTestCases(cases, syntax)
+  for (const issue of check.issues) {
+    ctx.add(
+      issue.code === 'duplicate_id' ? ERROR_CODES.DUP_TEST_ID : ERROR_CODES.TESTS_SHAPE,
+      issue.message,
+      path,
+      issue.field,
+    )
+  }
 }
 
 function validateTools(
@@ -546,10 +552,25 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     }
   }
 
+  // 用例方言是包自身的属性：根清单声明，缺省封闭语法；校验器与所有调用方都不再覆盖它。
+  let testsSyntax: TestCaseSyntax = DEFAULT_TEST_CASE_SYNTAX
+  if (root.testsSyntax !== undefined) {
+    if (isTestCaseSyntax(root.testsSyntax)) {
+      testsSyntax = root.testsSyntax
+    } else {
+      ctx.add(
+        ERROR_CODES.ROOT_FIELD,
+        `testsSyntax 只能是 ${TEST_CASE_SYNTAXES.join(' 或 ')}，现在是 ${JSON.stringify(root.testsSyntax)}`,
+        ROOT_FILE,
+        'testsSyntax',
+      )
+    }
+  }
+
   let testsPath: string | undefined
   if (root.tests !== undefined) {
     testsPath = resolveRef(root.tests, files, ctx, ROOT_FILE, 'tests', ERROR_CODES.ROOT_FIELD)
-    if (testsPath !== undefined) validateTestCases(files, testsPath, ctx)
+    if (testsPath !== undefined) validateTestCases(files, testsPath, ctx, testsSyntax)
   }
 
   const alwaysPath = resolveOptionalRef(root.always, files, ctx, ROOT_FILE, 'always')
@@ -567,6 +588,7 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     ...(testsPath === undefined ? {} : { tests: testsPath }),
     ...(alwaysPath === undefined ? {} : { always: alwaysPath }),
     ...(stylePath === undefined ? {} : { style: stylePath }),
+    testsSyntax,
   }
   return { playbook, modulePaths, panelKeys }
 }

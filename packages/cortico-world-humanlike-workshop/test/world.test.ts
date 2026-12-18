@@ -16,9 +16,11 @@ import {
   TEMPLATE_KINDS,
   TOOL_EXPORT,
   TOOL_IMPORT,
+  TOOL_PACK,
   TOOL_PREVIEW,
   TOOL_SCHEMA,
   TOOL_TEMPLATE,
+  TOOL_TEST,
   TOOL_VALIDATE,
   WORKSHOP_IMPLEMENTATIONS,
   readDraft,
@@ -64,7 +66,7 @@ function sharedFixture(): PackFile[] {
   ];
 }
 
-test('定义与 describe.json 一致：四个只读工具 + 导出 / 导入', () => {
+test('定义与 describe.json 一致：五个只读工具 + 三个写工具', () => {
   const raw = readFileSync(join(PACKAGE_DIR, 'describe.json'), 'utf8');
   const onDisk = JSON.parse(raw) as { tools: unknown; events: unknown };
   assert.deepEqual(onDisk.tools, JSON.parse(JSON.stringify(HUMANLIKE_WORKSHOP.describe?.tools)));
@@ -76,14 +78,20 @@ test('定义与 describe.json 一致：四个只读工具 + 导出 / 导入', ()
     TOOL_TEMPLATE,
     TOOL_VALIDATE,
     TOOL_PREVIEW,
+    TOOL_TEST,
+    TOOL_PACK,
     TOOL_EXPORT,
     TOOL_IMPORT,
   ]);
   assert.equal(HUMANLIKE_WORKSHOP.id, 'humanlike-workshop');
   assert.equal(HUMANLIKE_WORKSHOP.label, '人味工坊');
+
+  // 数量口径：read 五个（schema / template / validate / preview / test），write 三个（pack / export / import）。
+  const tags = (HUMANLIKE_WORKSHOP.describe?.tools ?? []).map((item) => item.tags?.[0]);
+  assert.deepEqual(tags, ['read', 'read', 'read', 'read', 'read', 'write', 'write', 'write']);
 });
 
-test('六个工具都能在假宿主上跑', async (t) => {
+test('八个工具都能在假宿主上跑', async (t) => {
   const h = await harness(t);
 
   const schema = textOf(await call(h.world, TOOL_SCHEMA));
@@ -109,6 +117,16 @@ test('六个工具都能在假宿主上跑', async (t) => {
   assert.match(previewText, /- lookup（通道：turn_event/);
   assert.match(previewText, /turn_event（当轮事件附注）：1 条，[1-9]\d* 字符/);
 
+  const tested = await call(h.world, TOOL_TEST, { files: minimalPackFiles(), counterexamples: true });
+  assert.equal(isFailed(tested), false, textOf(tested));
+  assert.match(textOf(tested), /结论：通过/);
+  assert.match(textOf(tested), /反例集/);
+
+  const packed = await call(h.world, TOOL_PACK, { files: minimalPackFiles() });
+  assert.equal(isFailed(packed), false, textOf(packed));
+  assert.match(textOf(packed), /打包完成/);
+  assert.match(textOf(packed), /未绑定能力/);
+
   const out = join(h.dataDir, 'smoke.bundle.json');
   const exported = await call(h.world, TOOL_EXPORT, { files: minimalPackFiles(), out });
   assert.equal(isFailed(exported), false, textOf(exported));
@@ -116,7 +134,7 @@ test('六个工具都能在假宿主上跑', async (t) => {
   assert.equal(isFailed(imported), false, textOf(imported));
 });
 
-test('六个工具统一返回 ToolOutcome 对象', async (t) => {
+test('八个工具统一返回 ToolOutcome 对象', async (t) => {
   const h = await harness(t);
   const out = join(h.dataDir, 'outcome.bundle.json');
   await call(h.world, TOOL_EXPORT, { files: minimalPackFiles(), out });
@@ -125,6 +143,8 @@ test('六个工具统一返回 ToolOutcome 对象', async (t) => {
     [TOOL_TEMPLATE, { kind: 'family' }],
     [TOOL_VALIDATE, { files: minimalPackFiles() }],
     [TOOL_PREVIEW, { files: minimalPackFiles(), triggers: ['direct_request'] }],
+    [TOOL_TEST, { files: minimalPackFiles() }],
+    [TOOL_PACK, { files: minimalPackFiles() }],
     [TOOL_EXPORT, { files: minimalPackFiles(), out: join(h.dataDir, 'outcome-2.bundle.json') }],
     [TOOL_IMPORT, { bundle: out, name: 'outcome' }],
   ];
@@ -132,7 +152,7 @@ test('六个工具统一返回 ToolOutcome 对象', async (t) => {
     const outcome = await call(h.world, name, args);
     assert.equal(typeof outcome, 'object', `${name} 应返回 ToolOutcome`);
     assert.equal(typeof (outcome as ToolOutcome).text, 'string', `${name} 应有 text`);
-    // 不能只看「有 text」：这六个调用在这个夹具里都该成功。
+    // 不能只看「有 text」：这些调用在这个夹具里都该成功。
     assert.equal(isFailed(outcome), false, `${name}: ${textOf(outcome)}`);
   }
   assert.match(
@@ -170,6 +190,32 @@ test('validate 的错误带文件与字段', async (t) => {
   assert.match(text, /\[E_REF_MISSING\]/);
   assert.match(text, /modules\/lookup\/module\.yaml/);
   assert.match(text, /prompt/);
+});
+
+test('同一夹具在共享校验器与工坊工具两处同结果（方言来自包，不来自调用点）', async (t) => {
+  const h = await harness(t);
+  const typo = '- id: typo\n  expect: {mouted: []}\n';
+  const fixture = (rootExtra: string): PackFile[] =>
+    minimalPackFiles().map((file) => {
+      if (file.path === 'tests/cases.yaml') return { ...file, text: typo };
+      if (file.path === 'playbook.yaml') {
+        return { ...file, text: file.text.replace('tests: tests/cases.yaml\n', `tests: tests/cases.yaml\n${rootExtra}`) };
+      }
+      return file;
+    });
+
+  for (const [rootExtra, shouldFail] of [['', true], ['testsSyntax: legacy\n', false]] as const) {
+    const files = fixture(rootExtra);
+    const direct = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS });
+    const outcome = await call(h.world, TOOL_VALIDATE, { files });
+    assert.equal(direct.ok, !shouldFail, rootExtra || '(默认 closed)');
+    assert.equal(isFailed(outcome), shouldFail, textOf(outcome));
+    if (shouldFail) {
+      assert.match(textOf(outcome), /E_TESTS_SHAPE/);
+    } else {
+      assert.match(textOf(outcome), /通过/);
+    }
+  }
 });
 
 test('validate 包装层不丢 code/file/field：与共享校验器逐条对照', async (t) => {
