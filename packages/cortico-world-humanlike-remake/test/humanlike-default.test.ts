@@ -76,10 +76,10 @@ test('custom 初始选中五项：默认设置下五个模块全部挂载，正�
   const note = await askPrivate(h, '在吗');
   for (const module of MODULES) assertInjected(note, module);
   // 基础语感走静态前缀，不混进当轮附注。
-  assert.ok(!note!.includes('说话像一个真正在听的人'));
+  assert.ok(!note!.includes('先看是谁在对谁说话'));
   const vars = h.world.envPromptVars();
   assert.ok(vars !== null);
-  assert.match(vars['humanlike_static_prefix'] ?? '', /说话像一个真正在听的人/);
+  assert.match(vars['humanlike_static_prefix'] ?? '', /先看是谁在对谁说话/);
 });
 
 test('每模块正例与反例：命中注入、未命中不注入', async (t) => {
@@ -150,6 +150,8 @@ test('工具回执通道：exec 返回模块正文与实际结果', async (t) =>
 test('有状态模块：重启后状态还在，卸载不删档（前五个与 voice/feeling/learn）', async (t) => {
   const h = await harness(t, {
     readTools: [...READ_TOOLS, 'voice_summary', 'feeling_now', 'learn_recall'],
+    // custom 初始只开五项；本用例要覆盖后加的模块，逐项显式打开。
+    modules: { 'voice.enabled': true, 'feeling.enabled': true, 'learn.enabled': true },
   });
   await askPrivate(h, '在吗');
 
@@ -292,7 +294,8 @@ test('静态前缀负例：五个模块的正文只走当轮附注，不混进�
   const vars = h.world.envPromptVars();
   assert.ok(vars !== null);
   const prefix = vars['humanlike_static_prefix'] ?? '';
-  assert.match(prefix, /说话像一个真正在听的人/, 'always.md 进前缀');
+  assert.match(prefix, /常驻导航与硬规则/, 'always.md 进前缀');
+  assert.match(prefix, /先看是谁在对谁说话/, 'style/base.md 进前缀（rpBoost 默认使用内置语感）');
   for (const module of MODULES) {
     assert.ok(!prefix.includes(MODULE_MARKERS[module]!), `${module} 的正文不进静态前缀：\n${prefix}`);
   }
@@ -324,18 +327,20 @@ test('停用后工具不可调用：不返回数据，也不附模块正文', as
   assert.ok(!textOf(outcome).includes(MODULE_MARKERS['affinity']!), '停用后不返回模块正文');
 });
 
-test('面板模块开关：十个模块的键都在；壳按 fields.yaml 的 default 显示 real 默认关闭', async (t) => {
+test('面板模块开关：十个模块的键都在；custom 初始五项开，其余按 fields.yaml 默认关', async (t) => {
   const h = await harness(t);
   const modules = (await invokePanel(h, 'modules')) as Array<{ key: string; enabled: boolean }>;
   assert.deepEqual(
     modules.map((item) => item.key).sort(),
     ALL_MODULES.map((module) => `${module}.enabled`).sort(),
   );
-  // 没写过设置时按包声明的默认值：real 默认关，其余九个默认开。
-  for (const module of [...MODULES, 'voice', 'feeling', 'clock', 'learn'] as const) {
+  // 没写过设置时按包声明的默认值：custom 初始五项开，其余（含 real）关。
+  for (const module of MODULES) {
     assert.equal(modules.find((item) => item.key === `${module}.enabled`)?.enabled, true, module);
   }
-  assert.equal(modules.find((item) => item.key === 'real.enabled')?.enabled, false, 'real 默认关');
+  for (const module of ['voice', 'feeling', 'clock', 'learn', 'real'] as const) {
+    assert.equal(modules.find((item) => item.key === `${module}.enabled`)?.enabled, false, module);
+  }
 });
 
 test('面板模块开关：台账读不了时报错，不显示成全部启用', async (t) => {

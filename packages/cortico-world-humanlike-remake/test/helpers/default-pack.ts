@@ -75,6 +75,8 @@ export interface DefaultHarness {
 
 export interface HarnessOptions {
   readonly modules?: Readonly<Record<string, boolean>>;
+  /** 包面板非开关值（preset、rpBoost、customPrompt 等）；按默认包 id 存储。 */
+  readonly packPanel?: Readonly<Record<string, unknown>>;
   readonly readTools?: readonly string[];
   readonly scopes?: readonly string[];
   readonly activePack?: string;
@@ -91,6 +93,7 @@ export function writeDefaultSettings(
   path: string,
   options: {
     readonly modules?: Readonly<Record<string, boolean>>;
+    readonly packPanel?: Readonly<Record<string, unknown>>;
     readonly tools?: readonly string[];
     readonly scopes?: readonly string[];
   } = {},
@@ -121,6 +124,7 @@ export function writeDefaultSettings(
         })),
       ),
       ...(modules === undefined ? {} : { modules }),
+      ...(options.packPanel === undefined ? {} : { panel: { [DEFAULT_PACK_ID]: options.packPanel } }),
     },
     now,
   );
@@ -145,6 +149,7 @@ export async function harness(t: TestContext, options: HarnessOptions = {}): Pro
     settingsPath,
     {
       ...(options.modules === undefined ? {} : { modules: options.modules }),
+      ...(options.packPanel === undefined ? {} : { packPanel: options.packPanel }),
       ...(options.readTools === undefined ? {} : { tools: options.readTools }),
       ...(options.scopes === undefined ? {} : { scopes: options.scopes }),
     },

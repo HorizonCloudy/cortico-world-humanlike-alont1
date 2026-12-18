@@ -15,6 +15,11 @@ export interface Playbook {
   panel?: string
   tests?: string
   always?: string
+  /**
+   * 基础语感文件：包提供的内置表达风格。
+   * 壳决定是否注入、以及它与其它提示词如何合并；没有这个字段的包不提供基础语感。
+   */
+  style?: string
 }
 
 export interface ToolBinding {

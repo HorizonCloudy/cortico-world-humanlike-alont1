@@ -9,6 +9,9 @@
  * state / pending / grants / tools / confirm / deny / revoke / grant / export /
  * modules / setModule。modules 列出当前包声明过的模块开关，setModule 逐项停用或启用；
  * 开关按包保存，换包不沿用上一包的停用状态。
+ * 预设与面板偏好（由壳的 invoke 提供）：panel / previewPreset / applyPreset /
+ * undoPreset / setPanelValue / resetPanelValue。预设切换必须预览后带令牌确认，可撤销。
+ * 下拉选项、可恢复键与默认值都由 panel 下发，浏览器端不另抄一份。
  * 回执面板方法（由壳的 ReceiptStore 查询提供）：state / recent / get。
  * 主动联系面板方法（由壳的 invokeProactive 提供）：state / pending / history /
  * feedback / cancel。反馈只从这里进，模型文本改不了退避计数；
@@ -106,14 +109,27 @@ function mount(ctx) {
   const modulesList = ui.h('div');
   modulesSection.append(modulesList);
 
+  // #14：八预设与面板偏好。预设只改有效选择，切换前先预览，确认后可撤销。
+  const scenesSection = ui.section(
+    '场景与面板',
+    '预设只改变有效选择，不写回下面的模块开关；切回自定义即恢复。切换前先预览，确认后可撤销。',
+  );
+  const scenesBody = ui.h('div');
+  scenesSection.append(scenesBody);
+
   const grantSection = ui.section('授予 A 级授权', 'A 级只覆盖一个会话；TTL 按 A 级上限封顶。');
   const grantForm = ui.h('div');
   grantSection.append(grantForm);
 
-  sheet.body.append(pendingSection, grantsSection, modulesSection, grantSection);
+  sheet.body.append(pendingSection, grantsSection, scenesSection, modulesSection, grantSection);
 
   let tools = [];
   let formState = { toolId: '', sessionId: '', ttlMs: 60 * 60 * 1000 };
+  let panelState = null;
+  let presetPreview = null;
+  // 用户在下拉里选了但还没确认的预设：刷新面板时不能把它重置回当前值。
+  let wantedPreset = 'custom';
+  let wantedDirty = false;
 
   const { showError, showOk, call, act } = panelKit(ctx, status);
 
@@ -204,6 +220,21 @@ function mount(ctx) {
         ui.pill(item.enabled ? '启用' : '停用', item.enabled ? 'on' : 'off'),
         ui.h('span', null, item.key),
       );
+      // 非 custom 预设下，矩阵之外的模块不会被显式开启加回来：只显示状态，不给无效的「启用」按钮。
+      // 矩阵之内的模块即使被显式关闭，也仍可重新启用。
+      // 模块 id 由壳的 modules RPC 给出（moduleId），这里不再自己 split('.')。
+      const moduleId = item.moduleId;
+      const cappedByPreset =
+        panelState !== null &&
+        typeof panelState === 'object' &&
+        Array.isArray(panelState.matrix) &&
+        moduleId !== undefined &&
+        !panelState.matrix.includes(moduleId);
+      if (cappedByPreset) {
+        row.append(ui.pill('预设未选', 'off'));
+        modulesList.append(row);
+        continue;
+      }
       const toggle = ui.button(item.enabled ? '停用' : '启用', {
         variant: item.enabled ? 'danger' : 'primary',
         size: 'sm',
@@ -217,6 +248,172 @@ function mount(ctx) {
       row.append(toggle);
       modulesList.append(row);
     }
+  }
+
+  /**
+   * 场景与面板偏好：预设（预览 → 确认 → 撤销）、rpBoost、自定义提示词、
+   * 迁移旧档、精简工具面与成本预览。每项都能恢复默认。
+   */
+  function renderScenes() {
+    scenesBody.replaceChildren();
+    if (!panelState || typeof panelState !== 'object' || panelState.pack === null || panelState.settings === undefined) {
+      scenesBody.append(ui.placeholder('没有挂载包：预设与面板偏好在挂载默认包后可用。'));
+      return;
+    }
+    const settings = panelState.settings;
+    // 预设矩阵只属于默认包：壳在非默认包上隐藏它并拒绝相关 RPC，这里保持一致。
+    const presetEditable = panelState.presetEditable !== false;
+    if (presetEditable) {
+      const presetSelect = ui.select({
+        value: wantedPreset,
+        options: panelState.presets.map((item) => ({ value: item.name, label: item.title })),
+        onChange: (value) => {
+          wantedPreset = value;
+          wantedDirty = true;
+          // 选择变了，旧预览的差异与一次性令牌都作废。
+          presetPreview = null;
+          renderScenes();
+        },
+      });
+      const previewButton = ui.button('预览切换', {
+        size: 'sm',
+        onClick: () =>
+          act(previewButton, async () => {
+            presetPreview = await call('previewPreset', [wantedPreset]);
+            renderScenes();
+            showOk(`已生成「${wantedPreset}」的预览：确认后才保存。`);
+          }),
+      });
+      const presetRow = ui.rowbar();
+      presetRow.append(ui.field('预设', presetSelect), previewButton);
+      if (panelState.undoAvailable) {
+        const undo = ui.button('撤销上次切换', {
+          variant: 'danger',
+          size: 'sm',
+          onClick: () =>
+            act(undo, async () => {
+              await call('undoPreset');
+              wantedDirty = false;
+              showOk('已撤销上一次预设切换。');
+              await load();
+            }),
+        });
+        presetRow.append(undo);
+      }
+      scenesBody.append(presetRow);
+
+      if (presetPreview) {
+        const p = presetPreview;
+        const lines = [
+          `从「${p.from}」切到「${p.to}」`,
+          `新挂载：${p.enabled.length === 0 ? '无' : p.enabled.join('、')}`,
+          `不再挂载：${p.disabled.length === 0 ? '无' : p.disabled.join('、')}`,
+          `工具新增：${p.toolsAdded.length === 0 ? '无' : p.toolsAdded.join('、')}`,
+          `工具移除：${p.toolsRemoved.length === 0 ? '无' : p.toolsRemoved.join('、')}`,
+          ...(p.rpBoostEffect === undefined ? [] : [p.rpBoostEffect.text]),
+          ...p.retention,
+          ...p.network,
+          ...p.background,
+        ];
+        const confirm = ui.button('确认切换', {
+          variant: 'primary',
+          size: 'sm',
+          onClick: () =>
+            act(confirm, async () => {
+              await call('applyPreset', [p.preset, p.token]);
+              presetPreview = null;
+              wantedDirty = false;
+              showOk(`已切换到「${p.preset}」，可撤销。`);
+              await load();
+            }),
+        });
+        const cancel = ui.button('取消', {
+          size: 'sm',
+          onClick: () => {
+            presetPreview = null;
+            renderScenes();
+          },
+        });
+        const row = ui.rowbar();
+        row.append(ui.h('pre', null, lines.join('\n')), confirm, cancel);
+        scenesBody.append(row);
+      }
+    } else {
+      scenesBody.append(ui.placeholder('这个包没有预设矩阵：预设与撤销不可用；模块开关与下面的语感偏好仍可调。'));
+    }
+
+    const rpSelect = ui.select({
+      value: settings.rpBoost,
+      // 选项与标签由壳的 panel 下发：浏览器端不另抄一份枚举。
+      options: panelState.rpBoostOptions,
+      onChange: (value) => void saveSetting('rpBoost', value),
+    });
+    let promptDraft = settings.customPrompt;
+    const promptInput = ui.input({
+      value: promptDraft,
+      placeholder: '自定义提示词（最多 3000 字）',
+      onInput: (value) => {
+        promptDraft = value;
+      },
+    });
+    const savePrompt = ui.button('保存提示词', {
+      size: 'sm',
+      onClick: () => act(savePrompt, () => saveSetting('customPrompt', promptDraft)),
+    });
+    const rpRow = ui.rowbar();
+    rpRow.append(ui.field('内置语感', rpSelect), ui.field('自定义提示词', promptInput), savePrompt);
+    scenesBody.append(rpRow);
+    // 当前模式会不会真的用上自定义提示词：不问就切，用户会以为它被静默丢弃。
+    if (panelState.rpBoostEffect !== undefined) {
+      scenesBody.append(ui.placeholder(panelState.rpBoostEffect.text));
+    }
+
+    const boolRow = ui.rowbar();
+    for (const [key, label] of [
+      ['migrateLegacyData', '导入旧版数据（只记录选择）'],
+      ['compactTools', '精简工具面（旧配置兼容）'],
+      ['costPreview', '成本预览'],
+    ]) {
+      const button = ui.button(`${label}：${settings[key] ? '开' : '关'}`, {
+        size: 'sm',
+        onClick: () => act(button, () => saveSetting(key, !settings[key])),
+      });
+      boolRow.append(button);
+    }
+    const resetButton = ui.button('恢复面板默认', {
+      variant: 'danger',
+      size: 'sm',
+      onClick: () =>
+        act(resetButton, async () => {
+          // 可恢复项由壳的 panel 下发（preset 不在其中：它走预览/撤销）。
+          for (const key of panelState.resetKeys) {
+            await call('resetPanelValue', [key]);
+          }
+          showOk('已恢复面板默认（预设请用撤销或选回自定义）。');
+          await load();
+        }),
+    });
+    boolRow.append(resetButton);
+    scenesBody.append(boolRow);
+
+    const cost = panelState.cost;
+    if (settings.costPreview !== false) {
+      const turnEvent = cost?.channels?.turnEvent?.moduleTokens ?? 0;
+      const onDemand = cost?.channels?.toolReceipt?.moduleTokens ?? 0;
+      scenesBody.append(
+        ui.placeholder(
+          cost === null
+            ? '成本预览不可用。'
+            : `成本预览：${cost.moduleCount} 个模块、${cost.toolCount} 个工具，约 ${cost.totalTokens} tokens（前缀 ${cost.prefixTokens}，其中常驻 ${cost.residentTokens}；当轮附注 ${turnEvent}；按需正文 ${onDemand}；工具 ${cost.toolTokens}）。${cost.note}`,
+        ),
+      );
+    }
+  }
+
+  async function saveSetting(key, value) {
+    await call('setPanelValue', [{ key, value }]);
+    showOk(`${key} 已保存。`);
+    await load();
   }
 
   function renderGrantForm() {
@@ -288,21 +485,28 @@ function mount(ctx) {
 
   async function load() {
     try {
-      const [state, pending, grants, toolList, modules] = await Promise.all([
+      // panel 已带模块开关（modules），不再单独请求一遍。
+      const [state, pending, grants, toolList, panel] = await Promise.all([
         call('state'),
         call('pending'),
         call('grants'),
         call('tools'),
-        call('modules'),
+        call('panel'),
       ]);
       tools = toolList;
+      panelState = panel;
+      // 只在下拉没有未确认的选择时同步：用户刚选好还没确认，刷新不能把它改掉。
+      if (!wantedDirty && panel && typeof panel === 'object' && typeof panel.preset === 'string') {
+        wantedPreset = panel.preset;
+      }
       const pack = state.pack === null ? '未挂载' : `${state.pack.id}@${state.pack.version}`;
       const error = state.ledgerError ?? state.pendingError;
       if (error !== null) showError(error);
       else showOk(`包 ${pack} · 启用期 ${state.enablement ?? '未开始'} · ${state.clock}`);
       renderPending(pending);
       renderGrants(grants);
-      renderModules(modules);
+      renderScenes();
+      renderModules(panel && Array.isArray(panel.modules) ? panel.modules : []);
       renderGrantForm();
     } catch (error) {
       showError(error);

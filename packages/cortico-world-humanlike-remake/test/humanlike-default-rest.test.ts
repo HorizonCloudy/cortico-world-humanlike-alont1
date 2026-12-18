@@ -108,13 +108,14 @@ function makeFakeFetch(
 
 /* ── 包声明与运行时目录 ────────────────────────────────────────── */
 
-test('面板字段声明：real 默认 false，其余默认 true，且每项字段齐全', () => {
+test('面板字段声明：后加的五个模块默认 false，且每项字段齐全', () => {
   const fields = panelFields(join(DEFAULT_PACK_DIR, 'panel', 'fields.yaml'));
   for (const module of LATER_MODULES) {
     const field = fields.get(`${module}.enabled`);
     assert.ok(field !== undefined, `${module}.enabled 应在面板里`);
     assert.equal(field['type'], 'boolean', module);
-    assert.equal(field['default'], module === 'real' ? 'false' : 'true', `${module} 的默认值`);
+    // custom 初始只选中五项；这五个模块由预设或手动打开。
+    assert.equal(field['default'], 'false', `${module} 的默认值`);
     for (const key of ['label', 'description', 'storage', 'privacy', 'recover']) {
       assert.ok((field[key] ?? '') !== '', `${module}.enabled 必须写 ${key}`);
     }
@@ -149,7 +150,7 @@ test('面板默认值生效：real 没写过设置就不挂载，显式打开才
   const modules = (await invokePanel(h, 'modules')) as Array<{ key: string; enabled: boolean }>;
   assert.equal(modules.find((item) => item.key === 'real.enabled')?.enabled, false, 'real 默认关');
   for (const module of ['voice', 'feeling', 'clock', 'learn'] as const) {
-    assert.equal(modules.find((item) => item.key === `${module}.enabled`)?.enabled, true, module);
+    assert.equal(modules.find((item) => item.key === `${module}.enabled`)?.enabled, false, module);
   }
 
   const note = await askPrivate(h, '在吗');
@@ -237,7 +238,11 @@ test('real 群聊不挂载：显式打开也不把本机信息带进多人场合
 
 test('learn 联网：未授权 0 请求；授权后只请求 1 次；私人原话不外发', async (t) => {
   const fake = makeFakeFetch();
-  const h = await harness(t, { readTools: LATER_READ_TOOLS, fetch: fake.port });
+  const h = await harness(t, {
+    readTools: LATER_READ_TOOLS,
+    fetch: fake.port,
+    modules: { 'learn.enabled': true },
+  });
   await askPrivate(h, '在吗');
 
   const query = await exec(h, 'learn', 'learn_query', { query: '破防' }, { operationId: 'op-learn-query' });
@@ -287,7 +292,11 @@ test('learn 联网：请求失败只试一次，不重试', async (t) => {
   const fake = makeFakeFetch(async () => {
     throw new Error('网络断了');
   });
-  const h = await harness(t, { readTools: LATER_READ_TOOLS, fetch: fake.port });
+  const h = await harness(t, {
+    readTools: LATER_READ_TOOLS,
+    fetch: fake.port,
+    modules: { 'learn.enabled': true },
+  });
   await askPrivate(h, '在吗');
   const { after } = await authorizeAndExec(
     h,
@@ -304,7 +313,7 @@ test('learn 联网：请求失败只试一次，不重试', async (t) => {
 /* ── voice：采集默认关、只报新增、跨会话共用 ─────────────────── */
 
 test('voice：采集默认关（B 级单独确认），回执只报真正新增的句数', async (t) => {
-  const h = await harness(t, { readTools: LATER_READ_TOOLS });
+  const h = await harness(t, { readTools: LATER_READ_TOOLS, modules: { 'voice.enabled': true } });
   await askPrivate(h, '在吗');
 
   const collect = await exec(h, 'voice', 'voice_collect', { text: '这是一句样本' }, { operationId: 'op-voice-collect' });
@@ -330,6 +339,7 @@ test('voice/learn 状态是跨会话长期资料：一个会话写，另一个�
   const h = await harness(t, {
     readTools: [...LATER_READ_TOOLS],
     scopes: [SESSION_A, GROUP_SESSION],
+    modules: { 'voice.enabled': true, 'learn.enabled': true },
   });
   await askPrivate(h, '在吗');
   await authorizeAndExec(h, 'voice', 'voice_collect', { text: '这是跨会话的样本' }, { operationId: 'op-cross-voice' });
@@ -355,7 +365,11 @@ test('voice/learn 状态是跨会话长期资料：一个会话写，另一个�
 test('feeling：八轴正例与参数反例；闲置唤醒要真的闲置才登记', async (t) => {
   const t0 = new Date('2026-12-18T00:00:00Z');
   const clock = new ManualClock(t0);
-  const h = await harness(t, { readTools: LATER_READ_TOOLS, clock });
+  const h = await harness(t, {
+    readTools: LATER_READ_TOOLS,
+    clock,
+    modules: { 'feeling.enabled': true },
+  });
   await askPrivate(h, '在吗', {}, t0);
 
   const { after: felt } = await authorizeAndExec(
@@ -457,7 +471,7 @@ test('feeling：情绪按半衰期自己淡下去，回执只给档位不给数�
 
 test('clock：时间相关的直接请求注入；技术请求与纯时间陈述不注入', async (t) => {
   const clock = new ManualClock(new Date('2026-12-18T03:04:05Z'));
-  const h = await harness(t, { readTools: LATER_READ_TOOLS, clock });
+  const h = await harness(t, { readTools: LATER_READ_TOOLS, clock, modules: { 'clock.enabled': true } });
 
   const timeNote = await askPrivate(h, '现在几点了？');
   assertInjected(timeNote, 'clock');
@@ -482,7 +496,7 @@ test('clock：时间相关的直接请求注入；技术请求与纯时间陈述
 /* ── 仲裁与面板停用 ──────────────────────────────────────────── */
 
 test('feeling 与 pulse 同时启用：两段都注入，feeling 在前；仲裁只在 always.md 一处', async (t) => {
-  const h = await harness(t, { readTools: LATER_READ_TOOLS });
+  const h = await harness(t, { readTools: LATER_READ_TOOLS, modules: { 'feeling.enabled': true } });
   const note = await askPrivate(h, '在吗');
   assertInjected(note, 'feeling');
   assertInjected(note, 'pulse');
@@ -505,7 +519,10 @@ test('feeling 与 pulse 同时启用：两段都注入，feeling 在前；仲裁
 test('面板逐项停用：停一个只少一个；real 停用后连待确认都不登记', async (t) => {
   for (const module of ['voice', 'feeling', 'clock', 'learn'] as const) {
     await t.test(module, async (t) => {
-      const h = await harness(t, { readTools: LATER_READ_TOOLS });
+      const h = await harness(t, {
+        readTools: LATER_READ_TOOLS,
+        modules: { 'voice.enabled': true, 'feeling.enabled': true, 'clock.enabled': true, 'learn.enabled': true },
+      });
       await askPrivate(h, '现在几点了？');
       await invokePanel(h, 'setModule', [{ key: `${module}.enabled`, enabled: false }]);
 
@@ -531,7 +548,11 @@ test('面板逐项停用：停一个只少一个；real 停用后连待确认都
 });
 
 test('反例：群聊与认不出发言人时，always 的模块按各自声明留下或裁掉', async (t) => {
-  const h = await harness(t, { readTools: LATER_READ_TOOLS, scopes: [SESSION_A, GROUP_SESSION] });
+  const h = await harness(t, {
+    readTools: LATER_READ_TOOLS,
+    scopes: [SESSION_A, GROUP_SESSION],
+    modules: { 'voice.enabled': true, 'feeling.enabled': true, 'learn.enabled': true },
+  });
 
   const group = await askGroup(h, '大家好');
   assertInjected(group, 'voice');

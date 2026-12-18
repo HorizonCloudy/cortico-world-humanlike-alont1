@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- 八预设与面板（#14）：`src/presets.ts` 是矩阵与策略的运行时唯一实现，声明式副本见 `packs/humanlike-default/panel/fields.yaml`。light_chat 无子模块；roleplay 为 voice、feeling；daily 为 affinity、life、together、pulse、feeling；autonomous 再加 mind、clock；custom 初始五项；companion、strong_model 同 custom 初始（strong_model 关闭内置语感）；group 为 affinity、learn、life、pulse。
+- 预设只改变有效选择，不写回独立开关：`modules` 段的显式值一个都不改，切回 custom 原样生效；显式关闭永远优先（矩阵选中的模块被明确关过也不挂载），显式开启不能加回矩阵之外的模块。旧档的 preset 值与布尔 `rpBoost`（true → use；有自定义提示词时 → append，不静默丢弃；false → off）原样映射，未知预设按 custom、未知 rpBoost 按 off。
+- 面板非开关值存进壳设置文件的 `panel` 段（按包分层，ADR 0003）：preset、rpBoost（use/append/replace/off）、customPrompt（≤3000 字）、migrateLegacyData（只记录选择）、compactTools（旧配置兼容）、costPreview（成本预览开关）。首次启用且无旧配置时：custom、rpBoost=use、compactTools=true、migrateLegacyData=false、customPrompt 为空。
+- 切换预设必须「预览 → 确认」：预览列出模块与工具的增减、数据留存、网络与后台行为变化并发出一次性令牌；确认后只保存预设；撤销回到上一次预设。成本预览按有效选择统计模块/工具与近似 token。
+- 新预设的隐私策略：light_chat/roleplay/daily/autonomous 不提供联网查词、本机观察与口风采集；light_chat/roleplay/daily 还不提供主动联系与闲置唤醒。被策略拦下的工具不进 list、不进授权面板、不登记待确认；已登记的主动联系意图在安静预设下不再发送。
+- 默认包面板默认值改为 custom 初始五项：voice、feeling、clock、learn 与 real 默认关闭，由预设或手动打开；面板新增 preset、rpBoost、customPrompt、migrateLegacyData、compactTools 字段。
+- 共享 schema 的包根新增可选 `style` 引用（基础语感文件）；壳按 rpBoost 模式决定用不用它、以及自定义提示词怎么并进去。默认包 `style/base.md` 是基础语感，`always.md` 只留常驻硬规则。
+
 - 默认包 humanlike-default（#13）：voice、feeling、clock、learn、real 五个模块绑定预审实现并写明提示词；每模块正例与反例都有测试。
 - 模块开关按面板默认值：壳按「设置文件显式值 → 包面板 `default` → 启用」判定，`real.enabled` 的 `default: false` 真正生效（此前只写在 fields.yaml 里）。
 - `time_related` 进共享触发词表：当轮归一化识别时间词，clock 改为 `when: [direct_request, time_related]`，技术请求与纯陈述不再注入时间。

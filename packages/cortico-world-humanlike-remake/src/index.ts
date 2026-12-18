@@ -81,7 +81,28 @@ export type { AuthLevel } from './authorization/levels.ts';
 export { sameScope, sessionScope } from './authorization/scope.ts';
 export type { AuthorizationScope } from './authorization/scope.ts';
 export { AuthorizationLedger, authorizationKey, moduleSwitchKey } from './ledger.ts';
-export type { AuthorizationGrant, ShellSettingsFile } from './ledger.ts';
+export type { AuthorizationGrant, SettingsSnapshot, ShellSettingsFile } from './ledger.ts';
+export {
+  CUSTOM_INITIAL_MODULES,
+  DEFAULT_PACK_ID,
+  MODULE_IDS,
+  PRESET_MODULES,
+  PRESET_NAMES,
+  PRESET_POLICIES,
+  normalizePreset,
+  presetPolicy,
+  selectModules,
+  toolBlockedByPreset,
+} from './presets.ts';
+export type { ModuleId, ModuleSelection, PresetName, PresetPolicy } from './presets.ts';
+export {
+  PANEL_SETTINGS_DEFAULTS,
+  normalizeRpBoost,
+  panelSettingsOf,
+} from './panel-settings.ts';
+export type { PackPanelSettings, PanelSettingKey, RpBoostMode } from './panel-settings.ts';
+export { renderRpBoost, rpBoostEffect, rpBoostUsesCustomPrompt } from './style.ts';
+export type { RpBoostEffect } from './style.ts';
 export type { PendingRequest } from './pending.ts';
 export {
   RECEIPTS_PANEL,

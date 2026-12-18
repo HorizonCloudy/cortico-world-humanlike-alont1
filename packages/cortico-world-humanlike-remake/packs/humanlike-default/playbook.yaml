@@ -16,3 +16,4 @@ modules:
 panel: panel/fields.yaml
 tests: tests/cases.yaml
 always: always.md
+style: style/base.md

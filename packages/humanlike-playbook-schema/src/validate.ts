@@ -473,6 +473,18 @@ function validateModules(
   return modules
 }
 
+/** 包根的可选文件引用：字段缺省时返回 undefined，写了就必须是存在的包内路径。 */
+function resolveOptionalRef(
+  raw: unknown,
+  files: Map<string, string>,
+  ctx: Ctx,
+  owner: string,
+  field: string,
+): string | undefined {
+  if (raw === undefined) return undefined;
+  return resolveRef(raw, files, ctx, owner, field, ERROR_CODES.ROOT_FIELD);
+}
+
 function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefined {
   if (!files.has(ROOT_FILE)) {
     ctx.add(ERROR_CODES.ROOT_MISSING, `包根必须有 ${ROOT_FILE}`, ROOT_FILE)
@@ -540,10 +552,10 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     if (testsPath !== undefined) validateTestCases(files, testsPath, ctx)
   }
 
-  let alwaysPath: string | undefined
-  if (root.always !== undefined) {
-    alwaysPath = resolveRef(root.always, files, ctx, ROOT_FILE, 'always', ERROR_CODES.ROOT_FIELD)
-  }
+  const alwaysPath = resolveOptionalRef(root.always, files, ctx, ROOT_FILE, 'always')
+
+  // 基础语感：与 always 同样是可选的包内文件引用；只在壳按面板偏好取用时读取。
+  const stylePath = resolveOptionalRef(root.style, files, ctx, ROOT_FILE, 'style')
 
   const playbook: Playbook = {
     id: typeof root.id === 'string' ? root.id : '',
@@ -554,6 +566,7 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     ...(panelPath === undefined ? {} : { panel: panelPath }),
     ...(testsPath === undefined ? {} : { tests: testsPath }),
     ...(alwaysPath === undefined ? {} : { always: alwaysPath }),
+    ...(stylePath === undefined ? {} : { style: stylePath }),
   }
   return { playbook, modulePaths, panelKeys }
 }

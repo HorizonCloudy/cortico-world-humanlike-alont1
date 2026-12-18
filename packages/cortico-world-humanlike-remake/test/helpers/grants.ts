@@ -52,14 +52,23 @@ export function seedGrant(seed: GrantSeed = {}, now: Date = new Date()): Authori
 export interface SettingsSeed {
   readonly grants?: readonly GrantSeed[];
   readonly modules?: Readonly<Record<string, boolean>>;
+  /** 包 id → 面板非开关值（预设、rpBoost 等）。 */
+  readonly panel?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
 }
 
 /** 设置文件的产品形状；测试与夹具都从 ShellSettingsFile 派生。 */
 export function settingsBody(seed: SettingsSeed = {}, now: Date = new Date()): ShellSettingsFile {
+  const panel =
+    seed.panel === undefined
+      ? undefined
+      : Object.fromEntries(
+          Object.entries(seed.panel).map(([packId, values]) => [packId, { ...values }]),
+        );
   return {
     version: 1,
     authorizedTools: (seed.grants ?? []).map((grant) => seedGrant(grant, now)),
     ...(seed.modules === undefined ? {} : { modules: seed.modules }),
+    ...(panel === undefined ? {} : { panel }),
   };
 }
 

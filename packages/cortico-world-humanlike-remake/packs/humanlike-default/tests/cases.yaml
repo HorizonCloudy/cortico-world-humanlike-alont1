@@ -1,11 +1,15 @@
 # humanlike-default 的声明式测试用例（由 #25 的测试运行器解释，本包不自带解释器）。
 # 形状：id 必填；input/settings/grants 是前置；expect 是必须出现的行为；forbid 是禁止出现的行为。
 # settings.modules 的键是包内面板键（如 life.enabled）；壳存储时会加上包 id（moduleSwitchKey）。
+# settings.preset 是八预设之一（只改有效选择，不写回 modules）；settings.panel 是其余面板值
+# （rpBoost、customPrompt、migrateLegacyData、compactTools）。
+# expect/forbid 里除 mounted/injected/injectedText/receiptContains/stateFiles 外，
+# preset、effective、preview、undo 由 #25 的测试运行器解释。
 # 全部使用合成数据：不涉及真实用户、不联网、不读本机。
 
 - id: custom-initial-five
-  # 壳没有预设（preset）概念：初始状态就是五个模块全部启用（面板默认 true），
-  # 不再写壳里不存在的 preset: custom。
+  # custom 初始五项；壳没有写过设置时按面板默认判定。
+  settings: {preset: custom}
   grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now]
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
   expect: {mounted: [together, affinity, mind, pulse, life], injected: [turn_event]}
@@ -233,3 +237,103 @@
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
   expect: {mounted: [voice, feeling]}
   forbid: {mounted: [learn], injectedText: ['学到的词：']}
+
+# ── #14：八预设与面板 ──────────────────────────────────────────────
+# 预设只改变有效选择：settings.modules 是独立开关，不会被预设写回；
+# 显式关闭永远优先（矩阵选中的模块被明确关过也不挂载）。
+
+- id: preset-light-chat-no-modules
+  settings: {preset: light_chat}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now, voice_summary, feeling_now, clock_now, learn_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [], effective: []}
+  forbid: {injectedText: ['交情：', '作息：', '一起经历过的事：', '惦记的事：', '精力、心境与重要日子：', '口风：', '此刻的情绪：', '时间感：', '学到的词：']}
+
+- id: preset-roleplay-voice-feeling
+  settings: {preset: roleplay}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now, voice_summary, feeling_now, clock_now, learn_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [voice, feeling], effective: [voice, feeling]}
+  forbid: {mounted: [affinity, life, together, mind, pulse, clock, learn, real]}
+
+- id: preset-daily-five-with-feeling-no-mind
+  settings: {preset: daily}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now, voice_summary, feeling_now, clock_now, learn_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [together, affinity, pulse, life, feeling], effective: [affinity, life, together, pulse, feeling]}
+  forbid: {mounted: [mind, clock, voice, learn, real], injectedText: ['惦记的事：', '时间感：']}
+
+- id: preset-autonomous-adds-mind-and-clock
+  settings: {preset: autonomous}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now, voice_summary, feeling_now, clock_now, learn_recall]
+  input: {text: '现在几点了？', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [together, affinity, clock, mind, pulse, life, feeling], effective: [affinity, life, clock, together, mind, pulse, feeling]}
+
+- id: preset-legacy-companion-same-as-custom-initial
+  settings: {preset: companion}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now, voice_summary, feeling_now, clock_now, learn_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [together, affinity, mind, pulse, life], effective: [affinity, life, together, mind, pulse]}
+
+- id: preset-legacy-strong-model-closes-builtin-style
+  settings: {preset: strong_model}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [together, affinity, mind, pulse, life]}
+  forbid: {prefixContains: ['先看是谁在对谁说话']}
+
+- id: preset-legacy-group-four
+  settings: {preset: group}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now, voice_summary, feeling_now, clock_now, learn_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [affinity, life, pulse, learn], effective: [affinity, learn, life, pulse]}
+  forbid: {mounted: [together, mind, voice, feeling, clock, real]}
+
+- id: explicit-off-survives-preset
+  settings: {preset: autonomous, modules: {mind.enabled: false}}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now, feeling_now, clock_now]
+  input: {text: '现在几点了？', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {effective: [affinity, life, clock, together, pulse, feeling]}
+  forbid: {mounted: [mind], injectedText: ['惦记的事：']}
+
+- id: switch-back-to-custom-restores-switches
+  # 旧档保留原选择和明确关闭项：custom 下 voice 开、mind 关，切预设再切回来仍是这两个值。
+  settings: {preset: custom, modules: {voice.enabled: true, mind.enabled: false}}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now, voice_summary]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [together, affinity, pulse, life, voice], effective: [affinity, life, together, pulse, voice]}
+  forbid: {mounted: [mind]}
+
+- id: first-enable-defaults
+  settings: {}
+  expect:
+    preset: custom
+    panel: {rpBoost: use, customPrompt: '', migrateLegacyData: false, compactTools: true, costPreview: true}
+
+- id: preset-preview-then-confirm-then-undo
+  settings: {preset: custom}
+  expect:
+    preview: {from: custom, to: daily, enabled: [feeling], disabled: [mind]}
+    undo: custom
+  # 预览不写设置；没有预览令牌不保存；确认后保存；撤销回到 custom。
+
+- id: new-preset-blocks-voice-collect
+  settings: {preset: roleplay}
+  grants: [voice_summary]
+  input: {tool: voice_collect, args: {text: '这句不该被收'}}
+  expect: {receiptContains: ['不自动采集口风']}
+  forbid: {stateFiles: ['voice/voice.json']}
+
+- id: quiet-preset-blocks-proactive-and-wake
+  settings: {preset: daily}
+  grants: [life_now, feeling_now]
+  input: {tool: life_contact, args: {content: '在吗', reason: '想你了'}}
+  expect: {receiptContains: ['不主动联系']}
+  forbid: {pendingTools: [life_contact, feeling_wake], stateFiles: ['proactive.json']}
+
+- id: modern-presets-block-web-and-local
+  # 四个新预设都不联网查词、不观察本机：learn/real 不在矩阵里，工具面也不出现。
+  settings: {preset: autonomous}
+  grants: [learn_recall, real_env]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  forbid: {mounted: [learn, real], availableTools: [learn_query, real_env, real_desk]}

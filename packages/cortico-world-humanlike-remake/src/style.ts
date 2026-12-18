@@ -1,0 +1,138 @@
+/**
+ * 语感合成与静态前缀的固定部分：rpBoost 四档、自定义提示词并法，
+ * 以及 style / always / static_prefix 模块正文的唯一拼接处。
+ *
+ * 前缀是缓存友好的固定内容（ADR 0004）：同一启用期内逐字节稳定。
+ * 面板值（rpBoost、customPrompt）运行期可改；改一次就视为一次新的启用状态，
+ * 显式失效前缀缓存（见 README）。
+ */
+import { promptTextOf } from './channels.ts';
+import type { LoadedPack } from './loader.ts';
+import type { PackPanelSettings, RpBoostMode } from './panel-settings.ts';
+import type { PresetName } from './presets.ts';
+
+/**
+ * 合成 rpBoost 段。基础语感由包提供（playbook.style 指向的文件）；这里只决定
+ * 用不用它、以及自定义提示词怎么并进去：
+ * - use：只用内置（自定义提示词即使非空也不使用，面板会明示）；
+ * - append：内置 + 自定义；
+ * - replace：有自定义就只用自定义，否则内置；
+ * - off：不用内置，只留自定义（没有就是空）。
+ * strong_model 强制关闭内置语感（与旧版 resolveRpBoost 一致），自定义仍按模式处理。
+ */
+export function renderRpBoost(
+  mode: RpBoostMode,
+  preset: PresetName,
+  builtinStyle: string,
+  customPrompt: string,
+): string {
+  const style = builtinStyle.trim();
+  const custom = customPrompt.trim();
+  const builtin = mode !== 'off' && preset !== 'strong_model' && style !== '';
+  const parts: string[] = [];
+  if (mode === 'use') {
+    if (builtin) parts.push(style);
+  } else if (mode === 'append') {
+    if (builtin) parts.push(style);
+    if (custom !== '') parts.push(`## 自定义补充提示词\n\n${custom}`);
+  } else if (mode === 'replace') {
+    if (custom !== '') parts.push(`## 自定义提示词（已替代内置语感）\n\n${custom}`);
+    else if (builtin) parts.push(style);
+  } else if (custom !== '') {
+    parts.push(`## 自定义提示词（内置语感已关闭）\n\n${custom}`);
+  }
+  return parts.join('\n\n');
+}
+
+/** 当前模式会不会真的用上自定义提示词（空提示词不算）。 */
+export function rpBoostUsesCustomPrompt(mode: RpBoostMode, customPrompt: string): boolean {
+  return mode !== 'use' && customPrompt.trim() !== '';
+}
+
+/** 面板/预览共用的一句说明：当前模式对自定义提示词做了什么。 */
+export interface RpBoostEffect {
+  readonly mode: RpBoostMode;
+  readonly usesCustomPrompt: boolean;
+  readonly text: string;
+}
+
+export function rpBoostEffect(
+  mode: RpBoostMode,
+  preset: PresetName,
+  customPrompt: string,
+): RpBoostEffect {
+  const custom = customPrompt.trim() !== '';
+  const usesCustomPrompt = rpBoostUsesCustomPrompt(mode, customPrompt);
+  let text: string;
+  switch (mode) {
+    case 'use':
+      text = custom
+        ? '当前模式只注入内置语感：自定义提示词已保存，但不会使用。'
+        : '当前模式只注入内置语感。';
+      break;
+    case 'append':
+      text = custom ? '当前模式会追加自定义提示词。' : '当前模式会追加自定义提示词，但还没有填写。';
+      break;
+    case 'replace':
+      text = custom
+        ? '当前模式会用自定义提示词替代内置语感。'
+        : '当前模式想替代内置语感，但没有自定义提示词：仍用内置语感。';
+      break;
+    case 'off':
+      text = custom
+        ? '当前模式关闭内置语感，只注入自定义提示词。'
+        : '当前模式关闭内置语感，也没有自定义提示词：不注入语感。';
+      break;
+  }
+  if (preset === 'strong_model' && mode !== 'off') text += ' strong_model 预设强制关闭内置语感。';
+  return { mode, usesCustomPrompt, text };
+}
+
+/** 静态前缀的三段固定内容；text 是三段的唯一拼接结果。 */
+export interface StaticPrefixParts {
+  /** rpBoost 合成出的语感段。 */
+  readonly style: string;
+  /** always.md 的常驻硬规则。 */
+  readonly always: string;
+  /** 声明 static_prefix 通道且已挂载/已选中的模块正文。 */
+  readonly modules: readonly { readonly id: string; readonly text: string }[];
+  readonly text: string;
+}
+
+/**
+ * 组装静态前缀的固定部分。renderStaticPrefix（真实挂载）与成本预览（按有效选择）
+ * 共用它，两处不再各写一遍拼接；模块正文按 inject 通道筛选，不把所有正文都算进来。
+ */
+export function staticPrefixParts(
+  pack: LoadedPack,
+  settings: PackPanelSettings,
+  moduleIds: ReadonlySet<string>,
+): StaticPrefixParts {
+  const style = renderRpBoost(
+    settings.rpBoost,
+    settings.preset,
+    pack.playbook.style === undefined ? '' : (pack.files.get(pack.playbook.style) ?? ''),
+    settings.customPrompt,
+  ).trim();
+  const always =
+    pack.playbook.always === undefined ? '' : (pack.files.get(pack.playbook.always) ?? '').trim();
+  const modules: Array<{ id: string; text: string }> = [];
+  for (const module of pack.modules) {
+    if (!moduleIds.has(module.id) || !module.inject.includes('static_prefix')) continue;
+    const text = promptTextOf(pack.files, module.prompt);
+    if (text !== undefined) modules.push({ id: module.id, text });
+  }
+  const text = [style, always, ...modules.map((module) => module.text)]
+    .filter((part) => part !== '')
+    .join('\n\n');
+  return { style, always, modules, text };
+}
+
+/** staticPrefixParts 的文本部分；调用方只需要注入内容时用它。 */
+export function staticPrefixText(
+  pack: LoadedPack,
+  settings: PackPanelSettings,
+  moduleIds: ReadonlySet<string>,
+): string {
+  return staticPrefixParts(pack, settings, moduleIds).text;
+}

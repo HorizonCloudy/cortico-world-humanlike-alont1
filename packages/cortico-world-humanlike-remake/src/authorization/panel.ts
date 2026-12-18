@@ -24,10 +24,10 @@ export interface PanelEnvironment {
   /** 当前包模块声明过的面板键（enabledBy），模块开关面板只列这些。 */
   readonly moduleKeys: () => readonly string[];
   /**
-   * 当前包面板字段声明的默认值（键 → default）。
-   * 设置文件里没写过该键时用它判定开关；例如 real.enabled 默认 false。
+   * 模块开关的最终有效值（含预设矩阵、显式关闭与包面板默认值）。
+   * 必填：面板显示的值必须与壳实际挂载判定同源，不能退回另一套简化规则。
    */
-  readonly moduleDefaults: () => ReadonlyMap<string, unknown>;
+  readonly moduleEnabled: (key: string) => boolean;
   /** 写权不在本世界时抛错。 */
   readonly assertWritable: () => void;
 }

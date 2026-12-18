@@ -63,12 +63,23 @@ export function authorizationKey(parts: GrantKeyParts): string {
  * 设置文件的产品形状。测试与夹具从这里派生，不另抄一份字段名。
  * version 是文件格式版本；modules 缺失按启用。
  * modules 的键是 `moduleSwitchKey(包 id, 面板键)`：按包分层，切包不沿用上一包的停用状态。
+ * panel 放非布尔的包面板值（预设、rpBoost、customPrompt 等），同样按包分层；
+ * 旧档里没有这一段时按空处理，读取不重写文件。
  */
 export interface ShellSettingsFile {
   version: 1;
   authorizedTools: AuthorizationGrant[];
   /** 面板键（含包 id）→ 是否启用。 */
   modules?: Record<string, boolean>;
+  /** 包 id → 面板键 → 原值（只收 JSON 对象里的标量/数组/对象）。 */
+  panel?: Record<string, Record<string, unknown>>;
+}
+
+/** 设置文件里由本壳管理的三段快照（导出、备份与断言用）。 */
+export interface SettingsSnapshot {
+  readonly grants: readonly AuthorizationGrant[];
+  readonly modules: Readonly<Record<string, boolean>>;
+  readonly panel: Readonly<Record<string, Record<string, unknown>>>;
 }
 
 /**
@@ -98,6 +109,7 @@ export class AuthorizationLedger {
   private readonly enablementId: () => string | undefined;
   private entries = new Map<string, AuthorizationGrant>();
   private modules: Record<string, boolean> = {};
+  private panel: Record<string, Record<string, unknown>> = {};
   private lastError: string | undefined;
 
   constructor(settingsPath: string, guard: LedgerWriteGuard, options: LedgerOptions = {}) {
@@ -122,6 +134,7 @@ export class AuthorizationLedger {
     if (!read.ok) {
       this.entries = new Map();
       this.modules = {};
+      this.panel = {};
       if (!read.missing) this.lastError = `授权台账不可读：${read.reason}`;
       return;
     }
@@ -131,6 +144,7 @@ export class AuthorizationLedger {
     if (!Array.isArray(list)) {
       this.entries = new Map();
       this.modules = {};
+      this.panel = {};
       this.lastError = '授权台账不是合法设置文件：authorizedTools 必须是数组';
       return;
     }
@@ -152,6 +166,16 @@ export class AuthorizationLedger {
       }
     }
     this.modules = modules;
+
+    // 面板非开关值：只收「包 id → 对象」；坏条目丢弃，不让一段坏数据拖垮授权。
+    const panel: Record<string, Record<string, unknown>> = {};
+    const rawPanel = isRecord(parsed) ? parsed['panel'] : undefined;
+    if (isRecord(rawPanel)) {
+      for (const [packId, values] of Object.entries(rawPanel)) {
+        if (isRecord(values)) panel[packId] = { ...values };
+      }
+    }
+    this.panel = panel;
   }
 
   /**
@@ -244,6 +268,57 @@ export class AuthorizationLedger {
     return { ...this.modules };
   }
 
+  /** 三段快照一次取齐：授权、模块开关与包面板值。 */
+  snapshot(): SettingsSnapshot {
+    return {
+      grants: this.list(),
+      modules: this.modulesSnapshot(),
+      panel: this.panelSnapshot(),
+    };
+  }
+
+  /**
+   * 模块开关与包面板值的唯一写入口：先 refresh、核可读，再由 mutator 给出
+   * 新值与返回值；核写权、复读原文件、保留别的段、落盘成功后才更新内存。
+   * mutator 不返回新段时不落盘（例如要删的键本来就不存在）。
+   */
+  private writeSettings<T>(
+    now: Date,
+    mutate: (current: {
+      readonly modules: Record<string, boolean>;
+      readonly panel: Record<string, Record<string, unknown>>;
+    }) => {
+      readonly result: T;
+      readonly modules?: Record<string, boolean>;
+      readonly panel?: Record<string, Record<string, unknown>>;
+    },
+  ): T {
+    this.refresh(now);
+    this.assertReadable();
+    const change = mutate({ modules: this.modules, panel: this.panel });
+    if (change.modules === undefined && change.panel === undefined) return change.result;
+
+    this.assertWritable();
+    const raw = readJsonFile(this.path);
+    if (!raw.ok || !isRecord(raw.value)) {
+      throw new Error(`授权台账不可读：${raw.ok ? '设置文件不是对象' : raw.reason}`);
+    }
+    const body: Record<string, unknown> = { ...raw.value };
+    // 空段一律删键：文件里不留 `"modules": {}` 这样的空壳。
+    for (const [key, value] of [
+      ['modules', change.modules],
+      ['panel', change.panel],
+    ] as const) {
+      if (value === undefined) continue;
+      if (Object.keys(value).length === 0) delete body[key];
+      else body[key] = value;
+    }
+    writeJsonFile(this.path, body);
+    if (change.modules !== undefined) this.modules = change.modules;
+    if (change.panel !== undefined) this.panel = change.panel;
+    return change.result;
+  }
+
   /**
    * 面板逐项停用/启用：只改 modules 段，授权记录原样保留（重新启用不需要再授权）。
    *
@@ -256,28 +331,65 @@ export class AuthorizationLedger {
    * 核可读、核写权；落盘成功后才更新内存。
    */
   setModule(packId: string, panelKey: string, enabled: boolean, now: Date = this.clock.wallNow()): boolean {
-    this.refresh(now);
-    this.assertReadable();
     const key = moduleSwitchKey(packId, panelKey);
-    const next = { ...this.modules };
-    next[key] = enabled;
-
-    this.assertWritable();
-    const raw = readJsonFile(this.path);
-    if (!raw.ok || !isRecord(raw.value)) {
-      throw new Error(`授权台账不可读：${raw.ok ? '设置文件不是对象' : raw.reason}`);
-    }
-    const body: Record<string, unknown> = { ...raw.value };
-    if (Object.keys(next).length === 0) delete body['modules'];
-    else body['modules'] = next;
-    writeJsonFile(this.path, body);
-    this.modules = next;
-    return enabled;
+    return this.writeSettings(now, ({ modules }) => ({
+      result: enabled,
+      modules: { ...modules, [key]: enabled },
+    }));
   }
 
   /** 当前台账里的全部记录（含已过期的）；判定请用 isAuthorized / hasLiveGrant。 */
   list(): AuthorizationGrant[] {
     return [...this.entries.values()];
+  }
+
+  /* ── 包面板的非开关值（ADR 0003：面板默认存壳自己的设置） ─────── */
+
+  /** 某个包的面板值快照（缺省空对象）；不隐式重读文件。 */
+  panelValues(packId: string): Record<string, unknown> {
+    return { ...(this.panel[packId] ?? {}) };
+  }
+
+  /** 全部面板值快照（导出/备份用）：包 id → 面板键 → 值。 */
+  private panelSnapshot(): Record<string, Record<string, unknown>> {
+    return Object.fromEntries(
+      Object.entries(this.panel).map(([packId, values]) => [packId, { ...values }]),
+    );
+  }
+
+  /**
+   * 写入一组面板值：与 setModule 同一个写入口（refresh、核可读、核写权、
+   * 只替换这个包的这几个键，别的段与解析不了的旧记录逐字段照抄）。
+   */
+  setPanelValues(
+    packId: string,
+    values: Readonly<Record<string, unknown>>,
+    now: Date = this.clock.wallNow(),
+  ): Record<string, unknown> {
+    const keys = Object.keys(values);
+    if (keys.length === 0) {
+      this.refresh(now);
+      this.assertReadable();
+      return this.panelValues(packId);
+    }
+    return this.writeSettings(now, ({ panel }) => {
+      const merged = { ...(panel[packId] ?? {}), ...values };
+      return { result: { ...merged }, panel: { ...panel, [packId]: merged } };
+    });
+  }
+
+  /** 删掉一个面板键（恢复默认）；没有可删的时不落盘。 */
+  clearPanelValue(packId: string, key: string, now: Date = this.clock.wallNow()): boolean {
+    return this.writeSettings(now, ({ panel }) => {
+      const current = panel[packId];
+      if (current === undefined || !Object.hasOwn(current, key)) return { result: false };
+      const merged = { ...current };
+      delete merged[key];
+      const next = { ...panel };
+      if (Object.keys(merged).length === 0) delete next[packId];
+      else next[packId] = merged;
+      return { result: true, panel: next };
+    });
   }
 
   get(key: string): AuthorizationGrant | undefined {
@@ -415,6 +527,7 @@ export class AuthorizationLedger {
       version: 1,
       authorizedTools: [...next.values()],
       ...(Object.keys(modules).length === 0 ? {} : { modules }),
+      ...(Object.keys(this.panel).length === 0 ? {} : { panel: this.panel }),
     };
     writeJsonFile(this.path, body);
     this.entries = next;

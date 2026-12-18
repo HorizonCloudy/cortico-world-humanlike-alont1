@@ -49,6 +49,7 @@ import {
 } from './panel.ts';
 import { isRecord, messageOf } from '../util.ts';
 import { oneStringArg } from '../args.ts';
+import { moduleIdOf } from '../presets.ts';
 
 /* ── 目标与决定 ─────────────────────────────────────────────────── */
 
@@ -130,7 +131,8 @@ const PANEL_METHODS: Readonly<Record<string, PanelMethod>> = {
   // 存储键含包 id：切包不沿用上一包的停用状态。
   modules: {
     write: false,
-    run: (service, env) => service.moduleStates(env.pack(), env.moduleKeys(), env.moduleDefaults()),
+    run: (service, env) =>
+      service.moduleStates(env.pack(), env.moduleKeys(), env.moduleEnabled),
   },
   setModule: {
     write: true,
@@ -472,21 +474,23 @@ export class AuthorizationService {
 
   /**
    * 面板的模块开关：只列当前包声明过的键。
-   * 优先级：设置文件里的显式值 → 包面板声明的 default → 启用。
-   * 台账读不了时直接报错，不把「读不到停用记录」显示成全部启用。
+   * 有效值一律由调用方的 enabledOf 给出（含预设矩阵、显式关闭与包默认值），
+   * 面板与实际挂载不各判一套。台账读不了时直接报错，不把「读不到停用记录」显示成全部启用。
    */
   moduleStates(
     pack: PackIdentity | undefined,
     keys: readonly string[],
-    defaults: ReadonlyMap<string, unknown> = new Map(),
-  ): Array<{ key: string; enabled: boolean }> {
+    enabledOf: (key: string) => boolean,
+  ): Array<{ key: string; enabled: boolean; moduleId: string | undefined }> {
     if (pack === undefined) return [];
     this.ledger.refresh();
     const error = this.ledger.error();
     if (error !== undefined) throw new Error(error);
     return [...new Set(keys)].map((key) => ({
       key,
-      enabled: this.ledger.moduleSetting(pack.id, key) ?? defaults.get(key) !== false,
+      enabled: enabledOf(key),
+      // 浏览器端不再自己 split('.')：模块 id 的解析只有 moduleIdOf 一处。
+      moduleId: moduleIdOf(key),
     }));
   }
 
@@ -508,15 +512,16 @@ export class AuthorizationService {
     return { key, enabled };
   }
 
-  /** 导出/备份：设置文件（授权与模块开关）与待确认队列各一份，原样读出。 */
+  /** 导出/备份：设置文件（授权、模块开关与包面板值）与待确认队列各一份，原样读出。 */
   exportState(now: Date = this.clock.wallNow()): AuthorizationExport {
     this.ledger.refresh(now);
     this.pending.error();
-    const modules = this.ledger.modulesSnapshot();
+    const snapshot = this.ledger.snapshot();
     const settings: ShellSettingsFile = {
       version: 1,
-      authorizedTools: this.ledger.list(),
-      ...(Object.keys(modules).length === 0 ? {} : { modules }),
+      authorizedTools: [...snapshot.grants],
+      ...(Object.keys(snapshot.modules).length === 0 ? {} : { modules: { ...snapshot.modules } }),
+      ...(Object.keys(snapshot.panel).length === 0 ? {} : { panel: { ...snapshot.panel } }),
     };
     const pending: PendingFile = { version: 1, pending: this.pending.all() };
     return { version: 1, exportedAt: now.toISOString(), settings, pending };

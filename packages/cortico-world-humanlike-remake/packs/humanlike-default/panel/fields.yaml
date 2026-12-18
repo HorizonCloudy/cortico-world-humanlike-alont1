@@ -1,14 +1,101 @@
 # 默认包 humanlike-default 的面板字段（声明式）。
-# 值由壳保存在自己的设置里（settings.json 的 modules 段，见 ADR 0003），不进宿主配置。
-# 每项都写：类型、默认、说明、存储、隐私影响、恢复办法。
-# 前五个 <模块>.enabled 就是默认选中的五项（v6 的 custom 初始集），默认全为 true；
-# 后五个是 #13 的模块开关：voice、feeling、clock、learn 默认开，real 默认关。
-# 壳按「设置文件里的显式值 → 这里的 default → 启用」判定开关：real.enabled 的
-# default: false 在没写过设置时真正生效，不只是写在文档里。
-# 逐项停用后该模块不挂载、不注入，但它的档案与授权记录都保留，重新启用即可恢复。
+# 值由壳保存在自己的设置里（settings.json：开关在 modules 段、非开关值在 panel 段，见 ADR 0003），
+# 不进宿主配置。每项都写：类型、默认、说明、存储、隐私影响、恢复办法。
 #
-# 这里只列真正生效的键：壳只读 enabled 键（以及它的 default）。条数上限、是否带精力等参数
-# 没有读取方，写了 default/type 也不会生效，所以不列（等壳接上读取方再加）。
+# 预设矩阵（v6 §6.1）：壳的 presets.ts 是运行时唯一实现，声明式副本见本文件。
+#   custom 初始   affinity、life、together、mind、pulse（下面五个 default: true）
+#   light_chat    无子模块
+#   roleplay      voice、feeling
+#   daily         affinity、life、together、pulse、feeling
+#   autonomous    daily 五项 + mind、clock
+#   companion / strong_model  同 custom 初始（strong_model 关闭内置语感）
+#   group         affinity、learn、life、pulse
+# 预设只改变「有效选择」：不写回下面的独立开关，切回 custom 时原开关原样生效；
+# 显式关闭永远优先（预设选中的模块被明确关过也不挂载）。
+#
+# 壳按「显式值 → 预设矩阵（非 custom）/ 这里的 default（custom）→ 启用」判定。
+# real.enabled 的 default: false 在没写过设置时真正生效，不只是写在文档里。
+# 逐项停用后该模块不挂载、不注入，但它的档案与授权记录都保留，重新启用即可恢复。
+
+preset:
+  type: enum
+  values: [light_chat, roleplay, daily, autonomous, custom, companion, group, strong_model]
+  default: custom
+  label: 场景预设
+  description: >-
+    一次选好一组模块。custom 用下面的独立开关；light_chat 不带子模块；roleplay 只带口风与情绪；
+    daily 是五项日常加情绪；autonomous 再多惦记与时间感；companion、strong_model 与 custom 初始五项相同
+    （strong_model 另外关闭内置语感）；group 是交情、学词、作息、心力。
+    切换前先预览，确认后只保存预设，不改独立开关；可撤销。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只决定本包模块的有效选择；不联网、不读本机、不采集任何聊天。
+  recover: 选回 custom 即恢复你自己的开关；或点「撤销」回到上一次预设。
+  dependsOn: []
+
+rpBoost:
+  type: enum
+  values: [use, append, replace, off]
+  default: use
+  label: 内置语感
+  description: >-
+    使用：只用包提供的基础语感（自定义提示词已保存但不会使用）；追加：基础语感后接自定义提示词；
+    替代：有自定义提示词时只用它，没有时仍用基础语感；
+    关闭：不用基础语感，只留自定义提示词（没有就什么都不加）。strong_model 预设强制关闭基础语感。
+    旧档的布尔值 true 在有自定义提示词时按「追加」导入，false 按「关闭」；未知值按「关闭」。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只影响注入的提示词文本；不联网、不读本机。
+  recover: 选回「使用内置语感」即可。
+  dependsOn: [customPrompt]
+
+customPrompt:
+  type: string
+  default: ''
+  label: 自定义提示词
+  description: >-
+    最多 3000 字。按 rpBoost 的模式与内置语感合并：追加时接在后面，替代时换掉它，关闭时只留这一段。
+    留空等于没有。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 会进入模型上下文；不要写密钥、他人隐私或不愿被模型看到的内容。不联网。
+  recover: 清空并保存，或点「恢复默认」。
+  dependsOn: [rpBoost]
+
+migrateLegacyData:
+  type: boolean
+  default: false
+  label: 导入旧版人味数据
+  description: >-
+    只记录选择，不自动执行：旧配置与旧档的一次性导入要先预览、确认、可回滚（另有流程）。
+    默认关闭，不读旧目录。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 打开前不会读写旧世界的配置或数据；导入流程只读旧目录，不写旧命名空间。
+  recover: 关掉即可；已经导入的数据在壳自己的命名空间里，卸载也不删。
+  dependsOn: []
+
+compactTools:
+  type: boolean
+  default: true
+  label: 精简工具面（旧配置兼容）
+  description: >-
+    只作旧配置兼容：不增加壳的顶层工具，壳始终只暴露 humanlike_list 与 humanlike_exec。
+    新安装保持默认开启即可。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 不改变能力与授权；不联网、不读本机。
+  recover: 保持默认 true。
+  dependsOn: []
+
+costPreview:
+  type: boolean
+  default: true
+  label: 成本预览
+  description: >-
+    在面板里显示当前选择占用的模块数、工具数与近似 token（UTF-8 字节 / 2.2 的本地估算）。
+    只影响显示，不影响挂载、授权或发送。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只按已挂载包的提示词与工具声明做本地估算；不联网、不上报、不写别的数据。
+  recover: 保持默认开启即可。
+  dependsOn: []
+
+# ── 独立模块开关（custom 的初始五项默认开；其余默认关，由预设或手动打开） ──
 
 affinity.enabled:
   type: boolean
@@ -57,36 +144,36 @@ pulse.enabled:
 
 voice.enabled:
   type: boolean
-  default: true
+  default: false
   label: 口风
-  description: 只参考样本的节奏，不照抄原句。采集是另一项能力：voice_collect 需要 B 级单独授权，默认关闭；没有授权时不收集任何聊天。
+  description: 只参考样本的节奏，不照抄原句。采集是另一项能力：voice_collect 需要 B 级单独授权，默认关闭；没有授权时不收集任何聊天。roleplay 预设会选中它。
   storage: 壳的 settings.json（modules 段，键含包 id）
   privacy: 只读写壳自己的状态目录（state/humanlike-default/voice）；样本只来自显式传入的文本，不扫事件库、不联网、不外发。样本按包共用，不按会话分区（跨会话的长期资料）。
   recover: 在面板里重新打开即可；样本保留。想停采集只需不授予 voice_collect。
 
 feeling.enabled:
   type: boolean
-  default: true
+  default: false
   label: 情绪
-  description: 八轴情绪，只调节自身表达，不替他人判断感受。闲置唤醒是另一项能力：feeling_wake 需要 B 级单独授权，默认关闭。
+  description: 八轴情绪，只调节自身表达，不替他人判断感受。闲置唤醒是另一项能力：feeling_wake 需要 B 级单独授权，默认关闭。roleplay 与 daily 预设会选中它。
   storage: 壳的 settings.json（modules 段，键含包 id）
   privacy: 只读写壳自己的状态目录（state/humanlike-default/feeling）；不观察本机、不联网，不记录别人的情绪结论。
   recover: 在面板里重新打开即可；八轴状态保留。
 
 clock.enabled:
   type: boolean
-  default: true
+  default: false
   label: 时间感
-  description: 复用宿主时间，只在与时间、时段、日期相关的问题里补充；不另建时间源。关闭后不挂载该模块。
+  description: 复用宿主时间，只在与时间、时段、日期相关的问题里补充；不另建时间源。关闭后不挂载该模块。autonomous 预设会选中它。
   storage: 壳的 settings.json（modules 段，键含包 id）
   privacy: 不读写任何状态；只用宿主已经提供的时间与时区，不读本机时钟、不联网。
   recover: 在面板里重新打开即可。
 
 learn.enabled:
   type: boolean
-  default: true
+  default: false
   label: 学到的词
-  description: 本地学习笔记。联网查询是另一项能力：learn_query 需要 B 级单独授权，默认关闭；没有授权时只查本地笔记。
+  description: 本地学习笔记。联网查询是另一项能力：learn_query 需要 B 级单独授权，默认关闭；没有授权时只查本地笔记。group 预设会选中它。
   storage: 壳的 settings.json（modules 段，键含包 id）
   privacy: 只读写壳自己的状态目录（state/humanlike-default/learn）；查询词会先与当前会话原话比对，无法核对时不外发。笔记按包共用，不按会话分区（跨会话的长期资料）。
   recover: 在面板里重新打开即可；笔记保留。

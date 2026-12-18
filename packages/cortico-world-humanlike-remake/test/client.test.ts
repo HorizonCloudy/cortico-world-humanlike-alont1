@@ -67,7 +67,8 @@ test('面板 mount 第一件事就是读面板状态：调用落在 authorizatio
 
   await client.panels[AUTHORIZATION_PANEL]?.mount(ctx);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls.sort(), ['grants', 'modules', 'pending', 'state', 'tools']);
+  // panel 已带模块开关，客户端不再单独请求 modules。
+  assert.deepEqual(calls.sort(), ['grants', 'panel', 'pending', 'state', 'tools']);
 });
 
 interface StubNode {
@@ -150,4 +151,139 @@ test('回执面板：挂载列出最近回执；get 的结果正文与错误可�
   await queryButton?.onClick?.();
   assert.ok(calls.includes('get'), '查询按 operationId 调 get');
   assert.equal(details.length, 2, '结果正文与错误各一个可展开块');
+});
+
+interface TaggedNode {
+  tag: string;
+  children: TaggedNode[];
+  textContent: string;
+  classList: { add(): void; remove(): void };
+  append(...items: TaggedNode[]): void;
+  replaceChildren(...items: TaggedNode[]): void;
+}
+
+const taggedNode = (tag = 'div'): TaggedNode => ({
+  tag,
+  children: [],
+  textContent: '',
+  classList: { add: () => {}, remove: () => {} },
+  append(this: TaggedNode, ...items: TaggedNode[]) {
+    this.children.push(...items);
+  },
+  replaceChildren(this: TaggedNode, ...items: TaggedNode[]) {
+    this.children = items;
+  },
+});
+
+const containsTag = (node: TaggedNode, tag: string): boolean =>
+  node.tag === tag || node.children.some((child) => containsTag(child, tag));
+
+const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+test('场景面板：未确认的预设选择不被刷新重置；选择变化让预览失效', async () => {
+  const sections = new Map<string, TaggedNode>();
+  const buttons = new Map<string, { onClick?: () => unknown }>();
+  const selects: Array<{
+    options: { value: string; options: Array<{ value: string }>; onChange?: (value: string) => void };
+  }> = [];
+  const ui = {
+    h: (tag: string) => taggedNode(tag),
+    sheet: () => ({ el: taggedNode(), body: taggedNode(), note: taggedNode(), desc: null }),
+    section: (title: string) => {
+      const node = taggedNode('section');
+      sections.set(title, node);
+      return node;
+    },
+    rowbar: () => taggedNode('row'),
+    button: (label: string, options?: { onClick?: () => unknown }) => {
+      buttons.set(label, options ?? {});
+      return taggedNode('button');
+    },
+    msgline: () => taggedNode(),
+    pill: () => taggedNode(),
+    placeholder: () => taggedNode(),
+    input: () => taggedNode(),
+    select: (options: { value: string; options: Array<{ value: string }>; onChange?: (value: string) => void }) => {
+      selects.push({ options });
+      return taggedNode('select');
+    },
+    field: (_label: string, control: unknown) => control as TaggedNode,
+    disable: () => ({ dispose: () => {} }),
+  };
+  const panelReply: Record<string, unknown> = {
+    pack: { id: 'p', version: '1.0.0' },
+    preset: 'custom',
+    presets: [
+      { name: 'custom', title: '自定义' },
+      { name: 'daily', title: '日常陪伴' },
+      { name: 'roleplay', title: '角色扮演' },
+    ],
+    presetEditable: true,
+    matrix: null,
+    settings: {
+      preset: 'custom',
+      rpBoost: 'use',
+      customPrompt: '',
+      migrateLegacyData: false,
+      compactTools: true,
+      costPreview: true,
+    },
+    rpBoostOptions: [{ value: 'use', label: '使用内置语感' }],
+    resetKeys: ['rpBoost'],
+    panelDefaults: { rpBoost: 'use' },
+    rpBoostEffect: { mode: 'use', usesCustomPrompt: false, text: '只用内置语感。' },
+    modules: [],
+    effective: [],
+    cost: null,
+    undoAvailable: false,
+  };
+  const ctx = {
+    ui,
+    root: taggedNode(),
+    invoke: async (method: string) => {
+      if (method === 'panel') return panelReply;
+      if (method === 'state') {
+        return { pack: { id: 'p', version: '1.0.0' }, enablement: 'e', clock: 'c', ledgerError: null, pendingError: null };
+      }
+      if (method === 'previewPreset') {
+        return {
+          from: 'custom',
+          to: 'daily',
+          enabled: [],
+          disabled: [],
+          toolsAdded: [],
+          toolsRemoved: [],
+          retention: [],
+          network: [],
+          background: [],
+          preset: 'daily',
+          token: 'tok',
+          rpBoostEffect: { mode: 'use', usesCustomPrompt: false, text: '只用内置语感。' },
+        };
+      }
+      return [];
+    },
+  };
+
+  await client.panels['authorization']?.mount(ctx);
+  await flush();
+
+  const presetSelect = (): (typeof selects)[number] | undefined =>
+    selects.filter((item) => item.options.options.some((option) => option.value === 'daily')).at(-1);
+
+  // 用户选了 daily 但还没确认。
+  presetSelect()?.options.onChange?.('daily');
+  // 刷新拉到仍是 custom 的当前值：不能把未确认的选择重置掉。
+  await buttons.get('刷新')?.onClick?.();
+  await flush();
+  assert.equal(presetSelect()?.options.value, 'daily', '未确认的选择保留');
+
+  // 预览在选择变化时失效。
+  await buttons.get('预览切换')?.onClick?.();
+  await flush();
+  const scenes = sections.get('场景与面板');
+  assert.ok(scenes, '场景段已挂载');
+  assert.ok(containsTag(scenes!, 'pre'), '预览行已渲染');
+  presetSelect()?.options.onChange?.('roleplay');
+  assert.ok(!containsTag(scenes!, 'pre'), '改变选择后旧预览不再显示');
 });

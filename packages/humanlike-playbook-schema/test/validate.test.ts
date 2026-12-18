@@ -179,6 +179,29 @@ test('always 路径必须校验并返回归一化结果', () => {
   assert.ok(codes(run(escaped)).includes(ERROR_CODES.PATH_ESCAPE))
 })
 
+test('style 路径必须校验并返回归一化结果', () => {
+  const withStyle = edit(
+    base(),
+    'playbook.yaml',
+    'tests: tests/cases.yaml',
+    'tests: tests/cases.yaml\nstyle: prompts/style.md',
+  )
+  const missing = run(withStyle)
+  assert.deepEqual(codes(missing), [ERROR_CODES.REF_MISSING])
+
+  const ok = run([...withStyle, { path: 'prompts/style.md', text: '基础语感。\n' }])
+  assert.equal(ok.ok, true, ok.ok ? '' : JSON.stringify(ok.issues))
+  if (ok.ok) assert.equal(ok.playbook.style, 'prompts/style.md')
+
+  const escaped = edit(withStyle, 'playbook.yaml', 'style: prompts/style.md', 'style: ../outside.md')
+  assert.ok(codes(run(escaped)).includes(ERROR_CODES.PATH_ESCAPE))
+
+  // 没有 style 的包：字段保持缺省。
+  const without = run(base())
+  assert.equal(without.ok, true)
+  if (without.ok) assert.equal(without.playbook.style, undefined)
+})
+
 test('返回的 panel 与 tests 是归一化路径', () => {
   const result = run([
     ...edit(base(), 'playbook.yaml', 'panel: panel/fields.yaml', 'panel: ./panel/fields.yaml'),

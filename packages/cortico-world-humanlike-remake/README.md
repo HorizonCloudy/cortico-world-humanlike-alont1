@@ -7,7 +7,7 @@
 - 数据命名空间：`<dataDir>/humanlike-remake/`
   - `packs/<包 id>/`：用户导入的 Playbook 包（只读，不进程序目录）
   - `overrides.json`：**内置包替换台账**（`formatVersion` + 每条记录：包 id、用户包版本 `packVersion`、内容指纹、批准时间、批准时的内置包版本与指纹）；只有显式批准、指纹一致且内置包未变时，用户包才盖过同 id 内置包
-  - `settings.json`：**授权台账**（`authorizedTools`：A/B/C 授权记录）与**模块开关**（`modules`：含包 id 的存储键 → 是否启用，见 `moduleSwitchKey`）。壳读它判定，面板确认/撤销/授予时写它；只改 `modules` 时授权记录原样保留。
+  - `settings.json`：**授权台账**（`authorizedTools`：A/B/C 授权记录）、**模块开关**（`modules`：含包 id 的存储键 → 是否启用，见 `moduleSwitchKey`）与**包面板值**（`panel`：包 id → 面板键 → 原值，预设/rpBoost/customPrompt 等，见 ADR 0003）。壳读它判定，面板确认/撤销/授予或改面板时写它；只改其中一段时其它段原样保留。
   - `pending.json`：**待确认队列**（A/B/C 请求、状态、决定时间、确认后对应的授权键）。面板确认/拒绝时写它；执行 C 级后作废对应请求。
   - `receipts.json`：**回执账本 v2**：每条含会话 + operationId、去重键、工具身份（包 id/版本、模块、工具）、状态（`running` / `succeeded` / `failed` / `unknown`）、创建与更新时间、摘要和结果正文。
   - `proactive.json`：**主动联系台账**：待发意图（含登记时的包身份、启用期与授权级别/会话）、已提醒或婉拒的事件键、发送历史、最后一次发送/婉拒时刻、连续婉拒次数与当日额度。读失败或任一条坏记录（含解析不出的时间/日期）都让整个调度 fail-closed（不登记、不发送），不当成空台账。
@@ -40,10 +40,12 @@
 
 - 待确认列表：确认 / 拒绝；
 - 已授权列表：撤销；
+- 模块开关：逐项停用 / 启用（有效值含预设矩阵）；
+- 场景与面板：八预设（先预览再确认，可撤销）、rpBoost、自定义提示词、导入旧档、精简工具面、成本预览与逐项恢复默认；
 - A 级授予：工具、会话 id、期限；
 - 导出备份（设置与待确认队列的 JSON）。
 
-面板 RPC 方法：`state`、`pending`、`grants`、`tools`、`confirm`、`deny`、`revoke`、`grant`、`export`、`modules`、`setModule`。写方法都过写权闸；只读时 confirm/deny/revoke/grant/setModule 被拒且不落盘。恢复（import）推迟到 #27「交付记录与回滚文档」。
+面板 RPC 方法：`state`、`pending`、`grants`、`tools`、`confirm`、`deny`、`revoke`、`grant`、`export`、`modules`、`setModule`，以及 #14 的预设与偏好方法 `panel`、`previewPreset`、`applyPreset`、`undoPreset`、`setPanelValue`、`resetPanelValue`（成本预览随 `panel` 返回，不单设 RPC）。写方法都过写权闸；只读时 confirm/deny/revoke/grant/setModule/applyPreset/undoPreset/setPanelValue/resetPanelValue 被拒且不落盘。恢复（import）推迟到 #27「交付记录与回滚文档」。
 
 另有 `receipts` 回执面板（只读，不过写权闸）：`state`（路径、条数、读取错误）、`recent([limit])`（最近若干条，含状态/时间/摘要）、`get(operationId[, sessionId])`（带完整结果正文与错误）。状态标签与壳的 `RECEIPT_STATUS_POLICY` 同一文案；浏览器端产物不能 import 壳代码，改动时两边一起改。
 
@@ -150,7 +152,7 @@
 
 ## 默认包 humanlike-default（#12、#13）
 
-随壳分发在 `<packageDir>/packs/humanlike-default/`，首次启用且没有别的配置时是默认挂载的包。初始选中的五项（v6 的 custom 初始集）：affinity、life、together、mind、pulse；#13 又加了 voice、feeling、clock、learn（默认开）与 real（默认关）。
+随壳分发在 `<packageDir>/packs/humanlike-default/`，首次启用且没有别的配置时是默认挂载的包。custom 初始选中五项（v6 的 custom 初始集）：affinity、life、together、mind、pulse；voice、feeling、clock、learn、real 默认关闭，由预设或手动打开（见下一节）。
 
 - **数据布局**：模块状态在 `<dataDir>/humanlike-remake/state/<包 id>/<模块 id>/<名>.json`（命名空间由 `moduleNamespace(packId, moduleId)` 构造，两段都复用共享的 `PACK_ID_PATTERN`）。按包 id 分层：包升级沿用同一份档案，卸载包不删档；实现只拿到自己模块的命名空间。
 - **身份与作用域**：affinity 的 person/group 只接受当前会话里实际发言人的稳定 id 与当前群键（`ctx.speakerIds` / `ctx.senderKeys`），引用文本、昵称、别处的人一律拒绝；读也只读当前会话能确定的对象，A 级授权不变成跨会话读取。同名者靠 id 区分，不合并。
@@ -162,7 +164,32 @@
 - **本机观察（real）**：默认关闭且每次调用都要 C 级确认。`real_env` 只读系统、架构、内核三项；`real_desk` 在当前壳入口没有窗口/进程能力时明确说读不到，不假装看见，也不写状态。
 - **状态是跨会话长期资料**：voice 样本与 learn 笔记按包共用一档（不按会话分区），提示词与面板都写明这一点；affinity/together 等按会话或发言人分键，不混为一谈。
 
-未做：声明式测试运行器（`tests/cases.yaml` 由 #25 解释，本包不自带解释器）；除 `enabled`（及其 `default`）以外的面板参数（条数上限、是否带精力等）没有读取方，所以没有列进 `panel/fields.yaml`，等壳接上读取方再加。
+未做：声明式测试运行器（`tests/cases.yaml` 由 #25 解释，本包不自带解释器）；各模块的细参数（条数上限、是否带精力等）仍没有读取方，所以没有列进 `panel/fields.yaml`，等壳接上读取方再加；旧配置与旧档的一次性导入（#15）只留了 `migrateLegacyData` 面板值，还没有执行流程。
+
+## 八预设与面板（#14）
+
+预设是默认包的面板值，不是宿主配置（ADR 0003）。`src/presets.ts` 是矩阵与策略的运行时唯一实现，声明式副本见 `panel/fields.yaml`；字段与默认值只在 `panel/fields.yaml` 声明。
+
+| 预设 | 选中模块 |
+|---|---|
+| light_chat | 无子模块（基础语感与 always 仍在） |
+| roleplay | voice、feeling |
+| daily | affinity、life、together、pulse、feeling |
+| autonomous | daily 五项 + mind、clock |
+| custom | 独立开关：初始为 affinity、life、together、mind、pulse |
+| companion / strong_model | 同 custom 初始；strong_model 关闭内置语感 |
+| group | affinity、learn、life、pulse |
+
+- **只改有效选择，不写回开关**：`modules` 段里的显式值一个都不改；切回 custom 时用户原来的开关原样生效。
+- **显式关闭永远优先**：预设矩阵选中的模块，只要被明确关过就不挂载；显式开启也不能把矩阵之外的模块加回来（light_chat 因此保持零子模块）。
+- **旧预设映射**：旧档的 custom/companion/group/strong_model 原名保留；旧布尔 `rpBoost` 映射成 `use`（true）或 `off`（false）；未知预设按 custom，显式模块开关（含 false）原样保留。
+- **首次明确启用且无旧配置**：preset=custom、rpBoost=use、compactTools=true、migrateLegacyData=false、customPrompt 为空。
+- **切换前预览**：`previewPreset` 列出模块与工具的增减、数据留存（不删任何档案）、网络与后台行为变化，并发出 5 分钟内有效的一次性令牌；`applyPreset` 带令牌才保存，只写 preset；`undoPreset` 回到上一次预设（撤销在本次启用期内有效，重启后不可用）。
+- **面板字段**：preset、各模块 `enabled`、rpBoost（use/append/replace/off）、customPrompt（≤3000 字）、migrateLegacyData（只记录选择，导入流程另行）、compactTools（旧配置兼容，不增加顶层工具）、costPreview（成本预览开关；预览本身按有效选择估算模块/工具/前缀 token）。每项在 `panel/fields.yaml` 写明类型、默认、范围/枚举、说明、依赖、保存位置、隐私影响与恢复办法；`resetPanelValue` 逐项恢复默认。
+- **新预设的隐私策略**：light_chat/roleplay/daily/autonomous 不提供联网查词（network.search）、本机观察（local.*）与口风采集（state.write.voice）；light_chat/roleplay/daily 还不提供主动联系与闲置唤醒（proactive.contact）。被拦下的工具不出现在 `list` 与授权面板，也不登记待确认；安静预设下已登记的主动联系意图不再发送。旧预设与 custom 不额外收紧。
+- **rpBoost 与基础语感**：包根 `style` 指向 `style/base.md`。use 只用内置语感；append 内置 + 自定义；replace 有自定义时只用自定义；off 不用内置、只留自定义。strong_model 强制关闭内置语感。用户完全替代内置语感时，always.md 的提醒仍保留（它只放硬规则）。旧布尔 `rpBoost=true` 在有自定义提示词时映射成 append（不静默丢弃它），没有时才是 use；未知值一律 off。面板与切换预览会显示当前模式会不会真的用上自定义提示词。
+- **面板值变更即新的启用状态**：rpBoost、customPrompt 等面板值进入静态前缀，运行期可改；每次保存都显式失效前缀缓存并重算（`refreshPrefix`），不把旧前缀留给下一轮。这是 ADR 0004「同一启用期内逐字节稳定」的已知例外：稳定的是两次面板变更之间，不是整个启用期。
+- **非默认包**：预设矩阵只属于 `humanlike-default`。别的包上预设选择与撤销在 UI 隐藏、对应 RPC 直接拒绝；rpBoost、customPrompt 与模块开关仍可调，面板的模块、有效选择与成本按该包自己的模块表计算，不套用默认包的 `MODULE_IDS`。
 
 ## 开发
 

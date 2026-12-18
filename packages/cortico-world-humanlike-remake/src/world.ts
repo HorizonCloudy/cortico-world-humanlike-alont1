@@ -34,13 +34,41 @@ import type {
   WorldLamp,
   WorldWebUiDecl,
 } from 'cortico/core/types.ts';
-import { SKIP_REASON_TEXT, panelDefaults } from 'humanlike-playbook-schema';
+import { SKIP_REASON_TEXT, BYTES_PER_TOKEN, panelDefaults, utf8Length } from 'humanlike-playbook-schema';
 import type { ModuleManifest, ToolBinding, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
 import { checkArgs } from './args.ts';
-import { channelTexts, promptTextOf } from './channels.ts';
+import { promptTextOf } from './channels.ts';
 import { HUMANLIKE_REMAKE_CONFIG_GROUP, type HumanlikeRemakeSection } from './config.ts';
 import { DATA_NAMESPACE, ENV_PROMPT_KEY, WORLD_ID, toolIdProblem, toolRef as makeToolRef, type PackIdentity, type ToolRef } from './identity.ts';
 import { AuthorizationLedger } from './ledger.ts';
+import {
+  DEFAULT_PACK_ID,
+  PRESET_NAMES,
+  PRESET_MODULES,
+  PRESET_TITLES,
+  isPresetName,
+  moduleEnabledKey,
+  moduleIdOf,
+  presetPolicy,
+  selectModules,
+  toolBlockedByPreset,
+  type ModuleSelection,
+  type PresetName,
+} from './presets.ts';
+import {
+  PANEL_SETTINGS_DEFAULTS,
+  PANEL_SETTING_KEYS,
+  RP_BOOST_MODES,
+  RP_BOOST_TITLES,
+  STRICT_PANEL_SETTINGS,
+  clonePanelSettings,
+  isPanelSettingKey,
+  normalizePanelSetting,
+  panelSettingsOf,
+  type PackPanelSettings,
+} from './panel-settings.ts';
+import { rpBoostEffect, staticPrefixParts, staticPrefixText } from './style.ts';
+import { previewPreset, type PresetPreview } from './preset-preview.ts';
 import { AuthorizationService, type AuthorizationTarget } from './authorization/service.ts';
 import { LEVEL_POLICY, levelPurpose, requiredLevelOf, type AuthLevel } from './authorization/levels.ts';
 import { AUTHORIZATION_PANEL, type PanelTool } from './authorization/panel.ts';
@@ -180,6 +208,19 @@ type Availability =
     }
   | { readonly ok: false; readonly needsAuthorization?: false; readonly reason: string };
 
+/** 预设预览令牌的有效期：确认前可改主意，过期必须重新预览。 */
+const PREVIEW_TTL_MS = 5 * 60_000;
+
+/** 由壳自己处理的面板方法（授权面板里的预设与偏好段）。 */
+const PRESET_PANEL_METHODS: ReadonlySet<string> = new Set([
+  'panel',
+  'previewPreset',
+  'applyPreset',
+  'undoPreset',
+  'setPanelValue',
+  'resetPanelValue',
+]);
+
 /* ── World ──────────────────────────────────────────────────────── */
 
 export class HumanlikeRemakeWorld implements World {
@@ -223,6 +264,24 @@ export class HumanlikeRemakeWorld implements World {
   private readonly proactive: ProactiveScheduler;
   /** 只读期间前缀不更新；恢复可写后在下一次取值时补刷新。 */
   private prefixSuspended = false;
+  /**
+   * 上一次预设切换前的值：面板「撤销」只回退这一层。
+   * 内存里保留到下一次切换或进程结束；不写设置文件，撤销后与切换前逐字段相同。
+   */
+  private presetUndo:
+    | { readonly packId: string; readonly preset: PresetName; readonly at: string }
+    | undefined;
+  /** 最近一次预览发出的一次性令牌：applyPreset 必须带上同一个包版本与预设的令牌。 */
+  private presetPreview:
+    | {
+        readonly packId: string;
+        readonly packVersion: string;
+        readonly preset: PresetName;
+        readonly token: string;
+        readonly expiresAt: number;
+      }
+    | undefined;
+  private panelSeq = 0;
 
   constructor(opts: HumanlikeRemakeOptions) {
     this.opts = opts;
@@ -332,6 +391,15 @@ export class HumanlikeRemakeWorld implements World {
     if (enablement === undefined || intent.authorization.enablementId !== enablement) {
       return { ok: false, reason: '授权所属启用期已结束（宿主重启或 stop）', disposition: 'drop' };
     }
+    // 预设也管后台行为：安静场景下即使有旧意图和旧授权，也不再发送。
+    const preset = this.packState.ok ? this.presetOf(this.packState.pack) : 'custom';
+    if (!presetPolicy(preset).proactive) {
+      return {
+        ok: false,
+        reason: `预设「${PRESET_TITLES[preset]}」不主动联系、也不做闲置唤醒`,
+        disposition: 'drop',
+      };
+    }
     this.ledger.refresh();
     const error = this.ledger.error();
     if (error !== undefined) return { ok: false, reason: error, disposition: 'block' };
@@ -432,15 +500,23 @@ export class HumanlikeRemakeWorld implements World {
     if (pack === undefined) return { triggers };
 
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const preset = this.presetOf(pack);
     const disabledModules = new Set<string>();
     const unauthorizedModules = new Set<string>();
     for (const module of pack.modules) {
       // 开关按包分层：同名面板键在别的包里被停用，不影响本包。
-      if (module.enabledBy !== undefined && !this.moduleEnabled(pack, module.enabledBy, defaults)) {
+      if (module.enabledBy !== undefined && !this.moduleEnabled(pack, module.enabledBy, defaults, preset)) {
         disabledModules.add(module.id);
+        continue;
       }
-      if (module.tools.length === 0) continue;
-      if (!module.tools.some((tool) => this.toolUsable(pack, module, tool, sessionId))) {
+      // 预设策略拦下的工具不算可用能力：全部被拦时整个模块按停用处理，
+      // 不登记待确认请求（它不是「没授权」，而是这个预设不提供）。
+      const allowed = module.tools.filter((tool) => toolBlockedByPreset(preset, tool) === undefined);
+      if (module.tools.length > 0 && allowed.length === 0) {
+        disabledModules.add(module.id);
+        continue;
+      }
+      if (allowed.length > 0 && !allowed.some((tool) => this.toolUsable(pack, module, tool, sessionId))) {
         unauthorizedModules.add(module.id);
       }
     }
@@ -513,14 +589,10 @@ export class HumanlikeRemakeWorld implements World {
 
   private renderStaticPrefix(pack: LoadedPack): string {
     const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
-    const parts: string[] = [];
-    if (pack.playbook.always !== undefined) {
-      const always = pack.files.get(pack.playbook.always);
-      if (always !== undefined && always.trim() !== '') parts.push(always.trim());
-    }
-    const moduleText = channelTexts(pack.modules, pack.files, plan, 'static_prefix');
-    if (moduleText !== undefined) parts.push(moduleText);
-    return parts.join('\n\n');
+    const mounted = new Set(plan.mounted.map((module) => module.id));
+    // 语感、always 与 static_prefix 模块正文的拼接只有 style.ts 一处；
+    // 成本预览用同一个函数按有效选择估算。
+    return staticPrefixText(pack, this.panelSettings(pack), mounted);
   }
 
   envPromptVars(): Record<string, string> | null {
@@ -625,6 +697,9 @@ export class HumanlikeRemakeWorld implements World {
     if (binding === undefined) return { ok: false, reason: `模块 ${moduleId} 没有工具 ${toolId}` };
     const toolProblem = toolIdProblem(binding.id);
     if (toolProblem !== undefined) return { ok: false, reason: toolProblem };
+    // 预设策略先于授权：这个预设不提供的能力，不登记待确认请求，也不读数据。
+    const presetBlocked = this.presetBlockReason(pack, binding);
+    if (presetBlocked !== undefined) return { ok: false, reason: presetBlocked };
     const implementation = this.implementations.get(binding.implementation);
     if (implementation === undefined) return { ok: false, reason: `实现未登记：${binding.implementation}` };
 
@@ -729,6 +804,8 @@ export class HumanlikeRemakeWorld implements World {
       // 纯提示词模块没有工具，也要列出来。
       available.push(moduleLine(module));
       for (const binding of module.tools) {
+        // 预设策略拦下的工具不列、不登记：它不是「待授权」，而是这个预设不提供。
+        if (this.presetBlockReason(pack, binding) !== undefined) continue;
         const usable = this.toolUsable(pack, module, binding, session.id);
         (usable ? available : requestable).push(toolLine(module, binding, usable));
       }
@@ -745,7 +822,10 @@ export class HumanlikeRemakeWorld implements World {
         requestable.push(`- ${module.id}：未挂载（引用了本次无法评估的触发词：${missing.join('、')}）`);
         continue;
       }
-      for (const binding of module.tools) requestable.push(toolLine(module, binding, false));
+      for (const binding of module.tools) {
+        if (this.presetBlockReason(pack, binding) !== undefined) continue;
+        requestable.push(toolLine(module, binding, false));
+      }
     }
 
     // 不可评估的模块不挂载，但要在目录里说清原因，不静默消失。
@@ -1049,12 +1129,25 @@ export class HumanlikeRemakeWorld implements World {
         args,
       );
     }
+    // 预设与面板偏好由壳自己处理（读写设置文件的 panel 段），不经过授权服务。
+    if (panel === AUTHORIZATION_PANEL && PRESET_PANEL_METHODS.has(method)) {
+      if (method === 'panel') return this.panelSnapshot();
+      if (method === 'previewPreset') return this.previewPresetRpc(args);
+      if (method === 'applyPreset') return this.applyPresetRpc(args);
+      if (method === 'undoPreset') return this.undoPresetRpc();
+      if (method === 'setPanelValue') return this.setPanelValueRpc(args);
+      if (method === 'resetPanelValue') return this.resetPanelValueRpc(args);
+      throw new Error(`未知的面板方法：${method}`);
+    }
     return this.authorization.invoke(
       {
         pack: () => this.mountedPack(),
         tools: () => this.panelTools(),
         moduleKeys: () => this.panelModuleKeys(),
-        moduleDefaults: () => this.moduleDefaults(),
+        moduleEnabled: (key) => {
+          const pack = this.packState.ok ? this.packState.pack : undefined;
+          return pack === undefined ? false : this.moduleEnabled(pack, key);
+        },
         assertWritable: () => {
           const blocked = this.writerBlocked('panel');
           if (blocked !== undefined) throw new Error(`授权操作被拒：${blocked}`);
@@ -1067,23 +1160,84 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /**
-   * 模块开关的最终判定：设置文件里的显式值优先，其次是包面板声明的 default，
-   * 都没有时启用。real.enabled 的 default: false 因此真正生效，而不只是文档。
+   * 模块开关的最终判定：
+   * - custom：设置文件里的显式值 → 包面板声明的 default → 启用；
+   * - 其它预设：矩阵选中且未被显式关闭（显式开启不能加回矩阵之外）。
+   * real.enabled 的 default: false 因此真正生效，而不只是文档。
    */
   private moduleEnabled(
     pack: LoadedPack,
     panelKey: string,
     defaults: ReadonlyMap<string, unknown> = panelDefaults(pack.files, pack.playbook.panel),
+    preset: PresetName = this.presetOf(pack),
   ): boolean {
     const explicit = this.ledger.moduleSetting(pack.playbook.id, panelKey);
+    const moduleId = moduleIdOf(panelKey);
+    if (preset !== 'custom' && moduleId !== undefined) {
+      return this.selectionOf(pack, preset, defaults)[moduleId] === true && explicit !== false;
+    }
     if (explicit !== undefined) return explicit;
     return defaults.get(panelKey) !== false;
   }
 
-  /** 当前包面板字段声明的默认值；包没挂载或没有 panel 时为空表。 */
-  private moduleDefaults(): ReadonlyMap<string, unknown> {
-    if (!this.packState.ok) return new Map();
-    return panelDefaults(this.packState.pack.files, this.packState.pack.playbook.panel);
+  /* ── 预设与面板偏好 ───────────────────────────────────────────── */
+
+  /**
+   * 当前包的面板偏好。
+   * - 台账读不了：返回最严偏好（不挂模块、不注入语感、不采集），
+   *   与 moduleStates 读不到就报错同一口径；面板 RPC 另由 requireLedgerReadable 直接报错。
+   * - 非默认包：rpBoost/customPrompt 等偏好照常读（它们是通用语感设置），
+   *   但预设矩阵只属于默认包，preset 一律按 custom。
+   */
+  private panelSettings(pack: LoadedPack): PackPanelSettings {
+    if (this.ledger.error() !== undefined) return clonePanelSettings(STRICT_PANEL_SETTINGS);
+    const values = panelSettingsOf(this.ledger.panelValues(pack.playbook.id));
+    return pack.playbook.id === DEFAULT_PACK_ID ? values : { ...values, preset: 'custom' };
+  }
+
+  private presetOf(pack: LoadedPack): PresetName {
+    return this.panelSettings(pack).preset;
+  }
+
+  /** 预设矩阵只属于默认包；别的包用模块开关。 */
+  private presetSupported(pack: LoadedPack): boolean {
+    return pack.playbook.id === DEFAULT_PACK_ID;
+  }
+
+  private moduleExplicitOf(pack: LoadedPack): (moduleId: string) => boolean | undefined {
+    return (moduleId) => this.ledger.moduleSetting(pack.playbook.id, moduleEnabledKey(moduleId));
+  }
+
+  private moduleDefaultOf(
+    defaults: ReadonlyMap<string, unknown>,
+  ): (moduleId: string) => unknown {
+    return (moduleId) => defaults.get(moduleEnabledKey(moduleId));
+  }
+
+  /**
+   * 有效选择：预设矩阵 ∩ 未被显式关闭；custom 时按独立开关与默认值。
+   * 模块表取自当前包，不套用默认包的 MODULE_IDS。
+   */
+  private selectionOf(
+    pack: LoadedPack,
+    preset: PresetName,
+    defaults: ReadonlyMap<string, unknown> = panelDefaults(pack.files, pack.playbook.panel),
+  ): ModuleSelection {
+    return selectModules(
+      preset,
+      this.moduleExplicitOf(pack),
+      this.moduleDefaultOf(defaults),
+      pack.modules.map((module) => module.id),
+    );
+  }
+
+  /** 预设策略是否拦下这个工具；放行时 undefined。 */
+  private presetBlockReason(
+    pack: LoadedPack,
+    binding: ToolBinding,
+    preset: PresetName = this.presetOf(pack),
+  ): string | undefined {
+    return toolBlockedByPreset(preset, binding);
   }
 
   /**
@@ -1098,13 +1252,346 @@ export class HumanlikeRemakeWorld implements World {
     return [...new Set(keys)];
   }
 
+  /* ── 预设与面板偏好 RPC ───────────────────────────────────────── */
+
+  private requirePack(): LoadedPack {
+    if (!this.packState.ok) throw new Error(`包未挂载：${this.packState.reason}`);
+    return this.packState.pack;
+  }
+
+  /** 台账读不了就报错：与 modules RPC 同一口径，不把「读不到」当成全部放行。 */
+  private requireLedgerReadable(): void {
+    this.ledger.refresh();
+    const error = this.ledger.error();
+    if (error !== undefined) throw new Error(error);
+  }
+
+  private assertPresetWritable(): void {
+    const blocked = this.writerBlocked('panel');
+    if (blocked !== undefined) throw new Error(`预设操作被拒：${blocked}`);
+  }
+
+  /** 预设矩阵只属于默认包：非默认包在 UI 隐藏，RPC 也拒绝，两条规则一致。 */
+  private assertPresetSupported(pack: LoadedPack): void {
+    if (this.presetSupported(pack)) return;
+    throw new Error(
+      `预设矩阵只属于默认包 ${DEFAULT_PACK_ID}；当前挂载的是 ${pack.playbook.id}，请用模块开关。`,
+    );
+  }
+
+  /**
+   * 写入类面板 RPC 的共同流程：取包 → 核写权 → 执行写入 → 刷新。
+   * write 抛错时不做任何后续；成功时 refresh 让前缀与挂载立即按新值重算。
+   */
+  private writePanel<T>(write: (pack: LoadedPack) => T): T {
+    const pack = this.requirePack();
+    this.assertPresetWritable();
+    const result = write(pack);
+    this.refresh();
+    return result;
+  }
+
+  /**
+   * 面板状态：偏好、有效选择、各开关（有效值与显式值）、策略与成本预览。
+   * 没有挂载包时也给一份空状态，面板不用为 null 单独分支；
+   * 共享常量一律返回副本，调用方改它不会污染下一次请求。
+   */
+  private panelSnapshot(): Record<string, unknown> {
+    const shared = {
+      presets: PRESET_NAMES.map((name) => ({ name, title: PRESET_TITLES[name] })),
+      rpBoostOptions: RP_BOOST_MODES.map((value) => ({ value, label: RP_BOOST_TITLES[value] })),
+      // 浏览器端不再自带一份键表：可恢复项与默认值都由壳下发。
+      resetKeys: PANEL_SETTING_KEYS.filter((key) => key !== 'preset'),
+      panelDefaults: clonePanelSettings(PANEL_SETTINGS_DEFAULTS),
+    };
+    if (!this.packState.ok) {
+      const settings = clonePanelSettings(PANEL_SETTINGS_DEFAULTS);
+      return {
+        pack: null,
+        preset: 'custom',
+        ...shared,
+        presetEditable: false,
+        settings,
+        rpBoostEffect: rpBoostEffect(settings.rpBoost, settings.preset, settings.customPrompt),
+        modules: [],
+        effective: [],
+        policy: presetPolicy('custom'),
+        cost: null,
+        undoAvailable: false,
+        reason: this.packState.reason,
+      };
+    }
+    const pack = this.packState.pack;
+    this.requireLedgerReadable();
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const settings = this.panelSettings(pack);
+    const selection = this.selectionOf(pack, settings.preset, defaults);
+    const moduleKeys = [
+      ...new Set(pack.modules.flatMap((module) => (module.enabledBy === undefined ? [] : [module.enabledBy]))),
+    ];
+    const presetEditable = this.presetSupported(pack);
+    return {
+      pack: { id: pack.playbook.id, version: pack.playbook.version },
+      preset: settings.preset,
+      ...shared,
+      // 非默认包没有预设矩阵：面板据此隐藏预设选择与撤销，RPC 也拒绝。
+      presetEditable,
+      // 当前预设的矩阵（custom 或非默认包为 null）：面板据此区分「预设未选」与「被显式关闭」。
+      matrix: presetEditable ? PRESET_MODULES[settings.preset] : null,
+      settings,
+      rpBoostEffect: rpBoostEffect(settings.rpBoost, settings.preset, settings.customPrompt),
+      ledgerError: this.ledger.error() ?? null,
+      modules: moduleKeys.map((key) => ({
+        key,
+        moduleId: moduleIdOf(key),
+        enabled: this.moduleEnabled(pack, key, defaults, settings.preset),
+        explicit: this.ledger.moduleSetting(pack.playbook.id, key) ?? null,
+      })),
+      // 有效选择按当前包的模块表列出，不套默认包的 MODULE_IDS。
+      effective: pack.modules
+        .map((module) => module.id)
+        .filter((moduleId) => selection[moduleId] === true),
+      policy: presetPolicy(settings.preset),
+      cost: this.costOf(pack, selection, settings),
+      undoAvailable: presetEditable && this.presetUndo?.packId === pack.playbook.id,
+    };
+  }
+
+  /**
+   * 成本预览：按有效选择统计各通道的近似 token。
+   * 只是估算（UTF-8 字节 / 2.2，与旧养成台同一口径），不是账单。
+   * 模块正文按 module.inject 分通道计：static_prefix 进前缀、turn_event 是当轮附注、
+   * tool_receipt 是按需回执；不再把所有正文都算成常驻提示词。
+   */
+  private costOf(
+    pack: LoadedPack,
+    selection: ModuleSelection,
+    settings: PackPanelSettings,
+  ): Record<string, unknown> {
+    const selected = new Set(
+      pack.modules.filter((module) => selection[module.id] === true).map((module) => module.id),
+    );
+    // 与 renderStaticPrefix 同一个拼接函数：语感 + always + static_prefix 模块。
+    const prefix = staticPrefixParts(pack, settings, selected);
+    const rows: Array<Record<string, unknown>> = [];
+    let prefixModuleTokens = 0;
+    let turnEventTokens = 0;
+    let onDemandPromptTokens = 0;
+    let toolTokens = 0;
+    let toolCount = 0;
+    for (const module of pack.modules) {
+      if (!selected.has(module.id)) continue;
+      const prompt = promptTextOf(pack.files, module.prompt) ?? '';
+      const promptBytes = utf8Length(prompt);
+      const promptTokens = Math.round(promptBytes / BYTES_PER_TOKEN);
+      const tools = module.tools.filter((tool) => toolBlockedByPreset(settings.preset, tool) === undefined);
+      const toolText = tools
+        .map((tool) => JSON.stringify({ id: tool.id, input: tool.input, output: tool.output }))
+        .join('\n');
+      const toolsBytes = utf8Length(toolText);
+      const moduleToolTokens = Math.round(toolsBytes / BYTES_PER_TOKEN);
+      // 同一段正文按它声明的每条通道各计一次（保守估计，不重复算工具）。
+      if (module.inject.includes('static_prefix')) prefixModuleTokens += promptTokens;
+      if (module.inject.includes('turn_event')) turnEventTokens += promptTokens;
+      if (module.inject.includes('tool_receipt')) onDemandPromptTokens += promptTokens;
+      toolTokens += moduleToolTokens;
+      toolCount += tools.length;
+      rows.push({
+        module: module.id,
+        channels: module.inject,
+        promptBytes,
+        promptTokens,
+        tools: tools.length,
+        toolTokens: moduleToolTokens,
+      });
+    }
+    const styleTokens = Math.round(utf8Length(prefix.style) / BYTES_PER_TOKEN);
+    const alwaysTokens = Math.round(utf8Length(prefix.always) / BYTES_PER_TOKEN);
+    const residentTokens = styleTokens + alwaysTokens;
+    const prefixTokens = Math.round(utf8Length(prefix.text) / BYTES_PER_TOKEN);
+    const promptTokens = prefixModuleTokens + turnEventTokens + onDemandPromptTokens;
+    return {
+      estimate: true,
+      note: '近似值：UTF-8 字节 / 2.2，与旧养成台同一口径；不是账单。目录、list 与冷启动另有开销。',
+      preset: settings.preset,
+      modules: rows,
+      moduleCount: rows.length,
+      toolCount,
+      channels: {
+        staticPrefix: { styleTokens, alwaysTokens, moduleTokens: prefixModuleTokens, totalTokens: prefixTokens },
+        turnEvent: { moduleTokens: turnEventTokens },
+        toolReceipt: { moduleTokens: onDemandPromptTokens, toolTokens },
+      },
+      prefixBytes: utf8Length(prefix.text),
+      prefixTokens,
+      residentTokens,
+      promptTokens,
+      toolTokens,
+      totalTokens: residentTokens + promptTokens + toolTokens,
+    };
+  }
+
+  /** 预览：只读，发出一次性令牌；applyPreset 必须带同一包版本与预设的令牌。 */
+  private previewPresetRpc(args: unknown[]): unknown {
+    const pack = this.requirePack();
+    this.assertPresetSupported(pack);
+    this.requireLedgerReadable();
+    const requested = args[0];
+    if (!isPresetName(requested)) throw new Error(`未知预设：${JSON.stringify(requested)}`);
+    const from = this.presetOf(pack);
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const preview: PresetPreview = previewPreset(
+      { modules: pack.modules },
+      from,
+      requested,
+      this.moduleExplicitOf(pack),
+      this.moduleDefaultOf(defaults),
+    );
+    const token = this.issuePreviewToken(pack, requested);
+    const settings = this.panelSettings(pack);
+    return {
+      ...preview,
+      preset: requested,
+      token,
+      expiresAt: new Date(this.presetPreview?.expiresAt ?? 0).toISOString(),
+      rpBoostEffect: rpBoostEffect(settings.rpBoost, requested, settings.customPrompt),
+      note: '确认后只保存预设选择；独立开关一个都不改，切回自定义即恢复。',
+    };
+  }
+
+  private issuePreviewToken(pack: LoadedPack, preset: PresetName): string {
+    this.panelSeq += 1;
+    const token = createHash('sha256')
+      .update(JSON.stringify([pack.playbook.id, pack.playbook.version, preset, this.panelSeq, this.clock.wallNow().toISOString()]))
+      .digest('hex')
+      .slice(0, 24);
+    this.presetPreview = {
+      packId: pack.playbook.id,
+      packVersion: pack.playbook.version,
+      preset,
+      token,
+      expiresAt: this.clock.wallNow().getTime() + PREVIEW_TTL_MS,
+    };
+    return token;
+  }
+
+  /** 确认保存预设：令牌一次性且绑定包版本；只写 preset，不动 modules 段。 */
+  private applyPresetRpc(args: unknown[]): unknown {
+    const requested = args[0];
+    const token = args[1];
+    if (!isPresetName(requested)) throw new Error(`未知预设：${JSON.stringify(requested)}`);
+    if (typeof token !== 'string' || token === '') {
+      throw new Error('applyPreset 需要 previewPreset 发出的一次性令牌：先预览再确认');
+    }
+    return this.writePanel((pack) => {
+      this.assertPresetSupported(pack);
+      const preview = this.presetPreview;
+      if (
+        preview === undefined ||
+        preview.packId !== pack.playbook.id ||
+        preview.packVersion !== pack.playbook.version ||
+        preview.preset !== requested ||
+        preview.token !== token
+      ) {
+        throw new Error('预览令牌不匹配（或已用过、包已升级）：请重新预览这个预设');
+      }
+      if (this.clock.wallNow().getTime() > preview.expiresAt) {
+        this.presetPreview = undefined;
+        throw new Error('预览已过期：请重新预览');
+      }
+      this.presetPreview = undefined;
+      const before = this.presetOf(pack);
+      this.ledger.setPanelValues(pack.playbook.id, { preset: requested }, this.clock.wallNow());
+      this.presetUndo = { packId: pack.playbook.id, preset: before, at: this.clock.wallNow().toISOString() };
+      return {
+        preset: requested,
+        previous: before,
+        saved: true,
+        undoAvailable: true,
+        text: `已切换到预设「${PRESET_TITLES[requested]}」（原「${PRESET_TITLES[before]}」）；独立开关未改，可撤销。`,
+      };
+    });
+  }
+
+  /** 撤销上一次预设切换：恢复切换前的预设值；开关本来就没动。 */
+  private undoPresetRpc(): unknown {
+    return this.writePanel((pack) => {
+      this.assertPresetSupported(pack);
+      const undo = this.presetUndo;
+      if (undo === undefined || undo.packId !== pack.playbook.id) {
+        throw new Error('没有可撤销的预设切换（撤销只在本次启用期内有效）');
+      }
+      this.ledger.setPanelValues(pack.playbook.id, { preset: undo.preset }, this.clock.wallNow());
+      this.presetUndo = undefined;
+      return {
+        preset: undo.preset,
+        undone: true,
+        text: `已撤销：回到预设「${PRESET_TITLES[undo.preset]}」。`,
+      };
+    });
+  }
+
+  /** 面板偏好写入：只接受声明的键与合法值；保存后立即重算前缀与挂载。 */
+  private setPanelValueRpc(args: unknown[]): unknown {
+    return this.writePanel((pack) => {
+      const input = args[0];
+      if (!isRecord(input)) throw new Error('setPanelValue 只接受一个对象参数');
+      const key = input['key'];
+      if (!isPanelSettingKey(key)) {
+        throw new Error(`未知的面板键：${JSON.stringify(key)}（可用：${PANEL_SETTING_KEYS.join('、')}）`);
+      }
+      if (key === 'preset') {
+        throw new Error('预设必须走「预览 → 确认」：用 previewPreset 再 applyPreset，不能直接写');
+      }
+      const value = normalizePanelSetting(key, input['value']);
+      this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
+      return { key, value, saved: true, text: `${key} 已保存。` };
+    });
+  }
+
+  /** 单项恢复默认：删掉显式值，回到 fields.yaml 的 default。 */
+  private resetPanelValueRpc(args: unknown[]): unknown {
+    const key = args[0];
+    if (!isPanelSettingKey(key)) {
+      throw new Error(`未知的面板键：${JSON.stringify(key)}（可用：${PANEL_SETTING_KEYS.join('、')}）`);
+    }
+    return this.writePanel((pack) => {
+      if (key === 'preset') this.assertPresetSupported(pack);
+      // 撤销快照要记「删之前」的预设；但只在真的删掉之后才登记，没写成功就不能假装可撤销。
+      const before = key === 'preset' ? this.presetOf(pack) : undefined;
+      const removed = this.ledger.clearPanelValue(pack.playbook.id, key, this.clock.wallNow());
+      if (removed && before !== undefined) {
+        this.presetUndo = {
+          packId: pack.playbook.id,
+          preset: before,
+          at: this.clock.wallNow().toISOString(),
+        };
+      }
+      return {
+        key,
+        value: PANEL_SETTINGS_DEFAULTS[key],
+        removed,
+        saved: true,
+        text: `${key} 已恢复默认（${JSON.stringify(PANEL_SETTINGS_DEFAULTS[key])}）。`,
+      };
+    });
+  }
+
   /** 面板可见的已挂载工具：id、级别、说明与权限。 */
   private panelTools(): PanelTool[] {
     if (!this.packState.ok) return [];
     const pack = this.packState.pack;
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const preset = this.presetOf(pack);
     const tools: PanelTool[] = [];
     for (const module of pack.modules) {
+      // 只列当前有效选中的模块；停用的模块不占工具面。
+      if (module.enabledBy !== undefined && !this.moduleEnabled(pack, module.enabledBy, defaults, preset)) {
+        continue;
+      }
       for (const binding of module.tools) {
+        // 预设不提供的工具不在授权面板出现：授权了也用不了，不能让人白确认。
+        if (this.presetBlockReason(pack, binding) !== undefined) continue;
         tools.push({
           moduleId: module.id,
           toolId: binding.id,
