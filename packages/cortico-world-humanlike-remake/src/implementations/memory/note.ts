@@ -8,17 +8,18 @@ import type { TurnNoteContext, TurnNoteProvider } from '../../registry.ts';
 import { timezoneOf } from '../shared.ts';
 import { clipText } from './embedding.ts';
 import { retrieveInScope, MEMORY_TOP_K } from './retrieve.ts';
+import { REVIEW_PROMPT_BUDGET, reviewLines } from './review.ts';
 import { conversationKeyOf, memoryScopeOf, type MemoryScope } from './scope.ts';
 import { MEMORY_SUMMARY_MAX, loadMemory, type MemoryData, type MemoryRecord } from './store.ts';
 
-/** 注入块的总预算（字符）；超预算按分数截断。 */
+/** 注入块的总预算（字符）：往事与已确认印象共用，不是两块各算各的。 */
 export const MEMORY_PROMPT_BUDGET = 480;
 
-/** 注入块里每条记忆的人物标签。 */
+/** 注入块里每条记忆的人物标签；图片在标签前再加一个图标记。 */
 export function whoTag(record: MemoryRecord): string {
-  if (record.personId !== undefined) return `[${record.personId}]`;
-  if (record.groupId !== undefined) return '[群]';
-  return '[记]';
+  const base =
+    record.personId !== undefined ? `[${record.personId}]` : record.groupId !== undefined ? '[群]' : '[记]';
+  return record.kind === 'image' ? `[图]${base}` : base;
 }
 
 /** 宿主时区下的日期（YYYY-MM-DD）；时区名坏掉时退回 UTC，不抛错。 */
@@ -41,8 +42,10 @@ export function dateStamp(at: number, timezone: string): string {
 }
 
 /**
- * 当轮注入块：标题 + 日期 + 人物 + ≤80 字正文；超预算就按分数截断。
- * 没有命中时返回 undefined：不注入空标题。
+ * 当轮注入块：相关往事（标题 + 日期 + 人物 + ≤80 字正文，超预算按分数截断）
+ * 与已批准印象（只含当前作用域内 approved 的审核候选；pending/rejected 永不出现）。
+ * 两段共用一个总预算：先给印象留出上限，剩下的给往事，合计不超 budget。
+ * 两块都没有内容时返回 undefined：不注入空标题。
  */
 export function renderMemoryInjection(
   data: MemoryData,
@@ -52,17 +55,25 @@ export function renderMemoryInjection(
   timezone: string,
   budget: number = MEMORY_PROMPT_BUDGET,
 ): string | undefined {
+  const sections: string[] = [];
+  const approved = reviewLines(data, scope, Math.min(REVIEW_PROMPT_BUDGET, budget));
+  // 印象段与往事段之间还有一个换行分隔符，也要算进总预算。
+  const reviewCost = approved === undefined ? 0 : approved.length + 1;
+  const pastBudget = Math.max(0, budget - reviewCost);
   const hits = retrieveInScope(data, scope, query, { k: MEMORY_TOP_K, now });
-  if (hits.length === 0) return undefined;
-  const lines = ['## 记得的相关往事'];
-  let used = lines[0]!.length;
-  for (const hit of hits) {
-    const line = `- ${dateStamp(hit.record.at, timezone)} ${whoTag(hit.record)} ${clipText(hit.record.text, MEMORY_SUMMARY_MAX)}`;
-    if (used + line.length > budget && lines.length > 1) break;
-    lines.push(line);
-    used += line.length + 1;
+  if (hits.length > 0) {
+    const lines = ['## 记得的相关往事'];
+    let used = lines[0]!.length;
+    for (const hit of hits) {
+      const line = `- ${dateStamp(hit.record.at, timezone)} ${whoTag(hit.record)} ${clipText(hit.record.text, MEMORY_SUMMARY_MAX)}`;
+      if (used + line.length > pastBudget && lines.length > 1) break;
+      lines.push(line);
+      used += line.length + 1;
+    }
+    if (lines.length > 1) sections.push(lines.join('\n'));
   }
-  return lines.length === 1 ? undefined : lines.join('\n');
+  if (approved !== undefined) sections.push(approved);
+  return sections.length === 0 ? undefined : sections.join('\n');
 }
 
 /**
@@ -71,7 +82,6 @@ export function renderMemoryInjection(
  */
 export const MEMORY_TURN_NOTE: TurnNoteProvider = (ctx: TurnNoteContext) => {
   const data = loadMemory(ctx.state);
-  if (data.records.length === 0) return undefined;
   const scope = memoryScopeOf(
     conversationKeyOf(ctx.senderKeys, ctx.sessionKey),
     ctx.senderKeys,

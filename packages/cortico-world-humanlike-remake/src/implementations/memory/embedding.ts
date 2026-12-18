@@ -14,6 +14,12 @@ export const MEMORY_DIM = 384;
  */
 export const MEMORY_MODEL_ID = `hash-v2-${MEMORY_DIM}`;
 
+/**
+ * 嵌入规格：模型 id 与维度永远一起出现。
+ * 档案头、导出、面板状态都读这一份，避免两处各写一个数字后漂移。
+ */
+export const MEMORY_EMBEDDING = { modelId: MEMORY_MODEL_ID, dim: MEMORY_DIM } as const;
+
 const CJK = /[\u3400-\u9fff]/;
 
 function fnv1a(text: string, seed = 0x811c9dc5): number {
@@ -207,6 +213,37 @@ export function compareId(a: string, b: string): number {
 /** 重要度归一化：0~1 裁剪并保留两位小数；写入与读档共用。 */
 export function normalizeImportance(value: number): number {
   return Math.round(clamp(value, 0, 1) * 100) / 100;
+}
+
+/**
+ * 压成单行：控制字符与换行折成空格，连续空白合并，首尾去空白。
+ * 标签、MIME、审核键这些短字段读写两侧共用，避免一边压换行、一边原样带回。
+ */
+export function singleLine(text: string): string {
+  return text
+    .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** 图片 MIME 归一化：只接受 `image/<子类型>`，其余一律 undefined（不静默存成别的类型）。 */
+export function normalizeMime(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const mime = singleLine(value).toLowerCase();
+  return /^image\/[a-z0-9][a-z0-9.+-]*$/.test(mime) ? mime : undefined;
+}
+
+/**
+ * 标签清洗：单行、限字符集（文字、数字、表情及其组合符）、限长。
+ * 图片描述、读档与导入共用；换行与尖括号这类能伪造结构的字符不会进档案。
+ */
+export function memoryTagOf(value: string, max = 32): string | undefined {
+  const tag = singleLine(value)
+    .replace(/[^\p{L}\p{N}\p{M}\p{Emoji}\p{Emoji_Component}\p{Emoji_Modifier}_\-.:+/#@ \u200d]/gu, '')
+    .trim()
+    .slice(0, max)
+    .trim();
+  return tag === '' ? undefined : tag;
 }
 
 /* ── 入库前的文本处理 ─────────────────────────────────────────── */

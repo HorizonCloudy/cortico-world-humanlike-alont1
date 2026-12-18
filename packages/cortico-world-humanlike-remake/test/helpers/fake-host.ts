@@ -1,5 +1,7 @@
 /** 假 WorldHost：只为壳的单测提供它用到的那几个成员，不依赖真实 Coopanion。 */
 import type {
+  BlobInput,
+  BlobRef,
   DeferredEventSpec,
   EventEnvelope,
   EventRangeQuery,
@@ -9,6 +11,9 @@ import type {
   WorldHost,
 } from 'cortico/core/types.ts';
 import { WORLD_ID } from '../../src/identity.ts';
+
+/** pushEvent 的入参：从宿主接口取，不在测试里另抄一份。 */
+export type PushEventInput = Parameters<WorldHost['pushEvent']>[0];
 
 /** 入队的一条延迟渲染项；trigger 用来断言附注只 piggyback、不唤醒模型。 */
 export interface DeferredRecord {
@@ -27,7 +32,25 @@ export interface FakeHost extends WorldHost {
   readonly rangeQueries: EventRangeQuery[];
   /** 渲染队首延迟项；没有待渲染项时返回 undefined。 */
   renderNext(): Promise<string | null | undefined>;
+  /**
+   * 落一封带附件的事件：附件已是落库形状（BlobRef，含 MIME）。
+   * 宿主接口的 BlobInput 只描述「待保存」的输入，测试要断言的是落库后的引用。
+   */
+  pushBlobEvent(input: Omit<PushEventInput, 'blobs'> & { blobs?: readonly BlobRef[] }): Promise<EventEnvelope>;
 }
+
+/**
+ * 宿主 pushEvent 入参 → 落库引用。字节输入在假宿主里没有真正的附件库，
+ * 用稳定占位句柄；句柄输入保留句柄，MIME 由调用方显式给（见 pushBlobEvent）。
+ */
+const blobRefsOf = (inputs: readonly BlobInput[] | undefined): BlobRef[] | undefined => {
+  if (inputs === undefined) return undefined;
+  return inputs.map((item, index) =>
+    'handle' in item
+      ? { handle: item.handle, mime: 'application/octet-stream', fallbackText: item.fallbackText }
+      : { handle: `test:blob-${index}`, mime: item.mime, fallbackText: item.fallbackText },
+  );
+};
 
 export const noopLogger: Logger = {
   trace: () => {},
@@ -114,6 +137,23 @@ export function makeFakeHost(events: readonly EventEnvelope[] = []): FakeHost {
         text: input.text,
         ...(input.senderKey === undefined ? {} : { senderKey: input.senderKey }),
         ...(input.meta === undefined ? {} : { meta: input.meta }),
+        ...(input.blobs === undefined ? {} : { blobs: blobRefsOf(input.blobs) }),
+      };
+      stored.push(envelope);
+      pushed.push(envelope);
+      return envelope;
+    },
+    pushBlobEvent: async (input) => {
+      const envelope: EventEnvelope = {
+        cursor: stored.length + 1,
+        type: input.type,
+        ts: input.ts,
+        source: input.source,
+        origin: input.origin ?? 'external',
+        text: input.text,
+        ...(input.senderKey === undefined ? {} : { senderKey: input.senderKey }),
+        ...(input.meta === undefined ? {} : { meta: input.meta }),
+        ...(input.blobs === undefined ? {} : { blobs: [...input.blobs] }),
       };
       stored.push(envelope);
       pushed.push(envelope);

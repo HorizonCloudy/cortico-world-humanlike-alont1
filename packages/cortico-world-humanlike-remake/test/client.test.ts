@@ -385,3 +385,112 @@ test('旧档导入控件：预览 → 带令牌导入 → 回滚，都调已有�
   await flush();
   assert.ok(calls.some((call) => call.method === 'rollbackLegacy'));
 });
+
+test('记忆维护面板：挂载先读 status，再拉人物/关系/待审核', async () => {
+  const calls: string[] = [];
+  const ui = {
+    h: (tag: string) => taggedNode(tag),
+    sheet: () => ({ el: taggedNode(), body: taggedNode(), note: taggedNode(), desc: null }),
+    section: () => taggedNode('section'),
+    rowbar: () => taggedNode('row'),
+    button: () => taggedNode('button'),
+    msgline: () => taggedNode(),
+    pill: () => taggedNode(),
+    placeholder: () => taggedNode(),
+    input: () => taggedNode(),
+    select: () => taggedNode(),
+    field: (_label: string, control: unknown) => control as TaggedNode,
+    disable: () => ({ dispose: () => {} }),
+  };
+  const ctx = {
+    ui,
+    root: taggedNode(),
+    invoke: async (method: string) => {
+      calls.push(method);
+      if (method === 'status') {
+        return {
+          pack: { id: 'humanlike-memory', version: '0.1.0', moduleId: 'memory', mounted: true },
+          backend: { modelId: 'hash-v2-384', dim: 384, embedding: 'hash', network: false, model: false },
+          counts: {
+            records: 2,
+            images: 1,
+            tombstones: 0,
+            people: 1,
+            edges: 0,
+            snapshots: 1,
+            review: { pending: 1, approved: 0, rejected: 0 },
+          },
+          limits: { maxRecords: 20000, retentionDays: 180, halfLifeDays: 30 },
+          weeks: ['2026-W51'],
+          drift: [],
+          derivedAt: 0,
+          settings: { module: { enabled: true } },
+        };
+      }
+      return [];
+    },
+  };
+
+  await client.panels['memory']?.mount(ctx);
+  await flush();
+  assert.ok(calls.includes('status'), '挂载先读状态');
+  assert.ok(calls.includes('people'));
+  assert.ok(calls.includes('edges'));
+  assert.ok(calls.includes('review'));
+});
+
+test('记忆面板：挂载读状态与三段列表，点「刷新」再次走 status', async () => {
+  const buttons = new Map<string, { onClick?: () => Promise<void> }>();
+  const node = (): StubNode => stubNode();
+  const ui = {
+    h: () => node(),
+    sheet: () => ({ el: node(), body: node(), note: node(), desc: null }),
+    section: () => node(),
+    rowbar: () => node(),
+    button: (label: string, options?: { onClick?: () => Promise<void> }) => {
+      buttons.set(label, options ?? {});
+      return node();
+    },
+    msgline: () => node(),
+    placeholder: () => node(),
+    input: () => node(),
+    select: () => node(),
+    field: (_label: string, control: unknown) => control,
+    disable: () => ({ dispose: () => {} }),
+  };
+  const calls: Array<[string, unknown[]]> = [];
+  const status = {
+    pack: null,
+    backend: { modelId: 'hash-v2-384', dim: 384, embedding: 'hash', network: false, model: false },
+    counts: {
+      records: 0,
+      images: 0,
+      tombstones: 0,
+      people: 0,
+      edges: 0,
+      snapshots: 0,
+      review: { pending: 0, approved: 0, rejected: 0 },
+    },
+    limits: { maxRecords: 20_000, retentionDays: 180, halfLifeDays: 30 },
+    weeks: [],
+    drift: [],
+    derivedAt: null,
+    settings: {},
+  };
+  const ctx = {
+    ui,
+    root: node(),
+    invoke: async (method: string, args: unknown[] = []) => {
+      calls.push([method, args]);
+      return method === 'status' ? status : [];
+    },
+  };
+  await client.panels['memory']?.mount(ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls.map(([method]) => method).sort(), ['edges', 'people', 'review', 'status']);
+
+  // 按钮真的落到 RPC：刷新再取一次 status。
+  await buttons.get('刷新')!.onClick!();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.filter(([method]) => method === 'status').length, 2);
+});

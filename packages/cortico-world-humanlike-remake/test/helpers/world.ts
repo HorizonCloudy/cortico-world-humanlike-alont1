@@ -53,6 +53,8 @@ export interface PushOptions {
   readonly sessionKey?: string;
   /** 信封时刻；缺省用 epoch 0（多数测试不关心时间，闲置判定需要时显式给）。 */
   readonly ts?: string;
+  /** 随来信的附件引用（测试只给已落库句柄，不造字节）。 */
+  readonly blobs?: ReadonlyArray<{ handle: string; mime: string; name?: string; fallbackText: string }>;
 }
 
 /** 推一封真正进上下文的新来信。 */
@@ -61,14 +63,17 @@ export async function pushIncoming(host: FakeHost, text: string, options: PushOp
     ...options.meta,
     ...(options.sessionKey === undefined ? {} : { sessionKey: options.sessionKey }),
   };
-  await host.pushEvent({
+  const base = {
     type: 'test.message',
     ts: options.ts ?? new Date(0).toISOString(),
     source: 'test',
     text,
     ...(options.senderKey === undefined ? {} : { senderKey: options.senderKey }),
     ...(Object.keys(meta).length === 0 ? {} : { meta }),
-  });
+  };
+  // 附件已是落库引用（含 MIME）：走 pushBlobEvent，不把 BlobRef 硬塞进 BlobInput。
+  if (options.blobs === undefined) await host.pushEvent(base);
+  else await host.pushBlobEvent({ ...base, blobs: options.blobs });
 }
 
 /** 推一封来信并渲染下一条附注；没有命中时返回 null。 */

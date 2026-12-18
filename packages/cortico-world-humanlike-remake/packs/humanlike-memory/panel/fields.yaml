@@ -6,12 +6,15 @@
 memory.enabled:
   type: boolean
   default: true
-  label: 文本记忆
+  label: 长期记忆
   description: >-
-    记住并按人和会话回捞文本记忆；默认 hash 嵌入，零模型调用、零联网。关闭后不挂载记忆模块，
-    工具也不可用；已记的档案不删。保留期 180 天（超期在写入与 memory_stats 时清理）；按人删除用 memory_forget，按人导出用 memory_inspect。
+    记住并按人和会话回捞文本与图片记忆；默认 hash 嵌入，零模型调用、零联网。图片模式只做内容哈希与
+    上下文标签（不做 OCR、不做视觉描述）。关闭后不挂载记忆模块，工具也不可用；已记的档案不删。
+    保留期 180 天（超期在写入与「记忆维护」面板重建/维护时清理）；按人删除用 memory_forget，按人导出用 memory_inspect。
+    人物向量、关系边与审核队列在「记忆维护」面板里查看与处理，批准过的印象才进提示词。
   storage: 壳的 settings.json（modules 段，键含包 id）
   privacy: >-
     只读写壳自己的状态目录（state/humanlike-memory/memory）；按人按会话分作用域，
     群聊只用群级与当前发言人，工作场景不注入私人记忆。不联网、不调模型、不读本机。
+    图片只存内容哈希与上下文标签，不保存像素本体；附件字节只在宿主提供 blob 端口且本轮来信带图片时读取。
   recover: 在面板里重新打开即可；已有记忆与墓碑不受影响。

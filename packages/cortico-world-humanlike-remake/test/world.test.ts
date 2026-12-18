@@ -21,6 +21,7 @@ import {
   sessionScope,
 } from '../src/index.ts';
 import type { LegacyGate } from '../src/index.ts';
+import { MEMORY_PANEL } from '../src/implementations/memory.ts';
 import { IMPLEMENTATIONS, ImplementationArgError, type RegisteredImplementation } from '../src/registry.ts';
 import type { WritePhase } from '../src/writer.ts';
 import type { GrantSeed } from './helpers/grants.ts';
@@ -190,10 +191,19 @@ function overrideImplementation(
   return new Map([['builtin.local_dictionary', { ...base, run }]]);
 }
 
+type PreflightContext = Parameters<NonNullable<typeof HUMANLIKE_REMAKE.preflight>>[0];
+
+/**
+ * preflight 只读 botDir；其余上下文成员在单测里用不到。
+ * 唯一一处形状断言放在这个具名助手，调用点不再写 `as never`。
+ */
+const preflightContext = (botDir: string): PreflightContext =>
+  ({ botDir }) as unknown as PreflightContext;
+
 test('describe.json 与 exportDescribe 的结果整文件一致', async (t) => {
   const scratchDir = tempDir('humanlike-describe-');
   t.after(() => rmSync(scratchDir, { recursive: true, force: true }));
-  const generated = await exportDescribe('world', HUMANLIKE_REMAKE as never, {
+  const generated = await exportDescribe('world', HUMANLIKE_REMAKE, {
     scratchDir,
     packageDir: PACKAGE_DIR,
   });
@@ -216,7 +226,12 @@ test('定义与工具：id、中文文案、exec 标 write、授权面板已声�
   assert.equal(tools.find((item) => item.name === TOOL_EXEC)?.description, HUMANLIKE_REMAKE.describe?.tools[1]?.description);
 
   const decl = h.world.webUi();
-  assert.deepEqual(decl.panels?.map((panel) => panel.id), [AUTHORIZATION_PANEL, RECEIPTS_PANEL, PROACTIVE_PANEL]);
+  assert.deepEqual(decl.panels?.map((panel) => panel.id), [
+    AUTHORIZATION_PANEL,
+    RECEIPTS_PANEL,
+    PROACTIVE_PANEL,
+    MEMORY_PANEL,
+  ]);
   assert.equal(typeof decl.invoke, 'function', '授权与回执 RPC 经 webUi().invoke 提供');
   const envDoc = decl.promptDocs?.find((doc) => doc.role === 'envPrompt');
   assert.ok(envDoc);
@@ -593,18 +608,18 @@ test('双写权三态：配置缺失/坏 JSON/形状不对 → unknown；只有�
 test('双写权：unknown 与 enabled 时拒绝启动与 preflight，disabled 放行', async (t) => {
   const unknown = await harness(t, { writeConfig: false, start: false });
   await assert.rejects(() => unknown.world.start(unknown.host), /fail-closed/);
-  assert.throws(() => HUMANLIKE_REMAKE.preflight?.({ botDir: unknown.botDir } as never), /fail-closed/);
+  assert.throws(() => HUMANLIKE_REMAKE.preflight?.(preflightContext(unknown.botDir)), /fail-closed/);
 
   const busy = await harness(t, { legacyEnabled: true, start: false });
   await assert.rejects(() => busy.world.start(busy.host), /旧世界人味正在运行/);
   assert.throws(
-    () => HUMANLIKE_REMAKE.preflight?.({ botDir: busy.botDir } as never),
+    () => HUMANLIKE_REMAKE.preflight?.(preflightContext(busy.botDir)),
     /旧世界人味正在运行/,
   );
 
   const free = await harness(t, { configText: '{}' });
   assert.equal(readLegacyEnableGate(free.botDir).state, 'disabled');
-  assert.doesNotThrow(() => HUMANLIKE_REMAKE.preflight?.({ botDir: free.botDir } as never));
+  assert.doesNotThrow(() => HUMANLIKE_REMAKE.preflight?.(preflightContext(free.botDir)));
 });
 
 test('双写权：运行中旧世界被启用后 list 与 exec 都停用', async (t) => {
@@ -637,7 +652,7 @@ test('写权顺序一：旧世界先启用 → preflight/start 拒绝，文案�
     },
   );
   assert.throws(
-    () => HUMANLIKE_REMAKE.preflight?.({ botDir: h.botDir } as never),
+    () => HUMANLIKE_REMAKE.preflight?.(preflightContext(h.botDir)),
     /旧世界人味正在运行.*先停用旧世界/,
   );
 

@@ -896,10 +896,381 @@ function mountProactive(ctx) {
   void load();
 }
 
+const MEMORY = 'memory';
+
+/**
+ * 记忆维护面板：状态、搜索、审核、人物向量、关系边、维护与设置镜像。
+ * 所有文字都用 textContent（经 ui.h/placeholder）；不拼 HTML，不读文件，不联网。
+ */
+function mountMemory(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '记忆维护',
+    desc: '本地索引：不联网、不调模型。搜索与过滤走 hash 嵌入；人物向量与关系边只显示可解释的计数与 drift。',
+  });
+  root.append(sheet.el);
+
+  const status = ui.msgline();
+  const actions = ui.rowbar();
+  const refresh = ui.button('刷新', { size: 'sm', onClick: () => act(refresh, load) });
+  actions.append(refresh, status);
+
+  const statusSection = ui.section('后端状态', '档案位置与计数由壳报告；旧档不可用时直接报错，不显示空表。');
+  const statusBody = ui.h('div');
+  statusSection.append(statusBody);
+
+  const searchSection = ui.section('搜索与过滤', '查询留空时按时间列最近；过滤只收面板支持的字段。');
+  const results = ui.h('div');
+  let query = '';
+  let kind = 'all';
+  let person = '';
+  const queryInput = ui.input({
+    value: '',
+    placeholder: '查询（语义 + 关键词）',
+    onInput: (value) => {
+      query = value;
+    },
+  });
+  const kindSelect = ui.select({
+    value: 'all',
+    options: [
+      { value: 'all', label: '全部' },
+      { value: 'text', label: '文本' },
+      { value: 'image', label: '图片' },
+    ],
+    onChange: (value) => {
+      kind = value;
+    },
+  });
+  const personInput = ui.input({
+    value: '',
+    placeholder: '人物 id（可选）',
+    onInput: (value) => {
+      person = value;
+    },
+  });
+  const searchButton = ui.button('搜索', { size: 'sm', onClick: () => act(searchButton, doSearch) });
+  const searchRow = ui.rowbar();
+  searchRow.append(ui.field('查询', queryInput), ui.field('类型', kindSelect), ui.field('人物', personInput), searchButton);
+  searchSection.append(searchRow, results);
+
+  const reviewSection = ui.section('审核队列', '只有批准过的候选进提示词；拒绝的不再进。');
+  const reviewBody = ui.h('div');
+  reviewSection.append(reviewBody);
+
+  const peopleSection = ui.section('人物向量', '质心、面、drift 与每周计数；向量本体不外发。');
+  const peopleBody = ui.h('div');
+  peopleSection.append(peopleBody);
+
+  const edgesSection = ui.section('关系边', '同群、回复、@、共同梗的可解释计数。');
+  const edgesBody = ui.h('div');
+  edgesSection.append(edgesBody);
+
+  const maintenanceSection = ui.section('维护', '重建索引是幂等的（先按保留期清理过期段）；导入只收本面板导出的 JSON。');
+  const maintenanceBody = ui.h('div');
+  const maintenanceRow = ui.rowbar();
+  let importText = '';
+  const importBox = ui.input({
+    value: '',
+    placeholder: '粘贴导出的 JSON 再导入',
+    onInput: (value) => {
+      importText = value;
+    },
+  });
+  maintenanceBody.append(maintenanceRow, importBox);
+  maintenanceSection.append(maintenanceBody);
+
+  const settingsSection = ui.section('设置镜像', '显示壳当前有效值（只读）；要改请到授权面板。');
+  const settingsBody = ui.h('div');
+  settingsSection.append(settingsBody);
+
+  sheet.body.append(
+    actions,
+    statusSection,
+    searchSection,
+    reviewSection,
+    peopleSection,
+    edgesSection,
+    maintenanceSection,
+    settingsSection,
+  );
+
+  const { showError, showOk, call, act } = panelKit(ctx, status);
+
+  function renderStatus(state) {
+    statusBody.replaceChildren();
+    const lines = [
+      state.pack === null
+        ? '没有挂载包。'
+        : `包 ${state.pack.id}@${state.pack.version} · 模块 ${state.pack.moduleId} · ${state.pack.mounted ? '已挂载' : '未挂载'}`,
+      `后端 ${state.backend.modelId}（${state.backend.dim} 维，${state.backend.embedding}）· 联网 ${state.backend.network ? '是' : '否'} · 调模型 ${state.backend.model ? '是' : '否'}`,
+      `记录 ${state.counts.records}（图片 ${state.counts.images}）· 墓碑 ${state.counts.tombstones} · 人物 ${state.counts.people} · 关系边 ${state.counts.edges} · 快照 ${state.counts.snapshots}`,
+      `审核 待 ${state.counts.review.pending} / 准 ${state.counts.review.approved} / 拒 ${state.counts.review.rejected}`,
+      `保留期 ${state.limits.retentionDays} 天 · 上限 ${state.limits.maxRecords} 条 · 半衰期 ${state.limits.halfLifeDays} 天`,
+      `周快照 ${state.weeks.length === 0 ? '暂无' : state.weeks.join('、')} · 重建于 ${state.derivedAt === null ? '未记录' : new Date(state.derivedAt).toISOString()}`,
+      ...state.drift.map((line) => `提示：${line}`),
+    ];
+    for (const line of lines) statusBody.append(ui.h('div', null, line));
+  }
+
+  function renderSettings(settings) {
+    settingsBody.replaceChildren(ui.h('pre', null, JSON.stringify(settings ?? {}, null, 2)));
+  }
+
+  function renderResults(list) {
+    results.replaceChildren();
+    if (list.length === 0) {
+      results.append(ui.placeholder('没有结果。'));
+      return;
+    }
+    for (const hit of list) {
+      const row = ui.rowbar();
+      row.append(
+        ui.h(
+          'div',
+          null,
+          `[${hit.id}] ${hit.kind === 'image' ? '[图] ' : ''}${hit.summary} · 分数 ${hit.score}${hit.pinned ? ' · 已固定' : ''}${hit.personId === null ? '' : ` · ${hit.personId}`}`,
+        ),
+      );
+      const detail = ui.button('详情', {
+        size: 'sm',
+        onClick: () =>
+          act(detail, async () => {
+            const record = await call('get', [hit.id]);
+            row.append(
+              detailBlock(
+                ui,
+                `${hit.id} 详情`,
+                [
+                  record.text,
+                  record.media === undefined ? '' : `图片标签：${record.media.tags.join(' ') || '（无）'} · ${record.media.contentHash}`,
+                  record.mentions === undefined ? '' : `@：${record.mentions.join('、')}`,
+                  record.replyTo === undefined ? '' : `回复：${record.replyTo}`,
+                ]
+                  .filter((line) => line !== '')
+                  .join('\n'),
+              ),
+            );
+          }),
+      });
+      const pin = ui.button(hit.pinned ? '取消固定' : '固定', {
+        size: 'sm',
+        onClick: () =>
+          act(pin, async () => {
+            await call('pin', [hit.id, !hit.pinned]);
+            showOk(`已${hit.pinned ? '取消固定' : '固定'} ${hit.id}。`);
+            await doSearch();
+          }),
+      });
+      const neighbors = ui.button('邻域', {
+        size: 'sm',
+        onClick: () =>
+          act(neighbors, async () => {
+            const list = await call('neighbors', [hit.id, 5]);
+            row.append(detailBlock(ui, `${hit.id} 邻域`, list.map((item) => `${item.id} ${item.score} ${item.summary}`).join('\n')));
+          }),
+      });
+      const edit = ui.button('编辑', {
+        size: 'sm',
+        onClick: () =>
+          act(edit, async () => {
+            if (typeof prompt !== 'function') return;
+            const text = prompt('新的正文', hit.text);
+            if (text === null || text.trim() === '') return;
+            await call('edit', [hit.id, { text: text.trim() }]);
+            showOk(`已编辑 ${hit.id}。`);
+            await doSearch();
+          }),
+      });
+      const merge = ui.button('合并', {
+        size: 'sm',
+        onClick: () =>
+          act(merge, async () => {
+            if (typeof prompt !== 'function') return;
+            const into = prompt('合并到哪个 id？（保留那个，删掉当前这条）', '');
+            if (into === null || into.trim() === '') return;
+            await call('merge', [hit.id, into.trim()]);
+            showOk(`已把 ${hit.id} 合并到 ${into.trim()}。`);
+            await doSearch();
+          }),
+      });
+      const remove = ui.button('删除', {
+        variant: 'danger',
+        size: 'sm',
+        onClick: () =>
+          act(remove, async () => {
+            if (typeof confirm === 'function' && !confirm(`删除 ${hit.id}？正文会立即消失。`)) return;
+            await call('remove', [hit.id]);
+            showOk(`已删除 ${hit.id}。`);
+            await load();
+          }),
+      });
+      row.append(detail, pin, neighbors, edit, merge, remove);
+      results.append(row);
+    }
+  }
+
+  function renderReview(list) {
+    reviewBody.replaceChildren();
+    if (list.length === 0) {
+      reviewBody.append(ui.placeholder('没有待审核的候选。'));
+      return;
+    }
+    for (const item of list) {
+      const row = ui.rowbar();
+      row.append(
+        ui.h('div', null, `[${item.id}] ${item.kind} · 置信度 ${item.confidence} · ${item.status}`),
+        ui.h('div', null, item.text),
+        ui.h('div', null, item.context),
+      );
+      if (item.status === 'pending') {
+        for (const [label, method] of [
+          ['批准', 'approve'],
+          ['拒绝', 'reject'],
+        ]) {
+          const button = ui.button(label, {
+            size: 'sm',
+            variant: label === '批准' ? 'primary' : 'danger',
+            onClick: () =>
+              act(button, async () => {
+                await call(method, [item.id]);
+                showOk(`已${label} ${item.id}。`);
+                await load();
+              }),
+          });
+          row.append(button);
+        }
+      }
+      reviewBody.append(row);
+    }
+  }
+
+  function renderPeople(list) {
+    peopleBody.replaceChildren();
+    if (list.length === 0) {
+      peopleBody.append(ui.placeholder('还没有人物向量。'));
+      return;
+    }
+    for (const item of list) {
+      peopleBody.append(
+        ui.h(
+          'div',
+          null,
+          `${item.personId} · ${item.sampleCount} 条 · drift ${item.drift} · 面 ${item.facets.map((facet) => `${facet.name}:${facet.count}`).join(' ') || '无'} · 词 ${item.topTerms.join('、') || '无'}`,
+        ),
+      );
+    }
+  }
+
+  function renderEdges(list) {
+    edgesBody.replaceChildren();
+    if (list.length === 0) {
+      edgesBody.append(ui.placeholder('还没有关系边。'));
+      return;
+    }
+    for (const edge of list) {
+      edgesBody.append(
+        ui.h(
+          'div',
+          null,
+          `${edge.a} ↔ ${edge.b} · ${edge.kinds.join('、') || '互动'} · ${edge.weight} 次 · drift ${edge.drift >= 0 ? '+' : ''}${edge.drift}`,
+        ),
+      );
+    }
+  }
+
+  async function doSearch() {
+    const filter = {};
+    if (kind !== 'all') filter.kind = kind;
+    if (person.trim() !== '') filter.person = person.trim();
+    const list = await call('search', [query, filter]);
+    renderResults(list);
+    showOk(`找到 ${list.length} 条。`);
+  }
+
+  function download(name, value) {
+    const blob = new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function addAction(label, run, variant) {
+    const button = ui.button(label, {
+      size: 'sm',
+      ...(variant === undefined ? {} : { variant }),
+      onClick: () => act(button, run),
+    });
+    maintenanceRow.append(button);
+  }
+
+  addAction('重建索引', async () => {
+    const report = await call('rebuild');
+    showOk(`重建完成：人物 ${report.people} · 关系边 ${report.edges} · 快照 ${report.snapshots}。`);
+    await load();
+  });
+  addAction('压缩墓碑', async () => {
+    const report = await call('compact');
+    showOk(`已压缩：清掉 ${report.dropped} 条墓碑。`);
+    await load();
+  });
+  addAction('导出全部', async () => {
+    const bundle = await call('export');
+    download(`humanlike-memory-${Date.now()}.json`, bundle);
+    showOk('已导出全部记忆。');
+  });
+  addAction('导出此人', async () => {
+    if (person.trim() === '') throw new Error('先在「人物」输入框填一个 id');
+    const bundle = await call('export', [person.trim()]);
+    download(`humanlike-memory-${person.trim()}-${Date.now()}.json`, bundle);
+    showOk(`已导出 ${person.trim()}。`);
+  });
+  addAction('导入 JSON', async () => {
+    const parsed = JSON.parse(importText);
+    const report = await call('import', [parsed, 'merge']);
+    showOk(`已导入 ${report.imported} 条（跳过 ${report.skipped} 条，${report.mode}）。`);
+    await load();
+  });
+  addAction(
+    '清空全部',
+    async () => {
+      if (typeof confirm === 'function' && !confirm('清空全部记忆、关系与审核队列？')) return;
+      await call('clear', ['all']);
+      showOk('已清空。');
+      await load();
+    },
+    'danger',
+  );
+
+  async function load() {
+    try {
+      const state = await call('status');
+      renderStatus(state);
+      renderSettings(state.settings);
+      const [people, edges, review] = await Promise.all([
+        call('people'),
+        call('edges'),
+        call('review', ['pending']),
+      ]);
+      renderPeople(people);
+      renderEdges(edges);
+      renderReview(review);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  void load();
+}
+
 export default {
   panels: {
     [PANEL]: { mount },
     [RECEIPTS]: { mount: mountReceipts },
     [PROACTIVE]: { mount: mountProactive },
+    [MEMORY]: { mount: mountMemory },
   },
 };

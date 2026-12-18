@@ -23,6 +23,7 @@ import {
   mmr,
   redactMemoryText,
   rememberRecord,
+  renderMemoryInjection,
   retrieveMemory,
   scoreMemory,
   sweepRetention,
@@ -48,6 +49,7 @@ function record(
   const at = options.at ?? NOW;
   return {
     id,
+    kind: 'text',
     text,
     summary: clipText(text, 80),
     importance: options.importance ?? 0.5,
@@ -212,9 +214,59 @@ test('保留期：超期记录被清理并留墓碑', () => {
     record('m1', '过期', { at: NOW - 200 * 86_400_000 }),
     record('m2', '还在期内', { at: NOW - 10 * 86_400_000 }),
   ]);
-  assert.equal(sweepRetention(data, NOW, 180), 1);
+  const report = sweepRetention(data, NOW, 180);
+  assert.equal(report.records, 1);
   assert.deepEqual(data.records.map((item) => item.id), ['m2']);
   assert.deepEqual(data.tombstones.map((item) => item.id), ['m1']);
+});
+
+test('保留期也清审核、人物向量、关系边与周快照，不只清 records', () => {
+  const old = NOW - 200 * 86_400_000;
+  const data = dataWith([record('m1', '过期', { at: old })]);
+  data.review = [
+    {
+      id: 'r1',
+      kind: 'profile',
+      key: 'profile:u-a',
+      text: '旧印象',
+      confidence: 0.5,
+      status: 'pending',
+      at: old,
+      personId: 'u-a',
+      evidenceIds: [],
+      context: '',
+    },
+  ];
+  data.people['u-a'] = {
+    personId: 'u-a',
+    overall: hashEmbed('旧'),
+    facets: {},
+    sampleCount: 1,
+    updatedAt: old,
+    drift: 0,
+  };
+  data.edges['u-a|u-b'] = {
+    id: 'u-a|u-b',
+    a: 'u-a',
+    b: 'u-b',
+    kinds: ['同群'],
+    weight: 1,
+    evidence: [],
+    firstAt: old,
+    lastAt: old,
+    weekly: {},
+    drift: 0,
+  };
+  data.snapshots = [{ week: '2026-W01', at: old, people: {}, edges: {} }];
+  const report = sweepRetention(data, NOW, 180);
+  assert.deepEqual(
+    { review: report.review, people: report.people, edges: report.edges, snapshots: report.snapshots },
+    { review: 1, people: 1, edges: 1, snapshots: 1 },
+  );
+  assert.deepEqual(data.review, []);
+  assert.deepEqual(data.people, {});
+  assert.deepEqual(data.edges, {});
+  assert.deepEqual(data.snapshots, []);
 });
 
 test('融合权重：五项相加为 1，分数按公式可复算', () => {
@@ -318,4 +370,43 @@ test('墓碑带作用域：按人/按会话统计时不串到别人', () => {
   const scopeB = memoryScopeOf('private:u-b', new Set(['private:u-b']), new Set(['u-b']));
   assert.deepEqual(tombstonesInScope(data, scopeA).map((item) => item.id), ['m1']);
   assert.deepEqual(tombstonesInScope(data, scopeB).map((item) => item.id), ['m2']);
+});
+
+test('注入总预算：往事与已确认印象合计不超预算', () => {
+  const data = dataWith(
+    Array.from({ length: 12 }, (_, index) =>
+      record(`m${index + 1}`, `关于茶的往事第 ${index} 条：喜欢乌龙茶和点心`, { personId: 'u-a' }),
+    ),
+  );
+  data.review = [
+    {
+      id: 'r1',
+      kind: 'profile',
+      key: 'profile:u-a',
+      text: '印象：u-a 喜欢乌龙茶',
+      confidence: 0.6,
+      status: 'approved',
+      at: NOW,
+      personId: 'u-a',
+      evidenceIds: [],
+      context: '',
+    },
+    {
+      id: 'r2',
+      kind: 'idiom',
+      key: 'idiom:abc',
+      text: '梗：喝茶的时候总说「真香」',
+      confidence: 0.6,
+      status: 'approved',
+      at: NOW,
+      personId: 'u-a',
+      evidenceIds: [],
+      context: '',
+    },
+  ];
+  const scope = memoryScopeOf('private:u-a', new Set(['private:u-a']), new Set(['u-a']));
+  const text = renderMemoryInjection(data, scope, '茶', NOW, 'UTC', 120);
+  assert.ok(text !== undefined);
+  assert.ok(text.length <= 120, `总预算被突破：${text.length}\n${text}`);
+  assert.match(text, /已确认的印象/);
 });

@@ -27,6 +27,7 @@
  */
 export {
   MEMORY_DIM,
+  MEMORY_EMBEDDING,
   MEMORY_MODEL_ID,
   bm25,
   clipText,
@@ -37,17 +38,49 @@ export {
   l2Normalize,
   memoryFeatures,
   memoryHash,
+  memoryTagOf,
   normalizeImportance,
+  normalizeMime,
   redactMemoryText,
+  singleLine,
   tokenize,
 } from './memory/embedding.ts';
 export type {
   MemoryArchive,
   MemoryData,
+  MemoryKind,
+  MemoryMedia,
   MemoryRecord,
   MemoryTombstone,
+  NewMemoryInput,
+  PersonFacet,
+  PersonFacetVector,
+  PersonVector,
+  RelationEdge,
   RememberOutcome,
+  RetentionReport,
+  ReviewCandidate,
+  ReviewKind,
+  ReviewStatus,
+  WeekSnapshot,
 } from './memory/store.ts';
+export {
+  EDGE_KINDS,
+  MEMORY_MENTIONS_MAX,
+  MEMORY_TAG_ITEMS_MAX,
+  MEMORY_TAG_MAX,
+  MEMORY_TOMBSTONE_CAP,
+  PERSON_FACETS,
+  REVIEW_KINDS,
+  REVIEW_STATUSES,
+  edgeIdOf,
+  edgeTouches,
+  mediaOf,
+  newMemoryRecord,
+  recordFieldsOf,
+  stringListOf,
+} from './memory/store.ts';
+export type { EdgeKind } from './memory/store.ts';
 export {
   DAY_MS,
   MEMORY_HALF_LIFE_DAYS,
@@ -99,4 +132,40 @@ export {
   renderMemoryInjection,
   whoTag,
 } from './memory/note.ts';
+export type { ContextTagInput, ImageDescriptor, ImageDescriptorInput } from './memory/images.ts';
+export { contextTags, emojiTags, imageDescriptor, latestImageBlob, resolveBlob, sha256Prefix } from './memory/images.ts';
+export type { RebuildReport } from './memory/relations.ts';
+export {
+  driftHints,
+  facetOf,
+  isoWeekKey,
+  personMetaOf,
+  previousWeek,
+  rebuildDerived,
+  topTermsOf,
+  weekStartMs,
+} from './memory/relations.ts';
+export type { ReviewInput } from './memory/review.ts';
+export {
+  REVIEW_CONTEXT_MAX,
+  REVIEW_MAX,
+  REVIEW_PROMPT_BUDGET,
+  REVIEW_TEXT_MAX,
+  decideReview,
+  enqueueReview,
+  generateCandidates,
+  reviewCounts,
+  reviewCountsInScope,
+  reviewInScope,
+  reviewLines,
+} from './memory/review.ts';
+export type { BundleOptions, BundlePerson, BundleRecord, ImportMode, ImportReport, MemoryBundle } from './memory/bundle.ts';
+export {
+  MEMORY_BUNDLE_FORMAT,
+  MEMORY_BUNDLE_VERSION,
+  buildMemoryBundle,
+  importMemoryBundle,
+} from './memory/bundle.ts';
+export { MEMORY_PANEL, MEMORY_PANEL_FACTS, invokeMemoryPanel } from './memory/panel.ts';
+export type { MemoryPanelEnvironment } from './memory/panel.ts';
 export { MEMORY_IMPLEMENTATIONS } from './memory/tools.ts';

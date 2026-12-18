@@ -39,6 +39,7 @@ import { TRIGGER_VOCABULARY, planTurn } from 'humanlike-playbook-schema';
 import type { ModuleManifest, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
 import { channelTexts } from './channels.ts';
 import { WORLD_ID } from './identity.ts';
+import type { IncomingImageBlob } from './registry.ts';
 
 /** 附注事件类型；describe.events 与推送共用。 */
 export const TURN_NOTE_TYPE = `${WORLD_ID}.turn_note`;
@@ -401,6 +402,11 @@ export interface TurnContext {
    * 闲置判定用它，不用进程时钟去猜「多久没来了」。
    */
   readonly lastIncomingAt?: Date;
+  /**
+   * 本批来信携带的图片附件引用（只有句柄与描述，不含字节）。
+   * 自动选图只看这里：历史附件不属于这一轮，读取它会把上一张图并进新记录。
+   */
+  readonly imageBlobs: readonly IncomingImageBlob[];
 }
 
 /**
@@ -424,12 +430,24 @@ export function turnContextsOf(
     const senderKeys = new Set<string>(previous?.get(sessionKey)?.senderKeys ?? []);
     // 发言人只取本批：上一批的人不是当前发言人。
     const speakerIds = new Set<string>();
+    const imageBlobs: IncomingImageBlob[] = [];
     let lastIncomingMs: number | undefined;
     for (const event of group) {
       const senderKey = typeof event.senderKey === 'string' ? event.senderKey.trim() : '';
       if (senderKey !== '') senderKeys.add(senderKey);
       const speaker = speakerOf(event.meta);
       if (speaker !== '') speakerIds.add(speaker);
+      for (const blob of event.blobs ?? []) {
+        if (!blob.mime.toLowerCase().startsWith('image/')) continue;
+        imageBlobs.push({
+          handle: blob.handle,
+          mime: blob.mime,
+          ...(blob.name === undefined ? {} : { name: blob.name }),
+          fallbackText: blob.fallbackText,
+          senderKey,
+          ...(speaker === '' ? {} : { senderId: speaker }),
+        });
+      }
       const ms = Date.parse(event.ts);
       if (Number.isFinite(ms)) lastIncomingMs = lastIncomingMs === undefined ? ms : Math.max(lastIncomingMs, ms);
     }
@@ -441,6 +459,7 @@ export function turnContextsOf(
       evaluable: TURN_TRIGGER_TOKENS,
       senderKeys,
       speakerIds,
+      imageBlobs,
       ...(lastIncomingMs === undefined ? {} : { lastIncomingAt: new Date(lastIncomingMs) }),
     });
   }

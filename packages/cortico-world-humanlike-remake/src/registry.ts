@@ -40,6 +40,30 @@ export interface FetchResponseLike {
   text(): Promise<string>;
 }
 
+/** 附件字节的只读结果：不暴露保存入口。 */
+export interface BlobData {
+  readonly bytes: Uint8Array;
+  readonly mime: string;
+}
+
+/** 附件句柄解析端口（log:/mem:）；没有端口时返回 null。 */
+export type BlobPort = (handle: string) => BlobData | null;
+
+/**
+ * 当轮来信里的图片附件引用：只有句柄与描述，不含字节。
+ * 它只来自当轮来信（不是历史），并带发送者信息，自动选图时能判断是否唯一。
+ */
+export interface IncomingImageBlob {
+  readonly handle: string;
+  readonly mime: string;
+  readonly name?: string;
+  readonly fallbackText: string;
+  /** 附件所属来信的发送者键（会话/频道键）。 */
+  readonly senderKey: string;
+  /** 附件所属来信的发言人 id（信封 sender 归一化）；没有就是 undefined。 */
+  readonly senderId?: string;
+}
+
 /**
  * 网络端口：实现不直接摸全局 fetch，由壳注入。
  * 生产是全局 fetch，测试是假实现；调用方自己负责 https 允许清单、超时与「不重试」。
@@ -112,6 +136,16 @@ export interface ImplementationContext {
    * 生产由壳注入全局 fetch，测试注入假实现。
    */
   readonly fetch?: FetchPort;
+  /**
+   * 附件句柄解析端口（log:/mem:）；入口不提供时为 undefined。
+   * 只用于对已有附件做哈希/读字节，不提供保存新附件的入口。
+   */
+  readonly blob?: BlobPort;
+  /**
+   * 当轮来信里的图片附件引用（不含历史、不含字节）。
+   * 自动选图只在这里看：历史图片不属于这一轮，别人的图片也不猜。
+   */
+  readonly imageBlobs?: readonly IncomingImageBlob[];
   /**
    * 同包内 affinity 模块的人物档案只读端口；包内没有该模块、它本轮未挂载或入口不提供时
    * 为 undefined。只按 personId 归一化查询（private: 是路由前缀，不是身份），

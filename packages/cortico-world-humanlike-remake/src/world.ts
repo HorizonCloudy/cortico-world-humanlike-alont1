@@ -109,6 +109,7 @@ import {
   type RegisteredImplementation,
 } from './registry.ts';
 import { personProfileOf } from './implementations/affinity.ts';
+import { MEMORY_PANEL, MEMORY_PANEL_FACTS, MEMORY_RETENTION_DAYS, invokeMemoryPanel } from './implementations/memory.ts';
 import { ModuleStateStore } from './state.ts';
 import { PROACTIVE_PANEL, invokeProactive } from './proactive/panel.ts';
 import { ProactiveScheduler } from './proactive/scheduler.ts';
@@ -1135,6 +1136,8 @@ export class HumanlikeRemakeWorld implements World {
       now: this.clock.wallNow(),
       timezone: this.opts.timezone,
       fetch: this.fetchPort,
+      // 附件句柄解析：实现只能读已有附件，不能保存新附件。
+      blob: (handle) => host.blob(handle),
       ...(personProfile === undefined ? {} : { personProfile }),
       ...(detail === undefined ? {} : { detail }),
       // 主动联系意图的登记入口：实现只能登记，发送由调度器另行决定。
@@ -1225,6 +1228,12 @@ export class HumanlikeRemakeWorld implements World {
           title: '主动联系',
           description: '查看静默时段、间隔、额度与待发意图；接受或婉拒一次联系，婉拒会拉长下一次间隔。',
         },
+        {
+          id: MEMORY_PANEL,
+          title: '记忆维护',
+          description:
+            '查看记忆后端状态，搜索与过滤，固定/编辑/合并/删除/看邻域；人物向量、关系边与审核队列；重建、压缩、导出、导入与清空。',
+        },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
       config: [HUMANLIKE_REMAKE_CONFIG_GROUP],
@@ -1267,6 +1276,7 @@ export class HumanlikeRemakeWorld implements World {
         args,
       );
     }
+    if (panel === MEMORY_PANEL) return this.invokeMemoryPanel(method, args);
     // 旧配置与旧档的一次性导入（#15）：预览只读；导入与回滚是写操作，
     // 由导入服务在每个写点前复读写权，失去写权时停止并保留现场。
     if (panel === AUTHORIZATION_PANEL && Object.hasOwn(LEGACY_IMPORT_METHODS, method)) {
@@ -1300,6 +1310,60 @@ export class HumanlikeRemakeWorld implements World {
         },
       },
       panel,
+      method,
+      args,
+    );
+  }
+
+  /**
+   * 记忆维护面板：状态存档仍走本包本模块的命名空间，写权守卫与工具写同一个闸。
+   * 没有挂载包/没有记忆模块时直接报错，不返回空表冒充「没有数据」。
+   */
+  private invokeMemoryPanel(method: string, args: unknown[]): unknown {
+    if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
+    const pack = this.packState.pack;
+    const module = pack.modules.find((item) =>
+      item.tools.some((tool) => tool.implementation.startsWith('builtin.memory_')),
+    );
+    if (module === undefined) throw new Error('当前包没有记忆模块');
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const settings = this.panelSettings(pack);
+    // 挂载状态按「发言人已知」这一正常前置规划：面板 RPC 本身就有会话，
+    // 不能用无上下文的 speaker_unknown 事实得出「永远未挂载」的假结论。
+    const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, new Set(['speaker_known']));
+    return invokeMemoryPanel(
+      {
+        state: new ModuleStateStore(
+          this.stateRoot(),
+          pack.playbook.id,
+          module.id,
+          () => this.writerBlocked('panel'),
+        ),
+        now: () => this.clock.wallNow().getTime(),
+        assertWritable: () => {
+          const blocked = this.writerBlocked('panel');
+          if (blocked !== undefined) throw new Error(`记忆操作被拒：${blocked}`);
+        },
+        settings: () => ({
+          pack: { id: pack.playbook.id, version: pack.playbook.version },
+          module: {
+            id: module.id,
+            enabled: this.moduleEnabled(pack, module.enabledBy ?? 'memory.enabled'),
+          },
+          preset: this.presetOf(pack),
+          presetSupported: this.presetSupported(pack),
+          panel: { ...settings },
+          defaults: Object.fromEntries(defaults),
+          ...MEMORY_PANEL_FACTS,
+          retentionDays: MEMORY_RETENTION_DAYS,
+        }),
+        pack: () => ({
+          id: pack.playbook.id,
+          version: pack.playbook.version,
+          moduleId: module.id,
+          mounted: plan.mounted.some((item) => item.id === module.id),
+        }),
+      },
       method,
       args,
     );

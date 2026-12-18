@@ -31,6 +31,7 @@ import {
   memoryExec,
   memoryHarness,
   memoryInvokePanel,
+  memoryPanel,
   type MemoryHarness,
 } from './helpers/memory-pack.ts';
 import { ManualClock } from './helpers/clock.ts';
@@ -290,7 +291,7 @@ test('面板停用后不挂载、不注入，工具也不可用', async (t) => {
   assert.match(recall, /不挂载/);
 });
 
-test('保留期：统计/维护入口清理超期记录并落盘，读路径只过滤', async (t) => {
+test('保留期：统计只过滤，维护入口清理并落盘', async (t) => {
   const clock = new ManualClock(new Date('2026-12-18T00:00:00Z'));
   const h = await memoryHarness(t, { clock });
   await memoryAskPrivate(h, '在吗');
@@ -304,8 +305,14 @@ test('保留期：统计/维护入口清理超期记录并落盘，读路径只�
   state.records[0]!.lastRepeatAt = old;
   writeFileSync(path, JSON.stringify(state));
 
+  // 读路径只过滤：统计说 0 条可见，但档案不动。
   const stats = textOf(await memoryExec(h, 'memory', 'memory_stats', {}));
-  assert.match(stats, /本次清理 1 条超期记忆/);
+  assert.match(stats, /当前可见 0 条/);
+  assert.ok(readFileSync(path, 'utf8').includes('很久以前的事'), '读路径不删档案');
+
+  // 维护入口（面板重建）先扫保留期再重建，并把结果落盘。
+  const rebuilt = (await memoryPanel(h, 'rebuild')) as { swept: { records: number } };
+  assert.equal(rebuilt.swept.records, 1);
   const stored = readFileSync(path, 'utf8');
   assert.ok(!stored.includes('很久以前的事'), '超期正文应已从档案里删除');
   const recall = textOf(await memoryExec(h, 'memory', 'memory_recall', { query: '很久以前' }));
@@ -404,4 +411,22 @@ test('同一内容重复记：进入实现去重分支，只累加不新增条�
   assert.match(stats, /当前可见 1 条/);
   const detail = textOf(await memoryExec(h, 'memory', 'memory_inspect', { id: 'm1' }));
   assert.match(detail, /重复记过 1 次/);
+});
+
+test('memory_stats 只报当前作用域的人物向量与审核数，不报全局数', async (t) => {
+  const h = await memoryHarness(t, { scopes: [MEMORY_SESSION_A, MEMORY_SESSION_B] });
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '对方喜欢乌龙茶' }, { operationId: 'op-scope' });
+
+  const statsA = textOf(await memoryExec(h, 'memory', 'memory_stats', {}));
+  assert.match(statsA, /人物向量 1 个（当前作用域）/);
+  assert.match(statsA, /审核 待 1 \/ 准 0 \/ 拒 0/);
+
+  // 先让 B 有一封来信，模块才挂载（没有当轮事实时工具入口本来就会拒绝）。
+  await memoryAskPrivateB(h, '你好');
+  const statsB = textOf(
+    await memoryExec(h, 'memory', 'memory_stats', {}, { session: MEMORY_SESSION_B }),
+  );
+  assert.match(statsB, /人物向量 0 个（当前作用域）/);
+  assert.match(statsB, /审核 待 0 \/ 准 0 \/ 拒 0/);
 });

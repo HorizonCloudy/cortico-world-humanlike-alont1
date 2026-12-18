@@ -19,7 +19,29 @@ tools:
         importance:
           type: number
           description: 0~1；不填时按启发式估算
-      required: [text]
+        image:
+          type: boolean
+          description: 图片模式：只做内容哈希与上下文标签，不做 OCR/视觉描述
+        tags:
+          type: array
+          items: {type: string}
+          description: 图片的上下文标签（表情、贴纸、旁边文字），最多 16 项；只在 image true 时可用
+        nearbyText:
+          type: string
+          description: 图片旁边的文字；只用于抽标签，不当成图片内容；只在 image true 时可用
+        mentions:
+          type: array
+          items: {type: string}
+          description: 这条记录 @ 到的当前会话发言人 id，最多 8 人
+        replyTo:
+          type: string
+          description: 这条记录回复的当前会话发言人 id（回复链）
+        handle:
+          type: string
+          description: 可选附件句柄（log:/mem:）；只在 image true 时可用，有字节时按字节哈希，没有就退回上下文哈希
+        mime:
+          type: string
+          description: 可选的图片 MIME（只接受 image/*）；只在 image true 时可用，非图片类型直接拒绝
       additionalProperties: false
     output: {text: string}
   - id: memory_recall

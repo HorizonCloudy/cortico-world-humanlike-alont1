@@ -1,0 +1,440 @@
+/**
+ * memory-2 维护面板（#17）：状态、搜索过滤、结果操作、审核、维护、参数校验、
+ * 重建一致性与设置镜像。除写权拒绝的单测外，全部走 World 的面板 RPC，不直连实现内部。
+ */
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  MEMORY_GROUP_SESSION,
+  MEMORY_PACK_ID,
+  MEMORY_SESSION_A,
+  MEMORY_SESSION_B,
+  memoryAsk,
+  memoryAskPrivate,
+  memoryAskPrivateB,
+  memoryAuthorizeAndExec,
+  memoryExec,
+  memoryHarness,
+  memoryPanel,
+  type MemoryHarness,
+} from './helpers/memory-pack.ts';
+import { emptyMemoryData, invokeMemoryPanel } from '../src/implementations/memory.ts';
+import type { ImplementationState } from '../src/state.ts';
+import { ManualClock } from './helpers/clock.ts';
+import { textOf } from './helpers/world.ts';
+
+const statePath = (h: MemoryHarness): string => join(h.stateRoot, MEMORY_PACK_ID, 'memory', 'index.json');
+
+interface StoredState {
+  records: Array<{ id: string; text: string; pinned?: boolean; kind?: string }>;
+  people: Record<string, unknown>;
+  edges: Record<string, unknown>;
+  snapshots: unknown[];
+  review: Array<{ id: string; kind: string; status: string; text: string }>;
+  tombstones: Array<{ id: string }>;
+  derivedAt?: number;
+}
+
+const readState = (h: MemoryHarness): StoredState =>
+  JSON.parse(readFileSync(statePath(h), 'utf8')) as StoredState;
+
+const derivedJson = (h: MemoryHarness): string => {
+  const state = readState(h);
+  return JSON.stringify({ people: state.people, edges: state.edges, snapshots: state.snapshots });
+};
+
+test('面板状态/搜索/详情/邻域/人物/关系/设置镜像', async (t) => {
+  const h = await memoryHarness(t, {
+    scopes: [MEMORY_SESSION_A, MEMORY_SESSION_B, MEMORY_GROUP_SESSION],
+  });
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '对方喜欢乌龙茶' }, { operationId: 'op-tea' });
+  await memoryExec(h, 'memory', 'memory_remember', {
+    text: '狗头表情',
+    image: true,
+    tags: ['表情包'],
+  });
+
+  // 群聊里两个人各记一条：产生「同群」关系边。
+  await memoryAsk(h, '大家好', { senderKey: 'group:g1', sessionKey: MEMORY_GROUP_SESSION, sender: 'u-a' });
+  await memoryAuthorizeAndExec(
+    h,
+    'memory',
+    'memory_remember',
+    { text: '群里聊过的事', person: 'u-a' },
+    { operationId: 'op-group-a', session: MEMORY_GROUP_SESSION },
+  );
+  await memoryAsk(h, '我也在', { senderKey: 'group:g1', sessionKey: MEMORY_GROUP_SESSION, sender: 'u-b' });
+  await memoryExec(h, 'memory', 'memory_remember', { text: '我也记得', person: 'u-b' }, { session: MEMORY_GROUP_SESSION });
+
+  const status = (await memoryPanel(h, 'status')) as {
+    counts: { records: number; images: number; people: number; edges: number; review: { pending: number } };
+    backend: { modelId: string; network: boolean; model: boolean };
+    settings: { module: { enabled: boolean }; embedding: string; imageMode: string; reviewRequired: boolean };
+  };
+  assert.ok(status.counts.records >= 4);
+  assert.equal(status.counts.images, 1);
+  assert.ok(status.counts.people >= 2);
+  assert.ok(status.counts.edges >= 1);
+  assert.equal(status.backend.network, false);
+  assert.equal(status.backend.model, false);
+  assert.equal(status.settings.module.enabled, true);
+  assert.equal(status.settings.embedding, 'hash');
+  assert.equal(status.settings.imageMode, 'hash+tags');
+  assert.equal(status.settings.reviewRequired, true);
+
+  const hits = (await memoryPanel(h, 'search', ['乌龙茶', {}])) as Array<{ id: string; summary: string }>;
+  assert.ok(hits.some((hit) => hit.summary.includes('乌龙茶')));
+  const images = (await memoryPanel(h, 'search', ['', { kind: 'image' }])) as Array<{ id: string; kind: string }>;
+  assert.equal(images.length, 1);
+  assert.equal(images[0]!.kind, 'image');
+
+  const detail = (await memoryPanel(h, 'get', [images[0]!.id])) as {
+    kind: string;
+    media: { tags: string[] };
+    vectorDim: number;
+    personVector: { personId: string; facets: Array<{ name: string; count: number }> } | null;
+  };
+  assert.equal(detail.kind, 'image');
+  assert.ok(detail.media.tags.includes('表情包'));
+  assert.equal(detail.vectorDim, 384);
+  // 面板 get 只给人物元数据：没有 overall，也没有任何向量数组。
+  assert.ok(!('overall' in (detail.personVector ?? {})), '人物向量整体质心不外发');
+  assert.ok(!JSON.stringify(detail.personVector).includes('"vector"'), '人物向量不发给浏览器');
+
+  const neighbors = (await memoryPanel(h, 'neighbors', [images[0]!.id, 3])) as Array<{ id: string; score: number }>;
+  assert.ok(neighbors.length >= 1);
+  assert.ok(neighbors.every((item) => item.id !== images[0]!.id));
+
+  const people = (await memoryPanel(h, 'people')) as Array<{ personId: string; facets: Array<{ name: string }> }>;
+  assert.ok(people.some((person) => person.personId === 'u-a' && person.facets.length > 0));
+  const edges = (await memoryPanel(h, 'edges')) as Array<{ a: string; b: string; kinds: string[]; weight: number }>;
+  assert.ok(edges.some((edge) => edge.kinds.includes('同群')));
+  const filteredEdges = (await memoryPanel(h, 'edges', [{ person: 'u-a', kind: '同群', minWeight: 1 }])) as Array<{
+    a: string;
+    b: string;
+  }>;
+  assert.ok(filteredEdges.length >= 1);
+  assert.ok(filteredEdges.every((edge) => edge.a === 'u-a' || edge.b === 'u-a'));
+  assert.equal(h.fetchCalls(), 0);
+});
+
+test('审核队列：批准前不进提示词，批准后进，拒绝不进', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '对方喜欢乌龙茶' }, { operationId: 'op-tea' });
+
+  const pending = (await memoryPanel(h, 'review', ['pending'])) as Array<{ id: string; kind: string; text: string }>;
+  const profile = pending.find((item) => item.kind === 'profile');
+  assert.ok(profile, '新提取的画像候选应先进队列');
+
+  const before = await memoryAskPrivate(h, '乌龙茶');
+  assert.doesNotMatch(before ?? '', /## 已确认的印象/);
+  assert.doesNotMatch(before ?? '', /\[印象\]/);
+
+  await memoryPanel(h, 'approve', [profile.id]);
+  const after = await memoryAskPrivate(h, '乌龙茶');
+  assert.match(after ?? '', /## 已确认的印象/);
+  assert.match(after ?? '', /\[印象\] 印象：u-a/);
+
+  // 再造一个梗候选并拒绝：它不能出现在提示词里。
+  await memoryExec(h, 'memory', 'memory_remember', { text: '这个梗真好笑', importance: 0.7 });
+  const pending2 = (await memoryPanel(h, 'review', ['pending'])) as Array<{ id: string; kind: string }>;
+  const idiom = pending2.find((item) => item.kind === 'idiom');
+  assert.ok(idiom, '梗候选应进队列');
+  await memoryPanel(h, 'reject', [idiom.id]);
+  const afterReject = await memoryAskPrivate(h, '梗');
+  assert.doesNotMatch(afterReject ?? '', /\[梗\]/);
+  // 已处理的候选不能再改口。
+  await assert.rejects(memoryPanel(h, 'approve', [idiom.id]), /已经处理过/);
+  assert.equal(h.fetchCalls(), 0);
+});
+
+test('维护：固定/编辑/合并/删除/重建/压缩/导出/导入/清空', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '第一条' }, { operationId: 'op-1' });
+  await memoryExec(h, 'memory', 'memory_remember', { text: '第二条' }, { operationId: 'op-2' });
+
+  await memoryPanel(h, 'pin', ['m1', true]);
+  assert.equal(readState(h).records.find((record) => record.id === 'm1')!.pinned, true);
+
+  await memoryPanel(h, 'edit', ['m1', { text: '改过的第一条', importance: 0.9 }]);
+  const edited = textOf(await memoryExec(h, 'memory', 'memory_recall', { query: '改过的第一条' }));
+  assert.match(edited, /改过的第一条/);
+
+  const merged = (await memoryPanel(h, 'merge', ['m1', 'm2'])) as { into: string; mergedFrom: string };
+  assert.equal(merged.into, 'm2');
+  assert.equal(merged.mergedFrom, 'm1');
+  assert.equal(readState(h).records.length, 1);
+
+  const rebuild = (await memoryPanel(h, 'rebuild')) as { people: number; edges: number; snapshots: number };
+  assert.ok(rebuild.people >= 1);
+  assert.ok(rebuild.snapshots >= 1);
+
+  const bundle = await memoryPanel(h, 'export');
+  await memoryPanel(h, 'clear', ['records']);
+  assert.equal(readState(h).records.length, 0);
+  const imported = (await memoryPanel(h, 'import', [bundle, 'merge'])) as { imported: number; mode: string };
+  assert.equal(imported.imported, 1);
+  assert.equal(imported.mode, 'merge');
+  const restored = (await memoryPanel(h, 'search', ['改过'])) as Array<{ id: string }>;
+  assert.equal(restored.length, 1);
+
+  await memoryPanel(h, 'compact');
+  await memoryPanel(h, 'remove', [restored[0]!.id]);
+  assert.equal(readState(h).records.length, 0);
+
+  await memoryPanel(h, 'clear', ['all']);
+  const state = readState(h);
+  assert.equal(state.records.length, 0);
+  assert.equal(state.review.length, 0);
+  assert.equal(h.fetchCalls(), 0);
+});
+
+test('面板 RPC 参数校验：类型、范围、未知字段与未知方法都拒绝', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '一条记忆' }, { operationId: 'op-1' });
+
+  await assert.rejects(memoryPanel(h, 'search', [123]), /query 必须是字符串/);
+  await assert.rejects(memoryPanel(h, 'search', ['x', { nope: 1 }]), /不支持字段 nope/);
+  await assert.rejects(memoryPanel(h, 'search', ['x', { k: 0 }]), /filter\.k 必须在 1–100/);
+  await assert.rejects(memoryPanel(h, 'pin', []), /pin 接受 id 与可选 pinned/);
+  await assert.rejects(memoryPanel(h, 'pin', ['m1', 'yes']), /pinned 必须是布尔值/);
+  await assert.rejects(memoryPanel(h, 'edit', ['m1', { nope: 1 }]), /不支持字段 nope/);
+  await assert.rejects(memoryPanel(h, 'edit', ['m1', { importance: 2 }]), /importance 必须在 0–1/);
+  await assert.rejects(memoryPanel(h, 'neighbors', ['m1', 0]), /k 必须在 1–20/);
+  await assert.rejects(memoryPanel(h, 'review', ['bogus']), /status 只能是/);
+  await assert.rejects(memoryPanel(h, 'approve', ['r999']), /没有找到审核候选/);
+  await assert.rejects(memoryPanel(h, 'import', [{ records: 'no' }]), /不认识的 bundle/);
+  await assert.rejects(
+    memoryPanel(h, 'import', [{ format: 'humanlike-memory-bundle', version: 1, records: 'no' }]),
+    /bundle\.records 必须是数组/,
+  );
+  await assert.rejects(memoryPanel(h, 'import', [{ version: 9, records: [] }]), /不认识的 bundle/);
+  await assert.rejects(memoryPanel(h, 'import', [{ records: [] }, 'bogus']), /mode 只能是/);
+  await assert.rejects(memoryPanel(h, 'clear', ['bogus']), /target 只能是/);
+  await assert.rejects(memoryPanel(h, 'clear', []), /clear 只接受一个参数（target）/);
+  await assert.rejects(memoryPanel(h, 'nope', []), /未知的记忆面板方法/);
+  await assert.rejects(memoryPanel(h, 'status', ['extra']), /status 不接受参数/);
+});
+
+test('重建索引后检索结果与派生索引一致（先改坏再重建）', async (t) => {
+  // 固定时钟：不依赖「授权 8 天后过期」之类的偶然，写入必须每条都成功。
+  const clock = new ManualClock(new Date('2026-12-01T00:00:00Z'));
+  const h = await memoryHarness(t, { clock });
+  await memoryAskPrivate(h, '在吗');
+  const texts = ['喜欢乌龙茶', '喜欢咖啡', '周末去爬山', '咖啡和乌龙茶都爱', '周末也想喝茶'];
+  for (const [index, text] of texts.entries()) {
+    // 第一次写要过 B 级确认；固定时钟下同一启用期内的后续写入直接执行。
+    const receipt =
+      index === 0
+        ? (await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text }, { operationId: `op-${index}` }))
+            .after
+        : textOf(await memoryExec(h, 'memory', 'memory_remember', { text }, { operationId: `op-${index}` }));
+    assert.match(receipt, /记好了/, `第 ${index} 条必须真的写入：${receipt}`);
+  }
+  assert.equal(readState(h).records.length, texts.length);
+
+  const before = (await memoryPanel(h, 'search', ['喜欢喝什么', { k: 10 }])) as Array<{ id: string }>;
+  const beforeIds = before.map((hit) => hit.id);
+  assert.ok(beforeIds.length >= 2);
+  const beforeDerived = derivedJson(h);
+
+  // 先把派生索引改坏（清掉人物/关系/快照），重建必须逐字节恢复：
+  // 否则「重建后一致」只是在比较两份都没变的文件。
+  await memoryPanel(h, 'clear', ['relations']);
+  assert.notEqual(derivedJson(h), beforeDerived, '清掉关系段后派生索引必须真的变了');
+
+  await memoryPanel(h, 'rebuild');
+
+  const after = (await memoryPanel(h, 'search', ['喜欢喝什么', { k: 10 }])) as Array<{ id: string }>;
+  assert.deepEqual(after.map((hit) => hit.id), beforeIds, '同一查询同一排序');
+  assert.equal(derivedJson(h), beforeDerived, '重建后的派生索引逐字节一致');
+  assert.equal(h.fetchCalls(), 0);
+});
+
+test('审核作用域：A 批准的印象只在 A 的私聊注入；B 私聊、群聊与工作场景都不注入', async (t) => {
+  const h = await memoryHarness(t, {
+    scopes: [MEMORY_SESSION_A, MEMORY_SESSION_B, MEMORY_GROUP_SESSION],
+  });
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '对方喜欢乌龙茶' }, { operationId: 'op-scope' });
+  const pending = (await memoryPanel(h, 'review', ['pending'])) as Array<{ id: string; kind: string }>;
+  const profile = pending.find((item) => item.kind === 'profile');
+  assert.ok(profile);
+  await memoryPanel(h, 'approve', [profile.id]);
+
+  const own = await memoryAskPrivate(h, '乌龙茶');
+  assert.match(own ?? '', /\[印象\] 印象：u-a/);
+
+  const other = await memoryAskPrivateB(h, '乌龙茶');
+  assert.doesNotMatch(other ?? '', /已确认的印象|\[印象\]/);
+
+  const group = await memoryAsk(h, '大家好', {
+    senderKey: 'group:g1',
+    sessionKey: MEMORY_GROUP_SESSION,
+    sender: 'u-b',
+  });
+  assert.doesNotMatch(group ?? '', /已确认的印象|\[印象\]/);
+
+  const work = await memoryAskPrivate(h, '这段源码报错，帮我看看堆栈');
+  assert.doesNotMatch(work ?? '', /已确认的印象|\[印象\]/);
+});
+
+test('导出/导入往返：记录、人物、关系、审核与墓碑一起恢复', async (t) => {
+  const h = await memoryHarness(t, { scopes: [MEMORY_GROUP_SESSION] });
+  await memoryAsk(h, '大家好', { senderKey: 'group:g1', sessionKey: MEMORY_GROUP_SESSION, sender: 'u-a' });
+  await memoryAuthorizeAndExec(
+    h,
+    'memory',
+    'memory_remember',
+    { text: 'A 说喜欢茶', person: 'u-a' },
+    { operationId: 'op-a', session: MEMORY_GROUP_SESSION },
+  );
+  await memoryAsk(h, '我也在', { senderKey: 'group:g1', sessionKey: MEMORY_GROUP_SESSION, sender: 'u-b' });
+  await memoryAuthorizeAndExec(
+    h,
+    'memory',
+    'memory_remember',
+    { text: 'B 说也喜欢茶', person: 'u-b' },
+    { operationId: 'op-b', session: MEMORY_GROUP_SESSION },
+  );
+  await memoryAsk(h, '还有我', { senderKey: 'group:g1', sessionKey: MEMORY_GROUP_SESSION, sender: 'u-c' });
+  await memoryAuthorizeAndExec(
+    h,
+    'memory',
+    'memory_remember',
+    { text: 'C 的临时记录', person: 'u-c' },
+    { operationId: 'op-c', session: MEMORY_GROUP_SESSION },
+  );
+  await memoryPanel(h, 'remove', ['m3']); // 留一条墓碑，不拆掉 A-B 关系
+  const before = readState(h);
+  assert.ok(Object.keys(before.edges).length >= 1, '导出前应有关系边');
+  assert.ok(before.review.length >= 1, '导出前应有审核候选');
+  assert.ok(before.tombstones.length >= 1, '导出前应有墓碑');
+
+  const bundle = await memoryPanel(h, 'export');
+  await memoryPanel(h, 'clear', ['all']);
+  const report = (await memoryPanel(h, 'import', [bundle, 'replace'])) as {
+    imported: number;
+    restored: string[];
+    rebuilt: string[];
+    legacy: boolean;
+  };
+  assert.equal(report.imported, 2);
+  assert.equal(report.legacy, false);
+  assert.deepEqual(report.restored, ['records', 'review', 'tombstones']);
+  assert.deepEqual(report.rebuilt, ['people', 'edges', 'snapshots']);
+
+  const after = readState(h);
+  assert.equal(after.records.length, 2);
+  assert.ok(Object.keys(after.people).length >= 2, 'people 从记录重建');
+  assert.ok(Object.keys(after.edges).length >= 1, 'edges 从记录重建');
+  assert.ok(after.review.length >= 1, 'review 原样恢复');
+  assert.ok(after.tombstones.length >= 1, 'tombstones 原样恢复');
+});
+
+test('搜索过滤：since / until / pinned / minScore 各生效', async (t) => {
+  const clock = new ManualClock(new Date('2026-12-10T00:00:00Z'));
+  const h = await memoryHarness(t, { clock });
+  await memoryAskPrivate(h, '在吗');
+  const start = clock.wallNow().getTime();
+  const receipts = [
+    (await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '早上的茶' }, { operationId: 'op-1' })).after,
+  ];
+  // 短步长：B 级授权按小时计，不走 8 天。
+  clock.advance(3_600_000);
+  receipts.push(textOf(await memoryExec(h, 'memory', 'memory_remember', { text: '一小时的咖啡' }, { operationId: 'op-2' })));
+  clock.advance(3_600_000);
+  receipts.push(textOf(await memoryExec(h, 'memory', 'memory_remember', { text: '两小时的茶点' }, { operationId: 'op-3' })));
+  for (const receipt of receipts) assert.match(receipt, /记好了/, receipt);
+
+  const oneHour = start + 3_600_000;
+  const all = (await memoryPanel(h, 'search', ['', {}])) as Array<{ id: string }>;
+  assert.equal(all.length, 3);
+  const since = (await memoryPanel(h, 'search', ['', { since: oneHour }])) as Array<{ id: string }>;
+  assert.equal(since.length, 2);
+  const until = (await memoryPanel(h, 'search', ['', { until: oneHour }])) as Array<{ id: string }>;
+  assert.equal(until.length, 2);
+
+  await memoryPanel(h, 'pin', ['m1', true]);
+  const pinned = (await memoryPanel(h, 'search', ['', { pinned: true }])) as Array<{ id: string }>;
+  assert.deepEqual(pinned.map((hit) => hit.id), ['m1']);
+  await memoryPanel(h, 'pin', ['m1', false]);
+  assert.equal(readState(h).records.find((record) => record.id === 'm1')!.pinned, undefined);
+
+  const strict = (await memoryPanel(h, 'search', ['茶', { minScore: 1 }])) as Array<{ id: string }>;
+  assert.equal(strict.length, 0, '满阈值不应有结果');
+  const loose = (await memoryPanel(h, 'search', ['茶', { minScore: 0 }])) as Array<{ id: string }>;
+  assert.ok(loose.length >= 2);
+});
+
+test('清空分段：relations 只清派生索引，review 只清队列，records 不动', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '一条记忆' }, { operationId: 'op-1' });
+
+  await memoryPanel(h, 'clear', ['relations']);
+  const afterRelations = readState(h);
+  assert.equal(afterRelations.records.length, 1);
+  assert.deepEqual(afterRelations.people, {});
+  assert.deepEqual(afterRelations.edges, {});
+  assert.deepEqual(afterRelations.snapshots, []);
+
+  await memoryPanel(h, 'clear', ['review']);
+  const afterReview = readState(h);
+  assert.deepEqual(afterReview.review, []);
+  assert.equal(afterReview.records.length, 1);
+});
+
+test('写权不在本世界时：面板写方法拒绝，读方法仍可用', () => {
+  const data = emptyMemoryData();
+  data.records = [
+    {
+      id: 'm1',
+      kind: 'text',
+      text: '一条记忆',
+      summary: '一条记忆',
+      importance: 0.5,
+      hash: 'abc',
+      at: 0,
+      sessionKey: 'private:u-a',
+      repeatCount: 0,
+      lastRepeatAt: 0,
+      vector: [1, 0],
+    },
+  ];
+  const state: ImplementationState = {
+    read: () => data,
+    write: () => {
+      throw new Error('只读');
+    },
+  };
+  const env = {
+    state,
+    now: () => 0,
+    assertWritable: () => {
+      throw new Error('当前世界只读：写权在旧世界');
+    },
+    settings: () => ({}),
+    pack: () => null,
+  };
+  assert.throws(() => invokeMemoryPanel(env, 'pin', ['m1']), /只读/);
+  assert.throws(() => invokeMemoryPanel(env, 'clear', ['all']), /只读/);
+  assert.doesNotThrow(() => invokeMemoryPanel(env, 'status', []));
+});
+
+test('状态镜像的挂载标志按当前启用状态，不是无上下文的 speaker_unknown 规划', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  const status = (await memoryPanel(h, 'status')) as { pack: { mounted: boolean } | null };
+  assert.equal(status.pack?.mounted, true);
+
+  const off = await memoryHarness(t, { modules: { 'memory.enabled': false } });
+  const statusOff = (await memoryPanel(off, 'status')) as { pack: { mounted: boolean } | null };
+  assert.equal(statusOff.pack?.mounted, false);
+});

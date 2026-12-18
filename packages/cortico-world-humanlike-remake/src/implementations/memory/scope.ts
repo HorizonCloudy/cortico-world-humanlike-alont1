@@ -12,7 +12,7 @@
  * - 工作/技术场景：只给群级记录；任何按人的私人记忆都不读、不删。
  */
 import { groupKeyOf } from '../shared.ts';
-import { MEMORY_DIM, l2Normalize } from './embedding.ts';
+import { MEMORY_DIM, compareId, l2Normalize } from './embedding.ts';
 import {
   DAY_MS,
   MEMORY_RETENTION_DAYS,
@@ -124,6 +124,8 @@ export function personCentroid(data: MemoryData, scope: MemoryScope, now: number
         scope.speakers.has(record.personId) &&
         inMemoryScope(record, scope, now),
     )
+    // 固定求和顺序：同一批记录在任何时候都得到同一个质心（浮点加法不满足交换律）。
+    .sort((a, b) => compareId(a.id, b.id))
     .map((record) => record.vector);
   if (vectors.length === 0) return undefined;
   const sum = new Array<number>(MEMORY_DIM).fill(0);

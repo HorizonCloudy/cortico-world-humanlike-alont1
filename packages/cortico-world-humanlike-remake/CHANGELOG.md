@@ -3,10 +3,15 @@
 ## Unreleased
 
 - learn（默认包）：满额改为拒绝新条目（回执 N/M、按 `at` 的最早 5 条、相近条目与合并/删除指引），不再静默丢最旧；`force` 不越过满额，同 kind 同 key 的更新不受影响。`Note` 新增可选 `canonical`/`source`：recall 显示，更新省略时保留，`null` 显式清空（空串与超长直接拒绝）。同主题 key 归一化（NFKC、小写、去空白、保留标点）：完全相等硬拦且 `force` 可越过，互相包含只提示；同 kind 同 key 原文仍是覆盖，不同 kind/写法时文案明说不会覆盖。person 笔记对照同包 affinity 档案（`ImplementationContext.personProfile` 只读端口，`personId` 归一化）：档案已有字段硬拦且 `force` 不越过。新增 `learn_forget`：同 key 跨 kind 必须给 kind，非法 kind 报错，key 归一化比较。
+- 家族包 humanlike-memory（#17）：图片模式与文本记录同一条索引。有字节时内容哈希是 sha256 前缀，没有解码器/字节时退回上下文哈希；标签来自显式 tags、表情与旁边文字，不做 OCR、不做 CLIP，不存像素本体。`ImplementationContext` 新增只读 `blob` 端口（只解析已有附件句柄，不提供保存入口），自动选图只认当轮来信的附件。
+- 关系向量：人物整体质心与分面质心（style/topics/emotion/humor/stickers）、关系边（同群、回复链、@、共同梗，只存可解释计数与证据）、ISO 周快照与 drift 提示（最近关系变冷/变热、互动变多/变少、话题漂移）。记录先按 id 排序再累加，重建幂等。
+- 审核队列：新提取的画像/梗/关系候选先入队，面板批准后才进当轮附注，拒绝的不进；同 key 不因新证据重排，已处理的不能再改口。注入按作用域过滤：工作场景整段不注入，群聊不带别人的私聊印象。
+- 维护面板 `memory`（`webui/client.js` + 面板 RPC）：后端状态、语义搜索与过滤、详情/固定/删除/邻域、人物向量表、关系边列表、审核、重建/压缩/导出/导入/清空；参数逐项校验，写方法过写权闸。
+- 按人导出带图片、人物元数据、关系边与审核候选；导出/导入共用一份带 format 与版本的 `MemoryBundle`，导入恢复 records/review/tombstones 并从记录重建派生索引；按人删除把它们一起清掉，删除后不可检索。面板固定项不参与上限淘汰。
 - 家族包 humanlike-memory（#16）：文本记忆闭环（写入、检索、注入同源）。默认 hash 嵌入（纯 JS、零模型调用、零网络），向量模型 id 带特征版本（`hash-v2-384`）：算法升级后旧档不混用，并按版本/维度/模型不符说明丢弃原因。
 - 两个键分开口径：宿主会话键（`ToolCallContext.role` / 附注 `sessionKey`）只用于授权与回执；记录归档与作用域用发送者键派生的谈话键（群 `group:<id>`、私聊 `private:<人>`），工具写入的会话与附注读取的会话一致。当轮附注的读取按本批来信所属会话判定授权，不借用别的会话的常驻授权。
 - 作用域：私聊按人跨会话；群聊群级 + 本群内当前发言人；工作场景只给群级，附注与 `recall`/`stats`/`inspect`/`forget all` 同一规则。`ImplementationContext` 新增当轮触发事实 `triggers`。
-- 隐私与正确性：入库正文压成单行并脱敏（密钥、邮箱、链接、证件号、手机号、长数字），注入、导出与状态文件都不含原文；墓碑带作用域字段并按作用域统计；上限淘汰后确认新记录仍在，不在就如实回「没留下」；保留期在写入与 `memory_stats` 维护时清理；`memory_inspect` 按 id 回正文（带长度上限）；`memory_forget all` 明确为「私聊按人跨会话」。
+- 隐私与正确性：入库正文压成单行并脱敏（密钥、邮箱、链接、证件号、手机号、长数字），注入、导出与状态文件都不含原文；墓碑带作用域字段并按作用域统计；上限淘汰后确认新记录仍在，不在就如实回「没留下」；保留期在写入与面板维护时清理（记录、审核、人物向量、关系边、周快照）；`memory_inspect` 按 id 回正文（带长度上限）；`memory_forget all` 明确为「私聊按人跨会话」。
 - 记忆实现拆成 `src/implementations/memory/{embedding,store,scope,retrieve,note,tools}.ts`，`memory.ts` 只做出口；本地词典与主动联系实现移出 `registry.ts`。
 
 - 旧配置与旧档一次性导入（#15）：`LegacyImporter` 只读 `<botDir>/config.json` 的 `worlds.humanlike` 段与 `<dataDir>/humanlike/` 旧档，只写新命名空间（设置文件的 panel/modules 段与 `humanlike-remake/import/humanlike/` 副本），旧目录与旧配置段一字节不动。

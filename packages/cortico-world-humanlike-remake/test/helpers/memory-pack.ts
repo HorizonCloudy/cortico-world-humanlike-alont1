@@ -82,6 +82,10 @@ export interface MemoryHarnessOptions {
   readonly activePack?: string;
   readonly clock?: Clock;
   readonly start?: boolean;
+  /** 预置进事件库的事件（可带附件引用）。 */
+  readonly events?: Parameters<typeof makeFakeHost>[0];
+  /** 附件句柄 → 字节：只有需要「有 blob 时按字节哈希」的用例才给。 */
+  readonly blobs?: Readonly<Record<string, { bytes: Uint8Array; mime: string }>>;
 }
 
 export async function memoryHarness(t: TestContext, options: MemoryHarnessOptions = {}): Promise<MemoryHarness> {
@@ -91,10 +95,11 @@ export async function memoryHarness(t: TestContext, options: MemoryHarnessOption
     throw new Error('memory 默认路径不应联网');
   };
 
-  const base = makeFakeHost();
+  const base = makeFakeHost(options.events ?? []);
   // 证明默认路径不调模型：任何 modelFacts 访问都直接炸掉。
   const host: FakeHost = {
     ...base,
+    blob: (handle) => options.blobs?.[handle] ?? null,
     modelFacts: {
       model: () => {
         throw new Error('memory 默认路径不应调模型');
@@ -166,6 +171,8 @@ export interface MemoryAskOptions {
   readonly sessionKey: string;
   readonly sender: string;
   readonly at?: Date;
+  /** 随来信的附件引用（当轮图片）。 */
+  readonly blobs?: ReadonlyArray<{ handle: string; mime: string; name?: string; fallbackText: string }>;
 }
 
 export const memoryAsk = (h: MemoryHarness, text: string, options: MemoryAskOptions): Promise<string | null> =>
@@ -174,6 +181,7 @@ export const memoryAsk = (h: MemoryHarness, text: string, options: MemoryAskOpti
     sessionKey: options.sessionKey,
     meta: { sender: { openid: options.sender } },
     ...(options.at === undefined ? {} : { ts: options.at.toISOString() }),
+    ...(options.blobs === undefined ? {} : { blobs: options.blobs }),
   });
 
 export interface MemoryExecOverrides {
@@ -215,6 +223,13 @@ export function memoryInvokePanel(h: MemoryHarness, method: string, args: unknow
   const invoke = h.world.webUi().invoke;
   if (invoke === undefined) throw new Error('壳没有面板 RPC');
   return invoke('authorization', method, args);
+}
+
+/** 记忆维护面板 RPC（panel id = memory）。 */
+export function memoryPanel(h: MemoryHarness, method: string, args: unknown[] = []): Promise<unknown> {
+  const invoke = h.world.webUi().invoke;
+  if (invoke === undefined) throw new Error('壳没有面板 RPC');
+  return invoke('memory', method, args);
 }
 
 /**

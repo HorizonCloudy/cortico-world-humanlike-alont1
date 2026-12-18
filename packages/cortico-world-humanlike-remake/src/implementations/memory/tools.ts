@@ -4,6 +4,11 @@
  * 身份与作用域只从当轮事实取（ctx.senderKeys / ctx.speakerIds / ctx.triggers），
  * 不接受模型自报的名字；记录归档用谈话键（conversationKeyOf），不用宿主会话 id。
  * 读路径不写档案；只有写入、统计维护与删除会落盘。
+ *
+ * memory-2（#17）在这层薄封装里只做参数与回执：
+ * - 图片记录与文本记录同一条索引：memory_remember 的 image 模式生成 `[图片] 标签 旁边文字`；
+ * - 每次写后从记录重建人物向量/关系边/周快照，再提取审核候选（批准前不进提示词）；
+ * - 按人导出带图片、人物向量、关系边与审核候选；按人删除时它们一并消失。
  */
 import type {
   ImplementationContext,
@@ -21,16 +26,11 @@ import {
   permissionsOf,
   timezoneOf,
 } from '../shared.ts';
-import {
-  clipText,
-  compareId,
-  hashEmbed,
-  importanceOf,
-  memoryHash,
-  normalizeImportance,
-  redactMemoryText,
-} from './embedding.ts';
+import { clipText, compareId, importanceOf, memoryHash, normalizeImportance, normalizeMime, redactMemoryText } from './embedding.ts';
+import { imageDescriptor, latestImageBlob, resolveBlob } from './images.ts';
 import { dateStamp, whoTag } from './note.ts';
+import { driftHints, personMetaOf, rebuildDerived } from './relations.ts';
+import { generateCandidates, reviewCountsInScope } from './review.ts';
 import { MEMORY_TOP_K, retrieveInScope } from './retrieve.ts';
 import {
   canTouch,
@@ -39,23 +39,28 @@ import {
   memoryScopeOf,
   tombstonesInScope,
 } from './scope.ts';
+import { buildMemoryBundle } from './bundle.ts';
 import {
   DAY_MS,
   MEMORY_MAX_RECORDS,
+  MEMORY_MENTIONS_MAX,
   MEMORY_RETENTION_DAYS,
   MEMORY_SUMMARY_MAX,
+  MEMORY_TAG_ITEMS_MAX,
+  MEMORY_TAG_MAX,
   MEMORY_TEXT_MAX,
   compactMemory,
   deleteGroup,
   deleteMemory,
   deletePerson,
-  rememberRecord,
+  newMemoryRecord,
   recordTime,
+  rememberRecord,
   requireMemory,
   saveMemory,
   sweepRetention,
   type MemoryArchive,
-  type MemoryRecord,
+  type MemoryMedia,
 } from './store.ts';
 
 /** 回执里最多列多少字；详情另有正文上限。 */
@@ -92,15 +97,66 @@ function importanceArg(value: unknown): number | undefined {
   return normalizeImportance(value);
 }
 
+/** 字符串数组参数：只收字符串，去空去重，超长拒绝而不是静默截断。 */
+function stringListArg(value: unknown, name: string, maxItems: number, maxItem: number): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new ImplementationArgError(`${name} 必须是字符串数组`);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== 'string') throw new ImplementationArgError(`${name} 只能包含字符串`);
+    const text = item.trim();
+    if (text === '') continue;
+    if (text.length > maxItem) throw new ImplementationArgError(`${name} 的每一项最多 ${maxItem} 字`);
+    if (seen.has(text)) continue;
+    seen.add(text);
+    out.push(text);
+    if (out.length > maxItems) throw new ImplementationArgError(`${name} 最多 ${maxItems} 项`);
+  }
+  return out;
+}
+
+/** 身份列表：只接受当前会话实际发过言的人，与 person 参数同一规则；上限与读档同一常量。 */
+function peopleArg(ctx: ImplementationContext, value: unknown, name: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new ImplementationArgError(`${name} 必须是字符串数组`);
+  const people = [
+    ...new Set(
+      value.map((item) => {
+        if (typeof item !== 'string') throw new ImplementationArgError(`${name} 只能包含字符串`);
+        return currentPersonOf(ctx.speakerIds, item, name);
+      }),
+    ),
+  ].filter((item) => item !== '');
+  if (people.length > MEMORY_MENTIONS_MAX) {
+    throw new ImplementationArgError(`${name} 最多 ${MEMORY_MENTIONS_MAX} 人`);
+  }
+  return people;
+}
+
 export const MEMORY_REMEMBER: RegisteredImplementation = {
   id: 'builtin.memory_remember',
   description:
-    '记一条长期记忆。按当前谈话、人物或群归档；正文先脱敏再入库。已经记过的同一内容只累加重要度与重复次数。',
+    '记一条长期记忆。按当前谈话、人物或群归档；正文先脱敏再入库。已经记过的同一内容只累加重要度与重复次数。图片模式只做内容哈希与上下文标签，不做 OCR。',
   permissions: permissionsOf('builtin.memory_remember'),
   async run(args, ctx): Promise<ImplementationResult> {
-    const text = redactMemoryText(argText(args['text']));
-    if (text === '') throw new ImplementationArgError('text 必须是非空字符串');
-    const clean = clipText(text, MEMORY_TEXT_MAX);
+    const image = args['image'] === true;
+    const tags = stringListArg(args['tags'], 'tags', MEMORY_TAG_ITEMS_MAX, MEMORY_TAG_MAX);
+    const nearbyText = argText(args['nearbyText']);
+    const handle = argText(args['handle']);
+    const mimeArg = argText(args['mime']);
+    // 图片参数只在图片模式可用：文本模式静默忽略会让调用方以为标签记下了。
+    if (!image && (tags.length > 0 || nearbyText !== '' || handle !== '' || mimeArg !== '')) {
+      throw new ImplementationArgError('tags / nearbyText / handle / mime 只在 image: true 时可用');
+    }
+    if (mimeArg !== '' && normalizeMime(mimeArg) === undefined) {
+      throw new ImplementationArgError('mime 只接受 image/*');
+    }
+    if (image && argText(args['text']) === '' && tags.length === 0 && nearbyText === '') {
+      throw new ImplementationArgError('图片模式至少给 text、tags 或 nearbyText 之一（否则没有任何可记的内容）');
+    }
+    const mentions = peopleArg(ctx, args['mentions'], 'mentions');
+    const replyTo = currentPersonOf(ctx.speakerIds, args['replyTo'], 'replyTo');
     const rawImportance = importanceArg(args['importance']);
     const group = groupKeyOf(ctx.senderKeys);
     const person = currentPersonOf(ctx.speakerIds, args['person']);
@@ -116,9 +172,56 @@ export const MEMORY_REMEMBER: RegisteredImplementation = {
     const archive = requireMemory(ctx.state);
     const data = archive.data;
     const notice = noticeOf(archive);
-    const swept = sweepRetention(data, now);
+    const swept = sweepRetention(data, now).records;
 
-    const hash = memoryHash(clean);
+    let clean: string;
+    let hash: string;
+    let media: MemoryMedia | undefined;
+    let bytesMissing = false;
+    if (image) {
+      // 字节来源只有两种：显式句柄，或当轮来信里唯一的图片附件。绝不读历史图片。
+      let bytes: Uint8Array | undefined;
+      let mime = normalizeMime(mimeArg) ?? '';
+      if (handle !== '') {
+        const found = resolveBlob(ctx, handle);
+        if (found !== undefined) {
+          bytes = found.bytes;
+          mime = normalizeMime(found.mime) ?? '';
+        }
+      } else {
+        const latest = latestImageBlob(ctx);
+        if (latest !== undefined) {
+          const found = resolveBlob(ctx, latest.handle);
+          if (found !== undefined) {
+            bytes = found.bytes;
+            mime = normalizeMime(found.mime) ?? '';
+          }
+        }
+      }
+      bytesMissing = bytes === undefined;
+      const descriptor = imageDescriptor({
+        text: redactMemoryText(argText(args['text'])),
+        nearbyText,
+        tags,
+        ...(bytes === undefined ? {} : { bytes }),
+        ...(mime === '' ? {} : { mime }),
+      });
+      clean = clipText(descriptor.text, MEMORY_TEXT_MAX);
+      hash = descriptor.contentHash;
+      media = {
+        contentHash: descriptor.contentHash,
+        tags: descriptor.tags,
+        ...(descriptor.mime === undefined ? {} : { mime: descriptor.mime }),
+        ...(descriptor.bytes === undefined ? {} : { bytes: descriptor.bytes }),
+      };
+    } else {
+      clean = clipText(redactMemoryText(argText(args['text'])), MEMORY_TEXT_MAX);
+      hash = memoryHash(clean);
+    }
+    if (clean === '') {
+      throw new ImplementationArgError('text 必须是非空字符串（图片模式可用 tags 提供上下文）');
+    }
+
     // 同一所有者（同一人/同一群）的同一内容只留一条：私聊跨会话、群聊跨会话都合并；
     // 没有人物也没有群时才按谈话键区分。
     const existing = data.records.find(
@@ -132,26 +235,35 @@ export const MEMORY_REMEMBER: RegisteredImplementation = {
       existing.repeatCount += 1;
       existing.lastRepeatAt = now;
       existing.importance = normalizeImportance(existing.importance + (rawImportance ?? 0.05));
+      if (mentions.length > 0) {
+        existing.mentions = [...new Set([...(existing.mentions ?? []), ...mentions])]
+          .sort()
+          .slice(0, MEMORY_MENTIONS_MAX);
+      }
+      if (replyTo !== '') existing.replyTo = replyTo;
+      rebuildDerived(data, now);
+      generateCandidates(data, existing, now);
       saveMemory(ctx, data);
       return { text: `这条已经记过 [${existing.id}]：${existing.summary}${notice}` };
     }
 
-    const record: MemoryRecord = {
+    const record = newMemoryRecord({
       id: `m${data.nextId}`,
       text: clean,
-      summary: clipText(clean, MEMORY_SUMMARY_MAX),
-      importance: rawImportance ?? importanceOf(clean),
-      hash,
       at: now,
       sessionKey,
+      ...(image ? { kind: 'image' as const } : {}),
+      ...(media === undefined ? {} : { media }),
+      importance: rawImportance ?? importanceOf(clean),
       ...(personId === '' ? {} : { personId }),
       ...(group === undefined ? {} : { groupId: group }),
-      repeatCount: 0,
-      lastRepeatAt: now,
-      vector: hashEmbed(clean),
-    };
+      mentions,
+      ...(replyTo === '' ? {} : { replyTo }),
+    });
     data.nextId += 1;
     const outcome = rememberRecord(data, record, MEMORY_MAX_RECORDS, now);
+    rebuildDerived(data, now);
+    if (outcome.kept) generateCandidates(data, record, now);
     saveMemory(ctx, data);
     if (!outcome.kept) {
       return {
@@ -160,14 +272,15 @@ export const MEMORY_REMEMBER: RegisteredImplementation = {
     }
     const evicted = outcome.evicted.length === 0 ? '' : `（超过上限，淘汰了 ${outcome.evicted.length} 条旧记忆）`;
     const cleaned = swept === 0 ? '' : `（顺带清理了 ${swept} 条超期记忆）`;
-    return { text: `记好了 [${record.id}]：${record.summary}${evicted}${cleaned}${notice}` };
+    const noBytes = bytesMissing ? '（没有拿到图片字节：按上下文哈希记录，不是像素哈希）' : '';
+    return { text: `记好了 [${record.id}]：${record.summary}${noBytes}${evicted}${cleaned}${notice}` };
   },
 };
 
 export const MEMORY_RECALL: RegisteredImplementation = {
   id: 'builtin.memory_recall',
   description:
-    '按语义 + 关键词回捞当前作用域里的记忆。只读本地索引：不联网、不调模型、不跨会话读他人记忆。',
+    '按语义 + 关键词回捞当前作用域里的记忆（文本与图片同一索引）。只读本地索引：不联网、不调模型、不跨会话读他人记忆。',
   permissions: permissionsOf('builtin.memory_recall'),
   async run(args, ctx): Promise<ImplementationResult> {
     const query = argText(args['query']);
@@ -196,7 +309,7 @@ export const MEMORY_RECALL: RegisteredImplementation = {
 export const MEMORY_INSPECT: RegisteredImplementation = {
   id: 'builtin.memory_inspect',
   description:
-    '看一条记忆的正文，或按人列出/导出记忆。导出是 JSON（不含向量）；只限当前作用域可见的人与群。',
+    '看一条记忆的正文（含图片标签），或按人列出/导出记忆。导出是 JSON（不含向量），带该人的图片记录、人物向量、关系边与审核候选；只限当前作用域可见的人与群。',
   permissions: permissionsOf('builtin.memory_inspect'),
   async run(args, ctx): Promise<ImplementationResult> {
     const now = nowOf(ctx.now).getTime();
@@ -218,10 +331,21 @@ export const MEMORY_INSPECT: RegisteredImplementation = {
       }
       const text = clipText(record.text, MEMORY_TEXT_MAX);
       const truncated = text === record.text ? '' : `（已截断，原文 ${record.text.length} 字）`;
+      const media =
+        record.media === undefined
+          ? []
+          : [
+              `图片：${record.media.tags.length === 0 ? '（无标签）' : record.media.tags.join(' ')} · 内容哈希 ${record.media.contentHash}${
+                record.media.mime === undefined ? '' : ` · ${record.media.mime}`
+              }${record.media.bytes === undefined ? '' : ` · ${record.media.bytes} 字节`}`,
+            ];
       return {
         text: [
           `[${record.id}] ${dateStamp(record.at, timezoneOf(ctx.timezone))} · ${whoTag(record)} · 谈话 ${record.sessionKey}`,
-          `重要度 ${record.importance.toFixed(2)} · 重复记过 ${record.repeatCount} 次 · 哈希 ${record.hash}`,
+          `重要度 ${record.importance.toFixed(2)} · 重复记过 ${record.repeatCount} 次 · 哈希 ${record.hash}${
+            record.pinned === true ? ' · 已固定' : ''
+          }`,
+          ...media,
           `${text}${truncated}`,
         ].join('\n'),
       };
@@ -242,20 +366,8 @@ export const MEMORY_INSPECT: RegisteredImplementation = {
       )
       .sort((a, b) => b.at - a.at || compareId(a.id, b.id));
     if (args['export'] === true) {
-      return {
-        text: JSON.stringify(
-          {
-            version: 1,
-            exportedAt: new Date(now).toISOString(),
-            modelId: data.modelId,
-            dim: data.dim,
-            personId: person,
-            records: records.map(({ vector: _vector, ...rest }) => rest),
-          },
-          null,
-          2,
-        ),
-      };
+      // 与面板导出同一份 MemoryBundle（format + 版本）：两个入口不再各写一套 schema。
+      return { text: JSON.stringify(buildMemoryBundle(data, { now, person, records }), null, 2) };
     }
     if (records.length === 0) return { text: `${person} 名下没有记忆。` };
     const limit = integerArg(args['limit'], 'limit', 1, 50, 20);
@@ -266,7 +378,7 @@ export const MEMORY_INSPECT: RegisteredImplementation = {
           .slice(0, limit)
           .map(
             (record) =>
-              `- [${record.id}] ${dateStamp(record.at, timezoneOf(ctx.timezone))} ${clipText(record.text, MEMORY_SUMMARY_MAX)}`,
+              `- [${record.id}] ${dateStamp(record.at, timezoneOf(ctx.timezone))} ${record.kind === 'image' ? '[图] ' : ''}${clipText(record.text, MEMORY_SUMMARY_MAX)}`,
           ),
       ].join('\n'),
     };
@@ -276,25 +388,15 @@ export const MEMORY_INSPECT: RegisteredImplementation = {
 export const MEMORY_STATS: RegisteredImplementation = {
   id: 'builtin.memory_stats',
   description:
-    '看记忆索引的统计并做保留期维护：嵌入后端与维度、当前作用域可见条数、墓碑数、按人计数与时间范围。不读别人的档案。',
+    '看记忆索引的只读统计：嵌入后端与维度、当前作用域可见条数（文本/图片）、墓碑数、按人计数、关系边与审核队列、drift 提示。不读别人的档案，不删除、不重建（清理在写入与面板维护时进行）。',
   permissions: permissionsOf('builtin.memory_stats'),
   async run(_args, ctx): Promise<ImplementationResult> {
     const now = nowOf(ctx.now).getTime();
     const archive = requireMemory(ctx.state);
     const data = archive.data;
     const scope = scopeOf(ctx);
-    // 维护入口：保留期清理不只在写入时发生，停用期间超期的正文不会永久留盘。
-    const swept = sweepRetention(data, now);
-    let sweepLine = '';
-    if (swept > 0) {
-      try {
-        saveMemory(ctx, data);
-        sweepLine = `本次清理 ${swept} 条超期记忆。`;
-      } catch (error: unknown) {
-        sweepLine = `本次有 ${swept} 条超期记忆，但清理落盘失败：${messageOf(error)}`;
-      }
-    }
     const visible = data.records.filter((record) => inMemoryScope(record, scope, now));
+    const images = visible.filter((record) => record.kind === 'image').length;
     const people = new Map<string, number>();
     for (const record of visible) {
       if (record.personId === undefined) continue;
@@ -307,10 +409,19 @@ export const MEMORY_STATS: RegisteredImplementation = {
         ? `私聊 ${[...scope.speakers].sort().join('、') || '（发言人未知）'}`
         : `群 ${scope.group}`;
     const tombstones = tombstonesInScope(data, scope).length;
+    // 派生索引也按作用域报：工作场景没有私人向量；其余只数当前发言人。
+    const vectors = scope.work
+      ? 0
+      : Object.keys(data.people).filter((personId) => scope.speakers.has(personId)).length;
+    const edges = Object.values(data.edges).filter(
+      (edge) => scope.speakers.has(edge.a) || scope.speakers.has(edge.b),
+    ).length;
+    const review = reviewCountsInScope(data, scope);
+    const hints = driftHints(data, now, 5, scope.speakers);
     return {
       text: [
-        `记忆索引：${data.modelId}（${data.dim} 维，扁平索引）`,
-        `当前可见 ${visible.length} 条（${where}）· 墓碑 ${tombstones} 条（当前作用域）`,
+        `记忆索引：${data.modelId}（${data.dim} 维，扁平索引；文本与图片同索引）`,
+        `当前可见 ${visible.length} 条（其中图片 ${images} 条，${where}）· 墓碑 ${tombstones} 条（当前作用域）`,
         times.length === 0
           ? '时间范围：暂无'
           : `时间范围：${dateStamp(times[0]!, timezone)} ~ ${dateStamp(times[times.length - 1]!, timezone)}`,
@@ -320,9 +431,10 @@ export const MEMORY_STATS: RegisteredImplementation = {
               .sort((a, b) => compareId(a[0], b[0]))
               .map(([person, count]) => `${person} ${count} 条`)
               .join('、')}`,
-        `保留期：${MEMORY_RETENTION_DAYS} 天（超期在写入与 memory_stats 时清理）· 按人删除/导出：memory_forget / memory_inspect`,
+        `人物向量 ${vectors} 个（当前作用域）· 关系边 ${edges} 条（当前作用域） · 审核 待 ${review.pending} / 准 ${review.approved} / 拒 ${review.rejected}`,
+        ...hints.map((hint) => `关系提示：${hint}`),
+        `保留期：${MEMORY_RETENTION_DAYS} 天（超期在写入与面板维护时清理）· 按人删除/导出：memory_forget / memory_inspect`,
         ...(archive.discarded === undefined ? [] : [`旧档已丢弃：${archive.discarded}`]),
-        ...(sweepLine === '' ? [] : [sweepLine]),
       ].join('\n'),
     };
   },
@@ -331,13 +443,19 @@ export const MEMORY_STATS: RegisteredImplementation = {
 export const MEMORY_FORGET: RegisteredImplementation = {
   id: 'builtin.memory_forget',
   description:
-    '删除记忆：按 id、按人（跨会话）、按群或当前作用域全部；也可压缩墓碑。删除立即不可检索，墓碑只留标识。属于敏感操作，每次调用都要单独授权。',
+    '删除记忆：按 id、按人（跨会话，含图片、关系向量、关系边与审核候选）、按群或当前作用域全部；也可压缩墓碑。删除立即不可检索，墓碑只留标识。属于敏感操作，每次调用都要单独授权。',
   permissions: permissionsOf('builtin.memory_forget'),
   async run(args, ctx): Promise<ImplementationResult> {
     const now = nowOf(ctx.now).getTime();
     const archive = requireMemory(ctx.state);
     const data = archive.data;
     const scope = scopeOf(ctx);
+    // 每个删除分支都先改内存、再重建派生索引、最后落盘：收在一处，不各写一遍。
+    const commit = (text: string): ImplementationResult => {
+      rebuildDerived(data, now);
+      saveMemory(ctx, data);
+      return { text };
+    };
 
     if (args['compact'] === true) {
       const dropped = compactMemory(data);
@@ -353,8 +471,7 @@ export const MEMORY_FORGET: RegisteredImplementation = {
         return { text: `记忆 [${id}] 不在当前作用域可见范围：不删别人的档案。`, failed: true };
       }
       deleteMemory(data, id, now);
-      saveMemory(ctx, data);
-      return { text: `已忘掉 [${id}]：正文已删除，墓碑保留，不可再检索。` };
+      return commit(`已忘掉 [${id}]：正文已删除，墓碑保留，不可再检索。`);
     }
 
     const person = currentPersonOf(ctx.speakerIds, args['person']);
@@ -363,15 +480,15 @@ export const MEMORY_FORGET: RegisteredImplementation = {
         return { text: '工作场景只处理群级记忆：按人删除请回到私人会话。', failed: true };
       }
       const count = deletePerson(data, person, now);
-      saveMemory(ctx, data);
-      return { text: `已删掉 ${person} 的 ${count} 条记忆（跨会话、跨群）：不可再检索，墓碑保留。` };
+      return commit(
+        `已删掉 ${person} 的 ${count} 条记忆（跨会话、跨群，含图片、关系边与审核候选）：不可再检索，墓碑保留。`,
+      );
     }
 
     if (args['group'] !== undefined) {
       const canonical = currentGroupOf(ctx.senderKeys, args['group']);
       const count = deleteGroup(data, canonical, now);
-      saveMemory(ctx, data);
-      return { text: `已删掉群 ${canonical} 的 ${count} 条记忆：不可再检索，墓碑保留。` };
+      return commit(`已删掉群 ${canonical} 的 ${count} 条记忆：不可再检索，墓碑保留。`);
     }
 
     if (args['all'] === true) {
@@ -379,10 +496,9 @@ export const MEMORY_FORGET: RegisteredImplementation = {
         .filter((record) => inMemoryScope(record, scope, now))
         .map((record) => record.id);
       for (const item of doomed) deleteMemory(data, item, now);
-      saveMemory(ctx, data);
-      return {
-        text: `已删掉当前作用域可见的 ${doomed.length} 条记忆（私聊按人跨会话；群聊是本群群级 + 当前发言人；工作场景只有群级）：不可再检索，墓碑保留。`,
-      };
+      return commit(
+        `已删掉当前作用域可见的 ${doomed.length} 条记忆（私聊按人跨会话；群聊是本群群级 + 当前发言人；工作场景只有群级）：不可再检索，墓碑保留。`,
+      );
     }
 
     throw new ImplementationArgError('id、person、group、all、compact 至少给一个');
