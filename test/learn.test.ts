@@ -347,3 +347,19 @@ test('learn：人物档案比对也覆盖 usage', async (t) => {
   })
   assert.match(viaUsage, /\[duplicate\]/)
 })
+
+test('learn：force 合并归一化同名条目时保留省略字段', async (t) => {
+  const { tool } = makeLearn(t)
+  const note = tool('humanlike_learn_note')
+  await note({
+    kind: 'term', key: 'ＱＱ', meaning: '旧', usage: '原用法', from: '群聊',
+    canonical: 'affinity:1', source: '截图',
+  })
+  assert.match(await note({ kind: 'term', key: 'QQ', meaning: '新', force: true }), /更新了/)
+  const list = await tool('humanlike_learn_recall')({})
+  assert.match(list, /新/)
+  assert.match(list, /用法：原用法/)
+  assert.match(list, /正本：affinity:1/)
+  assert.match(list, /来源：截图/)
+  assert.match(list, /群聊/)
+})

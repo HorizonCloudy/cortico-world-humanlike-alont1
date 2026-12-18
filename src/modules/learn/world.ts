@@ -351,14 +351,16 @@ export class LearnWorld implements World {
           if (!twin && this.notes.length >= this.opts.cfg.maxNotes) return this.capacityMessage(key, near);
         }
 
+        // force 会把归一化同名的 twin 合并掉，所以省略字段从 old ?? twin 取。
+        const keep = old ?? twin;
         const replaced = this.upsert({
           kind, key, meaning: meaning.slice(0, 200),
-          usage: (usageArg === undefined || usageArg === '' ? old?.usage ?? '' : usageArg).slice(0, 300),
-          from: (fromArg === undefined ? old?.from : fromArg) || '（没记来源）',
+          usage: (usageArg === undefined || usageArg === '' ? keep?.usage ?? '' : usageArg).slice(0, 300),
+          from: (fromArg === undefined ? keep?.from : fromArg) || '（没记来源）',
           at: nowIso(this.opts.timezone),
           // 没显式给的字段沿用旧值；显式传空串则清空（正本指错了要能删掉）。
-          canonical: canonicalArg === undefined ? old?.canonical : canonicalArg || undefined,
-          source: sourceArg === undefined ? old?.source : sourceArg || undefined,
+          canonical: canonicalArg === undefined ? keep?.canonical : canonicalArg || undefined,
+          source: sourceArg === undefined ? keep?.source : sourceArg || undefined,
         });
         const label = kind === 'person' ? key : `「${key}」`;
         const lines = [
