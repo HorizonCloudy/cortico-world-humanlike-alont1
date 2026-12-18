@@ -189,6 +189,29 @@
 
 拒绝或取消（未要求替换内置包、令牌不对/过期/已用、版本相同、预览后变化）不改任何文件。替换/升级成功后，旧版本的授权与待确认请求都不能再用于新内容；内置包升级后，旧替换批准失效，要重新预览确认。
 
+## 包导入四源（#29）
+
+`PackManager` 除了原有的 `plan(目录)`，还提供 `planImport(source)`：四种来源之后走同一条管线
+（`parseBundle` → `validatePack` → 包身份与元信息一致 → 同 id 覆盖策略 → 预览令牌 → `apply` 安装）。
+`plan` 保持同步；`planImport` 因为网址是异步的，统一返回 Promise。
+
+- `local`：包目录（原有行为，也仍走同步 `plan`）或单文件 bundle。
+- `paste`：粘贴的 bundle 文本。
+- `ffa`：FFA 内容包信封（JSON 字符串或对象）；只取文本并核对信封自带的 `sha256`。
+- `url`：复用 `humanlike-corpus` 的网址守卫（只 http/https、拒内网与 localhost、解析后再核、
+  逐跳复核重定向、超时、字节上限、不重试）。请求前必须先拿到 B 级授权
+  （`authorizeImport` 端口）并完成当前会话的私人原话核对（`privateLeakCheck` 端口）；
+  两个端口缺省都 fail-closed，一个请求都不发。`fetch` 端口由入口注入，`PackManager` 不摸全局 `fetch`。
+
+包根元信息（可选 `author` / `credits` / `license` / `homepage`）由共享校验器带进 `Playbook`：
+`author` / `credits` 可以是字符串或字符串数组（去重保序，每项 ≤ 500 字符、最多 32 项），
+`license` / `homepage` 只认字符串。随壳分发的包声明 `author: HorizonCloudy` 与
+`credits: [HorizonCloudy, ALonT1]`；导入的第三方包保留它自己的声明，预览回执原样显示。
+导入的 bundle 同时带 `packMeta` 时，必须与包根清单一致，否则拒绝。
+
+拒绝路径（坏哈希、身份不一致、元信息不一致、未授权、守卫失败）不建包目录，也不写授权台账、
+待确认队列或替换台账。
+
 ## 主动联系调度（#11）
 
 壳统一调度，包只声明意图（ADR 0002）。`ProactiveScheduler`（`src/proactive/scheduler.ts`）是壳里**唯一持有 `pushEvent` 的地方**：
@@ -310,6 +333,14 @@ P95 延迟: 4.629 ms（口径：每步 push+render+list+exec 的墙钟耗时（�
   3. 重新运行 pnpm --filter cortico-world-humanlike-remake metrics：本段改为逐项对照。
 退出码: 0
 ```
+
+## 署名与致谢
+
+- 原「人味」项目 [alont123/cortico-world-humanlike-alont1](https://github.com/alont123/cortico-world-humanlike-alont1)
+  的作者 ALonT1（MIT），重制与壳由 HorizonCloudy 维护。MIT 全文与两行版权声明
+  （`Copyright (c) 2026 alont1`、`Copyright (c) 2026 HorizonCloudy`）见 `LICENSE`，来源说明见 `NOTICE`。
+- 随壳分发的 Playbook 包声明 `author: HorizonCloudy` 与 `credits: [HorizonCloudy, ALonT1]`；
+  导入的第三方包保留它自己的 `author` / `credits` / `license` / `homepage`，不改写、不据为己有。
 
 ## 开发
 

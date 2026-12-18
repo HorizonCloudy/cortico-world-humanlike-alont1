@@ -4,6 +4,8 @@
 单文件导出 / 导入。它与壳（`cortico-world-humanlike-remake`）引用同一份
 `humanlike-playbook-schema`、同一个 `validatePack` 入口与同一个 `planTurn` 规划器；
 跳过原因文案、路径归一化与字节口径也从共享包取。在两边使用同一张实现表时，同一份包得到同一结果。
+单文件 bundle 的格式、固定形状摘要与解析（`buildBundle` / `parseBundle` / `verifyBundle`）
+同样在共享包里：壳导入与工坊导出用的是同一份实现，不各写一套。
 两包之间零运行时 import：工坊不引用壳的任何实现（壳只在工坊的测试里作 devDependency，
 用于验证「工坊导出 → 壳导入」的往返）。
 
@@ -36,9 +38,10 @@
 - `pack`：包 id、版本与清单声明的 `schemaVersion` / `hostApi`；导入时与包根清单逐项核对。
 - `files`：相对包根的路径与原文，必须按路径码点严格排序且不得重复，否则 `E_BUNDLE_SHAPE`。
 - `packMeta`（可选，v2 起）：包根元信息 `author` / `credits` / `license` / `homepage` 的副本。
-  有它时进摘要（v1 旧 bundle 没有这个字段，摘要完全不变）；导入时与包根清单逐项核对，
-  不一致以 `E_BUNDLE_SHAPE` 拒绝，避免回执显示一份、草稿里是另一份。
-  `credits` 按集合比较（顺序不同不算不一致），`author` 按顺序比较。
+  字段表、长度上限与去重规则与共享校验器同源；有它时进摘要（v1 旧 bundle 没有这个字段，
+  摘要完全不变）；导入时与包根清单逐项核对，不一致以 `E_BUNDLE_SHAPE` 拒绝，
+  避免回执显示一份、草稿里是另一份。`credits` 按集合比较（顺序不同不算不一致），
+  `author` 按顺序比较。
 - `manifest.digest`：对 `format`、`formatVersion`、`pack`、`files`（以及存在时的 `packMeta`）
   按固定形状序列化后的 sha256。不是对任意对象做「稳定 JSON」：字段顺序写死、字符串走 JSON 转义，
   所以键序重排不影响摘要，也不会被整数样式的键、`__proto__`、`undefined`、`Date`、`BigInt` 改掉结果。
@@ -219,7 +222,8 @@
   前两项始终在前。源包的 `author` 与当前制作者相同时不重复追加（author 字段已写明）；
   源包 `credits` 里显式列出的名字一律保留，只去重、不删除，因此「导出 → 导入 → 再导出」保持稳定。
 - 导入第三方包时，它自己的 `author` / `credits` / `license` / `homepage` 原样保留并在回执里显示，
-  不改写、不据为己有；没有声明就不显示，不编造。
+  不改写、不据为己有；没有声明就不显示，不编造。每项最多 500 字符、`author` / `credits`
+  最多 32 项，数组去重保序（先出现的写法胜出）。
 - `workshop_template` 与导出用同一份身份推导：配置为空时也从本机 gh / git / FFA 配置取名字；
   都没有时留空键并注明导出前必须填写。骨架自带 `credits: [HorizonCloudy, ALonT1]`。
 - 工坊自身：原「人味」项目 [alont123/cortico-world-humanlike-alont1](https://github.com/alont123/cortico-world-humanlike-alont1)

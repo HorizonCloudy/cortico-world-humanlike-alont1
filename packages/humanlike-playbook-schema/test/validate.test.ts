@@ -261,3 +261,62 @@ test('包只暴露一个公共入口', () => {
   assert.deepEqual(Object.keys(manifest.exports ?? {}), ['.'])
   assert.equal(manifest.exports?.['.'], './src/index.ts')
 })
+
+/* ── 包根元信息（#29） ─────────────────────────────────────────── */
+
+test('包根元信息：author / credits 字符串或数组，license / homepage 字符串，原样带回', () => {
+  const files = edit(
+    base(),
+    'playbook.yaml',
+    'tests: tests/cases.yaml',
+    [
+      'tests: tests/cases.yaml',
+      'author: 制作者',
+      'credits: [A, B, A]',
+      'license: MIT',
+      'homepage: https://example.com/pack',
+    ].join('\n'),
+  )
+  const result = run(files)
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
+  if (!result.ok) return
+  assert.equal(result.playbook.author, '制作者')
+  assert.deepEqual(result.playbook.credits, ['A', 'B'])
+  assert.equal(result.playbook.license, 'MIT')
+  assert.equal(result.playbook.homepage, 'https://example.com/pack')
+})
+
+test('包根元信息：错误类型、空项与超长都报 E_ROOT_FIELD', () => {
+  for (const line of [
+    'author: {name: X}',
+    'credits: [A, 1]',
+    'license: [MIT]',
+    `author: ${'a'.repeat(501)}`,
+    `credits: [${Array.from({ length: 33 }, (_, index) => `n${index}`).join(', ')}]`,
+  ]) {
+    const result = run(
+      edit(base(), 'playbook.yaml', 'tests: tests/cases.yaml', `tests: tests/cases.yaml\n${line}`),
+    )
+    assert.equal(result.ok, false, line)
+    if (result.ok) continue
+    assert.ok(
+      result.issues.some((issue) => issue.code === ERROR_CODES.ROOT_FIELD),
+      `${line}: ${JSON.stringify(result.issues)}`,
+    )
+  }
+})
+
+test('包根元信息：空值与空数组当作未声明，不报错', () => {
+  const files = edit(
+    base(),
+    'playbook.yaml',
+    'tests: tests/cases.yaml',
+    'tests: tests/cases.yaml\nauthor: ""\ncredits: []\nlicense:',
+  )
+  const result = run(files)
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
+  if (!result.ok) return
+  assert.equal(result.playbook.author, undefined)
+  assert.equal(result.playbook.credits, undefined)
+  assert.equal(result.playbook.license, undefined)
+})

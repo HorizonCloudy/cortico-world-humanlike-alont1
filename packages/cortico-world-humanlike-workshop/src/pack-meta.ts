@@ -1,13 +1,13 @@
 /**
  * 包根元信息（author / credits / license / homepage）的读写。
  *
- * 为什么工坊自己读：共享 Playbook 类型不声明这些字段，校验器也忽略未知根字段；
- * 工坊只在本地读根清单，不改共享类型（#29）。
+ * 字段口径在共享包 humanlike-playbook-schema 的 meta.ts（#29 起）：字段表、长度上限、
+ * 去重与摘要文本只有一份，壳的校验器与 bundle 校验都用它。本文件只留工坊自己的两件事：
+ * - 读包根清单的 YAML（与共享校验器同一个 `yaml` 解析器）；
+ * - 写回 author / credits（逐字节保留其它内容），以及本项目的固定致谢与合并规则。
  *
- * 读取与共享校验器用同一个 `yaml` 解析器（与 humanlike-playbook-schema 声明的同一
- * 依赖与版本范围），不再维护一份手写 YAML 子集：嵌套映射、锚点、别名、多文档的
- * 行为都与共享口径一致。只取根清单顶层的四个字段：字符串或字符串数组以外的写法
- * （嵌套映射、数字、布尔、别名解析成非字符串等）一律当作「未声明」，不猜、不编造。
+ * 读取只取根清单顶层的元信息字段：字符串或字符串数组以外的写法（嵌套映射、数字、
+ * 布尔、别名解析成非字符串等）一律当作「未声明」，不猜、不编造。
  * `...` 之后的字段属于下一份文档：第一份文档没声明的键会到后续文档里补，让旧版
  * 写入器追加在文档结束符之后的元信息仍能读回。
  *
@@ -16,121 +16,43 @@
  * 「末尾有没有换行」。写入结果可被本文件的读取器逐字读回（幂等）。
  */
 import { parseAllDocuments } from 'yaml';
+import {
+  PACK_META_FIELDS,
+  listOf,
+  metaValueOf,
+  type PackMeta,
+} from 'humanlike-playbook-schema';
 import type { PackFile } from 'humanlike-playbook-schema';
+
+export {
+  PACK_META_FIELDS,
+  PACK_META_ITEM_MAX,
+  PACK_META_KEYS,
+  PACK_META_LIST_MAX,
+  canonicalPackMeta,
+  dedupeStrings,
+  formatPackMeta,
+  listOf,
+  metaTextLength,
+  metaValueOf,
+  normalizePackMeta,
+  packMetaDigestText,
+  packMetaProblem,
+  samePackMeta,
+} from 'humanlike-playbook-schema';
+export type {
+  NormalizedPackMeta,
+  PackMeta,
+  PackMetaField,
+  PackMetaFieldSpec,
+  PackMetaValueKind,
+} from 'humanlike-playbook-schema';
 
 /** 包根清单的固定文件名。共享常量 ROOT_FILE 没有从公共入口导出，工坊只在这一点定义。 */
 export const ROOT_FILE_PATH = 'playbook.yaml';
 
-/** 元信息字段：author / credits 允许单个字符串或字符串数组，license / homepage 只认字符串。 */
-export type PackMetaField = string | readonly string[];
-
-export interface PackMeta {
-  readonly author?: PackMetaField;
-  readonly credits?: PackMetaField;
-  readonly license?: string;
-  readonly homepage?: string;
-}
-
-type MutablePackMeta = { -readonly [K in keyof PackMeta]: PackMeta[K] };
-
-/** 字段的取值种类：text 只认非空字符串，text-or-list 还认非空字符串数组。 */
-export type PackMetaValueKind = 'text' | 'text-or-list';
-
-export interface PackMetaFieldSpec {
-  readonly key: keyof PackMeta;
-  readonly kind: PackMetaValueKind;
-  /** 回执里显示的中文名。 */
-  readonly label: string;
-}
-
-/**
- * 元信息字段的唯一描述表：读取、写入、摘要、规范形状与 bundle 校验都从这张表出发，
- * 顺序也是规范键序（author、credits、homepage、license）。
- */
-export const PACK_META_FIELDS: readonly PackMetaFieldSpec[] = [
-  { key: 'author', kind: 'text-or-list', label: '包作者' },
-  { key: 'credits', kind: 'text-or-list', label: '致谢' },
-  { key: 'homepage', kind: 'text', label: '主页' },
-  { key: 'license', kind: 'text', label: '许可' },
-];
-
-/** 由字段表派生的键集合：bundle 校验未知键时用，不再另写一份。 */
-export const PACK_META_KEYS: readonly (keyof PackMeta)[] = PACK_META_FIELDS.map(
-  (field) => field.key,
-);
-
 /** 工坊产出包的固定致谢：重制者 / 工坊作者在前，原「人味」作者在后。 */
 export const FIXED_CREDITS: readonly string[] = ['HorizonCloudy', 'ALonT1'];
-
-/* ── 值的归一与展示 ─────────────────────────────────────────────── */
-
-/** 单值或数组统一成去空白、去空串的字符串数组（保留原顺序与重复项）。 */
-export function listOf(value: PackMetaField | undefined): string[] {
-  if (value === undefined) return [];
-  const list = typeof value === 'string' ? [value] : [...value];
-  return list.map((item) => item.trim()).filter((item) => item !== '');
-}
-
-/** 比较用的归一形状：author / credits 变数组，license / homepage 去空白。 */
-export interface NormalizedPackMeta {
-  readonly author: string[];
-  readonly credits: string[];
-  readonly license?: string;
-  readonly homepage?: string;
-}
-
-export function normalizePackMeta(meta: PackMeta): NormalizedPackMeta {
-  const license = meta.license?.trim();
-  const homepage = meta.homepage?.trim();
-  return {
-    author: listOf(meta.author),
-    credits: listOf(meta.credits),
-    ...(license === undefined || license === '' ? {} : { license }),
-    ...(homepage === undefined || homepage === '' ? {} : { homepage }),
-  };
-}
-
-const sameList = (a: readonly string[], b: readonly string[]): boolean =>
-  a.length === b.length && a.every((item, index) => item === b[index]);
-
-const sameSet = (a: readonly string[], b: readonly string[]): boolean => {
-  const left = new Set(a);
-  const right = new Set(b);
-  return left.size === right.size && [...left].every((item) => right.has(item));
-};
-
-/**
- * 两份元信息是否等价。
- * author 按归一后的顺序逐项比较；credits 是按集合比较（致谢的顺序不影响含义）；
- * license / homepage 去空白后比较。
- */
-export function samePackMeta(a: PackMeta, b: PackMeta): boolean {
-  const left = normalizePackMeta(a);
-  const right = normalizePackMeta(b);
-  return (
-    sameList(left.author, right.author) &&
-    sameSet(left.credits, right.credits) &&
-    left.license === right.license &&
-    left.homepage === right.homepage
-  );
-}
-
-/** 回执里的一行人话；没有声明的字段直接不出现，不写「未知」。字段顺序来自字段表。 */
-export function formatPackMeta(meta: PackMeta): string {
-  const parts: string[] = [];
-  for (const field of PACK_META_FIELDS) {
-    const value = meta[field.key];
-    if (value === undefined) continue;
-    if (field.kind === 'text') {
-      const text = typeof value === 'string' ? value.trim() : '';
-      if (text !== '') parts.push(`${field.label}：${text}`);
-      continue;
-    }
-    const list = listOf(Array.isArray(value) ? value : typeof value === 'string' ? value : undefined);
-    if (list.length > 0) parts.push(`${field.label}：${list.join('、')}`);
-  }
-  return parts.join('；');
-}
 
 /**
  * 产出包的 credits：固定 [HorizonCloudy, ALonT1] 在前，再按顺序叠加源包的
@@ -158,69 +80,7 @@ export function mergeCredits(author: string, source: PackMeta): string[] {
   return out;
 }
 
-/* ── 规范形状与摘要文本 ────────────────────────────────────────── */
-
-/** 只在有值时保留键，并按字段表的规范键序重建：写文件与摘要都走这一份。 */
-export function canonicalPackMeta(meta: PackMeta): PackMeta {
-  const out: MutablePackMeta = {};
-  for (const field of PACK_META_FIELDS) {
-    const value = meta[field.key];
-    if (value !== undefined) Object.assign(out, { [field.key]: value });
-  }
-  return out;
-}
-
-/** packMeta 的固定键序文本：同一份元信息永远同一段序列化结果。 */
-export function packMetaDigestText(meta: PackMeta): string {
-  const parts: string[] = [];
-  for (const field of PACK_META_FIELDS) {
-    const value = meta[field.key];
-    if (value === undefined) continue;
-    parts.push(`${JSON.stringify(field.key)}:${JSON.stringify(value)}`);
-  }
-  return `{${parts.join(',')}}`;
-}
-
-/** bundle 里 packMeta 的逐项校验；合法返回 undefined，否则返回带字段名的原因。 */
-export function packMetaProblem(key: keyof PackMeta, value: unknown): string | undefined {
-  const spec = PACK_META_FIELDS.find((field) => field.key === key);
-  if (spec === undefined) return `packMeta 有未知字段：${String(key)}`;
-  if (spec.kind === 'text') {
-    return typeof value === 'string' && value.trim() !== ''
-      ? undefined
-      : `packMeta.${key} 必须是非空字符串`;
-  }
-  if (typeof value === 'string') {
-    return value.trim() === '' ? `packMeta.${key} 不能是空字符串` : undefined;
-  }
-  if (!Array.isArray(value) || value.length === 0) {
-    return `packMeta.${key} 必须是非空字符串数组`;
-  }
-  return value.every((item) => typeof item === 'string' && item.trim() !== '')
-    ? undefined
-    : `packMeta.${key} 的每一项都必须是非空字符串`;
-}
-
 /* ── 读取 ──────────────────────────────────────────────────────── */
-
-/** 把一个已解析的 YAML 值收敛成元信息字段；读不懂就是 undefined（当作未声明）。 */
-function parseMetaValue(key: keyof PackMeta, raw: unknown): PackMetaField | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  const spec = PACK_META_FIELDS.find((field) => field.key === key);
-  if (spec === undefined) return undefined;
-  if (spec.kind === 'text') {
-    return typeof raw === 'string' && raw.trim() !== '' ? raw : undefined;
-  }
-  if (typeof raw === 'string') return raw.trim() === '' ? undefined : raw;
-  if (
-    Array.isArray(raw) &&
-    raw.length > 0 &&
-    raw.every((item) => typeof item === 'string' && item.trim() !== '')
-  ) {
-    return [...raw] as string[];
-  }
-  return undefined;
-}
 
 /**
  * 读包根清单里的元信息；没有根文件或没声明就是空对象。
@@ -235,7 +95,7 @@ export function readPackMeta(files: readonly PackFile[]): PackMeta {
   } catch {
     return {};
   }
-  const meta: MutablePackMeta = {};
+  const meta: { -readonly [K in keyof PackMeta]: PackMeta[K] } = {};
   for (const document of documents) {
     let value: unknown;
     try {
@@ -247,7 +107,7 @@ export function readPackMeta(files: readonly PackFile[]): PackMeta {
     const record = value as Record<string, unknown>;
     for (const field of PACK_META_FIELDS) {
       if (Object.hasOwn(meta, field.key)) continue;
-      const parsed = parseMetaValue(field.key, record[field.key]);
+      const parsed = metaValueOf(field.key, record[field.key]);
       if (parsed !== undefined) Object.assign(meta, { [field.key]: parsed });
     }
   }
@@ -282,7 +142,8 @@ export function yamlScalar(value: string): string {
 
 /**
  * author / credits 的 YAML 块（author 在前）。模板与导出共用：
- * author 为空时留一个带说明的空键（导出前必须填），credits 为空时写 `credits: []`。
+ * author 为空时留一个带说明的空键（导出前必须填；校验器把空值当未声明），
+ * credits 为空时写 `credits: []`。
  */
 export function renderMetaBlock(write: PackMetaWrite): string[] {
   const author = write.author.trim();

@@ -21,8 +21,22 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { normalizePath, validatePack } from 'humanlike-playbook-schema';
-import type { ImplementationInfo, PackFile, ValidationIssue } from 'humanlike-playbook-schema';
+import {
+  formatPackMeta,
+  normalizePath,
+  samePackMeta,
+  undeclaredPackFiles,
+  validatePack,
+} from 'humanlike-playbook-schema';
+import type {
+  Bundle,
+  HostApi,
+  ImplementationInfo,
+  PackFile,
+  PackMeta,
+  Playbook,
+  ValidationIssue,
+} from 'humanlike-playbook-schema';
 import type { Clock } from '../clock.ts';
 import { SYSTEM_CLOCK } from '../clock.ts';
 import type { AuthorizationLedger } from '../ledger.ts';
@@ -38,12 +52,20 @@ import {
 } from '../loader.ts';
 import type { PackOrigin } from '../loader.ts';
 import type { PendingStore } from '../pending.ts';
+import type { FetchPort } from '../registry.ts';
 import { IMPLEMENTATION_INFOS } from '../registry.ts';
+import type { ResolveHost } from '../implementations/corpus/url.ts';
 import { compareCodePoints, messageOf } from '../util.ts';
 import { diffLines, diffPacks, summarizePack } from './diff.ts';
 import type { PackPermissionDiff, PackSummary } from './diff.ts';
 import { fingerprintFiles, sameStamp } from './fingerprint.ts';
 import type { PackStamp } from './fingerprint.ts';
+import {
+  readPackImportSource,
+  type PackImportAuthorizer,
+  type PackImportSource,
+  type PackImportSourceKind,
+} from './import.ts';
 import { overridesPath, readOverrides, writeOverrides } from './overrides.ts';
 import type { OverridesSnapshot, PackOverrideRecord } from './overrides.ts';
 import { compareSemver } from './semver.ts';
@@ -68,9 +90,13 @@ export interface PackCurrent extends PackCandidate {
 export interface PackProposal {
   readonly action: PackAction;
   readonly id: string;
+  /** 来源类型：local（目录/文件）、paste、url、ffa。 */
+  readonly source: PackImportSourceKind;
   readonly current?: PackCurrent;
   readonly incoming: PackCandidate;
   readonly permissionDiff: PackPermissionDiff;
+  /** 包根元信息（author / credits / license / homepage）：预览时显示，安装后随包保留。 */
+  readonly meta?: PackMeta;
   readonly confirmToken: string;
   readonly summary: string;
   readonly lines: readonly string[];
@@ -84,7 +110,17 @@ export type PackRejectCode =
   | 'current-invalid'
   | 'same-id-builtin'
   | 'same-version'
-  | 'unchanged';
+  | 'unchanged'
+  /** 来源不是合法的单文件 bundle（格式、版本、形状、哈希或身份不一致）。 */
+  | 'invalid-bundle'
+  /** 超过 bundle 字节上限。 */
+  | 'too-large'
+  /** 网址导入没有 B 级授权或私人原话核对。 */
+  | 'unauthorized'
+  /** 网址导入没有网络端口。 */
+  | 'network-unavailable'
+  /** 网址守卫或抓取失败（内网地址、超时、字节上限、HTTP 错误等）。 */
+  | 'fetch-failed';
 
 export type PackPlan =
   | { readonly ok: true; readonly proposal: PackProposal }
@@ -142,6 +178,23 @@ export interface PackManagerOptions {
   readonly assertWritable: () => string | undefined;
   /** @internal 测试缝：预审实现表；缺省用壳的真实目录。 */
   readonly implementations?: ReadonlyMap<string, ImplementationInfo>;
+  /**
+   * 网络端口：只有网址导入用。缺省时网址导入明确失败，不发请求。
+   * 生产由入口注入（壳的 GLOBAL_FETCH），测试注入假实现。
+   */
+  readonly fetch?: FetchPort;
+  /**
+   * 网址导入的 B 级授权核对：面板 RPC 确认后传入。缺省视为未授权（不发请求）。
+   * PackManager 不持有授权服务：包还没装，没有工具身份可判，授权由入口完成。
+   */
+  readonly authorizeImport?: PackImportAuthorizer;
+  /**
+   * 网址导入前的私人原话核对：返回原因即拒绝。缺省时网址导入明确失败（无法核对就不发）。
+   * 生产把当轮上下文的 privateLeakOf 包成这个端口。
+   */
+  readonly privateLeakCheck?: (text: string) => string | undefined;
+  /** @internal 测试缝：网址守卫的 DNS 解析；缺省用真实解析。 */
+  readonly resolveHost?: ResolveHost;
 }
 
 /* ── 动作语义表 ─────────────────────────────────────────────────── */
@@ -273,6 +326,10 @@ export class PackManager {
   private readonly clock: Clock;
   private readonly assertWritable: () => string | undefined;
   private readonly implementations: ReadonlyMap<string, ImplementationInfo>;
+  private readonly fetchPort: FetchPort | undefined;
+  private readonly authorizeImport: PackImportAuthorizer | undefined;
+  private readonly privateLeakCheck: ((text: string) => string | undefined) | undefined;
+  private readonly resolveHost: ResolveHost | undefined;
   /** 一次性确认令牌：plan 放、apply 取走；只在本进程内存里。 */
   private readonly confirmations = new Map<string, Confirmation>();
 
@@ -285,6 +342,10 @@ export class PackManager {
     this.clock = options.clock ?? SYSTEM_CLOCK;
     this.assertWritable = options.assertWritable;
     this.implementations = options.implementations ?? IMPLEMENTATION_INFOS;
+    this.fetchPort = options.fetch;
+    this.authorizeImport = options.authorizeImport;
+    this.privateLeakCheck = options.privateLeakCheck;
+    this.resolveHost = options.resolveHost;
   }
 
   private builtinRoot(): string {
@@ -359,20 +420,50 @@ export class PackManager {
   /**
    * 预览：只读，返回差异与一次性确认令牌。默认拒绝同 id 覆盖内置包；
    * replaceBuiltin: true 只是允许生成替换提案，真正生效仍要 apply 收到令牌。
+   *
+   * 这是原有的本地目录入口，行为保持不变；四源统一入口是 planImport。
    */
   plan(sourceDir: string, options: PackPlanOptions = {}): PackPlan {
-    const reject = (code: PackRejectCode, reason: string, issues?: readonly ValidationIssue[]): PackPlan =>
-      ({ ok: false, code, reason, ...(issues === undefined ? {} : { issues }) });
-
     const sourceReal = realOrUndefined(sourceDir);
-    if (sourceReal === undefined) return reject('no-source', `来源目录不可读：${sourceDir}`);
-
+    if (sourceReal === undefined) {
+      return { ok: false, code: 'no-source', reason: `来源目录不可读：${sourceDir}` };
+    }
     let files: PackFile[];
     try {
       files = readPackDirectory(sourceReal);
     } catch (error) {
-      return reject('no-source', `读不了来源包：${messageOf(error)}`);
+      return { ok: false, code: 'no-source', reason: `读不了来源包：${messageOf(error)}` };
     }
+    return this.planFromFiles(files, 'local', options);
+  }
+
+  /**
+   * 四源导入预览（#29）：本地目录/文件、粘贴文本、网址、FFA 信封。
+   * 取来源之后与 plan 完全同一条管线：共享校验 → 身份一致 → 同 id 覆盖策略 →
+   * 预览与一次性令牌；apply 与 plan 的提案通用。
+   *
+   * 网址是唯一的异步来源，所以本入口统一返回 Promise；plan 保持同步。
+   */
+  async planImport(source: PackImportSource, options: PackPlanOptions = {}): Promise<PackPlan> {
+    const read = await readPackImportSource(source, {
+      ...(this.fetchPort === undefined ? {} : { fetch: this.fetchPort }),
+      ...(this.authorizeImport === undefined ? {} : { authorizeImport: this.authorizeImport }),
+      ...(this.privateLeakCheck === undefined ? {} : { privateLeakCheck: this.privateLeakCheck }),
+      ...(this.resolveHost === undefined ? {} : { resolveHost: this.resolveHost }),
+    });
+    if (!read.ok) return { ok: false, code: read.code, reason: read.reason };
+    return this.planFromFiles(read.files, source.kind, options, read.bundle);
+  }
+
+  /** 管线主体：四源共用，不接受来源形状，只接受已取到的文件集合。 */
+  private planFromFiles(
+    files: readonly PackFile[],
+    source: PackImportSourceKind,
+    options: PackPlanOptions,
+    bundle?: Bundle,
+  ): PackPlan {
+    const reject = (code: PackRejectCode, reason: string, issues?: readonly ValidationIssue[]): PackPlan =>
+      ({ ok: false, code, reason, ...(issues === undefined ? {} : { issues }) });
 
     const validation = validatePack({ files }, { implementations: this.implementations });
     if (!validation.ok) {
@@ -387,6 +478,31 @@ export class PackManager {
     if (toolProblem !== undefined) {
       return reject('invalid-tool-id', `来源包的工具 id 不合法：${toolProblem}`);
     }
+
+    // 单文件 bundle 的额外核对：身份必须与包根清单一致，元信息副本也必须一致。
+    if (bundle !== undefined) {
+      const identity = bundleIdentityProblem(bundle, validation.playbook);
+      if (identity !== undefined) return reject('invalid-bundle', identity);
+      const rootMeta = metaOfPlaybook(validation.playbook);
+      if (bundle.packMeta !== undefined && !samePackMeta(bundle.packMeta, rootMeta)) {
+        const shown = (meta: PackMeta): string => {
+          const text = formatPackMeta(meta);
+          return text === '' ? '未声明' : text;
+        };
+        return reject(
+          'invalid-bundle',
+          `包元信息不一致：bundle 声明 ${shown(bundle.packMeta)}，包根清单是 ${shown(rootMeta)}`,
+        );
+      }
+      const undeclared = undeclaredPackFiles(files, validation.playbook, validation.modules);
+      if (undeclared.length > 0) {
+        return reject(
+          'invalid-pack',
+          `包里有 ${undeclared.length} 个未被清单引用的文件（运行时数据或杂项不该装进包）：${undeclared.join('、')}`,
+        );
+      }
+    }
+
     const incoming: PackCandidate = {
       id: validation.playbook.id,
       version: validation.playbook.version,
@@ -429,6 +545,8 @@ export class PackManager {
 
     const permissionDiff = diffPacks(before, after);
     const summary = PACK_ACTIONS[action].summarize(current, incoming);
+    const meta = bundle?.packMeta ?? metaOfPlaybook(validation.playbook);
+    const metaText = formatPackMeta(meta);
 
     // 令牌是服务端随机 nonce，绑定到这份提案与此刻的替换台账；不是可重算的哈希。
     const overrides = readOverrides(this.dataDir);
@@ -447,12 +565,19 @@ export class PackManager {
       proposal: {
         action,
         id: incoming.id,
+        source,
         ...(current === undefined ? {} : { current }),
         incoming,
         permissionDiff,
+        ...(Object.keys(meta).length === 0 ? {} : { meta }),
         confirmToken,
         summary,
-        lines: [summary, ...diffLines(permissionDiff), `确认令牌：${confirmToken}`],
+        lines: [
+          summary,
+          ...(metaText === '' ? [] : [`包元信息：${metaText}`]),
+          ...diffLines(permissionDiff),
+          `确认令牌：${confirmToken}`,
+        ],
       },
     };
   }
@@ -854,3 +979,42 @@ const sameCurrent = (a: PackCurrent | undefined, b: PackCurrent | undefined): bo
   if (a === undefined || b === undefined) return a === b;
   return a.origin === b.origin && sameStamp(a, b);
 };
+
+/* ── bundle 身份与元信息 ────────────────────────────────────────── */
+
+/** hostApi 的数值写法归一：6 与 '6' 视为同一个，'>=6' 原样保留。 */
+function hostApiKey(value: HostApi): string {
+  if (typeof value === 'number') return String(value);
+  const text = value.trim();
+  return /^\d+$/.test(text) ? String(Number(text)) : text;
+}
+
+/** bundle 头声明的身份必须与包根清单完全一致：id、version、schemaVersion、hostApi。 */
+function bundleIdentityProblem(bundle: Bundle, playbook: Playbook): string | undefined {
+  const mismatches: string[] = [];
+  if (bundle.pack.id !== playbook.id) mismatches.push(`id ${bundle.pack.id} ≠ ${playbook.id}`);
+  if (bundle.pack.version !== playbook.version) {
+    mismatches.push(`version ${bundle.pack.version} ≠ ${playbook.version}`);
+  }
+  if (bundle.pack.schemaVersion !== playbook.schemaVersion) {
+    mismatches.push(`schemaVersion ${bundle.pack.schemaVersion} ≠ ${playbook.schemaVersion}`);
+  }
+  if (hostApiKey(bundle.pack.hostApi) !== hostApiKey(playbook.hostApi)) {
+    mismatches.push(`hostApi ${String(bundle.pack.hostApi)} ≠ ${String(playbook.hostApi)}`);
+  }
+  if (mismatches.length === 0) return undefined;
+  return (
+    `包身份不一致：bundle 声明 ${bundle.pack.id}@${bundle.pack.version}，` +
+    `包根清单是 ${playbook.id}@${playbook.version}（${mismatches.join('；')}）`
+  );
+}
+
+/** 根清单里声明的元信息；字段与 bundle.packMeta 同一张表。 */
+export function metaOfPlaybook(playbook: Playbook): PackMeta {
+  return {
+    ...(playbook.author === undefined ? {} : { author: playbook.author }),
+    ...(playbook.credits === undefined ? {} : { credits: playbook.credits }),
+    ...(playbook.homepage === undefined ? {} : { homepage: playbook.homepage }),
+    ...(playbook.license === undefined ? {} : { license: playbook.license }),
+  };
+}

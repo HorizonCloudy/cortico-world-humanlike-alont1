@@ -1,12 +1,18 @@
 /** 共享类型：清单、模块、面板、测试用例与校验结果。 */
 import type { ErrorCode, InjectionChannel, PanelFieldType } from './constants.ts'
+import type { PackMeta } from './meta.ts'
 
 /** hostApi 接受数字或范围字符串（'6'、'>=6'、'>=6 <7'），语法见 validate。 */
 export type HostApi = number | string
 
 export type JsonObject = Record<string, unknown>
 
-export interface Playbook {
+/**
+ * 根清单的声明。
+ * author / credits / license / homepage 是包元信息（见 meta.ts）：校验器原样带回，
+ * 数组已去重；没声明就没有对应键。
+ */
+export interface Playbook extends PackMeta {
   id: string
   version: string
   schemaVersion: number

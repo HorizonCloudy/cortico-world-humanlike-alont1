@@ -11,6 +11,14 @@ import {
   type TestCaseSyntax,
 } from './cases.ts'
 import { isNonEmptyString, isRecord, isStringArray } from './guards.ts'
+import {
+  PACK_META_FIELDS,
+  PACK_META_ITEM_MAX,
+  PACK_META_LIST_MAX,
+  dedupeStrings,
+  metaTextLength,
+  type PackMeta,
+} from './meta.ts'
 import { panelEntries } from './panel.ts'
 import {
   ALLOWED_FILE_EXTENSIONS,
@@ -488,7 +496,83 @@ function resolveOptionalRef(
   field: string,
 ): string | undefined {
   if (raw === undefined) return undefined;
-  return resolveRef(raw, files, ctx, owner, field, ERROR_CODES.ROOT_FIELD);
+  return resolveRef(raw, files, ctx, owner, field, ERROR_CODES.ROOT_FIELD)
+}
+
+/**
+ * 包根元信息（author / credits / license / homepage）。
+ * 与 bundle 的 packMeta 用同一张字段表：author / credits 认字符串或非空字符串数组，
+ * license / homepage 只认字符串；每项不超过上限、数组有项数上限。
+ * 数组去重保序后带回；不合法的写法报 E_ROOT_FIELD，不悄悄丢掉。
+ * 空字符串与空值（`author:` / `author: ""`）当作未声明：模板用它占位，不冒充一个名字。
+ */
+function readRootMeta(root: Record<string, unknown>, ctx: Ctx): PackMeta {
+  const meta: { -readonly [K in keyof PackMeta]: PackMeta[K] } = {}
+  for (const field of PACK_META_FIELDS) {
+    const raw = root[field.key]
+    if (raw === undefined || raw === null) continue
+    const key = field.key
+
+    const acceptText = (value: string): void => {
+      const text = value.trim()
+      if (text === '') return
+      if (metaTextLength(text) > PACK_META_ITEM_MAX) {
+        ctx.add(ERROR_CODES.ROOT_FIELD, `${key} 超过 ${PACK_META_ITEM_MAX} 字符上限`, ROOT_FILE, key)
+        return
+      }
+      Object.assign(meta, { [key]: text })
+    }
+
+    if (field.kind === 'text' || typeof raw === 'string') {
+      if (typeof raw !== 'string') {
+        ctx.add(
+          ERROR_CODES.ROOT_FIELD,
+          `${key} 必须是字符串（${field.kind === 'text' ? '只认单值' : '也可以是字符串数组'}）`,
+          ROOT_FILE,
+          key,
+        )
+        continue
+      }
+      acceptText(raw)
+      continue
+    }
+    if (!Array.isArray(raw)) {
+      ctx.add(ERROR_CODES.ROOT_FIELD, `${key} 必须是非空字符串或非空字符串数组`, ROOT_FILE, key)
+      continue
+    }
+    if (raw.length === 0) {
+      // 空数组不算声明：与「没写」同义，不报错（bundle 的规范形状不写空数组）。
+      continue
+    }
+    if (raw.length > PACK_META_LIST_MAX) {
+      ctx.add(
+        ERROR_CODES.ROOT_FIELD,
+        `${key} 最多 ${PACK_META_LIST_MAX} 项，现在有 ${raw.length} 项`,
+        ROOT_FILE,
+        key,
+      )
+      continue
+    }
+    const items: string[] = []
+    let problem: string | undefined
+    for (const item of raw) {
+      if (typeof item !== 'string' || item.trim() === '') {
+        problem = `${key} 的每一项都必须是非空字符串`
+        break
+      }
+      if (metaTextLength(item.trim()) > PACK_META_ITEM_MAX) {
+        problem = `${key} 的每一项都不能超过 ${PACK_META_ITEM_MAX} 字符`
+        break
+      }
+      items.push(item.trim())
+    }
+    if (problem !== undefined) {
+      ctx.add(ERROR_CODES.ROOT_FIELD, problem, ROOT_FILE, key)
+      continue
+    }
+    Object.assign(meta, { [key]: dedupeStrings(items) })
+  }
+  return meta
 }
 
 function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefined {
@@ -578,6 +662,9 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
   // 基础语感：与 always 同样是可选的包内文件引用；只在壳按面板偏好取用时读取。
   const stylePath = resolveOptionalRef(root.style, files, ctx, ROOT_FILE, 'style')
 
+  // 包元信息：author / credits 可以是字符串或字符串数组（去重），license / homepage 只认字符串。
+  const meta = readRootMeta(root, ctx)
+
   const playbook: Playbook = {
     id: typeof root.id === 'string' ? root.id : '',
     version: versionLabel,
@@ -588,6 +675,7 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     ...(testsPath === undefined ? {} : { tests: testsPath }),
     ...(alwaysPath === undefined ? {} : { always: alwaysPath }),
     ...(stylePath === undefined ? {} : { style: stylePath }),
+    ...meta,
     testsSyntax,
   }
   return { playbook, modulePaths, panelKeys }

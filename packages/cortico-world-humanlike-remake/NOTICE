@@ -1,0 +1,10 @@
+cortico-world-humanlike-remake
+人味·重制（Cortico World）
+
+作者：HorizonCloudy
+致谢：
+- ALonT1：原「人味」项目作者（alont123/cortico-world-humanlike-alont1，MIT）。
+- 导入的 Playbook 包：它们在包根清单里声明的 author / credits / license / homepage
+  随包保留，并在壳的预览回执里显示；本包不改写、不据为己有。
+
+本包的 MIT 许可全文与原始版权声明见同目录 LICENSE。

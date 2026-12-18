@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- 单文件 bundle 的 `build` / `parse` / `verify`（含 `packMeta`、`formatVersion`、清单哈希与固定形状序列化）移到共享包 `humanlike-playbook-schema`，本包 `src/bundle.ts` 改为转出；壳导入与工坊导出不再各有一份实现。摘要用共享的纯 TS sha256，不依赖 `node:crypto`。
+- 包根元信息字段表、长度上限与去重规则与共享校验器同源：`author` / `credits` 每项 ≤500 字符、最多 32 项，数组去重保序；空值与空数组当作未声明（模板的空键占位不再算错误）。
+
 - 用例方言改成包自身的属性：根清单可选字段 `testsSyntax: closed | legacy`（缺省 `closed`，
   取值不在枚举里报 `E_ROOT_FIELD`）。删除 `ValidateOptions.testCaseSyntax` 调用点开关；
   壳与工坊所有入口（validate / test / pack / import / export / preview）都无覆盖地调用

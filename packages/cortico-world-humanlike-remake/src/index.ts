@@ -150,7 +150,7 @@ export type {
   LegacyUnreadLocation,
   LegacyWrittenRecord,
 } from './legacy-importer.ts';
-export { PackManager } from './packs/manager.ts';
+export { PackManager, metaOfPlaybook } from './packs/manager.ts';
 export type {
   PackAction,
   PackApplyFailure,
@@ -164,6 +164,17 @@ export type {
   PackProposal,
   PackRejectCode,
 } from './packs/manager.ts';
+export { readPackImportSource } from './packs/import.ts';
+export type {
+  PackImportAuthorization,
+  PackImportAuthorizationRequest,
+  PackImportAuthorizer,
+  PackImportCode,
+  PackImportPorts,
+  PackImportRead,
+  PackImportSource,
+  PackImportSourceKind,
+} from './packs/import.ts';
 export { diffLines, diffPacks, summarizePack } from './packs/diff.ts';
 export type {
   LevelChange,

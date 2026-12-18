@@ -2,5 +2,7 @@ id: idiom-session
 version: '0.1.0'
 schemaVersion: 1
 hostApi: 6
+author: HorizonCloudy
+credits: [HorizonCloudy, ALonT1]
 modules: [modules/lookup/module.yaml]
 panel: panel/fields.yaml

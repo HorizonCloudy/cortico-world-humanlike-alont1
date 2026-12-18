@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Playbook 导入四源（#29）：`PackManager.planImport` 支持本地目录/文件、粘贴文本、网址与 FFA 信封，四源之后走同一条管线（共享 `parseBundle` → `validatePack` → 包身份与元信息一致 → 同 id 覆盖策略 → 预览令牌 → `apply` 安装）。`plan(目录)` 保持同步与原行为。
+- 网址导入复用 corpus 的网址守卫（只 http/https、拒内网与 localhost、解析后再核、逐跳复核、超时、字节上限、不重试），并要求入口注入 `fetch` 端口、B 级授权端口与私人原话核对端口；缺省一律 fail-closed，零请求，不摸全局 fetch。
+- 包根元信息 `author` / `credits` / `license` / `homepage` 进共享 `Playbook` 类型与校验器（字符串或字符串数组、长度与项数上限、去重保序）；随壳分发的七个包声明 `author: HorizonCloudy`、`credits: [HorizonCloudy, ALonT1]`。
+- 单文件 bundle 的构建、解析与核验移到共享包 `humanlike-playbook-schema`：壳导入与工坊导出用同一份实现（含纯 TS sha256，不依赖 node:crypto）。
+
 - 度量与验收脚本（#26）：`scripts/metrics.ts`（CLI）在固定合成场景矩阵（私聊、群聊多发送者、工作、引用、闲聊、无关技术请求、长会话、包切换、写权只读窗口）上驱动壳，先打印命令、最后打印退出码，每项指标旁给口径。`scripts/` 不随 npm 包发布，命令只在仓库检出里跑。
 - 指标口径：误触发率与漏挂率分开（误挂/期望、漏挂/期望）；总 token 含每轮工具目录与首轮冷启动；缓存命中每期首轮不计，并按 ADR 0004 进闸门；P95 只计 push+render+list+exec；越权读取必须为 0；只读写入尝试必须为 0，附注续挂逐条核对渲染为 null。
 - 越权探针包住整个运行期的 `host.store`（壳自己的读取与实现的 `ctx.store` 是同一个入口），grep 的 `senderKey` 也检查；既无发送者键也无会话键的事件单独报数、不算越权。负例覆盖越权读、返回事件会话越界与只读期真实写入。
