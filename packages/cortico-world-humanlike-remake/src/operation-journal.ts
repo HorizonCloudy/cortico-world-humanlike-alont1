@@ -10,6 +10,9 @@
  * 「执行中」与「成功」两条回执过写权闸；失败/未知的收尾记录不过闸：
  * 它们只是壳自己命名空间里的账本（不碰旧世界数据），丢了会让重启后把在途写误读成
  * 「还在跑」。写权闸保护的是共享状态与对外副作用，不是这份账本。
+ *
+ * 「不过闸」只限这份回执账本：实现自己的模块状态写入仍由 ModuleStateStore 的守卫
+ * （写权复读 + 中止信号）逐次检查，不因收尾记录不过闸而放宽。
  */
 import type { EventStoreReader, ToolOutcome } from 'cortico/core/types.ts';
 import type { Clock } from './clock.ts';
@@ -25,6 +28,7 @@ import {
   type RegisteredImplementation,
 } from './registry.ts';
 import type { ProactiveDeclaration, ProactiveEnqueue } from './proactive/types.ts';
+import type { ImplementationState } from './state.ts';
 import { TOOL_EXEC } from './text.ts';
 import type { TurnContext } from './turn.ts';
 import { isAborted, messageOf, raceAbort } from './util.ts';
@@ -67,6 +71,11 @@ export interface OperationContext {
   readonly detail?: string;
   /** 主动联系意图的登记入口（只登记、不发送）；由 World 注入。 */
   readonly enqueueProactive?: (declaration: ProactiveDeclaration) => ProactiveEnqueue;
+  /** 本模块的状态存储；由 World 按包与模块命名空间注入。 */
+  readonly state?: ImplementationState;
+  /** 调用时刻与宿主时区；实现据此估算作息/精力，不读本机时区。 */
+  readonly now?: Date;
+  readonly timezone?: string;
   /** C 级一次性令牌的焚毁动作；在「执行中」落盘、最后一次写权复读之后调用。 */
   readonly consumeToken?: () => void;
 }
@@ -176,7 +185,7 @@ export class OperationJournal {
   /* ── 状态机 ──────────────────────────────────────────────────── */
 
   private async run(context: OperationContext): Promise<ToolOutcome> {
-    const { base, implementation, args, store, turn, signal, detail, enqueueProactive, consumeToken } = context;
+    const { base, implementation, args, store, turn, signal, detail, enqueueProactive, consumeToken, state, now, timezone } = context;
 
     // 先落「执行中」：之后无论崩溃、超时还是失去写权，同一 operationId / 同一去重键都会
     // 按未知挡住重发。写不进去就说明写权或磁盘有问题，此时还没执行，可以直接拒绝。
@@ -228,6 +237,10 @@ export class OperationJournal {
           store,
           sessionId: base.sessionId,
           senderKeys: turn?.senderKeys ?? new Set<string>(),
+          speakerIds: turn?.speakerIds ?? new Set<string>(),
+          ...(state === undefined ? {} : { state }),
+          ...(now === undefined ? {} : { now }),
+          ...(timezone === undefined ? {} : { timezone }),
           ...(enqueueProactive === undefined ? {} : { enqueueProactive }),
           // 只读历史时排除本批来信：提问里出现词本身不算词条。
           ...(turn === undefined ? {} : { beforeCursor: turn.fromCursor }),

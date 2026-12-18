@@ -13,6 +13,7 @@ import {
   incomingEvents,
   isIncomingEvent,
   isRequestEvent,
+  isWorkRequest,
   messageText,
   ownBodyOf,
   planEvaluated,
@@ -252,4 +253,18 @@ test('planEvaluated：停用/未授权的模块先报更具体的原因，不当
   const { plan, unevaluable } = planEvaluated(modules, CONTEXT_FREE_TRIGGER_TOKENS, facts);
   assert.deepEqual(unevaluable, []);
   assert.equal(plan.skipped[0]?.reason, 'disabled');
+});
+
+test('isWorkRequest 词边界：英文标记不误命中普通词', () => {
+  // 旧写法 CI\b 会命中 sci-fi（sci 里的 ci 后面正好是连字符）。
+  assert.equal(isWorkRequest('推荐点科幻片，sci-fi 那种'), false);
+  assert.equal(isWorkRequest('这两版 different 吗'), false);
+  assert.equal(isWorkRequest('这是一个 commitment'), false);
+  assert.equal(isWorkRequest('今天天气不错'), false);
+
+  assert.equal(isWorkRequest('帮我 diff 一下这两个文件'), true);
+  assert.equal(isWorkRequest('commit 这个改动'), true);
+  assert.equal(isWorkRequest('CI 挂了，看看日志'), true);
+  assert.equal(isWorkRequest('先跑一下 typecheck'), true);
+  assert.equal(isWorkRequest('PR #12 的单元测试'), true);
 });

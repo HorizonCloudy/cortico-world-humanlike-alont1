@@ -10,6 +10,7 @@ import { cpSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EventEnvelope } from 'cortico/core/types.ts';
 import { sessionScope } from '../../src/index.ts';
+import { moduleSwitchKey } from '../../src/ledger.ts';
 import { event } from './fake-host.ts';
 import { writeSettings } from './grants.ts';
 import { PACKAGE_DIR } from './world.ts';
@@ -69,6 +70,16 @@ export interface GrantOptions {
  */
 export function writeIdiomGrant(path: string, options: GrantOptions = {}): void {
   const scopes = options.scopes ?? [options.scope ?? SESSION_A];
+  // 模块开关按包分层：夹具收包内键，写盘时补上包 id。
+  const modules =
+    options.modules === undefined
+      ? undefined
+      : Object.fromEntries(
+          Object.entries(options.modules).map(([key, enabled]) => [
+            moduleSwitchKey(IDIOM_PACK_ID, key),
+            enabled,
+          ]),
+        );
   writeSettings(
     path,
     {
@@ -79,7 +90,7 @@ export function writeIdiomGrant(path: string, options: GrantOptions = {}): void 
         scope: sessionScope(scope),
         level: 'A' as const,
       })),
-      ...(options.modules === undefined ? {} : { modules: options.modules }),
+      ...(modules === undefined ? {} : { modules }),
     },
   );
 }

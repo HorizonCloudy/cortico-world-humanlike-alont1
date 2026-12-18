@@ -80,7 +80,7 @@ export {
 export type { AuthLevel } from './authorization/levels.ts';
 export { sameScope, sessionScope } from './authorization/scope.ts';
 export type { AuthorizationScope } from './authorization/scope.ts';
-export { AuthorizationLedger, authorizationKey } from './ledger.ts';
+export { AuthorizationLedger, authorizationKey, moduleSwitchKey } from './ledger.ts';
 export type { AuthorizationGrant, ShellSettingsFile } from './ledger.ts';
 export type { PendingRequest } from './pending.ts';
 export {

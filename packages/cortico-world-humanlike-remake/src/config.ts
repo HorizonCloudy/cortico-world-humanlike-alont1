@@ -22,7 +22,8 @@ export interface HumanlikeRemakeSection {
 
 export const HUMANLIKE_REMAKE_DEFAULTS: HumanlikeRemakeSection = {
   enabled: false,
-  activePack: '',
+  // 首次启用直接挂默认包 humanlike-default（随壳分发）；用户可改成别的包或留空不挂。
+  activePack: 'humanlike-default',
   packsRoot: '',
   proactive: { ...PROACTIVE_DEFAULTS },
 };

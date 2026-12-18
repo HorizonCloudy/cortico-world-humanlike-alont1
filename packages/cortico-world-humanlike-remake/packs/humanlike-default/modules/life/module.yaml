@@ -1,0 +1,39 @@
+# 状态命名空间：humanlike-default/life（<dataDir>/humanlike-remake/state/ 下；卸载不删档）
+id: life
+when: [always]
+unless: []
+inject: [turn_event, tool_receipt]
+priority: 10
+prompt: modules/life/prompt.md
+enabledBy: life.enabled
+tools:
+  - id: life_now
+    implementation: builtin.life_now
+    permissions: [session.read.life]
+    input: {type: object, properties: {}, additionalProperties: false}
+    output: {text: string}
+  - id: life_update
+    implementation: builtin.life_update
+    permissions: [state.write.life]
+    input:
+      type: object
+      properties:
+        activity: {type: string}
+        mood: {type: string}
+        energy: {type: number}
+      additionalProperties: false
+    output: {text: string}
+  # 主动联系：只登记意图，静默时段、间隔、额度与退避由壳的调度器统一判定。
+  - id: life_contact
+    implementation: builtin.proactive_intent
+    permissions: [proactive.contact]
+    input:
+      type: object
+      properties:
+        eventKey: {type: string}
+        content: {type: string}
+        reason: {type: string}
+        notBefore: {type: string}
+        expiresAt: {type: string}
+      additionalProperties: false
+    output: {text: string}

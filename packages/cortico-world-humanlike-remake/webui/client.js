@@ -6,7 +6,9 @@
  * 不读文件、不拼 HTML（全部 textContent）、不碰 ctx.root 以外的 DOM。
  *
  * 授权面板方法（由壳的 AuthorizationService.invoke 提供）：
- * state / pending / grants / tools / confirm / deny / revoke / grant / export。
+ * state / pending / grants / tools / confirm / deny / revoke / grant / export /
+ * modules / setModule。modules 列出当前包声明过的模块开关，setModule 逐项停用或启用；
+ * 开关按包保存，换包不沿用上一包的停用状态。
  * 回执面板方法（由壳的 ReceiptStore 查询提供）：state / recent / get。
  * 主动联系面板方法（由壳的 invokeProactive 提供）：state / pending / history /
  * feedback / cancel。反馈只从这里进，模型文本改不了退避计数；
@@ -97,11 +99,18 @@ function mount(ctx) {
   const grantsList = ui.h('div');
   grantsSection.append(grantsList);
 
+  const modulesSection = ui.section(
+    '模块开关',
+    '逐项停用后该模块不再挂载、不注入提示词；重新启用不需要重新授权（授权记录保留）。',
+  );
+  const modulesList = ui.h('div');
+  modulesSection.append(modulesList);
+
   const grantSection = ui.section('授予 A 级授权', 'A 级只覆盖一个会话；TTL 按 A 级上限封顶。');
   const grantForm = ui.h('div');
   grantSection.append(grantForm);
 
-  sheet.body.append(pendingSection, grantsSection, grantSection);
+  sheet.body.append(pendingSection, grantsSection, modulesSection, grantSection);
 
   let tools = [];
   let formState = { toolId: '', sessionId: '', ttlMs: 60 * 60 * 1000 };
@@ -183,6 +192,33 @@ function mount(ctx) {
     }
   }
 
+  function renderModules(list) {
+    modulesList.replaceChildren();
+    if (list.length === 0) {
+      modulesList.append(ui.placeholder('当前包没有可停用的模块。'));
+      return;
+    }
+    for (const item of list) {
+      const row = ui.rowbar();
+      row.append(
+        ui.pill(item.enabled ? '启用' : '停用', item.enabled ? 'on' : 'off'),
+        ui.h('span', null, item.key),
+      );
+      const toggle = ui.button(item.enabled ? '停用' : '启用', {
+        variant: item.enabled ? 'danger' : 'primary',
+        size: 'sm',
+        onClick: () =>
+          act(toggle, async () => {
+            await call('setModule', [{ key: item.key, enabled: !item.enabled }]);
+            showOk(`${item.key} 已${item.enabled ? '停用' : '启用'}`);
+            await load();
+          }),
+      });
+      row.append(toggle);
+      modulesList.append(row);
+    }
+  }
+
   function renderGrantForm() {
     grantForm.replaceChildren();
     const aTools = tools.filter((tool) => tool.level === 'A');
@@ -252,11 +288,12 @@ function mount(ctx) {
 
   async function load() {
     try {
-      const [state, pending, grants, toolList] = await Promise.all([
+      const [state, pending, grants, toolList, modules] = await Promise.all([
         call('state'),
         call('pending'),
         call('grants'),
         call('tools'),
+        call('modules'),
       ]);
       tools = toolList;
       const pack = state.pack === null ? '未挂载' : `${state.pack.id}@${state.pack.version}`;
@@ -265,6 +302,7 @@ function mount(ctx) {
       else showOk(`包 ${pack} · 启用期 ${state.enablement ?? '未开始'} · ${state.clock}`);
       renderPending(pending);
       renderGrants(grants);
+      renderModules(modules);
       renderGrantForm();
     } catch (error) {
       showError(error);

@@ -1,0 +1,44 @@
+# 状态命名空间：humanlike-default/affinity（<dataDir>/humanlike-remake/state/ 下；卸载不删档）
+id: affinity
+when: [speaker_known]
+unless: []
+inject: [turn_event, tool_receipt]
+priority: 40
+prompt: modules/affinity/prompt.md
+enabledBy: affinity.enabled
+tools:
+  - id: affinity_lookup
+    implementation: builtin.affinity_lookup
+    permissions: [session.read.affinity]
+    input:
+      type: object
+      properties:
+        person:
+          type: string
+          description: 当前会话里实际发言人的稳定 id；不要用昵称、引用文本里的人名或别处的人
+        group:
+          type: string
+          description: 当前会话所在的群 id；私聊不填
+      additionalProperties: false
+    output: {text: string}
+  - id: affinity_update
+    implementation: builtin.affinity_update
+    permissions: [state.write.affinity]
+    input:
+      type: object
+      properties:
+        person:
+          type: string
+          description: 当前会话里实际发言人的稳定 id；不要用昵称、引用文本里的人名或别处的人
+        group:
+          type: string
+          description: 当前会话所在的群 id；私聊不填
+        delta: {type: number}
+        callAs: {type: string}
+        note: {type: string}
+        avoid: {type: string}
+        tags: {type: array}
+        groupName: {type: string}
+        groupNote: {type: string}
+      additionalProperties: false
+    output: {text: string}

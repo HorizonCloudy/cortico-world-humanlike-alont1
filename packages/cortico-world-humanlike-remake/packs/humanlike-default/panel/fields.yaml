@@ -1,0 +1,53 @@
+# 默认包 humanlike-default 的面板字段（声明式）。
+# 值由壳保存在自己的设置里（settings.json 的 modules 段，见 ADR 0003），不进宿主配置。
+# 每项都写：类型、默认、说明、存储、隐私影响、恢复办法。
+# 五个 <模块>.enabled 就是默认选中的五项（v6 的 custom 初始集），默认全为 true；
+# 逐项停用后该模块不挂载、不注入，但它的档案与授权记录都保留，重新启用即可恢复。
+#
+# 这里只列真正生效的键：壳目前只读 enabled。条数上限、是否带精力等参数没有读取方，
+# 写了 default/type 也不会生效，所以不列（等壳接上读取方再加），不让包作者误以为改默认值有用。
+
+affinity.enabled:
+  type: boolean
+  default: true
+  label: 交情
+  description: 记住称呼、印象与关系档位。关闭后不挂载交情模块，工具也不可用；已记的档案不删。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: 只读写壳自己的状态目录（state/humanlike-default/affinity）；不联网、不读别的会话。
+  recover: 在面板里重新打开即可；已有档案与授权不受影响。
+
+life.enabled:
+  type: boolean
+  default: true
+  label: 作息
+  description: 她此刻的作息状态与话量建议。关闭后不挂载作息模块，工具也不可用。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: 只读写壳自己的状态目录（state/humanlike-default/life）；不观察本机窗口或进程。
+  recover: 在面板里重新打开即可；状态档案保留。
+
+together.enabled:
+  type: boolean
+  default: true
+  label: 共同经历
+  description: 记下一起做过的事与待续话头。关闭后不挂载该模块，工具也不可用；已有记录不删。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: 只读写壳自己的状态目录（state/humanlike-default/together），按会话与发言人分开；不跨会话读取。
+  recover: 在面板里重新打开即可；已有记录保留。
+
+mind.enabled:
+  type: boolean
+  default: true
+  label: 惦记
+  description: 自己的念头与受托提醒的条目。关闭后不挂载该模块，工具也不可用；条目原样保留。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: 只读写壳自己的状态目录（state/humanlike-default/mind）；不读人格记忆、不联网。
+  recover: 在面板里重新打开即可；条目保留。
+
+pulse.enabled:
+  type: boolean
+  default: true
+  label: 心力
+  description: 精力、心境余温与重要日子。关闭后不挂载该模块，工具也不可用；记录保留。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: 只读写壳自己的状态目录（state/humanlike-default/pulse）；不观察本机、不联网。
+  recover: 在面板里重新打开即可；记录保留。

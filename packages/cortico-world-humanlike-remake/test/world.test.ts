@@ -16,6 +16,7 @@ import {
   TOOL_LIST,
   TURN_NOTE_TYPE,
   loadPack,
+  moduleSwitchKey,
   readLegacyEnableGate,
   sessionScope,
 } from '../src/index.ts';
@@ -81,7 +82,14 @@ function writeGrants(
     path,
     {
       grants: grants.map((grant) => ({ packId, ...grant })),
-      ...(modules === undefined ? {} : { modules }),
+      // 模块开关按包分层：夹具收包内键，写盘时补上包 id。
+      ...(modules === undefined
+        ? {}
+        : {
+            modules: Object.fromEntries(
+              Object.entries(modules).map(([key, enabled]) => [moduleSwitchKey(packId, key), enabled]),
+            ),
+          }),
     },
   );
 }

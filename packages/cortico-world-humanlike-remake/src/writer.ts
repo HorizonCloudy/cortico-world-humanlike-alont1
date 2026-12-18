@@ -37,6 +37,8 @@ export type WritePhase =
   | 'refresh'
   | 'entry'
   | 'before-implementation'
+  // 实现写自己的模块状态：与回执同属副作用，写前复读写权。
+  | 'implementation-write'
   // 执行前先落「执行中」回执：之后崩溃/超时/失去写权都还能判「结果未知」，不重发副作用。
   | 'before-running-receipt'
   // 实现返回后落最终回执（成功/确定失败/结果未知）之前的最后一次复读。

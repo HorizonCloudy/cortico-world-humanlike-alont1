@@ -1,0 +1,35 @@
+# 状态命名空间：humanlike-default/pulse（<dataDir>/humanlike-remake/state/ 下；卸载不删档）
+# 群聊裁剪：v6 §6.1 的旧 group 预设把 pulse 列为「选中模块」，但预设只决定选中，
+# 不决定当轮挂载（选中、挂载、授权是三件事）。群聊是多人场合，不把她的私人精力/
+# 心境带进去，所以 unless 仍含 scene_group；代价是群里 pulse 的工具也不可用。
+# 这个取舍由 test/humanlike-default.test.ts 的「群聊：选中但没挂载」用例钉住。
+id: pulse
+when: [always]
+unless: [scene_group, scene_work]
+inject: [turn_event, tool_receipt]
+priority: 20
+prompt: modules/pulse/prompt.md
+enabledBy: pulse.enabled
+tools:
+  - id: pulse_now
+    implementation: builtin.pulse_now
+    permissions: [session.read.pulse]
+    input: {type: object, properties: {}, additionalProperties: false}
+    output: {text: string}
+  - id: pulse_update
+    implementation: builtin.pulse_update
+    permissions: [state.write.pulse]
+    input:
+      type: object
+      properties:
+        mood: {type: string}
+        reason: {type: string}
+        intensity: {type: number}
+        decayMinutes: {type: number}
+        clearMood: {type: boolean}
+        milestoneDate: {type: string}
+        milestoneTitle: {type: string}
+        milestoneNote: {type: string}
+        removeMilestone: {type: string}
+      additionalProperties: false
+    output: {text: string}

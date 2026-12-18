@@ -1,0 +1,177 @@
+/**
+ * 五个默认模块的实现共用的小工具：错误形状、参数清洗、时间与文本。
+ *
+ * `ImplementationArgError` 定义在这里而不是 registry：
+ * 实现在 registry 之前加载，从 registry 反向引入会形成运行时环。
+ * registry 原样再导出它，外部（operation-journal、测试）的导入路径不变。
+ */
+import { BUILTIN_IMPLEMENTATIONS } from 'humanlike-playbook-schema';
+import type { ImplementationContext } from '../registry.ts';
+import { isRecord } from '../util.ts';
+
+/**
+ * 权限面只认共享实现表：壳与工坊同表同结果，壳内不另写一份。
+ * 表里没有的 id 在加载期就抛错，不静默降级成空权限（空权限等于最严 C，但那是猜出来的）。
+ */
+export function permissionsOf(id: string): readonly string[] {
+  const info = BUILTIN_IMPLEMENTATIONS.get(id);
+  if (info === undefined) throw new Error(`共享实现表缺少 ${id}`);
+  return info.permissions ?? [];
+}
+
+/**
+ * 参数不合法：实现自己判定，壳把它转成「确定失败」回执（可换新 operationId 重试）。
+ * 硬契约：必须在任何副作用之前抛出（只做校验，不写外部状态）。
+ */
+export class ImplementationArgError extends Error {
+  override readonly name = 'ImplementationArgError';
+}
+
+/** 字符串参数：去首尾空白；非字符串返回空串。 */
+export function argText(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** 压成一行并截断：状态里存的都是给人看的短句。 */
+export function clampText(value: string, max: number): string {
+  const clean = value.replace(/\s+/g, ' ').trim();
+  return clean.length <= max ? clean : clean.slice(0, max);
+}
+
+export function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+export function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+export function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return isRecord(value) ? value : undefined;
+}
+
+/** 状态文件的版本头：读旧档时只认同一大版本，其余当空档。 */
+export function versionedRecord(value: unknown, version: number): Record<string, unknown> | undefined {
+  const record = recordOf(value);
+  return record !== undefined && record['version'] === version ? record : undefined;
+}
+
+/** 读本模块的状态档（带版本头）；没有档、版本不符或形状不对时返回 undefined。 */
+export function loadState(
+  ctx: ImplementationContext,
+  name: string,
+  version: number,
+): Record<string, unknown> | undefined {
+  return versionedRecord(ctx.state?.read(name), version);
+}
+
+/**
+ * 写本模块的状态档。入口没有状态存储时抛错，而不是静默丢掉：
+ * 调用方只会看到失败/结果未知，不会听到「记下了」。
+ */
+export function saveState(ctx: ImplementationContext, name: string, value: unknown): void {
+  if (ctx.state === undefined) throw new Error('当前入口没有模块状态存储');
+  ctx.state.write(name, value);
+}
+
+/** 字段清洗：只取期望类型的值，其余当缺失（旧的脏档不会被原样带回）。 */
+export function stringField(record: Record<string, unknown>, key: string): string | undefined {
+  const value = record[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
+export function numberField(record: Record<string, unknown>, key: string): number | undefined {
+  const value = record[key];
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/** 数组字段：不是数组就当空数组，元素原样交给调用方逐项清洗。 */
+export function arrayField(record: Record<string, unknown>, key: string): unknown[] {
+  const value = record[key];
+  return Array.isArray(value) ? value : [];
+}
+
+/**
+ * 当前会话里可确定的发言人 id。
+ *
+ * 参数只接受本轮实际发言人的稳定 id（由事件信封的 sender 字段归一化而来）：
+ * - 引用文本、昵称或群里别人的名字都不是身份，同名者靠 id 区分，不合并；
+ * - 空集表示当前会话无法确定发言人，一律拒绝，不猜。
+ * field 只是错误文案里的参数名（person / speaker）。
+ */
+export function currentPersonOf(
+  speakerIds: ReadonlySet<string>,
+  raw: unknown,
+  field = 'person',
+): string {
+  const person = argText(raw);
+  if (person === '') return '';
+  if (!speakerIds.has(person)) {
+    const known = [...speakerIds].sort().join('、');
+    throw new ImplementationArgError(
+      `${field} 只能是当前会话里实际发言的人（${known === '' ? '当前无法确定发言人' : known}）：不用引用文本、昵称或别处的人`,
+    );
+  }
+  return person;
+}
+
+/**
+ * 当前会话所在的群键（group:<id>）。
+ *
+ * group 只接受当前会话的发送者键；私聊没有群，任何群参数都拒绝（那是跨会话读取）。
+ * 返回值是规范的完整键，状态按它归档，同一个群在不同会话里能对上。
+ */
+export function currentGroupOf(senderKeys: ReadonlySet<string>, raw: unknown): string {
+  const group = argText(raw);
+  if (group === '') return '';
+  const groups = [...senderKeys].filter((key) => key.startsWith('group:')).sort();
+  const canonical = group.startsWith('group:') ? group : `group:${group}`;
+  if (!groups.includes(canonical)) {
+    throw new ImplementationArgError(
+      `group 只能是当前会话所在的群（${groups.length === 0 ? '当前是私聊，没有群' : groups.join('、')}）`,
+    );
+  }
+  return canonical;
+}
+
+/** 调用时刻：宿主给出时用它的，单测直接调用时退回系统时钟。 */
+export function nowOf(now: Date | undefined): Date {
+  return now ?? new Date();
+}
+
+/** 宿主时区；缺省用 UTC，保证单测不依赖本机时区。 */
+export function timezoneOf(timezone: string | undefined): string {
+  return timezone === undefined || timezone.trim() === '' ? 'UTC' : timezone;
+}
+
+/** 指定时区的本地日期（YYYY-MM-DD）。 */
+export function localDate(now: Date, timezone: string): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+}
+
+/** 指定时区的本地小时（0–23，小数按分钟折算）。 */
+export function localHour(now: Date, timezone: string): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+  const hour = Number(parts.find((part) => part.type === 'hour')?.value ?? '0');
+  const minute = Number(parts.find((part) => part.type === 'minute')?.value ?? '0');
+  return hour + minute / 60;
+}
+
+/** 两个本地日期（YYYY-MM-DD）之间差几天；用于重要日子的临近日。 */
+export function daysBetween(from: string, to: string): number {
+  const parse = (value: string): number => {
+    const [year, month, day] = value.split('-').map(Number);
+    return Date.UTC(year ?? 1970, (month ?? 1) - 1, day ?? 1);
+  };
+  return Math.round((parse(to) - parse(from)) / 86_400_000);
+}

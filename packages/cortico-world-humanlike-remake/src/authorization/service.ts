@@ -126,6 +126,13 @@ const PANEL_METHODS: Readonly<Record<string, PanelMethod>> = {
   },
   grant: { write: true, run: (service, env, args) => service.grantSessionLevel(grantInput(args), env) },
   export: { write: false, run: (service) => service.exportState() },
+  // 包面板的模块开关：值存在壳设置文件的 modules 段（ADR 0003），逐项可停用。
+  // 存储键含包 id：切包不沿用上一包的停用状态。
+  modules: { write: false, run: (service, env) => service.moduleStates(env.pack(), env.moduleKeys()) },
+  setModule: {
+    write: true,
+    run: (service, env, args) => service.setModule(args, env.pack(), env.moduleKeys()),
+  },
 };
 
 /* ── 服务 ───────────────────────────────────────────────────────── */
@@ -385,7 +392,8 @@ export class AuthorizationService {
 
   /** 面板拒绝：pending → denied；已确认的请用 revoke。 */
   deny(id: string, now: Date = this.clock.wallNow()): Record<string, unknown> {
-    const request = this.pending.requirePending(id);
+    // 先核存在与状态：不存在或已确认的请求不能被「拒绝」。
+    this.pending.requirePending(id);
     const denied = this.pending.deny(id, now);
     return {
       denied: denied.id,
@@ -457,6 +465,42 @@ export class AuthorizationService {
           (enablement === undefined || scopeId(request.scope) !== enablement.id)),
       now,
     );
+  }
+
+  /**
+   * 面板的模块开关：只列当前包声明过的键；没写过设置的一律启用。
+   * 台账读不了时直接报错，不把「读不到停用记录」显示成全部启用。
+   */
+  moduleStates(
+    pack: PackIdentity | undefined,
+    keys: readonly string[],
+  ): Array<{ key: string; enabled: boolean }> {
+    if (pack === undefined) return [];
+    this.ledger.refresh();
+    const error = this.ledger.error();
+    if (error !== undefined) throw new Error(error);
+    return [...new Set(keys)].map((key) => ({
+      key,
+      enabled: !this.ledger.isModuleDisabled(pack.id, key),
+    }));
+  }
+
+  /** 逐项停用/启用；键必须属于当前包，避免写进别的包的面板键。 */
+  setModule(
+    args: unknown[],
+    pack: PackIdentity | undefined,
+    keys: readonly string[],
+  ): Record<string, unknown> {
+    if (pack === undefined) throw new Error('当前没有挂载包，无法切换模块');
+    if (args.length !== 1 || !isRecord(args[0])) throw new Error('setModule 只接受一个对象参数');
+    const input = args[0];
+    const key = input['key'];
+    const enabled = input['enabled'];
+    if (typeof key !== 'string' || key.trim() === '') throw new Error('setModule.key 必须是非空字符串');
+    if (typeof enabled !== 'boolean') throw new Error('setModule.enabled 必须是布尔值');
+    if (!keys.includes(key)) throw new Error(`当前包没有这个模块开关：${key}`);
+    this.ledger.setModule(pack.id, key, enabled);
+    return { key, enabled };
   }
 
   /** 导出/备份：设置文件（授权与模块开关）与待确认队列各一份，原样读出。 */

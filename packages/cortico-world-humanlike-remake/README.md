@@ -7,7 +7,7 @@
 - 数据命名空间：`<dataDir>/humanlike-remake/`
   - `packs/<包 id>/`：用户导入的 Playbook 包（只读，不进程序目录）
   - `overrides.json`：**内置包替换台账**（`formatVersion` + 每条记录：包 id、用户包版本 `packVersion`、内容指纹、批准时间、批准时的内置包版本与指纹）；只有显式批准、指纹一致且内置包未变时，用户包才盖过同 id 内置包
-  - `settings.json`：**授权台账**（`authorizedTools`：A/B/C 授权记录）与**模块开关**（`modules`：面板键 → 是否启用）。壳读它判定，面板确认/撤销/授予时写它。
+  - `settings.json`：**授权台账**（`authorizedTools`：A/B/C 授权记录）与**模块开关**（`modules`：含包 id 的存储键 → 是否启用，见 `moduleSwitchKey`）。壳读它判定，面板确认/撤销/授予时写它；只改 `modules` 时授权记录原样保留。
   - `pending.json`：**待确认队列**（A/B/C 请求、状态、决定时间、确认后对应的授权键）。面板确认/拒绝时写它；执行 C 级后作废对应请求。
   - `receipts.json`：**回执账本 v2**：每条含会话 + operationId、去重键、工具身份（包 id/版本、模块、工具）、状态（`running` / `succeeded` / `failed` / `unknown`）、创建与更新时间、摘要和结果正文。
   - `proactive.json`：**主动联系台账**：待发意图（含登记时的包身份、启用期与授权级别/会话）、已提醒或婉拒的事件键、发送历史、最后一次发送/婉拒时刻、连续婉拒次数与当日额度。读失败或任一条坏记录（含解析不出的时间/日期）都让整个调度 fail-closed（不登记、不发送），不当成空台账。
@@ -43,7 +43,7 @@
 - A 级授予：工具、会话 id、期限；
 - 导出备份（设置与待确认队列的 JSON）。
 
-面板 RPC 方法：`state`、`pending`、`grants`、`tools`、`confirm`、`deny`、`revoke`、`grant`、`export`。写方法都过写权闸；只读时 confirm/deny/revoke/grant 被拒且不落盘。恢复（import）推迟到 #27「交付记录与回滚文档」。
+面板 RPC 方法：`state`、`pending`、`grants`、`tools`、`confirm`、`deny`、`revoke`、`grant`、`export`、`modules`、`setModule`。写方法都过写权闸；只读时 confirm/deny/revoke/grant/setModule 被拒且不落盘。恢复（import）推迟到 #27「交付记录与回滚文档」。
 
 另有 `receipts` 回执面板（只读，不过写权闸）：`state`（路径、条数、读取错误）、`recent([limit])`（最近若干条，含状态/时间/摘要）、`get(operationId[, sessionId])`（带完整结果正文与错误）。状态标签与壳的 `RECEIPT_STATUS_POLICY` 同一文案；浏览器端产物不能 import 壳代码，改动时两边一起改。
 
@@ -147,6 +147,19 @@
 配置组（`worlds.humanlike-remake.proactive.*`）：`enabled`、`quietStart`、`quietEnd`、`minIntervalMinutes`、`dailyQuota`、`backoffMinutes`。
 
 `enabled` 默认 `true`：主动联系是「人味」的核心行为，默认开着才像有人会主动想起你；静默时段、最小间隔与每日额度已经限住打扰，不想收可以在配置里关掉（关掉后意图仍可登记，但不会发送）。
+
+## 默认包 humanlike-default（#12）
+
+随壳分发在 `<packageDir>/packs/humanlike-default/`，首次启用且没有别的配置时是默认挂载的包。初始选中的五项（v6 的 custom 初始集）：affinity、life、together、mind、pulse。
+
+- **数据布局**：模块状态在 `<dataDir>/humanlike-remake/state/<包 id>/<模块 id>/<名>.json`（命名空间由 `moduleNamespace(packId, moduleId)` 构造，两段都复用共享的 `PACK_ID_PATTERN`）。按包 id 分层：包升级沿用同一份档案，卸载包不删档；实现只拿到自己模块的命名空间。
+- **身份与作用域**：affinity 的 person/group 只接受当前会话里实际发言人的稳定 id 与当前群键（`ctx.speakerIds` / `ctx.senderKeys`），引用文本、昵称、别处的人一律拒绝；读也只读当前会话能确定的对象，A 级授权不变成跨会话读取。同名者靠 id 区分，不合并。
+- **面板开关**：授权面板的 `modules` / `setModule` 逐项停用或启用；存储键是 `moduleSwitchKey(包 id, 面板键)`，切包不沿用上一包的停用状态。停用只影响挂载与注入，档案和授权记录保留（`setModule` 只改 `modules` 段）。
+- **群聊裁剪**：pulse 声明 `unless: [scene_group]`。v6 §6.1 的旧 group 预设把 pulse 列为选中模块，但选中不等于当轮挂载（选中、挂载、授权是三件事）：群聊不把她的私人精力/心境带进去，代价是群里 pulse 工具也不可用。这个取舍由测试钉住。
+- **不报内部数值**：pulse 回执只说档位和一句提示，不给精力百分比或剩余分钟；短期心境不替代长期关系。
+- **主动联系**：life 绑定 `builtin.proactive_intent`（工具 `life_contact`），只登记意图；静默时段、间隔、每日额度与婉拒退避由壳调度器判定，包绕不过去。
+
+未做：声明式测试运行器（`tests/cases.yaml` 由 #25 解释，本包不自带解释器）；除 `enabled` 以外的面板参数（条数上限、是否带精力等）没有读取方，所以没有列进 `panel/fields.yaml`，等壳接上读取方再加。
 
 ## 开发
 

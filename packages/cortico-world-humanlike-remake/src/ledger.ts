@@ -62,12 +62,22 @@ export function authorizationKey(parts: GrantKeyParts): string {
 /**
  * 设置文件的产品形状。测试与夹具从这里派生，不另抄一份字段名。
  * version 是文件格式版本；modules 缺失按启用。
+ * modules 的键是 `moduleSwitchKey(包 id, 面板键)`：按包分层，切包不沿用上一包的停用状态。
  */
 export interface ShellSettingsFile {
   version: 1;
   authorizedTools: AuthorizationGrant[];
-  /** 面板键 → 是否启用。 */
+  /** 面板键（含包 id）→ 是否启用。 */
   modules?: Record<string, boolean>;
+}
+
+/**
+ * 模块开关的存储键：包 id + 面板键。
+ * 面板键由包声明（如 affinity.enabled），只在一个包内有意义；加上包 id 后，
+ * 同名的两个模块不会互相取消停用状态。包 id 与面板键都不含 `/`，键无歧义。
+ */
+export function moduleSwitchKey(packId: string, panelKey: string): string {
+  return `${packId}/${panelKey}`;
 }
 
 /** 写台账前的守卫：返回原因即拒写（写权不在本世界时由壳传入）。 */
@@ -215,14 +225,43 @@ export class AuthorizationLedger {
     };
   }
 
-  /** 面板键是否被显式停用；缺失按启用。 */
-  isModuleDisabled(panelKey: string): boolean {
-    return this.modules[panelKey] === false;
+  /** 包内面板键是否被显式停用；缺失按启用。键按包分层，不跨包共用。 */
+  isModuleDisabled(packId: string, panelKey: string): boolean {
+    return this.modules[moduleSwitchKey(packId, panelKey)] === false;
   }
 
-  /** 模块开关的当前快照（导出/备份用）。 */
+  /** 模块开关的当前快照（导出/备份用）；键是含包 id 的存储键。 */
   modulesSnapshot(): Record<string, boolean> {
     return { ...this.modules };
+  }
+
+  /**
+   * 面板逐项停用/启用：只改 modules 段，授权记录原样保留（重新启用不需要再授权）。
+   *
+   * 「原样」是字面意思：写完先重读磁盘上的设置文件，只替换 modules，
+   * authorizedTools（含本版本解析不了、尚未过期的记录）逐字段照抄，
+   * 不拿内存里解析后的快照重写一遍。与其它写方法同一套前置：先 refresh、
+   * 核可读、核写权；落盘成功后才更新内存。
+   */
+  setModule(packId: string, panelKey: string, enabled: boolean, now: Date = this.clock.wallNow()): boolean {
+    this.refresh(now);
+    this.assertReadable();
+    const key = moduleSwitchKey(packId, panelKey);
+    const next = { ...this.modules };
+    if (enabled) delete next[key];
+    else next[key] = false;
+
+    this.assertWritable();
+    const raw = readJsonFile(this.path);
+    if (!raw.ok || !isRecord(raw.value)) {
+      throw new Error(`授权台账不可读：${raw.ok ? '设置文件不是对象' : raw.reason}`);
+    }
+    const body: Record<string, unknown> = { ...raw.value };
+    if (Object.keys(next).length === 0) delete body['modules'];
+    else body['modules'] = next;
+    writeJsonFile(this.path, body);
+    this.modules = next;
+    return enabled;
   }
 
   /** 当前台账里的全部记录（含已过期的）；判定请用 isAuthorized / hasLiveGrant。 */
@@ -359,14 +398,15 @@ export class AuthorizationLedger {
   }
 
   /** 先落盘、后更新内存：守卫拒绝或写盘失败时内存不变。 */
-  private commit(next: Map<string, AuthorizationGrant>): void {
+  private commit(next: Map<string, AuthorizationGrant>, modules: Record<string, boolean> = this.modules): void {
     this.assertWritable();
     const body: ShellSettingsFile = {
       version: 1,
       authorizedTools: [...next.values()],
-      ...(Object.keys(this.modules).length === 0 ? {} : { modules: this.modules }),
+      ...(Object.keys(modules).length === 0 ? {} : { modules }),
     };
     writeJsonFile(this.path, body);
     this.entries = next;
+    this.modules = modules;
   }
 }

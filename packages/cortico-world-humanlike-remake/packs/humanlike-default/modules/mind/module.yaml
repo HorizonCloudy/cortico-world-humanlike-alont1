@@ -1,0 +1,39 @@
+# 状态命名空间：humanlike-default/mind（<dataDir>/humanlike-remake/state/ 下；卸载不删档）
+id: mind
+when: [always]
+unless: [scene_group]
+inject: [turn_event, tool_receipt]
+priority: 30
+prompt: modules/mind/prompt.md
+enabledBy: mind.enabled
+tools:
+  - id: mind_list
+    implementation: builtin.mind_list
+    permissions: [session.read.mind]
+    input: {type: object, properties: {}, additionalProperties: false}
+    output: {text: string}
+  - id: mind_register
+    implementation: builtin.mind_register
+    permissions: [state.write.mind]
+    input:
+      type: object
+      properties:
+        text: {type: string}
+        kind:
+          type: string
+          description: own（自己的念头）或 entrusted（受托提醒）；默认 entrusted
+        why: {type: string}
+        dueAt: {type: string}
+      additionalProperties: false
+    output: {text: string}
+  - id: mind_resolve
+    implementation: builtin.mind_resolve
+    permissions: [state.write.mind]
+    input:
+      type: object
+      properties:
+        id: {type: string}
+        outcome: {type: string}
+        drop: {type: boolean}
+      additionalProperties: false
+    output: {text: string}

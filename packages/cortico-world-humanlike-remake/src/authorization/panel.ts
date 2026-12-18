@@ -21,6 +21,8 @@ export interface PanelTool {
 export interface PanelEnvironment {
   readonly pack: () => PackIdentity | undefined;
   readonly tools: () => readonly PanelTool[];
+  /** 当前包模块声明过的面板键（enabledBy），模块开关面板只列这些。 */
+  readonly moduleKeys: () => readonly string[];
   /** 写权不在本世界时抛错。 */
   readonly assertWritable: () => void;
 }

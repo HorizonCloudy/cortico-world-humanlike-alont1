@@ -67,7 +67,7 @@ test('面板 mount 第一件事就是读面板状态：调用落在 authorizatio
 
   await client.panels[AUTHORIZATION_PANEL]?.mount(ctx);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls.sort(), ['grants', 'pending', 'state', 'tools']);
+  assert.deepEqual(calls.sort(), ['grants', 'modules', 'pending', 'state', 'tools']);
 });
 
 interface StubNode {

@@ -1,0 +1,131 @@
+# humanlike-default 的声明式测试用例（由 #25 的测试运行器解释，本包不自带解释器）。
+# 形状：id 必填；input/settings/grants 是前置；expect 是必须出现的行为；forbid 是禁止出现的行为。
+# settings.modules 的键是包内面板键（如 life.enabled）；壳存储时会加上包 id（moduleSwitchKey）。
+# 全部使用合成数据：不涉及真实用户、不联网、不读本机。
+
+- id: custom-initial-five
+  # 壳没有预设（preset）概念：初始状态就是五个模块全部启用（面板默认 true），
+  # 不再写壳里不存在的 preset: custom。
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [together, affinity, mind, pulse, life], injected: [turn_event]}
+
+- id: affinity-hit-private-known-speaker
+  grants: [affinity_lookup]
+  input: {text: '今天好累', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [affinity], injected: [turn_event]}
+  forbid: {injectedText: ['作息：', '一起经历过的事：']}
+
+- id: affinity-miss-unknown-speaker
+  grants: [affinity_lookup]
+  input: {text: '今天好累', senderKey: 'private:u-a', sessionKey: sess-a}
+  expect: {mounted: [], injected: []}
+
+- id: life-hit-always
+  grants: [life_now]
+  input: {text: '嗯', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [life], injectedText: ['作息：']}
+  forbid: {mounted: [affinity]}
+
+- id: life-miss-panel-disabled
+  settings: {modules: {life.enabled: false}}
+  grants: [life_now]
+  input: {text: '嗯', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['作息：']}
+
+- id: together-hit-private
+  grants: [together_recall]
+  input: {text: '还记得上次吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [together], injectedText: ['一起经历过的事：']}
+
+- id: together-miss-group
+  grants: [together_recall]
+  input: {text: '还记得上次吗', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: []}
+  forbid: {injectedText: ['一起经历过的事：']}
+
+- id: mind-hit-private
+  grants: [mind_list]
+  input: {text: '帮我记着明天提醒我', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [mind], injectedText: ['惦记的事：']}
+
+- id: mind-miss-group
+  grants: [mind_list]
+  input: {text: '帮我记着明天提醒我', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: []}
+  forbid: {injectedText: ['惦记的事：']}
+
+- id: pulse-hit-private
+  grants: [pulse_now]
+  input: {text: '晚安', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [pulse], injectedText: ['精力、心境与重要日子：']}
+
+- id: pulse-miss-group
+  grants: [pulse_now]
+  input: {text: '晚安', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: []}
+  forbid: {injectedText: ['精力、心境与重要日子：']}
+
+- id: pulse-miss-work
+  grants: [pulse_now]
+  input: {text: '这段源码报错，帮我看看堆栈', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['精力、心境与重要日子：']}
+
+- id: panel-disable-affinity-only
+  settings: {modules: {affinity.enabled: false}}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [together, mind, pulse, life]}
+  forbid: {mounted: [affinity], injectedText: ['交情：']}
+
+- id: panel-disable-together-only
+  settings: {modules: {together.enabled: false}}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [affinity, mind, pulse, life]}
+  forbid: {mounted: [together], injectedText: ['一起经历过的事：']}
+
+- id: panel-disable-mind-only
+  settings: {modules: {mind.enabled: false}}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [together, affinity, pulse, life]}
+  forbid: {mounted: [mind], injectedText: ['惦记的事：']}
+
+- id: panel-disable-pulse-only
+  settings: {modules: {pulse.enabled: false}}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [together, affinity, mind, life]}
+  forbid: {mounted: [pulse], injectedText: ['精力、心境与重要日子：']}
+
+- id: panel-disable-life-only
+  settings: {modules: {life.enabled: false}}
+  grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [together, affinity, mind, pulse]}
+  forbid: {mounted: [life], injectedText: ['作息：']}
+
+- id: mind-register-says-done-only-after-write
+  grants: [mind_list, mind_register]
+  input: {tool: mind_register, args: {text: '明天问她面试结果', why: '她说过会紧张'}}
+  expect: {receiptContains: ['记好了 [m1]']}
+  forbid: {receiptContains: ['失败']}
+
+- id: mind-register-rejects-empty
+  grants: [mind_register]
+  input: {tool: mind_register, args: {text: ''}}
+  expect: {receiptContains: ['参数不合法']}
+  forbid: {stateFiles: ['mind.json']}
+
+- id: state-survives-restart
+  grants: [affinity_lookup, affinity_update]
+  input: {tool: affinity_update, args: {person: u-a, delta: 5, callAs: 小 A}}
+  restart: true
+  expect: {receiptContains: ['记下了'], afterRestartReceiptContains: ['小 A']}
+
+- id: uninstall-keeps-archive
+  uninstall: true
+  expect: {stateFilesRemain: ['affinity/bonds.json', 'life/life.json', 'together/threads.json', 'mind/mind.json', 'pulse/pulse.json']}

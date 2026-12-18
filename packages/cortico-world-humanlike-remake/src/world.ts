@@ -71,6 +71,7 @@ import {
 } from './receipts.ts';
 import { OperationJournal, execFailure, execRejection } from './operation-journal.ts';
 import { IMPLEMENTATIONS, type RegisteredImplementation } from './registry.ts';
+import { ModuleStateStore } from './state.ts';
 import { PROACTIVE_PANEL, invokeProactive } from './proactive/panel.ts';
 import { ProactiveScheduler } from './proactive/scheduler.ts';
 import type {
@@ -422,7 +423,8 @@ export class HumanlikeRemakeWorld implements World {
     const disabledModules = new Set<string>();
     const unauthorizedModules = new Set<string>();
     for (const module of pack.modules) {
-      if (module.enabledBy !== undefined && this.ledger.isModuleDisabled(module.enabledBy)) {
+      // 开关按包分层：同名面板键在别的包里被停用，不影响本包。
+      if (module.enabledBy !== undefined && this.ledger.isModuleDisabled(pack.playbook.id, module.enabledBy)) {
         disabledModules.add(module.id);
       }
       if (module.tools.length === 0) continue;
@@ -891,6 +893,18 @@ export class HumanlikeRemakeWorld implements World {
       store: host.store,
       turn,
       signal: ctx.signal,
+      // 模块状态：只给本包本模块的命名空间，写入受写权与中止信号约束。
+      state: new ModuleStateStore(
+        join(this.opts.dataDir, DATA_NAMESPACE, 'state'),
+        pack.playbook.id,
+        availability.module.id,
+        () => {
+          if (ctx.signal?.aborted === true) return '调用已中止，不再写模块状态';
+          return this.writerBlocked('implementation-write');
+        },
+      ),
+      now: this.clock.wallNow(),
+      timezone: this.opts.timezone,
       ...(detail === undefined ? {} : { detail }),
       // 主动联系意图的登记入口：实现只能登记，发送由调度器另行决定。
       enqueueProactive: (declaration) =>
@@ -1026,6 +1040,7 @@ export class HumanlikeRemakeWorld implements World {
       {
         pack: () => this.mountedPack(),
         tools: () => this.panelTools(),
+        moduleKeys: () => this.panelModuleKeys(),
         assertWritable: () => {
           const blocked = this.writerBlocked('panel');
           if (blocked !== undefined) throw new Error(`授权操作被拒：${blocked}`);
@@ -1035,6 +1050,18 @@ export class HumanlikeRemakeWorld implements World {
       method,
       args,
     );
+  }
+
+  /**
+   * 当前包模块声明过的面板键（enabledBy），去重并保持声明顺序。
+   * 模块开关面板只列这些键：不把别的包的键写进本包设置。
+   */
+  private panelModuleKeys(): readonly string[] {
+    if (!this.packState.ok) return [];
+    const keys = this.packState.pack.modules.flatMap((module) =>
+      module.enabledBy === undefined ? [] : [module.enabledBy],
+    );
+    return [...new Set(keys)];
   }
 
   /** 面板可见的已挂载工具：id、级别、说明与权限。 */

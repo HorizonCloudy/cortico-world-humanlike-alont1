@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- 默认包 humanlike-default（#12）：affinity、life、together、mind、pulse 五个模块绑定预审实现并写明提示词；custom 初始五项、逐项停用、群聊/工作场景裁剪都有正反例。
+- 模块状态改存 `<dataDir>/humanlike-remake/state/<包 id>/<模块 id>/`（`moduleNamespace` 构造，段名复用 `PACK_ID_PATTERN`）；包升级沿用、卸载不删档。
+- 面板新增 `modules` / `setModule`：模块开关按包分层（`moduleSwitchKey`），切包不沿用上一包；`setModule` 只改 `modules` 段，授权记录原样保留；台账读不了时面板报错，不显示成全部启用。
+- 交情身份收紧：person/group 只认当前会话实际发言人与当前群（`ctx.speakerIds` / `ctx.senderKeys`），引用者、同名者、别处的人不误记；读路径按会话隔离。时间取 `ctx.now`，删掉永远为 0 的「聊过 N 句」。
+- 共同经历：作用域键改结构化 `[会话, 发言人]`（不再用 `|` 拼接）；记录区分陈述/承诺/猜测；话头可 `revise` 改期修订，不只追加或结案；提醒里带出已结话头的结果。
+- 心力：回执不再报精力百分比与剩余分钟；重要日子带编号并可按编号删除；「不替代长期关系」写进提示词。
+- 作息：绑定 `builtin.proactive_intent`（`life_contact`），主动联系只登记、由壳调度；提示词写明不猜别人在线。
+- 惦记：`kind` 区分自己的念头与受托提醒；同一件事不重复登记；到期只在正常对话里提，不绕过权限。
+- 五个默认模块的权限统一进共享 `BUILTIN_IMPLEMENTATIONS`，壳与工坊同表同结果；删掉壳内第二张权限表。
+- 默认包面板只留真正生效的 `enabled` 五项；`tests/cases.yaml` 去掉壳里不存在的 `preset: custom`。
+- `isWorkRequest` 的英文标记加词边界：sci-fi、different、commitment 不再误命中；补直接单测。
+- 默认包实现共用 `loadState`/`saveState` 与字段清洗；交情档位不再每次排序；清掉只写不读的字段（共同经历的 who/at、惦记的 createdAt、作息的 updatedAt、心力的剩余分钟）。
+- 浏览器端产物修掉一行两语句的格式事故，并补上面板 `modules` / `setModule` 的说明。
 - 主动联系调度（#11）：壳统一实现静默时段、间隔、每日额度、婉拒退避与去重，包只经 `builtin.proactive_intent` 登记意图；`ProactiveScheduler` 是唯一持有 `pushEvent` 的地方。
 - 意图记下登记时的启用期、授权级别与会话；发送前复核，撤销、过期、宿主重启、包升级/卸载后旧意图一律不再发送。没有当前挂载包时 fail-closed。
 - 预留、推送与回执落盘前后都复读写权；推送前失去写权就不推送（保留 `unknown` 预留记录防重发），推送后失去写权则保留 `unknown` 回执。

@@ -54,7 +54,7 @@ export const TURN_SCAN_LIMIT = 200;
 
 /**
  * 当轮附注里能评估的触发词。
- * 其余词（forwarded_only、history_only、scene_shared、scene_work、
+ * 其余词（forwarded_only、history_only、scene_shared、
  * module_disabled、no_authorization、pack_disabled、quiet_hours）要等真实归一化。
  */
 export const TURN_TRIGGER_TOKENS: ReadonlySet<string> = new Set([
@@ -65,6 +65,7 @@ export const TURN_TRIGGER_TOKENS: ReadonlySet<string> = new Set([
   'speaker_unknown',
   'scene_private',
   'scene_group',
+  'scene_work',
 ]);
 
 /**
@@ -210,6 +211,20 @@ export function ownBodyOf(event: Pick<EventEnvelope, 'text' | 'meta'>): OwnBody 
 const QUESTION_MARK = /[?？]/;
 
 /**
+ * 工作/技术请求的标记：与旧 src/scenes.ts 的 isWorkRequest 同一套判据
+ * （只移植，不 import 根 src）。命中的一轮按 scene_work 处理，模块可据此裁剪。
+ *
+ * 每个英文标记都带词边界：`diff` 不能命中 different，`commit` 不能命中 commitment，
+ * `CI` 不能命中 sci-fi（sci 里的 ci 后面正好是连字符，正是旧写法误命中的地方）。
+ */
+const WORK_MARKERS = /(?:PR\s*#?\d+|\btypecheck\b|\bnpm\s+run\b|单元测试|\bCI\b|堆栈|\bdiff\b|\bcommit\b)/i;
+const WORK_TOPICS = /(?:源码|报错|issue|重构|架构)/i;
+
+export function isWorkRequest(text: string): boolean {
+  return WORK_MARKERS.test(text) || (text.length >= 10 && WORK_TOPICS.test(text));
+}
+
+/**
  * 明确的疑问/请求用词。故意不收裸的「呢」「吗」「什么」「啥」「谁」「多少」：
  * 「今天天气不错呢」「没什么」这类闲聊不该被当成请求。只保留一问就成立的说法。
  */
@@ -305,7 +320,7 @@ export function incomingEvents(events: readonly EventEnvelope[]): EventEnvelope[
  * 把一批来信合并成触发事实。
  * direct_request 任一封本人正文像在问事即成立；quoted_only 只在整批有引用且没有
  * 本人正文时成立（只引用别人的提问，不算本人的请求）；发言人有一封认不出就是 unknown；
- * 场景按出现过的前缀逐个记录。
+ * 场景按出现过的前缀逐个记录；本人正文像技术/工作请求时记 scene_work。
  */
 export function turnTriggersOf(incoming: readonly EventEnvelope[]): ReadonlySet<string> {
   const triggers = new Set<string>();
@@ -318,6 +333,7 @@ export function turnTriggersOf(incoming: readonly EventEnvelope[]): ReadonlySet<
     if (body.text !== '') {
       hasOwnBody = true;
       if (asksDirectly(body.text, event.meta)) triggers.add('direct_request');
+      if (isWorkRequest(body.text)) triggers.add('scene_work');
     }
     if (body.quoted) quoted = true;
     if (speakerOf(event.meta) === '') speakerKnown = false;
@@ -358,6 +374,12 @@ export interface TurnContext {
   readonly evaluable: ReadonlySet<string>;
   /** 本会话观察到过的发送者键；词典按它限定读取范围。 */
   readonly senderKeys: ReadonlySet<string>;
+  /**
+   * 最近一批来信里的发言人 id（信封 sender 字段归一化）。
+   * 只认这一批：上一批的人不再算「当前发言人」。交情等模块按它限定身份，
+   * 不接受模型自报的名字。
+   */
+  readonly speakerIds: ReadonlySet<string>;
 }
 
 /**
@@ -379,9 +401,13 @@ export function turnContextsOf(
   const contexts = new Map<string, TurnContext>();
   for (const [sessionKey, group] of groups) {
     const senderKeys = new Set<string>(previous?.get(sessionKey)?.senderKeys ?? []);
+    // 发言人只取本批：上一批的人不是当前发言人。
+    const speakerIds = new Set<string>();
     for (const event of group) {
       const senderKey = typeof event.senderKey === 'string' ? event.senderKey.trim() : '';
       if (senderKey !== '') senderKeys.add(senderKey);
+      const speaker = speakerOf(event.meta);
+      if (speaker !== '') speakerIds.add(speaker);
     }
     contexts.set(sessionKey, {
       sessionKey,
@@ -390,6 +416,7 @@ export function turnContextsOf(
       triggers: turnTriggersOf(group),
       evaluable: TURN_TRIGGER_TOKENS,
       senderKeys,
+      speakerIds,
     });
   }
   return contexts;

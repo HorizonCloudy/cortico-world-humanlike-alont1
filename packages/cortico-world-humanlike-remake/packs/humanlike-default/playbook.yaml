@@ -1,0 +1,13 @@
+id: humanlike-default
+version: '0.1.0'
+schemaVersion: 1
+hostApi: 6
+modules:
+  - modules/together/module.yaml
+  - modules/affinity/module.yaml
+  - modules/mind/module.yaml
+  - modules/pulse/module.yaml
+  - modules/life/module.yaml
+panel: panel/fields.yaml
+tests: tests/cases.yaml
+always: always.md

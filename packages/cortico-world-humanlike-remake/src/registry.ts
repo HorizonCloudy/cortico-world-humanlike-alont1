@@ -9,6 +9,17 @@ import type { EventEnvelope, EventStoreReader } from 'cortico/core/types.ts';
 import { isIncomingEvent, isRequestEvent } from './turn.ts';
 import { parseProactiveDeclaration } from './proactive/declaration.ts';
 import type { ProactiveDeclaration, ProactiveEnqueue } from './proactive/types.ts';
+import type { ImplementationState } from './state.ts';
+import { AFFINITY_LOOKUP, AFFINITY_UPDATE } from './implementations/affinity.ts';
+import { LIFE_NOW, LIFE_UPDATE } from './implementations/life.ts';
+import { TOGETHER_NOTE, TOGETHER_RECALL } from './implementations/together.ts';
+import { MIND_LIST, MIND_REGISTER, MIND_RESOLVE } from './implementations/mind.ts';
+import { PULSE_NOW, PULSE_UPDATE } from './implementations/pulse.ts';
+import { ImplementationArgError, permissionsOf } from './implementations/shared.ts';
+
+// 错误形状的唯一来源在 implementations/shared.ts（实现先于本文件加载，不能反向引用）；
+// 对外仍从 registry 导入，operation-journal 与测试的用法不变。
+export { ImplementationArgError };
 
 /**
  * 历史读取上界：不含。`cursor === beforeCursor` 的条目被排除。
@@ -40,10 +51,25 @@ export interface ImplementationContext {
    */
   readonly senderKeys: ReadonlySet<string>;
   /**
+   * 最近一批来信里的发言人 id（信封 sender 字段归一化）。
+   * 身份只能从这里取：引用文本、昵称或模型自报的名字都不算；同名者按 id 区分。
+   * 空集表示无法确定当前发言人，实现必须拒绝需要身份的操作。
+   */
+  readonly speakerIds: ReadonlySet<string>;
+  /**
    * 登记一条主动联系意图（只登记，不发送）。
    * 只有壳的调度入口提供；返回成功/失败与给人看的说明。
    */
   readonly enqueueProactive?: (declaration: ProactiveDeclaration) => ProactiveEnqueue;
+  /**
+   * 本模块的状态存储：只读写自己的命名空间（<dataDir>/humanlike-remake/state/<包>/<模块>）。
+   * 入口不提供时为 undefined；实现必须拒绝写，而不是静默丢掉。
+   */
+  readonly state?: ImplementationState;
+  /** 调用时刻；缺省由实现退回系统时钟（只影响默认值的估算）。 */
+  readonly now?: Date;
+  /** 宿主时区（WorldContext.timezone）；缺省 UTC，单测不依赖本机时区。 */
+  readonly timezone?: string;
   /**
    * 宿主放弃本次调用时触发（关机、循环换代、跨进程代理超时）。
    * 耗时或会产生副作用的实现必须在提交副作用前检查它；中止后不得继续写。
@@ -61,27 +87,14 @@ export interface ImplementationResult {
 }
 
 /**
- * 参数不合法：实现自己判定，壳把它转成「确定失败」回执（可换新 operationId 重试）。
- *
- * 硬契约：必须在任何副作用之前抛出（只做校验，不写外部状态）。
- * 壳无法从类型上验证这一点；违反契约会让一次可能已产生副作用的调用被误判为可重试。
- * 调用已中止时壳同样不采信它，按结果未知处理。
+ * 参数不合法：见 implementations/shared.ts 的定义（在那里是为了避免运行时循环依赖）。
+ * 壳把它转成「确定失败」回执，允许换新 operationId 重试。
  */
-export class ImplementationArgError extends Error {
-  override readonly name = 'ImplementationArgError';
-}
 
 export interface RegisteredImplementation extends ImplementationInfo {
   readonly id: string;
   readonly description: string;
   run(args: Readonly<Record<string, unknown>>, ctx: ImplementationContext): Promise<ImplementationResult>;
-}
-
-/** 权限面只认共享实现表；缺项直接抛错，不静默降级成空权限。 */
-function sharedPermissions(id: string): readonly string[] {
-  const info = BUILTIN_IMPLEMENTATIONS.get(id);
-  if (info === undefined) throw new Error(`共享实现表缺少 ${id}`);
-  return info.permissions ?? [];
 }
 
 /** 回执里最多列几条命中；再多的用总数说明。 */
@@ -108,7 +121,7 @@ const sameTerm = (text: string, term: string): boolean => text.toLowerCase().inc
 const LOCAL_DICTIONARY: RegisteredImplementation = {
   id: 'builtin.local_dictionary',
   description: '在当前会话事件里查一个词，返回命中片段；不联网、不读其他会话。',
-  permissions: sharedPermissions('builtin.local_dictionary'),
+  permissions: permissionsOf('builtin.local_dictionary'),
   async run(args, ctx) {
     const term = args['term'];
     if (typeof term !== 'string' || term.trim() === '') {
@@ -165,7 +178,7 @@ const PROACTIVE_INTENT: RegisteredImplementation = {
   id: 'builtin.proactive_intent',
   description:
     '声明一次主动联系的意图（内容、时机偏好、理由）。只登记、不发送；由壳的调度器在静默时段外、间隔与额度允许时统一发送。',
-  permissions: sharedPermissions('builtin.proactive_intent'),
+  permissions: permissionsOf('builtin.proactive_intent'),
   async run(args, ctx) {
     // 先校验、后登记：参数错误必须在任何写入之前抛出。
     const parsed = parseProactiveDeclaration(args);
@@ -178,15 +191,40 @@ const PROACTIVE_INTENT: RegisteredImplementation = {
   },
 };
 
-const ALL: readonly RegisteredImplementation[] = [LOCAL_DICTIONARY, PROACTIVE_INTENT];
+const ALL: readonly RegisteredImplementation[] = [
+  LOCAL_DICTIONARY,
+  PROACTIVE_INTENT,
+  // 默认包 humanlike-default 的五个模块（各一读一写）。
+  AFFINITY_LOOKUP,
+  AFFINITY_UPDATE,
+  LIFE_NOW,
+  LIFE_UPDATE,
+  TOGETHER_RECALL,
+  TOGETHER_NOTE,
+  MIND_LIST,
+  MIND_REGISTER,
+  MIND_RESOLVE,
+  PULSE_NOW,
+  PULSE_UPDATE,
+];
 
 export const IMPLEMENTATIONS: ReadonlyMap<string, RegisteredImplementation> = new Map(
   ALL.map((implementation) => [implementation.id, implementation] as const),
 );
 
 // 共享表登记了实现，壳就必须有对应运行时；缺一个在加载期就失败，不让包在校验通过后运行时落空。
-for (const id of BUILTIN_IMPLEMENTATIONS.keys()) {
-  if (!IMPLEMENTATIONS.has(id)) throw new Error(`共享实现表里的 ${id} 没有运行时实现`);
+// 权限也必须与共享表逐项一致：壳按运行时声明核定级别，工坊按共享表校验，两者一分歧
+// 同一个包就会得到两种结果。分歧在这里直接报错，不静默以某一边为准。
+for (const [id, info] of BUILTIN_IMPLEMENTATIONS) {
+  const runtime = IMPLEMENTATIONS.get(id);
+  if (runtime === undefined) throw new Error(`共享实现表里的 ${id} 没有运行时实现`);
+  const expected = [...(info.permissions ?? [])].sort();
+  const actual = [...(runtime.permissions ?? [])].sort();
+  if (expected.join('\u0000') !== actual.join('\u0000')) {
+    throw new Error(
+      `实现 ${id} 的权限与共享实现表不一致：运行时 ${actual.join('、')}，共享表 ${expected.join('、')}`,
+    );
+  }
 }
 
 /** 交给共享校验器的权限面；与 IMPLEMENTATIONS 同源，不另写一份。 */
