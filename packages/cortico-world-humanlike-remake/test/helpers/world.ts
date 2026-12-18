@@ -13,6 +13,9 @@ import { noopLogger, type FakeHost } from './fake-host.ts';
 /** 壳包根：test/helpers/ 往上两级；全包只写这一份。 */
 export const PACKAGE_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
+/** 测试推入的来信来源；度量脚本据此把「脚本推的」与「世界自己推的」分开。 */
+export const TEST_EVENT_SOURCE = 'test';
+
 export const callContext = (role = 'sess-1'): ToolCallContext => ({ role, log: noopLogger });
 
 export function tool(world: HumanlikeRemakeWorld, name: string): ToolDef {
@@ -66,7 +69,7 @@ export async function pushIncoming(host: FakeHost, text: string, options: PushOp
   const base = {
     type: 'test.message',
     ts: options.ts ?? new Date(0).toISOString(),
-    source: 'test',
+    source: TEST_EVENT_SOURCE,
     text,
     ...(options.senderKey === undefined ? {} : { senderKey: options.senderKey }),
     ...(Object.keys(meta).length === 0 ? {} : { meta }),

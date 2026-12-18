@@ -31,7 +31,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "tsx --test test/*.test.ts",
-    "describe": "tsx scripts/describe.ts"
+    "describe": "tsx scripts/describe.ts",
+    "metrics": "tsx scripts/metrics.ts"
   },
   "dependencies": {
     "humanlike-playbook-schema": "workspace:*"

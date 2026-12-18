@@ -35,7 +35,13 @@ import type {
   WorldLamp,
   WorldWebUiDecl,
 } from 'cortico/core/types.ts';
-import { SKIP_REASON_TEXT, BYTES_PER_TOKEN, panelDefaults, utf8Length } from 'humanlike-playbook-schema';
+import {
+  SKIP_REASON_TEXT,
+  BYTES_PER_TOKEN,
+  PACK_ID_PATTERN,
+  panelDefaults,
+  utf8Length,
+} from 'humanlike-playbook-schema';
 import type { ModuleManifest, ToolBinding, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
 import { checkArgs, oneStringArg } from './args.ts';
 import { mountedModulesOfChannel, promptTextOf } from './channels.ts';
@@ -172,7 +178,31 @@ export { TOOL_EXEC, TOOL_LIST };
 
 const OPERATION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const PACK_REFRESH_MS = 5000;
-const ENV_PREFIX_VAR = 'humanlike_static_prefix';
+/** envPrompt 模板里的静态前缀变量名；度量脚本取值也用它，不再手抄字符串。 */
+export const STATIC_PREFIX_VAR = 'humanlike_static_prefix';
+
+/* ── humanlike_list 的挂载行：渲染与解析只此一份 ─────────────────── */
+
+const MODULE_LINE_PREFIX = '- ';
+const MODULE_LINE_MARKER = '：模块（通道：';
+
+/** 挂载行：`- <模块 id>：模块（通道：…）`。待授权行不是这个形状。 */
+export function moduleLineOf(module: Pick<ModuleManifest, 'id' | 'inject'>): string {
+  return `${MODULE_LINE_PREFIX}${module.id}${MODULE_LINE_MARKER}${module.inject.join('、')}）`;
+}
+
+/**
+ * 从一行解析挂载的模块 id；不是挂载行，或 id 不合共享 PACK_ID_PATTERN 时返回 undefined。
+ * 模块 id 与包 id 同一条字符集规则，度量脚本不另写一份。
+ */
+export function mountedModuleIdOf(line: string): string | undefined {
+  if (!line.startsWith(MODULE_LINE_PREFIX) || !line.endsWith('）')) return undefined;
+  const body = line.slice(MODULE_LINE_PREFIX.length, -1);
+  const marker = body.indexOf(MODULE_LINE_MARKER);
+  if (marker <= 0) return undefined;
+  const id = body.slice(0, marker);
+  return PACK_ID_PATTERN.test(id) ? id : undefined;
+}
 
 /** 生产网络端口：只转发到全局 fetch，实现拿不到别的全局对象。 */
 const GLOBAL_FETCH: FetchPort = (url, init) => globalThis.fetch(url, init);
@@ -891,7 +921,7 @@ export class HumanlikeRemakeWorld implements World {
     if (this.prefixSuspended) this.refreshPrefix();
     const snapshot = this.prefix.get();
     // 无包（或没有固定内容）时整段省略，不注入模板说明。
-    return snapshot.text === '' ? null : { [ENV_PREFIX_VAR]: snapshot.text };
+    return snapshot.text === '' ? null : { [STATIC_PREFIX_VAR]: snapshot.text };
   }
 
   /* ── 当轮事件附注（turn_event 通道） ─────────────────────────── */
@@ -1165,8 +1195,6 @@ export class HumanlikeRemakeWorld implements World {
 
     const available: string[] = [];
     const requestable: string[] = [];
-    const moduleLine = (module: ModuleManifest): string =>
-      `- ${module.id}：模块（通道：${module.inject.join('、')}）`;
 
     const toolLine = (module: ModuleManifest, binding: ToolBinding, usable: boolean): string => {
       const level = this.levelOf(binding);
@@ -1189,7 +1217,7 @@ export class HumanlikeRemakeWorld implements World {
       const module = pack.modules.find((item) => item.id === mounted.id);
       if (module === undefined) continue;
       // 纯提示词模块没有工具，也要列出来。
-      available.push(moduleLine(module));
+      available.push(moduleLineOf(module));
       for (const binding of module.tools) {
         // 预设策略拦下的工具不列、不登记：它不是「待授权」，而是这个预设不提供。
         if (this.presetBlockReason(pack, binding) !== undefined) continue;
@@ -1547,7 +1575,7 @@ export class HumanlikeRemakeWorld implements World {
           role: 'envPrompt',
           vars: [
             {
-              name: ENV_PREFIX_VAR,
+              name: STATIC_PREFIX_VAR,
               description: '声明 static_prefix 的模块正文；同一启用期内逐字节稳定。',
               multiline: true,
             },

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- 度量与验收脚本（#26）：`scripts/metrics.ts`（CLI）在固定合成场景矩阵（私聊、群聊多发送者、工作、引用、闲聊、无关技术请求、长会话、包切换、写权只读窗口）上驱动壳，先打印命令、最后打印退出码，每项指标旁给口径。`scripts/` 不随 npm 包发布，命令只在仓库检出里跑。
+- 指标口径：误触发率与漏挂率分开（误挂/期望、漏挂/期望）；总 token 含每轮工具目录与首轮冷启动；缓存命中每期首轮不计，并按 ADR 0004 进闸门；P95 只计 push+render+list+exec；越权读取必须为 0；只读写入尝试必须为 0，附注续挂逐条核对渲染为 null。
+- 越权探针包住整个运行期的 `host.store`（壳自己的读取与实现的 `ctx.store` 是同一个入口），grep 的 `senderKey` 也检查；既无发送者键也无会话键的事件单独报数、不算越权。负例覆盖越权读、返回事件会话越界与只读期真实写入。
+- 写权场景进日常测试：B 级写工具经真实「请求 → 面板确认」授权；可写时写工具真的落盘，只读窗口里 exec 被拒、不落盘、附注渲染为 null。
+- 结构：度量库拆为 `scripts/metrics/{metrics,baseline,report,scenarios,harness,probe}.ts`，`test/metrics.test.ts` 只导入库模块；挂载行渲染/解析收进 `src/world.ts` 的唯一实现，解析复用共享 `PACK_ID_PATTERN`。
+- 旧版对照：有基线才逐项对照并给结论（不改变退出码）；文件不存在、JSON 解析失败与格式无效分别报告。
+
 - 家族包 humanlike-humanizer（#21）：16 类 AI 腔特征统计、按「谈话 × 模型家族」的口风档案与一行校准附注。零工具（纯提示词模块）、零模型调用、零联网；面板 `humanizer` 与浏览器端 mount（snapshot/setScene/setRetention/setMinSamples/setMaxTells/setBudget/reset/prune）；数据在 `state/humanlike-humanizer/humanizer/profile.json`，只存统计值、谈话键与模型名，不存原文。
 - 正确性：原生 QQ 的 `qq.self` 并入 `isSelfAuthored`（单一来源，口风只保留附注排除与主动联系限定）；谈话键从目标会话（`conv`/`target` 对象或字符串、入站发送者键）派生，出站的 bot 账号不再当谈话键；`sessionKeyOf` 解析对象形式的 `conv`；有界窗口循环消化积压，游标不再跳到末尾；分句支持英文句点（小数与省略号不误断）；模型家族按事件取，不整批套当前值。
 - 隐私与档案：维护读全库新事件但只采自己的回复；档案中认不出的条目原样保留并报告、超长谈话键不再被截断丢弃；面板快照过滤超期档案但不写回；保留期、容量淘汰、按谈话/家族/全部删除同一份实现；面板文案改成真实范围（档案含谈话键与模型名，不含原文）。
