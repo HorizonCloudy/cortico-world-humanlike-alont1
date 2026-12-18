@@ -388,7 +388,7 @@ test('describe.json 与官方 exportDescribe 一致', async (t) => {
   const official = await exportDescribe('world', HUMANLIKE as never, { scratchDir: scratch(t), packageDir })
   const disk = JSON.parse(readFileSync(join(packageDir, 'describe.json'), 'utf8'))
   // 提示词原文按检出平台的行尾（core.autocrlf）进入 describe；比较语义内容，不比较行尾。
-  const lf = (value: unknown) => JSON.parse(JSON.stringify(value).replace(/\\r\\n/g, '\\n'))
+  const lf = (value: unknown) => JSON.parse(JSON.stringify(value, (_key, v) => typeof v === 'string' ? v.replace(/\r\n/g, '\n') : v))
   assert.deepEqual(lf(disk), lf(official))
 })
 

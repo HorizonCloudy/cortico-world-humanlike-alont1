@@ -1192,7 +1192,8 @@ export class AffinityWorld implements World {
 
   /** 只读人物档案简报：称呼、雷点、标签。没有记录或全空时返回 null。 */
   personProfile(account: string): { callAs?: string; avoid?: string; tags: string[] } | null {
-    const acc = normalizeAccountId(account);
+    // 与写入方同一套账号归一化：private:11111 和 11111 指向同一份档案。
+    const acc = personId(account);
     if (!acc) return null;
     const p = this.data.people[acc];
     if (!p) return null;

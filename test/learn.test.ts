@@ -160,6 +160,12 @@ test('learn：人物笔记对照只读档案，档案已有的硬拦，补充时
   assert.match(extra, /阿明/)
 })
 
+test('learn：单字档案字段也做精确拦截', async (t) => {
+  const { tool } = makeLearn(t, {}, { personProfile: () => ({ callAs: '哥' }) })
+  const blocked = await tool('humanlike_learn_note')({ kind: 'person', key: '1', meaning: '哥' })
+  assert.match(blocked, /\[duplicate\]/)
+})
+
 test('learn：forget 同 key 跨 kind 时必须指定 kind，指定错 kind 明说', async (t) => {
   const { tool } = makeLearn(t)
   const note = tool('humanlike_learn_note')
@@ -185,6 +191,8 @@ test('learn：前缀块空时零占用，有笔记后显示 N/M', async (t) => {
   assert.equal(world.toPromptBlock(), '')
   await tool('humanlike_learn_note')({ kind: 'term', key: '甲', meaning: '一' })
   assert.match(world.toPromptBlock(), /1\/1/)
+  assert.match(world.toPromptBlock(), /humanlike_learn_search/)
+  assert.match(world.toPromptBlock(), /归类/)
 })
 
 function seedAffinity(dir: string) {
@@ -214,6 +222,8 @@ test('affinity.personProfile：只返回公开字段，标签副本最多六项'
   assert.equal(aff.personProfile('654321'), null)
   assert.equal(aff.personProfile('999999'), null)
   assert.equal(aff.personProfile('0'), null)
+  // 与写入方同一套归一化：private: 前缀解析到同一份档案。
+  assert.deepEqual(aff.personProfile('private:123456'), aff.personProfile('123456'))
 })
 
 test('learn：force 不能越过容量限制，删除唯一类别后可重新记入', async (t) => {
