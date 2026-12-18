@@ -19,6 +19,7 @@
 import type {
   ImplementationContext,
   ImplementationResult,
+  PersonProfile,
   RegisteredImplementation,
 } from '../registry.ts';
 import {
@@ -36,6 +37,7 @@ import {
   round1,
   saveState,
   stringField,
+  versionedRecord,
 } from './shared.ts';
 
 const STATE_NAME = 'bonds';
@@ -83,27 +85,33 @@ function tierOf(score: number): { readonly name: string; readonly say: string } 
 
 const emptyData = (): AffinityData => ({ version: STATE_VERSION, people: {}, groups: {} });
 
+/** 一份人物记录的清洗；分数缺失的坏记录当不存在（旧档兼容）。 */
+function personRecordOf(value: unknown): PersonRecord | undefined {
+  const item = recordOf(value);
+  const score = item === undefined ? undefined : numberField(item, 'score');
+  if (item === undefined || score === undefined) return undefined;
+  const callAs = stringField(item, 'callAs');
+  const note = stringField(item, 'note');
+  const avoid = stringField(item, 'avoid');
+  const tags = arrayField(item, 'tags').filter((tag): tag is string => typeof tag === 'string').slice(0, 6);
+  return {
+    score: clamp(round1(score), MIN_SCORE, MAX_SCORE),
+    ...(callAs === undefined ? {} : { callAs }),
+    ...(note === undefined ? {} : { note }),
+    ...(avoid === undefined ? {} : { avoid }),
+    ...(tags.length === 0 ? {} : { tags }),
+    firstAt: stringField(item, 'firstAt') ?? '',
+    lastAt: stringField(item, 'lastAt') ?? '',
+  };
+}
+
 function load(ctx: ImplementationContext): AffinityData {
   const record = loadState(ctx, STATE_NAME, STATE_VERSION);
   if (record === undefined) return emptyData();
   const data = emptyData();
   for (const [id, value] of Object.entries(recordOf(record['people']) ?? {})) {
-    const item = recordOf(value);
-    const score = item === undefined ? undefined : numberField(item, 'score');
-    if (item === undefined || score === undefined) continue;
-    const callAs = stringField(item, 'callAs');
-    const note = stringField(item, 'note');
-    const avoid = stringField(item, 'avoid');
-    const tags = arrayField(item, 'tags').filter((tag): tag is string => typeof tag === 'string').slice(0, 6);
-    data.people[id] = {
-      score: clamp(round1(score), MIN_SCORE, MAX_SCORE),
-      ...(callAs === undefined ? {} : { callAs }),
-      ...(note === undefined ? {} : { note }),
-      ...(avoid === undefined ? {} : { avoid }),
-      ...(tags.length === 0 ? {} : { tags }),
-      firstAt: stringField(item, 'firstAt') ?? '',
-      lastAt: stringField(item, 'lastAt') ?? '',
-    };
+    const person = personRecordOf(value);
+    if (person !== undefined) data.people[id] = person;
   }
   for (const [id, value] of Object.entries(recordOf(record['groups']) ?? {})) {
     const item = recordOf(value);
@@ -123,6 +131,62 @@ function requireTarget(person: string, group: string): void {
   if (person === '' && group === '') {
     throw new ImplementationArgError('person 或 group 至少给一个');
   }
+}
+
+/**
+ * 人物 id 归一化：去首尾空白、拒群/频道键、剥掉 private: 路由前缀。
+ * 身份是「谁」，不是「从哪条路进来的」：裸账号键与 private: 前缀指的是同一个人，
+ * 不归一化就会把 private:123456 与 123456 当成两份档案。
+ */
+export function personIdOf(raw: unknown): string {
+  const id =
+    typeof raw === 'number'
+      ? Number.isSafeInteger(raw) && raw > 0
+        ? String(raw)
+        : ''
+      : typeof raw === 'string'
+        ? raw.trim()
+        : '';
+  if (id === '' || id === '0' || id.length > 128 || /[\r\n\0]/.test(id)) return '';
+  if (id === '__proto__' || id === 'constructor' || id === 'prototype') return '';
+  if (/^-?\d+(\.\d+)?$/.test(id)) {
+    const n = Number(id);
+    if (!Number.isFinite(n) || n <= 0 || !Number.isInteger(n)) return '';
+  }
+  // 先剥路由前缀，再判群/频道：private:group:1 仍是群键，不能冒充一个人。
+  const bare = id.replace(/^private:/i, '');
+  if (/^(?:(?:qq|qqbot|qq-official)[.:])?(?:group|channel):/i.test(bare)) return '';
+  return bare;
+}
+
+/**
+ * 只读人物档案简报：给 learn 这类模块对照正本。
+ * read 只读 affinity 自己的状态档；按 personId 归一化查（不是拿裸账号键直接查），
+ * 同一 id 有多个写法时取第一份有内容的；没有记录或字段全空返回 null。
+ */
+export function personProfileOf(
+  read: (name: string) => unknown,
+  person: string,
+): PersonProfile | null {
+  const id = personIdOf(person);
+  if (id === '') return null;
+  const record = versionedRecord(read(STATE_NAME), STATE_VERSION);
+  if (record === undefined) return null;
+  for (const [key, value] of Object.entries(recordOf(record['people']) ?? {})) {
+    if (personIdOf(key) !== id) continue;
+    const personRecord = personRecordOf(value);
+    if (personRecord === undefined) continue;
+    const tags = (personRecord.tags ?? []).slice(0, 6);
+    if (personRecord.callAs === undefined && personRecord.avoid === undefined && tags.length === 0) {
+      continue;
+    }
+    return {
+      ...(personRecord.callAs === undefined ? {} : { callAs: personRecord.callAs }),
+      ...(personRecord.avoid === undefined ? {} : { avoid: personRecord.avoid }),
+      tags,
+    };
+  }
+  return null;
 }
 
 function personLine(id: string, record: PersonRecord): string {

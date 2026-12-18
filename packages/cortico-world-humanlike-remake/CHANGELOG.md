@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- learn（默认包）：满额改为拒绝新条目（回执 N/M、按 `at` 的最早 5 条、相近条目与合并/删除指引），不再静默丢最旧；`force` 不越过满额，同 kind 同 key 的更新不受影响。`Note` 新增可选 `canonical`/`source`：recall 显示，更新省略时保留，`null` 显式清空（空串与超长直接拒绝）。同主题 key 归一化（NFKC、小写、去空白、保留标点）：完全相等硬拦且 `force` 可越过，互相包含只提示；同 kind 同 key 原文仍是覆盖，不同 kind/写法时文案明说不会覆盖。person 笔记对照同包 affinity 档案（`ImplementationContext.personProfile` 只读端口，`personId` 归一化）：档案已有字段硬拦且 `force` 不越过。新增 `learn_forget`：同 key 跨 kind 必须给 kind，非法 kind 报错，key 归一化比较。
 - 家族包 humanlike-memory（#16）：文本记忆闭环（写入、检索、注入同源）。默认 hash 嵌入（纯 JS、零模型调用、零网络），向量模型 id 带特征版本（`hash-v2-384`）：算法升级后旧档不混用，并按版本/维度/模型不符说明丢弃原因。
 - 两个键分开口径：宿主会话键（`ToolCallContext.role` / 附注 `sessionKey`）只用于授权与回执；记录归档与作用域用发送者键派生的谈话键（群 `group:<id>`、私聊 `private:<人>`），工具写入的会话与附注读取的会话一致。当轮附注的读取按本批来信所属会话判定授权，不借用别的会话的常驻授权。
 - 作用域：私聊按人跨会话；群聊群级 + 本群内当前发言人；工作场景只给群级，附注与 `recall`/`stats`/`inspect`/`forget all` 同一规则。`ImplementationContext` 新增当轮触发事实 `triggers`。

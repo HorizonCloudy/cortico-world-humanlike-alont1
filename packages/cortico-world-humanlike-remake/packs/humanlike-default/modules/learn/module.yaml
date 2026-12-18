@@ -1,7 +1,8 @@
 # 状态命名空间：humanlike-default/learn（<dataDir>/humanlike-remake/state/ 下；卸载不删档）
 # 笔记是跨会话的长期资料：按包共用一档，不按会话分区；提示词要求不把别的会话的私事带进当前对话。
-# 本地笔记与外部查询分开：learn_recall/learn_note 读写本地，learn_query 走 network.search（B 级）。
+# 本地笔记与外部查询分开：learn_recall/learn_note/learn_forget 读写本地，learn_query 走 network.search（B 级）。
 # 联网查询默认没有授权；没有授权时模块仍可挂载（只读工具 A 级可用），查询工具不可用。
+# 满额只拒绝新条目，不静默丢最旧：learn_forget 用来腾位置（同 kind 同 key 的更新不受满额限制）。
 # 查询词先与当前会话原话核对；无法核对（没有当轮边界或发送者范围）时拒绝外发，不跳过核对。
 id: learn
 when: [always]
@@ -32,7 +33,25 @@ tools:
         meaning: {type: string}
         usage: {type: string}
         from: {type: string}
+        canonical:
+          type: [string, 'null']
+          description: 正本在哪（如 affinity:123456）；省略保留旧值，null 清空，空串不算清空
+        source:
+          type: [string, 'null']
+          description: 材料来源（链接、截图名、档案名）；省略保留旧值，null 清空，空串不算清空
+        force: {type: boolean}
       required: [kind, key, meaning]
+      additionalProperties: false
+    output: {text: string}
+  - id: learn_forget
+    implementation: builtin.learn_forget
+    permissions: [state.write.learn]
+    input:
+      type: object
+      properties:
+        key: {type: string}
+        kind: {type: string, enum: [term, person, game]}
+      required: [key]
       additionalProperties: false
     output: {text: string}
   - id: learn_query

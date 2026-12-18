@@ -16,7 +16,7 @@ import { PULSE_NOW, PULSE_UPDATE } from './implementations/pulse.ts';
 import { VOICE_COLLECT, VOICE_SUMMARY } from './implementations/voice.ts';
 import { FEELING_FEEL, FEELING_NOW, FEELING_WAKE } from './implementations/feeling.ts';
 import { CLOCK_NOW } from './implementations/clock.ts';
-import { LEARN_NOTE, LEARN_QUERY, LEARN_RECALL } from './implementations/learn.ts';
+import { LEARN_FORGET, LEARN_NOTE, LEARN_QUERY, LEARN_RECALL } from './implementations/learn.ts';
 import { REAL_DESK, REAL_ENV } from './implementations/real.ts';
 import { LOCAL_DICTIONARY } from './implementations/local-dictionary.ts';
 import { PROACTIVE_INTENT } from './implementations/proactive-intent.ts';
@@ -48,6 +48,16 @@ export type FetchPort = (
   url: string,
   init: { readonly signal?: AbortSignal; readonly redirect?: 'error' },
 ) => Promise<FetchResponseLike>;
+
+/**
+ * 同包内的人物档案简报：affinity 正本的只读投影（称呼、雷点、标签）。
+ * 不含分数、会话、上次变动或别的模块状态；标签最多 6 个。
+ */
+export interface PersonProfile {
+  readonly callAs?: string;
+  readonly avoid?: string;
+  readonly tags: readonly string[];
+}
 
 /**
  * 执行实现时可用的宿主事实；不含模型，也不含网络。
@@ -102,6 +112,12 @@ export interface ImplementationContext {
    * 生产由壳注入全局 fetch，测试注入假实现。
    */
   readonly fetch?: FetchPort;
+  /**
+   * 同包内 affinity 模块的人物档案只读端口；包内没有该模块、它本轮未挂载或入口不提供时
+   * 为 undefined。只按 personId 归一化查询（private: 是路由前缀，不是身份），
+   * 没有记录或字段全空时返回 null。只读，不暴露目录与写入口。
+   */
+  readonly personProfile?: (person: string) => PersonProfile | null;
   /**
    * 本批来信里最晚的信封时刻；闲置判定用它。
    * 缺省表示无法确定最近活跃时间，实现必须拒绝而不是当成「一直闲置」。
@@ -200,6 +216,7 @@ const ALL: readonly RegisteredImplementation[] = [
   CLOCK_NOW,
   LEARN_RECALL,
   LEARN_NOTE,
+  LEARN_FORGET,
   LEARN_QUERY,
   REAL_DESK,
   REAL_ENV,

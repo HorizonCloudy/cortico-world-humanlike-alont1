@@ -101,7 +101,14 @@ import {
   type ReceiptBase,
 } from './receipts.ts';
 import { OperationJournal, execFailure, execRejection } from './operation-journal.ts';
-import { IMPLEMENTATIONS, TURN_NOTE_PROVIDERS, type FetchPort, type RegisteredImplementation } from './registry.ts';
+import {
+  IMPLEMENTATIONS,
+  TURN_NOTE_PROVIDERS,
+  type FetchPort,
+  type PersonProfile,
+  type RegisteredImplementation,
+} from './registry.ts';
+import { personProfileOf } from './implementations/affinity.ts';
 import { ModuleStateStore } from './state.ts';
 import { PROACTIVE_PANEL, invokeProactive } from './proactive/panel.ts';
 import { ProactiveScheduler } from './proactive/scheduler.ts';
@@ -624,6 +631,34 @@ export class HumanlikeRemakeWorld implements World {
     return join(this.opts.dataDir, DATA_NAMESPACE, 'state');
   }
 
+  /**
+   * 同包人物档案只读端口：affinity 模块的档案在它自己的命名空间里，
+   * 这里只把「按 personId 查一份简报」交给实现，不暴露目录，也不给写入口。
+   * 包内没有绑定 affinity 实现的模块、或它本轮未挂载时不提供端口（实现按没有档案处理）。
+   */
+  private personProfilePort(
+    pack: LoadedPack,
+    mounted: ReadonlySet<string>,
+  ): ((person: string) => PersonProfile | null) | undefined {
+    const module = pack.modules.find(
+      (item) =>
+        mounted.has(item.id) &&
+        item.tools.some(
+          (tool) =>
+            tool.implementation === 'builtin.affinity_lookup' ||
+            tool.implementation === 'builtin.affinity_update',
+        ),
+    );
+    if (module === undefined) return undefined;
+    const store = new ModuleStateStore(
+      this.stateRoot(),
+      pack.playbook.id,
+      module.id,
+      () => '人物档案端口只读',
+    );
+    return (person) => personProfileOf((name) => store.read(name), person);
+  }
+
   private renderStaticPrefix(pack: LoadedPack): string {
     const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
     const mounted = new Set(plan.mounted.map((module) => module.id));
@@ -1073,6 +1108,11 @@ export class HumanlikeRemakeWorld implements World {
     const detail = availability.module.inject.includes('tool_receipt')
       ? promptTextOf(pack.files, availability.module.prompt)
       : undefined;
+    // 同包人物档案端口：只读、按 personId 归一化查询；包内没有 affinity 或它本轮未挂载时为 undefined。
+    const personProfile = this.personProfilePort(
+      pack,
+      new Set(plan.mounted.map((item) => item.id)),
+    );
 
     // 令牌的焚毁与写权复读在日志里：先落「执行中」，再复读，最后才 consume。
     return this.journal.execute({
@@ -1095,6 +1135,7 @@ export class HumanlikeRemakeWorld implements World {
       now: this.clock.wallNow(),
       timezone: this.opts.timezone,
       fetch: this.fetchPort,
+      ...(personProfile === undefined ? {} : { personProfile }),
       ...(detail === undefined ? {} : { detail }),
       // 主动联系意图的登记入口：实现只能登记，发送由调度器另行决定。
       enqueueProactive: (declaration) =>

@@ -39,6 +39,7 @@ export const BUILTIN_IMPLEMENTATIONS: ReadonlyMap<string, ImplementationInfo> = 
   ['builtin.clock_now', { permissions: ['session.read.clock'] }],
   ['builtin.learn_recall', { permissions: ['session.read.learn'] }],
   ['builtin.learn_note', { permissions: ['state.write.learn'] }],
+  ['builtin.learn_forget', { permissions: ['state.write.learn'] }],
   ['builtin.learn_query', { permissions: ['network.search'] }],
   // 本机观察是 C 级：每次调用都要单独确认，默认没有常驻授权。
   ['builtin.real_desk', { permissions: ['local.window'] }],
