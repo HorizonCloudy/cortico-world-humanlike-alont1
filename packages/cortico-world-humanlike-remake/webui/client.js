@@ -1932,6 +1932,162 @@ function mountCorpus(ctx) {
   void load();
 }
 
+const HUMANIZER = 'humanizer';
+
+/**
+ * 口风校准面板：状态、场景/保留期/最少样本/一行条数/预算设置、档案列表与清理。
+ * 所有文字都经 ui.h/textContent；不读文件、不联网、不调模型。
+ * 每项设置都能恢复默认：默认值由壳的 snapshot 下发，浏览器端不另抄一份。
+ */
+function mountHumanizer(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '口风校准',
+    desc: '本地统计：零模型、零联网。档案按谈话与模型家族保存键与模型名，不保存原文；删除不可恢复。',
+  });
+  root.append(sheet.el);
+  const status = ui.msgline();
+  const { showError, showOk, call, act } = panelKit(ctx, status);
+  const actions = ui.rowbar();
+  const refresh = ui.button('刷新', { size: 'sm', onClick: () => act(refresh, load) });
+  actions.append(refresh, status);
+
+  const statusSection = ui.section('状态', '计数与设置都由壳报告，浏览器端不另算一份。');
+  const statusBody = ui.h('div');
+  statusSection.append(statusBody);
+
+  const settingsSection = ui.section('场景与限制', '保存后立即生效；模块开关请到授权面板。');
+  const settingsBody = ui.h('div');
+  settingsSection.append(settingsBody);
+
+  const archiveSection = ui.section('档案', '超期档案只隐藏，清理要显式执行；认不出的条目会原样保留。');
+  const archiveBody = ui.h('div');
+  archiveSection.append(archiveBody);
+
+  sheet.body.append(actions, statusSection, settingsSection, archiveSection);
+
+  function renderStatus(state) {
+    statusBody.replaceChildren();
+    const lines = [
+      state.pack === null
+        ? '没有挂载包。'
+        : `包 ${state.pack.id}@${state.pack.version} · 模块 ${state.pack.moduleId} · ${state.pack.mounted ? '已挂载' : '未挂载'}`,
+      `场景预设 ${state.scene} · 保留 ${state.retentionDays} 天 · 最少样本 ${state.minSamples} · 一行最多 ${state.maxTells} 条 · 预算 ${state.promptBudget} 字`,
+      `档案 ${state.profiles.length} 条 · 超期 ${state.expired} · 认不出 ${state.unreadable} · 游标 ${state.cursor}`,
+      `零模型 ${state.facts.llm === 'off' ? '是' : '否'} · 零联网 ${state.facts.network === 'off' ? '是' : '否'}`,
+    ];
+    for (const line of lines) statusBody.append(ui.h('div', null, line));
+  }
+
+  function saveButton(label, run) {
+    const button = ui.button(label, { size: 'sm', onClick: () => act(button, run) });
+    return button;
+  }
+
+  function renderSettings(state) {
+    settingsBody.replaceChildren();
+    const defaults = state.defaults;
+
+    let scene = state.scene;
+    const sceneSelect = ui.select({
+      value: state.scene,
+      options: state.scenes.map((name) => ({ value: name, label: name })),
+      onChange: (value) => {
+        scene = value;
+      },
+    });
+    const sceneSave = saveButton('保存场景', async () => {
+      const result = await call('setScene', [scene]);
+      showOk(result.text);
+      await load();
+    });
+    const sceneReset = saveButton('恢复场景默认', async () => {
+      const result = await call('setScene', [defaults.scene]);
+      showOk(result.text);
+      await load();
+    });
+
+    const numbers = [
+      ['retentionDays', '保留天数', 'setRetention', 7, 3650],
+      ['minSamples', '最少样本', 'setMinSamples', 1, 20],
+      ['maxTells', '一行最多几条', 'setMaxTells', 1, 6],
+      ['promptBudget', '提示预算（字）', 'setBudget', 40, 240],
+    ];
+    const rows = [ui.field('场景预设', sceneSelect), sceneSave, sceneReset];
+    for (const [key, label, method, min, max] of numbers) {
+      let draft = state[key];
+      const input = ui.input({
+        value: String(state[key]),
+        placeholder: `${label}（${min}–${max}）`,
+        onInput: (value) => {
+          draft = Number(value);
+        },
+      });
+      const save = saveButton(`保存${label}`, async () => {
+        const result = await call(method, [draft]);
+        showOk(result.text);
+        await load();
+      });
+      const reset = saveButton(`恢复${label}`, async () => {
+        const result = await call(method, [defaults[key]]);
+        showOk(result.text);
+        await load();
+      });
+      rows.push(ui.field(label, input), save, reset);
+    }
+    settingsBody.append(...rows);
+  }
+
+  function renderArchive(state) {
+    archiveBody.replaceChildren();
+    if (state.profiles.length === 0) {
+      archiveBody.append(ui.placeholder('还没有档案：先在聊天里产生自己的回复。'));
+    } else {
+      for (const item of state.profiles) {
+        archiveBody.append(
+          ui.h(
+            'div',
+            null,
+            `${item.label} · ${item.conversation} · ${item.family} · ${item.samples} 条 · ${item.summary}`,
+          ),
+        );
+      }
+    }
+    const row = ui.rowbar();
+    const prune = saveButton('清理超期档案', async () => {
+      const result = await call('prune');
+      showOk(`已清理 ${result.removed} 条。`);
+      await load();
+    });
+    const clear = ui.button('清空全部档案', {
+      size: 'sm',
+      variant: 'danger',
+      onClick: () =>
+        act(clear, async () => {
+          if (typeof confirm === 'function' && !confirm('清空全部口风档案（含认不出的条目）？不可恢复。')) return;
+          const result = await call('reset', [{ all: true }]);
+          showOk(`已删除 ${result.removed} 条。`);
+          await load();
+        }),
+    });
+    row.append(prune, clear);
+    archiveBody.append(row);
+  }
+
+  async function load() {
+    try {
+      const state = await call('snapshot');
+      renderStatus(state);
+      renderSettings(state);
+      renderArchive(state);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  void load();
+}
+
 export default {
   panels: {
     [PANEL]: { mount },
@@ -1941,5 +2097,6 @@ export default {
     [SOCIAL]: { mount: mountSocial },
     [EMOTION]: { mount: mountEmotion },
     [CORPUS]: { mount: mountCorpus },
+    [HUMANIZER]: { mount: mountHumanizer },
   },
 };

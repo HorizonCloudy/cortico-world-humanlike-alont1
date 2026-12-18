@@ -15,7 +15,7 @@ export {
 export type { ErrorCode, InjectionChannel, InjectionDelivery, PanelFieldType } from './constants.ts'
 export { BYTES_PER_TOKEN, utf8Length } from './measure.ts'
 export { SKIP_REASON_TEXT } from './text.ts'
-export { BUILTIN_IMPLEMENTATIONS } from './implementations.ts'
+export { BUILTIN_IMPLEMENTATIONS, BUILTIN_TURN_NOTE_PROVIDERS } from './implementations.ts'
 export { minimalPackFiles } from './samples.ts'
 export { planTurn } from './plan.ts'
 export type {

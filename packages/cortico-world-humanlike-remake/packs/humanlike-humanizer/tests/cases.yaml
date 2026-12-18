@@ -1,0 +1,77 @@
+# humanlike-humanizer 的声明式测试用例（由 #25 的测试运行器解释，本包不自带解释器）。
+# 形状与默认包一致：id 必填；settings/grants/input 是前置；expect 必须出现；forbid 禁止出现。
+# settings.modules 的键是包内面板键（humanizer.enabled），settings.panel 是其余面板值
+# （humanizer.scene 等）；壳存储时会加上包 id。
+# 全部使用合成数据：不涉及真实用户、不联网、不读本机。
+#
+# 本包零工具：没有 grants，也没有工具调用用例；inject 只有 turn_event。
+# 动态的一行校准需要预置「自己发出的回复」与已归档的统计档案，
+# 而运行器（#25）还没有定义预置状态的用例字段；这部分在壳的
+# test/humanlike-humanizer.test.ts 里用真实实现跑。本文件只声明不需要预置状态的路径。
+
+- id: humanizer-default-off
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['口风校准：']}
+
+- id: humanizer-zero-tool-turn-event
+  settings: {modules: {humanizer.enabled: true}}
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [humanizer], injected: [turn_event], injectedText: ['口风校准：']}
+
+# ── 场景预设：每个 -scene 差异各一条（不假定只差 UI） ──────────────
+
+- id: scene-default-private-injects
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: default}}
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [humanizer], injected: [turn_event]}
+
+- id: scene-default-group-injects
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: default}}
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [humanizer], injected: [turn_event]}
+
+- id: scene-group-hides-private
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: group}}
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [humanizer]}
+  forbid: {injectedText: ['口风校准：']}
+
+- id: scene-group-injects-group
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: group}}
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [humanizer], injected: [turn_event]}
+
+- id: scene-private-hides-group
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: private}}
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [humanizer]}
+  forbid: {injectedText: ['口风校准：']}
+
+- id: scene-private-injects-private
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: private}}
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [humanizer], injected: [turn_event]}
+
+- id: scene-quiet-injects-nothing
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: quiet}}
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [humanizer]}
+  forbid: {injectedText: ['口风校准：']}
+
+- id: humanizer-work-private-no-inject
+  settings: {modules: {humanizer.enabled: true}}
+  input: {text: '这段源码报错，帮我看看堆栈', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [humanizer]}
+  forbid: {injectedText: ['口风校准：']}
+
+# 工作群聊同样整段收掉：静态说明与校准都不注入（不是只收私人内容）。
+- id: humanizer-work-group-no-inject
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: default}}
+  input: {text: '这段源码报错，帮我看看堆栈', senderKey: 'group:g1', sender: {openid: u-a}, sessionKey: sess-g}
+  expect: {mounted: [humanizer]}
+  forbid: {injectedText: ['口风校准：']}
+
+# 只读（旧世界持有写权）时面板写方法被拒：用例运行器还没有面板 RPC 字段，
+# 这一条由壳的 test/humanlike-humanizer.test.ts「只读时 reset/prune/设置被拒」覆盖。
+

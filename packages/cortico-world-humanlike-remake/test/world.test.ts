@@ -25,6 +25,7 @@ import { MEMORY_PANEL } from '../src/implementations/memory.ts';
 import { SOCIAL_PANEL } from '../src/implementations/social.ts';
 import { EMOTION_PANEL } from '../src/implementations/emotion.ts';
 import { CORPUS_PANEL } from '../src/implementations/corpus.ts';
+import { HUMANIZER_PANEL } from '../src/implementations/humanizer.ts';
 import { IMPLEMENTATIONS, ImplementationArgError, type RegisteredImplementation } from '../src/registry.ts';
 import type { WritePhase } from '../src/writer.ts';
 import type { GrantSeed } from './helpers/grants.ts';
@@ -237,6 +238,7 @@ test('定义与工具：id、中文文案、exec 标 write、授权面板已声�
     SOCIAL_PANEL,
     EMOTION_PANEL,
     CORPUS_PANEL,
+    HUMANIZER_PANEL,
   ]);
   assert.equal(typeof decl.invoke, 'function', '授权与回执 RPC 经 webUi().invoke 提供');
   const envDoc = decl.promptDocs?.find((doc) => doc.role === 'envPrompt');

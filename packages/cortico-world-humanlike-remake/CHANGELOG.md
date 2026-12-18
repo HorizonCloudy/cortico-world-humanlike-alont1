@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- 家族包 humanlike-humanizer（#21）：16 类 AI 腔特征统计、按「谈话 × 模型家族」的口风档案与一行校准附注。零工具（纯提示词模块）、零模型调用、零联网；面板 `humanizer` 与浏览器端 mount（snapshot/setScene/setRetention/setMinSamples/setMaxTells/setBudget/reset/prune）；数据在 `state/humanlike-humanizer/humanizer/profile.json`，只存统计值、谈话键与模型名，不存原文。
+- 正确性：原生 QQ 的 `qq.self` 并入 `isSelfAuthored`（单一来源，口风只保留附注排除与主动联系限定）；谈话键从目标会话（`conv`/`target` 对象或字符串、入站发送者键）派生，出站的 bot 账号不再当谈话键；`sessionKeyOf` 解析对象形式的 `conv`；有界窗口循环消化积压，游标不再跳到末尾；分句支持英文句点（小数与省略号不误断）；模型家族按事件取，不整批套当前值。
+- 隐私与档案：维护读全库新事件但只采自己的回复；档案中认不出的条目原样保留并报告、超长谈话键不再被截断丢弃；面板快照过滤超期档案但不写回；保留期、容量淘汰、按谈话/家族/全部删除同一份实现；面板文案改成真实范围（档案含谈话键与模型名，不含原文）。
+- 结构：`humanizer/profile.ts` 拆成 `family.ts`/`archive.ts`/`hint.ts`（`profile.ts` 只做出口）；句长节奏、单行清洗（移入 `util.ts`）、计数/权重清洗、删除、夹取各只有一份；`HintOptions` 五件套收成 `HintSettings`；EMA 魔数具名；`describeAnalysis` 删除（无消费者）。
+- 附注提供者独立成概念：`RegisteredTurnNoteProvider` 不要求 `run`，不进工具实现表；共享包新增 `BUILTIN_TURN_NOTE_PROVIDERS`，工坊因此无法把它绑成永远失败的工具。模块级附注只在模块零工具时回退；启用模块即同意，写进 `module.yaml`/`fields.yaml`。
+- 面板与壳：五个家族面板环境抽 `familyPanelEnv` 共用；`panelPortOf` 直接赋值，删掉 `as never`；包/模块身份收进 `HUMANIZER_DESCRIPTOR` 与 `humanizerModuleKey()`；加载期对账循环合并；`refreshHumanizer` 复用 `planFor` 的挂载计划；口风面板进 `webUi` 声明与 `client.js`。
 - 家族包 humanlike-corpus（#20）：语料导入（本地、网址、粘贴、FFA）、BM25 段落召回、口风统计与梗词候选。九个工具、面板 `corpus` 与浏览器端 mount；数据在 `state/humanlike-corpus/corpus/index.json`；零模型。
 - 安全：内网判定按解析后的字节做（IPv4 映射/兼容 IPv6、NAT64、6to4、Teredo 内嵌 IPv4 与 `fec0::/10` 都不放过，`HOSTED_DEVICES` 改名 `LOCAL_HOSTNAMES`）；私人原话核对前先百分号解码（最多三层）；FFA 信封的 title/origin 按上限截断；单次导入上限对四种来源统一执行；请求前检查中止信号，`text()` 与 abort 赛跑；拿到响应后再解析核对一次（TOCTOU 残余风险写进文档）。
 - 正确性与隐私：版本不符时保留原档并拒绝写入；`corpus_terms` 区分空库与查询无匹配；先清理保留期再核容量；四种导入统一声明 `state.write.corpus`；每条来源记导入者，导出/删除只作用于自己导入的部分（召回仍共享，README 写明折中理由）；面板 RPC（snapshot/setScene/setRetention/setBudget/maintain）补齐场景、保留期与预算的写入面。

@@ -8,12 +8,28 @@
  * 配置、台账与声明的解析分别在 config.ts / state.ts / declaration.ts；
  * 这里只放它们共用的形状，避免一个文件同时担四职。
  */
+import type { EventEnvelope } from 'cortico/core/types.ts';
 import type { AuthLevel } from '../authorization/levels.ts';
 import type { PackIdentity } from '../identity.ts';
 import { WORLD_ID } from '../identity.ts';
 
 /** 壳发出的主动联系事件类型；describe.events 与推送共用。 */
 export const PROACTIVE_TYPE = `${WORLD_ID}.proactive`;
+
+/**
+ * 这条事件是不是壳经调度器发出的主动联系。
+ * 判据只此一份：origin internal、source 是本世界、meta.intentId（scheduler 推送时写）。
+ * 口风档案用它区分「真正发出去的回复」与回执、附注等内部事件。
+ */
+export function isProactiveSent(
+  event: Pick<EventEnvelope, 'origin' | 'source' | 'meta'>,
+): boolean {
+  return (
+    event.origin === 'internal' &&
+    event.source === WORLD_ID &&
+    typeof event.meta?.['intentId'] === 'string'
+  );
+}
 
 /** 解析类操作的统一结果：配置、台账与声明共用一种形状。 */
 export type ProactiveParseResult<T> =

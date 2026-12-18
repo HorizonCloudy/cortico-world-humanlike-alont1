@@ -547,3 +547,71 @@ test('情绪面板：挂载读 snapshot，设置保存走 setScene / setRetentio
   assert.ok(methods.includes('setRetention'));
   assert.ok(methods.includes('setBudget'));
 });
+
+test('口风校准面板：挂载读 snapshot，五项设置、恢复默认与清理都落到 RPC', async () => {
+  const buttons = new Map<string, { onClick?: () => Promise<void> }>();
+  const calls: Array<[string, unknown[]]> = [];
+  const ui = {
+    h: () => stubNode(),
+    sheet: () => ({ el: stubNode(), body: stubNode(), note: stubNode(), desc: null }),
+    section: () => stubNode(),
+    rowbar: () => stubNode(),
+    button: (label: string, options?: { onClick?: () => Promise<void> }) => {
+      buttons.set(label, options ?? {});
+      return stubNode();
+    },
+    msgline: () => stubNode(),
+    placeholder: () => stubNode(),
+    input: () => stubNode(),
+    select: () => stubNode(),
+    field: (_label: string, control: unknown) => control,
+    disable: () => ({ dispose: () => {} }),
+  };
+  const snapshot = {
+    pack: null,
+    scene: 'default',
+    scenes: ['default', 'group', 'private', 'quiet'],
+    retentionDays: 180,
+    minSamples: 2,
+    maxTells: 3,
+    promptBudget: 120,
+    defaults: { scene: 'default', retentionDays: 180, minSamples: 2, maxTells: 3, promptBudget: 120 },
+    facts: { llm: 'off', network: 'off' },
+    stateFile: 'profile',
+    profiles: [],
+    expired: 0,
+    unreadable: 0,
+    cursor: 0,
+  };
+  const ctx = {
+    ui,
+    root: stubNode(),
+    invoke: async (method: string, args: unknown[] = []) => {
+      calls.push([method, args]);
+      if (method === 'snapshot') return snapshot;
+      return { text: '已保存', removed: 0 };
+    },
+  };
+  await client.panels['humanizer']?.mount(ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(calls.some(([method]) => method === 'snapshot'), '挂载先读 snapshot');
+
+  for (const label of [
+    '保存场景',
+    '保存保留天数',
+    '保存最少样本',
+    '保存一行最多几条',
+    '保存提示预算（字）',
+    '恢复场景默认',
+    '恢复保留天数',
+    '清理超期档案',
+  ]) {
+    assert.ok(buttons.has(label), `缺少按钮：${label}`);
+    await buttons.get(label)!.onClick!();
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  const methods = calls.map(([method]) => method);
+  for (const method of ['setScene', 'setRetention', 'setMinSamples', 'setMaxTells', 'setBudget', 'prune']) {
+    assert.ok(methods.includes(method), `没有调用 ${method}`);
+  }
+});

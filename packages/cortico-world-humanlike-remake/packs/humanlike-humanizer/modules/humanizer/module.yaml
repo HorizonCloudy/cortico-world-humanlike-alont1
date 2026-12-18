@@ -1,0 +1,27 @@
+# 纯提示词模块：零工具（tools: []），只走当轮事件附注（turn_event）。
+#
+# 固定内容为什么走 turn_event 而不是 static_prefix（对 ADR 0004 的有意偏差）：
+# 场景预设（humanizer.scene）要能在 group / private / quiet 时连固定说明一起收掉，
+# 而 static_prefix 一旦进前缀就在同一启用期内逐字节不变、无法按轮裁剪。
+# 因此 prompt.md 的固定说明也随附注投递；代价是每轮多一小段常驻文本，
+# 换来场景预设真正生效、前缀里不留无法撤回的私人内容。
+# 动态的一行校准同样随附注投递，不单独唤醒模型。
+#
+# 工作场景（含工作群聊）：scope.work 为真时静态说明与校准一起不注入。
+# 场景与谈话种类不符或 quiet 时也一样（suppressStatic）。
+#
+# 数据：<dataDir>/humanlike-remake/state/humanlike-humanizer/humanizer/profile.json
+# 维护时读全库新事件，但只取自己发出的回复（qq.self / qq.sent+outbound / 主动联系），
+# 他人来信的正文从不进入统计；档案按谈话键与模型家族保存计数、权重、样本数、
+# 模型名与时间，不保存原文。每轮附注只读当前谈话的那一份档案。
+#
+# 默认关闭的理由：模型名与统计只在用户显式打开后才写入本机；打开前零采集。
+# 模块开关就是这类只读附注的同意方式（没有工具可授权）；面板里的开关走 setModule。
+id: humanizer
+when: [always]
+unless: []
+inject: [turn_event]
+priority: 40
+prompt: modules/humanizer/prompt.md
+enabledBy: humanizer.enabled
+tools: []

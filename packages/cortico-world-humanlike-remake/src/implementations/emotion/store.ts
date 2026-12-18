@@ -8,7 +8,7 @@
  */
 import type { ImplementationContext } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
-import { compareCodePoints, isRecord } from '../../util.ts';
+import { compareCodePoints, isRecord, singleLine } from '../../util.ts';
 import {
   arrayField,
   clamp,
@@ -71,8 +71,6 @@ export function emptyEmotionData(): EmotionData {
     regulationLog: [],
   };
 }
-
-const singleLine = (value: string): string => value.replace(/\s+/g, ' ').trim();
 
 const shortOf = (value: unknown, max: number): string | undefined => {
   if (typeof value !== 'string') return undefined;

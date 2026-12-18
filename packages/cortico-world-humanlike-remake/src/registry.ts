@@ -3,7 +3,7 @@
  * 包自报的权限不作数；校验器按这里的权限清单核定（ImplementationInfo.permissions）。
  * 权限清单的唯一来源是共享包的 BUILTIN_IMPLEMENTATIONS，本文件不另写一份。
  */
-import { BUILTIN_IMPLEMENTATIONS } from 'humanlike-playbook-schema';
+import { BUILTIN_IMPLEMENTATIONS, BUILTIN_TURN_NOTE_PROVIDERS } from 'humanlike-playbook-schema';
 import type { ImplementationInfo } from 'humanlike-playbook-schema';
 import type { EventStoreReader } from 'cortico/core/types.ts';
 import type { ProactiveDeclaration, ProactiveEnqueue } from './proactive/types.ts';
@@ -24,6 +24,10 @@ import { MEMORY_IMPLEMENTATIONS, MEMORY_TURN_NOTE } from './implementations/memo
 import { SOCIAL_IMPLEMENTATIONS, socialTurnNote as SOCIAL_TURN_NOTE } from './implementations/social.ts';
 import { EMOTION_IMPLEMENTATIONS, emotionTurnNote as EMOTION_TURN_NOTE } from './implementations/emotion.ts';
 import { CORPUS_IMPLEMENTATIONS, corpusTurnNote as CORPUS_TURN_NOTE } from './implementations/corpus.ts';
+import {
+  HUMANIZER_CALIBRATE,
+  humanizerModuleKey,
+} from './implementations/humanizer.ts';
 import { ImplementationArgError } from './implementations/shared.ts';
 
 // 错误形状的唯一来源在 implementations/shared.ts（实现先于本文件加载，不能反向引用）；
@@ -228,6 +232,12 @@ export interface TurnNoteContext {
   readonly state: Pick<ImplementationState, 'read'>;
   /** 本包面板里的原始偏好（只读）；缺省时实现按默认值处理。 */
   readonly panel?: PanelPort;
+  /**
+   * 当前模型名（只读事实，来自 host.modelFacts.model()），按需读取的惰性端口。
+   * 只有真的需要模型名来分家族的实现才调用它；缺省或返回空串时按通用家族处理。
+   * 实现不得据此查询模型能力或调用模型。
+   */
+  readonly modelName?: () => string;
   readonly now: Date;
   readonly timezone: string;
 }
@@ -246,20 +256,52 @@ export interface TurnNoteDecision {
 export type TurnNoteProvider = (ctx: TurnNoteContext) => string | TurnNoteDecision | undefined;
 
 /**
- * 当轮附注的动态提供者：实现 id → 渲染函数。
- * 模块声明 turn_event 且绑定了这里的实现时，壳在静态正文之后追加它的输出。
- * 键与 IMPLEMENTATIONS 同源（加载期对账）；没有登记的实现不产生动态附注。
- *
+ * 模块级附注提供者：纯提示词模块没有工具可绑定，也没有 run。
+ * 与 RegisteredImplementation 分开：不要求实现一个永远失败的 run，也不进工具实现表。
+ */
+export interface RegisteredTurnNoteProvider {
+  readonly id: string;
+  readonly description: string;
+  /** 它读取的能力面；与共享包 BUILTIN_TURN_NOTE_PROVIDERS 逐项对账。 */
+  readonly permissions: readonly string[];
+  readonly provide: TurnNoteProvider;
+}
+
+/**
+ * 只挂在工具上的附注提供者：实现 id → 渲染函数（工具本身仍由授权服务判定）。
  * memory 的附注挂在 `builtin.memory_recall` 上：它是模块「文本记忆」启用的标志性工具，
  * 附注内容由 MEMORY_TURN_NOTE 统一渲染（与 memory_recall 的检索管线同源），
  * 不按单个工具各写一份。social 同理挂在 `builtin.social_recall` 上，
  * emotion 挂在 `builtin.emotion_recall` 上（场景预设还可以要求收掉静态正文）。
  */
-export const TURN_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
+const TOOL_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
   ['builtin.memory_recall', MEMORY_TURN_NOTE],
   ['builtin.social_recall', SOCIAL_TURN_NOTE],
   ['builtin.emotion_recall', EMOTION_TURN_NOTE],
   ['builtin.corpus_recall', CORPUS_TURN_NOTE],
+]);
+
+/** 模块级提供者：没有工具绑定，按「包/模块」找到。 */
+const MODULE_NOTE_PROVIDERS: readonly RegisteredTurnNoteProvider[] = [HUMANIZER_CALIBRATE];
+
+/**
+ * 当轮附注的动态提供者：实现 id → 渲染函数。
+ * 模块声明 turn_event 且绑定了这里的实现时，壳在静态正文之后追加它的输出。
+ * 没有登记的实现不产生动态附注。
+ */
+export const TURN_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
+  ...TOOL_NOTE_PROVIDERS,
+  ...MODULE_NOTE_PROVIDERS.map((provider) => [provider.id, provider.provide] as const),
+]);
+
+/**
+ * 模块级附注提供者：`<包 id>/<模块 id>` → 提供者 id。
+ *
+ * 键带包 id：别的包里的同名模块不会误拿到这一份实现，状态命名空间也永远是自己包的。
+ * 只在模块没有任何工具（tools: []）时生效：有工具但都不可用时，附注同样不注入（fail-closed）。
+ */
+export const TURN_NOTE_MODULE_PROVIDERS: ReadonlyMap<string, string> = new Map([
+  [humanizerModuleKey(), HUMANIZER_CALIBRATE.id],
 ]);
 
 const ALL: readonly RegisteredImplementation[] = [
@@ -304,9 +346,29 @@ export const IMPLEMENTATIONS: ReadonlyMap<string, RegisteredImplementation> = ne
   ALL.map((implementation) => [implementation.id, implementation] as const),
 );
 
-// 附注提供者也与实现表对账：没有运行时的 id 在加载期失败，不让附注静默落空。
-for (const id of TURN_NOTE_PROVIDERS.keys()) {
+// 附注提供者对账（加载期一次做完，不静默落空）：
+// - 工具绑定的提供者必须有运行时实现；
+// - 模块级提供者必须被模块键引用，并同时出现在共享附注表与本文件提供函数表里，权限逐项一致。
+for (const id of TOOL_NOTE_PROVIDERS.keys()) {
   if (!IMPLEMENTATIONS.has(id)) throw new Error(`当轮附注提供者 ${id} 没有运行时实现`);
+}
+const referencedByModule = new Set(TURN_NOTE_MODULE_PROVIDERS.values());
+for (const provider of MODULE_NOTE_PROVIDERS) {
+  if (!referencedByModule.has(provider.id)) {
+    throw new Error(`附注提供者 ${provider.id} 没有被任何模块键引用`);
+  }
+  const info = BUILTIN_TURN_NOTE_PROVIDERS.get(provider.id);
+  if (info === undefined) throw new Error(`附注提供者 ${provider.id} 不在共享附注表`);
+  if (!TURN_NOTE_PROVIDERS.has(provider.id)) {
+    throw new Error(`附注提供者 ${provider.id} 没有登记提供函数`);
+  }
+  const expected = [...(info.permissions ?? [])].sort();
+  const actual = [...provider.permissions].sort();
+  if (expected.join('\u0000') !== actual.join('\u0000')) {
+    throw new Error(
+      `附注提供者 ${provider.id} 的权限与共享附注表不一致：运行时 ${actual.join('、')}，共享表 ${expected.join('、')}`,
+    );
+  }
 }
 
 // 共享表登记了实现，壳就必须有对应运行时；缺一个在加载期就失败，不让包在校验通过后运行时落空。

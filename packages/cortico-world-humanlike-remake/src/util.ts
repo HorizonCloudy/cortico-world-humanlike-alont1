@@ -19,6 +19,16 @@ export const strictOptionalString = (value: unknown): string | undefined | null 
 export const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+/**
+ * 压成单行：控制字符与换行折成空格，连续空白合并，首尾去空白。
+ * 入库正文、摘要、标签与键字段清洗共用这一份，不各写一套。
+ */
+export const singleLine = (value: string): string =>
+  value
+    .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
 /** 内容摘要：来源指纹、旧档文件与快照比较共用这一份，不在各处各写一遍。 */
 export const sha256 = (value: Buffer | string): string =>
   createHash('sha256').update(value).digest('hex');

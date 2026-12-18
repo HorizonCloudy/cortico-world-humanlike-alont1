@@ -291,17 +291,25 @@ export function speakerOf(meta: Record<string, unknown> | undefined): string {
   return '';
 }
 
-/** bot 自己发出的事件：内部来源，或信封上的本人/出站标记。词典和历史都不读它。 */
+/**
+ * bot 自己发出的事件：内部来源，或信封上的本人/出站标记。词典和历史都不读它。
+ *
+ * 平台形状也收在这里，调用方不再各认一遍：
+ * - 原生 QQ 世界把已发出的回复记成 `qq.self`（source `qq`）；
+ * - QQ Better 记成 `qq.sent` + `direction: outbound`（由出站标记覆盖）。
+ */
 export function isSelfAuthored(event: EventEnvelope): boolean {
   if (event.origin === 'internal') return true;
   if (INTERNAL_SOURCES.has(event.source)) return true;
   const meta = event.meta ?? {};
+  const type = typeof event.type === 'string' ? event.type : '';
   return (
     meta['direction'] === 'outbound' ||
     meta['self'] === true ||
     meta['isSelf'] === true ||
     meta['bot'] === true ||
-    meta['fromSelf'] === true
+    meta['fromSelf'] === true ||
+    type === 'qq.self'
   );
 }
 
@@ -363,18 +371,48 @@ export function turnTriggersOf(incoming: readonly EventEnvelope[]): ReadonlySet<
   return triggers;
 }
 
-/** meta 里可能带会话身份的字段；按优先级取第一个非空字符串。 */
+/** meta 里可能带会话身份的字段；按优先级取第一个非空会话地址。 */
 const SESSION_META_KEYS = ['sessionKey', 'sessionId', 'session', 'conv'] as const;
 
 /**
+ * 会话地址归一：字符串原样；对象取 `kind:id`（QQ 的 conv 是
+ * `{kind: 'private'|'group', id, address?}`，与根 src/qq-messages.ts 同一形状）。
+ * `address` 与拼出的键不一致时不猜，当作没有地址。
+ */
+export function sessionAddressOf(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const text = value.trim();
+    return text === '' ? undefined : text;
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const kind = typeof record['kind'] === 'string' ? record['kind'].trim().toLowerCase() : '';
+  const rawId = record['id'];
+  const id =
+    typeof rawId === 'number' && Number.isSafeInteger(rawId) && rawId > 0
+      ? String(rawId)
+      : typeof rawId === 'string' && rawId.trim() !== ''
+        ? rawId.trim()
+        : '';
+  if (kind === '' || id === '') return undefined;
+  const key = `${kind}:${id}`;
+  const address = record['address'];
+  if (typeof address === 'string' && address !== '' && address !== key) return undefined;
+  return key;
+}
+
+/**
  * 事件所属会话的键。宿主不在 EventEnvelope 上带 session id，所以先取 meta 的显式会话
- * 字段，再退到 senderKey（会话/频道键）；都没有就是空串。
+ * 字段（字符串或 QQ 的 conv 对象），再退到 senderKey（会话/频道键）；都没有就是空串。
+ *
+ * 注意：出站事件的 senderKey 是 bot 自己的账号，不代表谈话；需要谈话归属的调用方
+ * （如口风档案）应先看 conv/target，见 humanizer 的 conversationOfEvent。
  */
 export function sessionKeyOf(event: EventEnvelope): string {
   const meta = event.meta ?? {};
   for (const key of SESSION_META_KEYS) {
-    const value = meta[key];
-    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+    const address = sessionAddressOf(meta[key]);
+    if (address !== undefined) return address;
   }
   return typeof event.senderKey === 'string' ? event.senderKey.trim() : '';
 }

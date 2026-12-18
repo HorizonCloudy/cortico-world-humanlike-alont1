@@ -147,14 +147,10 @@ export function normalizeImportance(value: number): number {
 
 /**
  * 压成单行：控制字符与换行折成空格，连续空白合并，首尾去空白。
- * 标签、MIME、审核键这些短字段读写两侧共用，避免一边压换行、一边原样带回。
+ * 标签、MIME、审核键这些短字段读写两侧共用；定义在 util.ts，与其它模块同一份。
  */
-export function singleLine(text: string): string {
-  return text
-    .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+import { singleLine } from '../../util.ts';
+export { singleLine };
 
 /** 图片 MIME 归一化：只接受 `image/<子类型>`，其余一律 undefined（不静默存成别的类型）。 */
 export function normalizeMime(value: string | undefined): string | undefined {

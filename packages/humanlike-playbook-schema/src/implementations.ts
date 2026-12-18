@@ -81,4 +81,16 @@ export const BUILTIN_IMPLEMENTATIONS: ReadonlyMap<string, ImplementationInfo> = 
   ['builtin.corpus_terms', { permissions: ['session.read.corpus'] }],
   ['builtin.corpus_export', { permissions: ['session.read.corpus'] }],
   ['builtin.corpus_forget', { permissions: ['data.delete.corpus'] }],
-])
+]);
+
+/**
+ * 附注提供者：不是工具，不能绑定进 module.tools。
+ *
+ * 它们没有 run，只在 turn_event 通道里给纯提示词模块补动态正文；权限只用于核定
+ * 它读取的能力面。与 BUILTIN_IMPLEMENTATIONS 分开登记：工坊的工具校验只看工具表，
+ * 因此绑不上这里（否则会得到一个永远失败的工具）。
+ */
+export const BUILTIN_TURN_NOTE_PROVIDERS: ReadonlyMap<string, ImplementationInfo> = new Map([
+  // 家族包 humanlike-humanizer（#21）：16 类 AI 腔的当轮附注提供者，只读本会话档案。
+  ['builtin.humanizer_calibrate', { permissions: ['session.read.humanizer'] }],
+]);

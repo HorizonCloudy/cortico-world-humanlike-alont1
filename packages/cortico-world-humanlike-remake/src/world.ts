@@ -103,8 +103,10 @@ import {
 import { OperationJournal, execFailure, execRejection } from './operation-journal.ts';
 import {
   IMPLEMENTATIONS,
+  TURN_NOTE_MODULE_PROVIDERS,
   TURN_NOTE_PROVIDERS,
   type FetchPort,
+  type PanelPort,
   type PersonProfile,
   type RegisteredImplementation,
 } from './registry.ts';
@@ -113,6 +115,14 @@ import { MEMORY_PANEL, MEMORY_PANEL_FACTS, MEMORY_RETENTION_DAYS, invokeMemoryPa
 import { SOCIAL_MODULE_SWITCH_KEY, SOCIAL_PANEL, invokeSocialPanel } from './implementations/social.ts';
 import { EMOTION_MODULE_SWITCH_KEY, EMOTION_PANEL, invokeEmotionPanel } from './implementations/emotion.ts';
 import { CORPUS_PANEL, invokeCorpusPanel } from './implementations/corpus.ts';
+import {
+  HUMANIZER_MODULE_ID,
+  HUMANIZER_MODULE_SWITCH_KEY,
+  HUMANIZER_PANEL,
+  invokeHumanizerPanel,
+  maintainHumanizerProfile,
+  retentionDaysOf as humanizerRetentionDaysOf,
+} from './implementations/humanizer.ts';
 import { ModuleStateStore } from './state.ts';
 import { PROACTIVE_PANEL, invokeProactive } from './proactive/panel.ts';
 import { ProactiveScheduler } from './proactive/scheduler.ts';
@@ -395,8 +405,63 @@ export class HumanlikeRemakeWorld implements World {
     this.authorization.syncPack(this.mountedPack());
     this.refreshPrefix();
     this.refreshWriter();
+    // 口风档案只在自己的回复上累计；默认关闭时这里直接返回。
+    this.refreshHumanizer();
     // 每次刷新都让调度器看一眼：有意图、且静默/间隔/额度都允许时才发送。
     this.pumpProactiveInBackground();
+  }
+
+  /**
+   * 口风档案维护（#21）：把新出现的「自己发出的回复」折进按谈话 × 模型家族分的档案。
+   *
+   * - 只在活动包含 humanizer 模块、且模块启用时运行（面板默认关闭）；
+   * - 他人来信只推进游标，正文从不进入统计；
+   * - 写前复读写权；坏档 fail-closed，不覆盖原文件；
+   * - 模型名是只读事实，不查能力、不调模型；零联网。
+   */
+  private refreshHumanizer(): void {
+    const host = this.host;
+    if (host === undefined || !this.packState.ok) return;
+    const pack = this.packState.pack;
+    const module = pack.modules.find((item) => item.id === HUMANIZER_MODULE_ID);
+    if (module === undefined) return;
+    // 挂载判定复用与附注、工具同一份计划：不在这里另判一次启用。
+    const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
+    if (!plan.mounted.some((item) => item.id === module.id)) return;
+    const latest = latestCursorOf(host);
+    if (latest === undefined) return;
+    if (this.writerBlocked('refresh') !== undefined) return;
+    try {
+      const result = maintainHumanizerProfile({
+        store: host.store,
+        latestCursor: latest,
+        state: new ModuleStateStore(this.stateRoot(), pack.playbook.id, module.id, () =>
+          this.writerBlocked('refresh'),
+        ),
+        model: this.modelNameOf(host),
+        retentionDays: humanizerRetentionDaysOf(this.panelPortOf(pack)('humanizer.retentionDays')),
+        now: this.clock.wallNow().getTime(),
+      });
+      if (result.remaining !== undefined && result.remaining > 0) {
+        // 积压超过一次维护的窗口上限：游标停在已处理处，下次继续；这里只留痕。
+        host.log.debug(`人味·重制：口风档案还有 ${result.remaining} 条积压，下次维护继续`);
+      }
+    } catch (error) {
+      host.log.warn(`人味·重制：口风档案维护失败：${messageOf(error)}`);
+    }
+  }
+
+  /**
+   * 当前模型名：只读事实。宿主没有或读不到时返回空串（按通用家族处理）。
+   * 不调用 accepts/contextWindow，更不调用模型。
+   */
+  private modelNameOf(host: WorldHost): string {
+    try {
+      const name = host.modelFacts.model();
+      return typeof name === 'string' ? name.trim().slice(0, 120) : '';
+    } catch {
+      return '';
+    }
   }
 
   /**
@@ -737,7 +802,7 @@ export class HumanlikeRemakeWorld implements World {
     this.ledger.refresh();
     // 按本批来信所属会话规划：挂载与动态附注的授权判据一致，不借别的会话的授权。
     const { plan } = this.planFor(pack, current.evaluable, current.triggers, current.sessionKey);
-    const sections = this.noteSections(pack, plan, current, incoming);
+    const sections = this.noteSections(host, pack, plan, current, incoming);
     return sections.length === 0 ? null : sections.join('\n\n');
   }
 
@@ -749,6 +814,7 @@ export class HumanlikeRemakeWorld implements World {
    * 没有可用授权时不渲染：附注也是读取，按同一份授权判据 fail-closed。
    */
   private noteSections(
+    host: WorldHost,
     pack: LoadedPack,
     plan: TurnPlan,
     current: TurnContext,
@@ -764,33 +830,40 @@ export class HumanlikeRemakeWorld implements World {
           TURN_NOTE_PROVIDERS.has(tool.implementation) &&
           this.toolUsable(pack, module, tool, current.sessionKey),
       );
+      // 纯提示词模块没有工具绑定：按「包/模块」找它的附注实现（加载期已对账）。
+      // 只在模块没有任何工具时回退：有工具但都不可用时附注同样不注入（fail-closed）。
+      const providerId =
+        binding?.implementation ??
+        (module.tools.length === 0
+          ? TURN_NOTE_MODULE_PROVIDERS.get(`${pack.playbook.id}/${module.id}`)
+          : undefined);
       let suppressStatic = false;
       let dynamic: string | undefined;
-      if (binding !== undefined) {
-        const provider = TURN_NOTE_PROVIDERS.get(binding.implementation);
-        if (provider !== undefined) {
-          const result = provider({
-            sessionKey: current.sessionKey,
-            senderKeys: current.senderKeys,
-            speakerIds: current.speakerIds,
-            triggers: current.triggers,
-            latestText,
-            // 渲染路径只读：守卫直接拒绝任何写入，不碰写权也不产生副作用。
-            state: new ModuleStateStore(
-              this.stateRoot(),
-              pack.playbook.id,
-              module.id,
-              () => '当轮附注渲染只读，不写模块状态',
-            ),
-            now: this.clock.wallNow(),
-            timezone: this.opts.timezone,
-            panel: this.panelPortOf(pack),
-          });
-          if (typeof result === 'string') dynamic = result;
-          else if (result !== undefined) {
-            dynamic = result.text;
-            suppressStatic = result.suppressStatic === true;
-          }
+      const provider = providerId === undefined ? undefined : TURN_NOTE_PROVIDERS.get(providerId);
+      if (provider !== undefined) {
+        const result = provider({
+          sessionKey: current.sessionKey,
+          senderKeys: current.senderKeys,
+          speakerIds: current.speakerIds,
+          triggers: current.triggers,
+          latestText,
+          // 渲染路径只读：守卫直接拒绝任何写入，不碰写权也不产生副作用。
+          state: new ModuleStateStore(
+            this.stateRoot(),
+            pack.playbook.id,
+            module.id,
+            () => '当轮附注渲染只读，不写模块状态',
+          ),
+          now: this.clock.wallNow(),
+          timezone: this.opts.timezone,
+          panel: this.panelPortOf(pack),
+          // 惰性端口：只有真的要分模型家族的实现才会读它（corpus 等不碰 modelFacts）。
+          modelName: () => this.modelNameOf(host),
+        });
+        if (typeof result === 'string') dynamic = result;
+        else if (result !== undefined) {
+          dynamic = result.text;
+          suppressStatic = result.suppressStatic === true;
         }
       }
       const staticText = promptTextOf(pack.files, module.prompt);
@@ -1267,6 +1340,12 @@ export class HumanlikeRemakeWorld implements World {
           description:
             '查看已导入的来源与容量；切换场景预设，设置保留期与注入预算；按保留期维护。工具侧的导出与删除只作用于自己导入的部分。',
         },
+        {
+          id: HUMANIZER_PANEL,
+          title: '口风校准',
+          description:
+            '查看按谈话与模型家族统计的口风档案；切换场景预设，设置保留期、最少样本、一行条数与提示预算；按谈话/家族删除或按保留期清理。',
+        },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
       config: [HUMANLIKE_REMAKE_CONFIG_GROUP],
@@ -1313,6 +1392,7 @@ export class HumanlikeRemakeWorld implements World {
     if (panel === SOCIAL_PANEL) return this.invokeSocialPanel(method, args);
     if (panel === EMOTION_PANEL) return this.invokeEmotionPanel(method, args);
     if (panel === CORPUS_PANEL) return this.invokeCorpusPanel(method, args);
+    if (panel === HUMANIZER_PANEL) return this.invokeHumanizerPanelRpc(method, args);
     // 旧配置与旧档的一次性导入（#15）：预览只读；导入与回滚是写操作，
     // 由导入服务在每个写点前复读写权，失去写权时停止并保留现场。
     if (panel === AUTHORIZATION_PANEL && Object.hasOwn(LEGACY_IMPORT_METHODS, method)) {
@@ -1352,6 +1432,41 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /**
+   * 家族面板环境的共同部分：状态存档、时钟、写权闸、面板值与挂载状态。
+   * label 只进拒绝文案（「记忆操作被拒」…）；各面板再补自己的差异。
+   */
+  private familyPanelEnv(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    plan: TurnPlan,
+    label: string,
+  ): {
+    state: ModuleStateStore;
+    now: () => number;
+    assertWritable: () => void;
+    panel: PanelPort;
+    pack: () => { id: string; version: string; moduleId: string; mounted: boolean };
+  } {
+    return {
+      state: new ModuleStateStore(this.stateRoot(), pack.playbook.id, module.id, () =>
+        this.writerBlocked('panel'),
+      ),
+      now: () => this.clock.wallNow().getTime(),
+      assertWritable: () => {
+        const blocked = this.writerBlocked('panel');
+        if (blocked !== undefined) throw new Error(`${label}操作被拒：${blocked}`);
+      },
+      panel: this.panelPortOf(pack),
+      pack: () => ({
+        id: pack.playbook.id,
+        version: pack.playbook.version,
+        moduleId: module.id,
+        mounted: plan.mounted.some((item) => item.id === module.id),
+      }),
+    };
+  }
+
+  /**
    * 记忆维护面板：状态存档仍走本包本模块的命名空间，写权守卫与工具写同一个闸。
    * 没有挂载包/没有记忆模块时直接报错，不返回空表冒充「没有数据」。
    */
@@ -1369,17 +1484,7 @@ export class HumanlikeRemakeWorld implements World {
     const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, new Set(['speaker_known']));
     return invokeMemoryPanel(
       {
-        state: new ModuleStateStore(
-          this.stateRoot(),
-          pack.playbook.id,
-          module.id,
-          () => this.writerBlocked('panel'),
-        ),
-        now: () => this.clock.wallNow().getTime(),
-        assertWritable: () => {
-          const blocked = this.writerBlocked('panel');
-          if (blocked !== undefined) throw new Error(`记忆操作被拒：${blocked}`);
-        },
+        ...this.familyPanelEnv(pack, module, plan, '记忆'),
         settings: () => ({
           pack: { id: pack.playbook.id, version: pack.playbook.version },
           module: {
@@ -1392,12 +1497,6 @@ export class HumanlikeRemakeWorld implements World {
           defaults: Object.fromEntries(defaults),
           ...MEMORY_PANEL_FACTS,
           retentionDays: MEMORY_RETENTION_DAYS,
-        }),
-        pack: () => ({
-          id: pack.playbook.id,
-          version: pack.playbook.version,
-          moduleId: module.id,
-          mounted: plan.mounted.some((item) => item.id === module.id),
         }),
       },
       method,
@@ -1421,18 +1520,7 @@ export class HumanlikeRemakeWorld implements World {
     const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, new Set(['speaker_known']));
     return invokeSocialPanel(
       {
-        state: new ModuleStateStore(
-          this.stateRoot(),
-          pack.playbook.id,
-          module.id,
-          () => this.writerBlocked('panel'),
-        ),
-        now: () => this.clock.wallNow().getTime(),
-        assertWritable: () => {
-          const blocked = this.writerBlocked('panel');
-          if (blocked !== undefined) throw new Error(`社交操作被拒：${blocked}`);
-        },
-        panel: (key) => this.panelPortOf(pack)(key),
+        ...this.familyPanelEnv(pack, module, plan, '社交'),
         setPanel: (key, value) => {
           // 模块开关属于 modules 段：写进 panel 段会被静默忽略，所以在这里明确拒绝。
           if ((key as string) === SOCIAL_MODULE_SWITCH_KEY) {
@@ -1442,12 +1530,6 @@ export class HumanlikeRemakeWorld implements World {
           this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
           this.refresh();
         },
-        pack: () => ({
-          id: pack.playbook.id,
-          version: pack.playbook.version,
-          moduleId: module.id,
-          mounted: plan.mounted.some((item) => item.id === module.id),
-        }),
       },
       method,
       args,
@@ -1470,18 +1552,7 @@ export class HumanlikeRemakeWorld implements World {
     const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, new Set(['speaker_known']));
     return invokeEmotionPanel(
       {
-        state: new ModuleStateStore(
-          this.stateRoot(),
-          pack.playbook.id,
-          module.id,
-          () => this.writerBlocked('panel'),
-        ),
-        now: () => this.clock.wallNow().getTime(),
-        assertWritable: () => {
-          const blocked = this.writerBlocked('panel');
-          if (blocked !== undefined) throw new Error(`情绪操作被拒：${blocked}`);
-        },
-        panel: (key) => this.panelPortOf(pack)(key),
+        ...this.familyPanelEnv(pack, module, plan, '情绪'),
         setPanel: (key, value) => {
           if ((key as string) === EMOTION_MODULE_SWITCH_KEY) {
             throw new Error(`模块开关请走授权面板的 setModule：${key}`);
@@ -1490,12 +1561,6 @@ export class HumanlikeRemakeWorld implements World {
           this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
           this.refresh();
         },
-        pack: () => ({
-          id: pack.playbook.id,
-          version: pack.playbook.version,
-          moduleId: module.id,
-          mounted: plan.mounted.some((item) => item.id === module.id),
-        }),
       },
       method,
       args,
@@ -1518,18 +1583,7 @@ export class HumanlikeRemakeWorld implements World {
     const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, new Set(['speaker_known']));
     return invokeCorpusPanel(
       {
-        state: new ModuleStateStore(
-          this.stateRoot(),
-          pack.playbook.id,
-          module.id,
-          () => this.writerBlocked('panel'),
-        ),
-        now: () => this.clock.wallNow().getTime(),
-        assertWritable: () => {
-          const blocked = this.writerBlocked('panel');
-          if (blocked !== undefined) throw new Error(`语料操作被拒：${blocked}`);
-        },
-        panel: (key) => this.panelPortOf(pack)(key),
+        ...this.familyPanelEnv(pack, module, plan, '语料'),
         setPanel: (key, value) => {
           // 模块开关属于 modules 段：写进 panel 段会被静默忽略，所以在这里明确拒绝。
           if ((key as string) === 'corpus.enabled') {
@@ -1539,12 +1593,34 @@ export class HumanlikeRemakeWorld implements World {
           this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
           this.refresh();
         },
-        pack: () => ({
-          id: pack.playbook.id,
-          version: pack.playbook.version,
-          moduleId: module.id,
-          mounted: plan.mounted.some((item) => item.id === module.id),
-        }),
+      },
+      method,
+      args,
+    );
+  }
+
+  /**
+   * 口风校准面板（#21）：查看、设置与删除档案；开关仍走授权面板的 setModule。
+   * 面板值与其它家族面板一致，落壳自己的 settings.json panel 段。
+   */
+  private invokeHumanizerPanelRpc(method: string, args: unknown[]): unknown {
+    if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
+    const pack = this.packState.pack;
+    const module = pack.modules.find((item) => item.id === HUMANIZER_MODULE_ID);
+    if (module === undefined) throw new Error('当前包没有 humanizer 模块');
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, new Set(['speaker_known']));
+    return invokeHumanizerPanel(
+      {
+        ...this.familyPanelEnv(pack, module, plan, '口风档案'),
+        setPanel: (key, value) => {
+          if ((key as string) === HUMANIZER_MODULE_SWITCH_KEY) {
+            throw new Error(`模块开关请走授权面板的 setModule：${key}`);
+          }
+          if (!defaults.has(key)) throw new Error(`未声明的口风面板键：${key}`);
+          this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
+          this.refresh();
+        },
       },
       method,
       args,
