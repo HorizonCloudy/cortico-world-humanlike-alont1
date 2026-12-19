@@ -58,7 +58,7 @@ export const COMPACT_MODULE_SPECS: Partial<Record<HumanlikeModuleName, CompactMo
   },
   learn: {
     name: 'humanlike_learn',
-    description: '联网学梗与口语笔记管理工具（action=search/note/recall/forget）。',
+    description: '联网学梗与口语笔记管理工具（action=search/note/recall/forget）。人物看档案，玩法看游戏说明，学梗只补本群用法。',
     actions: {
       search: { tool: 'humanlike_learn_search' },
       note: { tool: 'humanlike_learn_note' },
