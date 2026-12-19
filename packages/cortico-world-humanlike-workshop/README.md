@@ -175,15 +175,62 @@
 - 配置项 `worlds.humanlike-workshop.draftsRoot`：留空用缺省；相对路径按数据目录解析，且解析后必须仍在数据目录内；
   绝对路径视为用户明确给定的目录，原样使用。
 - 配置项 `worlds.humanlike-workshop.author`：制作者身份（GitHub / FFA handle），写进导出包的 `author`。
-  留空时只从本机已有的配置推导：gh 已登录账号（只读 `~/.config/gh/hosts.yml` 或 Windows 的
+  手填值优先；留空时先用本次运行里登录成功的账户名（见下节），再只从本机已有的配置推导：
+  gh 已登录账号（只读 `~/.config/gh/hosts.yml` 或 Windows 的
   `%APPDATA%\GitHub CLI\hosts.yml`）→ git `user.name` → `user.email` 的本地部分 →
-  FFA 本地凭据文件。全程不联网、不启动进程；仍然为空时导出会以 `E_BUNDLE_AUTHOR` 明确提示填写，
-  不编造一个名字。
+  FFA 本地凭据文件。本机推导全程不联网、不启动进程；仍然为空时导出会以 `E_BUNDLE_AUTHOR` 明确提示填写，
+  不编造一个名字。登出只清登录状态，手填值原样保留。
 - 只有工坊启用（`worlds.humanlike-workshop.enabled=true`）时才读草稿目录、才写工坊数据目录；
   未启用时 `workshop_validate` 与 `workshop_preview` 仍可处理直接传入的 `files`，
   `workshop_export` 仍可写用户明确给定的绝对路径，但不碰数据目录。
 - 绝对路径是用户明确给定的位置：导出以其父目录为边界，导入 bundle 以父目录为边界；
   目标经符号链接跑到边界之外一律拒绝。UNC 与设备路径在解析前拒绝。
+
+## 账户登录（#30，默认全关）
+
+工坊的「账户」面板可以用 GitHub 或 FFA Hub 账户登录，登录名只作 `author` 的**可改默认值**：
+不覆盖手填配置，登出也不清手填值。token 只在 World 进程内存里用一次，用后即弃；
+不写文件、不写日志、不进导出、不进浏览器。
+
+配置项（全部在 `worlds.humanlike-workshop.login.*` 下，默认关闭）：
+
+| 键 | 含义 |
+|---|---|
+| `enabled` | 总开关，默认 `false`。关闭时面板显示「未支持」，不发任何请求。 |
+| `provider` | `none` / `github` / `ffa`，默认 `none`。 |
+| `githubClientId` | GitHub OAuth App 的 client id；device flow 是公开客户端，不需要 secret。 |
+| `clientId` | FFA OIDC client id（由 FFA Hub 维护者登记）。 |
+| `redirectUri` | FFA 登记的精确回调地址。 |
+
+FFA 另外需要 `FFA_CLIENT_SECRET`：只经 `WorldContext.secret()` 读取（进程环境或部署 `.env`），
+工坊不会把它写回任何地方。缺 client id、secret 或 redirect URI 时面板显示「未支持」并给出原因，
+不假装登录。
+
+流程与边界：
+
+- **GitHub device flow**：`POST https://github.com/login/device/code` 取一次性代码；
+  按返回的 `interval` 轮询 `https://github.com/login/oauth/access_token`，`slow_down` 时加 5 秒，
+  过期即停；成功后 `GET https://api.github.com/user` 取 `login`，token 随即丢弃。
+  验证页只接受 `github.com` 的地址，否则显示固定常量。
+- **FFA OIDC**：从 `https://ffahub.net/.well-known/openid-configuration` 发现端点。
+  issuer 必须存在且严格等于 `https://ffahub.net`；授权、token、JWKS、userinfo 四个端点
+  都过同一张允许清单。S256 PKCE、随机 state / nonce；授权链接由面板 RPC `ffaStart` 生成。
+  回调地址只解析 `code` / `state`，**绝不请求它**；redirect URI 按登记值逐项比较
+  （scheme / host / port / pathname 与登记 URI 的全部查询参数），不只比 origin + pathname。
+  `/token` 的客户端认证方式读 discovery 的 `token_endpoint_auth_methods_supported`：
+  `client_secret_basic`（OIDC 缺省）与 `client_secret_post` 都支持。
+  ID token 用 JWKS 与 `node:crypto` 先验 RS256 签名，再验 `iss`（严格等于
+  `https://ffahub.net`）、`aud`、`azp`、`nonce`、`exp`、`iat` / `nbf`（60 秒时钟容差）
+  与最长寿命；最后带 access token 请求 userinfo，它的 `sub` 必须等于 ID token 的 `sub`，
+  否则拒绝登录。只取显示名，不保存 token。
+- **网络同意**：`create` / `start` / `webUi` / `state` 零请求；每次登录都要在面板里勾选同意，
+  同意状态不落盘、不跨重启，失败 / 取消 / 登出后一律复位。
+- **允许清单**：只有 `github.com`、`api.github.com`、`ffahub.net`（https、默认端口）。
+  禁重定向；拒 IP 字面量、私网与回环地址；单请求 10 秒超时、响应 64 KiB 上限；
+  失败（含 404）一律不重试。上游的 `error_description` 原文不回显，只给稳定错误码与工坊自己的说明。
+- **取消与并发**：每次登录尝试带一个 generation 和 AbortController；取消、登出、停止或开始
+  新流程都会中止在途请求并作废旧尝试，`await` 之后确认仍是当前尝试才提交账户名；
+  完成时也只清自己那一份 pending。轮询每次调用都复查 `enabled` / `provider`。
 
 ## 错误码分工
 
@@ -199,6 +246,12 @@
   `E_BUNDLE_AUTHOR`（制作者身份为空，导出前必须填写）、`E_BUNDLE_WRITE`、`E_BUNDLE_CANCELLED`。
 - 共享校验器的 `E_*`（`E_PATH_ESCAPE`、`E_FILE_TYPE`、`E_VERSION_SCHEMA` 等）只在
   `E_BUNDLE_PACK` 之后逐条列出，不另外包一层。
+- `E_LOGIN_*`：账户登录（面板 RPC 与 `webUi` 状态）：
+  `E_LOGIN_URL`（不在允许清单 / 非 https / IP 字面量等）、`E_LOGIN_NETWORK`、
+  `E_LOGIN_HTTP`（含 404，不重试）、`E_LOGIN_TIMEOUT`、`E_LOGIN_LIMIT`（响应超上限）、
+  `E_LOGIN_JSON`、`E_LOGIN_CANCELLED`、`E_LOGIN_DISABLED`、`E_LOGIN_CONSENT`、
+  `E_LOGIN_CONFIG`（缺配置 / issuer 不符 / 认证方式不支持）、
+  `E_LOGIN_STATE`（state 或回调地址不匹配）、`E_LOGIN_TOKEN`（ID token、兑换或在线核验失败）。
 
 ## 安全边界
 
@@ -213,18 +266,21 @@
 - 导出 / 导入只收发数据文件：导出前重校验并算哈希，导入后重新校验落盘副本；
   不写设置、台账、待确认队列等运行时数据，也不写密钥。
 - FFA 信封只当 JSON 数据解析：不联网、不碰凭据；网址导入不实现，连请求都不发。
-- 本 World 不调模型、不出网；只在导出目标、bundle 与草稿目录读写数据文件。
+- 账户登录默认关闭：只有用户在面板里勾选同意并开始登录后，才访问上面允许清单里的三个主机；
+  请求只带 OAuth 参数，绝不发包内容、草稿或提示词。token / code / verifier / nonce
+  只在内存里用一次，不落盘、不日志、不进快照与导出。
+- 除账户登录外，本 World 不调模型、不出网；只在导出目标、bundle 与草稿目录读写数据文件。
 
 ## 署名与致谢
 
-- 导出时把 `worlds.humanlike-workshop.author`（或本机推导出的身份）写进包根 `author`；
+- 导出时把 `worlds.humanlike-workshop.author`（手填优先；否则登录账户名或本机推导出的身份）写进包根 `author`；
   `credits` 固定为去重后的 `[HorizonCloudy, ALonT1, …源包声明的 author 与 credits]`，
   前两项始终在前。源包的 `author` 与当前制作者相同时不重复追加（author 字段已写明）；
   源包 `credits` 里显式列出的名字一律保留，只去重、不删除，因此「导出 → 导入 → 再导出」保持稳定。
 - 导入第三方包时，它自己的 `author` / `credits` / `license` / `homepage` 原样保留并在回执里显示，
   不改写、不据为己有；没有声明就不显示，不编造。每项最多 500 字符、`author` / `credits`
   最多 32 项，数组去重保序（先出现的写法胜出）。
-- `workshop_template` 与导出用同一份身份推导：配置为空时也从本机 gh / git / FFA 配置取名字；
+- `workshop_template` 与导出用同一份身份推导：配置为空时先看登录账户名，再从本机 gh / git / FFA 配置取名字；
   都没有时留空键并注明导出前必须填写。骨架自带 `credits: [HorizonCloudy, ALonT1]`。
 - 工坊自身：原「人味」项目 [alont123/cortico-world-humanlike-alont1](https://github.com/alont123/cortico-world-humanlike-alont1)
   的作者 ALonT1（MIT），重制与工坊由 HorizonCloudy 维护。MIT 全文与两行版权声明

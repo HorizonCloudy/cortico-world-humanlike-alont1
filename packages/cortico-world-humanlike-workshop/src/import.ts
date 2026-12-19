@@ -48,7 +48,7 @@ import {
 import type { WorkshopPaths } from './config.ts';
 import { readDraft } from './draft.ts';
 import { messageOf } from './errors.ts';
-import { FfaError, parseFfaEnvelope, verifyFfaSha, type FfaContent } from './ffa.ts';
+import { FfaError, parseFfaEnvelope, verifyFfaSha, type FfaContent } from './ffa-envelope.ts';
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts';
 import { formatPackMeta, readPackMeta, samePackMeta, type PackMeta } from './pack-meta.ts';
 import { isInsideRoot, realOrUndefined } from './paths.ts';

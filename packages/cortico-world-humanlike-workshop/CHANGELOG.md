@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- 制作者账户登录（#30）：GitHub device flow 与 FFA OIDC，默认全关。登录名只作 `author` 的
+  可改默认值（不覆盖手填配置，登出只清登录状态、不消手填值），token 只在内存里用一次、即用即弃。
+  - 新增 `worlds.humanlike-workshop.login.{enabled, provider, clientId, redirectUri, githubClientId}`
+    配置组；登录段在构造时安全归一化，部分 / 脏配置不抛 TypeError。FFA 缺 client id / secret
+    （`FFA_CLIENT_SECRET`，经 `ctx.secret()`）/ redirect URI 时面板显示「未支持」并给原因。
+  - GitHub：`device/code` → 按 `interval` 轮询 token（`slow_down` 加 5 秒，过期停止）→ `/user`
+    取 login，token 即弃；验证页只接受 github.com 地址。
+  - FFA：discovery 的 issuer 必须存在且严格等于 `https://ffahub.net`，授权 / token / JWKS /
+    userinfo 四个端点都过允许清单；S256 PKCE + 随机 state / nonce；回调只解析 code / state、
+    绝不请求，redirect URI 按完整 URI 比较；`/token` 的客户端认证方式读 discovery
+    （`client_secret_basic` 缺省，支持 `client_secret_post`）；ID token 先验 RS256 签名再验
+    iss / aud / azp / nonce / exp / iat / nbf / 最长寿命；最后请求 userinfo 在线核验，sub 必须
+    等于 ID token 的 sub。上游 `error_description` 原文不回显。
+  - 取消 / 登出 / 停止 / 开始新流程用 generation + AbortController 中止在途请求：`await` 之后
+    确认仍是当前尝试才提交账户名，完成时只清自己那一份 pending；轮询每次复查 `enabled` /
+    `provider`，浏览器端轮询有 in-flight 守卫，同意勾选在每次尝试结束时复位。
+  - 面板 RPC 统一为 `ffaStart` / `ffaComplete` / `githubStart` / `githubPoll`，成功回执摊平成
+    `{ok:true, ...}`（与其它工具一致）；登录方式的显示名由 state 下发，浏览器不另维护表。
+  - 711 行的 `login.ts` 按职责拆成 `login/{ffa,github,id-token,manager}.ts`；FFA 内容包信封
+    改名 `ffa-envelope.ts`，本机凭据推导改名 `ffaLocalAccount`，三个 FFA 概念不再撞名。
+  - 新增 `webui/client.js`（手写预构建浏览器 bundle，零第三方请求、不碰 token 与本地存储）
+    与 `cortico.webUiClient`；`webUi` 新增「账户」面板与账户状态灯。挂载测试真的点一次开始，
+    断言 FFA 授权链接与 GitHub 设备码 / 验证页显示。
+  - 扩充假 fetch 测试：零请求、全局 fetch 兜底、清单外拒绝、重定向、404 不重试、超时、字节
+    上限、设备码轮询与 slow_down、取消在途轮询、轮询中途关配置、FFA 的 issuer / basic / post /
+    userinfo / error_description / ID token 各类 claims 与签名、state 与完整 redirect URI、
+    token 不进快照与导出，以及 World 级登出后 author 回落。
+
 - 单文件 bundle 的 `build` / `parse` / `verify`（含 `packMeta`、`formatVersion`、清单哈希与固定形状序列化）移到共享包 `humanlike-playbook-schema`，本包 `src/bundle.ts` 改为转出；壳导入与工坊导出不再各有一份实现。摘要用共享的纯 TS sha256，不依赖 `node:crypto`。
 - 包根元信息字段表、长度上限与去重规则与共享校验器同源：`author` / `credits` 每项 ≤500 字符、最多 32 项，数组去重保序；空值与空数组当作未声明（模板的空键占位不再算错误）。
 

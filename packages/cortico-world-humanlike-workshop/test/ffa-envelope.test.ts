@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import { FfaError, parseFfaEnvelope, verifyFfaSha as verifyWorkshopSha } from '../src/ffa.ts';
+import { FfaError, parseFfaEnvelope, verifyFfaSha as verifyWorkshopSha } from '../src/ffa-envelope.ts';
 
 interface ShellFfa {
   parseFfaBundle(raw: string): { text: string; origin: string; title?: string; sha256?: string };

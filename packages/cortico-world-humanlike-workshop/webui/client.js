@@ -1,0 +1,352 @@
+/**
+ * 人味工坊面板的浏览器端产物（预构建 ESM，无 import、零第三方请求）。
+ *
+ * 宿主按 package.json 的 cortico.webUiClient 加载本文件，把 default 导出的
+ * panels[panelId].mount(ctx) 挂到 World 页。这里只经 ctx.invoke 调工坊的面板 RPC：
+ * 不读文件、不拼 HTML（全部 textContent）、不碰 ctx.root 以外的 DOM。
+ *
+ * 登录边界由 World 侧负责：本文件从不接触 token，也不写浏览器本地存储或 URL。
+ * 它只显示账户名、授权链接与一次性设备码，并把用户粘贴的回调地址原样交给 World 解析。
+ * 网络请求只发生在 World 进程里，且必须先由用户勾选同意。
+ * 登录方式的显示名也由 World 的 state 下发，浏览器不另维护一张 provider 表。
+ */
+
+const STATUS = 'status';
+const ACCOUNT = 'account';
+
+/** 各面板共用的状态行与 RPC 包装：不各抄一段。 */
+function panelKit(ctx, status) {
+  const showError = (error) => {
+    status.textContent = String(error);
+    status.classList.add('bad');
+  };
+  const showOk = (text) => {
+    status.textContent = text;
+    status.classList.remove('bad');
+  };
+  const call = (method, args) => ctx.invoke(method, args === undefined ? [] : args);
+  return { showError, showOk, call };
+}
+
+/** 失败回执是 {ok:false, code, reason}：面板显示码与原因，不显示上游原文。 */
+function errorText(result) {
+  const code = typeof result?.code === 'string' ? result.code : '错误';
+  const reason = typeof result?.reason === 'string' ? result.reason : '未知原因';
+  return `${code}：${reason}`;
+}
+
+function mountStatus(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '状态',
+    desc: '启用状态、草稿目录、制作者身份（author）与来源（authorSource）。',
+  });
+  root.append(sheet.el);
+
+  const status = ui.msgline();
+  const body = ui.h('div');
+  const refresh = ui.button('刷新', { size: 'sm', onClick: () => void load() });
+  const actions = ui.rowbar();
+  actions.append(refresh, status);
+  sheet.body.append(actions, body);
+
+  const { showError, showOk, call } = panelKit(ctx, status);
+
+  function render(state) {
+    body.replaceChildren();
+    const login = state.login ?? {};
+    const lines = [
+      `World ${state.world} · ${state.enabled ? '已启用' : '未启用'}`,
+      `草稿目录：${state.draftsRoot ?? '不可用'}`,
+      `制作者身份：${state.author || '（未填写）'}（${state.authorSourceLabel ?? state.authorSource}）`,
+      `共享实现：${Array.isArray(state.implementations) ? state.implementations.length : 0} 个`,
+      `账户登录：${
+        login.account
+          ? `已登录 ${login.account}`
+          : login.supported
+            ? '未登录'
+            : `未支持（${login.unavailableReason ?? '未配置'}）`
+      }`,
+    ];
+    if (state.draftsRootError) {
+      lines.push(`草稿目录错误：${state.draftsRootError.code} ${state.draftsRootError.reason}`);
+    }
+    for (const line of lines) body.append(ui.h('div', null, line));
+  }
+
+  async function load() {
+    try {
+      render(await call('state'));
+      showOk('已刷新。');
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  void load();
+}
+
+function mountAccount(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '账户',
+    desc: '登录只给 author 一个可改的默认值：不覆盖手填配置，登出也不清手填值。token 只在 World 内存里用一次，绝不进入浏览器、URL 或本地存储。',
+  });
+  root.append(sheet.el);
+
+  const status = ui.msgline();
+  const summary = ui.h('div');
+  const consent = ui.checkbox(
+    '我同意本次登录只连接所选的登录服务（GitHub 或 FFA Hub），不上传包内容、草稿或提示词。',
+  );
+  const consentRow = ui.rowbar();
+  consentRow.append(consent.el);
+  const loginBody = ui.h('div');
+  const refresh = ui.button('刷新', { size: 'sm', onClick: () => void load() });
+  const actions = ui.rowbar();
+  actions.append(refresh, status);
+
+  sheet.body.append(actions, summary, consentRow, loginBody);
+
+  const { showError, showOk, call } = panelKit(ctx, status);
+
+  /** 当前这一轮尝试：{provider:'ffa', url} 或 {provider:'github', userCode, verificationUri}。 */
+  let attempt = null;
+  let login = null;
+  let pollHandle = null;
+  let pollInFlight = false;
+
+  function stopPoll() {
+    if (pollHandle !== null) {
+      pollHandle.dispose();
+      pollHandle = null;
+    }
+  }
+
+  /** 结束一轮尝试：停轮询、清显示、复位同意勾选。成功、失败、取消、登出都走这里。 */
+  function resetAttempt() {
+    stopPoll();
+    attempt = null;
+    consent.setChecked(false);
+  }
+
+  /**
+   * 跑一个需要联网的动作：进行中禁用按钮，结束（无论成败）都复位同意勾选。
+   * 失败只显示在状态行，不把异常抛给宿主。
+   */
+  async function attemptAction(button, fn) {
+    const release = ctx.ui.disable(button);
+    try {
+      await fn();
+    } catch (error) {
+      showError(error);
+    } finally {
+      consent.setChecked(false);
+      release.dispose();
+    }
+  }
+
+  function renderSummary() {
+    summary.replaceChildren();
+    if (login === null) {
+      summary.append(ui.placeholder('尚未加载。'));
+      return;
+    }
+    summary.append(
+      ui.h('div', null, `登录方式：${login.providerLabel} · ${login.enabled ? '已启用' : '未启用'}`),
+      ui.h('div', null, `当前账户：${login.account ?? '未登录'}`),
+    );
+    if (!login.supported) {
+      summary.append(ui.pill('未支持', 'off'));
+      summary.append(ui.placeholder(`未支持：${login.unavailableReason ?? '未配置'}`));
+    }
+    if (login.account) {
+      const logout = ui.button('登出', {
+        variant: 'danger',
+        size: 'sm',
+        onClick: () =>
+          attemptAction(logout, async () => {
+            await call('logout');
+            resetAttempt();
+            renderLogin();
+            showOk('已登出；手填的 author 不受影响。');
+            await load();
+          }),
+      });
+      summary.append(logout);
+    }
+  }
+
+  function renderFfa() {
+    const start = ui.button('生成 FFA 授权链接', {
+      variant: 'primary',
+      size: 'sm',
+      onClick: () =>
+        attemptAction(start, async () => {
+          if (!consent.checked) throw new Error('先勾选同意，再开始登录。');
+          const result = await call('ffaStart', [true]);
+          if (!result.ok) throw new Error(errorText(result));
+          attempt = { provider: 'ffa', url: result.url };
+          renderLogin();
+          showOk('已生成授权链接：在浏览器打开它完成授权，再把跳回的地址粘贴到下面。');
+        }),
+    });
+    const row = ui.rowbar();
+    row.append(start);
+    loginBody.append(row);
+    start.disabled = attempt !== null;
+    if (attempt === null || attempt.provider !== 'ffa') return;
+
+    const ffaUrl = attempt.url;
+    let callback = '';
+    const callbackInput = ui.input({
+      value: '',
+      placeholder: '粘贴授权后跳回的完整地址（含 code 与 state）',
+      onInput: (value) => {
+        callback = value;
+      },
+    });
+    const finish = ui.button('完成 FFA 登录', {
+      size: 'sm',
+      onClick: () =>
+        attemptAction(finish, async () => {
+          const result = await call('ffaComplete', [callback]);
+          if (!result.ok) throw new Error(errorText(result));
+          resetAttempt();
+          renderLogin();
+          showOk(`已登录：${result.account}`);
+          await load();
+        }),
+    });
+    loginBody.append(
+      ui.h('pre', 'mono', ffaUrl),
+      ui.copyButton(() => ffaUrl),
+      ui.field('回调地址', callbackInput),
+      finish,
+    );
+  }
+
+  function renderGithub() {
+    const start = ui.button('开始 GitHub 设备登录', {
+      variant: 'primary',
+      size: 'sm',
+      onClick: () =>
+        attemptAction(start, async () => {
+          if (!consent.checked) throw new Error('先勾选同意，再开始登录。');
+          const result = await call('githubStart', [true]);
+          if (!result.ok) throw new Error(errorText(result));
+          attempt = {
+            provider: 'github',
+            userCode: result.userCode,
+            verificationUri: result.verificationUri,
+          };
+          renderLogin();
+          showOk('已取得一次性代码；在 GitHub 验证页输入它。');
+          startPoll(result.interval);
+        }),
+    });
+    const row = ui.rowbar();
+    row.append(start);
+    loginBody.append(row);
+    start.disabled = attempt !== null;
+    if (attempt === null || attempt.provider !== 'github') return;
+
+    loginBody.append(
+      ui.h('div', null, `一次性代码：${attempt.userCode}`),
+      ui.h('div', null, `验证页：${attempt.verificationUri}`),
+      ui.copyButton(attempt.userCode),
+    );
+    const cancel = ui.button('取消登录', {
+      variant: 'danger',
+      size: 'sm',
+      onClick: () =>
+        attemptAction(cancel, async () => {
+          await call('cancel');
+          resetAttempt();
+          renderLogin();
+          showOk('已取消这次登录。');
+        }),
+    });
+    loginBody.append(cancel);
+  }
+
+  function renderLogin() {
+    loginBody.replaceChildren();
+    if (login === null || !login.supported) return;
+    if (login.provider === 'ffa') {
+      renderFfa();
+      return;
+    }
+    if (login.provider === 'github') {
+      renderGithub();
+      return;
+    }
+    loginBody.append(ui.placeholder('未选择登录方式：在设置里把 provider 改成 github 或 ffa。'));
+  }
+
+  function startPoll(seconds) {
+    stopPoll();
+    const every = Math.max(5, Number(seconds) || 5);
+    pollHandle = ctx.interval(() => {
+      void poll();
+    }, every * 1000);
+  }
+
+  /** 一次轮询：重叠调用直接忽略（in-flight 守卫），终态统一收尾。 */
+  async function poll() {
+    if (pollInFlight) return;
+    pollInFlight = true;
+    try {
+      const result = await call('githubPoll');
+      if (result.status === 'authorized') {
+        resetAttempt();
+        renderLogin();
+        showOk(`已登录：${result.account}`);
+        await load();
+        return;
+      }
+      if (result.status === 'pending') {
+        showOk(result.waitSeconds ? `等待授权…（约 ${result.waitSeconds} 秒）` : '等待授权…');
+        return;
+      }
+      if (result.status === 'slow_down') {
+        showOk('GitHub 要求放慢轮询，间隔 +5 秒。');
+        startPoll(result.interval);
+        return;
+      }
+      resetAttempt();
+      renderLogin();
+      showError(result.reason ?? result.status);
+      await load();
+    } catch (error) {
+      resetAttempt();
+      renderLogin();
+      showError(error);
+    } finally {
+      pollInFlight = false;
+    }
+  }
+
+  async function load() {
+    try {
+      const state = await call('state');
+      // null 与 undefined 都当成「没有登录段」，渲染函数只判 null。
+      login = state.login ?? null;
+      renderSummary();
+      renderLogin();
+      if (login !== null && login.supported) showOk('账户面板已刷新。');
+      else showOk(`未支持：${login?.unavailableReason ?? '未配置'}`);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  void load();
+}
+
+export default {
+  panels: {
+    [STATUS]: { mount: mountStatus },
+    [ACCOUNT]: { mount: mountAccount },
+  },
+};

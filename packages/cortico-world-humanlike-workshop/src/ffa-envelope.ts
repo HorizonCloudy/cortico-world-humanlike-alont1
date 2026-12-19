@@ -1,6 +1,9 @@
 /**
  * FFA 内容包信封的最小解析（只取文本，不联网、不碰凭据）。
  *
+ * 名字里三个 FFA 不要混：本文件是内容包信封（ffa-envelope）；identity.ts 的
+ * ffaLocalAccount 读本机凭据文件；login/ffa.ts 才是 FFA Hub 的 OIDC 账户登录。
+ *
  * 来源与对应关系（避免与壳漂移）：
  * - 壳的实现：packages/cortico-world-humanlike-remake/src/implementations/corpus/ffa.ts
  *   的 parseFfaBundle / verifyFfaSha（壳包 cortico-world-humanlike-remake 0.1.0，
@@ -16,6 +19,7 @@
  * 工坊多做的只有一件：信封可以是已解析的对象，也可以是 JSON 字符串。
  */
 import { createHash } from 'node:crypto';
+import { clip } from './text.ts';
 
 export type FfaErrorCode = 'json' | 'shape' | 'hash';
 
@@ -43,9 +47,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 /** 与壳 corpus/types.ts 的上限一致：origin 120 字符，title 60 字符。 */
 const SOURCE_ORIGIN_MAX = 120;
 const SOURCE_LABEL_MAX = 60;
-
-const clip = (value: string, max: number): string =>
-  value.length <= max ? value : value.slice(0, max);
 
 /** 只读自有属性：避免原型上的同名键混进结果。 */
 function ownString(record: Record<string, unknown>, key: string): string | undefined {

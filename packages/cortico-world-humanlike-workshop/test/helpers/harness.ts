@@ -6,6 +6,11 @@ import type { TestContext } from 'node:test';
 import type { ToolCallContext, ToolDef, ToolOutcome } from 'cortico/core/types.ts';
 import { HumanlikeWorkshopWorld } from '../../src/index.ts';
 import type { IdentityOptions } from '../../src/index.ts';
+import {
+  HUMANLIKE_WORKSHOP_LOGIN_DEFAULTS,
+  type HumanlikeWorkshopLoginSection,
+  type LoginRuntimeOptions,
+} from '../../src/login/index.ts';
 import { makeFakeHost, noopLogger } from './fake-host.ts';
 import { tempDir } from './draft.ts';
 
@@ -22,6 +27,10 @@ export interface HarnessOptions {
   author?: string;
   /** 身份推导的来源覆盖：测试不读真实的家目录与仓库配置。 */
   identity?: IdentityOptions;
+  /** 账户登录配置；省略 = 默认全关。 */
+  login?: Partial<HumanlikeWorkshopLoginSection>;
+  /** 登录的假 fetch、时钟与 secret 读取入口。 */
+  loginRuntime?: LoginRuntimeOptions;
 }
 
 export async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Harness> {
@@ -32,9 +41,11 @@ export async function harness(t: TestContext, options: HarnessOptions = {}): Pro
       enabled: options.enabled ?? true,
       draftsRoot: options.draftsRoot ?? '',
       author: options.author ?? 'workshop-tester',
+      login: { ...HUMANLIKE_WORKSHOP_LOGIN_DEFAULTS, ...options.login },
     },
     dataDir,
     ...(options.identity === undefined ? {} : { identity: options.identity }),
+    ...(options.loginRuntime === undefined ? {} : { login: options.loginRuntime }),
   });
   t.after(async () => {
     await world.stop();

@@ -23,6 +23,9 @@
  *
  * 安全边界：草稿与包文件只当数据读（只读数据类扩展名），绝不 import/eval/vm 包内文件；
  * 路径走 realpath 前缀守卫，符号链接越界一律拒绝。
+ *
+ * 账户面板（#30）：GitHub device flow / FFA OIDC，默认关闭；登录名只作 author 的默认值。
+ * 网络只在面板 RPC 的 start / complete / poll 里发生，边界全在 login/ 与 login-net.ts。
  */
 import { isAbsolute } from 'node:path';
 import type { Language } from 'cortico/core/language.ts';
@@ -55,6 +58,12 @@ import {
   type IdentityOptions,
 } from './identity.ts';
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts';
+import {
+  HUMANLIKE_WORKSHOP_LOGIN_DEFAULTS,
+  LoginManager,
+  loginFailure,
+  type LoginRuntimeOptions,
+} from './login/index.ts';
 import {
   IMPORT_SOURCE_ARG,
   importBundle,
@@ -214,20 +223,30 @@ export interface HumanlikeWorkshopOptions {
   readonly dataDir: string;
   /** 身份推导的来源覆盖（测试用）；省略时读真实的家目录、当前目录与环境。 */
   readonly identity?: IdentityOptions;
+  /** 登录的出网、时钟与密钥读取；省略时用全局 fetch 与真实时钟。 */
+  readonly login?: LoginRuntimeOptions;
 }
 
 export class HumanlikeWorkshopWorld implements World {
   readonly id = 'humanlike-workshop';
 
   private readonly opts: HumanlikeWorkshopOptions;
+  private readonly login: LoginManager;
 
   constructor(opts: HumanlikeWorkshopOptions) {
     this.opts = opts;
+    this.login = new LoginManager({
+      cfg: opts.cfg.login ?? HUMANLIKE_WORKSHOP_LOGIN_DEFAULTS,
+      ...(opts.login ?? {}),
+    });
   }
 
-  /** 制作者身份：手填优先，其次本机可读的 git / gh / FFA 配置；都不联网。 */
+  /** 制作者身份：手填优先，其次本次运行登录的账户，再次本机 git / gh / FFA 配置；都不联网。 */
   private authorIdentity(): AuthorIdentity {
-    return effectiveAuthor(this.opts.cfg.author, this.opts.identity ?? {});
+    return effectiveAuthor(this.opts.cfg.author, {
+      ...(this.opts.identity ?? {}),
+      loginAccount: this.login.account(),
+    });
   }
 
   /** 工坊不注入任何环境前缀。 */
@@ -621,6 +640,7 @@ export class HumanlikeWorkshopWorld implements World {
   webUi(language?: Language): WorldWebUiDecl {
     void language;
     const identity = this.authorIdentity();
+    const login = this.login.snapshot();
     return {
       label: '人味工坊',
       lamps: [
@@ -637,6 +657,16 @@ export class HumanlikeWorkshopWorld implements World {
               ? '未填写，导出前会提示'
               : `${identity.author}（${AUTHOR_SOURCE_LABELS[identity.source]}）`,
         },
+        {
+          label: '账户',
+          state: login.account !== null ? 'online' : 'offline',
+          hint:
+            login.account !== null
+              ? `已登录：${login.account}`
+              : login.supported
+                ? '未登录（登录只作 author 默认值）'
+                : `未支持：${login.unavailableReason ?? '未配置'}`,
+        },
       ],
       panels: [
         {
@@ -644,15 +674,59 @@ export class HumanlikeWorkshopWorld implements World {
           title: '状态',
           description: '启用状态、草稿目录、制作者身份（author）与来源（authorSource）。',
         },
+        {
+          id: 'account',
+          title: '账户',
+          description:
+            'GitHub device flow / FFA OIDC 登录：默认关闭，每次登录都要显式同意；登录名只作 author 的可改默认值，token 不进面板、URL 或本地存储。',
+        },
       ],
       config: [HUMANLIKE_WORKSHOP_CONFIG_GROUP],
-      invoke: async (panel, method) => this.invoke(panel, method),
+      invoke: async (panel, method, args) => this.invoke(panel, method, args),
     };
   }
 
-  private invoke(panel: string, method: string): unknown {
-    if (panel !== 'status') throw new Error(`未知面板：${panel}`);
-    if (method !== 'state') throw new Error(`未知方法：${method}`);
+  /** 面板 RPC：status 只有 state；account 管登录与登出。网络只发生在 begin / complete / poll。 */
+  private async invoke(panel: string, method: string, args: unknown[]): Promise<unknown> {
+    if (panel === 'status') {
+      if (method !== 'state') throw new Error(`未知方法：${method}`);
+      return this.state();
+    }
+    if (panel !== 'account') throw new Error(`未知面板：${panel}`);
+
+    switch (method) {
+      case 'state':
+        return this.state();
+      case 'ffaStart': {
+        const result = await this.login.beginFfa(args[0] === true);
+        return result.ok ? { ok: true, ...result.value } : result;
+      }
+      case 'ffaComplete': {
+        const callback = args[0];
+        if (typeof callback !== 'string' || callback.trim() === '') {
+          return loginFailure('E_LOGIN_STATE', '回调地址必须是非空字符串');
+        }
+        const result = await this.login.completeFfa(callback.trim());
+        return result.ok ? { ok: true, ...result.value } : result;
+      }
+      case 'githubStart': {
+        const result = await this.login.beginGithub(args[0] === true);
+        return result.ok ? { ok: true, ...result.value } : result;
+      }
+      case 'githubPoll':
+        return this.login.pollGithub();
+      case 'cancel':
+        this.login.cancel();
+        return { ok: true };
+      case 'logout':
+        this.login.logout();
+        return this.state();
+      default:
+        throw new Error(`未知方法：${method}`);
+    }
+  }
+
+  private state(): Record<string, unknown> {
     const root = resolveDraftsRoot(this.opts.dataDir, this.opts.cfg.draftsRoot);
     const identity = this.authorIdentity();
     return {
@@ -662,22 +736,36 @@ export class HumanlikeWorkshopWorld implements World {
       ...(root.ok ? {} : { draftsRootError: { code: root.code, reason: root.reason } }),
       author: identity.author,
       authorSource: identity.source,
+      authorSourceLabel: AUTHOR_SOURCE_LABELS[identity.source],
       implementations: [...WORKSHOP_IMPLEMENTATIONS.keys()],
+      login: this.login.snapshot(),
     };
   }
 
-  /* ── 生命周期：本票不连平台、不推事件、不调模型 ────────────────── */
+  /* ── 生命周期：本票不连平台、不推事件、不调模型；stop 只中止登录请求 ── */
 
   async start(_host: WorldHost): Promise<void> {}
 
-  async stop(): Promise<void> {}
+  async stop(): Promise<void> {
+    this.login.stop();
+  }
 }
 
 export const HUMANLIKE_WORKSHOP: WorldDefinition<HumanlikeWorkshopSection> = {
   id: 'humanlike-workshop',
   label: '人味工坊',
-  defaults: () => ({ ...HUMANLIKE_WORKSHOP_DEFAULTS }),
-  create: (ctx) => new HumanlikeWorkshopWorld({ cfg: ctx.cfg, dataDir: ctx.dataDir }),
+  // 嵌套的 login 段每次也给新对象：部署侧合并会就地改它，不能共享默认值。
+  defaults: () => ({
+    ...HUMANLIKE_WORKSHOP_DEFAULTS,
+    login: { ...HUMANLIKE_WORKSHOP_LOGIN_DEFAULTS },
+  }),
+  create: (ctx) =>
+    new HumanlikeWorkshopWorld({
+      cfg: ctx.cfg,
+      dataDir: ctx.dataDir,
+      // 只传读取入口：FFA secret 在兑换那一步才按名字读。
+      login: { secret: (name) => ctx.secret(name) },
+    }),
   // 实例的 tools() 与这里一一对应；本票不推出事件。
   describe: {
     tools: [

@@ -1,0 +1,207 @@
+/**
+ * 浏览器面板的测试桩：不引入 DOM 依赖，只用普通对象实现 webui/client.js 用到的那几个
+ * WebUi 原语（sheet / rowbar / msgline / h / button / checkbox / input / field /
+ * copyButton / pill / placeholder / disable）与 ctx.interval / ctx.invoke。
+ *
+ * 测试通过 checkboxes、intervals 与 invocations 观察面板做了什么；节点树可用 text
+ * 或 find / findAll 断言。
+ */
+
+let counter = 0;
+
+export class FakeElement {
+  readonly tag: string;
+  readonly children: FakeElement[] = [];
+  readonly key = ++counter;
+  className = '';
+  textContent = '';
+  disabled = false;
+  label = '';
+  onClick: (() => unknown) | undefined;
+  onInput: ((value: string) => void) | undefined;
+
+  constructor(tag: string) {
+    this.tag = tag;
+  }
+
+  get classList(): { add(name: string): void; remove(name: string): void } {
+    const classes = (): string[] => this.className.split(/\s+/).filter(Boolean);
+    return {
+      add: (name: string) => {
+        if (!classes().includes(name)) this.className = [...classes(), name].join(' ');
+      },
+      remove: (name: string) => {
+        this.className = classes()
+          .filter((item) => item !== name)
+          .join(' ');
+      },
+    };
+  }
+
+  append(...items: unknown[]): void {
+    for (const item of items) {
+      if (item === null || item === undefined) continue;
+      if (item instanceof FakeElement) this.children.push(item);
+      else {
+        const text = new FakeElement('#text');
+        text.textContent = String(item);
+        this.children.push(text);
+      }
+    }
+  }
+
+  replaceChildren(...items: unknown[]): void {
+    this.children.length = 0;
+    this.append(...items);
+  }
+
+  /** 自身与后代的可见文本。 */
+  get text(): string {
+    return this.textContent + this.children.map((child) => child.text).join('');
+  }
+
+  find(predicate: (element: FakeElement) => boolean): FakeElement | undefined {
+    if (predicate(this)) return this;
+    for (const child of this.children) {
+      const found = child.find(predicate);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+
+  findAll(predicate: (element: FakeElement) => boolean, out: FakeElement[] = []): FakeElement[] {
+    if (predicate(this)) out.push(this);
+    for (const child of this.children) child.findAll(predicate, out);
+    return out;
+  }
+}
+
+export interface FakeCheckbox {
+  readonly el: FakeElement;
+  readonly input: FakeElement;
+  readonly checked: boolean;
+  setChecked(checked: boolean): void;
+}
+
+export interface FakeInterval {
+  readonly fn: () => void;
+  readonly ms: number;
+  disposed: boolean;
+}
+
+export interface FakeInvocation {
+  readonly method: string;
+  readonly args: unknown[] | undefined;
+}
+
+export interface PanelContextOptions {
+  readonly invoke?: (method: string, args: unknown[] | undefined) => unknown;
+}
+
+export function makePanelContext(options: PanelContextOptions = {}) {
+  const root = new FakeElement('root');
+  const checkboxes: FakeCheckbox[] = [];
+  const intervals: FakeInterval[] = [];
+  const invocations: FakeInvocation[] = [];
+
+  const h = (tag: string, cls?: string | null, text?: string | null): FakeElement => {
+    const element = new FakeElement(tag);
+    if (cls !== null && cls !== undefined) element.className = cls;
+    if (text !== null && text !== undefined) element.textContent = text;
+    return element;
+  };
+
+  const button = (label: string, opts: { onClick?: () => unknown } = {}): FakeElement => {
+    const element = h('button');
+    element.label = label;
+    element.onClick = opts.onClick;
+    return element;
+  };
+
+  const ui = {
+    h,
+    sheet: (opts: { title: string; desc?: string }) => {
+      const el = h('div', 'sheet');
+      const title = h('h3', null, opts.title);
+      const body = h('div', 'sheet-body');
+      el.append(title, body);
+      return { el, body, note: h('div'), desc: opts.desc === undefined ? null : h('div', null, opts.desc) };
+    },
+    rowbar: () => h('div', 'rowbar'),
+    msgline: () => h('div', 'msgline'),
+    button,
+    copyButton: (text: string | (() => string)) => {
+      const element = h('button', null, '复制');
+      element.onClick = () => (typeof text === 'function' ? text() : text);
+      return element;
+    },
+    pill: (text: string, tone?: string) => h('span', `pill ${tone ?? ''}`.trim(), text),
+    placeholder: (text: string) => h('div', 'placeholder', text),
+    input: (opts: { onInput?: (value: string) => void } = {}) => {
+      const element = h('input');
+      element.onInput = opts.onInput;
+      return element;
+    },
+    field: (label: string, control: FakeElement) => {
+      const element = h('label');
+      element.append(h('span', null, label), control);
+      return element;
+    },
+    checkbox: (label: string): FakeCheckbox => {
+      let checked = false;
+      const el = h('label', 'check');
+      const input = h('input');
+      el.append(input, h('span', null, label));
+      const handle: FakeCheckbox = {
+        el,
+        input,
+        get checked() {
+          return checked;
+        },
+        setChecked(value: boolean) {
+          checked = value;
+        },
+      };
+      checkboxes.push(handle);
+      return handle;
+    },
+    disable: (...elements: Array<{ disabled: boolean } | null | undefined>) => {
+      const previous = elements.map((element) => element?.disabled);
+      for (const element of elements) if (element !== null && element !== undefined) element.disabled = true;
+      return {
+        dispose: () => {
+          elements.forEach((element, index) => {
+            if (element !== null && element !== undefined) element.disabled = previous[index] ?? false;
+          });
+        },
+      };
+    },
+  };
+
+  const ctx = {
+    root,
+    ui,
+    invoke: (method: string, args?: unknown[]) => {
+      invocations.push({ method, args });
+      return Promise.resolve(options.invoke?.(method, args));
+    },
+    interval: (fn: () => void, ms: number): { dispose(): void } => {
+      const record: FakeInterval = { fn, ms, disposed: false };
+      intervals.push(record);
+      return {
+        dispose: () => {
+          record.disposed = true;
+        },
+      };
+    },
+  };
+
+  return { ...ctx, checkboxes, intervals, invocations };
+}
+
+/** 让挂载时 `void load()` 这类没有返回的异步链跑完。 */
+export async function flush(rounds = 4): Promise<void> {
+  for (let index = 0; index < rounds; index += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}

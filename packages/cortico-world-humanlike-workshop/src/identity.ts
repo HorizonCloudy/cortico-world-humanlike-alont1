@@ -3,12 +3,13 @@
  *
  * 顺序（先得先用）：
  * 1. 面板里手填的 worlds.humanlike-workshop.author（由 effectiveAuthor 处理）；
- * 2. 本机 gh 已登录的账号（~/.config/gh/hosts.yml，Windows 也在 %APPDATA%\GitHub CLI）；
- * 3. git 的 user.name；
- * 4. git 的 user.email 的本地部分；
- * 5. FFA 本地凭据文件里的账号名（没有就留空）。
+ * 2. 本次运行里登录成功的账户名（GitHub device flow / FFA OIDC，只作可改默认值）；
+ * 3. 本机 gh 已登录的账号（~/.config/gh/hosts.yml，Windows 也在 %APPDATA%\GitHub CLI）；
+ * 4. git 的 user.name；
+ * 5. git 的 user.email 的本地部分；
+ * 6. FFA 本地凭据文件里的账号名（ffaLocalAccount；这是本机文件，不是 Hub 登录）。
  *
- * v1 不做网络 OAuth：真正的 GitHub / FFA 登录需要网络、密钥与新契约，另开票。
+ * 登录只提供默认值：不覆盖手填配置，登出也不清手填值。本模块自身不联网。
  * 读不到就是空字符串，由导出前检查提示填写，绝不编造一个名字。
  */
 import { readFileSync, statSync } from 'node:fs';
@@ -18,12 +19,13 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 /** 本机推导出来的来源。 */
 export type DerivedSource = 'gh' | 'git' | 'ffa' | 'none';
 
-/** 最终来源：手填，或本机推导。 */
-export type AuthorSource = 'config' | DerivedSource;
+/** 最终来源：手填、本次运行登录的账户，或本机推导。 */
+export type AuthorSource = 'config' | 'login' | DerivedSource;
 
 /** 回执与面板显示给用户的中文名。 */
 export const AUTHOR_SOURCE_LABELS: Record<AuthorSource, string> = {
   config: '手填',
+  login: '已登录账户',
   gh: 'GitHub CLI 账号',
   git: 'git 配置',
   ffa: 'FFA 本地凭据',
@@ -41,6 +43,8 @@ export interface IdentityOptions {
   readonly homeDir?: string;
   readonly cwd?: string;
   readonly env?: Record<string, string | undefined>;
+  /** 本次运行里登录成功的账户名：author 的第二顺位默认值，不覆盖手填配置。 */
+  readonly loginAccount?: string;
 }
 
 function readIfFile(path: string): string | undefined {
@@ -267,7 +271,7 @@ function gitIdentity(
 }
 
 /** FFA 没有统一的标准凭据路径：只探测约定位置，有就只读账号名，没有就留空。 */
-function ffaAccount(home: string): string {
+function ffaLocalAccount(home: string): string {
   const paths = [join(home, '.config', 'ffa', 'credentials.json'), join(home, '.ffa', 'credentials.json')];
   for (const path of paths) {
     const text = readIfFile(path);
@@ -302,15 +306,20 @@ export function deriveLocalIdentity(options: IdentityOptions = {}): AuthorIdenti
   const emailLocal = git.email?.split('@')[0]?.trim() ?? '';
   if (emailLocal !== '') return { author: emailLocal, source: 'git' };
 
-  const ffa = ffaAccount(home);
+  const ffa = ffaLocalAccount(home);
   if (ffa !== '') return { author: ffa, source: 'ffa' };
 
   return { author: '', source: 'none' };
 }
 
-/** 手填值优先；为空才去本机推导。 */
+/**
+ * 手填值优先；为空才用登录账户；再为空才去本机推导。
+ * 登出只清登录状态，手填值一直原样保留。
+ */
 export function effectiveAuthor(configured: string, options: IdentityOptions = {}): AuthorIdentity {
   const trimmed = configured.trim();
   if (trimmed !== '') return { author: trimmed, source: 'config' };
+  const loggedIn = options.loginAccount?.trim() ?? '';
+  if (loggedIn !== '') return { author: loggedIn, source: 'login' };
   return deriveLocalIdentity(options);
 }

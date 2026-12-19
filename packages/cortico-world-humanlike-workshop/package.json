@@ -23,10 +23,12 @@
     "api": 6,
     "displayName": "人味工坊",
     "describe": "describe.json",
+    "webUiClient": "webui/client.js",
     "tags": []
   },
   "files": [
     "src",
+    "webui",
     "describe.json",
     "README.md",
     "CHANGELOG.md",

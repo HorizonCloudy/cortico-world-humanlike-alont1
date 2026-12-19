@@ -426,17 +426,23 @@ test('validate 参数：files 与 draft 只能给一个', async (t) => {
   assert.match(textOf(neither), /必须给 files 或 draft/);
 });
 
-test('webUi：配置组用 worlds.humanlike-workshop.* 路径，状态面板可读', async (t) => {
+test('webUi：配置组用 worlds.humanlike-workshop.* 路径，状态与账户面板可读', async (t) => {
   const h = await harness(t);
   const decl = h.world.webUi();
   assert.equal(decl.config?.[0]?.id, 'world:humanlike-workshop');
   assert.deepEqual(Object.keys(decl.config?.[0]?.schema.properties ?? {}), [
     'worlds.humanlike-workshop.draftsRoot',
     'worlds.humanlike-workshop.author',
+    'worlds.humanlike-workshop.login.enabled',
+    'worlds.humanlike-workshop.login.provider',
+    'worlds.humanlike-workshop.login.clientId',
+    'worlds.humanlike-workshop.login.redirectUri',
+    'worlds.humanlike-workshop.login.githubClientId',
   ]);
-  const panel = decl.panels?.[0];
+  const panel = decl.panels?.find((item) => item.id === 'status');
   assert.match(panel?.description ?? '', /author/);
   assert.match(panel?.description ?? '', /authorSource/);
+  assert.ok(decl.panels?.some((item) => item.id === 'account'), '账户面板应声明');
   const identityLamp = decl.lamps?.find((lamp) => lamp.label === '身份');
   assert.match(identityLamp?.hint ?? '', /手填/);
   const state = (await decl.invoke?.('status', 'state', [])) as {
@@ -444,9 +450,19 @@ test('webUi：配置组用 worlds.humanlike-workshop.* 路径，状态面板可�
     draftsRoot: string;
     author: string;
     authorSource: string;
+    authorSourceLabel: string;
+    login: { supported: boolean; enabled: boolean };
   };
   assert.equal(state.world, 'humanlike-workshop');
   assert.equal(state.draftsRoot, h.draftsRoot);
   assert.equal(state.author, 'workshop-tester');
   assert.equal(state.authorSource, 'config');
+  assert.equal(state.authorSourceLabel, '手填');
+  assert.equal(state.login.enabled, false);
+  assert.equal(state.login.supported, false);
+
+  const accountState = (await decl.invoke?.('account', 'state', [])) as {
+    login: { supported: boolean };
+  };
+  assert.equal(accountState.login.supported, false);
 });
