@@ -419,14 +419,9 @@ function mount(ctx) {
       );
       // 非 custom 预设下，矩阵之外的模块不会被显式开启加回来：只显示状态，不给无效的「启用」按钮。
       // 矩阵之内的模块即使被显式关闭，也仍可重新启用。
-      // 模块 id 由壳的 modules RPC 给出（moduleId），这里不再自己 split('.')。
-      const moduleId = item.moduleId;
-      const cappedByPreset =
-        panelState !== null &&
-        typeof panelState === 'object' &&
-        Array.isArray(panelState.matrix) &&
-        moduleId !== undefined &&
-        !panelState.matrix.includes(moduleId);
+      // 零工具的豁免模块（group）不占预设名额：壳在 cappedByPreset 里已排除它们，这里始终给开关。
+      // 判定在壳（panel 的 modules[].cappedByPreset），浏览器端不再自己比对 matrix。
+      const cappedByPreset = item.cappedByPreset === true;
       if (cappedByPreset) {
         row.append(ui.pill('预设未选', 'off'));
         modulesList.append(row);

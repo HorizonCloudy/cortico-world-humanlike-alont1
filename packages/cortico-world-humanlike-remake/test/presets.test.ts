@@ -17,6 +17,7 @@ import {
   PRESET_MODULES,
   PRESET_NAMES,
   PRESET_POLICIES,
+  exemptModuleIdsOf,
   normalizePreset,
   normalizeRpBoost,
   panelSettingsOf,
@@ -44,7 +45,7 @@ import {
 } from './helpers/default-pack.ts';
 import { ManualClock } from './helpers/clock.ts';
 import { tempDir } from './helpers/pack.ts';
-import { isFailed, textOf } from './helpers/world.ts';
+import { PACKAGE_DIR, isFailed, textOf } from './helpers/world.ts';
 
 /** 全部只读工具：授予 A 级后各模块都能挂载。 */
 const ALL_READ_TOOLS = [
@@ -97,6 +98,29 @@ test('八预设的选中集合逐项断言', () => {
       `${preset} 的矩阵与解析一致`,
     );
   }
+});
+
+test('零工具豁免模块不占预设名额：除 roleplay 外按独立开关，显式关闭优先', () => {
+  for (const preset of PRESET_NAMES) {
+    // roleplay 是角色扮演场合：上游明确关闭群聊提示，矩阵不含它即关闭。
+    const byDefault = preset !== 'roleplay';
+    assert.equal(
+      selectModules(preset, () => undefined, () => true, ['group'] as const, () => true)['group'],
+      byDefault,
+      `${preset}：默认${byDefault ? '开' : '关'}`,
+    );
+    assert.equal(
+      selectModules(preset, () => false, () => true, ['group'] as const, () => true)['group'],
+      false,
+      `${preset}：显式关闭优先`,
+    );
+  }
+  // roleplay 下显式打开也不能加回：豁免在 roleplay 不生效。
+  assert.equal(selectModules('roleplay', () => true, () => true, ['group'] as const, () => true)['group'], false);
+  // 面板用的同一判据：roleplay 没有豁免模块，其它预设按零工具集合。
+  const modules = [{ id: 'group', tools: [] }];
+  assert.deepEqual([...exemptModuleIdsOf('daily', modules)], ['group']);
+  assert.deepEqual([...exemptModuleIdsOf('roleplay', modules)], []);
 });
 
 test('light_chat 无子模块；daily 有 feeling 无 mind；autonomous 再加 mind 与 clock', () => {
@@ -202,19 +226,56 @@ test('首次明确启用且无旧配置：custom、rpBoost=use、compactTools=tr
       `${moduleId}.enabled 的默认值`,
     );
   }
+  // 零工具提示模块不在 MODULE_IDS 的类型表里，但同样有独立开关且默认开。
+  assert.equal(defaults.get('group.enabled'), true, '群聊提示默认开');
 
-  // 空设置文件：面板读到同一份默认，有效选择就是 custom 五项，成本预览有值。
+  // 空设置文件：面板读到同一份默认，有效选择是 custom 五项加零工具提示模块，成本预览有值。
   const h = await harness(t);
   const panelValues = (await invokePanel(h, 'panel')) as Record<string, any>;
   assert.equal(panelValues.preset, 'custom');
   assert.deepEqual(panelValues.settings, PANEL_SETTINGS_DEFAULTS);
-  assert.deepEqual([...panelValues.effective].sort(), [...CUSTOM_INITIAL_MODULES].sort());
-  assert.equal(panelValues.cost.moduleCount, CUSTOM_INITIAL_MODULES.length);
+  assert.deepEqual(
+    [...panelValues.effective].sort(),
+    [...CUSTOM_INITIAL_MODULES, 'group'].sort(),
+  );
+  assert.equal(panelValues.cost.moduleCount, CUSTOM_INITIAL_MODULES.length + 1);
   assert.ok(panelValues.cost.totalTokens > 0);
   assert.equal(panelValues.cost.estimate, true);
 });
 
 /* ── 预览与撤销 ──────────────────────────────────────────────── */
+
+test('面板把豁免模块单列：daily 下 group 仍给开关，矩阵外的 voice 标「预设未选」', async (t) => {
+  const h = await harness(t, { packPanel: { preset: 'daily' } });
+  const values = (await invokePanel(h, 'panel')) as Record<string, any>;
+  assert.ok(values.exempt.includes('group'), '豁免模块单列');
+  assert.ok(!values.matrix.includes('group'), '豁免模块不在矩阵里');
+  const byKey = new Map<string, any>(values.modules.map((item: any) => [item.key, item]));
+  assert.equal(byKey.get('group.enabled').enabled, true, 'daily 下 group 仍按独立开关（默认开）');
+  assert.equal(byKey.get('group.enabled').cappedByPreset, false, 'UI 必须给豁免模块渲染开关');
+  assert.equal(byKey.get('voice.enabled').cappedByPreset, true, '矩阵外的普通模块不能被加回');
+  assert.equal(byKey.get('life.enabled').cappedByPreset, false, '矩阵内的模块可重新启用');
+
+  // custom 没有矩阵：所有模块都不标 capped。
+  await invokePanel(h, 'resetPanelValue', ['preset']);
+  const custom = (await invokePanel(h, 'panel')) as Record<string, any>;
+  assert.equal(custom.exempt.includes('group'), true);
+  assert.equal(custom.modules.every((item: any) => item.cappedByPreset === false), true);
+
+  // 浏览器端只渲染壳的判定：不再自己拿 matrix 比对（否则豁免模块又会被藏掉）。
+  const client = readFileSync(join(PACKAGE_DIR, 'webui', 'client.js'), 'utf8');
+  assert.match(client, /item\.cappedByPreset === true/);
+  assert.doesNotMatch(client, /panelState\.matrix\.includes/);
+
+  // roleplay 明确关闭群聊提示：没有豁免，group 按矩阵外处理（UI 显示「预设未选」）。
+  const roleplay = await harness(t, { packPanel: { preset: 'roleplay' } });
+  const rpPanel = (await invokePanel(roleplay, 'panel')) as Record<string, any>;
+  assert.deepEqual(rpPanel.exempt, []);
+  assert.equal(
+    rpPanel.modules.find((item: any) => item.key === 'group.enabled').cappedByPreset,
+    true,
+  );
+});
 
 test('切换前预览工具、留存、网络与后台行为；确认后保存；可撤销', async (t) => {
   const h = await harness(t, { readTools: ALL_READ_TOOLS });

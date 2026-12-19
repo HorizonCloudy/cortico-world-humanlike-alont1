@@ -103,6 +103,8 @@ export interface LegacyImporterOptions {
   readonly moduleIds?: () => readonly string[];
   /** 生产依赖：当前包的面板默认值，用来算有效选择；缺省为空。 */
   readonly moduleDefaults?: () => ReadonlyMap<string, unknown>;
+  /** 生产依赖：不占预设名额的零工具模块（与壳的有效选择同一判据）；缺省没有例外。 */
+  readonly exemptModuleIds?: () => readonly string[];
 }
 
 interface PreviewToken {
@@ -190,6 +192,7 @@ export class LegacyImporter {
       ledger: this.opts.ledger,
       moduleIds: this.opts.moduleIds?.() ?? MODULE_IDS,
       moduleDefaults: this.opts.moduleDefaults?.() ?? new Map<string, unknown>(),
+      exemptModuleIds: this.opts.exemptModuleIds?.() ?? [],
       readImported: (name) => {
         const target = join(this.importedRoot, name);
         this.assertSafeTarget(target, '导入目录里的旧档副本');

@@ -3,6 +3,7 @@
  * 不写设置，也不改任何开关；令牌由壳在 RPC 层补上。
  */
 import {
+  presetExemptOf,
   presetPolicy,
   selectModules,
   toolBlockedByPreset,
@@ -58,8 +59,10 @@ export function previewPreset(
   defaultOf: (moduleId: string) => unknown = () => undefined,
 ): PresetPreview {
   const moduleIds = pack.modules.map((module) => module.id);
-  const before = selectModules(from, explicitOf, defaultOf, moduleIds);
-  const after = selectModules(to, explicitOf, defaultOf, moduleIds);
+  // 零工具的豁免模块不占预设名额：与壳、旧档导入预览共用同一判据，三处才不会说反。
+  const exemptOf = presetExemptOf(pack.modules);
+  const before = selectModules(from, explicitOf, defaultOf, moduleIds, exemptOf);
+  const after = selectModules(to, explicitOf, defaultOf, moduleIds, exemptOf);
   const enabled: string[] = [];
   const disabled: string[] = [];
   for (const moduleId of moduleIds) {

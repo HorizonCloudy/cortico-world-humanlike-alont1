@@ -440,6 +440,16 @@ export interface TurnContext {
    */
   readonly lastIncomingAt?: Date;
   /**
+   * 最后一封来信的发送者键：混合批次里判「当前是群聊还是私聊」只看它，
+   * 不用整批累积的 senderKeys（那会把上一封的群带进下一封私聊）。
+   */
+  readonly latestSenderKey: string;
+  /** 最后一封来信是否明确点到本人（信封 atMe / mentioned）。判定在 group 的附注里。 */
+  readonly latestAtMe: boolean;
+  readonly latestMentioned: boolean;
+  /** 最后一封来信是否有直接请求标记（与 direct_request 同一套 asksDirectly 判定）。 */
+  readonly latestDirectRequest: boolean;
+  /**
    * 本批来信携带的图片附件引用（只有句柄与描述，不含字节）。
    * 自动选图只看这里：历史附件不属于这一轮，读取它会把上一张图并进新记录。
    */
@@ -465,6 +475,8 @@ export function turnContextsOf(
   const contexts = new Map<string, TurnContext>();
   for (const [sessionKey, group] of groups) {
     const senderKeys = new Set<string>(previous?.get(sessionKey)?.senderKeys ?? []);
+    /** 这一批的最后一封：场合与「点到你」只按它判，不被前面的来信带偏。 */
+    const latest = group[group.length - 1]!;
     // 发言人只取本批：上一批的人不是当前发言人。
     const speakerIds = new Set<string>();
     const imageBlobs: IncomingImageBlob[] = [];
@@ -498,6 +510,11 @@ export function turnContextsOf(
       speakerIds,
       imageBlobs,
       ...(lastIncomingMs === undefined ? {} : { lastIncomingAt: new Date(lastIncomingMs) }),
+      // 混合批次按最后一封判当前场合与「点到你」：前面几封的键不再代表这一封。
+      latestSenderKey: latest.senderKey?.trim() ?? '',
+      latestAtMe: latest.meta?.['atMe'] === true,
+      latestMentioned: latest.meta?.['mentioned'] === true,
+      latestDirectRequest: asksDirectly(ownBodyOf(latest).text, latest.meta),
     });
   }
   return contexts;

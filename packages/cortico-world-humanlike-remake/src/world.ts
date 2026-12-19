@@ -68,9 +68,12 @@ import {
   isPresetName,
   moduleEnabledKey,
   moduleIdOf,
+  exemptModuleIdsOf,
+  presetExemptOf,
   presetPolicy,
   selectModules,
   toolBlockedByPreset,
+  zeroToolModuleIdsOf,
   type ModuleSelection,
   type PresetName,
 } from './presets.ts';
@@ -521,6 +524,9 @@ export class HumanlikeRemakeWorld implements World {
         this.packState.ok
           ? panelDefaults(this.packState.pack.files, this.packState.pack.playbook.panel)
           : new Map(),
+      // 零工具的豁免模块不占预设名额：旧档导入预览与壳的有效选择同一判据。
+      exemptModuleIds: () =>
+        this.packState.ok ? [...zeroToolModuleIdsOf(this.packState.pack.modules)] : [],
     });
     this.receipts = new ReceiptStore(join(dir, 'receipts.json'), {
       now: () => this.clock.wallNow(),
@@ -1235,6 +1241,11 @@ export class HumanlikeRemakeWorld implements World {
           speakerIds: current.speakerIds,
           triggers: current.triggers,
           latestText,
+          // 场合与「点到你」按最后一封来信：混合批次里整批 senderKeys 会把上一封的群带进来。
+          latestSenderKey: current.latestSenderKey,
+          atMe: current.latestAtMe,
+          mentioned: current.latestMentioned,
+          directRequest: current.latestDirectRequest,
           // 渲染路径只读：守卫直接拒绝任何写入，不碰写权也不产生副作用。
           state: new ModuleStateStore(
             this.stateRoot(),
@@ -2206,6 +2217,8 @@ export class HumanlikeRemakeWorld implements World {
   /**
    * 有效选择：预设矩阵 ∩ 未被显式关闭；custom 时按独立开关与默认值。
    * 模块表取自当前包，不套用默认包的 MODULE_IDS。
+   * 零工具的豁免模块不占预设名额（按独立开关判定，roleplay 除外），
+   * 判据只在 presets.ts 的 presetExemptOf 一处；否则群聊提示会被预设静默裁掉。
    */
   private selectionOf(
     pack: LoadedPack,
@@ -2217,6 +2230,7 @@ export class HumanlikeRemakeWorld implements World {
       this.moduleExplicitOf(pack),
       this.moduleDefaultOf(defaults),
       pack.modules.map((module) => module.id),
+      presetExemptOf(pack.modules),
     );
   }
 
@@ -2355,6 +2369,12 @@ export class HumanlikeRemakeWorld implements World {
       ...new Set(pack.modules.flatMap((module) => (module.enabledBy === undefined ? [] : [module.enabledBy]))),
     ];
     const presetEditable = this.presetSupported(pack);
+    // 零工具豁免模块不占预设名额：面板与 UI 都不该把它当成「矩阵之外，不能开启」。
+    // roleplay 明确收掉豁免，所以按预设取，不直接看零工具集合。
+    const exempt = exemptModuleIdsOf(settings.preset, pack.modules);
+    // 面板键的模块 id 是 string，矩阵是默认包的 ModuleId 联合：这里按字符串集合用。
+    const matrix: readonly string[] | null =
+      settings.preset === 'custom' ? null : PRESET_MODULES[settings.preset];
     return {
       pack: { id: pack.playbook.id, version: pack.playbook.version },
       preset: settings.preset,
@@ -2363,6 +2383,8 @@ export class HumanlikeRemakeWorld implements World {
       presetEditable,
       // 当前预设的矩阵（custom 或非默认包为 null）：面板据此区分「预设未选」与「被显式关闭」。
       matrix: presetEditable ? PRESET_MODULES[settings.preset] : null,
+      // 不占预设名额的模块单列：UI 对它们始终渲染开关，不套用矩阵。
+      exempt: presetEditable ? [...exempt] : [],
       settings,
       rpBoostEffect: rpBoostEffect(settings.rpBoost, settings.preset, settings.customPrompt),
       ledgerError: this.ledger.error() ?? null,
@@ -2374,6 +2396,14 @@ export class HumanlikeRemakeWorld implements World {
           moduleId,
           enabled: this.moduleEnabled(pack, key, defaults, settings.preset),
           explicit: this.ledger.moduleSetting(pack.playbook.id, key) ?? null,
+          // 非 custom 预设下矩阵之外的模块不能被显式开启加回来；豁免模块不算被裁。
+          // 判定放在壳里（UI 只渲染），custom、非默认包与豁免模块一律 false。
+          cappedByPreset:
+            presetEditable &&
+            settings.preset !== 'custom' &&
+            moduleId !== undefined &&
+            !exempt.has(moduleId) &&
+            !(matrix?.includes(moduleId) ?? false),
           // 模块目录显示它读哪些面板键、依赖哪些模块；没有就是空数组。
           reads: module?.reads ?? [],
           requires: module?.requires ?? [],

@@ -48,10 +48,18 @@ async function run(
   args: Record<string, unknown>,
   ctx: ImplementationContext,
 ): Promise<string> {
+  return (await runOutcome(id, args, ctx)).text;
+}
+
+/** 保留 failed 标记的调用：写盘失败等「确定失败」用例要看它。 */
+async function runOutcome(
+  id: string,
+  args: Record<string, unknown>,
+  ctx: ImplementationContext,
+): Promise<{ text: string; failed?: boolean }> {
   const implementation = IMPLEMENTATIONS.get(id);
   assert.ok(implementation, `实现已登记：${id}`);
-  const outcome = await implementation.run(args, ctx);
-  return outcome.text;
+  return implementation.run(args, ctx);
 }
 
 const at = (minute: number): string => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
@@ -280,6 +288,78 @@ test('learn：旧档（无 canonical/source）可读；超上限的旧档全部�
   const refused = await run('builtin.learn_note', { kind: 'term', key: '再加', meaning: 'x' }, ctx);
   assert.match(refused, /121\/120/);
   assert.equal((files.get('learn') as { notes: unknown[] }).notes.length, MAX_NOTES + 1);
+});
+
+test('learn：写盘失败时旧笔记原样保留，内容不变，也不回成功', async () => {
+  const files = new Map<string, unknown>();
+  let broken = false;
+  const ctx: ImplementationContext = {
+    ...fixture().ctx,
+    state: {
+      read: (name) => files.get(name),
+      write: (name, value) => {
+        if (broken) throw new Error('disk full');
+        files.set(name, structuredClone(value));
+      },
+    },
+  };
+  await run('builtin.learn_note', { kind: 'term', key: '破防', meaning: '旧释义' }, ctx);
+  const before = structuredClone(files.get('learn'));
+
+  broken = true;
+  const failed = await runOutcome(
+    'builtin.learn_note',
+    { kind: 'term', key: '破防', meaning: '新释义' },
+    ctx,
+  );
+  assert.equal(failed.failed, true, '写失败是确定失败，不是成功');
+  assert.match(failed.text, /保存失败/);
+  assert.match(failed.text, /没有改动/);
+  assert.deepEqual(files.get('learn'), before, '旧档一字未改');
+  const list = await run('builtin.learn_recall', {}, ctx);
+  assert.match(list, /旧释义/);
+  assert.doesNotMatch(list, /新释义/);
+
+  // 删除失败同样不落半笔：笔记还在。
+  const deleted = await runOutcome('builtin.learn_forget', { key: '破防' }, ctx);
+  assert.equal(deleted.failed, true);
+  assert.match(deleted.text, /删除失败/);
+  assert.deepEqual(files.get('learn'), before);
+  assert.match(await run('builtin.learn_recall', {}, ctx), /旧释义/);
+
+  // 恢复写盘后可以重试，旧笔记被正常更新。
+  broken = false;
+  const retried = await run('builtin.learn_note', { kind: 'term', key: '破防', meaning: '新释义' }, ctx);
+  assert.match(retried, /更新了/);
+  const after = await run('builtin.learn_recall', {}, ctx);
+  assert.match(after, /新释义/);
+  assert.doesNotMatch(after, /旧释义/, '同 kind 同 key 覆盖，不攒重复');
+});
+
+test('learn：保存写回整份档，不丢顶层字段；失败回执带上底层原因', async () => {
+  const files = new Map<string, unknown>();
+  let broken = false;
+  const ctx: ImplementationContext = {
+    ...fixture().ctx,
+    state: {
+      read: (name) => files.get(name),
+      write: (name, value) => {
+        if (broken) throw new Error('disk full');
+        files.set(name, structuredClone(value));
+      },
+    },
+  };
+  // 以后加的顶层字段：一次保存不能把它静默洗掉。
+  files.set('learn', { version: 1, notes: [], futureField: { keep: true } });
+  await run('builtin.learn_note', { kind: 'term', key: '新词', meaning: '释义' }, ctx);
+  const saved = files.get('learn') as Record<string, unknown>;
+  assert.deepEqual(saved['futureField'], { keep: true });
+
+  broken = true;
+  const failed = await runOutcome('builtin.learn_note', { kind: 'term', key: '新词', meaning: '改过' }, ctx);
+  assert.equal(failed.failed, true);
+  assert.match(failed.text, /disk full/, '不吞掉底层错误');
+  assert.match(failed.text, /没有改动/);
 });
 
 test('affinity.personProfile：按 personId 归一化（private: 前缀也能查到），空记录 null，tags 截 6', () => {

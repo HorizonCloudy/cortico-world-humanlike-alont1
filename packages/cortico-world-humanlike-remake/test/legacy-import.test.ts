@@ -94,6 +94,8 @@ interface FixtureOptions {
   readonly packId?: string;
   readonly moduleIds?: readonly string[];
   readonly moduleDefaults?: ReadonlyMap<string, unknown>;
+  /** 不占预设名额的零工具模块（与壳的有效选择同一判据）。 */
+  readonly exemptModuleIds?: readonly string[];
 }
 
 interface Fixture {
@@ -154,6 +156,7 @@ function fixture(t: TestContext, options: FixtureOptions = {}): Fixture {
     clock,
     moduleIds: () => options.moduleIds ?? ['affinity', 'life', 'together', 'mind', 'pulse', 'learn', 'clock', 'real', 'voice', 'feeling'],
     moduleDefaults: () => options.moduleDefaults ?? new Map<string, unknown>(),
+    exemptModuleIds: () => options.exemptModuleIds ?? [],
   });
   return { botDir, dataDir, legacyDir, settingsPath, ledger, importer, clock };
 }
@@ -377,6 +380,21 @@ test('P0-7 非默认包：预览不套默认包预设矩阵，按 custom 实算'
   assert.ok(presetPreview.modules.matrix?.includes('affinity'));
   assert.ok(!presetPreview.modules.matrix?.includes('mind'));
   assert.equal(presetPreview.modules.effectiveAfter['mind'], false, 'daily 矩阵外，默认值不能加回');
+});
+
+test('旧档预览与壳同一豁免判据：零工具的 group 在 daily 下仍算有效', (t) => {
+  const defaults = new Map<string, unknown>([['group.enabled', true]]);
+  const f = fixture(t, {
+    config: { preset: 'daily' },
+    files: { 'affinity.json': { people: {} } },
+    moduleIds: ['affinity', 'group'],
+    moduleDefaults: defaults,
+    exemptModuleIds: ['group'],
+  });
+  const preview = previewOf(f.importer);
+  assert.ok(!preview.modules.matrix?.includes('group'), '豁免模块不在矩阵里');
+  assert.equal(preview.modules.effectiveAfter['group'], true, '按独立开关，不被矩阵裁掉');
+  assert.equal(preview.modules.effectiveBefore['group'], true);
 });
 
 /* ── 取消 / 未确认 ──────────────────────────────────────────────── */

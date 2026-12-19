@@ -1,0 +1,22 @@
+# 纯提示词模块：零工具（tools: []），只走当轮事件附注（turn_event）。
+# 只在群聊挂载（when: scene_group），私聊不触发。
+# 附注提供者是 builtin.group_hint：按当轮来信给一句「接话/旁听」建议。
+# 不单独唤醒（附注只随来信 piggyback），不拦发送（没有工具、没有写入口）。
+# 零工具豁免模块不占预设名额：除 roleplay 外各预设下按 group.enabled 独立开关（默认开）；
+# roleplay 是角色扮演场合，上游 0.9.13 明确关闭群聊提示。
+#
+# 固定内容为什么走 turn_event 而不是 static_prefix（对 ADR 0004 的有意偏差）：
+# 模块只在群聊挂载，而静态前缀在开包时按「没有当轮上下文」渲染，那时 scene_group
+# 无法评估，固定说明没有机会只在群里出现；并且没有明确建议时整段要收掉
+# （suppressStatic），static_prefix 一旦进前缀就无法按轮撤回。
+# 因此 prompt.md 的固定说明也随附注投递；代价是群聊每轮多一小段常驻文本，
+# 换来只在群聊出现、只在相关时出现，且前缀里不留无法撤回的内容。
+# 动态的一句建议同样随附注投递，不单独唤醒模型。
+id: group
+when: [scene_group]
+unless: []
+inject: [turn_event]
+priority: 45
+prompt: modules/group/prompt.md
+enabledBy: group.enabled
+tools: []

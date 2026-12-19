@@ -98,10 +98,13 @@ export {
   PRESET_MODULES,
   PRESET_NAMES,
   PRESET_POLICIES,
+  exemptModuleIdsOf,
   normalizePreset,
+  presetExemptOf,
   presetPolicy,
   selectModules,
   toolBlockedByPreset,
+  zeroToolModuleIdsOf,
 } from './presets.ts';
 export type { ModuleId, ModuleSelection, PresetName, PresetPolicy } from './presets.ts';
 export {

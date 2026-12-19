@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 移植上游 0.9.13（#37，只重做语义，不 import 根 src）。
+- learn 写盘保护：`learn_note` / `learn_forget` 先成功写盘再回成功；写失败返回确定失败（`[storage] ... 没有改动`，附底层原因），旧笔记原样保留并可重试。保存写回整份档（`{...data, notes}`），不丢以后加的顶层字段。补写盘故障测试（更新与删除两条路径）。
+- 共同经历按会话分区：`threads.json` 的记录、待续话头与暂停话题都在 `byScope[JSON([会话 id, 发言人 id])]` 内；`together_note` 新增 `pause` / `resume`，回忆标出暂停的话题。一次调用只做一件事（pause/resume、resolve、revise、记经历参数互斥）；话题匹配精确优先、其次最长、短于两字不猜；暂停上限是硬上限，满了按 `at` 淘汰已恢复项或明确拒绝。together 的状态版本升到 3（只影响这个模块的档案）：版本 2 一次性导入，版本 1、未知版本与坏档明确不迁移且不覆盖原档。补跨会话/跨发言人隔离、暂停/恢复、上限与旧档测试。
+- 群聊接话提醒：默认包新增零工具模块 `group`（`group.enabled` 默认开，只在群聊挂载），当轮附注给一句「接话/旁听」建议；「点到你」优先用信封的 `atMe` / `mentioned`，当前场合按最后一封来信判定；私聊不触发、不单独唤醒、不拦发送、不写状态。补正例、反例、piggyback、混合批次与多人批次测试。
+- `selectModules` 新增可选的 `exemptOf`：零工具模块不占预设名额（roleplay 除外，与上游一致），其余预设仍按独立开关判定（显式关闭优先）；壳、预设预览与旧档导入预览同一判据。面板 payload 单列 `exempt` 并给出每项的 `cappedByPreset`，浏览器端不再自己比对矩阵。
 - 子模块注册表（架构深化 #1）：壳内新增 `src/modules/`（类型、注册表、按模块 id 的实现/附注/面板键/reads/requires 查询与加载期对账）。包侧 `ModuleManifest` 仍是数据；壳内 `ModuleRegistration` 静态登记实现绑定、附注提供者与面板键，`RegisteredModule` 是两者的运行期视图。`humanlike-memory/memory` 与 `humanlike-default/learn` 已迁入，其余模块保持旧路径。加载期对账覆盖缺实现、附注提供者不指向本模块实现、重复模块 id / 面板 id / 面板键 / 附注提供者；memory 的面板 id、开关键与附注绑定改由注册表查询，行为与迁移前一致。
 - FFA 安装配对与内容分发（#33）：World 内置配对客户端（begin/prove/poll/confirm/release/status）与 `ffa-pairing` 面板。Hub 基址可配且先规范化（主机小写、默认端口与末尾斜杠去掉）；`issuer` 永远严格等于 `https://ffahub.net`；`expiresIn` 按协议封顶五分钟；`deviceId = sha256(十六进制 adminKey)` 与参考实现一致，adminKey 不保留、不上送。
 - 安装凭据只在面板显式确认后经 `ctx.storeSecret` 写入宿主密钥（明文 `.env` 0600），值是恰好六字段的紧凑 JSON；主体先 trim 并拒绝空白；保存前复核当前 serviceId/audience；解除配对先中止在途请求、递增代次，再写墓碑值。浏览器端在解除或终态失败后清空本地短码/待保存授权，联网同意改为复选框并在每次动作后复位。

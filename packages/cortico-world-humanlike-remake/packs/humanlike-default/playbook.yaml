@@ -5,6 +5,7 @@ hostApi: 6
 author: HorizonCloudy
 credits: [HorizonCloudy, ALonT1]
 modules:
+  - modules/group/module.yaml
   - modules/together/module.yaml
   - modules/affinity/module.yaml
   - modules/mind/module.yaml

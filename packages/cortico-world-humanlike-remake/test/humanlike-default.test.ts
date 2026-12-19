@@ -1,5 +1,5 @@
 /**
- * 默认包 humanlike-default 的壳内测试：十个模块的挂载、正文通道、逐项停用与状态档案。
+ * 默认包 humanlike-default 的壳内测试：十一个模块的挂载、正文通道、逐项停用与状态档案。
  * 全部用合成数据与假宿主；不调模型、不出网、不读本机。
  *
  * 覆盖票 #12 的验收：
@@ -47,9 +47,11 @@ import { PACKAGE_DIR, callList, isFailed, textOf } from './helpers/world.ts';
 const MODULES = ['affinity', 'life', 'together', 'mind', 'pulse'] as const;
 /** #13 的五个模块：与 custom 初始五项并列在同一个包里。 */
 const LATER_MODULES = ['voice', 'feeling', 'clock', 'learn', 'real'] as const;
-const ALL_MODULES = [...MODULES, ...LATER_MODULES] as const;
+/** #37 的零工具提示模块：只走群聊当轮附注，没有工具可授权。 */
+const HINT_MODULES = ['group'] as const;
+const ALL_MODULES = [...MODULES, ...LATER_MODULES, ...HINT_MODULES] as const;
 
-test('默认包通过共享校验器：十个模块、面板与测试文件都合规', () => {
+test('默认包通过共享校验器：十一个模块、面板与测试文件都合规', () => {
   const files = readPackDirectory(DEFAULT_PACK_DIR);
   const result = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });
   assert.equal(
@@ -67,7 +69,9 @@ test('默认包通过共享校验器：十个模块、面板与测试文件都�
   for (const module of result.modules) {
     assert.equal(module.enabledBy, `${module.id}.enabled`, `${module.id} 的面板键`);
     assert.ok(module.inject.includes('turn_event'), `${module.id} 至少走当轮附注`);
-    assert.ok(module.tools.length > 0, `${module.id} 至少绑定一个预审实现`);
+    // group 是纯提示模块：零工具，只提供当轮附注。
+    if (module.id === 'group') assert.deepEqual(module.tools, []);
+    else assert.ok(module.tools.length > 0, `${module.id} 至少绑定一个预审实现`);
   }
 });
 
@@ -97,13 +101,15 @@ test('每模块正例与反例：命中注入、未命中不注入', async (t) =
   assertInjected(unknownNote, 'mind');
   assertInjected(unknownNote, 'pulse');
 
-  // 反例（together/mind/pulse）：群聊裁剪；affinity/life 照常。
-  const groupNote = await askGroup(h, '大家好');
+  // 反例（together/mind/pulse）：群聊裁剪；affinity/life 照常；group 只在群里出现。
+  const groupNote = await askGroup(h, '大家谁知道这个怎么弄？');
   assertNotInjected(groupNote, 'together');
   assertNotInjected(groupNote, 'mind');
   assertNotInjected(groupNote, 'pulse');
   assertInjected(groupNote, 'affinity');
   assertInjected(groupNote, 'life');
+  assertInjected(groupNote, 'group');
+  assertNotInjected(privateNote, 'group');
 
   // 反例（pulse）：工作/技术场景裁剪；其余照常。
   const workNote = await askPrivate(h, '这段源码报错，帮我看看堆栈');
@@ -257,7 +263,7 @@ test('五个实现的反例：坏参数在任何写入之前被拒绝', async ()
   const cases = [
     ['builtin.affinity_update', {}, /person 或 group/],
     ['builtin.life_update', {}, /至少给一个/],
-    ['builtin.together_note', {}, /text、resolve 或 revise/],
+    ['builtin.together_note', {}, /text、resolve、revise、pause 或 resume/],
     ['builtin.mind_register', { text: '' }, /text 不能为空/],
     ['builtin.pulse_update', {}, /至少给一个/],
   ] as const;
@@ -328,15 +334,15 @@ test('停用后工具不可调用：不返回数据，也不附模块正文', as
   assert.ok(!textOf(outcome).includes(MODULE_MARKERS['affinity']!), '停用后不返回模块正文');
 });
 
-test('面板模块开关：十个模块的键都在；custom 初始五项开，其余按 fields.yaml 默认关', async (t) => {
+test('面板模块开关：十一个模块的键都在；custom 初始五项与群聊提示默认开，其余按 fields.yaml 默认关', async (t) => {
   const h = await harness(t);
   const modules = (await invokePanel(h, 'modules')) as Array<{ key: string; enabled: boolean }>;
   assert.deepEqual(
     modules.map((item) => item.key).sort(),
     ALL_MODULES.map((module) => `${module}.enabled`).sort(),
   );
-  // 没写过设置时按包声明的默认值：custom 初始五项开，其余（含 real）关。
-  for (const module of MODULES) {
+  // 没写过设置时按包声明的默认值：custom 初始五项与群聊提示开，其余（含 real）关。
+  for (const module of [...MODULES, ...HINT_MODULES]) {
     assert.equal(modules.find((item) => item.key === `${module}.enabled`)?.enabled, true, module);
   }
   for (const module of ['voice', 'feeling', 'clock', 'learn', 'real'] as const) {

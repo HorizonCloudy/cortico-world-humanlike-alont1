@@ -26,8 +26,10 @@ import {
   HUMANIZER_CALIBRATE,
   humanizerModuleKey,
 } from './implementations/humanizer.ts';
+import { GROUP_HINT } from './implementations/group.ts';
 import { MODULE_IMPLEMENTATIONS, MODULE_REGISTRATIONS } from './modules/registrations.ts';
 import { createModuleRegistry } from './modules/registry.ts';
+import { moduleKeyOf } from './modules/types.ts';
 
 /**
  * 历史读取上界：不含。`cursor === beforeCursor` 的条目被排除。
@@ -258,6 +260,16 @@ export interface TurnNoteContext {
   readonly speakerIds: ReadonlySet<string>;
   /** 当轮能评估的触发事实（direct_request、scene_group、scene_work……）。 */
   readonly triggers: ReadonlySet<string>;
+  /**
+   * 最后一封来信的发送者键：判「当前是群聊还是私聊」只看它。
+   * 不拿整批累积的 senderKeys：混合批次里上一封的群不该带进下一封私聊。
+   */
+  readonly latestSenderKey: string;
+  /** 最后一封来信是否明确点到本人（信封 atMe / mentioned）。 */
+  readonly atMe: boolean;
+  readonly mentioned: boolean;
+  /** 本批是否有直接请求事实（direct_request：@ 或问句标记）。 */
+  readonly directRequest: boolean;
   /** 本批最后一封来信的本人正文：检索的查询。 */
   readonly latestText: string;
   /** 本模块的状态存储；渲染路径只读。 */
@@ -310,19 +322,6 @@ const LEGACY_TOOL_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Ma
   ['builtin.corpus_recall', CORPUS_TURN_NOTE],
 ]);
 
-/** 模块级提供者：没有工具绑定，按「包/模块」找到。 */
-const MODULE_NOTE_PROVIDERS: readonly RegisteredTurnNoteProvider[] = [HUMANIZER_CALIBRATE];
-
-/**
- * 模块级附注提供者：`<包 id>/<模块 id>` → 提供者 id。
- *
- * 键带包 id：别的包里的同名模块不会误拿到这一份实现，状态命名空间也永远是自己包的。
- * 只在模块没有任何工具（tools: []）时生效：有工具但都不可用时，附注同样不注入（fail-closed）。
- */
-export const TURN_NOTE_MODULE_PROVIDERS: ReadonlyMap<string, string> = new Map([
-  [humanizerModuleKey(), HUMANIZER_CALIBRATE.id],
-]);
-
 const ALL: readonly RegisteredImplementation[] = [
   LOCAL_DICTIONARY,
   PROACTIVE_INTENT,
@@ -370,6 +369,38 @@ export const IMPLEMENTATIONS: ReadonlyMap<string, RegisteredImplementation> = ne
 export const MODULE_REGISTRY = createModuleRegistry(MODULE_REGISTRATIONS, IMPLEMENTATIONS);
 
 /**
+ * 还没迁进子模块注册表的模块级附注：humanizer 保持旧路径。
+ * 迁移后把这一行删掉，键与提供者都从注册表派生。
+ */
+const LEGACY_MODULE_NOTES: ReadonlyArray<readonly [string, RegisteredTurnNoteProvider]> = [
+  [humanizerModuleKey(), HUMANIZER_CALIBRATE],
+];
+
+/**
+ * 模块级附注的登记项：模块键 → 提供者。
+ *
+ * 键带包 id：别的包里的同名模块不会误拿到这一份实现，状态命名空间也永远是自己包的。
+ * 已登记模块的键与提供者只从 MODULE_REGISTRY 派生（moduleNote），不再手写第二份；
+ * humanizer 是唯一未迁的旧路径，单独列在 LEGACY_MODULE_NOTES。
+ */
+const MODULE_NOTE_ENTRIES: ReadonlyArray<readonly [string, RegisteredTurnNoteProvider]> = [
+  ...LEGACY_MODULE_NOTES,
+  ...MODULE_REGISTRY.entries.flatMap((registration) =>
+    registration.moduleNote === undefined
+      ? []
+      : [[moduleKeyOf(registration.packId, registration.moduleId), registration.moduleNote] as const],
+  ),
+];
+
+/**
+ * 模块级附注提供者：`<包 id>/<模块 id>` → 提供者 id。
+ * 只在模块没有任何工具（tools: []）时生效：有工具但都不可用时，附注同样不注入（fail-closed）。
+ */
+export const TURN_NOTE_MODULE_PROVIDERS: ReadonlyMap<string, string> = new Map(
+  MODULE_NOTE_ENTRIES.map(([key, provider]) => [key, provider.id] as const),
+);
+
+/**
  * 只挂在工具上的附注提供者：实现 id → 渲染函数（工具本身仍由授权服务判定）。
  * 已登记模块由注册表给出：memory 的附注挂在 `builtin.memory_recall` 上，
  * 内容是 MEMORY_TURN_NOTE（与检索管线同源），不按单个工具各写一份。
@@ -387,20 +418,19 @@ const TOOL_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
  */
 export const TURN_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
   ...TOOL_NOTE_PROVIDERS,
-  ...MODULE_NOTE_PROVIDERS.map((provider) => [provider.id, provider.provide] as const),
+  ...MODULE_NOTE_ENTRIES.map(([, provider]) => [provider.id, provider.provide] as const),
 ]);
 
 // 附注提供者对账（加载期一次做完，不静默落空）：
 // - 工具绑定的提供者必须有运行时实现；
-// - 模块级提供者必须被模块键引用，并同时出现在共享附注表与本文件提供函数表里，权限逐项一致。
+// - 模块级提供者的模块键不得重复，且必须同时出现在共享附注表与本文件提供函数表里，权限逐项一致。
 for (const id of TOOL_NOTE_PROVIDERS.keys()) {
   if (!IMPLEMENTATIONS.has(id)) throw new Error(`当轮附注提供者 ${id} 没有运行时实现`);
 }
-const referencedByModule = new Set(TURN_NOTE_MODULE_PROVIDERS.values());
-for (const provider of MODULE_NOTE_PROVIDERS) {
-  if (!referencedByModule.has(provider.id)) {
-    throw new Error(`附注提供者 ${provider.id} 没有被任何模块键引用`);
-  }
+const moduleKeys = new Set<string>();
+for (const [key, provider] of MODULE_NOTE_ENTRIES) {
+  if (moduleKeys.has(key)) throw new Error(`模块级附注提供者重复登记：${key}`);
+  moduleKeys.add(key);
   const info = BUILTIN_TURN_NOTE_PROVIDERS.get(provider.id);
   if (info === undefined) throw new Error(`附注提供者 ${provider.id} 不在共享附注表`);
   if (!TURN_NOTE_PROVIDERS.has(provider.id)) {

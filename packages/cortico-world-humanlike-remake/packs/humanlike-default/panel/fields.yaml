@@ -12,6 +12,8 @@
 #   group         affinity、learn、life、pulse
 # 预设只改变「有效选择」：不写回下面的独立开关，切回 custom 时原开关原样生效；
 # 显式关闭永远优先（预设选中的模块被明确关过也不挂载）。
+# 零工具豁免模块（group）不占预设名额：除 roleplay 外各预设下都按 group.enabled 独立判定
+# （默认开）；roleplay 是角色扮演场合，上游明确关闭群聊提示，矩阵不含它即关闭。
 #
 # 壳按「显式值 → 预设矩阵（非 custom）/ 这里的 default（custom）→ 启用」判定。
 # real.enabled 的 default: false 在没写过设置时真正生效，不只是写在文档里。
@@ -123,6 +125,18 @@ together.enabled:
   storage: 壳的 settings.json（modules 段，键含包 id）
   privacy: 只读写壳自己的状态目录（state/humanlike-default/together），按会话与发言人分开；不跨会话读取。
   recover: 在面板里重新打开即可；已有记录保留。
+
+group.enabled:
+  type: boolean
+  default: true
+  label: 群聊接话提醒
+  description: >-
+    群聊里按当轮来信给一句「接话还是旁听」的短提示。只在群聊出现，私聊不触发；
+    只随本轮回信附上，不单独唤醒，也不拦发送。关闭后不挂载该模块。
+    它是零工具的豁免模块，不占预设名额：除 roleplay 外，各预设下仍按这个开关判定。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: 只读当轮最后一封来信的本人正文、发送者键、发言人 id 集合与信封标记（atMe/mentioned）；不写状态、不联网、不回看历史事件库。
+  recover: 在面板里重新打开即可。
 
 mind.enabled:
   type: boolean

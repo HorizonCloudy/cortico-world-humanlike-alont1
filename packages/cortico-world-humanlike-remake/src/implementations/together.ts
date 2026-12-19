@@ -11,10 +11,17 @@
  * - 发言人是当前会话里实际发言的人（ctx.speakerIds），不接受自报的名字；
  * - 每条记录带 kind：本人陈述（statement）、自己的承诺（promise）或猜测（guess），
  *   提醒时分开对待，不把猜测说成事实；
- * - 话头可以改期/修订原文（revise），不只追加或结案。
+ * - 话头可以改期/修订原文（revise），不只追加或结案；
+ * - 暂停话题（pause/resume）与经历、话头一样按会话作用域保存，别的会话读不到；
+ *   话题匹配按归一化键，精确优先、其次最长匹配，短于两个字不猜。
  *
- * 版本 2 起数据形状变化（scope 键、kind、去掉只写不读的字段）；旧版本档案不迁移，
- * 按空档处理，文件本身不删。
+ * 一次调用只做一件事（命令 union）：pause/resume、resolve、revise、记经历四类参数
+ * 互斥，混在一起直接是参数错误，不静默忽略其中一半。
+ *
+ * 旧档：
+ * - 版本 2 一次性导入（每条作用域补 `pauses: []`），下次成功写盘时存成版本 3；
+ * - 版本 1 与未知版本不迁移：工具明确失败并保留原档，不拿空档覆盖（文件本身不删）。
+ * - 坏档（不是对象、读不出来）同样明确失败，不覆盖。
  *
  * 精简掉的部分：每日条数上限、自动过期标记、跨模块 favored 归属、
  * 前缀注入（这里只提供工具回执，正文提示词由包声明）。
@@ -24,13 +31,13 @@ import type {
   ImplementationResult,
   RegisteredImplementation,
 } from '../registry.ts';
+import { messageOf } from '../util.ts';
 import {
   ImplementationArgError,
   argText,
   arrayField,
   clampText,
   currentPersonOf,
-  loadState,
   nowOf,
   permissionsOf,
   recordOf,
@@ -39,9 +46,12 @@ import {
 } from './shared.ts';
 
 const STATE_NAME = 'threads';
-const STATE_VERSION = 2;
+/** 3：新增按作用域保存的暂停话题；版本 2 档一次性导入。 */
+const STATE_VERSION = 3;
 const MOMENT_CAP = 50;
 const THREAD_CAP = 30;
+const PAUSE_CAP = 50;
+const TOPIC_MAX = 72;
 const TEXT_MAX = 200;
 const RECALL_LIMIT = 10;
 
@@ -74,13 +84,26 @@ interface Thread {
   outcome?: string;
 }
 
+/**
+ * 暂停的话题：只存归一化后的话题与时间，不存拒绝的原因和上下文。
+ * 与经历、话头同住在 ScopeRecord 里，所以天然按会话（与发言人）分区。
+ */
+interface TopicPause {
+  /** 归一化后的话题键（见 topicKeyOf）。 */
+  topic: string;
+  at: string;
+  /** 已恢复的留一条记录：再次暂停时更新同一条，不攒重复。 */
+  released?: boolean;
+}
+
 interface ScopeRecord {
   moments: Moment[];
   threads: Thread[];
+  pauses: TopicPause[];
 }
 
 interface TogetherData {
-  version: 2;
+  version: 3;
   byScope: Record<string, ScopeRecord>;
   nextId: number;
 }
@@ -119,24 +142,192 @@ function threadOf(value: unknown): Thread | undefined {
   };
 }
 
-function load(ctx: ImplementationContext): TogetherData {
-  const record = loadState(ctx, STATE_NAME, STATE_VERSION);
-  if (record === undefined) return emptyData();
+function pauseOf(value: unknown): TopicPause | undefined {
+  const item = recordOf(value);
+  if (item === undefined) return undefined;
+  const topic = stringField(item, 'topic');
+  const at = stringField(item, 'at');
+  if (topic === undefined || topic === '' || at === undefined) return undefined;
+  return { topic, at, ...(item['released'] === true ? { released: true } : {}) };
+}
+
+/**
+ * 读档结果：旧档要么一次性导入（版本 2），要么明确拒绝（版本 1/未知/坏档）。
+ * 拒绝时不返回任何数据，调用方既不读也不写，原档保留。
+ */
+type LoadResult =
+  | { readonly ok: true; readonly data: TogetherData }
+  | { readonly ok: false; readonly text: string };
+
+function scopeRecordOf(value: unknown): ScopeRecord | undefined {
+  const item = recordOf(value);
+  if (item === undefined) return undefined;
+  return {
+    moments: arrayField(item, 'moments').flatMap((moment) => momentOf(moment) ?? []),
+    threads: arrayField(item, 'threads').flatMap((thread) => threadOf(thread) ?? []),
+    // 版本 2 没有 pauses：迁移时补空数组，不是丢数据。
+    pauses: arrayField(item, 'pauses').flatMap((pause) => pauseOf(pause) ?? []),
+  };
+}
+
+/**
+ * 读档。版本 2 一次性导入成版本 3（pauses 为空）；版本 1 与未知版本不迁移，
+ * 明确失败并保留原档，不拿空档覆盖。坏档（读不出来、不是对象）同样明确失败。
+ */
+function load(ctx: ImplementationContext): LoadResult {
+  let raw: unknown;
+  try {
+    raw = ctx.state?.read(STATE_NAME);
+  } catch (error) {
+    // 坏 JSON / 读失败：说得出口的失败，而不是把异常漏给调用方或当成空档。
+    return {
+      ok: false,
+      text: `共同经历档案读不出来（${messageOf(error)}）：没有读取，也没有覆盖它。`,
+    };
+  }
+  if (raw === undefined) return { ok: true, data: emptyData() };
+  const record = recordOf(raw);
+  if (record === undefined) {
+    return { ok: false, text: '共同经历档案不是对象：没有读取，也没有覆盖它。' };
+  }
+  const version = record['version'];
+  if (version !== 2 && version !== 3) {
+    return {
+      ok: false,
+      text:
+        `共同经历档案版本 ${String(version)} 不认识：不迁移，也没有覆盖它。` +
+        '备份或升级后再用；新记录不会写进这份旧档。',
+    };
+  }
   const byScope: Record<string, ScopeRecord> = {};
   for (const [scope, value] of Object.entries(recordOf(record['byScope']) ?? {})) {
-    const item = recordOf(value);
-    if (item === undefined) continue;
-    byScope[scope] = {
-      moments: arrayField(item, 'moments').flatMap((moment) => momentOf(moment) ?? []),
-      threads: arrayField(item, 'threads').flatMap((thread) => threadOf(thread) ?? []),
-    };
+    const item = scopeRecordOf(value);
+    if (item !== undefined) byScope[scope] = item;
   }
   const nextId = record['nextId'];
   return {
-    version: STATE_VERSION,
-    byScope,
-    nextId: typeof nextId === 'number' && nextId > 0 ? nextId : 1,
+    ok: true,
+    data: {
+      version: STATE_VERSION,
+      byScope,
+      nextId: typeof nextId === 'number' && nextId > 0 ? nextId : 1,
+    },
   };
+}
+
+/** 话题匹配的最短长度：归一化后短于两个字（「好」「的」）不参与包含匹配，不猜。 */
+const TOPIC_MIN = 2;
+
+/** 话题归一：夹空格、标点或大小写不同也视作同一话题。 */
+function topicKeyOf(text: string): string {
+  return text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{Z}\p{Cf}]/gu, '');
+}
+
+/**
+ * 从候选话题里挑最匹配的一个：精确优先，其次最长匹配。
+ * allowReverse 为真时也接受「候选被查询包含」（恢复时用户可能贴了更长的一句）；
+ * 暂停判定只认「正文包含话题」，不反过来把短正文当成整个话题。
+ * 任一侧短于 TOPIC_MIN 不做包含匹配。
+ */
+function bestTopicOf(
+  topics: readonly string[],
+  query: string,
+  allowReverse: boolean,
+): string | undefined {
+  const key = topicKeyOf(query);
+  if (key.length < TOPIC_MIN) return undefined;
+  let exact: string | undefined;
+  let longest: string | undefined;
+  for (const topic of topics) {
+    if (topic.length < TOPIC_MIN) continue;
+    if (topic === key) {
+      exact = topic;
+      continue;
+    }
+    // 查询包含候选永远算命中；恢复时反过来（候选包含查询）也算。
+    const hit = key.includes(topic) || (allowReverse && topic.includes(key));
+    if (!hit) continue;
+    if (longest === undefined || topic.length > longest.length) longest = topic;
+  }
+  return exact ?? longest;
+}
+
+/** 这条正文命中的暂停话题（只在同一作用域记录里找）；没有就是 undefined。 */
+function pausedTopicOf(record: ScopeRecord, text: string): string | undefined {
+  const active = record.pauses
+    .filter((pause) => pause.released !== true)
+    .map((pause) => pause.topic);
+  return bestTopicOf(active, text, false);
+}
+
+/** 恢复时匹配暂停话题：精确优先，其次互相包含；歧义时取最长的那一个。 */
+function pausedMatchOf(pauses: readonly TopicPause[], query: string): string | undefined {
+  const active = pauses.filter((pause) => pause.released !== true).map((pause) => pause.topic);
+  return bestTopicOf(active, query, true);
+}
+
+/** 暂停/恢复的结果：失败时带可分辨的原因，调用方各给一句准确的文案。 */
+type PauseResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: 'empty' | 'short' | 'too-long' | 'full' };
+
+/**
+ * 记录暂停或恢复。同一话题只保留一条：已恢复的再次暂停时改回暂停。
+ *
+ * 不做时间戳守卫：`at` 是这次调用的处理时刻，不是指令发出的时刻；迟到的旧指令
+ * 到达时拿到的是更晚的 now，时间戳永远无法识别它「旧」。真正的去重靠壳的操作日志
+ * （同一 operationId 只执行一次）；不同 operationId 的重复指令按新指令处理。
+ *
+ * 上限是硬上限 PAUSE_CAP：满了先淘汰最旧的已恢复项（按 at）；一条已恢复项都没有时
+ * 明确拒绝，不静默丢掉仍在生效的暂停。
+ */
+function setPause(
+  pauses: TopicPause[],
+  topic: string,
+  at: string,
+  change: 'pause' | 'resume',
+): PauseResult {
+  const key = topicKeyOf(topic);
+  if (key === '') return { ok: false, reason: 'empty' };
+  if (key.length < TOPIC_MIN) return { ok: false, reason: 'short' };
+  if (key.length > TOPIC_MAX) return { ok: false, reason: 'too-long' };
+  const old = pauses.find((item) => item.topic === key);
+  if (old !== undefined) {
+    old.at = at;
+    old.released = change === 'resume';
+    return { ok: true };
+  }
+  if (pauses.length >= PAUSE_CAP) {
+    // 时间戳解析不了的当最旧（0），不因一条脏时间就拒绝淘汰。
+    const atMs = (item: TopicPause): number => {
+      const ms = Date.parse(item.at);
+      return Number.isFinite(ms) ? ms : 0;
+    };
+    const released = pauses
+      .filter((item) => item.released === true)
+      .sort((a, b) => atMs(a) - atMs(b))[0];
+    if (released === undefined) return { ok: false, reason: 'full' };
+    pauses.splice(pauses.indexOf(released), 1);
+  }
+  pauses.push({ topic: key, at, ...(change === 'resume' ? { released: true } : {}) });
+  return { ok: true };
+}
+
+/** 暂停/恢复失败的原因文案：四种原因各说各的，并带上这次是哪个命令。 */
+function topicErrorText(
+  reason: 'empty' | 'short' | 'too-long' | 'full',
+  command: 'pause' | 'resume',
+): string {
+  switch (reason) {
+    case 'empty':
+      return `${command} 话题不能为空`;
+    case 'short':
+      return `${command} 话题太短：归一化后至少 ${TOPIC_MIN} 个字`;
+    case 'too-long':
+      return `${command} 话题最长 ${TOPIC_MAX} 字（归一化后）`;
+    case 'full':
+      return `暂停话题已到上限（${PAUSE_CAP} 个）：先 resume 一些不再提的，再暂停新的`;
+  }
 }
 
 /**
@@ -160,7 +351,7 @@ function scopeOf(ctx: ImplementationContext, speaker: string): string {
 function scopeRecord(data: TogetherData, scope: string): ScopeRecord {
   const record = data.byScope[scope];
   if (record !== undefined) return record;
-  const created: ScopeRecord = { moments: [], threads: [] };
+  const created: ScopeRecord = { moments: [], threads: [], pauses: [] };
   data.byScope[scope] = created;
   return created;
 }
@@ -183,7 +374,7 @@ const kindTag = (kind: Kind | undefined): string =>
 export const TOGETHER_RECALL: RegisteredImplementation = {
   id: 'builtin.together_recall',
   description:
-    '读取当前会话里与这个发言人的共同经历和待续话头。只读本地状态，不跨会话；记录会标明是陈述、承诺还是猜测。',
+    '读取当前会话里与这个发言人的共同经历、待续话头与暂停中的话题。只读本地状态，不跨会话；记录会标明是陈述、承诺还是猜测。',
   permissions: permissionsOf('builtin.together_recall'),
   async run(args, ctx): Promise<ImplementationResult> {
     const speaker = currentPersonOf(ctx.speakerIds, args['speaker'], 'speaker');
@@ -192,10 +383,16 @@ export const TOGETHER_RECALL: RegisteredImplementation = {
       throw new ImplementationArgError('limit 必须是整数');
     }
     const limit = typeof rawLimit === 'number' ? Math.min(50, Math.max(1, rawLimit)) : RECALL_LIMIT;
-    const data = load(ctx);
+    const loaded = load(ctx);
+    if (!loaded.ok) return { text: loaded.text, failed: true };
+    const data = loaded.data;
     const scope = scopeOf(ctx, speaker);
     const record = data.byScope[scope];
-    if (record === undefined || (record.moments.length === 0 && record.threads.length === 0)) {
+    const paused = record === undefined ? [] : record.pauses.filter((pause) => pause.released !== true);
+    if (
+      record === undefined ||
+      (record.moments.length === 0 && record.threads.length === 0 && paused.length === 0)
+    ) {
       return { text: '这个会话里还没有记下的共同经历或话头：不要假装记得，也别编细节。' };
     }
     const now = nowOf(ctx.now);
@@ -206,18 +403,28 @@ export const TOGETHER_RECALL: RegisteredImplementation = {
       .filter((thread) => thread.resolvedAt !== undefined)
       .slice(-3)
       .reverse();
+    /** 话题被暂停时的标记；没有暂停返回 undefined（调用方决定怎么拼）。 */
+    const pausedMarkOf = (text: string): string | undefined =>
+      pausedTopicOf(record, text) === undefined ? undefined : '（话题已暂停：不主动提）';
     return {
       text: [
-        `共同经历 ${record.moments.length} 条，待续话头 ${open.length} 个：`,
-        ...moments.map((moment) => `- ${ago(moment.at, now)}${kindTag(moment.kind)}：${moment.text}`),
+        `共同经历 ${record.moments.length} 条，待续话头 ${open.length} 个${
+          paused.length === 0 ? '' : `，暂停中的话题 ${paused.length} 个`
+        }：`,
+        ...moments.map(
+          (moment) => `- ${ago(moment.at, now)}${kindTag(moment.kind)}：${moment.text}${pausedMarkOf(moment.text) ?? ''}`,
+        ),
         ...open.slice(0, limit).map((thread) => {
           const due = thread.followAfter === undefined ? '' : `（约定 ${thread.followAfter} 之后可接）`;
-          return `- 话头 [${thread.id}]${kindTag(thread.kind)}${due}：${thread.text}`;
+          return `- 话头 [${thread.id}]${kindTag(thread.kind)}${due}：${thread.text}${pausedMarkOf(thread.text) ?? ''}`;
         }),
         ...resolved.map(
           (thread) =>
             `- 已结 [${thread.id}]：${thread.text}${thread.outcome === undefined ? '' : ` → ${thread.outcome}`}`,
         ),
+        ...(paused.length === 0
+          ? []
+          : [`- 暂停中：${paused.map((pause) => pause.topic).join('、')}（恢复用 together_note resume）`]),
       ].join('\n'),
     };
   },
@@ -226,12 +433,17 @@ export const TOGETHER_RECALL: RegisteredImplementation = {
 export const TOGETHER_NOTE: RegisteredImplementation = {
   id: 'builtin.together_note',
   description:
-    '记一条共同经历或话头，改期/修订一个话头，或结掉它。按当前会话与发言人归档；写成功才回「记下了」。',
+    '记一条共同经历或话头，改期/修订一个话头，结掉它，或暂停/恢复一个话题。按当前会话与发言人归档；写成功才回「记下了」。',
   permissions: permissionsOf('builtin.together_note'),
   async run(args, ctx): Promise<ImplementationResult> {
     const text = argText(args['text']);
     const resolveId = argText(args['resolve']);
     const reviseId = argText(args['revise']);
+    // 「给了但为空」与「没给」要分开：前者是参数错误，后者是没选这个命令。
+    const pauseGiven = args['pause'] !== undefined;
+    const resumeGiven = args['resume'] !== undefined;
+    const pauseTopic = argText(args['pause']);
+    const resumeTopic = argText(args['resume']);
     const outcome = argText(args['outcome']);
     const followAfter = argText(args['followAfter']);
     const rawKind = args['kind'];
@@ -239,8 +451,37 @@ export const TOGETHER_NOTE: RegisteredImplementation = {
       throw new ImplementationArgError('kind 只能是 statement、promise 或 guess');
     }
     const kind = kindOf(rawKind);
-    if (text === '' && resolveId === '' && reviseId === '') {
-      throw new ImplementationArgError('text、resolve 或 revise 至少给一个');
+    // 命令 union：一次调用只做一件事，参数不互相重叠。
+    // text/followAfter 属于 revise 的「要改的字段」，所以只在没有其它命令时才算记经历。
+    // 不是「只在暂停」：resume/resolve/revise 也都属于这一类。
+    const nonRecordCommand = pauseGiven || resumeGiven || resolveId !== '' || reviseId !== '';
+    const commands = [
+      pauseGiven ? 'pause' : undefined,
+      resumeGiven ? 'resume' : undefined,
+      resolveId === '' ? undefined : 'resolve',
+      reviseId === '' ? undefined : 'revise',
+      !nonRecordCommand && (text !== '' || args['thread'] === true || followAfter !== '') ? 'record' : undefined,
+    ].filter((command): command is string => command !== undefined);
+    if (commands.length > 1) {
+      throw new ImplementationArgError(
+        `一次调用只做一件事：${commands.join('、')} 不能混在一起；` +
+          'pause/resume 只带话题，resolve 只带编号（可带 outcome），revise 只带编号与要改的字段，记经历用 text/thread/followAfter/kind',
+      );
+    }
+    if (outcome !== '' && resolveId === '') {
+      throw new ImplementationArgError('outcome 只与 resolve 一起用：先给要结掉的话头编号');
+    }
+    if (followAfter !== '' && (resolveId !== '' || pauseGiven || resumeGiven)) {
+      throw new ImplementationArgError('followAfter 只用于记经历或修订话头');
+    }
+    if (commands.length === 0) {
+      throw new ImplementationArgError('text、resolve、revise、pause 或 resume 至少给一个');
+    }
+    if (commands[0] === 'record' && text === '') {
+      throw new ImplementationArgError('记经历要有 text：thread/followAfter 不能单独用');
+    }
+    if (kind !== undefined && ['pause', 'resume', 'resolve'].includes(commands[0]!)) {
+      throw new ImplementationArgError('kind 只用于记经历或修订话头');
     }
     if (followAfter !== '' && !Number.isFinite(Date.parse(followAfter))) {
       throw new ImplementationArgError('followAfter 必须是可解析的时间（ISO 字符串）');
@@ -248,11 +489,35 @@ export const TOGETHER_NOTE: RegisteredImplementation = {
     // 统一存成规范 ISO：同一时刻的两种写法不能变成两个不同的约定。
     const followIso = followAfter === '' ? '' : new Date(followAfter).toISOString();
 
-    const data = load(ctx);
+    const loaded = load(ctx);
+    if (!loaded.ok) return { text: loaded.text, failed: true };
+    const data = loaded.data;
     const scope = scopeOf(ctx, currentPersonOf(ctx.speakerIds, args['speaker'], 'speaker'));
     const record = scopeRecord(data, scope);
     const now = nowOf(ctx.now);
     const stamp = now.toISOString();
+
+    if (pauseGiven) {
+      const result = setPause(record.pauses, pauseTopic, stamp, 'pause');
+      if (!result.ok) throw new ImplementationArgError(topicErrorText(result.reason, 'pause'));
+      saveState(ctx, STATE_NAME, data);
+      return { text: `暂停了这个话题：${topicKeyOf(pauseTopic)}。本会话里不再主动提它，恢复用 resume。` };
+    }
+
+    if (resumeGiven) {
+      if (topicKeyOf(resumeTopic) === '') throw new ImplementationArgError('resume 话题不能为空');
+      const hit = pausedMatchOf(record.pauses, resumeTopic);
+      if (hit === undefined) {
+        return { text: `没有暂停中的话题「${resumeTopic}」：用 together_recall 看现有记录。`, failed: true };
+      }
+      const result = setPause(record.pauses, hit, stamp, 'resume');
+      if (!result.ok) {
+        // 命中的一定是已有条目，正常不会失败；真失败时如实说原因，不假装恢复。
+        return { text: `恢复失败：${topicErrorText(result.reason, 'resume')}。`, failed: true };
+      }
+      saveState(ctx, STATE_NAME, data);
+      return { text: `恢复了这个话题：${hit}。` };
+    }
 
     if (resolveId !== '') {
       const thread = record.threads.find((item) => item.id === resolveId && item.resolvedAt === undefined);

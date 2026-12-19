@@ -132,10 +132,12 @@ function load(ctx: ImplementationContext): LearnData {
   const record = loadState(ctx, STATE_NAME, STATE_VERSION);
   if (record === undefined) return emptyData();
   // 旧档里可能超过上限：全部读进来，满额时只拒绝新写入，绝不静默丢最旧。
+  // 未知的顶层字段原样保留：saveNotes 写回整份档，一次保存不会丢掉以后加的字段。
   return {
+    ...record,
     version: STATE_VERSION,
     notes: arrayField(record, 'notes').flatMap((item) => noteOf(item) ?? []),
-  };
+  } as LearnData;
 }
 
 const labelOf = (kind: NoteKind, key: string): string =>
@@ -271,6 +273,28 @@ function profileBlockText(profileText: string, key: string): string {
   );
 }
 
+/**
+ * 写学习笔记：成功返回 undefined，失败返回给人看的原因。
+ *
+ * 写的是调用方读出的整份档（`{...data, notes}`），不另造只含 version/notes 的新对象：
+ * 以后加的顶层字段不会在每次保存时被静默丢掉。
+ * 失败时调用方手里的 data 只是本次调用读出的副本，不写回内存里的旧档；
+ * 返回原因（含底层错误）让模型知道「没记下」并可以重试（旧笔记仍在）。
+ */
+function saveNotes(
+  ctx: ImplementationContext,
+  data: LearnData,
+  notes: readonly LearnNote[],
+  action: '保存' | '删除',
+): string | undefined {
+  try {
+    saveState(ctx, STATE_NAME, { ...data, notes });
+    return undefined;
+  } catch (error) {
+    return `[storage] ${action}失败（${messageOf(error)}），笔记没有改动；旧笔记仍在，可以重试。`;
+  }
+}
+
 /** 满额回执：说清楚没写、N/M、最早 5 条（按 at）、相近条目与下一步。 */
 function capacityText(
   notes: readonly LearnNote[],
@@ -397,10 +421,13 @@ export const LEARN_NOTE: RegisteredImplementation = {
       ...(source === undefined ? {} : { source }),
       at: nowOf(ctx.now).toISOString(),
     };
-    if (oldIndex >= 0) data.notes[oldIndex] = note;
-    else data.notes.push(note);
-    // 先落盘，再回「记住了」：写不进去就不会听到成功。
-    saveState(ctx, STATE_NAME, data);
+    const nextNotes =
+      oldIndex >= 0
+        ? data.notes.map((item, index) => (index === oldIndex ? note : item))
+        : [...data.notes, note];
+    // 先落盘，再回「记住了」：写不进去就不会听到成功，旧笔记也不会被半改。
+    const saveError = saveNotes(ctx, data, nextNotes, '保存');
+    if (saveError !== undefined) return { text: saveError, failed: true };
     const refLine = (present: boolean, value: string | undefined, what: string): string =>
       !present ? (value === undefined ? '' : `（${what}：${value}）`) : value === undefined ? `（${what}已清空）` : `（${what}：${value}）`;
     const lines = [
@@ -452,11 +479,13 @@ export const LEARN_FORGET: RegisteredImplementation = {
       };
     }
     const before = data.notes.length;
-    data.notes = data.notes.filter(
+    const nextNotes = data.notes.filter(
       (note) => !(normalizeNoteKey(note.key) === target && (kind === undefined || note.kind === kind)),
     );
-    saveState(ctx, STATE_NAME, data);
-    return { text: `删掉了${before - data.notes.length}条「${key}」${kind === undefined ? '' : `（${kind}）`}。` };
+    // 删除同样先落盘：写失败时档案与内存都不变，不能回「删掉了」。
+    const saveError = saveNotes(ctx, data, nextNotes, '删除');
+    if (saveError !== undefined) return { text: saveError, failed: true };
+    return { text: `删掉了${before - nextNotes.length}条「${key}」${kind === undefined ? '' : `（${kind}）`}。` };
   },
 };
 

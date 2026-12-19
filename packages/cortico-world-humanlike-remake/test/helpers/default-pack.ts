@@ -44,6 +44,7 @@ export const MODULE_MARKERS: Readonly<Record<string, string>> = {
   clock: '时间感：',
   learn: '学到的词：',
   real: '看得见的事：',
+  group: '群聊：',
 };
 
 export function assertInjected(note: string | null, module: string): void {

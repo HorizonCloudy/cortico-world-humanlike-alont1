@@ -5,7 +5,9 @@
  * - 预设只改变「有效选择」，不写回独立开关：modules 段里的显式值一个都不改；
  *   切回 custom 时用户原来的开关原样生效。
  * - 显式关闭永远优先：预设选中的模块，只要用户在面板里明确关过，就不挂载；
- *   预设之外的模块不会因为显式打开而进入（light_chat 保持零子模块）。
+ *   预设之外的模块不会因为显式打开而进入（light_chat 的矩阵为空）。
+ *   唯一的例外是零工具的豁免模块（见 presetExemptOf）：它不占预设名额，
+ *   所以矩阵为空时也可能按独立开关挂上；roleplay 明确收掉它。
  * - 面板值存在壳自己的设置文件里，不进宿主配置；这里只是纯逻辑，不读写磁盘。
  *
  * 旧预设映射：旧版的 preset 只有 custom/companion/group/strong_model 四个值，
@@ -17,7 +19,11 @@
 /** 预设矩阵属于随壳分发的默认包；别的包一律按 custom（独立开关）判定。 */
 export const DEFAULT_PACK_ID = 'humanlike-default';
 
-/** 默认包里认识的模块 id（与 packs/humanlike-default 的模块目录一致）。 */
+/**
+ * 默认包里进预设矩阵的模块 id（与 packs/humanlike-default 的模块目录一致）。
+ * 零工具的 group 不在其中：它不占预设名额，由 presetExemptOf 单独判定；
+ * 面板开关键 group.enabled 仍由模块清单的 enabledBy 声明。
+ */
 export const MODULE_IDS = [
   'affinity',
   'learn',
@@ -110,10 +116,53 @@ export function presetModules(preset: PresetName): ReadonlySet<string> | null {
 
 export type ModuleSelection = Readonly<Record<string, boolean>>;
 
+/** 判定豁免所需的最小模块形状：id 与工具数。 */
+export interface ModuleToolsShape {
+  readonly id: string;
+  readonly tools: readonly unknown[];
+}
+
+/**
+ * 不占预设名额的模块：零工具（纯提示词）模块。
+ *
+ * 规则写死一条：没有工具 = 只提供正文/附注，选中与否只影响一小段文字，
+ * 不该被每个预设静默裁掉；有工具的模块仍按矩阵判定。
+ * 这是对「零工具」的显式规则，不是「看起来像提示模块」的猜测。
+ */
+export function zeroToolModuleIdsOf(modules: readonly ModuleToolsShape[]): ReadonlySet<string> {
+  return new Set(modules.filter((module) => module.tools.length === 0).map((module) => module.id));
+}
+
+/** selectModules 的 exemptOf：零工具模块不占预设名额；模块表取自调用方的当前包。 */
+export function presetExemptOf(modules: readonly ModuleToolsShape[]): (moduleId: string) => boolean {
+  const ids = zeroToolModuleIdsOf(modules);
+  return (moduleId) => ids.has(moduleId);
+}
+
+/**
+ * 明确收掉豁免模块的预设：roleplay 是角色扮演场合，上游 0.9.13 明确关闭群聊接话提示
+ * （src/studio.ts：groupCues = preset !== 'roleplay'）。这里保留同一取舍：
+ * 豁免只对其它预设生效，roleplay 下仍按矩阵（矩阵不含 group，即关闭）。
+ */
+const PRESETS_WITHOUT_EXEMPT: ReadonlySet<PresetName> = new Set(['roleplay']);
+
+/**
+ * 某个预设下真正享受豁免的模块 id：面板据此决定给不给开关，
+ * 与 selectModules 共用 PRESETS_WITHOUT_EXEMPT，不各写一份 roleplay 判断。
+ */
+export function exemptModuleIdsOf(
+  preset: PresetName,
+  modules: readonly ModuleToolsShape[],
+): ReadonlySet<string> {
+  return PRESETS_WITHOUT_EXEMPT.has(preset) ? new Set() : zeroToolModuleIdsOf(modules);
+}
+
 /**
  * 有效选择（模块 id 来自调用方传入的当前包，不假定是默认包的模块表）：
  * - custom：显式开关 → 面板默认 → 启用；
- * - 其它预设：矩阵集合，显式关闭可减去，显式开启不能加回矩阵之外的模块。
+ * - 其它预设：矩阵集合，显式关闭可减去，显式开启不能加回矩阵之外的模块；
+ * - 例外（exemptOf）：不占预设名额的模块（零工具的提示模块）始终按独立开关判定，
+ *   否则一个只在群聊里加一句话的模块会被每个预设静默裁掉；roleplay 除外（见上）。
  *
  * explicitOf 只认设置文件里的显式值；defaultOf 是包面板声明的默认值。
  */
@@ -123,11 +172,14 @@ export function selectModules<Id extends string = ModuleId>(
   defaultOf: (moduleId: Id) => unknown = () => undefined,
   // 默认只适用于 Id = ModuleId（默认包）；别的模块表必须显式传入。
   moduleIds: readonly Id[] = MODULE_IDS as unknown as readonly Id[],
+  /** 不占预设名额的模块：按独立开关判定；缺省没有例外。 */
+  exemptOf: (moduleId: Id) => boolean = () => false,
 ): Readonly<Record<Id, boolean>> {
   const base = presetModules(preset);
+  const exempt = !PRESETS_WITHOUT_EXEMPT.has(preset);
   const out: Record<string, boolean> = {};
   for (const moduleId of moduleIds) {
-    if (base === null) {
+    if (base === null || (exempt && exemptOf(moduleId))) {
       out[moduleId] = explicitOf(moduleId) ?? defaultOf(moduleId) !== false;
       continue;
     }

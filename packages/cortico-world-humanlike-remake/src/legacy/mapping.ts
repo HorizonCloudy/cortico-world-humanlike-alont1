@@ -112,6 +112,8 @@ export interface LegacyMappingInput {
   readonly ledger: AuthorizationLedger;
   readonly moduleIds: readonly string[];
   readonly moduleDefaults: ReadonlyMap<string, unknown>;
+  /** 不占预设名额的零工具模块（与壳的有效选择同一判据）；缺省没有例外。 */
+  readonly exemptModuleIds?: readonly string[];
   /** 读导入目录里已有的同名副本（已做路径守卫）；不存在返回 null。 */
   readonly readImported: (name: string) => Buffer | null;
   readonly now: Date;
@@ -758,18 +760,21 @@ export function buildLegacyPlan(input: LegacyMappingInput): LegacyPlanResult {
   };
 }
 
-/** 有效模块选择：显式值 → 预设矩阵（非 custom）/ 包默认（custom）→ 启用。 */
+/** 有效模块选择：显式值 → 预设矩阵（非 custom）/ 包默认（custom）→ 启用。
+ *  零工具的豁免模块与壳共用同一判据，不在这里另判一次。 */
 function selection(
   input: LegacyMappingInput,
   preset: PresetName,
   explicit: Readonly<Record<string, boolean>>,
 ): Record<string, boolean> {
+  const exempt = new Set(input.exemptModuleIds ?? []);
   return {
     ...selectModules(
       preset,
       (id: string) => explicit[id],
       (id: string) => input.moduleDefaults.get(moduleEnabledKey(id)),
       input.moduleIds,
+      (id: string) => exempt.has(id),
     ),
   };
 }

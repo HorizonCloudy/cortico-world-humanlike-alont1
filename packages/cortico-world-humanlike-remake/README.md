@@ -279,7 +279,7 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 
 ## 默认包 humanlike-default（#12、#13）
 
-随壳分发在 `<packageDir>/packs/humanlike-default/`，首次启用且没有别的配置时是默认挂载的包。custom 初始选中五项（v6 的 custom 初始集）：affinity、life、together、mind、pulse；voice、feeling、clock、learn、real 默认关闭，由预设或手动打开（见下一节）。
+随壳分发在 `<packageDir>/packs/humanlike-default/`，首次启用且没有别的配置时是默认挂载的包。custom 初始选中五项（v6 的 custom 初始集）：affinity、life、together、mind、pulse；voice、feeling、clock、learn、real 默认关闭，由预设或手动打开（见下一节）。零工具的 group 不在矩阵里，独立开关默认开（见下）。
 
 - **数据布局**：模块状态在 `<dataDir>/humanlike-remake/state/<包 id>/<模块 id>/<名>.json`（命名空间由 `moduleNamespace(packId, moduleId)` 构造，两段都复用共享的 `PACK_ID_PATTERN`）。按包 id 分层：包升级沿用同一份档案，卸载包不删档；实现只拿到自己模块的命名空间。
 - **身份与作用域**：affinity 的 person/group 只接受当前会话里实际发言人的稳定 id 与当前群键（`ctx.speakerIds` / `ctx.senderKeys`），引用文本、昵称、别处的人一律拒绝；读也只读当前会话能确定的对象，A 级授权不变成跨会话读取。同名者靠 id 区分，不合并。
@@ -291,6 +291,10 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 - **联网（learn）**：`learn_query` 走壳注入的网络端口（生产是全局 `fetch`，测试是假实现），只请求 `https://zh.wikipedia.org` 允许清单、带 8s 超时、不重试、不跟随重定向、响应有 64 KiB 上限；默认没有 B 级授权。查询词先与当前会话原话核对，无法核对（没有当轮边界或发送者范围）时也拒绝外发，不跳过核对。核对是尽力而为：只比当前会话最近 200 条、逐字包含。
 - **本机观察（real）**：默认关闭且每次调用都要 C 级确认。`real_env` 只读系统、架构、内核三项；`real_desk` 在当前壳入口没有窗口/进程能力时明确说读不到，不假装看见，也不写状态。
 - **状态是跨会话长期资料**：voice 样本与 learn 笔记按包共用一档（不按会话分区），提示词与面板都写明这一点；affinity/together 等按会话或发言人分键，不混为一谈。
+- **写盘失败（learn）**：`learn_note` 与 `learn_forget` 先成功落盘再回成功；写盘失败时返回确定失败（`[storage] ... 没有改动`），旧笔记原样保留，可以重试。档案是本次调用读出的副本，失败不会把半份改动留在内存或磁盘。
+- **共同经历（together）**：记录、待续话头与暂停话题都存放在 `byScope[JSON([会话 id, 发言人 id])]` 下，不同会话（以及同一会话的不同发言人）互不可见。`together_note` 一次调用只做一件事：`pause` / `resume`（只带话题）、`resolve`（编号，可带 `outcome`）、`revise`（编号与要改的字段）、记经历（`text`/`thread`/`followAfter`/`kind`）的参数互斥，混用是参数错误。话题按归一化键匹配：精确优先，其次最长匹配，任一侧短于两个字不猜；暂停上限 50 条是硬上限，满了先按 `at` 淘汰最旧的已恢复项，一条已恢复项都没有时明确拒绝。回忆里被暂停的话题与话头会标「话题已暂停：不主动提」。旧档：版本 2 一次性导入（补空 `pauses`），下次成功写盘升到版本 3；版本 1、未知版本与读不出来的坏档明确不迁移，工具失败且原档不被覆盖。
+- **together 的上游配置项没有读取方（逐项理由）**：`autoTrack`（自动识别记事、约定、改口与暂停/恢复）需要对来信做语义解析，本移植只提供工具入口，不做自动跟踪；`keepDays`（保留期清理）、`threadExpireDays`（话头过期）、`maxMomentsPerDay`（每日条数）在预审实现里没有读取方：经历上限是常量 `MOMENT_CAP`、话头是 `THREAD_CAP`，没有按天或按保留期清理；`momentsInPrompt` / `threadsInPrompt` 上游自己已标为「只为配置往返保留」，不再影响注入；`favoredKey` / `favoredName` 不适用：作用域本来就是「会话 + 发言人」，不把群里的记录挂到某一个人名下；`flushMs` 是旧世界的落盘防抖，新壳的模块状态每次调用同步落盘。这些键因此没有进 `panel/fields.yaml`，等壳接上读取方再加。
+- **群聊接话提醒（group）**：零工具提示模块，只在群聊挂载（`when: [scene_group]`），随本批来信附一句「接话还是旁听」：点到你 → 接话；群里公开求助 → 可以接；在回别人、短附和或一批里多人 → 先旁听；普通闲聊不插话。「点到你」优先用信封事实（`atMe` / `mentioned`），字面 `@你` 只是没有元数据平台的兜底；当前场合按最后一封来信的发送者键判定，混合批次不拿整批 `senderKeys` 猜。它不单独唤醒（附注只 piggyback）、不拦发送（没有工具与写入口）、不写状态。开关 `group.enabled` 默认开；零工具豁免模块不占预设名额，除 roleplay 外各预设下仍按这个开关判定（显式关闭优先）。
 
 未做：声明式测试运行器（`tests/cases.yaml` 由 #25 解释，本包不自带解释器）；各模块的细参数（条数上限、是否带精力等）仍没有读取方，所以没有列进 `panel/fields.yaml`，等壳接上读取方再加；旧配置与旧档的一次性导入（#15）已由壳的 `LegacyImporter` 提供，见「旧配置与旧档导入」一节。
 
@@ -300,7 +304,7 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 
 | 预设 | 选中模块 |
 |---|---|
-| light_chat | 无子模块（基础语感与 always 仍在） |
+| light_chat | 矩阵为空（基础语感与 always 仍在；零工具 group 另按独立开关） |
 | roleplay | voice、feeling |
 | daily | affinity、life、together、pulse、feeling |
 | autonomous | daily 五项 + mind、clock |
@@ -308,8 +312,10 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 | companion / strong_model | 同 custom 初始；strong_model 关闭内置语感 |
 | group | affinity、learn、life、pulse |
 
+零工具的 group 不占预设名额：上表之外它按 `group.enabled` 判定（默认开，显式关闭优先），只在群聊里挂载；roleplay 例外，它明确关闭群聊提示（与上游 0.9.13 一致）。
+
 - **只改有效选择，不写回开关**：`modules` 段里的显式值一个都不改；切回 custom 时用户原来的开关原样生效。
-- **显式关闭永远优先**：预设矩阵选中的模块，只要被明确关过就不挂载；显式开启也不能把矩阵之外的模块加回来（light_chat 因此保持零子模块）。
+- **显式关闭永远优先**：预设矩阵选中的模块，只要被明确关过就不挂载；显式开启也不能把矩阵之外的模块加回来（light_chat 的矩阵因此保持为空；零工具的豁免模块不占名额，见上）。
 - **旧预设映射**：旧档的 custom/companion/group/strong_model 原名保留；旧 `rpBoost` 按旧世界的最终语义映射（`resolveRpBoost` + `custom.json` 的 `rpBoostMode`，见 #15 节），不是简单的 true→use/false→off；未知预设按 custom，显式模块开关（含 false）原样保留。
 - **首次明确启用且无旧配置**：preset=custom、rpBoost=use、compactTools=true、migrateLegacyData=false、customPrompt 为空。
 - **切换前预览**：`previewPreset` 列出模块与工具的增减、数据留存（不删任何档案）、网络与后台行为变化，并发出 5 分钟内有效的一次性令牌；`applyPreset` 带令牌才保存，只写 preset；`undoPreset` 回到上一次预设（撤销在本次启用期内有效，重启后不可用）。

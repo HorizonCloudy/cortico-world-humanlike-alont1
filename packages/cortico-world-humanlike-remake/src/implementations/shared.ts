@@ -244,6 +244,26 @@ export function privateKeyOf(senderKeys: ReadonlySet<string>): string | undefine
 }
 
 /**
+ * 一组发送者键的谈话种类：有群键就是群聊，否则有唯一私聊键就是私聊，其余不猜。
+ * 与下面的单键版本共用同一份前缀规则。
+ */
+export function channelOf(senderKeys: ReadonlySet<string>): ChannelKind {
+  if (groupKeyOf(senderKeys) !== undefined) return 'group';
+  if (privateKeyOf(senderKeys) !== undefined) return 'private';
+  return 'unknown';
+}
+
+/**
+ * 单个发送者键的谈话种类：group: / private: 前缀。
+ * 混合批次里按「最后一封来信」判定，不拿整批累积的 senderKeys 猜当前场合。
+ */
+export function channelOfSenderKey(senderKey: string): ChannelKind {
+  if (senderKey.startsWith('group:')) return 'group';
+  if (senderKey.startsWith('private:')) return 'private';
+  return 'unknown';
+}
+
+/**
  * 谈话键：群聊取群键，私聊取唯一的私聊键；都没有（或私聊键不唯一）时退回宿主会话键。
  * 不唯一时退回是保守的：不把某个人的私聊记忆挂到别人的会话上。
  * memory 与 social 共用这一份，不各写一套。
@@ -274,11 +294,10 @@ export function speakerScopeOf(
   sessionId: string,
 ): SpeakerScope {
   const group = groupKeyOf(senderKeys);
-  const direct = privateKeyOf(senderKeys);
   const person = speakers.size === 1 ? [...speakers][0] : undefined;
   return {
     conversationKey: conversationKeyOf(senderKeys, sessionId),
-    channel: group !== undefined ? 'group' : direct !== undefined ? 'private' : 'unknown',
+    channel: channelOf(senderKeys),
     ...(person === undefined ? {} : { person }),
     ...(group === undefined ? {} : { group }),
     work: triggers.has('scene_work'),

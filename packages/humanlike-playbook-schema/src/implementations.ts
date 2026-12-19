@@ -93,4 +93,6 @@ export const BUILTIN_IMPLEMENTATIONS: ReadonlyMap<string, ImplementationInfo> = 
 export const BUILTIN_TURN_NOTE_PROVIDERS: ReadonlyMap<string, ImplementationInfo> = new Map([
   // 家族包 humanlike-humanizer（#21）：16 类 AI 腔的当轮附注提供者，只读本会话档案。
   ['builtin.humanizer_calibrate', { permissions: ['session.read.humanizer'] }],
+  // 默认包 humanlike-default 的 group 模块：群聊接话提示，只读当轮会话事实。
+  ['builtin.group_hint', { permissions: ['session.read.group'] }],
 ]);

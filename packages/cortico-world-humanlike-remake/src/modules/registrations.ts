@@ -6,6 +6,7 @@
  */
 import { MEMORY_IMPLEMENTATIONS, MEMORY_PANEL, MEMORY_TURN_NOTE } from '../implementations/memory.ts';
 import { LEARN_FORGET, LEARN_NOTE, LEARN_QUERY, LEARN_RECALL } from '../implementations/learn.ts';
+import { GROUP_HINT } from '../implementations/group.ts';
 import { DEFAULT_PACK_ID } from '../presets.ts';
 import type { RegisteredImplementation } from '../registry.ts';
 import type { ModuleRegistration } from './types.ts';
@@ -52,8 +53,23 @@ export const LEARN_MODULE_REGISTRATION: ModuleRegistration = {
   switchKey: LEARN_MODULE_SWITCH_KEY,
 };
 
+/**
+ * humanlike-default/group：纯提示词模块（tools: []），模块级附注是群聊接话提示。
+ * 没有工具实现，所以不出现在 MODULE_IMPLEMENTATIONS 里；附注提供者单独对账。
+ * 这里的 packId / moduleId / 开关键 / moduleNote 是它在壳里唯一的身份登记，
+ * 附注提供者表由此派生，不另写一份。
+ */
+export const GROUP_MODULE_REGISTRATION: ModuleRegistration = {
+  packId: DEFAULT_PACK_ID,
+  moduleId: 'group',
+  implementationIds: [],
+  moduleNote: GROUP_HINT,
+  switchKey: 'group.enabled',
+};
+
 /** 注册表里的全部登记项；新增模块只改这里。 */
 export const MODULE_REGISTRATIONS: readonly ModuleRegistration[] = [
   MEMORY_MODULE_REGISTRATION,
   LEARN_MODULE_REGISTRATION,
+  GROUP_MODULE_REGISTRATION,
 ];

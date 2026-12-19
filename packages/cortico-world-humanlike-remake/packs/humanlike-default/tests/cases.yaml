@@ -49,6 +49,57 @@
   expect: {mounted: []}
   forbid: {injectedText: ['一起经历过的事：']}
 
+- id: group-hint-addressed
+  # 群聊里点你：接话提示。零工具模块，不需要授权。
+  input: {text: '@你 在吗？', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [group], injectedText: ['群聊：', '〔群聊〕这条在点你']}
+
+- id: group-hint-listen
+  # 在回别人：旁听提示，不抢话。
+  input: {text: '@小明 你昨天说的那个', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [group], injectedText: ['〔群聊〕这像是他们在彼此接话']}
+
+- id: group-hint-private-miss
+  # 私聊不触发：同样的正文在私聊里没有群聊提示。
+  input: {text: '@你 在吗？', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  forbid: {mounted: [group], injectedText: ['群聊：', '〔群聊〕']}
+
+- id: group-hint-panel-off
+  settings: {modules: {group.enabled: false}}
+  input: {text: '@你 在吗？', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: []}
+  forbid: {injectedText: ['群聊：', '〔群聊〕']}
+
+- id: group-hint-exempt-under-preset
+  # 零工具豁免模块不占预设名额：daily 矩阵不含 group，它仍按独立开关挂载。
+  settings: {preset: daily}
+  input: {text: '@你 在吗？', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [group], injectedText: ['〔群聊〕这条在点你']}
+
+- id: group-hint-roleplay-off
+  # roleplay 是角色扮演场合：上游明确关闭群聊提示，豁免不生效。
+  settings: {preset: roleplay}
+  input: {text: '@你 在吗？', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  forbid: {mounted: [group], injectedText: ['群聊：', '〔群聊〕']}
+
+- id: together-pause-receipt
+  # 暂停话题：回执说清作用域与恢复方式（状态按会话 + 发言人归档）。
+  grants: [together_note]
+  input: {tool: together_note, args: {pause: '看电影'}, senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {receiptContains: ['暂停了这个话题', '恢复用 resume']}
+
+- id: together-resume-miss
+  # 没有暂停记录时恢复是确定失败，不改档。
+  grants: [together_note]
+  input: {tool: together_note, args: {resume: '没暂停过'}, senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {receiptContains: ['没有暂停中的话题']}
+
+- id: together-command-union
+  # pause 与 outcome 混用：参数错误，不静默忽略其中一半。
+  grants: [together_note]
+  input: {tool: together_note, args: {pause: '电影', outcome: '看完了'}, senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {receiptContains: ['参数不合法', 'outcome 只与 resolve']}
+
 - id: mind-hit-private
   grants: [mind_list]
   input: {text: '帮我记着明天提醒我', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
@@ -286,7 +337,8 @@
   settings: {preset: group}
   grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now, voice_summary, feeling_now, clock_now, learn_recall]
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
-  expect: {mounted: [affinity, life, pulse, learn], effective: [affinity, learn, life, pulse]}
+  # 矩阵四项；group 提示模块不占预设名额，也算有效选择（私聊里不挂载）。
+  expect: {mounted: [affinity, life, pulse, learn], effective: [affinity, group, learn, life, pulse]}
   forbid: {mounted: [together, mind, voice, feeling, clock, real]}
 
 - id: explicit-off-survives-preset

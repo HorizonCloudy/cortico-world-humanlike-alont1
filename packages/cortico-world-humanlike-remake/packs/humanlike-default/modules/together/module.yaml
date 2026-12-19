@@ -1,4 +1,6 @@
 # 状态命名空间：humanlike-default/together（按会话与发言人分作用域；卸载不删档）
+# 一次调用只做一件事：pause/resume、resolve、revise、记经历（text/thread/followAfter/kind）
+# 的参数互斥，混用是参数错误。话题匹配：归一化后精确优先，其次最长匹配，短于两字不猜。
 id: together
 when: [speaker_known]
 unless: [scene_group]
@@ -36,6 +38,12 @@ tools:
         revise:
           type: string
           description: 要改期/修订的话头编号（只改已有话头，不另开一条）
+        pause:
+          type: string
+          description: 暂停一个话题（只在本会话、本发言人的记录里生效；回忆里标为不主动提）
+        resume:
+          type: string
+          description: 恢复一个暂停中的话题（精确优先，其次按话题键包含匹配）
         outcome: {type: string}
       additionalProperties: false
     output: {text: string}
