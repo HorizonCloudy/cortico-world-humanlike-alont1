@@ -63,9 +63,14 @@ test('表驱动：每一类坏包都被拒绝', () => {
       mutate: (files) => edit(files, 'playbook.yaml', 'modules/lookup/module.yaml', '../outside.yaml'),
     },
     {
-      name: '可执行文件',
-      code: ERROR_CODES.FILE_TYPE,
+      name: '未声明的脚本文件',
+      code: ERROR_CODES.CODE_DECL,
       mutate: (files) => [...files, { path: 'modules/lookup/run.sh', text: 'echo hi\n' }],
+    },
+    {
+      name: '二进制/程序文件',
+      code: ERROR_CODES.FILE_TYPE,
+      mutate: (files) => [...files, { path: 'modules/lookup/run.exe', text: 'MZ\u0000\u0000' }],
     },
     {
       name: '重复模块 ID',
@@ -154,6 +159,18 @@ test('表驱动：每一类坏包都被拒绝', () => {
       `${item.name}: 期望 ${item.code}，实际 ${codes(result).join(',')}`,
     )
   }
+})
+
+test('面板键 __proto__ 被拒绝：普通对象赋值会改原型', () => {
+  const poisoned = edit(
+    base(),
+    'panel/fields.yaml',
+    'lookup.enabled:',
+    '__proto__:\n  type: boolean\n  default: true\n  label: x\n  description: x\n  storage: x\n  privacy: x\n  recover: x\nlookup.enabled:',
+  )
+  const result = run(poisoned)
+  assert.equal(result.ok, false)
+  assert.ok(codes(result).includes(ERROR_CODES.PANEL_KEY), codes(result).join(','))
 })
 
 test('unless 允许空数组', () => {
@@ -319,4 +336,106 @@ test('包根元信息：空值与空数组当作未声明，不报错', () => {
   assert.equal(result.playbook.author, undefined)
   assert.equal(result.playbook.credits, undefined)
   assert.equal(result.playbook.license, undefined)
+})
+
+/* ── when 布尔树 ────────────────────────────────────────────────── */
+
+test('when 接受 {all, any, none} 布尔树并原样带回', () => {
+  const tree = '{all: [direct_request], any: [scene_group, scene_private], none: [quoted_only]}'
+  const result = run(edit(base(), 'modules/lookup/module.yaml', 'when: direct_request', `when: ${tree}`))
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
+  if (!result.ok) return
+  assert.deepEqual(result.modules[0]?.when, {
+    all: ['direct_request'],
+    any: ['scene_group', 'scene_private'],
+    none: ['quoted_only'],
+  })
+})
+
+test('when 布尔树：未知原子、空节点与未知键都拒绝', () => {
+  const cases: Array<[string, string]> = [
+    ['{any: [invented_trigger]}', ERROR_CODES.TRIGGER_UNKNOWN],
+    ['{}', ERROR_CODES.TRIGGER_SHAPE],
+    ['{all: [direct_request], xor: [quoted_only]}', ERROR_CODES.TRIGGER_SHAPE],
+    ['[{any: [direct_request]}]', ERROR_CODES.TRIGGER_SHAPE],
+    ['[]', ERROR_CODES.TRIGGER_SHAPE],
+  ]
+  for (const [tree, code] of cases) {
+    const result = run(edit(base(), 'modules/lookup/module.yaml', 'when: direct_request', `when: ${tree}`))
+    assert.equal(result.ok, false, tree)
+    assert.ok(codes(result).includes(code), `${tree}: 期望 ${code}，实际 ${codes(result).join(',')}`)
+  }
+})
+
+/* ── reads ─────────────────────────────────────────────────────── */
+
+test('reads：声明的键必须存在；提示词占位符必须在 reads 里声明', () => {
+  const ok = run(edit(base(), 'modules/lookup/module.yaml', 'enabledBy: lookup.enabled', 'enabledBy: lookup.enabled\nreads: [lookup.enabled]'))
+  assert.equal(ok.ok, true, ok.ok ? '' : JSON.stringify(ok.issues))
+
+  const missing = run(edit(base(), 'modules/lookup/module.yaml', 'enabledBy: lookup.enabled', 'enabledBy: lookup.enabled\nreads: [lookup.ghost]'))
+  assert.ok(codes(missing).includes(ERROR_CODES.READS_KEY))
+
+  const placeholder = edit(base(), 'modules/lookup/prompt.md', '只查当前会话的本地词典。', '{{panel.lookup.enabled}} 只查当前会话的本地词典。')
+  assert.ok(codes(run(placeholder)).includes(ERROR_CODES.READS_KEY))
+
+  const declared = edit(placeholder, 'modules/lookup/module.yaml', 'enabledBy: lookup.enabled', 'enabledBy: lookup.enabled\nreads: [lookup.enabled]')
+  assert.equal(run(declared).ok, true)
+})
+
+/* ── requires ──────────────────────────────────────────────────── */
+
+test('requires：缺失与成环都拒绝，合法依赖通过', () => {
+  const missing = run(edit(base(), 'modules/lookup/module.yaml', 'enabledBy: lookup.enabled', 'enabledBy: lookup.enabled\nrequires: [ghost]'))
+  assert.ok(codes(missing).includes(ERROR_CODES.REQUIRES_MISSING))
+
+  const cycle = run(edit(base(), 'modules/lookup/module.yaml', 'enabledBy: lookup.enabled', 'enabledBy: lookup.enabled\nrequires: [lookup]'))
+  assert.ok(codes(cycle).includes(ERROR_CODES.REQUIRES_CYCLE))
+
+  const other = {
+    path: 'modules/other/module.yaml',
+    text: 'id: other\nwhen: always\nunless: []\ninject: [turn_event]\nprompt: modules/other/prompt.md\ntools: []\n',
+  }
+  const twoModules = edit(
+    [...base(), other, { path: 'modules/other/prompt.md', text: '另一个模块。\n' }],
+    'playbook.yaml',
+    'modules: [modules/lookup/module.yaml]',
+    'modules: [modules/lookup/module.yaml, modules/other/module.yaml]',
+  )
+  const ok = run(edit(twoModules, 'modules/lookup/module.yaml', 'enabledBy: lookup.enabled', 'enabledBy: lookup.enabled\nrequires: [other]'))
+  assert.equal(ok.ok, true, ok.ok ? '' : JSON.stringify(ok.issues))
+
+  const mutual = run(
+    edit(
+      edit(twoModules, 'modules/lookup/module.yaml', 'enabledBy: lookup.enabled', 'enabledBy: lookup.enabled\nrequires: [other]'),
+      'modules/other/module.yaml',
+      'tools: []',
+      'requires: [lookup]\ntools: []',
+    ),
+  )
+  assert.ok(codes(mutual).includes(ERROR_CODES.REQUIRES_CYCLE))
+})
+
+/* ── 受审代码 / 脚本 / UI 文件 ─────────────────────────────────── */
+
+test('代码与 UI 文件必须由根清单显式声明，二进制一律拒绝', () => {
+  const code = { path: 'modules/lookup/run.mjs', text: 'export const run = () => 1\n' }
+  const ui = { path: 'modules/lookup/view.html', text: '<p>hi</p>\n' }
+
+  assert.ok(codes(run([...base(), code])).includes(ERROR_CODES.CODE_DECL))
+  assert.ok(codes(run([...base(), ui])).includes(ERROR_CODES.UI_DECL))
+  assert.ok(codes(run([...base(), { path: 'modules/lookup/app.exe', text: 'MZ\u0000' }])).includes(ERROR_CODES.FILE_TYPE))
+
+  const declared = edit(
+    edit(base(), 'playbook.yaml', 'tests: tests/cases.yaml', 'tests: tests/cases.yaml\ncode: [modules/lookup/run.mjs]\nui: [modules/lookup/view.html]'),
+    'modules/lookup/module.yaml',
+    'enabledBy: lookup.enabled',
+    'enabledBy: lookup.enabled\ncode: modules/lookup/run.mjs',
+  )
+  const result = run([...declared, code, ui])
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
+  if (!result.ok) return
+  assert.deepEqual(result.playbook.code, ['modules/lookup/run.mjs'])
+  assert.deepEqual(result.playbook.ui, ['modules/lookup/view.html'])
+  assert.equal(result.modules[0]?.code, 'modules/lookup/run.mjs')
 })

@@ -220,3 +220,11 @@ sudo tar -C "$ROOT" -czf "/backup/cortico-$(date +%Y%m%d-%H%M%S).tgz" config dat
 - 不能关闭别的 World 或改它们的配置：提示词与面板都只约束本 World 的行为。
 - 不能防止能读本地密钥文件的人伪造签名。
 - 完整性保护是「让篡改可见」，不是「让篡改不可能」。
+
+## 7. 相关文档
+
+- 包内可执行内容（受审代码、作者签名与 TOFU、隔离级别、沙箱 UI）见
+  [`reviewed-code.md`](./reviewed-code.md)。那份文档里的 worker 级别同样
+  **不隔离文件、网络、密钥**；真正的边界仍是本节列出的 OS 账户、容器与网络出口。
+- 模块扩展（`when` 布尔树、`reads` 面板绑定、`requires` 模块依赖）同样在
+  `reviewed-code.md` 第 7 节。

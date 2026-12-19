@@ -8,6 +8,7 @@ inject: [turn_event, tool_receipt]
 priority: 50
 prompt: modules/emotion/prompt.md
 enabledBy: emotion.enabled
+reads: [emotion.scene, emotion.retentionDays, emotion.promptBudget]
 tools:
   - id: emotion_now
     implementation: builtin.emotion_now

@@ -28,11 +28,65 @@ export const MAX_FILES = 256
 /** 单个文件的字节上限。 */
 export const MAX_FILE_BYTES = 512 * 1024
 
-/**
- * 包内只允许数据类文件。用允许清单而不是可执行扩展名黑名单：
- * 黑名单永远漏（.mts、.node、无扩展名脚本），而包本来就不需要别的文件。
+/** 文件类别（ADR 0006）：
+ * - data：提示词、清单、面板等纯数据；
+ * - code：可被壳加载的 JS 代码（.js/.mjs），必须带清单与签名；
+ * - script：脚本类内容（.sh/.ps1/.py…），按脚本包处理；
+ * - ui：只能在 iframe 沙箱里显示的 HTML/SVG；
+ * - binary：二进制或可执行程序，一律拒绝；
+ * - unknown：不在任何清单里的扩展名，同样拒绝。
  */
-export const ALLOWED_FILE_EXTENSIONS: readonly string[] = ['.md', '.markdown', '.txt', '.yaml', '.yml', '.json']
+export const FILE_KINDS = ['data', 'code', 'script', 'ui', 'binary', 'unknown'] as const
+export type FileKind = (typeof FILE_KINDS)[number]
+
+/** 数据类文件：校验器、加载器与工坊都按这一份判定。 */
+export const DATA_FILE_EXTENSIONS: readonly string[] = ['.md', '.markdown', '.txt', '.yaml', '.yml', '.json']
+
+/** 受审代码：只有这两种扩展名算「代码」。 */
+export const CODE_FILE_EXTENSIONS: readonly string[] = ['.js', '.mjs']
+
+/** 脚本类内容：独立分类，按脚本包选择隔离级别。 */
+export const SCRIPT_FILE_EXTENSIONS: readonly string[] = ['.sh', '.bash', '.ps1', '.py', '.cmd', '.bat']
+
+/** UI 内容：只在 iframe 沙箱里运行。 */
+export const UI_FILE_EXTENSIONS: readonly string[] = ['.html', '.svg']
+
+/** 已知的二进制/程序扩展名：不是「未知」，而是明确拒绝。 */
+export const BINARY_FILE_EXTENSIONS: readonly string[] = [
+  '.exe',
+  '.dll',
+  '.node',
+  '.so',
+  '.dylib',
+  '.wasm',
+  '.bin',
+  '.class',
+  '.jar',
+  '.msi',
+  '.com',
+  '.scr',
+  '.zip',
+  '.gz',
+  '.tar',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.ico',
+  '.mp3',
+  '.mp4',
+  '.wav',
+  '.pdf',
+  '.db',
+  '.sqlite',
+]
+
+/**
+ * 旧的「只允许数据类文件」清单。
+ * 保留导出给只关心数据文件的调用方；校验器已按 FILE_KINDS 分类。
+ */
+export const ALLOWED_FILE_EXTENSIONS: readonly string[] = DATA_FILE_EXTENSIONS
 
 /** 触发词表：封闭枚举。包只能引用这里列出的词。 */
 export const TRIGGER_VOCABULARY: readonly string[] = [
@@ -114,5 +168,12 @@ export const ERROR_CODES = {
   PANEL_KEY: 'E_PANEL_KEY',
   TESTS_SHAPE: 'E_TESTS_SHAPE',
   DUP_TEST_ID: 'E_DUP_TEST_ID',
+  READS_SHAPE: 'E_READS_SHAPE',
+  READS_KEY: 'E_READS_KEY',
+  REQUIRES_SHAPE: 'E_REQUIRES_SHAPE',
+  REQUIRES_MISSING: 'E_REQUIRES_MISSING',
+  REQUIRES_CYCLE: 'E_REQUIRES_CYCLE',
+  CODE_DECL: 'E_CODE_DECL',
+  UI_DECL: 'E_UI_DECL',
 } as const
 export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES]

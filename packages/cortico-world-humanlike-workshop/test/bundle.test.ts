@@ -136,7 +136,8 @@ test('清单哈希不符：拒绝导入，不写草稿也不留 staging', async 
   const outcome = await call(h.world, TOOL_IMPORT, { bundle: 'demo.bundle.json', name: 'tampered' });
   assert.ok(isFailed(outcome));
   assert.match(textOf(outcome), /\[E_BUNDLE_HASH\]/);
-  assert.match(textOf(outcome), /清单哈希不符/);
+  // 新 bundle 带逐文件清单：先报出被改的文件，再谈整份摘要。
+  assert.match(textOf(outcome), /清单哈希不符|sha256 与内容不符/);
   assert.equal(existsSync(join(h.draftsRoot, 'tampered')), false);
   assert.equal(
     readdirSync(h.draftsRoot).some((name) => name.startsWith('.import-')),

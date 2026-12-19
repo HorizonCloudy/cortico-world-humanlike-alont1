@@ -58,6 +58,13 @@ const ERROR_CODE_NOTES: Record<keyof typeof ERROR_CODES, string> = {
   PANEL_KEY: '面板键不合法或引用不存在',
   TESTS_SHAPE: '测试用例文件形状不对',
   DUP_TEST_ID: '测试用例 id 重复',
+  READS_SHAPE: 'reads 不是字符串数组或有重复项',
+  READS_KEY: 'reads 指向的面板键不存在，或提示词占位符没有声明',
+  REQUIRES_SHAPE: 'requires 不是字符串数组或有重复项',
+  REQUIRES_MISSING: 'requires 依赖的模块不存在',
+  REQUIRES_CYCLE: '模块依赖成环',
+  CODE_DECL: '代码/脚本文件没有在根清单声明',
+  UI_DECL: 'UI 文件没有在根清单声明',
 };
 
 export function schemaText(): string {
@@ -72,6 +79,13 @@ export function schemaText(): string {
     '',
     `触发词表（封闭枚举，共 ${TRIGGER_VOCABULARY.length} 个；包只能引用这里列出的词）`,
     ...TRIGGER_VOCABULARY.map((token) => `- ${token}`),
+    '',
+    '触发表达：when 可以是触发词数组（全部满足），也可以是 {all, any, none} 布尔树（可嵌套，',
+    '空数组按数学语义：all 真、any 假、none 真）；unless 仍是数组（任一命中即排除）。',
+    '文档与模板推荐先用平铺或一层嵌套。',
+    '',
+    '模块扩展：reads 声明读取的面板键（值进 {{panel.key}} 与工具只读参数 ctx.panel）；',
+    'requires 声明必须先挂载的模块（缺失或成环是校验错误）。',
     '',
     '注入通道（模块至少声明一条；纯提示词模块不能只靠工具回执）',
     ...INJECTION_CHANNELS.map((channel) => `- ${channel}：${CHANNEL_NOTES[channel]}`),

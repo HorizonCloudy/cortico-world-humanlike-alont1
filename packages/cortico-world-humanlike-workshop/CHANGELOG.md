@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 模块扩展（#36）：预览的模块目录显示 `when` 的结构（`{all, any, none}` 布尔树不再压平成 `a+b`）、`reads` 与 `requires`，并对 `requires_unmet` 的模块给出与壳同一句「暂时无法加载 + 解决办法」；`workshop_schema` 说明复合条件、`reads` / `requires` 与新增错误码；家族模板注明推荐平铺或一层嵌套；浏览器端 bundle 提供 UI 沙箱 `createFrame`（真 iframe：`sandbox="allow-scripts"`、`srcdoc`、CSP、postMessage 按 `event.source` 与 schema 校验，不看 origin），与共享 `sandbox.ts` 由测试逐项对照。
+
 - 制作者账户登录（#30）：GitHub device flow 与 FFA OIDC，默认全关。登录名只作 `author` 的
   可改默认值（不覆盖手填配置，登出只清登录状态、不消手填值），token 只在内存里用一次、即用即弃。
   - 新增 `worlds.humanlike-workshop.login.{enabled, provider, clientId, redirectUri, githubClientId}`

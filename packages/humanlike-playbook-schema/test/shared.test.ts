@@ -39,6 +39,7 @@ test('SKIP_REASON_TEXT：每个 SkipReason 都有同一份中文文案', () => {
     'unknown_trigger',
     'unknown_channel',
     'conflict_lost',
+    'requires_unmet',
     'duplicate_prompt',
   ]
   assert.deepEqual(Object.keys(SKIP_REASON_TEXT).sort(), [...reasons].sort())

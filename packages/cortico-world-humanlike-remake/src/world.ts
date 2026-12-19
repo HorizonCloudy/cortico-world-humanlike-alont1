@@ -38,13 +38,23 @@ import type {
 import {
   SKIP_REASON_TEXT,
   BYTES_PER_TOKEN,
+  ISOLATION_OPTIONS,
   PACK_ID_PATTERN,
+  classifyFile,
+  isIsolationLevel,
+  isolationNotice,
   panelDefaults,
+  panelSpecs,
+  requiresUnmetHint,
+  resolvePanelReads,
+  resolvePanelValue,
+  triggerTokensOf,
   utf8Length,
+  manifestEntriesOf,
 } from 'humanlike-playbook-schema';
-import type { ModuleManifest, ToolBinding, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
+import type { ModuleManifest, PanelFieldSpec, ToolBinding, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
 import { checkArgs, oneStringArg } from './args.ts';
-import { mountedModulesOfChannel, promptTextOf } from './channels.ts';
+import { modulePromptText, mountedModulesOfChannel, promptTextOf } from './channels.ts';
 import { HUMANLIKE_REMAKE_CONFIG_GROUP, type HumanlikeRemakeSection } from './config.ts';
 import { DATA_NAMESPACE, ENV_PROMPT_KEY, WORLD_ID, toolIdProblem, toolRef as makeToolRef, type PackIdentity, type ToolRef } from './identity.ts';
 import { AuthorizationLedger } from './ledger.ts';
@@ -78,6 +88,10 @@ import {
 import { rpBoostEffect, staticPrefixParts, staticPrefixText } from './style.ts';
 import { previewPreset, type PresetPreview } from './preset-preview.ts';
 import { AuthorizationService, type AuthorizationTarget } from './authorization/service.ts';
+import { IsolationStore } from './reviewed/isolation.ts';
+import { runReviewed } from './reviewed/isolation.ts';
+import { resolveReviewedEntry, reviewedContext } from './reviewed/entry.ts';
+import { contentHashOf } from './reviewed/manifest.ts';
 import { LEVEL_POLICY, levelPurpose, requiredLevelOf, type AuthLevel } from './authorization/levels.ts';
 import { AUTHORIZATION_PANEL, type PanelTool } from './authorization/panel.ts';
 import { PendingStore, type PendingRequest } from './pending.ts';
@@ -207,6 +221,21 @@ export function mountedModuleIdOf(line: string): string | undefined {
 /** 生产网络端口：只转发到全局 fetch，实现拿不到别的全局对象。 */
 const GLOBAL_FETCH: FetchPort = (url, init) => globalThis.fetch(url, init);
 
+/**
+ * 一次模块受审代码的运行记录（面板只读显示）：
+ * 隔离级别、是否真的运行、失败原因与输出。
+ * 只有 runReviewed 能执行代码；block 级别下 ran 恒为 false。
+ */
+export interface ModuleCodeRun {
+  readonly moduleId: string;
+  readonly file: string;
+  readonly level: 'worker' | 'subprocess' | 'block';
+  readonly ran: boolean;
+  readonly reason?: string;
+  readonly notice: string;
+  readonly output?: unknown;
+}
+
 export interface HumanlikeRemakeOptions {
   readonly cfg: HumanlikeRemakeSection;
   readonly botDir: string;
@@ -288,6 +317,9 @@ const PRESET_PANEL_METHODS: ReadonlySet<string> = new Set([
   // 安全区：只读查询与「人工确认后重建基线」。
   'baseline',
   'acceptBaseline',
+  // 脚本包隔离级别：只读查询 + 用户显式选择（按包 id + 内容哈希保存）。
+  'isolation',
+  'setIsolation',
 ]);
 
 /**
@@ -340,6 +372,18 @@ export class HumanlikeRemakeWorld implements World {
   private readonly prefix = new StaticPrefixCache();
   private readonly ticker = new RefreshTicker();
   private readonly notePump = new TurnNotePump((host) => this.computeTurnNote(host));
+  /**
+   * 面板 YAML 的解析缓存：键是 pack.files 的 Map 身份。
+   * 同一份包状态里多次渲染 / 多次执行只解析一次；刷新换新 Map 时自然重算。
+   */
+  private readonly panelDocumentCache = new WeakMap<
+    object,
+    { readonly specs: Record<string, PanelFieldSpec>; readonly defaults: ReadonlyMap<string, unknown> }
+  >();
+  /** 包内容哈希缓存：同一份文件集合只算一次，isolation 查询与保存共用。 */
+  private readonly contentHashCache = new WeakMap<object, string>();
+  /** 最近一次模块代码运行记录：block 不加载，未确认隔离级别也不加载。 */
+  private codeRuns: ModuleCodeRun[] = [];
   private host: WorldHost | undefined;
   private packState: PackLoadResult;
   /** 当前挂载的包 id；变化时清空当轮上下文，不让旧包的触发事实进新包。 */
@@ -555,6 +599,8 @@ export class HumanlikeRemakeWorld implements World {
       activePack: this.opts.cfg.activePack,
       // 内置包随壳分发；同 id 用户包只有显式替换批准后才盖过它。
       builtinPacksRoot: builtinPacksRoot(this.opts.packageDir),
+      // 与运行期同一张实现表：测试注入替换实现时，校验器不会把它判成未知实现。
+      implementations: this.implementations,
     });
   }
 
@@ -912,7 +958,12 @@ export class HumanlikeRemakeWorld implements World {
     const mounted = new Set(plan.mounted.map((module) => module.id));
     // 语感、always 与 static_prefix 模块正文的拼接只有 style.ts 一处；
     // 成本预览用同一个函数按有效选择估算。
-    return staticPrefixText(pack, this.panelSettings(pack), mounted);
+    return staticPrefixText(
+      pack,
+      this.panelSettings(pack),
+      mounted,
+      this.ledger.panelValues(pack.playbook.id),
+    );
   }
 
   envPromptVars(): Record<string, string> | null {
@@ -1044,7 +1095,7 @@ export class HumanlikeRemakeWorld implements World {
           ),
           now: this.clock.wallNow(),
           timezone: this.opts.timezone,
-          panel: this.panelPortOf(pack),
+          panel: this.modulePanelPort(pack, module),
           // 惰性端口：只有真的要分模型家族的实现才会读它（corpus 等不碰 modelFacts）。
           modelName: () => this.modelNameOf(host),
         });
@@ -1054,7 +1105,9 @@ export class HumanlikeRemakeWorld implements World {
           suppressStatic = result.suppressStatic === true;
         }
       }
-      const staticText = promptTextOf(pack.files, module.prompt);
+      const staticText = modulePromptText(module, pack.files, (item) =>
+        this.panelReadsOf(pack, item),
+      );
       if (!suppressStatic && staticText !== undefined) sections.push(staticText);
       if (dynamic !== undefined && dynamic.trim() !== '') sections.push(dynamic.trim());
     }
@@ -1129,7 +1182,10 @@ export class HumanlikeRemakeWorld implements World {
     }
 
     const why = skipped === undefined ? '未挂载' : SKIP_REASON_TEXT[skipped.reason];
-    const needsSpeaker = [...module.when, ...module.unless].some(
+    if (skipped?.reason === 'requires_unmet') {
+      return { ok: false, reason: requiresUnmetHint(moduleId, skipped.missing ?? []) };
+    }
+    const needsSpeaker = [...triggerTokensOf(module.when), ...module.unless].some(
       (token) => token === 'speaker_known' || token === 'speaker_unknown',
     );
     return {
@@ -1246,6 +1302,12 @@ export class HumanlikeRemakeWorld implements World {
     // 不可评估的模块不挂载，但要在目录里说清原因，不静默消失。
     for (const item of unevaluable) {
       requestable.push(`- ${item.id}：未挂载（引用了本次无法评估的触发词：${item.tokens.join('、')}）`);
+    }
+
+    // 依赖未挂载：与面板 / exec 同一句「暂时无法加载 + 解决办法」。
+    for (const skipped of plan.skipped) {
+      if (skipped.reason !== 'requires_unmet') continue;
+      requestable.push(`- ${requiresUnmetHint(skipped.id, skipped.missing ?? [])}`);
     }
 
     const header = `可用能力（包 ${pack.playbook.id}@${pack.playbook.version}，会话 ${session.id}）：`;
@@ -1389,7 +1451,7 @@ export class HumanlikeRemakeWorld implements World {
     if (duplicate !== undefined) return duplicate;
 
     const detail = availability.module.inject.includes('tool_receipt')
-      ? promptTextOf(pack.files, availability.module.prompt)
+      ? modulePromptText(availability.module, pack.files, (item) => this.panelReadsOf(pack, item))
       : undefined;
     // 同包人物档案端口：只读、按 personId 归一化查询；包内没有 affinity 或它本轮未挂载时为 undefined。
     const personProfile = this.personProfilePort(
@@ -1421,8 +1483,9 @@ export class HumanlikeRemakeWorld implements World {
       // 附件句柄解析：实现只能读已有附件，不能保存新附件。
       blob: (handle) => host.blob(handle),
       ...(personProfile === undefined ? {} : { personProfile }),
-      // 本包面板值（scene、optOut、retentionDays、promptBudget）只读端口。
-      panel: this.panelPortOf(pack),
+      // 本包面板值（scene、optOut、retentionDays、promptBudget）只读端口：
+      // 只给本模块 reads 声明过的键，按类型/范围/默认值解析，不是整份原始面板。
+      panel: this.modulePanelPort(pack, availability.module),
       ...(detail === undefined ? {} : { detail }),
       // 主动联系意图的登记入口：实现只能登记，发送由调度器另行决定。
       enqueueProactive: (declaration) =>
@@ -1630,6 +1693,8 @@ export class HumanlikeRemakeWorld implements World {
         return { snapshot: this.baseline.snapshot(), blocked: this.baseline.blockReason() ?? null };
       }
       if (method === 'acceptBaseline') return this.acceptBaselineRpc();
+      if (method === 'isolation') return this.isolationSnapshotRpc();
+      if (method === 'setIsolation') return this.setIsolationRpc(args);
       throw new Error(`未知的面板方法：${method}`);
     }
     return this.authorization.invoke(
@@ -1871,16 +1936,70 @@ export class HumanlikeRemakeWorld implements World {
 
   /* ── 预设与面板偏好 ───────────────────────────────────────────── */
 
+  /** 面板文件的解析结果（字段声明 + 默认值），按文件集合缓存，不每次重解析 YAML。 */
+  private panelDocumentOf(pack: LoadedPack): {
+    readonly specs: Record<string, PanelFieldSpec>;
+    readonly defaults: ReadonlyMap<string, unknown>;
+  } {
+    const cached = this.panelDocumentCache.get(pack.files);
+    if (cached !== undefined) return cached;
+    const document = {
+      specs: panelSpecs(pack.files, pack.playbook.panel),
+      defaults: panelDefaults(pack.files, pack.playbook.panel),
+    };
+    this.panelDocumentCache.set(pack.files, document);
+    return document;
+  }
+
+  /** 包内容的唯一哈希：隔离级别按它保存与查询，两处 RPC 共用同一个值。 */
+  private packContentHash(pack: LoadedPack): string {
+    const cached = this.contentHashCache.get(pack.files);
+    if (cached !== undefined) return cached;
+    const hash = contentHashOf([...pack.files].map(([path, text]) => ({ path, text })));
+    this.contentHashCache.set(pack.files, hash);
+    return hash;
+  }
+
   /**
    * 面板值只读端口：显式保存的值优先，否则取包面板声明的 default。
    * 实现（工具/附注）据此读 scene 等偏好，不直接摸设置文件。
    */
   private panelPortOf(pack: LoadedPack): (key: string) => unknown {
-    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const defaults = this.panelDocumentOf(pack).defaults;
     return (key) => {
       const values = this.ledger.panelValues(pack.playbook.id);
       return Object.hasOwn(values, key) ? values[key] : defaults.get(key);
     };
+  }
+
+  /**
+   * 模块作用域的面板端口：只回答该模块 `reads` 声明过的键，
+   * 并按字段声明的类型 / 范围 / 默认值解析。没声明的键返回 undefined，
+   * 工具和附注提供者拿不到整份原始面板。
+   */
+  private modulePanelPort(pack: LoadedPack, module: ModuleManifest): (key: string) => unknown {
+    const reads = module.reads ?? [];
+    if (reads.length === 0) return () => undefined;
+    const { specs } = this.panelDocumentOf(pack);
+    const values = this.ledger.panelValues(pack.playbook.id);
+    return (key) => {
+      if (!reads.includes(key)) return undefined;
+      return resolvePanelValue(key, specs[key], values).value;
+    };
+  }
+
+  /**
+   * 模块 reads 的解析值：按字段声明的类型 / 范围 / 默认值解析，
+   * 用于 {{panel.key}} 提示词模板与工具只读参数 ctx.panel。
+   * 没有 reads 时不提供（模板原样保留，工具拿不到面板值）。
+   */
+  private panelReadsOf(
+    pack: LoadedPack,
+    module: ModuleManifest,
+  ): Readonly<Record<string, unknown>> | undefined {
+    if (module.reads === undefined || module.reads.length === 0) return undefined;
+    const { specs } = this.panelDocumentOf(pack);
+    return resolvePanelReads(module.reads, specs, this.ledger.panelValues(pack.playbook.id));
   }
 
   /**
@@ -2013,6 +2132,23 @@ export class HumanlikeRemakeWorld implements World {
     };
   }
 
+  /**
+   * 依赖未满足的模块（静态规划：无当轮触发上下文，含当前停用/未授权）：
+   * 面板据此显示「暂时无法加载」与解决办法，与 list / exec 用同一句文案。
+   */
+  private requiresUnmetOf(
+    pack: LoadedPack,
+  ): Array<{ readonly id: string; readonly missing: readonly string[]; readonly hint: string }> {
+    const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
+    return plan.skipped
+      .filter((skipped) => skipped.reason === 'requires_unmet')
+      .map((skipped) => ({
+        id: skipped.id,
+        missing: [...(skipped.missing ?? [])],
+        hint: requiresUnmetHint(skipped.id, skipped.missing ?? []),
+      }));
+  }
+
   private panelSnapshot(): Record<string, unknown> {
     const shared = {
       presets: PRESET_NAMES.map((name) => ({ name, title: PRESET_TITLES[name] })),
@@ -2033,6 +2169,7 @@ export class HumanlikeRemakeWorld implements World {
         settings,
         rpBoostEffect: rpBoostEffect(settings.rpBoost, settings.preset, settings.customPrompt),
         modules: [],
+        unavailableModules: [],
         effective: [],
         policy: presetPolicy('custom'),
         cost: null,
@@ -2060,16 +2197,25 @@ export class HumanlikeRemakeWorld implements World {
       settings,
       rpBoostEffect: rpBoostEffect(settings.rpBoost, settings.preset, settings.customPrompt),
       ledgerError: this.ledger.error() ?? null,
-      modules: moduleKeys.map((key) => ({
-        key,
-        moduleId: moduleIdOf(key),
-        enabled: this.moduleEnabled(pack, key, defaults, settings.preset),
-        explicit: this.ledger.moduleSetting(pack.playbook.id, key) ?? null,
-      })),
+      modules: moduleKeys.map((key) => {
+        const moduleId = moduleIdOf(key);
+        const module = moduleId === undefined ? undefined : pack.modules.find((item) => item.id === moduleId);
+        return {
+          key,
+          moduleId,
+          enabled: this.moduleEnabled(pack, key, defaults, settings.preset),
+          explicit: this.ledger.moduleSetting(pack.playbook.id, key) ?? null,
+          // 模块目录显示它读哪些面板键、依赖哪些模块；没有就是空数组。
+          reads: module?.reads ?? [],
+          requires: module?.requires ?? [],
+        };
+      }),
       // 有效选择按当前包的模块表列出，不套默认包的 MODULE_IDS。
       effective: pack.modules
         .map((module) => module.id)
         .filter((moduleId) => selection[moduleId] === true),
+      // 依赖未满足的模块：面板显示「暂时无法加载」与解决办法，不静默消失。
+      unavailableModules: this.requiresUnmetOf(pack),
       policy: presetPolicy(settings.preset),
       cost: this.costOf(pack, selection, settings),
       undoAvailable: presetEditable && this.presetUndo?.packId === pack.playbook.id,
@@ -2091,7 +2237,12 @@ export class HumanlikeRemakeWorld implements World {
       pack.modules.filter((module) => selection[module.id] === true).map((module) => module.id),
     );
     // 与 renderStaticPrefix 同一个拼接函数：语感 + always + static_prefix 模块。
-    const prefix = staticPrefixParts(pack, settings, selected);
+    const prefix = staticPrefixParts(
+      pack,
+      settings,
+      selected,
+      this.ledger.panelValues(pack.playbook.id),
+    );
     const rows: Array<Record<string, unknown>> = [];
     let prefixModuleTokens = 0;
     let turnEventTokens = 0;
@@ -2100,7 +2251,8 @@ export class HumanlikeRemakeWorld implements World {
     let toolCount = 0;
     for (const module of pack.modules) {
       if (!selected.has(module.id)) continue;
-      const prompt = promptTextOf(pack.files, module.prompt) ?? '';
+      const prompt =
+        modulePromptText(module, pack.files, (item) => this.panelReadsOf(pack, item)) ?? '';
       const promptBytes = utf8Length(prompt);
       const promptTokens = Math.round(promptBytes / BYTES_PER_TOKEN);
       const tools = module.tools.filter((tool) => toolBlockedByPreset(settings.preset, tool) === undefined);
@@ -2296,6 +2448,122 @@ export class HumanlikeRemakeWorld implements World {
     });
   }
 
+  /**
+   * 脚本包隔离级别：当前包的内容哈希、保存过的选择与三级选项。
+   * 只读；没有任何包时 pack 为 null。
+   */
+  private isolationSnapshotRpc(): unknown {
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    if (pack === undefined) return { pack: null, options: ISOLATION_OPTIONS };
+    const hash = this.packContentHash(pack);
+    const store = new IsolationStore(this.opts.dataDir);
+    return {
+      pack: { id: pack.playbook.id, version: pack.playbook.version, hash },
+      choice: store.lookup(pack.playbook.id, hash),
+      options: ISOLATION_OPTIONS,
+      // 最近一次模块代码运行记录：block 不加载，未确认级别也不加载。
+      codeRuns: this.codeRuns,
+    };
+  }
+
+  /**
+   * 模块受审代码的唯一执行点：在包启用（start）与用户确认隔离级别之后运行。
+   * - 只走 runReviewed；隔离级别决定 worker / subprocess / block；
+   * - block 不加载任何代码；
+   * - 没有保存过隔离选择（needsPrompt）时不运行，等用户在面板确认；
+   * - 传给包代码的只有该模块 reads 解析出的只读面板值。
+   */
+  private async runPackModuleCode(): Promise<void> {
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    if (pack === undefined) {
+      this.codeRuns = [];
+      return;
+    }
+    const withCode = pack.modules.filter((module) => module.code !== undefined);
+    if (withCode.length === 0) {
+      this.codeRuns = [];
+      return;
+    }
+
+    const hash = this.packContentHash(pack);
+    const lookup = new IsolationStore(this.opts.dataDir).lookup(pack.playbook.id, hash);
+    const files = manifestEntriesOf([...pack.files].map(([path, text]) => ({ path, text })));
+    const runs: ModuleCodeRun[] = [];
+    for (const module of withCode) {
+      const file = module.code ?? '';
+      if (lookup.needsPrompt) {
+        runs.push({
+          moduleId: module.id,
+          file,
+          level: lookup.level,
+          ran: false,
+          reason: '等待用户在面板确认隔离级别：未确认前不加载代码',
+          notice: isolationNotice(lookup.level),
+        });
+        continue;
+      }
+      const resolved = resolveReviewedEntry(pack.dir, file, { kind: 'code' });
+      if (!resolved.ok) {
+        runs.push({
+          moduleId: module.id,
+          file,
+          level: lookup.level,
+          ran: false,
+          reason: resolved.reason,
+          notice: isolationNotice(lookup.level),
+        });
+        continue;
+      }
+      const result = await runReviewed({
+        level: lookup.level,
+        entry: resolved.entry,
+        packDir: pack.dir,
+        files,
+        context: reviewedContext(this.panelReadsOf(pack, module) ?? {}),
+      });
+      runs.push({
+        moduleId: module.id,
+        file,
+        level: lookup.level,
+        ran: result.ran,
+        ...(result.ran ? {} : { reason: result.reason }),
+        notice: result.notice,
+        ...(result.ran ? { output: result.output } : {}),
+      });
+    }
+    this.codeRuns = runs;
+  }
+
+  /**
+   * 用户选择隔离级别：按包 id + 内容哈希保存。
+   * 包内容一变，旧选择不再匹配，下次打开会重新询问（不继承旧确认）。
+   * 保存后立即按新级别运行一次模块代码（这是用户的显式选择，不是后台自动执行）。
+   */
+  private async setIsolationRpc(args: unknown[]): Promise<unknown> {
+    const input = args[0];
+    if (!isRecord(input)) throw new Error('setIsolation 只接受一个对象参数');
+    const level = input['level'];
+    if (!isIsolationLevel(level)) throw new Error('隔离级别只能是 worker / subprocess / block');
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    if (pack === undefined) throw new Error('没有启用的包，无法保存隔离级别');
+    const files = [...pack.files].map(([path, text]) => ({ path, text }));
+    if (!files.some((file) => ['code', 'script'].includes(classifyFile(file.path, file.text)))) {
+      throw new Error('这个包没有代码或脚本，不需要隔离级别');
+    }
+    const blocked = this.writerBlocked('panel');
+    if (blocked !== undefined) throw new Error(`隔离级别保存被拒：${blocked}`);
+    const hash = this.packContentHash(pack);
+    const store = new IsolationStore(this.opts.dataDir);
+    store.choose(pack.playbook.id, hash, level);
+    await this.runPackModuleCode();
+    return {
+      pack: { id: pack.playbook.id, version: pack.playbook.version, hash },
+      choice: store.lookup(pack.playbook.id, hash),
+      saved: true,
+      codeRuns: this.codeRuns,
+    };
+  }
+
   /** 面板可见的已挂载工具：id、级别、说明与权限。 */
   private panelTools(): PanelTool[] {
     if (!this.packState.ok) return [];
@@ -2421,6 +2689,8 @@ export class HumanlikeRemakeWorld implements World {
     // 首次挂载或游标回退只记基线：不追挂载前的历史，也不因回退长期不投递。
     this.establishBaseline(host);
     this.refresh();
+    // 受审代码在包启用后运行：隔离级别决定执行方式，block 不加载。
+    await this.runPackModuleCode();
     this.notePump.arm(host);
     this.ticker.start(() => this.refresh(), PACK_REFRESH_MS);
   }

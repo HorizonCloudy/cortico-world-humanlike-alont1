@@ -8,6 +8,8 @@
  * 空表等于沿用旧行为（未写设置一律启用），不让坏 YAML 把模块全部关掉。
  */
 import { parse } from 'yaml'
+import { isUnsafePanelKey } from './guards.ts'
+import type { PanelFieldSpec } from './reads.ts'
 
 /** 面板文档的一条：键与字段声明（字段声明可能是任何形状，由调用方判定）。 */
 export interface PanelEntry {
@@ -59,9 +61,46 @@ export function panelDefaults(
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return defaults
   for (const [key, field] of Object.entries(parsed as Record<string, unknown>)) {
+    if (isUnsafePanelKey(key)) continue
     if (field === null || typeof field !== 'object' || Array.isArray(field)) continue
     const record = field as Record<string, unknown>
     if (Object.hasOwn(record, 'default')) defaults.set(key, record['default'])
   }
   return defaults
+}
+
+/**
+ * 面板键 → 读取绑定需要的字段声明（type / default / min / max / values）。
+ * 坏 YAML 或形状不对时返回空表：合法包已过校验器，这里只服务运行期解析。
+ */
+export function panelSpecs(
+  files: ReadonlyMap<string, string>,
+  panelPath: string | undefined,
+): Record<string, PanelFieldSpec> {
+  const specs: Record<string, PanelFieldSpec> = {}
+  if (panelPath === undefined) return specs
+  const text = files.get(panelPath)
+  if (text === undefined) return specs
+  let parsed: unknown
+  try {
+    parsed = parse(text)
+  } catch {
+    return specs
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return specs
+  for (const [key, field] of Object.entries(parsed as Record<string, unknown>)) {
+    if (isUnsafePanelKey(key)) continue
+    if (field === null || typeof field !== 'object' || Array.isArray(field)) continue
+    const record = field as Record<string, unknown>
+    specs[key] = {
+      ...(typeof record['type'] === 'string' ? { type: record['type'] } : {}),
+      ...(Object.hasOwn(record, 'default') ? { default: record['default'] } : {}),
+      ...(typeof record['min'] === 'number' ? { min: record['min'] } : {}),
+      ...(typeof record['max'] === 'number' ? { max: record['max'] } : {}),
+      ...(Array.isArray(record['values'])
+        ? { values: record['values'].filter((value): value is string => typeof value === 'string') }
+        : {}),
+    }
+  }
+  return specs
 }

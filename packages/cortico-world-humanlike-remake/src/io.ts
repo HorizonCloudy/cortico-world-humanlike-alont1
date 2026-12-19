@@ -26,6 +26,18 @@ export function readJsonFile(path: string): JsonReadResult {
   }
 }
 
+/**
+ * 读一个 JSON 对象文件：缺失、坏 JSON 或顶层不是对象都返回 undefined。
+ * 信任锚与隔离选择共用这一份，不各自再判一次形状。
+ */
+export function readJsonObject(path: string): Record<string, unknown> | undefined {
+  const read = readJsonFile(path)
+  if (!read.ok) return undefined;
+  const value = read.value;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
 /** 读原字节；文件不存在返回 null，其它错误照常抛出（备份与回滚共用）。 */
 export function readBytesOrNull(path: string): Buffer | null {
   try {

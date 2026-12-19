@@ -10,12 +10,14 @@
  */
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   buildBundle,
+  bundleManifestText,
   parseBundle,
   validatePack,
 } from 'humanlike-playbook-schema';
@@ -29,6 +31,9 @@ import {
 } from '../src/index.ts';
 import { PendingStore } from '../src/pending.ts';
 import { IMPLEMENTATION_INFOS, type FetchPort } from '../src/registry.ts';
+import { IsolationStore } from '../src/reviewed/isolation.ts';
+import { contentHashOf } from '../src/reviewed/manifest.ts';
+import { TrustStore } from '../src/reviewed/trust.ts';
 import { ManualClock } from './helpers/clock.ts';
 import { tempDir, writePack } from './helpers/pack.ts';
 
@@ -391,4 +396,108 @@ test('元信息不一致：bundle 的 packMeta 与包根清单不同就拒绝', 
     assert.equal(plan.code, 'invalid-bundle');
     assert.match(plan.reason, /包元信息不一致/);
   }
+});
+
+/* ── 受审代码门禁 ─────────────────────────────────────────────── */
+
+/** 在最小包上加一个受审代码文件：根清单与模块都显式声明它。 */
+function codePackFiles(t: TestContext, id: string): PackFile[] {
+  const files = sourceFiles(t, id);
+  return [
+    ...files.map((file) => {
+      if (file.path === 'playbook.yaml') {
+        return {
+          ...file,
+          text: file.text.replace(
+            /(modules: \[[^\]]*\])/,
+            '$1\ncode: [modules/lookup/run.mjs]',
+          ),
+        };
+      }
+      if (file.path === 'modules/lookup/module.yaml') {
+        return { ...file, text: `${file.text}\ncode: modules/lookup/run.mjs\n` };
+      }
+      return file;
+    }),
+    { path: 'modules/lookup/run.mjs', text: 'export function run() { return 1 }\n' },
+  ];
+}
+
+/** 代码包的签名文本：签名覆盖规范化清单，不覆盖它自己。 */
+function signedBundleText(
+  files: readonly PackFile[],
+  keys: ReturnType<typeof generateKeyPairSync>,
+  publicKeyPem: string,
+): string {
+  const validation = validatePack({ files }, { implementations: TEST_IMPLEMENTATIONS });
+  assert.equal(validation.ok, true, validation.ok ? '' : JSON.stringify(validation.issues));
+  if (!validation.ok) throw new Error('夹具不合法');
+  const bundle = buildBundle(files, validation.playbook);
+  const signature = {
+    algorithm: 'ed25519' as const,
+    publicKey: publicKeyPem,
+    signature: sign(null, Buffer.from(bundleManifestText(bundle)), keys.privateKey).toString('base64'),
+  };
+  return JSON.stringify({ ...bundle, manifest: { ...bundle.manifest, signature } }, null, 2);
+}
+
+test('代码包：未签名拒绝；新键默认拒绝；显式确认后安装并固定信任、保存隔离级别', async (t) => {
+  const h = harness(t);
+  const keys = generateKeyPairSync('ed25519');
+  const publicKeyPem = keys.publicKey.export({ format: 'pem', type: 'spki' }).toString();
+  const id = 'code-pack';
+  const files = codePackFiles(t, id);
+
+  // 1. 未签名代码包：默认拒绝。
+  const unsigned = buildBundle(
+    files,
+    (() => {
+      const validation = validatePack({ files }, { implementations: TEST_IMPLEMENTATIONS });
+      assert.equal(validation.ok, true, validation.ok ? '' : JSON.stringify(validation.issues));
+      if (!validation.ok) throw new Error('夹具不合法');
+      return validation.playbook;
+    })(),
+  );
+  const noSignature = await h.manager.planImport({ kind: 'paste', text: JSON.stringify(unsigned) });
+  assert.equal(noSignature.ok, false);
+  if (!noSignature.ok) assert.equal(noSignature.code, 'unsigned-code');
+
+  // 2. 有签名但公钥第一次出现：默认拒绝（TOFU 需要用户确认）。
+  const text = signedBundleText(files, keys, publicKeyPem);
+  const newKey = await h.manager.planImport({ kind: 'paste', text });
+  assert.equal(newKey.ok, false);
+  if (!newKey.ok) {
+    assert.equal(newKey.code, 'untrusted-key');
+    assert.match(newKey.reason, /第一次出现/);
+  }
+
+  // 3. 用户确认后可以预览；预览列出代码文件、签名/信任与隔离选项。
+  const confirmed = await h.manager.planImport({ kind: 'paste', text }, { acceptNewKey: true });
+  assert.equal(confirmed.ok, true, confirmed.ok ? '' : confirmed.reason);
+  if (!confirmed.ok) return;
+  assert.equal(confirmed.proposal.review?.signature, 'valid');
+  assert.equal(confirmed.proposal.review?.trust, 'new');
+  assert.deepEqual(confirmed.proposal.review?.codeFiles, ['modules/lookup/run.mjs']);
+  assert.equal(confirmed.proposal.review?.isolation?.needsPrompt, true);
+  assert.match(confirmed.proposal.review?.previewText ?? '', /b\. worker/);
+  assert.match(confirmed.proposal.review?.previewText ?? '', /modules\/lookup\/run\.mjs/);
+
+  // 4. 安装：固定公钥、按内容哈希保存用户选的隔离级别。
+  const applied = h.manager.apply(confirmed.proposal, confirmed.proposal.confirmToken, {
+    isolation: 'block',
+  });
+  assert.equal(applied.ok, true, applied.ok ? '' : applied.reason);
+  assert.deepEqual(new TrustStore(h.dataDir).anchors(), { [id]: publicKeyPem });
+  const installed = readPackDirectory(join(h.userRoot, id));
+  const hash = contentHashOf(installed);
+  assert.deepEqual(new IsolationStore(h.dataDir).lookup(id, hash), {
+    level: 'block',
+    needsPrompt: false,
+    changed: false,
+  });
+
+  // 5. 已固定的键再导入：不再需要确认。
+  const again = await h.manager.planImport({ kind: 'paste', text });
+  assert.equal(again.ok, false);
+  if (!again.ok) assert.equal(again.code, 'unchanged');
 });

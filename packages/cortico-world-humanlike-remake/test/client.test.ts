@@ -6,6 +6,15 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { JSDOM } from 'jsdom';
+import {
+  SANDBOX_FORBIDDEN_TOKENS,
+  SANDBOX_IFRAME_SANDBOX,
+  checkSandboxMessage,
+  isSandboxMessage,
+  sandboxCsp,
+  sandboxDocument,
+} from 'humanlike-playbook-schema';
 import { AUTHORIZATION_PANEL } from '../src/index.ts';
 import client from '../webui/client.js';
 import { PACKAGE_DIR } from './helpers/world.ts';
@@ -614,4 +623,95 @@ test('口风校准面板：挂载读 snapshot，五项设置、恢复默认与�
   for (const method of ['setScene', 'setRetention', 'setMinSamples', 'setMaxTells', 'setBudget', 'prune']) {
     assert.ok(methods.includes(method), `没有调用 ${method}`);
   }
+});
+
+test('UI 沙箱助手：iframe 只允许 allow-scripts，CSP 挡网络，消息校验不看 origin', () => {
+  const sandbox = client.sandbox;
+  assert.equal(sandbox.iframeSandbox, 'allow-scripts');
+  for (const token of ['allow-same-origin', 'allow-top-navigation', 'allow-popups']) {
+    assert.equal(sandbox.forbiddenTokens.includes(token), true, token);
+    assert.equal(sandbox.iframeSandbox.includes(token), false, token);
+  }
+  const csp = sandbox.csp();
+  assert.match(csp, /default-src 'none'/);
+  assert.match(csp, /connect-src 'none'/);
+  assert.match(csp, /script-src 'none'/);
+  assert.match(sandbox.csp('n1'), /script-src 'nonce-n1'/);
+
+  const doc = sandbox.document({ html: '<p>hi</p>', script: 'parent.postMessage({}, "*")', nonce: 'n1' });
+  assert.ok(doc.indexOf('Content-Security-Policy') < doc.indexOf('<p>hi</p>'));
+  assert.match(doc, /<script nonce="n1">/);
+
+  const message = { type: 'humanlike-sandbox', id: 'req-1' };
+  assert.equal(sandbox.isMessage(message), true);
+  assert.equal(sandbox.isMessage({ ...message, extra: 1 }), false);
+  assert.equal(sandbox.acceptMessage(message, { sourceMatches: true, expectedId: 'req-1' }).ok, true);
+  assert.equal(sandbox.acceptMessage(message, { sourceMatches: false }).ok, false);
+  assert.equal(sandbox.acceptMessage(message, { sourceMatches: true, expectedId: 'req-2' }).ok, false);
+});
+
+test('UI 沙箱与共享 sandbox.ts 逐项一致（防两份实现漂移）', () => {
+  const sandbox = client.sandbox;
+  assert.equal(sandbox.iframeSandbox, SANDBOX_IFRAME_SANDBOX);
+  assert.deepEqual([...sandbox.forbiddenTokens], [...SANDBOX_FORBIDDEN_TOKENS]);
+  assert.equal(sandbox.csp(), sandboxCsp());
+  assert.equal(sandbox.csp('n1'), sandboxCsp({ nonce: 'n1' }));
+  const options = { html: '<p>x</p>', svg: '<svg></svg>', script: 'y()', style: 'p{}', nonce: 'n1', title: 't' };
+  assert.equal(sandbox.document(options), sandboxDocument(options));
+  for (const sample of [
+    { type: 'humanlike-sandbox', id: 'a' },
+    { type: 'humanlike-sandbox', id: 'a', payload: 1 },
+    { type: 'other', id: 'a' },
+    { type: 'humanlike-sandbox', id: 'bad id' },
+    { type: 'humanlike-sandbox', id: 'a', extra: 1 },
+    null,
+  ]) {
+    assert.equal(sandbox.isMessage(sample), isSandboxMessage(sample), JSON.stringify(sample));
+  }
+  const message = { type: 'humanlike-sandbox', id: 'a' };
+  for (const check of [{ sourceMatches: true }, { sourceMatches: false }, { sourceMatches: true, expectedId: 'b' }]) {
+    assert.equal(
+      sandbox.acceptMessage(message, check).ok,
+      checkSandboxMessage(message, check).ok,
+      JSON.stringify(check),
+    );
+  }
+});
+
+test('UI 沙箱：真 iframe 只用 allow-scripts + srcdoc，消息按 event.source 与 schema 过滤', (t) => {
+  const dom = new JSDOM('<!doctype html><body></body>');
+  t.after(() => dom.window.close());
+  const doc = dom.window.document;
+  const frame = client.sandbox.createFrame({ h: (tag: string) => doc.createElement(tag) }, {
+    html: '<p>hi</p>',
+    nonce: 'n1',
+  }) as unknown as {
+    frame: {
+      tagName: string;
+      getAttribute(name: string): string | null;
+      contentWindow: unknown;
+    };
+    handle(event: { source: unknown; data: unknown }): { ok: boolean };
+    onMessage(fn: (message: unknown) => void): void;
+    dispose(): void;
+  };
+  doc.body.append(frame.frame as unknown as Node);
+  assert.equal(frame.frame.tagName, 'IFRAME');
+  assert.equal(frame.frame.getAttribute('sandbox'), 'allow-scripts');
+  assert.match(frame.frame.getAttribute('srcdoc') ?? '', /Content-Security-Policy/);
+  assert.match(frame.frame.getAttribute('srcdoc') ?? '', /<p>hi<\/p>/);
+
+  const received: unknown[] = [];
+  frame.onMessage((message) => received.push(message));
+  const message = { type: 'humanlike-sandbox', id: 'req-1' };
+  assert.equal(frame.handle({ source: frame.frame.contentWindow, data: message }).ok, true);
+  assert.deepEqual(received, [message]);
+  // 来源窗口不对：即使 schema 正确也丢弃。
+  assert.equal(frame.handle({ source: dom.window, data: message }).ok, false);
+  // 来源对但 schema 不对：丢弃。
+  assert.equal(
+    frame.handle({ source: frame.frame.contentWindow, data: { ...message, extra: 1 } }).ok,
+    false,
+  );
+  frame.dispose();
 });

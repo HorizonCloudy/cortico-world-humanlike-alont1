@@ -35,7 +35,7 @@
  */
 import type { EventEnvelope, EventTag } from 'cortico/core/types.ts';
 import type { WorldHost } from 'cortico/core/types.ts';
-import { TRIGGER_VOCABULARY, planTurn } from 'humanlike-playbook-schema';
+import { TRIGGER_VOCABULARY, planTurn, triggerTokensOf } from 'humanlike-playbook-schema';
 import type { ModuleManifest, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
 import { channelTexts } from './channels.ts';
 import { WORLD_ID } from './identity.ts';
@@ -524,7 +524,7 @@ export function missingTriggerTokens(
   module: ModuleManifest,
   evaluable: ReadonlySet<string>,
 ): string[] {
-  const tokens = [...new Set([...module.when, ...module.unless])];
+  const tokens = [...new Set([...triggerTokensOf(module.when), ...module.unless])];
   return tokens.filter(
     (token) => token !== 'always' && TRIGGER_VOCABULARY.includes(token) && !evaluable.has(token),
   );
@@ -547,7 +547,7 @@ export function planEvaluated(
       usable.push(module);
       continue;
     }
-    const tokens = [...module.when, ...module.unless];
+    const tokens = [...triggerTokensOf(module.when), ...module.unless];
     if (tokens.some((token) => !TRIGGER_VOCABULARY.includes(token))) {
       usable.push(module);
       continue;

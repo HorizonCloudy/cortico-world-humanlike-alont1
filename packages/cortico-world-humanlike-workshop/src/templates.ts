@@ -46,6 +46,8 @@ function familyTemplateFiles(author: string): PackFile[] {
         path: 'modules/memory/module.yaml',
         text: [
           'id: memory',
+          '# when 也支持 {all, any, none} 布尔树；推荐平铺或一层嵌套：',
+          '# when: {all: [direct_request], any: [scene_group], none: [quoted_only]}',
           'when: [always]',
           'unless: []',
           'inject: [static_prefix, turn_event]',

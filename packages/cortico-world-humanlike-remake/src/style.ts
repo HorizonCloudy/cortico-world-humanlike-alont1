@@ -6,7 +6,9 @@
  * 面板值（rpBoost、customPrompt）运行期可改；改一次就视为一次新的启用状态，
  * 显式失效前缀缓存（见 README）。
  */
-import { promptTextOf } from './channels.ts';
+import { panelSpecs, resolvePanelReads } from 'humanlike-playbook-schema';
+import type { ModuleManifest } from 'humanlike-playbook-schema';
+import { modulePromptText } from './channels.ts';
 import type { LoadedPack } from './loader.ts';
 import type { PackPanelSettings, RpBoostMode } from './panel-settings.ts';
 import type { PresetName } from './presets.ts';
@@ -102,12 +104,21 @@ export interface StaticPrefixParts {
 /**
  * 组装静态前缀的固定部分。renderStaticPrefix（真实挂载）与成本预览（按有效选择）
  * 共用它，两处不再各写一遍拼接；模块正文按 inject 通道筛选，不把所有正文都算进来。
+ *
+ * storedPanel 是该包已保存的面板值：模块的 reads 按字段声明解析后渲染
+ * {{panel.key}}；不传时按空表解析（全部用默认值）。
  */
 export function staticPrefixParts(
   pack: LoadedPack,
   settings: PackPanelSettings,
   moduleIds: ReadonlySet<string>,
+  storedPanel: Readonly<Record<string, unknown>> = {},
 ): StaticPrefixParts {
+  const specs = panelSpecs(pack.files, pack.playbook.panel);
+  const panelOf = (module: ModuleManifest): Readonly<Record<string, unknown>> | undefined =>
+    module.reads === undefined || module.reads.length === 0
+      ? undefined
+      : resolvePanelReads(module.reads, specs, storedPanel);
   const style = renderRpBoost(
     settings.rpBoost,
     settings.preset,
@@ -119,7 +130,7 @@ export function staticPrefixParts(
   const modules: Array<{ id: string; text: string }> = [];
   for (const module of pack.modules) {
     if (!moduleIds.has(module.id) || !module.inject.includes('static_prefix')) continue;
-    const text = promptTextOf(pack.files, module.prompt);
+    const text = modulePromptText(module, pack.files, panelOf);
     if (text !== undefined) modules.push({ id: module.id, text });
   }
   const text = [style, always, ...modules.map((module) => module.text)]
@@ -133,6 +144,7 @@ export function staticPrefixText(
   pack: LoadedPack,
   settings: PackPanelSettings,
   moduleIds: ReadonlySet<string>,
+  storedPanel: Readonly<Record<string, unknown>> = {},
 ): string {
-  return staticPrefixParts(pack, settings, moduleIds).text;
+  return staticPrefixParts(pack, settings, moduleIds, storedPanel).text;
 }

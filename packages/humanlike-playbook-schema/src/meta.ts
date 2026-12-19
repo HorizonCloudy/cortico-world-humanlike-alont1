@@ -9,6 +9,7 @@
  *
  * 这里不写任何制作者名字：固定致谢（HorizonCloudy、ALonT1）属于本项目，留在工坊。
  */
+import { compareCodePoints } from './hash.ts'
 
 /** author / credits 的取值：单个字符串或字符串数组。 */
 export type PackMetaField = string | readonly string[]
@@ -157,6 +158,23 @@ export function packMetaDigestText(meta: PackMeta): string {
     parts.push(`${JSON.stringify(field.key)}:${JSON.stringify(value)}`)
   }
   return `{${parts.join(',')}}`
+}
+
+/**
+ * 规范化 JSON 文本：对象键按码点排序、数组保序、原始值走 JSON.stringify。
+ * 签名覆盖的文本用它编码：同一份值不因键的插入顺序不同而得到不同签名。
+ * 只接受 JSON 值（undefined / 函数 / 符号按 JSON 语义丢弃或变 null）。
+ */
+export function stableJsonText(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null'
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableJsonText(item)).join(',')}]`
+  }
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort(compareCodePoints)
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableJsonText(record[key])}`).join(',')}}`
 }
 
 /**

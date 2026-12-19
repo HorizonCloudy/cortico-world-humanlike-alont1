@@ -18,6 +18,10 @@ export interface ModuleFixture {
   readonly priority?: number;
   readonly prompt?: string;
   readonly enabledBy?: string;
+  /** 模块读取的面板键：工具 ctx.panel 与 {{panel.key}} 都只认这些。 */
+  readonly reads?: readonly string[];
+  /** 模块的受审代码入口（相对包根）；对应文件写在 PackFixture.code 里。 */
+  readonly code?: string;
   readonly tools?: readonly ToolFixture[];
 }
 
@@ -29,6 +33,8 @@ export interface PackFixture {
   readonly always?: string;
   /** 面板键：写一个最小合法面板文件，供模块的 enabledBy 引用。 */
   readonly panelKeys?: readonly string[];
+  /** 受审代码文件：路径 → 正文；每个路径都写进根清单 code。 */
+  readonly code?: Readonly<Record<string, string>>;
 }
 
 export function tempDir(prefix: string): string {
@@ -79,6 +85,8 @@ function moduleYaml(module: ModuleFixture): string {
     `inject: [${(module.inject ?? ['static_prefix']).join(', ')}]`,
     ...(module.priority === undefined ? [] : [`priority: ${module.priority}`]),
     ...(module.enabledBy === undefined ? [] : [`enabledBy: ${module.enabledBy}`]),
+    ...(module.reads === undefined ? [] : [`reads: [${module.reads.join(', ')}]`]),
+    ...(module.code === undefined ? [] : [`code: ${module.code}`]),
     `prompt: modules/${module.id}/prompt.md`,
   ];
   if (tools.length === 0) {
@@ -112,6 +120,12 @@ export function writePack(root: string, fixture: PackFixture = {}): string {
   }
 
   mkdirSync(dir, { recursive: true });
+  const codeFiles = Object.keys(fixture.code ?? {});
+  for (const [path, text] of Object.entries(fixture.code ?? {})) {
+    const full = join(dir, path);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, text, 'utf8');
+  }
   if (fixture.always !== undefined) {
     writeFileSync(join(dir, 'always.md'), fixture.always, 'utf8');
   }
@@ -137,6 +151,7 @@ export function writePack(root: string, fixture: PackFixture = {}): string {
       'schemaVersion: 1',
       'hostApi: 6',
       `modules: [${modulePaths.join(', ')}]`,
+      ...(codeFiles.length === 0 ? [] : [`code: [${codeFiles.join(', ')}]`]),
       ...(fixture.always === undefined ? [] : ['always: always.md']),
       ...(fixture.panelKeys === undefined ? [] : ['panel: panel/fields.yaml']),
       '',

@@ -24,6 +24,7 @@ import {
   TRIGGER_VOCABULARY,
   normalizePath,
   planTurn,
+  requiresUnmetHint,
   utf8Length,
   validatePack,
 } from 'humanlike-playbook-schema';
@@ -38,6 +39,9 @@ import type {
   TurnFacts,
   TurnPlan,
   ValidationIssue,
+  WhenExpr,
+  WhenNode,
+  WhenOperand,
 } from 'humanlike-playbook-schema';
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts';
 
@@ -246,6 +250,33 @@ function planPreview(spec: SectionSpec): SectionResult {
   };
 }
 
+/**
+ * when 的结构化文本：布尔树按 all/any/none 原样显示，不压平成「a+b」。
+ * 空数组按数学语义标注（all/none 真、any 假），不让读者以为它是「无条件」。
+ */
+export function whenText(expr: WhenOperand): string {
+  if (typeof expr === 'string') return expr;
+  if (Array.isArray(expr)) {
+    const items = expr as readonly WhenOperand[];
+    return items.length === 0 ? '（空数组：恒真）' : items.map((item) => whenText(item)).join(' + ');
+  }
+  const node = expr as WhenNode;
+  const parts: string[] = [];
+  for (const key of ['all', 'any', 'none'] as const) {
+    const operand = node[key];
+    if (operand === undefined) continue;
+    parts.push(`${key}(${operandText(key, operand)})`);
+  }
+  return parts.length === 0 ? '（空节点）' : parts.join(' 且 ');
+}
+
+function operandText(key: 'all' | 'any' | 'none', operand: WhenOperand): string {
+  if (Array.isArray(operand) && operand.length === 0) {
+    return key === 'any' ? '空数组=假' : '空数组=真';
+  }
+  return whenText(operand);
+}
+
 function catalogText(playbook: Playbook, modules: readonly ModuleManifest[]): string {
   const lines = [`包 ${playbook.id}@${playbook.version} 的模块目录：`];
   for (const module of modules) {
@@ -253,11 +284,13 @@ function catalogText(playbook: Playbook, modules: readonly ModuleManifest[]): st
     lines.push(
       [
         `- ${module.id}`,
-        `when: ${module.when.join('+') || '（空）'}`,
+        `when: ${whenText(module.when as WhenExpr)}`,
         `unless: ${module.unless.join('+') || '无'}`,
         `inject: ${module.inject.join('、')}`,
         `priority: ${module.priority === undefined ? '未声明' : String(module.priority)}`,
         `conflictGroup: ${module.conflictGroup ?? '无'}`,
+        `reads: ${module.reads?.join('、') ?? '无'}`,
+        `requires: ${module.requires?.join('、') ?? '无'}`,
         `prompt: ${module.prompt}`,
         `tools: ${tools}`,
       ].join('；'),
@@ -306,6 +339,14 @@ export function previewPack(files: readonly PackFile[], facts: TurnFacts): Previ
   };
   const staticPlan = planTurn(modules, packOpenFacts);
   const turnPlan = planTurn(modules, facts);
+
+  // requires 未满足：与壳的 list / exec 同一句「暂时无法加载 + 解决办法」，两处不各写文案。
+  const unmet = new Map<string, string[]>();
+  for (const skipped of [...staticPlan.skipped, ...turnPlan.skipped]) {
+    if (skipped.reason !== 'requires_unmet') continue;
+    if (!unmet.has(skipped.id)) unmet.set(skipped.id, [...(skipped.missing ?? [])]);
+  }
+  for (const [id, missing] of unmet) notes.push(requiresUnmetHint(id, missing));
 
   const staticPreview = planPreview({
     scope: 'static_prefix',

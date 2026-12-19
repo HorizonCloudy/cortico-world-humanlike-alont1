@@ -24,4 +24,5 @@ inject: [turn_event]
 priority: 40
 prompt: modules/humanizer/prompt.md
 enabledBy: humanizer.enabled
+reads: [humanizer.scene, humanizer.retentionDays, humanizer.minSamples, humanizer.maxTells, humanizer.promptBudget]
 tools: []

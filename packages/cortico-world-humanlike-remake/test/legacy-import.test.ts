@@ -140,8 +140,10 @@ function fixture(t: TestContext, options: FixtureOptions = {}): Fixture {
     }
   }
   const settingsPath = join(dataDir, 'humanlike-remake', 'settings.json');
-  if (options.settings !== undefined) writeSettings(settingsPath, options.settings);
   const clock = options.clock ?? new ManualClock();
+  // 夹具的时间必须与台账同源：台账读入时会核每级 TTL 上限，用真实时钟写 expiresAt、
+  // 再让手动时钟（固定基准日）去读，A 级记录会在基准日过去约一天后被判超限丢弃。
+  if (options.settings !== undefined) writeSettings(settingsPath, options.settings, clock.wallNow());
   const ledger = new AuthorizationLedger(settingsPath, () => undefined, { clock });
   const importer = new LegacyImporter({
     botDir,

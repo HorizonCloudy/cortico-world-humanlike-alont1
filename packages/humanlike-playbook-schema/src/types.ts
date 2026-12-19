@@ -8,6 +8,28 @@ export type HostApi = number | string
 export type JsonObject = Record<string, unknown>
 
 /**
+ * 触发表达（ADR 0006）：when 支持布尔树，unless 仍是触发词数组。
+ *
+ * - 字符串：一个触发原子；
+ * - 数组：全部满足（AND，保持旧语义）；数组为空时恒真；
+ * - 对象：`all` / `any` / `none` 三个子句可以并存（并存即 AND），可任意嵌套。
+ *   子句的操作数可以是字符串、数组或另一个节点。
+ *
+ * 空数组按数学语义：all 为真、any 为假、none 为真。
+ * 触发词表仍然封闭：树里出现的每个原子都必须来自 TRIGGER_VOCABULARY。
+ */
+export type WhenOperand = string | readonly WhenOperand[] | WhenNode
+
+export interface WhenNode {
+  readonly all?: WhenOperand
+  readonly any?: WhenOperand
+  readonly none?: WhenOperand
+}
+
+/** 规范化后的顶层 when：字符串在解析时归一成单元素数组。 */
+export type WhenExpr = readonly string[] | WhenNode
+
+/**
  * 根清单的声明。
  * author / credits / license / homepage 是包元信息（见 meta.ts）：校验器原样带回，
  * 数组已去重；没声明就没有对应键。
@@ -31,6 +53,12 @@ export interface Playbook extends PackMeta {
    * 缺省是封闭语法（closed）；旧包显式写 legacy 才退回只查 id。
    */
   testsSyntax?: 'closed' | 'legacy'
+  /** 受审代码文件（.js/.mjs）：根清单显式列出，包内不得有未声明的代码。 */
+  code?: readonly string[]
+  /** 脚本类文件（.sh/.ps1/.py…）：按脚本包处理，同样必须显式列出。 */
+  scripts?: readonly string[]
+  /** 沙箱 UI 文件（.html/.svg）：只在 iframe 沙箱里显示，必须显式列出。 */
+  ui?: readonly string[]
 }
 
 export interface ToolBinding {
@@ -43,7 +71,8 @@ export interface ToolBinding {
 
 export interface ModuleManifest {
   id: string
-  when: readonly string[]
+  /** 触发表达：旧包是触发词数组；新包可用 { all, any, none } 布尔树。 */
+  when: WhenExpr
   unless: readonly string[]
   /** 注入通道：static_prefix 固定前缀、turn_event 当轮事件附注、tool_receipt 工具回执。 */
   inject: readonly InjectionChannel[]
@@ -51,6 +80,19 @@ export interface ModuleManifest {
   conflictGroup?: string
   prompt: string
   enabledBy?: string
+  /**
+   * 面板读取绑定：模块声明它读取哪些面板键（如 social.scene）。
+   * 校验期要求键存在；运行期按字段类型、范围与默认值解析，进 `{{panel.key}}`
+   * 提示词模板与工具只读参数 ctx.panel。
+   */
+  reads?: readonly string[]
+  /**
+   * 模块依赖：这些模块必须先挂载。缺失或因冲突未挂载时本模块不加载；
+   * 依赖成环是校验错误。
+   */
+  requires?: readonly string[]
+  /** 模块的受审代码入口（包内 .js/.mjs，必须在根清单 code 里声明）。 */
+  code?: string
   tools: readonly ToolBinding[]
 }
 

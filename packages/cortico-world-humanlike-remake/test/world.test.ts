@@ -18,6 +18,7 @@ import {
   loadPack,
   moduleSwitchKey,
   readLegacyEnableGate,
+  readPackDirectory,
   sessionScope,
 } from '../src/index.ts';
 import type { LegacyGate } from '../src/index.ts';
@@ -27,6 +28,8 @@ import { EMOTION_PANEL } from '../src/implementations/emotion.ts';
 import { CORPUS_PANEL } from '../src/implementations/corpus.ts';
 import { HUMANIZER_PANEL } from '../src/implementations/humanizer.ts';
 import { IMPLEMENTATIONS, ImplementationArgError, type RegisteredImplementation } from '../src/registry.ts';
+import { IsolationStore } from '../src/reviewed/isolation.ts';
+import { contentHashOf } from '../src/reviewed/manifest.ts';
 import type { WritePhase } from '../src/writer.ts';
 import type { GrantSeed } from './helpers/grants.ts';
 import { seedGrant, writeSettings } from './helpers/grants.ts';
@@ -55,6 +58,8 @@ interface HarnessOptions {
   readonly grants?: readonly GrantFixture[];
   readonly always?: string;
   readonly panelKeys?: readonly string[];
+  /** 受审代码文件：路径 → 正文；每个路径都写进根清单 code。 */
+  readonly code?: Readonly<Record<string, string>>;
   /** 第一次 pushDeferred 抛错，用来验证附注队列失败后可恢复。 */
   readonly failDeferredOnce?: boolean;
   /**
@@ -121,6 +126,7 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
     modules: options.modules,
     always: options.always,
     panelKeys: options.panelKeys,
+    ...(options.code === undefined ? {} : { code: options.code }),
   });
   const settingsPath = join(dataDir, 'humanlike-remake', 'settings.json');
   if (options.grants !== undefined && options.grants.length > 0) writeGrants(settingsPath, options.grants);
@@ -1781,4 +1787,105 @@ test('无来信批次让当轮上下文失效', async (t) => {
   });
   assert.equal(await h.host.renderNext(), null);
   assert.doesNotMatch(textOf(await callList(h.world)), /lookup\/lookup_local/);
+});
+
+test('reads：工具 ctx.panel 只给声明过的键，并按字段默认值解析', async (t) => {
+  const seen: Array<[string, unknown]> = [];
+  const probe: RegisteredImplementation = {
+    id: 'test.panel_probe',
+    permissions: ['session.read.probe'],
+    description: '测试实现：读 ctx.panel',
+    run: async (_args, ctx) => {
+      seen.push(['flag.on', ctx.panel?.('flag.on')]);
+      seen.push(['secret.key', ctx.panel?.('secret.key')]);
+      seen.push(['level.count', ctx.panel?.('level.count')]);
+      return { text: 'ok' };
+    },
+  };
+  const h = await harness(t, {
+    modules: [
+      defaultModule({
+        id: 'probe',
+        reads: ['flag.on', 'level.count'],
+        tools: [
+          { id: 'probe_tool', implementation: 'test.panel_probe', permissions: ['session.read.probe'] },
+        ],
+      }),
+    ],
+    panelKeys: ['flag.on', 'secret.key', 'level.count'],
+    implementations: new Map([['test.panel_probe', probe]]),
+    start: false,
+  });
+  // 两项存了值：只有 reads 里的 flag.on 能被工具读到；level.count 没存过，用字段默认值 true。
+  writeSettings(h.settingsPath, {
+    grants: [{ toolId: 'probe_tool' }],
+    panel: { 'test-pack': { 'flag.on': false, 'secret.key': 'hidden' } },
+  });
+  await h.world.start(h.host);
+
+  const outcome = await callExec(h.world, {
+    operationId: 'op-reads',
+    packVersion: '0.1.0',
+    moduleId: 'probe',
+    toolId: 'probe_tool',
+    args: {},
+  });
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+  assert.deepEqual(seen, [
+    ['flag.on', false],
+    // 没在 reads 里声明：即使设置里存了值也读不到。
+    ['secret.key', undefined],
+    ['level.count', true],
+  ]);
+});
+
+test('模块受审代码：block 不加载，worker 运行且只拿到 reads 解析的面板值', async (t) => {
+  const markerDir = tempDir('module-code-');
+  t.after(() => rmSync(markerDir, { recursive: true, force: true }));
+  const marker = join(markerDir, 'ran.txt');
+  const source = [
+    "import { writeFileSync } from 'node:fs';",
+    'export async function run(context) {',
+    `  writeFileSync(${JSON.stringify(marker)}, 'ran');`,
+    '  return { panel: context.panel };',
+    '}',
+    '',
+  ].join('\n');
+
+  const boot = async (level: 'block' | 'worker') => {
+    const h = await harness(t, {
+      modules: [
+        defaultModule({
+          id: 'codey',
+          when: ['always'],
+          inject: ['turn_event'],
+          tools: [],
+          reads: ['probe.value'],
+          code: 'modules/codey/hook.mjs',
+        }),
+      ],
+      panelKeys: ['probe.value'],
+      code: { 'modules/codey/hook.mjs': source },
+      start: false,
+    });
+    const packDir = join(h.dataDir, 'humanlike-remake', 'packs', 'test-pack');
+    // 预置隔离确认：内容哈希与将要加载的包一致。
+    new IsolationStore(h.dataDir).choose('test-pack', contentHashOf(readPackDirectory(packDir)), level);
+    await h.world.start(h.host);
+    const snapshot = (await h.world.webUi().invoke?.('authorization', 'isolation', [])) as {
+      codeRuns: Array<{ level: string; ran: boolean; output?: unknown; reason?: string }>;
+    };
+    return { h, run: snapshot.codeRuns[0] };
+  };
+
+  const blocked = await boot('block');
+  assert.equal(blocked.run?.level, 'block');
+  assert.equal(blocked.run?.ran, false);
+  assert.equal(existsSync(marker), false, 'block 不加载代码，更不能执行');
+
+  const ran = await boot('worker');
+  assert.equal(ran.run?.level, 'worker');
+  assert.equal(ran.run?.ran, true, ran.run?.reason);
+  assert.deepEqual(ran.run?.output, { panel: { 'probe.value': true } });
+  assert.equal(existsSync(marker), true, 'worker 里代码真的执行了');
 });

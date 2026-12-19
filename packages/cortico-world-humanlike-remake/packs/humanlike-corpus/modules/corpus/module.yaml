@@ -10,6 +10,7 @@ inject: [turn_event, tool_receipt]
 priority: 50
 prompt: modules/corpus/prompt.md
 enabledBy: corpus.enabled
+reads: [corpus.scene, corpus.retentionDays, corpus.promptBudget]
 tools:
   - id: corpus_import_local
     implementation: builtin.corpus_import_local

@@ -19,7 +19,10 @@
  * 哈希是手写的 sha256（不用 node:crypto），共享包在浏览器与 Node 里都能跑。
  */
 import { MAX_FILES, MAX_FILE_BYTES, ROOT_FILE, SCHEMA_VERSION, WORLD_API } from './constants.ts'
-import { utf8Length } from './measure.ts'
+import { fileManifest, type FileManifestEntry } from './files.ts'
+import { pemPublicKeyProblem } from './guards.ts'
+import { compareCodePoints, sha256Hex, sortBundleFiles } from './hash.ts'
+export { compareCodePoints, sha256Hex, sortBundleFiles } from './hash.ts'
 import {
   PACK_META_FIELDS,
   PACK_META_KEYS,
@@ -131,132 +134,6 @@ export function bundleFailure(
 export const cancelledFailure = (): BundleFailure =>
   bundleFailure(BUNDLE_ERROR_CODES.CANCELLED, BUNDLE_CANCELLED_MESSAGE)
 
-/* ── sha256：纯 TS，不依赖 node 或 DOM ─────────────────────────── */
-
-const SHA256_K = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-])
-
-const SHA256_H = new Uint32Array([
-  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-])
-
-/** 循环右移；bits 取 1–31。 */
-const rotr = (value: number, bits: number): number => (value >>> bits) | (value << (32 - bits))
-
-/**
- * UTF-8 编码，与 TextEncoder / Buffer 逐字节一致：
- * 合法代理对编码成 4 字节，落单的代理替换成 U+FFFD（不编出代理自身的 3 字节）。
- */
-function utf8Bytes(text: string): Uint8Array {
-  const out = new Uint8Array(utf8Length(text))
-  let at = 0
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index)
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = text.charCodeAt(index + 1)
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        const point = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00)
-        out[at++] = 0xf0 | (point >> 18)
-        out[at++] = 0x80 | ((point >> 12) & 0x3f)
-        out[at++] = 0x80 | ((point >> 6) & 0x3f)
-        out[at++] = 0x80 | (point & 0x3f)
-        index += 1
-        continue
-      }
-      out[at++] = 0xef
-      out[at++] = 0xbf
-      out[at++] = 0xbd
-      continue
-    }
-    if (code >= 0xdc00 && code <= 0xdfff) {
-      out[at++] = 0xef
-      out[at++] = 0xbf
-      out[at++] = 0xbd
-      continue
-    }
-    if (code <= 0x7f) {
-      out[at++] = code
-    } else if (code <= 0x7ff) {
-      out[at++] = 0xc0 | (code >> 6)
-      out[at++] = 0x80 | (code & 0x3f)
-    } else {
-      out[at++] = 0xe0 | (code >> 12)
-      out[at++] = 0x80 | ((code >> 6) & 0x3f)
-      out[at++] = 0x80 | (code & 0x3f)
-    }
-  }
-  return out
-}
-
-/** sha256（UTF-8 输入，小写十六进制输出）。与 node:crypto 的 createHash('sha256') 同结果。 */
-export function sha256Hex(text: string): string {
-  const bytes = utf8Bytes(text)
-  const bitLength = bytes.length * 8
-  const paddedLength = Math.ceil((bytes.length + 9) / 64) * 64
-  const data = new Uint8Array(paddedLength)
-  data.set(bytes)
-  data[bytes.length] = 0x80
-  const view = new DataView(data.buffer)
-  view.setUint32(paddedLength - 8, Math.floor(bitLength / 0x100000000))
-  view.setUint32(paddedLength - 4, bitLength >>> 0)
-
-  const h = new Uint32Array(SHA256_H)
-  const w = new Uint32Array(64)
-  for (let offset = 0; offset < paddedLength; offset += 64) {
-    for (let index = 0; index < 16; index += 1) w[index] = view.getUint32(offset + index * 4)
-    for (let index = 16; index < 64; index += 1) {
-      const x = w[index - 15] ?? 0
-      const y = w[index - 2] ?? 0
-      const s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3)
-      const s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10)
-      w[index] = ((w[index - 16] ?? 0) + s0 + (w[index - 7] ?? 0) + s1) >>> 0
-    }
-    let a = h[0] ?? 0
-    let b = h[1] ?? 0
-    let c = h[2] ?? 0
-    let d = h[3] ?? 0
-    let e = h[4] ?? 0
-    let f = h[5] ?? 0
-    let g = h[6] ?? 0
-    let k = h[7] ?? 0
-    for (let index = 0; index < 64; index += 1) {
-      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
-      const ch = (e & f) ^ (~e & g)
-      const temp1 = (k + s1 + ch + (SHA256_K[index] ?? 0) + (w[index] ?? 0)) >>> 0
-      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
-      const maj = (a & b) ^ (a & c) ^ (b & c)
-      const temp2 = (s0 + maj) >>> 0
-      k = g
-      g = f
-      f = e
-      e = (d + temp1) >>> 0
-      d = c
-      c = b
-      b = a
-      a = (temp1 + temp2) >>> 0
-    }
-    h[0] = ((h[0] ?? 0) + a) >>> 0
-    h[1] = ((h[1] ?? 0) + b) >>> 0
-    h[2] = ((h[2] ?? 0) + c) >>> 0
-    h[3] = ((h[3] ?? 0) + d) >>> 0
-    h[4] = ((h[4] ?? 0) + e) >>> 0
-    h[5] = ((h[5] ?? 0) + f) >>> 0
-    h[6] = ((h[6] ?? 0) + g) >>> 0
-    h[7] = ((h[7] ?? 0) + k) >>> 0
-  }
-  let hex = ''
-  for (const word of h) hex += word.toString(16).padStart(8, '0')
-  return hex
-}
-
 /* ── 类型 ───────────────────────────────────────────────────────── */
 
 export interface BundleFile {
@@ -291,32 +168,33 @@ export interface BundleContent {
   readonly packMeta?: PackMeta
 }
 
+/** 清单使用的签名算法（ADR 0006：Ed25519）。 */
+export const BUNDLE_SIGNATURE_ALGORITHM = 'ed25519' as const
+
+/**
+ * bundle 里的作者签名（可选）：publicKey 是 PEM（SPKI），signature 是 base64。
+ * 私钥绝不进包、仓库或日志。验签需要调用方注入端口（见 signature.ts）。
+ */
+export interface BundleSignature {
+  readonly algorithm: typeof BUNDLE_SIGNATURE_ALGORITHM
+  readonly publicKey: string
+  readonly signature: string
+}
+
 export interface BundleManifest {
   readonly algorithm: typeof BUNDLE_MANIFEST_ALGORITHM
   readonly digest: string
+  /**
+   * 每文件的类型、sha256 与大小（可选：旧 bundle 没有）。
+   * 有它时导入方逐项核对内容；它不在摘要的固定形状里，摘要仍只覆盖内容。
+   */
+  readonly files?: readonly FileManifestEntry[]
+  /** 作者签名（可选）：覆盖规范化清单，不覆盖自己。 */
+  readonly signature?: BundleSignature
 }
 
 export interface Bundle extends BundleContent {
   readonly manifest: BundleManifest
-}
-
-/* ── 排序与稳定序列化 ──────────────────────────────────────────── */
-
-/** 按 Unicode 码点比较；跨平台稳定，不受 UTF-16 代理对影响。 */
-export function compareCodePoints(a: string, b: string): number {
-  const left = [...a]
-  const right = [...b]
-  const length = Math.min(left.length, right.length)
-  for (let index = 0; index < length; index += 1) {
-    const diff = (left[index]?.codePointAt(0) ?? 0) - (right[index]?.codePointAt(0) ?? 0)
-    if (diff !== 0) return diff < 0 ? -1 : 1
-  }
-  return left.length - right.length
-}
-
-/** 包文件按路径码点排序；导出与哈希都依赖这个顺序。 */
-export function sortBundleFiles(files: readonly BundleFile[]): BundleFile[] {
-  return [...files].sort((a, b) => compareCodePoints(a.path, b.path))
 }
 
 const quote = (value: string): string => JSON.stringify(value)
@@ -394,8 +272,20 @@ export function buildBundle(
   )
   return {
     ...content,
-    manifest: { algorithm: BUNDLE_MANIFEST_ALGORITHM, digest: bundleDigest(content) },
+    manifest: {
+      algorithm: BUNDLE_MANIFEST_ALGORITHM,
+      digest: bundleDigest(content),
+      files: manifestEntriesOf(content.files),
+    },
   }
+}
+
+/**
+ * 每文件的类型、sha256 与大小。
+ * 实现只有 files.ts 的 fileManifest 一份；这个别名保留给旧调用方，不另算一套。
+ */
+export function manifestEntriesOf(files: readonly BundleFile[]): FileManifestEntry[] {
+  return fileManifest(files)
 }
 
 /** 落盘文本：两空格缩进 + 末尾换行；字段顺序由构建顺序固定，可逐字节复现。 */
@@ -418,6 +308,80 @@ const DIGEST_PATTERN = /^[0-9a-f]{64}$/
 
 function unknownKeys(record: Record<string, unknown>, allowed: readonly string[]): string[] {
   return Object.keys(record).filter((key) => !allowed.includes(key))
+}
+
+/** 签名对象的形状：算法固定、公钥像 PEM、签名像 base64（不在这里验签）。 */
+function signatureShapeProblem(value: unknown): string | undefined {
+  if (!isRecord(value)) return 'manifest.signature 必须是对象'
+  const extra = unknownKeys(value, ['algorithm', 'publicKey', 'signature'])
+  if (extra.length > 0) return `manifest.signature 有未知字段：${extra.join('、')}`
+  if (value['algorithm'] !== BUNDLE_SIGNATURE_ALGORITHM) {
+    return `manifest.signature.algorithm 必须是 ${BUNDLE_SIGNATURE_ALGORITHM}`
+  }
+  const keyProblem = pemPublicKeyProblem(value['publicKey'])
+  if (keyProblem !== undefined) return `manifest.signature.publicKey 不合法：${keyProblem}`
+  if (typeof value['signature'] !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(value['signature'])) {
+    return 'manifest.signature.signature 必须是 base64 文本'
+  }
+  return undefined
+}
+
+/**
+ * 核对清单的文件条目：形状正确，且路径、类型、哈希、大小与内容逐项一致。
+ * 返回规范化条目；不一致时返回原因字符串（由调用方套上 E_BUNDLE_HASH）。
+ * bundle 解析与签名诊断共用这一份，不各判一半。
+ */
+export const BUNDLE_MANIFEST_FILE_KEYS = ['path', 'kind', 'sha256', 'size'] as const
+
+export function readManifestEntries(
+  raw: unknown,
+  files: readonly BundleFile[],
+): FileManifestEntry[] | string {
+  if (!Array.isArray(raw)) return 'manifest.files 必须是数组'
+  const entries: FileManifestEntry[] = []
+  const seen = new Set<string>()
+  for (const [index, item] of raw.entries()) {
+    if (!isRecord(item)) return `manifest.files[${index}] 必须是对象`
+    const extra = unknownKeys(item, BUNDLE_MANIFEST_FILE_KEYS)
+    if (extra.length > 0) return `manifest.files[${index}] 有未知字段：${extra.join('、')}`
+    if (typeof item['path'] !== 'string') return `manifest.files[${index}].path 必须是字符串`
+    if (seen.has(item['path'])) return `manifest.files 里有重复路径：${item['path']}`
+    seen.add(item['path'])
+    if (typeof item['kind'] !== 'string') return `manifest.files[${index}].kind 必须是字符串`
+    if (typeof item['sha256'] !== 'string' || !DIGEST_PATTERN.test(item['sha256'])) {
+      return `manifest.files[${index}].sha256 必须是 64 位小写十六进制`
+    }
+    if (typeof item['size'] !== 'number' || !Number.isInteger(item['size']) || item['size'] < 0) {
+      return `manifest.files[${index}].size 必须是非负整数`
+    }
+    entries.push({
+      path: item['path'],
+      kind: item['kind'] as FileManifestEntry['kind'],
+      sha256: item['sha256'],
+      size: item['size'],
+    })
+  }
+
+  const expected = manifestEntriesOf(files)
+  if (entries.length !== expected.length) {
+    return `清单有 ${entries.length} 个文件条目，内容有 ${expected.length} 个文件`
+  }
+  for (const [index, entry] of entries.entries()) {
+    const want = expected[index]
+    if (want === undefined || entry.path !== want.path) {
+      return `清单第 ${index + 1} 个文件条目与内容顺序不一致：${entry.path}`
+    }
+    if (entry.kind !== want.kind) {
+      return `清单里 ${entry.path} 的类型是 ${entry.kind}，按内容应为 ${want.kind}`
+    }
+    if (entry.sha256 !== want.sha256) {
+      return `清单里 ${entry.path} 的 sha256 与内容不符（内容可能在签名后被换过）`
+    }
+    if (entry.size !== want.size) {
+      return `清单里 ${entry.path} 的大小是 ${entry.size}，实际 ${want.size} 字节`
+    }
+  }
+  return entries
 }
 
 type Verified = { readonly ok: true; readonly bundle: Bundle } | BundleFailure
@@ -573,7 +537,7 @@ export function verifyBundle(raw: unknown): Verified {
 
   const manifest = raw['manifest']
   if (!isRecord(manifest)) return bundleFailure(BUNDLE_ERROR_CODES.SHAPE, 'manifest 必须是对象')
-  const manifestExtra = unknownKeys(manifest, ['algorithm', 'digest'])
+  const manifestExtra = unknownKeys(manifest, ['algorithm', 'digest', 'files', 'signature'])
   if (manifestExtra.length > 0) {
     return bundleFailure(
       BUNDLE_ERROR_CODES.SHAPE,
@@ -588,6 +552,20 @@ export function verifyBundle(raw: unknown): Verified {
   }
   if (typeof manifest['digest'] !== 'string' || !DIGEST_PATTERN.test(manifest['digest'])) {
     return bundleFailure(BUNDLE_ERROR_CODES.SHAPE, 'manifest.digest 必须是 64 位小写十六进制 sha256')
+  }
+
+  let manifestFiles: FileManifestEntry[] | undefined
+  if (Object.hasOwn(manifest, 'files')) {
+    const readFiles = readManifestEntries(manifest['files'], parsedFiles)
+    if (typeof readFiles === 'string') return bundleFailure(BUNDLE_ERROR_CODES.HASH, readFiles)
+    manifestFiles = readFiles
+  }
+
+  let signature: BundleSignature | undefined
+  if (Object.hasOwn(manifest, 'signature')) {
+    const problem = signatureShapeProblem(manifest['signature'])
+    if (problem !== undefined) return bundleFailure(BUNDLE_ERROR_CODES.SHAPE, problem)
+    signature = manifest['signature'] as BundleSignature
   }
 
   const content: BundleContent = {
@@ -618,7 +596,15 @@ export function verifyBundle(raw: unknown): Verified {
 
   return {
     ok: true,
-    bundle: { ...content, manifest: { algorithm: BUNDLE_MANIFEST_ALGORITHM, digest: actual } },
+    bundle: {
+      ...content,
+      manifest: {
+        algorithm: BUNDLE_MANIFEST_ALGORITHM,
+        digest: actual,
+        ...(manifestFiles === undefined ? {} : { files: manifestFiles }),
+        ...(signature === undefined ? {} : { signature }),
+      },
+    },
   }
 }
 
@@ -685,6 +671,14 @@ export function undeclaredPackFiles(
   ])
   for (const optional of [playbook.panel, playbook.tests, playbook.always, playbook.style]) {
     if (optional !== undefined) declared.add(optional)
+  }
+  // 根清单声明的可执行 / UI 内容与模块代码入口同样是「被引用的文件」：
+  // 漏掉它们会让一个已通过 validatePack 的代码包在 bundle 往返时被判成未引用。
+  for (const list of [playbook.code, playbook.scripts, playbook.ui]) {
+    for (const path of list ?? []) declared.add(path)
+  }
+  for (const module of modules) {
+    if (module.code !== undefined) declared.add(module.code)
   }
   declared.delete('')
   return files

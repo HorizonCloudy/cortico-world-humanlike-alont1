@@ -1,10 +1,11 @@
 /**
- * 草稿目录读取：只读数据类文件，路径逐项守卫，绝不 import/eval/vm 包内文件。
+ * 草稿目录读取：按共享分类表读取能进包的文件，路径逐项守卫，
+ * 绝不 import/eval/vm 包内文件。
  * 失败一律返回 { code, reason }，让调用方按稳定错误码分支。
  */
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { extname, isAbsolute, join, resolve } from 'node:path';
-import { ALLOWED_FILE_EXTENSIONS, MAX_FILE_BYTES } from 'humanlike-playbook-schema';
+import { isAbsolute, join, resolve } from 'node:path';
+import { MAX_FILE_BYTES, classifyFile, isPackFileKind } from 'humanlike-playbook-schema';
 import type { PackFile } from 'humanlike-playbook-schema';
 import { CANCELLED_MESSAGE } from './errors.ts';
 import {
@@ -16,9 +17,6 @@ import {
   type DraftErrorCode,
   type DraftFailure,
 } from './paths.ts';
-
-/** 草稿里允许读成文本的扩展名；其余文件以空文本入列，交给校验器报 E_FILE_TYPE。 */
-const DATA_EXTENSIONS = new Set(ALLOWED_FILE_EXTENSIONS);
 
 /** 单文件读取上限与共享校验器完全一致；条目数上限是工坊自己的防爆闸。 */
 const MAX_WALK_ENTRIES = 1000;
@@ -78,7 +76,10 @@ function readDraftFiles(boundaryReal: string, signal?: AbortSignal): PackFile[] 
       if (!stats.isFile()) {
         throw new DraftReadError(DRAFT_ERROR_CODES.PATH, `草稿里只允许普通文件：${rel}`);
       }
-      if (!DATA_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
+      // 与校验器、壳的加载器同一份分类表：数据、代码、脚本与沙箱 UI 都读真实正文；
+      // 二进制/未知类型以空文本入列，交给共享校验器报 E_FILE_TYPE，而不是在这里悄悄跳过。
+      const kind = classifyFile(entry.name)
+      if (!isPackFileKind(kind)) {
         files.push({ path: rel, text: '' });
         continue;
       }

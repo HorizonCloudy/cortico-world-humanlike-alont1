@@ -592,3 +592,20 @@ test('实现参数反例：坏参数在任何写入之前被拒绝', async () =>
     await assert.rejects(() => implementation.run(args, context), pattern, id);
   }
 });
+
+test('隔离级别 RPC：只读查询带内容哈希；没有代码的包拒绝保存', async (t) => {
+  const h = await harness(t);
+  const snapshot = (await invokePanel(h, 'isolation')) as {
+    pack: { id: string; version: string; hash: string };
+    choice: { level: string; needsPrompt: boolean; changed: boolean };
+    options: Array<{ level: string; letter: string }>;
+  };
+  assert.equal(snapshot.pack.id, DEFAULT_PACK_ID);
+  assert.match(snapshot.pack.hash, /^[0-9a-f]{64}$/);
+  assert.deepEqual(snapshot.choice, { level: 'worker', needsPrompt: true, changed: false });
+  assert.deepEqual(snapshot.options.map((option) => option.level), ['worker', 'subprocess', 'block']);
+  assert.deepEqual(snapshot.options.map((option) => option.letter), ['b', 'c', 'd']);
+
+  await assert.rejects(invokePanel(h, 'setIsolation', [{ level: 'root' }]), /隔离级别只能是/);
+  await assert.rejects(invokePanel(h, 'setIsolation', [{ level: 'worker' }]), /没有代码或脚本/);
+});

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- 模块扩展（#36）：`when` 支持 `{all, any, none}` 布尔树（可嵌套，空数组按数学语义），`unless` 仍是数组；模块可声明 `reads`（面板值进 `{{panel.key}}` 与只读 `ctx.panel`）与 `requires`（依赖未挂载则本模块不加载，成环校验失败）。共享校验器、规划器、壳与工坊同一份实现。
+- 受审代码与清单（#36）：包内文件分为数据/代码/脚本/沙箱 UI，二进制与程序拒绝；bundle 的 `manifest.files` 记录每文件类型、sha256 与大小并逐项核对；代码/脚本必须显式声明。
+- 作者签名与 TOFU：Ed25519 签名覆盖规范化清单，未签名代码包默认拒绝；公钥首次确认后固定在 `reviewed-trust.json`，变键醒目重确认；验证后复核哈希。
+- 受审代码入口守卫：realpath 前缀、拒符号链接越界与二进制、模块说明符不得经 node_modules 或 URL 逃出包目录、每次 import 前复核哈希、只传只读 panel 上下文（不含 secret 与 env）、失败 fail-closed。
+- 隔离级别：脚本包安装时选 worker（默认）/ 子进程 + Node 权限模型 / 阻断，按「包 id + 内容哈希」保存；worker 措辞逐字写明「不隔离文件、网络、密钥」，子进程只宣称实际挡住的且不挡网络，env 白名单清洗。
+- UI 沙箱：浏览器端提供 `createFrame`（真 iframe：`sandbox="allow-scripts"` + `srcdoc` + CSP，消息按 `event.source` 与 schema 校验，不按 origin 白名单）；当前没有包 UI 的执行点，任何接入都必须用它。规则与共享 `sandbox.ts` 由测试逐项对照，防两份实现漂移。
+- 修复测试夹具：旧档导入回滚用例的设置授权记录与台账使用同一个手动时钟，不再因真实时钟写出的 `expiresAt` 超过 A 级 TTL 上限而被丢弃。
+
 - Playbook 导入四源（#29）：`PackManager.planImport` 支持本地目录/文件、粘贴文本、网址与 FFA 信封，四源之后走同一条管线（共享 `parseBundle` → `validatePack` → 包身份与元信息一致 → 同 id 覆盖策略 → 预览令牌 → `apply` 安装）。`plan(目录)` 保持同步与原行为。
 - 网址导入复用 corpus 的网址守卫（只 http/https、拒内网与 localhost、解析后再核、逐跳复核、超时、字节上限、不重试），并要求入口注入 `fetch` 端口、B 级授权端口与私人原话核对端口；缺省一律 fail-closed，零请求，不摸全局 fetch。
 - 包根元信息 `author` / `credits` / `license` / `homepage` 进共享 `Playbook` 类型与校验器（字符串或字符串数组、长度与项数上限、去重保序）；随壳分发的七个包声明 `author: HorizonCloudy`、`credits: [HorizonCloudy, ALonT1]`。

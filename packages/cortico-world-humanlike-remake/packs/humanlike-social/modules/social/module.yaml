@@ -6,6 +6,7 @@ inject: [turn_event, tool_receipt]
 priority: 55
 prompt: modules/social/prompt.md
 enabledBy: social.enabled
+reads: [social.scene, social.optOut, social.retentionDays, social.promptBudget]
 tools:
   - id: social_observe
     implementation: builtin.social_observe

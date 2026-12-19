@@ -86,6 +86,7 @@
 `workshop_preview` 先把包交给共享校验器；不通过就只回校验错误，不做规划。通过后：
 
 - 触发匹配、冲突组、去重全部由共享 `planTurn` 决定，工坊不复制壳的逻辑。
+- `when` 可以是触发词数组，也可以是 `{all, any, none}` 布尔树（可嵌套；空数组按数学语义）；`unless` 仍是数组。模块的 `reads` 与 `requires` 也由共享校验器检查：预览显示依赖未挂载（`requires_unmet`）的模块，和壳同一句「暂时无法加载」文案。
 - 规划分两次，口径与壳一致：
   - `static_prefix`：开包时组装（壳的 `StaticPrefixCache`），事实是 `always` + `speaker_unknown` +
     当前停用/未授权；同一启用期内逐字节不变，不随本轮触发词变化。声明 `static_prefix` 的模块

@@ -22,7 +22,13 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
+  DEFAULT_ISOLATION_LEVEL,
+  bundleText,
+  classifyFile,
+  fileManifestText,
   formatPackMeta,
+  listOf,
+  manifestEntriesOf,
   normalizePath,
   samePackMeta,
   undeclaredPackFiles,
@@ -32,6 +38,8 @@ import type {
   Bundle,
   HostApi,
   ImplementationInfo,
+  IsolationLevel,
+  IsolationLookup,
   PackFile,
   PackMeta,
   Playbook,
@@ -69,6 +77,16 @@ import {
 import { overridesPath, readOverrides, writeOverrides } from './overrides.ts';
 import type { OverridesSnapshot, PackOverrideRecord } from './overrides.ts';
 import { compareSemver } from './semver.ts';
+import { IsolationStore } from '../reviewed/isolation.ts';
+import { TrustStore } from '../reviewed/trust.ts';
+import {
+  REVIEW_ERROR_CODES,
+  contentHashOf,
+  ed25519Verifier,
+  reviewBundle,
+  type ReviewedContent,
+} from '../reviewed/manifest.ts';
+import { installPreview } from '../reviewed/install.ts';
 
 /**
  * 包动作。语义收在一张表里（摘要文案、替换台账策略），不在流程里散落 if。
@@ -86,6 +104,23 @@ export interface PackCurrent extends PackCandidate {
   readonly origin: PackOrigin;
 }
 
+/**
+ * 受审代码预览：签名/信任状态、代码文件、隔离级别选择。
+ * 只是给人看的决定材料；真正的判定在 reviewBundle 与 apply 的复核里。
+ */
+export interface PackReviewSummary {
+  readonly signature: 'valid' | 'not_required';
+  readonly trust: 'new' | 'trusted' | 'not_required';
+  /** 只在有签名时出现。 */
+  readonly publicKey?: string;
+  readonly codeFiles: readonly string[];
+  readonly scriptFiles: readonly string[];
+  readonly uiFiles: readonly string[];
+  readonly isolation?: IsolationLookup;
+  /** 安装预览全文（代码文件、作者、签名/信任、隔离级别选项）。 */
+  readonly previewText: string;
+}
+
 /** 一次预览的完整结果；confirmToken 是唯一能推动 apply 的凭证（一次性）。 */
 export interface PackProposal {
   readonly action: PackAction;
@@ -97,6 +132,13 @@ export interface PackProposal {
   readonly permissionDiff: PackPermissionDiff;
   /** 包根元信息（author / credits / license / homepage）：预览时显示，安装后随包保留。 */
   readonly meta?: PackMeta;
+  /** 受审代码预览；纯数据包也有（说明不需要签名）。 */
+  readonly review?: PackReviewSummary;
+  /**
+   * 已核验的受审内容（内部凭证）：apply 在写盘前用它复核签名与逐文件哈希。
+   * 不放进对外文案；调用方原样传回 proposal 即可。
+   */
+  readonly reviewed?: ReviewedContent;
   readonly confirmToken: string;
   readonly summary: string;
   readonly lines: readonly string[];
@@ -120,7 +162,15 @@ export type PackRejectCode =
   /** 网址导入没有网络端口。 */
   | 'network-unavailable'
   /** 网址守卫或抓取失败（内网地址、超时、字节上限、HTTP 错误等）。 */
-  | 'fetch-failed';
+  | 'fetch-failed'
+  /** 含代码/脚本却没有作者签名（或目录来源根本没有签名清单）。 */
+  | 'unsigned-code'
+  /** 第一次见到的作者公钥：需要用户确认（acceptNewKey）后重新预览。 */
+  | 'untrusted-key'
+  /** 作者公钥与已固定的不同：必须醒目重确认。 */
+  | 'changed-key'
+  /** 作者签名无效。 */
+  | 'invalid-signature';
 
 export type PackPlan =
   | { readonly ok: true; readonly proposal: PackProposal }
@@ -160,6 +210,20 @@ export type PackApplyResult = PackApplySuccess | PackApplyFailure;
 export interface PackPlanOptions {
   /** 显式要求替换同 id 的内置包；缺省 false（默认拒绝）。 */
   readonly replaceBuiltin?: boolean;
+  /**
+   * 用户已确认首次见到的作者公钥（TOFU）。缺省 false：新键返回 untrusted-key，
+   * 预览里显示指纹，确认后再带着它重新 plan。
+   */
+  readonly acceptNewKey?: boolean;
+}
+
+/** apply 的附加确认：隔离级别是安装弹窗里的选择（默认 worker）。 */
+export interface PackApplyOptions {
+  /**
+   * 用户在弹窗里选的隔离级别。省略时用保存过的选择；没有保存过则按默认 worker
+   * （弹窗的默认项）。选择按「包 id + 内容哈希」保存，包内容一变就重新询问。
+   */
+  readonly isolation?: IsolationLevel;
 }
 
 export interface PackManagerOptions {
@@ -195,6 +259,10 @@ export interface PackManagerOptions {
   readonly privateLeakCheck?: (text: string) => string | undefined;
   /** @internal 测试缝：网址守卫的 DNS 解析；缺省用真实解析。 */
   readonly resolveHost?: ResolveHost;
+  /** 作者公钥信任锚；缺省用 <dataDir>/humanlike-remake/reviewed-trust.json。 */
+  readonly trust?: TrustStore;
+  /** 隔离级别选择；缺省用 <dataDir>/humanlike-remake/isolation.json。 */
+  readonly isolation?: IsolationStore;
 }
 
 /* ── 动作语义表 ─────────────────────────────────────────────────── */
@@ -330,6 +398,8 @@ export class PackManager {
   private readonly authorizeImport: PackImportAuthorizer | undefined;
   private readonly privateLeakCheck: ((text: string) => string | undefined) | undefined;
   private readonly resolveHost: ResolveHost | undefined;
+  private readonly trust: TrustStore;
+  private readonly isolation: IsolationStore;
   /** 一次性确认令牌：plan 放、apply 取走；只在本进程内存里。 */
   private readonly confirmations = new Map<string, Confirmation>();
 
@@ -346,6 +416,8 @@ export class PackManager {
     this.authorizeImport = options.authorizeImport;
     this.privateLeakCheck = options.privateLeakCheck;
     this.resolveHost = options.resolveHost;
+    this.trust = options.trust ?? new TrustStore(options.dataDir);
+    this.isolation = options.isolation ?? new IsolationStore(options.dataDir);
   }
 
   private builtinRoot(): string {
@@ -479,14 +551,31 @@ export class PackManager {
       return reject('invalid-tool-id', `来源包的工具 id 不合法：${toolProblem}`);
     }
 
-    // 单文件 bundle 的额外核对：身份必须与包根清单一致，元信息副本也必须一致。
-    if (bundle !== undefined) {
+    const meta = bundle?.packMeta ?? metaOfPlaybook(validation.playbook);
+    const runnable = files.filter((file) => {
+      const kind = classifyFile(file.path, file.text);
+      return kind === 'code' || kind === 'script';
+    });
+
+    // 受审代码门禁：签名、信任与安装预览都在这里接进同一条管线。
+    let reviewed: ReviewedContent | undefined;
+    let reviewSummary: PackReviewSummary | undefined;
+    if (bundle === undefined) {
+      // 目录来源没有可验证的清单与签名：含代码/脚本就拒绝，纯数据照旧。
+      if (runnable.length > 0) {
+        return reject(
+          'unsigned-code',
+          `这个目录含 ${runnable.length} 个代码/脚本文件，但没有可验证的清单与作者签名：` +
+            '请让作者用带签名的单文件包分发，再用 bundle 导入。',
+        );
+      }
+    } else {
       const identity = bundleIdentityProblem(bundle, validation.playbook);
       if (identity !== undefined) return reject('invalid-bundle', identity);
       const rootMeta = metaOfPlaybook(validation.playbook);
       if (bundle.packMeta !== undefined && !samePackMeta(bundle.packMeta, rootMeta)) {
-        const shown = (meta: PackMeta): string => {
-          const text = formatPackMeta(meta);
+        const shown = (value: PackMeta): string => {
+          const text = formatPackMeta(value);
           return text === '' ? '未声明' : text;
         };
         return reject(
@@ -501,6 +590,59 @@ export class PackManager {
           `包里有 ${undeclared.length} 个未被清单引用的文件（运行时数据或杂项不该装进包）：${undeclared.join('、')}`,
         );
       }
+
+      const review = reviewBundle(bundleText(bundle), this.trust.anchors(), {
+        implementations: this.implementations,
+        ...(options.acceptNewKey === true ? { acceptNewKey: true } : {}),
+      });
+      if (!review.ok) {
+        switch (review.code) {
+          case REVIEW_ERROR_CODES.UNSIGNED:
+            return reject('unsigned-code', review.reason);
+          case REVIEW_ERROR_CODES.TRUST_NEW:
+            return reject('untrusted-key', review.reason);
+          case REVIEW_ERROR_CODES.TRUST_CHANGED:
+            return reject('changed-key', review.reason);
+          case REVIEW_ERROR_CODES.SIGNATURE:
+            return reject('invalid-signature', review.reason);
+          default:
+            return reject('invalid-bundle', review.reason);
+        }
+      }
+      reviewed = review.reviewed;
+
+      // 隔离选择按「包 id + 内容哈希」：内容一变，旧确认作废，弹窗重新询问。
+      const hash = contentHashOf(files);
+      const isolation =
+        runnable.length === 0
+          ? { level: DEFAULT_ISOLATION_LEVEL, needsPrompt: false, changed: false }
+          : this.isolation.lookup(validation.playbook.id, hash);
+      const author = listOf(meta.author).join('、');
+      const permissions = [
+        ...new Set(
+          validation.modules.flatMap((module) => module.tools.flatMap((tool) => tool.permissions)),
+        ),
+      ];
+      const preview = installPreview({
+        packId: validation.playbook.id,
+        version: validation.playbook.version,
+        ...(author === undefined || author === '' ? {} : { author }),
+        files: manifestEntriesOf(files),
+        permissions,
+        signature: reviewed.signature,
+        trust: reviewed.trust,
+        isolation,
+      });
+      reviewSummary = {
+        signature: reviewed.signature,
+        trust: reviewed.trust,
+        ...(reviewed.publicKey === undefined ? {} : { publicKey: reviewed.publicKey }),
+        codeFiles: reviewed.codeFiles.map((file) => file.path),
+        scriptFiles: reviewed.scriptFiles.map((file) => file.path),
+        uiFiles: reviewed.uiFiles.map((file) => file.path),
+        ...(runnable.length === 0 ? {} : { isolation }),
+        previewText: preview.text,
+      };
     }
 
     const incoming: PackCandidate = {
@@ -545,7 +687,6 @@ export class PackManager {
 
     const permissionDiff = diffPacks(before, after);
     const summary = PACK_ACTIONS[action].summarize(current, incoming);
-    const meta = bundle?.packMeta ?? metaOfPlaybook(validation.playbook);
     const metaText = formatPackMeta(meta);
 
     // 令牌是服务端随机 nonce，绑定到这份提案与此刻的替换台账；不是可重算的哈希。
@@ -570,11 +711,29 @@ export class PackManager {
         incoming,
         permissionDiff,
         ...(Object.keys(meta).length === 0 ? {} : { meta }),
+        ...(reviewSummary === undefined ? {} : { review: reviewSummary }),
+        ...(reviewed === undefined ? {} : { reviewed }),
         confirmToken,
         summary,
         lines: [
           summary,
           ...(metaText === '' ? [] : [`包元信息：${metaText}`]),
+          ...(reviewSummary === undefined
+            ? []
+            : [
+                `受审代码：签名 ${reviewSummary.signature === 'valid' ? '有效' : '不需要（纯数据包）'}；` +
+                  `公钥信任 ${reviewSummary.trust === 'trusted' ? '已固定' : reviewSummary.trust === 'new' ? '首次（已确认，安装时固定）' : '不需要'}`,
+                ...(reviewSummary.codeFiles.length === 0
+                  ? []
+                  : [`代码文件：${reviewSummary.codeFiles.join('、')}`]),
+                ...(reviewSummary.isolation === undefined
+                  ? []
+                  : [
+                      `隔离级别：当前 ${reviewSummary.isolation.level}` +
+                        `${reviewSummary.isolation.needsPrompt ? '（需要弹窗确认；默认 worker）' : '（沿用上次选择）'}` +
+                        `${reviewSummary.isolation.changed ? '；包内容变了，旧选择作废' : ''}`,
+                    ]),
+              ]),
           ...diffLines(permissionDiff),
           `确认令牌：${confirmToken}`,
         ],
@@ -586,7 +745,7 @@ export class PackManager {
    * 执行：一次性令牌有效、提案未被改过、包与台账在预览后未变化，才写盘。
    * 见文件头：失败可回滚；`ok:false` 不带 `partial` 时没有任何文件被改动。
    */
-  apply(proposal: PackProposal, confirmation: string): PackApplyResult {
+  apply(proposal: PackProposal, confirmation: string, options: PackApplyOptions = {}): PackApplyResult {
     const reject = (reason: string): PackApplyFailure => ({ ok: false, reason });
 
     // 一次性：先取走，之后无论成败这个令牌都不能再用。
@@ -618,6 +777,11 @@ export class PackManager {
     }
     if (fingerprintFiles(proposal.incoming.files) !== proposal.incoming.fingerprint) {
       return reject('预览的包内容已变化：未做任何改动，请重新预览');
+    }
+    // 受审代码：写盘前重验签名与逐文件清单，不因为 plan 时验过就跳过（TOCTOU）。
+    if (proposal.reviewed !== undefined) {
+      const reviewProblem = this.recheckReviewed(proposal, proposal.reviewed);
+      if (reviewProblem !== undefined) return reject(`${reviewProblem}（未做任何改动）`);
     }
 
     const snapshot = this.currentSnapshot(proposal.id);
@@ -707,7 +871,61 @@ export class PackManager {
         // 回滚后应为空；非空说明还留着东西（partial 会在 reason 里说明）。
       }
     }
-    return result;
+    if (!result.ok) return result;
+    // 新包已经装好：固定信任锚、保存隔离选择。失败只作警告，不回滚已装好的包。
+    const finalizeWarnings = this.finalizeReviewed(proposal, options);
+    return finalizeWarnings.length === 0
+      ? result
+      : { ...result, warnings: [...(result.warnings ?? []), ...finalizeWarnings] };
+  }
+
+  /** 写盘前重验：当前文件清单仍是签名覆盖的那份，且签名仍然有效。 */
+  private recheckReviewed(proposal: PackProposal, reviewed: ReviewedContent): string | undefined {
+    const current = fileManifestText(manifestEntriesOf(proposal.incoming.files));
+    if (current !== fileManifestText(reviewed.files)) {
+      return '包内容在预览后变化，与签名清单不再一致';
+    }
+    if (reviewed.signature === 'valid') {
+      if (reviewed.publicKey === undefined || reviewed.signatureText === undefined) {
+        return '受审记录缺少公钥或签名原文，无法重验';
+      }
+      if (
+        !ed25519Verifier(reviewed.manifestText, reviewed.signatureText, reviewed.publicKey)
+      ) {
+        return '作者签名在预览后重验失败';
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * 安装成功后的收尾：首次公钥固定（TOFU）与隔离级别保存。
+   * 两者都是「按包 id + 内容哈希」的确认；失败不影响已装好的包，只回报警告。
+   */
+  private finalizeReviewed(proposal: PackProposal, options: PackApplyOptions): string[] {
+    const reviewed = proposal.reviewed;
+    if (reviewed === undefined) return [];
+    const warnings: string[] = [];
+
+    if (reviewed.trust === 'new' && reviewed.publicKey !== undefined) {
+      const pinned = this.trust.pin(proposal.id, reviewed.publicKey);
+      if (!pinned.ok) {
+        warnings.push(`作者公钥未能固定：${pinned.reason ?? '未知原因'}；下次导入会重新询问`);
+      }
+    }
+
+    const runnable = [...reviewed.codeFiles, ...reviewed.scriptFiles];
+    if (runnable.length > 0) {
+      const hash = contentHashOf(proposal.incoming.files);
+      const lookup = this.isolation.lookup(proposal.id, hash);
+      const level = options.isolation ?? lookup.level;
+      try {
+        this.isolation.choose(proposal.id, hash, level);
+      } catch (error) {
+        warnings.push(`隔离级别未能保存：${messageOf(error)}；下次导入会重新询问`);
+      }
+    }
+    return warnings;
   }
 
   /** 把提案的包文件写进 staging 并逐项复核；失败时清掉 staging，不动别的。 */

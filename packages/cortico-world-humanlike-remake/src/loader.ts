@@ -10,9 +10,15 @@
  * 的用户包才盖过内置包。
  */
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
-import { validatePack } from 'humanlike-playbook-schema';
-import type { ModuleManifest, PackFile, Playbook, ValidationIssue } from 'humanlike-playbook-schema';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { classifyFile, isPackFileKind, validatePack } from 'humanlike-playbook-schema';
+import type {
+  ImplementationInfo,
+  ModuleManifest,
+  PackFile,
+  Playbook,
+  ValidationIssue,
+} from 'humanlike-playbook-schema';
 import { DATA_NAMESPACE, toolIdProblem } from './identity.ts';
 import { fingerprintFiles } from './packs/fingerprint.ts';
 import { readOverrides } from './packs/overrides.ts';
@@ -21,9 +27,6 @@ import { byCodePoints, messageOf } from './util.ts';
 
 /** 包 id 与共享校验器的 PACK_ID_PATTERN 同形（共享包未导出该常量，这里只为提前给出人话原因）。 */
 const ACTIVE_PACK_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-
-/** 包内允许读成文本的扩展名；其余文件交给校验器报 E_FILE_TYPE。 */
-const DATA_EXTENSIONS = new Set(['.md', '.markdown', '.txt', '.yaml', '.yml', '.json']);
 
 /** 读取上限，防止恶意/损坏的包把进程拖垮；与共享校验器的文件上限同量级。 */
 const MAX_READ_BYTES = 512 * 1024;
@@ -58,7 +61,7 @@ export interface LoadedPack {
   readonly dir: string;
   readonly playbook: Playbook;
   readonly modules: readonly ModuleManifest[];
-  /** 包内相对路径 → 原文；只含读进来的数据文件。 */
+  /** 包内相对路径 → 原文；含数据、代码、脚本与沙箱 UI（二进制/未知类型以空文本入列，交校验器拒绝）。 */
   readonly files: ReadonlyMap<string, string>;
   /** 诊断用：本次从内置包还是用户包读出。 */
   readonly origin?: PackOrigin;
@@ -77,6 +80,11 @@ export interface LoadPackOptions {
   readonly activePack: string;
   /** 内置包根（通常是 builtinPacksRoot(packageDir)）；缺省不读内置包。 */
   readonly builtinPacksRoot?: string;
+  /**
+   * 预审实现表；缺省用壳的真实目录。生产不传，测试可注入替换实现，
+   * 让校验器与运行期看到同一张表（不各判一套）。
+   */
+  readonly implementations?: ReadonlyMap<string, ImplementationInfo>;
 }
 
 /** 一处包位置：解析结果只含真实路径。 */
@@ -197,7 +205,10 @@ function readPackFiles(packDirReal: string): PackFile[] {
       if (!stats.isFile()) {
         throw new Error(`包内只允许普通文件：${rel}`);
       }
-      if (!DATA_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
+      // 只把能进包的内容类别读成文本；二进制/未知扩展名以空文本入列，
+      // 让共享校验器按同一份分类表报 E_FILE_TYPE，而不是在这里悄悄跳过。
+      const kind = classifyFile(entry.name);
+      if (!isPackFileKind(kind)) {
         files.push({ path: rel, text: '' });
         continue;
       }
@@ -356,7 +367,10 @@ export function loadPack(opts: LoadPackOptions): PackLoadResult {
     return fail(messageOf(error));
   }
 
-  const result = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });
+  const result = validatePack(
+    { files },
+    { implementations: opts.implementations ?? IMPLEMENTATION_INFOS },
+  );
   if (!result.ok) {
     // 被选中的是「批准过的用户替换」时说明怎么回到内置包；普通用户包不加这句。
     const approvedReplacement =

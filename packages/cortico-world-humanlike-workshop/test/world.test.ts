@@ -384,18 +384,44 @@ test('草稿目录：通过、非数据文件报 E_FILE_TYPE、用户给定绝�
   const good = await call(h.world, TOOL_VALIDATE, { draft: 'good' });
   assert.equal(isFailed(good), false, textOf(good));
 
-  writeDraft(h.draftsRoot, 'mixed', [...templateFiles('minimal'), { path: 'run.sh', text: 'rm -rf /\n' }]);
+  writeDraft(h.draftsRoot, 'mixed', [...templateFiles('minimal'), { path: 'run.exe', text: 'MZ\u0000\u0000rm -rf /\n' }]);
   const mixed = await call(h.world, TOOL_VALIDATE, { draft: 'mixed' });
   assert.ok(isFailed(mixed));
   assert.match(textOf(mixed), /E_FILE_TYPE/);
-  assert.match(textOf(mixed), /run\.sh/);
-  assert.doesNotMatch(textOf(mixed), /rm -rf/, '非数据文件的内容绝不能读进来');
+  assert.match(textOf(mixed), /run\.exe/);
+  assert.doesNotMatch(textOf(mixed), /rm -rf/, '二进制/程序的内容绝不能读进来');
 
   const userDir = tempDir('humanlike-workshop-user-');
   t.after(() => rmSync(userDir, { recursive: true, force: true }));
   writeDraft(userDir, 'pack', templateFiles('minimal'));
   const absolute = await call(h.world, TOOL_VALIDATE, { draft: join(userDir, 'pack') });
   assert.equal(isFailed(absolute), false, textOf(absolute));
+});
+
+test('草稿目录读取代码文件：读真实正文，不再按旧的数据扩展名白名单读成空串', async (t) => {
+  const h = await harness(t);
+  const code = 'export function run() { return 1 }\n';
+  const files = templateFiles('minimal').map((file) => {
+    if (file.path === 'playbook.yaml') {
+      return { ...file, text: file.text.replace('tests: tests/cases.yaml', 'tests: tests/cases.yaml\ncode: [modules/lookup/run.mjs]') };
+    }
+    if (file.path === 'modules/lookup/module.yaml') {
+      return { ...file, text: `${file.text}code: modules/lookup/run.mjs\n` };
+    }
+    return file;
+  });
+  writeDraft(h.draftsRoot, 'code-pack', [...files, { path: 'modules/lookup/run.mjs', text: code }]);
+  const ok = await call(h.world, TOOL_VALIDATE, { draft: 'code-pack' });
+  assert.equal(isFailed(ok), false, textOf(ok));
+
+  // 含 NUL 的 .mjs 按二进制拒绝：证明读到的是真实正文（空串会按扩展名当成 code 放行）。
+  writeDraft(h.draftsRoot, 'nul-code', [
+    ...files.filter((file) => file.path !== 'modules/lookup/run.mjs'),
+    { path: 'modules/lookup/run.mjs', text: 'export const x = 1\u0000\n' },
+  ]);
+  const nul = await call(h.world, TOOL_VALIDATE, { draft: 'nul-code' });
+  assert.ok(isFailed(nul));
+  assert.match(textOf(nul), /E_FILE_TYPE/);
 });
 
 test('signal 已中止时不读草稿', async (t) => {

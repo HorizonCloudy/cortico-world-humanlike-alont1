@@ -3,15 +3,22 @@
  * 壳与工坊共用这一层：同一份模块声明 + 同一份事件事实 → 同一个挂载计划。
  *
  * 语义：
- * - when 是「全部满足」（AND）；unless 是「任何一条命中就排除」（NOR）。
+ * - when 是触发表达：旧包是「全部满足」（AND）的触发词数组；新包可用
+ *   `{ all, any, none }` 布尔树（可嵌套，空数组按数学语义）。unless 仍是「任何一条
+ *   命中就排除」（NOR）的数组。
  * - 'always' 恒真：在 when 里恒满足，在 unless 里恒排除。
- * - 先排除停用、未授权、未知触发词、未知注入通道，再处理冲突组。
+ * - 先排除停用、未授权、未知触发词、未知注入通道，再处理冲突组，最后按 requires 摘除
+ *   依赖未挂载的模块。
+ * - requires 的摘除发生在冲突组判定之后，且**不补位**：被摘的模块不会让同冲突组的
+ *   落选者重新挂上，该组本轮保持空缺（落选者仍是 conflict_lost）。这样结果只取决于
+ *   一份确定的判定顺序，不会因为反复重排而振荡；需要那个能力时，用户应启用依赖或停用
+ *   依赖它的模块（list 与面板按 requires_unmet 给出同样的提示）。
  * - 冲突组就是互斥声明：优先级缺失或最高优先级并列 → 整组停止挂载并记录。
  * - 挂载后，无工具的只读模块若提示词相同，合并通道只保留优先级最高的那一份。
  */
 import { INJECTION_CHANNELS, isTriggerToken } from './constants.ts'
 import type { InjectionChannel } from './constants.ts'
-import type { ModuleManifest } from './types.ts'
+import type { ModuleManifest, WhenExpr, WhenNode, WhenOperand } from './types.ts'
 
 /** 一轮里由壳归一化出来的事实集合，如 direct_request、quoted_only、scene_group。 */
 export interface TurnFacts {
@@ -30,11 +37,14 @@ export type SkipReason =
   | 'unknown_trigger'
   | 'unknown_channel'
   | 'conflict_lost'
+  | 'requires_unmet'
   | 'duplicate_prompt'
 
 export interface SkippedModule {
   readonly id: string
   readonly reason: SkipReason
+  /** requires_unmet 时缺的依赖模块 id（去重、按声明顺序）。 */
+  readonly missing?: readonly string[]
 }
 
 export interface MountedModule {
@@ -77,14 +87,68 @@ interface DraftMount {
 const holds = (token: string, facts: ReadonlySet<string>): boolean =>
   token === 'always' || facts.has(token)
 
+const isWhenNode = (value: unknown): value is WhenNode =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/** 操作数 → 子表达式列表：数组是多项，别的都是一个表达式。 */
+const operandsOf = (operand: WhenOperand): readonly WhenOperand[] =>
+  Array.isArray(operand) ? operand : [operand]
+
+const everyOperand = (operand: WhenOperand, facts: ReadonlySet<string>): boolean =>
+  operandsOf(operand).every((item) => evaluateWhen(item, facts))
+
+const someOperand = (operand: WhenOperand, facts: ReadonlySet<string>): boolean =>
+  operandsOf(operand).some((item) => evaluateWhen(item, facts))
+
+/**
+ * 触发表达的求值（见 types.ts 的 WhenExpr 说明）。
+ * 空数组按数学语义：all 真、any 假、none 真；节点里并存的子句全部满足才算命中。
+ */
+export function evaluateWhen(expr: WhenOperand, facts: ReadonlySet<string>): boolean {
+  if (typeof expr === 'string') return holds(expr, facts)
+  if (Array.isArray(expr)) return (expr as readonly WhenOperand[]).every((item) => evaluateWhen(item, facts))
+  const node = expr as WhenNode
+  if (node.all !== undefined && !everyOperand(node.all, facts)) return false
+  if (node.any !== undefined && !someOperand(node.any, facts)) return false
+  if (node.none !== undefined && someOperand(node.none, facts)) return false
+  return true
+}
+
+/** 触发表达里的全部原子词（去重，按出现顺序）。诊断、可评估性与校验共用。 */
+export function triggerTokensOf(expr: WhenOperand): string[] {
+  const tokens: string[] = []
+  const visit = (item: WhenOperand): void => {
+    if (typeof item === 'string') {
+      if (!tokens.includes(item)) tokens.push(item)
+      return
+    }
+    if (Array.isArray(item)) {
+      for (const child of item as readonly WhenOperand[]) visit(child)
+      return
+    }
+    const node = item as WhenNode
+    for (const clause of [node.all, node.any, node.none]) {
+      if (clause !== undefined) visit(clause)
+    }
+  }
+  visit(expr)
+  return tokens
+}
+
+/** 触发表达里不在封闭词表里的原子词（去重）。 */
+export function unknownTriggerTokens(expr: WhenOperand): string[] {
+  return triggerTokensOf(expr).filter((token) => !isTriggerToken(token))
+}
+
 const matchesWhen = (module: ModuleManifest, facts: ReadonlySet<string>): boolean =>
-  module.when.every((token) => holds(token, facts))
+  evaluateWhen(module.when, facts)
 
 const matchesUnless = (module: ModuleManifest, facts: ReadonlySet<string>): boolean =>
   module.unless.some((token) => holds(token, facts))
 
 const hasUnknownTrigger = (module: ModuleManifest): boolean =>
-  [...module.when, ...module.unless].some((token) => !isTriggerToken(token))
+  unknownTriggerTokens(module.when).length > 0 ||
+  module.unless.some((token) => !isTriggerToken(token))
 
 const hasUnknownChannel = (module: ModuleManifest): boolean =>
   module.inject.some((channel) => !(INJECTION_CHANNELS as readonly string[]).includes(channel))
@@ -201,6 +265,22 @@ export function planTurn(modules: readonly ModuleManifest[], facts: TurnFacts): 
   const conflicts: PlanConflict[] = []
   for (const group of [...grouped.keys()].sort(compareId)) {
     resolveGroup(group, grouped.get(group) ?? [], mountedById, skipped, conflicts)
+  }
+
+  // requires：依赖必须真的挂载。冲突组里落选的依赖、被停用/未授权/触发不满足的依赖
+  // 都会让依赖它的模块一起摘除；迭代到稳定，传递依赖也一样。
+  // 放在冲突组之后：先知道谁真的挂上了，再摘依赖者。
+  for (let changed = true; changed; ) {
+    changed = false
+    for (const id of [...mountedById.keys()]) {
+      const module = byId.get(id)
+      const requires = module?.requires ?? []
+      const missing = requires.filter((dependency) => !mountedById.has(dependency))
+      if (missing.length === 0) continue
+      mountedById.delete(id)
+      skipped.push({ id, reason: 'requires_unmet', missing })
+      changed = true
+    }
   }
 
   // 先去重前排序：同一提示词只留优先级最高的那份，通道合并进保留者。

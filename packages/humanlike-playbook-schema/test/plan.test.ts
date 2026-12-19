@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { planTurn } from '../src/index.ts'
+import { planTurn, requiresUnmetHint } from '../src/index.ts'
 import type { InjectionChannel, ModuleManifest, TurnFacts } from '../src/index.ts'
 
 const mod = (id: string, overrides: Partial<ModuleManifest> = {}): ModuleManifest => ({
@@ -186,6 +186,86 @@ test('skipped 按模块声明顺序返回', () => {
     { id: 'a', reason: 'conflict_lost' },
     { id: 'x', reason: 'when_unmatched' },
   ])
+})
+
+test('when 布尔树：all / any / none 可嵌套，空数组按数学语义', () => {
+  const node = mod('n', {
+    when: {
+      all: [{ any: ['direct_request', 'scene_group'] }, { none: ['quoted_only'] }],
+      any: [],
+      none: [],
+    },
+  })
+  // any: [] 恒假 → 整棵不命中。
+  assert.deepEqual(planTurn([node], facts(['direct_request'])).skipped, [
+    { id: 'n', reason: 'when_unmatched' },
+  ])
+
+  const alt = mod('n', {
+    when: { all: [{ any: ['direct_request', 'scene_group'] }, { none: ['quoted_only'] }] },
+  })
+  assert.deepEqual(planTurn([alt], facts(['scene_group'])).mounted.map((m) => m.id), ['n'])
+  assert.deepEqual(planTurn([alt], facts(['scene_group', 'quoted_only'])).mounted, [])
+
+  // all: [] 与 none: [] 都是恒真；any: [] 恒假。
+  assert.deepEqual(planTurn([mod('t', { when: { all: [], none: [] } })], facts([])).mounted.map((m) => m.id), ['t'])
+  assert.deepEqual(planTurn([mod('f', { when: { any: [] } })], facts(['direct_request'])).mounted, [])
+})
+
+test('when 布尔树：未知原子词让模块按 unknown_trigger 跳过', () => {
+  const module = mod('u', { when: { any: ['direct_request', 'invented'] } })
+  assert.deepEqual(planTurn([module], facts(['direct_request'])).skipped, [
+    { id: 'u', reason: 'unknown_trigger' },
+  ])
+})
+
+test('requires：依赖挂载才挂载；依赖缺失或冲突落选时跳过并记缺的 id', () => {
+  const ok = planTurn([mod('base'), mod('top', { requires: ['base'] })], facts(['direct_request']))
+  assert.deepEqual(ok.mounted.map((m) => m.id), ['base', 'top'])
+
+  const missing = planTurn([mod('top', { requires: ['base'] })], facts(['direct_request']))
+  assert.deepEqual(missing.mounted, [])
+  assert.deepEqual(missing.skipped, [{ id: 'top', reason: 'requires_unmet', missing: ['base'] }])
+
+  const conflicted = planTurn(
+    [
+      mod('base', { conflictGroup: 'g', priority: 1 }),
+      mod('rival', { conflictGroup: 'g', priority: 2 }),
+      mod('top', { requires: ['base'] }),
+    ],
+    facts(['direct_request']),
+  )
+  assert.deepEqual(conflicted.mounted.map((m) => m.id), ['rival'])
+  assert.deepEqual(conflicted.skipped.find((item) => item.id === 'top'), {
+    id: 'top',
+    reason: 'requires_unmet',
+    missing: ['base'],
+  })
+})
+
+test('requires：传递依赖逐个摘除', () => {
+  const plan = planTurn(
+    [mod('a', { requires: ['b'] }), mod('b', { requires: ['c'] }), mod('c', { when: ['quoted_only'] })],
+    facts(['direct_request']),
+  )
+  assert.deepEqual(plan.mounted, [])
+  assert.deepEqual(plan.skipped, [
+    { id: 'a', reason: 'requires_unmet', missing: ['b'] },
+    { id: 'b', reason: 'requires_unmet', missing: ['c'] },
+    { id: 'c', reason: 'when_unmatched' },
+  ])
+})
+
+test('requires_unmet 的提示：同一句「暂时无法加载」加可执行的解决办法', () => {
+  const plan = planTurn([mod('top', { requires: ['base'] })], facts(['direct_request']))
+  const skipped = plan.skipped.find((item) => item.id === 'top')
+  assert.deepEqual(skipped, { id: 'top', reason: 'requires_unmet', missing: ['base'] })
+  const hint = requiresUnmetHint('top', skipped?.missing ?? [])
+  assert.match(hint, /模块 top 暂时无法加载/)
+  assert.match(hint, /缺少依赖 base/)
+  assert.match(hint, /解决办法/)
+  assert.match(hint, /启用并授权 base/)
+  assert.match(hint, /停用它/)
 })
 
 test('规划层是纯模块：只 import 相对路径，不碰 node 与 yaml', () => {

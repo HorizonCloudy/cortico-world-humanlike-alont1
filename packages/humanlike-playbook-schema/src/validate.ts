@@ -10,7 +10,7 @@ import {
   isTestCaseSyntax,
   type TestCaseSyntax,
 } from './cases.ts'
-import { isNonEmptyString, isRecord, isStringArray } from './guards.ts'
+import { isNonEmptyString, isRecord, isStringArray, isUnsafePanelKey } from './guards.ts'
 import {
   PACK_META_FIELDS,
   PACK_META_ITEM_MAX,
@@ -21,7 +21,6 @@ import {
 } from './meta.ts'
 import { panelEntries } from './panel.ts'
 import {
-  ALLOWED_FILE_EXTENSIONS,
   ERROR_CODES,
   INJECTION_CHANNELS,
   MAX_FILES,
@@ -35,8 +34,10 @@ import {
   SUPPORTED_HOST_APIS,
   isTriggerToken,
 } from './constants.ts'
-import type { ErrorCode, InjectionChannel } from './constants.ts'
+import { classifyFile, isPackFileKind } from './files.ts'
+import type { ErrorCode, FileKind, InjectionChannel } from './constants.ts'
 import { utf8Length } from './measure.ts'
+import { requiresIssues } from './requires.ts'
 import type {
   HostApi,
   ImplementationInfo,
@@ -48,6 +49,8 @@ import type {
   ValidateOptions,
   ValidationIssue,
   ValidationResult,
+  WhenExpr,
+  WhenNode,
 } from './types.ts'
 
 type AddIssue = (code: ErrorCode, message: string, file?: string, field?: string) => void
@@ -61,6 +64,9 @@ interface RootInfo {
   playbook: Playbook
   modulePaths: string[]
   panelKeys: Set<string>
+  codeFiles: Set<string>
+  scriptFiles: Set<string>
+  uiFiles: Set<string>
 }
 
 const createCtx = (): Ctx => {
@@ -116,12 +122,6 @@ export function normalizePath(raw: string): PathResult {
   return { ok: true, path: clean }
 }
 
-function extensionOf(path: string): string {
-  const slash = path.lastIndexOf('/')
-  const dot = path.lastIndexOf('.')
-  return dot > slash ? path.slice(dot).toLowerCase() : ''
-}
-
 /** hostApi 接受 6、'6'、'>=6' 或 '>=6 <7'。 */
 function hostApiSupported(value: unknown): boolean {
   if (typeof value === 'number') return SUPPORTED_HOST_APIS.includes(value)
@@ -135,7 +135,13 @@ function hostApiSupported(value: unknown): boolean {
   return SUPPORTED_HOST_APIS.some((api) => api >= min && api < max)
 }
 
-/** 文件集合：路径归一化、去重、大小上限、扩展名允许清单。 */
+/**
+ * 文件集合：路径归一化、去重、大小上限、内容分类。
+ *
+ * 只有 data / code / script / ui 四类内容能进包；二进制、程序与未知扩展名一律拒绝。
+ * 代码、脚本与 UI 还必须由根清单显式声明（见 validateRoot / validateDeclaredFiles）：
+ * 允许存在不等于允许悄悄存在。
+ */
 function collectFiles(source: PackSource, ctx: Ctx): Map<string, string> {
   const files = new Map<string, string>()
   for (const file of source.files) {
@@ -152,11 +158,13 @@ function collectFiles(source: PackSource, ctx: Ctx): Map<string, string> {
       ctx.add(ERROR_CODES.FILE_SIZE, `文件超过 ${MAX_FILE_BYTES} 字节`, normalized.path)
       continue
     }
-    const ext = extensionOf(normalized.path)
-    if (!ALLOWED_FILE_EXTENSIONS.includes(ext)) {
+    const kind = classifyFile(normalized.path, file.text)
+    if (!isPackFileKind(kind)) {
       ctx.add(
         ERROR_CODES.FILE_TYPE,
-        `只允许数据类文件（${ALLOWED_FILE_EXTENSIONS.join('、')}），现在是 ${ext || '无扩展名'}`,
+        kind === 'binary'
+          ? '二进制或程序文件不能进包（只允许数据、代码、脚本与沙箱 UI）'
+          : `未知文件类型：${normalized.path}（只允许数据、代码、脚本与沙箱 UI）`,
         normalized.path,
       )
     }
@@ -166,6 +174,14 @@ function collectFiles(source: PackSource, ctx: Ctx): Map<string, string> {
     ctx.add(ERROR_CODES.FILE_COUNT, `文件数 ${files.size} 超过上限 ${MAX_FILES}`)
   }
   return files
+}
+
+/** 文件集合里某一类的路径（按路径排序）。 */
+function pathsOfKind(files: ReadonlyMap<string, string>, kind: FileKind): string[] {
+  return [...files.entries()]
+    .filter(([path, text]) => classifyFile(path, text) === kind)
+    .map(([path]) => path)
+    .sort()
 }
 
 function readYaml(files: Map<string, string>, path: string, ctx: Ctx): unknown {
@@ -229,6 +245,105 @@ function validateTriggerList(
     }
   }
   return list
+}
+
+/** 布尔树的操作数：触发词、数组（AND）或另一个节点；逐个原子核对封闭词表。 */
+function validateWhenOperand(value: unknown, field: string, file: string, ctx: Ctx): void {
+  if (typeof value === 'string') {
+    if (!isTriggerToken(value)) {
+      ctx.add(ERROR_CODES.TRIGGER_UNKNOWN, `未知触发词：${value}`, file, field)
+    }
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) validateWhenOperand(item, field, file, ctx)
+    return
+  }
+  if (isRecord(value)) {
+    const keys = Object.keys(value)
+    const unknown = keys.filter((key) => key !== 'all' && key !== 'any' && key !== 'none')
+    if (unknown.length > 0) {
+      ctx.add(
+        ERROR_CODES.TRIGGER_SHAPE,
+        `when 布尔树只认 all / any / none，未知键：${unknown.join('、')}`,
+        file,
+        field,
+      )
+    }
+    if (keys.length === 0) {
+      ctx.add(
+        ERROR_CODES.TRIGGER_SHAPE,
+        'when 布尔树节点不能为空；恒真写 { all: [] }，恒假写 { any: [] }',
+        file,
+        field,
+      )
+    }
+    for (const key of ['all', 'any', 'none'] as const) {
+      if (Object.hasOwn(value, key)) validateWhenOperand(value[key], field, file, ctx)
+    }
+    return
+  }
+  ctx.add(
+    ERROR_CODES.TRIGGER_SHAPE,
+    'when 的操作数必须是触发词、数组或 { all, any, none } 节点',
+    file,
+    field,
+  )
+}
+
+/**
+ * when：触发词、触发词数组，或 { all, any, none } 布尔树。
+ * 字符串归一成单元素数组（旧语义）；布尔树原样返回。
+ */
+function validateWhen(value: unknown, file: string, ctx: Ctx): WhenExpr | undefined {
+  if (value === undefined) {
+    ctx.add(ERROR_CODES.TRIGGER_SHAPE, 'when 必须声明（触发词、数组或布尔树）', file, 'when')
+    return undefined
+  }
+  if (typeof value === 'string') {
+    if (!isTriggerToken(value)) {
+      ctx.add(ERROR_CODES.TRIGGER_UNKNOWN, `未知触发词：${value}`, file, 'when')
+    }
+    return [value]
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      ctx.add(
+        ERROR_CODES.TRIGGER_SHAPE,
+        'when 不能为空数组；恒真写 { all: [] }，恒假写 { any: [] }',
+        file,
+        'when',
+      )
+    }
+    const list: string[] = []
+    for (const item of value) {
+      if (typeof item !== 'string') {
+        ctx.add(
+          ERROR_CODES.TRIGGER_SHAPE,
+          'when 数组的每一项必须是触发词；嵌套条件请写成 { all, any, none } 节点',
+          file,
+          'when',
+        )
+        continue
+      }
+      if (!isTriggerToken(item)) {
+        ctx.add(ERROR_CODES.TRIGGER_UNKNOWN, `未知触发词：${item}`, file, 'when')
+      }
+      list.push(item)
+    }
+    return list
+  }
+  if (isRecord(value)) {
+    validateWhenOperand(value, 'when', file, ctx)
+    return value as WhenNode
+  }
+  ctx.add(
+    ERROR_CODES.TRIGGER_SHAPE,
+    'when 必须是触发词、触发词数组或 { all, any, none } 布尔树',
+    file,
+    'when',
+  )
+  return undefined
 }
 
 function validateInject(value: unknown, file: string, ctx: Ctx): InjectionChannel[] {
@@ -299,6 +414,10 @@ function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): Set<
     return keys
   }
   for (const { key, field } of entries) {
+    if (isUnsafePanelKey(key)) {
+      ctx.add(ERROR_CODES.PANEL_KEY, `面板键不能含 __proto__ 段（会改对象原型）：${key}`, path, key)
+      continue
+    }
     if (!PANEL_KEY_PATTERN.test(key)) {
       ctx.add(ERROR_CODES.PANEL_FIELD, `面板键不合法：${key}`, path, key)
       continue
@@ -422,6 +541,7 @@ function validateModules(
   files: Map<string, string>,
   paths: readonly string[],
   panelKeys: ReadonlySet<string>,
+  codeFiles: ReadonlySet<string>,
   implementations: ReadonlyMap<string, ImplementationInfo>,
   ctx: Ctx,
 ): ModuleManifest[] {
@@ -445,7 +565,7 @@ function validateModules(
       moduleId = doc.id
     }
 
-    const when = validateTriggerList(doc.when, 'when', true, path, ctx) ?? []
+    const when = validateWhen(doc.when, path, ctx) ?? []
     const unless = validateTriggerList(doc.unless, 'unless', false, path, ctx) ?? []
     const inject = validateInject(doc.inject, path, ctx)
 
@@ -467,6 +587,32 @@ function validateModules(
       }
     }
 
+    const reads = validateReads(doc.reads, path, panelKeys, ctx)
+    validatePanelPlaceholders(files, prompt, reads, path, ctx)
+
+    const requires = validateIdList(doc.requires, 'requires', path, ERROR_CODES.REQUIRES_SHAPE, ctx)
+
+    let moduleCode: string | undefined
+    if (doc.code !== undefined) {
+      if (typeof doc.code !== 'string') {
+        ctx.add(ERROR_CODES.CODE_DECL, 'code 必须是包内代码文件路径', path, 'code')
+      } else {
+        const normalized = normalizePath(doc.code)
+        if (!normalized.ok) {
+          ctx.add(normalized.code, normalized.message, path, 'code')
+        } else if (!codeFiles.has(normalized.path)) {
+          ctx.add(
+            ERROR_CODES.CODE_DECL,
+            `模块代码 ${normalized.path} 没有在根清单 code 里声明（或文件不存在）`,
+            path,
+            'code',
+          )
+        } else {
+          moduleCode = normalized.path
+        }
+      }
+    }
+
     const tools = validateTools(doc.tools, path, toolIds, implementations, ctx)
     if (tools.length === 0 && inject.length > 0 && inject.every((channel) => channel === 'tool_receipt')) {
       ctx.add(ERROR_CODES.INJECT_SHAPE, '没有绑定工具，不能只靠工具回执注入', path, 'inject')
@@ -481,10 +627,101 @@ function validateModules(
       ...(typeof doc.conflictGroup === 'string' ? { conflictGroup: doc.conflictGroup } : {}),
       prompt,
       ...(enabledBy === undefined ? {} : { enabledBy }),
+      ...(reads.length === 0 ? {} : { reads }),
+      ...(requires.length === 0 ? {} : { requires }),
+      ...(moduleCode === undefined ? {} : { code: moduleCode }),
       tools,
     })
   }
+
+  // 依赖图在所有模块读完后统一判定：缺失与成环都是包级错误，不留给运行期。
+  for (const issue of requiresIssues(modules)) {
+    if (issue.kind === 'missing') {
+      ctx.add(
+        ERROR_CODES.REQUIRES_MISSING,
+        `模块 ${issue.moduleId} 依赖的模块不存在：${issue.detail.join('、')}`,
+        paths[0],
+        'requires',
+      )
+    } else {
+      ctx.add(
+        ERROR_CODES.REQUIRES_CYCLE,
+        `模块依赖成环：${issue.detail.join(' → ')}`,
+        paths[0],
+        'requires',
+      )
+    }
+  }
   return modules
+}
+
+/** 可选字符串 id 列表（reads / requires 共用）：去重、非空、报形状错误。 */
+function validateIdList(
+  value: unknown,
+  field: 'reads' | 'requires',
+  file: string,
+  shapeCode: ErrorCode,
+  ctx: Ctx,
+): string[] {
+  if (value === undefined) return []
+  if (!isStringArray(value)) {
+    ctx.add(shapeCode, `${field} 必须是字符串数组`, file, field)
+    return []
+  }
+  const out: string[] = []
+  for (const item of value) {
+    if (item.trim() === '') {
+      ctx.add(shapeCode, `${field} 的每一项都必须是非空字符串`, file, field)
+      continue
+    }
+    if (out.includes(item)) {
+      ctx.add(shapeCode, `${field} 里有重复项：${item}`, file, field)
+      continue
+    }
+    out.push(item)
+  }
+  return out
+}
+
+/** reads：每个键都必须存在，且必须是合法面板键。 */
+function validateReads(
+  value: unknown,
+  file: string,
+  panelKeys: ReadonlySet<string>,
+  ctx: Ctx,
+): string[] {
+  const reads = validateIdList(value, 'reads', file, ERROR_CODES.READS_SHAPE, ctx)
+  for (const key of reads) {
+    if (!PANEL_KEY_PATTERN.test(key)) {
+      ctx.add(ERROR_CODES.READS_KEY, `reads 的键不是合法面板键：${key}`, file, 'reads')
+    } else if (!panelKeys.has(key)) {
+      ctx.add(ERROR_CODES.READS_KEY, `reads 指向的面板键不存在：${key}`, file, 'reads')
+    }
+  }
+  return reads
+}
+
+/** 提示词模板里的 {{panel.key}} 必须在该模块的 reads 里声明。 */
+function validatePanelPlaceholders(
+  files: ReadonlyMap<string, string>,
+  prompt: string,
+  reads: readonly string[],
+  file: string,
+  ctx: Ctx,
+): void {
+  const text = files.get(prompt)
+  if (text === undefined) return
+  for (const match of text.matchAll(/\{\{\s*panel\.([A-Za-z0-9_.-]+)\s*\}\}/g)) {
+    const key = match[1] ?? ''
+    if (!reads.includes(key)) {
+      ctx.add(
+        ERROR_CODES.READS_KEY,
+        `提示词引用了 {{panel.${key}}}，但模块没有在 reads 里声明它`,
+        file,
+        'reads',
+      )
+    }
+  }
 }
 
 /** 包根的可选文件引用：字段缺省时返回 undefined，写了就必须是存在的包内路径。 */
@@ -497,6 +734,41 @@ function resolveOptionalRef(
 ): string | undefined {
   if (raw === undefined) return undefined;
   return resolveRef(raw, files, ctx, owner, field, ERROR_CODES.ROOT_FIELD)
+}
+
+/**
+ * 包根声明的代码 / 脚本 / UI 文件列表。
+ * 列表里的每一项都必须是存在的包内路径、类别正确、不重复；类别不对的报对应错误码。
+ */
+function resolveDeclaredFiles(
+  raw: unknown,
+  field: 'code' | 'scripts' | 'ui',
+  expected: FileKind,
+  files: Map<string, string>,
+  ctx: Ctx,
+): Set<string> {
+  const out = new Set<string>()
+  if (raw === undefined) return out
+  if (!isStringArray(raw)) {
+    ctx.add(ERROR_CODES.ROOT_FIELD, `${field} 必须是路径字符串数组`, ROOT_FILE, field)
+    return out
+  }
+  const code = field === 'ui' ? ERROR_CODES.UI_DECL : ERROR_CODES.CODE_DECL
+  for (const ref of raw) {
+    const path = resolveRef(ref, files, ctx, ROOT_FILE, field, ERROR_CODES.ROOT_FIELD)
+    if (path === undefined) continue
+    if (out.has(path)) {
+      ctx.add(ERROR_CODES.ROOT_FIELD, `${field} 里有重复路径：${path}`, ROOT_FILE, field)
+      continue
+    }
+    const kind = classifyFile(path, files.get(path))
+    if (kind !== expected) {
+      ctx.add(code, `${field} 里的 ${path} 是 ${kind} 文件，应为 ${expected}`, ROOT_FILE, field)
+      continue
+    }
+    out.add(path)
+  }
+  return out
 }
 
 /**
@@ -662,6 +934,11 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
   // 基础语感：与 always 同样是可选的包内文件引用；只在壳按面板偏好取用时读取。
   const stylePath = resolveOptionalRef(root.style, files, ctx, ROOT_FILE, 'style')
 
+  // 受审代码 / 脚本 / 沙箱 UI：根清单显式列出，包内不得有未声明的可执行或 UI 内容。
+  const codeFiles = resolveDeclaredFiles(root.code, 'code', 'code', files, ctx)
+  const scriptFiles = resolveDeclaredFiles(root.scripts, 'scripts', 'script', files, ctx)
+  const uiFiles = resolveDeclaredFiles(root.ui, 'ui', 'ui', files, ctx)
+
   // 包元信息：author / credits 可以是字符串或字符串数组（去重），license / homepage 只认字符串。
   const meta = readRootMeta(root, ctx)
 
@@ -675,10 +952,13 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     ...(testsPath === undefined ? {} : { tests: testsPath }),
     ...(alwaysPath === undefined ? {} : { always: alwaysPath }),
     ...(stylePath === undefined ? {} : { style: stylePath }),
+    ...(codeFiles.size === 0 ? {} : { code: [...codeFiles] }),
+    ...(scriptFiles.size === 0 ? {} : { scripts: [...scriptFiles] }),
+    ...(uiFiles.size === 0 ? {} : { ui: [...uiFiles] }),
     ...meta,
     testsSyntax,
   }
-  return { playbook, modulePaths, panelKeys }
+  return { playbook, modulePaths, panelKeys, codeFiles, scriptFiles, uiFiles }
 }
 
 export function validatePack(source: PackSource, options: ValidateOptions): ValidationResult {
@@ -688,7 +968,29 @@ export function validatePack(source: PackSource, options: ValidateOptions): Vali
   if (root === undefined) {
     return { ok: false, issues: ctx.issues }
   }
-  const modules = validateModules(files, root.modulePaths, root.panelKeys, options.implementations, ctx)
+  // 代码 / 脚本 / UI 必须由根清单显式声明：允许它们进包不等于允许悄悄进包。
+  for (const [kind, declared, field] of [
+    ['code', root.codeFiles, 'code'],
+    ['script', root.scriptFiles, 'scripts'],
+    ['ui', root.uiFiles, 'ui'],
+  ] as const) {
+    for (const path of pathsOfKind(files, kind)) {
+      if (declared.has(path)) continue
+      ctx.add(
+        kind === 'ui' ? ERROR_CODES.UI_DECL : ERROR_CODES.CODE_DECL,
+        `${path} 是 ${kind} 文件，但根清单没有在 ${field} 里声明`,
+        path,
+      )
+    }
+  }
+  const modules = validateModules(
+    files,
+    root.modulePaths,
+    root.panelKeys,
+    root.codeFiles,
+    options.implementations,
+    ctx,
+  )
   if (ctx.issues.length > 0) {
     return { ok: false, issues: ctx.issues }
   }

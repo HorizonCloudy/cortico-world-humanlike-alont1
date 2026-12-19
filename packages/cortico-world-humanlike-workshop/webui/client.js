@@ -344,9 +344,152 @@ function mountAccount(ctx) {
   void load();
 }
 
+
+/**
+ * UI 沙箱规则（与共享 schema 的 sandbox.ts 同一语义，测试逐项对照，防漂移）：
+ * 包提供的 HTML/SVG/JS 只进 sandbox="allow-scripts" + srcdoc 的 iframe，
+ * 不加 allow-same-origin / allow-top-navigation / allow-popups 等任何放宽令牌；
+ * srcdoc 自带 CSP 挡网络；两端校验 event.source 与消息 schema，不按 origin 白名单。
+ */
+/** 双引号属性值的转义：单引号原样保留（CSP 里全是单引号）。 */
+function escapeSandboxAttribute(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeSandboxHtml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export const sandbox = {
+  iframeSandbox: 'allow-scripts',
+  forbiddenTokens: [
+    'allow-same-origin',
+    'allow-top-navigation',
+    'allow-top-navigation-by-user-activation',
+    'allow-popups',
+    'allow-popups-to-escape-sandbox',
+    'allow-forms',
+    'allow-modals',
+    'allow-downloads',
+  ],
+  messageType: 'humanlike-sandbox',
+  messageIdPattern: /^[A-Za-z0-9._-]{1,64}$/,
+  csp(nonce) {
+    const script =
+      typeof nonce === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(nonce)
+        ? `script-src 'nonce-${nonce}'`
+        : "script-src 'none'";
+    return [
+      "default-src 'none'",
+      'img-src data:',
+      "style-src 'unsafe-inline'",
+      script,
+      "connect-src 'none'",
+      "font-src 'none'",
+      "media-src 'none'",
+      "object-src 'none'",
+      "frame-src 'none'",
+      "child-src 'none'",
+      "worker-src 'none'",
+      "base-uri 'none'",
+      "form-action 'none'",
+    ].join('; ');
+  },
+  document(options = {}) {
+    const { html = '', svg = '', script = '', style = '', nonce, title = '沙箱内容' } = options;
+    const nonceAttribute = nonce === undefined ? '' : ` nonce="${escapeSandboxHtml(nonce)}"`;
+    return [
+      '<!doctype html>',
+      '<html>',
+      '<head>',
+      '<meta charset="utf-8">',
+      `<meta http-equiv="Content-Security-Policy" content="${escapeSandboxAttribute(this.csp(nonce))}">`,
+      `<title>${escapeSandboxHtml(title)}</title>`,
+      ...(style === '' ? [] : [`<style>${style}</style>`]),
+      '</head>',
+      '<body>',
+      html,
+      svg,
+      ...(script === '' ? [] : [`<script${nonceAttribute}>${script}</script>`]),
+      '</body>',
+      '</html>',
+    ].join('\n');
+  },
+  isMessage(data) {
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) return false;
+    const extra = Object.keys(data).filter((key) => !['type', 'id', 'payload'].includes(key));
+    if (extra.length > 0) return false;
+    return (
+      data.type === 'humanlike-sandbox' &&
+      typeof data.id === 'string' &&
+      this.messageIdPattern.test(data.id)
+    );
+  },
+  acceptMessage(data, check = {}) {
+    if (!check.sourceMatches) return { ok: false, reason: '消息不是来自本沙箱帧，丢弃' };
+    if (!this.isMessage(data)) return { ok: false, reason: '消息不符合沙箱协议，丢弃' };
+    if (check.expectedId !== undefined && data.id !== check.expectedId) {
+      return { ok: false, reason: '消息 id 不匹配，丢弃' };
+    }
+    return { ok: true, message: data };
+  },
+  /**
+   * 真 iframe 挂载：sandbox="allow-scripts"、srcdoc、消息监听。
+   * ui 是面板的 DOM 助手（ctx.ui）；返回 { frame, handle, onMessage, post, dispose }。
+   * 只校验 event.source 是否就是本帧的 contentWindow 与消息 schema，不看 origin。
+   */
+  createFrame(ui, options = {}) {
+    const rules = this;
+    const frame = ui.h('iframe');
+    frame.setAttribute('sandbox', rules.iframeSandbox);
+    frame.setAttribute('title', options.title ?? '沙箱内容');
+    frame.setAttribute('srcdoc', rules.document(options));
+    const expectedId = options.expectedId;
+    let handler;
+    const view = frame.ownerDocument?.defaultView;
+    const handle = (event) => {
+      if (event.source !== frame.contentWindow) {
+        return { ok: false, reason: '消息不是来自本沙箱帧，丢弃' };
+      }
+      const result = rules.acceptMessage(event.data, {
+        sourceMatches: true,
+        ...(expectedId === undefined ? {} : { expectedId }),
+      });
+      if (result.ok && handler !== undefined) handler(result.message);
+      return result;
+    };
+    view?.addEventListener('message', handle);
+    return {
+      frame,
+      handle,
+      onMessage(fn) {
+        handler = fn;
+      },
+      post(message) {
+        const data = { type: rules.messageType, ...message };
+        if (!rules.isMessage(data)) throw new Error('沙箱消息不符合协议');
+        frame.contentWindow?.postMessage(data, '*');
+      },
+      dispose() {
+        view?.removeEventListener('message', handle);
+      },
+    };
+  },
+};
+
 export default {
   panels: {
     [STATUS]: { mount: mountStatus },
     [ACCOUNT]: { mount: mountAccount },
   },
+  sandbox,
 };
