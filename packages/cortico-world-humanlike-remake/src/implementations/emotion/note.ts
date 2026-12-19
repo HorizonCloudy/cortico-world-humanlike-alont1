@@ -14,18 +14,18 @@ import {
   clampBudgetValue,
   localDate,
   sceneAllows,
+  sceneOf,
   speakerScopeOf,
   truncateByLines,
+  type SceneName,
 } from '../shared.ts';
+import { activeAxes, snapshotAxes } from '../axes.ts';
 import {
-  activeAxes,
   describeAxes,
   memoriesInScope,
   personVisible,
   rankMemories,
   retentionDaysOf,
-  sceneOf,
-  snapshotAxes,
   type EmotionScope,
 } from './store.ts';
 import {
@@ -37,12 +37,7 @@ import {
   type AxisKey,
   type EmotionData,
   type Regulation,
-  type SceneName,
 } from './types.ts';
-
-/** 场景预设的枚举值（面板与实现共用）。 */
-export { sceneOf };
-export type { SceneName };
 
 /** 默认注入预算的夹取：面板值非数字时用默认；上下限与面板 fields.yaml 一致。 */
 export function budgetOf(value: unknown): number {
@@ -62,9 +57,6 @@ export function emotionScopeOf(
 ): EmotionScope {
   return { ...speakerScopeOf(senderKeys, speakers, triggers, sessionId), scene };
 }
-
-/** 场景判定在 shared.ts（emotion 与 social 共用），这里原样再导出。 */
-export { sceneAllows };
 
 /**
  * Gross 过程模型的极简选择器：只决定「此刻更接近哪种调节」，并如实记录强度。

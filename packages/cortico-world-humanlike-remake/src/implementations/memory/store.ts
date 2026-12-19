@@ -8,7 +8,7 @@
 import type { ImplementationContext } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
 import { isRecord } from '../../util.ts';
-import { saveState } from '../shared.ts';
+import { DAY_MS, NO_MODULE_STATE_MESSAGE, saveState } from '../shared.ts';
 import {
   MEMORY_DIM,
   MEMORY_EMBEDDING,
@@ -43,8 +43,6 @@ export const MEMORY_RETENTION_DAYS = 180;
 export const MEMORY_HALF_LIFE_DAYS = 30;
 /** 墓碑上限：只留标识与时间；超过先丢最老的墓碑。 */
 export const MEMORY_TOMBSTONE_CAP = 5000;
-
-export const DAY_MS = 86_400_000;
 
 /* ── 类型 ──────────────────────────────────────────────────────── */
 
@@ -640,7 +638,7 @@ export function loadMemory(state: Pick<ImplementationState, 'read'> | undefined)
 
 /** 严格读取：工具路径用，坏档要报出来而不是当成空档（那会静默丢数据）。 */
 export function requireMemory(state: ImplementationState | undefined): MemoryArchive {
-  if (state === undefined) throw new Error('当前入口没有模块状态存储');
+  if (state === undefined) throw new Error(NO_MODULE_STATE_MESSAGE);
   return readMemoryArchive(state.read(MEMORY_STATE_NAME));
 }
 

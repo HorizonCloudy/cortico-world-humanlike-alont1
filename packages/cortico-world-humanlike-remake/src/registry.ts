@@ -26,13 +26,8 @@ import {
   HUMANIZER_CALIBRATE,
   humanizerModuleKey,
 } from './implementations/humanizer.ts';
-import { ImplementationArgError } from './implementations/shared.ts';
 import { MODULE_IMPLEMENTATIONS, MODULE_REGISTRATIONS } from './modules/registrations.ts';
 import { createModuleRegistry } from './modules/registry.ts';
-
-// 错误形状的唯一来源在 implementations/shared.ts（实现先于本文件加载，不能反向引用）；
-// 对外仍从 registry 导入，operation-journal 与测试的用法不变。
-export { ImplementationArgError };
 
 /**
  * 历史读取上界：不含。`cursor === beforeCursor` 的条目被排除。

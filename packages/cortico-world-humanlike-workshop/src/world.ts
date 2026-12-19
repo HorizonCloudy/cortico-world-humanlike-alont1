@@ -38,7 +38,7 @@ import type {
   WorldWebUiDecl,
 } from 'cortico/core/types.ts';
 import type { WorldDefinition } from 'cortico/world.ts';
-import { validatePack } from 'humanlike-playbook-schema';
+import { isRecord, validatePack } from 'humanlike-playbook-schema';
 import type { PackFile, TurnFacts } from 'humanlike-playbook-schema';
 import {
   HUMANLIKE_WORKSHOP_CONFIG_GROUP,
@@ -73,7 +73,6 @@ import {
 } from './import.ts';
 import { failureText, issueLine } from './issues.ts';
 import { packBundle, unboundLabel } from './pack.ts';
-import { isRecord } from './pack-files.ts';
 import { formatPackMeta } from './pack-meta.ts';
 import { DRAFT_ERROR_CODES, isInsideRoot } from './paths.ts';
 import {

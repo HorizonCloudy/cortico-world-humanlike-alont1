@@ -49,8 +49,6 @@ import {
 } from './group.ts';
 import { termCount, termFirst, termLast, termNeighbors, termWeeks } from './store.ts';
 
-export { refreshGroupSummary, summarizeGroup } from './group.ts';
-
 /** 群聊消息的种类（meta.target.kind / meta.message_type）。 */
 const GROUP_MESSAGE_KINDS: ReadonlySet<string> = new Set([
   'group',

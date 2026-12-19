@@ -5,17 +5,19 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  formatPackMeta,
+  listOf,
+  samePackMeta,
+} from '../src/index.ts'
+import {
   PACK_META_ITEM_MAX,
   PACK_META_LIST_MAX,
   canonicalPackMeta,
   dedupeStrings,
-  formatPackMeta,
-  listOf,
   normalizePackMeta,
   packMetaDigestText,
   packMetaProblem,
-  samePackMeta,
-} from '../src/index.ts'
+} from '../src/meta.ts'
 
 test('listOf：去空白、去空串、去重保序；字符串与数组同一口径', () => {
   assert.deepEqual(listOf(undefined), [])

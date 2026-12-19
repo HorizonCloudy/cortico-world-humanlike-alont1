@@ -14,7 +14,7 @@ import {
   isSandboxMessage,
   sandboxCsp,
   sandboxDocument,
-} from 'humanlike-playbook-schema';
+} from '../../humanlike-playbook-schema/src/sandbox.ts';
 import { AUTHORIZATION_PANEL } from '../src/index.ts';
 import client from '../webui/client.js';
 import { PACKAGE_DIR } from './helpers/world.ts';

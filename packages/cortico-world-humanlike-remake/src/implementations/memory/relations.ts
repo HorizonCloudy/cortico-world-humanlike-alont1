@@ -12,8 +12,8 @@
  *
  * 全部确定性：记录先按 id 排序再累加（浮点求和顺序固定），对象键按码点排序。
  */
+import { DAY_MS } from '../shared.ts';
 import {
-  DAY_MS,
   PERSON_FACETS,
   edgeIdOf,
   type EdgeKind,
@@ -26,9 +26,6 @@ import {
   type WeekSnapshot,
 } from './store.ts';
 import { cosine, l2Normalize } from './embedding.ts';
-
-export { PERSON_FACETS };
-export type { PersonFacet };
 
 /** 一条边最多留多少条证据记录。 */
 const EDGE_EVIDENCE_CAP = 100;

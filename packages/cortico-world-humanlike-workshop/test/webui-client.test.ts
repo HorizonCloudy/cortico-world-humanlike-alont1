@@ -16,7 +16,7 @@ import {
   isSandboxMessage,
   sandboxCsp,
   sandboxDocument,
-} from 'humanlike-playbook-schema';
+} from '../../humanlike-playbook-schema/src/sandbox.ts';
 import bundle from '../webui/client.js';
 import { HUMANLIKE_WORKSHOP_DEFAULTS } from '../src/config.ts';
 import { HumanlikeWorkshopWorld } from '../src/index.ts';

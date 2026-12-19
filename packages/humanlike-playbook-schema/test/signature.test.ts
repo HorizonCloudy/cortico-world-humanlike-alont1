@@ -9,16 +9,15 @@ import {
   BUNDLE_ERROR_CODES,
   buildBundle,
   bundleManifestText,
-  bundleSignedText,
   bundleText,
   changedKeyWarning,
-  manifestFilesProblem,
   minimalPackFiles,
   parseBundle,
   trustDecision,
   validatePack,
   verifyBundleSignature,
 } from '../src/index.ts'
+import { bundleSignedText, manifestFilesProblem } from '../src/signature.ts'
 import type { BundleContent, BundleSignature, ImplementationInfo } from '../src/index.ts'
 
 const registry = new Map<string, ImplementationInfo>([

@@ -4,13 +4,10 @@
  * pack.ts、test-runner.ts 与 world.ts 都从这一份取，不各写一遍 findFile / isRecord。
  * 只做纯数据操作，不读磁盘、不执行包内代码。
  */
-import { isTestCaseSyntax, normalizePath } from 'humanlike-playbook-schema'
-import type { JsonObject, PackFile, TestCaseSyntax } from 'humanlike-playbook-schema'
+import { isRecord, isTestCaseSyntax, normalizePath } from 'humanlike-playbook-schema'
+import type { PackFile, TestCaseSyntax } from 'humanlike-playbook-schema'
 import { parse } from 'yaml'
 import { ROOT_FILE_PATH } from './pack-meta.ts'
-
-export const isRecord = (value: unknown): value is JsonObject =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
 
 /** 按归一化路径找文件；路径不合法或不存在返回 undefined。 */
 export function findFile(files: readonly PackFile[], path: string): PackFile | undefined {

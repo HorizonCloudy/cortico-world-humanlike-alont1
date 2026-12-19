@@ -6,14 +6,17 @@ import { fileURLToPath } from 'node:url'
 import { parse } from 'yaml'
 import {
   ERROR_CODES,
-  TEST_CASE_FIXTURE_SPECS,
-  TEST_CASE_SECTION_SPECS,
-  TEST_CASE_TOP_RUNTIME_KEYS,
   checkTestCases,
   minimalPackFiles,
   validatePack,
 } from '../src/index.ts'
-import type { ImplementationInfo, PackFile, TestCaseKeySpec, ValidationResult } from '../src/index.ts'
+import {
+  TEST_CASE_FIXTURE_SPECS,
+  TEST_CASE_SECTION_SPECS,
+  TEST_CASE_TOP_RUNTIME_KEYS,
+} from '../src/cases.ts'
+import type { ImplementationInfo, PackFile, ValidationResult } from '../src/index.ts'
+import type { TestCaseKeySpec } from '../src/cases.ts'
 
 const registry = new Map<string, ImplementationInfo>([
   ['builtin.local_dictionary', { permissions: ['dictionary.read_current_session'] }],

@@ -12,13 +12,12 @@ import type { PanelPort } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
 import { intArg, noArgs, textArg } from '../panel-args.ts';
 import { band, snapshotAxes } from '../axes.ts';
+import { sceneOf, SCENE_NAMES, type SceneName } from '../shared.ts';
 import {
   EMOTION_MAX_BUDGET,
   EMOTION_MIN_BUDGET,
   EMOTION_STATE_NAME,
-  SCENE_NAMES,
   type EmotionData,
-  type SceneName,
 } from './types.ts';
 import {
   deletePersonEmotion,
@@ -26,7 +25,6 @@ import {
   exportBundle,
   readEmotionArchive,
   retentionDaysOf,
-  sceneOf,
   sweepRetention,
   trimMemories,
   trimPeople,

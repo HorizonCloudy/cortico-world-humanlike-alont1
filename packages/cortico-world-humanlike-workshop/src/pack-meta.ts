@@ -24,29 +24,8 @@ import {
 } from 'humanlike-playbook-schema';
 import type { PackFile } from 'humanlike-playbook-schema';
 
-export {
-  PACK_META_FIELDS,
-  PACK_META_ITEM_MAX,
-  PACK_META_KEYS,
-  PACK_META_LIST_MAX,
-  canonicalPackMeta,
-  dedupeStrings,
-  formatPackMeta,
-  listOf,
-  metaTextLength,
-  metaValueOf,
-  normalizePackMeta,
-  packMetaDigestText,
-  packMetaProblem,
-  samePackMeta,
-} from 'humanlike-playbook-schema';
-export type {
-  NormalizedPackMeta,
-  PackMeta,
-  PackMetaField,
-  PackMetaFieldSpec,
-  PackMetaValueKind,
-} from 'humanlike-playbook-schema';
+export { formatPackMeta, samePackMeta } from 'humanlike-playbook-schema';
+export type { PackMeta } from 'humanlike-playbook-schema';
 
 /** 包根清单的固定文件名。共享常量 ROOT_FILE 没有从公共入口导出，工坊只在这一点定义。 */
 export const ROOT_FILE_PATH = 'playbook.yaml';

@@ -9,7 +9,7 @@ import {
   isSandboxMessage,
   sandboxCsp,
   sandboxDocument,
-} from '../src/index.ts'
+} from '../src/sandbox.ts'
 
 test('iframe sandbox 只有 allow-scripts，不含 same-origin/top-navigation/popups', () => {
   assert.equal(SANDBOX_IFRAME_SANDBOX, 'allow-scripts')

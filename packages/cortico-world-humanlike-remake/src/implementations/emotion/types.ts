@@ -41,8 +41,6 @@ export const EMOTION_WHY_MAX = 120;
 /** 依据（证据）的字符上限。 */
 export const EMOTION_EVIDENCE_MAX = 120;
 
-export const DAY_MS = 86_400_000;
-
 /** 当轮附注的默认预算与夹取范围（字）。 */
 export const EMOTION_DEFAULT_BUDGET = 320;
 export const EMOTION_MIN_BUDGET = 80;
@@ -51,10 +49,6 @@ export const EMOTION_MAX_BUDGET = 1200;
 /** 回捞的默认与最大条数。 */
 export const EMOTION_RECALL_K = 5;
 export const EMOTION_RECALL_MAX = 20;
-
-/* ── 场景预设（-scene 并入同包） ──────────────────────────────── */
-
-export { SCENE_NAMES, type SceneName } from '../shared.ts';
 
 /* ── 记录 ──────────────────────────────────────────────────────── */
 

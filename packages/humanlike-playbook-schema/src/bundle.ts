@@ -20,7 +20,7 @@
  */
 import { MAX_FILES, MAX_FILE_BYTES, ROOT_FILE, SCHEMA_VERSION, WORLD_API } from './constants.ts'
 import { fileManifest, type FileManifestEntry } from './files.ts'
-import { pemPublicKeyProblem } from './guards.ts'
+import { isNonEmptyString, isRecord, pemPublicKeyProblem } from './guards.ts'
 import { compareCodePoints, sha256Hex, sortBundleFiles } from './hash.ts'
 export { compareCodePoints, sha256Hex, sortBundleFiles } from './hash.ts'
 import {
@@ -294,12 +294,6 @@ export function bundleText(bundle: Bundle): string {
 }
 
 /* ── 解析与核验 ─────────────────────────────────────────────────── */
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
-const isNonEmptyString = (value: unknown): value is string =>
-  typeof value === 'string' && value.trim() !== ''
 
 const isNumber = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value)

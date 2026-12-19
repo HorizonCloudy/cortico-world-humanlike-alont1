@@ -17,7 +17,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { FfaPairing } from '../src/ffa-pairing/pairing.ts';
-import { FFA_PAIRING_PANEL, invokeFfaPairing } from '../src/ffa-pairing/panel.ts';
+import { FFA_PAIRING_PANEL } from '../src/ffa-pairing/types.ts';
+import { invokeFfaPairing } from '../src/ffa-pairing/panel.ts';
 import { assertAllowedTarget } from '../src/ffa-pairing/net.ts';
 import {
   FFA_ISSUER,

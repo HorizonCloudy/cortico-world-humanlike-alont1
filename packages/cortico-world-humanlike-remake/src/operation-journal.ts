@@ -23,8 +23,8 @@ import {
   type ReceiptBase,
   type ReceiptStore,
 } from './receipts.ts';
+import { ImplementationArgError } from './implementations/shared.ts';
 import {
-  ImplementationArgError,
   type FetchPort,
   type PanelPort,
   type PersonProfile,

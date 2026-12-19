@@ -10,11 +10,10 @@
  * - 保留期与删除在这里落地，读路径只过滤、不返回超期内容。
  */
 import type { ImplementationState } from '../../state.ts';
-import { compareCodePoints, isRecord, singleLine } from '../../util.ts';
-import { clampRetentionDays } from '../shared.ts';
+import { compareCodePoints } from 'humanlike-playbook-schema';
+import { isRecord, singleLine } from '../../util.ts';
+import { DAY_MS, NO_MODULE_STATE_MESSAGE, clampRetentionDays } from '../shared.ts';
 import { TELL_KEYS, type TellKey } from './tells.ts';
-
-export const DAY_MS = 86_400_000;
 
 export const HUMANIZER_STATE_NAME = 'profile';
 export const HUMANIZER_STATE_VERSION = 1;
@@ -199,7 +198,7 @@ export function readHumanizerArchive(value: unknown): HumanizerArchive {
 export function loadHumanizerArchive(
   state: Pick<ImplementationState, 'read'> | undefined,
 ): HumanizerArchive {
-  if (state === undefined) return { data: emptyHumanizerData(), discarded: '当前入口没有模块状态存储' };
+  if (state === undefined) return { data: emptyHumanizerData(), discarded: NO_MODULE_STATE_MESSAGE };
   try {
     return readHumanizerArchive(state.read(HUMANIZER_STATE_NAME));
   } catch (error) {

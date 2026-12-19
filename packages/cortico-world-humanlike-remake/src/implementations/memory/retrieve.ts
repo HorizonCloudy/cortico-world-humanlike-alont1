@@ -2,10 +2,10 @@
  * 检索：融合打分（余弦 + 新鲜度 + 重要度 + 关系 + 关键词）、MMR 去冗余，
  * 以及「在作用域里检索」的唯一管线（附注与 memory_recall 共用，不各写一套）。
  */
-import { clamp } from '../shared.ts';
+import { DAY_MS, clamp } from '../shared.ts';
 import { compareId, cosine, hashEmbed, bm25 } from './embedding.ts';
 import { inMemoryScope, personCentroid, type MemoryScope } from './scope.ts';
-import { DAY_MS, MEMORY_HALF_LIFE_DAYS, type MemoryData, type MemoryRecord } from './store.ts';
+import { MEMORY_HALF_LIFE_DAYS, type MemoryData, type MemoryRecord } from './store.ts';
 
 export const MEMORY_TOP_K = 8;
 export const MEMORY_MIN_SCORE = 0.2;

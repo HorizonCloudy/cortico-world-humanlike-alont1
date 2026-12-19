@@ -10,7 +10,7 @@
  */
 import { createPublicKey, verify } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
-import { isRecord } from '../pack-files.ts';
+import { isRecord } from 'humanlike-playbook-schema';
 import { loginFailure, type LoginResult } from '../login-net.ts';
 import { clip } from '../text.ts';
 

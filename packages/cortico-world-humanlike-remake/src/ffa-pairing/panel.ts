@@ -7,9 +7,7 @@
  * - 回执只含身份、到期与说明，不含令牌、pollingSecret 或 adminKey。
  */
 import type { FfaPairing } from './pairing.ts';
-import { FFA_PAIRING_PANEL, FfaPairingError } from './types.ts';
-
-export { FFA_PAIRING_PANEL };
+import { FfaPairingError } from './types.ts';
 
 /** 面板侧端口：写权闸由 World 注入，面板本身不知道写权从哪来。 */
 export interface FfaPairingPanelPorts {

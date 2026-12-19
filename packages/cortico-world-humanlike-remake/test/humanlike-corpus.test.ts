@@ -27,23 +27,22 @@ import { readPackDirectory } from '../src/loader.ts';
 import { IMPLEMENTATION_INFOS } from '../src/registry.ts';
 import type { FetchPort, FetchResponseLike } from '../src/registry.ts';
 import {
-  CORPUS_DEFAULTS,
-  DAY_MS,
   FETCH_MAX_BYTES,
   MAX_IMPORT_BYTES,
   PARAGRAPH_TITLE_MAX,
   SOURCE_LABEL_MAX,
   SOURCE_ORIGIN_MAX,
-  assertSafeTarget,
-  fetchCorpusUrl,
-  isPrivateAddress,
-  mineTerms,
-  parseFfaBundle,
-  readLocalText,
-  splitParagraphs,
-  styleStatsOf,
   type CorpusData,
-} from '../src/implementations/corpus.ts';
+} from '../src/implementations/corpus/types.ts';
+import { DAY_MS } from '../src/implementations/shared.ts';
+import { CORPUS_DEFAULTS } from '../src/implementations/corpus/settings.ts';
+import { assertSafeTarget, fetchCorpusUrl } from '../src/implementations/corpus/url.ts';
+import { mineTerms } from '../src/implementations/corpus/terms.ts';
+import { parseFfaBundle } from '../src/implementations/corpus/ffa.ts';
+import { readLocalText } from '../src/implementations/corpus/local.ts';
+import { splitParagraphs } from '../src/implementations/corpus/text.ts';
+import { styleStatsOf } from '../src/implementations/corpus/style.ts';
+import { isPrivateAddress } from '../src/net/address.ts';
 import {
   CORPUS_GROUP_SESSION,
   CORPUS_PACK_DIR,

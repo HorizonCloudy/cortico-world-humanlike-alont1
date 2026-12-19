@@ -5,7 +5,7 @@
  * - 提示只读当前谈话的档案，不借别的会话；
  * - 一行：压掉换行，再按预算截断。
  */
-import { compareCodePoints } from '../../util.ts';
+import { compareCodePoints } from 'humanlike-playbook-schema';
 import { clamp, clampBudgetValue, clampText } from '../shared.ts';
 import {
   HUMANIZER_DEFAULT_BUDGET,

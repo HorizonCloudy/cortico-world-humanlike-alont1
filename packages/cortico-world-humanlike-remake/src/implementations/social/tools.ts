@@ -25,6 +25,7 @@ import {
   nowOf,
   permissionsOf,
   scanSessionEvents,
+  sceneOf,
 } from '../shared.ts';
 import { bm25 } from '../bm25.ts';
 import { applyInbound, inboundOf } from './analyze.ts';
@@ -37,7 +38,6 @@ import {
   groupIdOf,
   isOptedOut,
   personScopeVisible,
-  sceneOf,
   socialScopeOf,
   type SocialScope,
 } from './scope.ts';

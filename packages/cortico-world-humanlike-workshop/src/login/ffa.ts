@@ -13,7 +13,7 @@
  * - 每个 await 之后都用 isCurrent() 确认这次尝试没被取消/取代，再继续。
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { isRecord } from '../pack-files.ts';
+import { isRecord } from 'humanlike-playbook-schema';
 import {
   checkLoginUrl,
   fetchJson,

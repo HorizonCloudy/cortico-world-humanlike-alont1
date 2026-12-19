@@ -9,10 +9,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { panelSpecs, validatePack } from 'humanlike-playbook-schema';
 import type { ModuleManifest } from 'humanlike-playbook-schema';
-import {
-  createModuleRegistry,
-  moduleKeyOf,
-} from '../src/modules/index.ts';
+import { createModuleRegistry } from '../src/modules/registry.ts';
+import { moduleKeyOf } from '../src/modules/types.ts';
 import {
   IMPLEMENTATION_INFOS,
   IMPLEMENTATIONS,

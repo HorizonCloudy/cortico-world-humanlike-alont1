@@ -5,14 +5,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  PANEL_TEMPLATE_VALUE_MAX,
-  panelTemplateKeys,
-  panelValueText,
   renderPanelTemplate,
   resolvePanelReads,
   resolvePanelValue,
 } from '../src/index.ts'
-import type { PanelSpecs } from '../src/index.ts'
+import {
+  PANEL_TEMPLATE_VALUE_MAX,
+  panelTemplateKeys,
+  panelValueText,
+} from '../src/reads.ts'
+import type { PanelSpecs } from '../src/reads.ts'
 
 const specs: PanelSpecs = {
   'flag.on': { type: 'boolean', default: true },

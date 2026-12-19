@@ -11,11 +11,12 @@
 import type { PanelPort } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
 import { enumArg, intArg, noArgs, textArg } from '../panel-args.ts';
-import { refreshGroupSummary, summarizePerson } from './analyze.ts';
+import { refreshGroupSummary } from './group.ts';
+import { summarizePerson } from './analyze.ts';
 import { clampBudget, budgetOf } from './note.ts';
 import { clampRetentionDays } from './limits.ts';
 import { approveReview, byCountThenConfidence, byReviewPriority, rejectReview, reviewCounts } from './review.ts';
-import { sceneOf } from './scope.ts';
+import { sceneOf } from '../shared.ts';
 import {
   LEX_STATUSES,
   REVIEW_STATUSES,

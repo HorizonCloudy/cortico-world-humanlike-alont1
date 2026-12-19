@@ -18,7 +18,6 @@ import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import {
   BLOCK_ISOLATION_NOTICE,
-  DEFAULT_ISOLATION_LEVEL,
   WORKER_ISOLATION_NOTICE,
   isolationFor,
   isolationNotice,
@@ -423,5 +422,3 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
     });
   });
 }
-
-export { DEFAULT_ISOLATION_LEVEL };

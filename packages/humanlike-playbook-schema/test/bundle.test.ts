@@ -9,20 +9,19 @@ import {
   BUNDLE_ERROR_CODES,
   BUNDLE_FORMAT,
   BUNDLE_FORMAT_VERSION,
-  MIN_BUNDLE_FORMAT_VERSION,
   buildBundle,
-  bundleContentOf,
   bundleDigest,
   bundleText,
   compareCodePoints,
   minimalPackFiles,
   normalizeBundleFiles,
   parseBundle,
-  sha256Hex,
   sortBundleFiles,
   validatePack,
   verifyBundle,
 } from '../src/index.ts'
+import { MIN_BUNDLE_FORMAT_VERSION, bundleContentOf } from '../src/bundle.ts'
+import { sha256Hex } from '../src/hash.ts'
 import type { BundleContent, ImplementationInfo, PackFile } from '../src/index.ts'
 
 const registry = new Map<string, ImplementationInfo>([

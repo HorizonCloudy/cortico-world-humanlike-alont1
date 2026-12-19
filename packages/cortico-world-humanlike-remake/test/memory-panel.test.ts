@@ -20,7 +20,8 @@ import {
   memoryPanel,
   type MemoryHarness,
 } from './helpers/memory-pack.ts';
-import { emptyMemoryData, invokeMemoryPanel } from '../src/implementations/memory.ts';
+import { emptyMemoryData } from '../src/implementations/memory/store.ts';
+import { invokeMemoryPanel } from '../src/implementations/memory/panel.ts';
 import type { ImplementationState } from '../src/state.ts';
 import { ManualClock } from './helpers/clock.ts';
 import { textOf } from './helpers/world.ts';

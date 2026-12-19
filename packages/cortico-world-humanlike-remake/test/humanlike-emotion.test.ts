@@ -20,21 +20,24 @@ import type { TestContext } from 'node:test';
 import { validatePack } from 'humanlike-playbook-schema';
 import { readPackDirectory } from '../src/loader.ts';
 import { IMPLEMENTATION_INFOS } from '../src/registry.ts';
+import { activeAxes, snapshotAxes } from '../src/implementations/axes.ts';
+import { sceneAllows } from '../src/implementations/shared.ts';
+import {
+  budgetOf,
+  emotionScopeOf,
+  regulate,
+  renderEmotionNote,
+} from '../src/implementations/emotion/note.ts';
+import {
+  emptyEmotionData,
+  readEmotionArchive,
+  trimPeople,
+} from '../src/implementations/emotion/store.ts';
 import {
   AXIS_BY_KEY,
   EMOTION_AXES,
-  activeAxes,
-  budgetOf,
-  emotionScopeOf,
-  emptyEmotionData,
-  readEmotionArchive,
-  regulate,
-  renderEmotionNote,
-  sceneAllows,
-  snapshotAxes,
-  trimPeople,
   type EmotionData,
-} from '../src/implementations/emotion.ts';
+} from '../src/implementations/emotion/types.ts';
 import { EMOTION_PERSON_CAP } from '../src/implementations/emotion/types.ts';
 import { EMOTION_EXPORT_MAX } from '../src/implementations/emotion/store.ts';
 import {

@@ -18,10 +18,12 @@
  */
 import { parse } from 'yaml'
 import {
+  BUNDLE_CANCELLED_MESSAGE,
   BYTES_PER_TOKEN,
   DEFAULT_TEST_CASE_SYNTAX,
   TEST_CASE_PLAN_KEYS,
   checkTestCases,
+  isRecord,
   planTurn,
   utf8Length,
   validatePack,
@@ -37,7 +39,7 @@ import type {
 } from 'humanlike-playbook-schema'
 import { COUNTEREXAMPLES } from './counterexamples.ts'
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts'
-import { findFile, isRecord, packIdentityOf } from './pack-files.ts'
+import { findFile, packIdentityOf } from './pack-files.ts'
 
 /** 根清单没有声明 tests 时的默认位置。 */
 export const DEFAULT_CASES_PATH = 'tests/cases.yaml'
@@ -364,7 +366,7 @@ export function runPackTests(
   }
 
   if (options.signal?.aborted) {
-    return finish([], ['已取消：宿主放弃了本次调用'])
+    return finish([], [BUNDLE_CANCELLED_MESSAGE])
   }
 
   const casesPath = casesPathOf(files)
@@ -418,7 +420,7 @@ export function runPackTests(
   const cases: CaseResult[] = []
   for (const item of check.cases) {
     if (options.signal?.aborted) {
-      problems.push('已取消：宿主放弃了本次调用')
+      problems.push(BUNDLE_CANCELLED_MESSAGE)
       break
     }
     cases.push(

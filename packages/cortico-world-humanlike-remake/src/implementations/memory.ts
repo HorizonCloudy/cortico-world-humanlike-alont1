@@ -1,7 +1,7 @@
 /**
  * 家族包 humanlike-memory 的实现入口（#16）：文本记忆闭环。
  *
- * 本文件只是出口清单；实现在 memory/ 下分六个文件：
+ * 本文件只是生产出口清单；实现在 memory/ 下分文件：
  * - embedding.ts：hash 嵌入、余弦、分词/BM25、脱敏与重要度等文本处理；
  * - store.ts：档案类型、读档清洗、原子保存、墓碑、上限淘汰、保留期与压缩；
  * - scope.ts：作用域（按人/按会话/按群/工作场景）与墓碑归属；
@@ -25,147 +25,7 @@
  *
  * 本票不做（#17 以及后续可选）：图片嵌入、关系向量、审核队列、API/ONNX 嵌入。
  */
-export {
-  MEMORY_DIM,
-  MEMORY_EMBEDDING,
-  MEMORY_MODEL_ID,
-  bm25,
-  clipText,
-  compareId,
-  cosine,
-  hashEmbed,
-  importanceOf,
-  l2Normalize,
-  memoryFeatures,
-  memoryHash,
-  memoryTagOf,
-  normalizeImportance,
-  normalizeMime,
-  redactMemoryText,
-  singleLine,
-  tokenize,
-} from './memory/embedding.ts';
-export type {
-  MemoryArchive,
-  MemoryData,
-  MemoryKind,
-  MemoryMedia,
-  MemoryRecord,
-  MemoryTombstone,
-  NewMemoryInput,
-  PersonFacet,
-  PersonFacetVector,
-  PersonVector,
-  RelationEdge,
-  RememberOutcome,
-  RetentionReport,
-  ReviewCandidate,
-  ReviewKind,
-  ReviewStatus,
-  WeekSnapshot,
-} from './memory/store.ts';
-export {
-  EDGE_KINDS,
-  MEMORY_MENTIONS_MAX,
-  MEMORY_TAG_ITEMS_MAX,
-  MEMORY_TAG_MAX,
-  MEMORY_TOMBSTONE_CAP,
-  PERSON_FACETS,
-  REVIEW_KINDS,
-  REVIEW_STATUSES,
-  edgeIdOf,
-  edgeTouches,
-  mediaOf,
-  newMemoryRecord,
-  recordFieldsOf,
-  stringListOf,
-} from './memory/store.ts';
-export type { EdgeKind } from './memory/store.ts';
-export {
-  DAY_MS,
-  MEMORY_HALF_LIFE_DAYS,
-  MEMORY_MAX_RECORDS,
-  MEMORY_RETENTION_DAYS,
-  MEMORY_STATE_NAME,
-  MEMORY_STATE_VERSION,
-  MEMORY_SUMMARY_MAX,
-  MEMORY_TEXT_MAX,
-  compactMemory,
-  deleteGroup,
-  deleteMemory,
-  deletePerson,
-  emptyMemoryData,
-  evictOver,
-  loadMemory,
-  readMemoryArchive,
-  rememberRecord,
-  requireMemory,
-  saveMemory,
-  sweepRetention,
-} from './memory/store.ts';
-export type { MemoryScope } from './memory/scope.ts';
-export {
-  canTouch,
-  conversationKeyOf,
-  inMemoryScope,
-  memoryScopeOf,
-  personCentroid,
-  tombstoneInScope,
-  tombstonesInScope,
-} from './memory/scope.ts';
-export type { MemoryHit, RetrieveOptions, ScopedRetrieveOptions } from './memory/retrieve.ts';
-export {
-  MEMORY_MIN_SCORE,
-  MEMORY_MMR_LAMBDA,
-  MEMORY_RELATION_WEIGHT,
-  MEMORY_TOP_K,
-  MEMORY_WEIGHTS,
-  mmr,
-  retrieveInScope,
-  retrieveMemory,
-  scoreMemory,
-} from './memory/retrieve.ts';
-export {
-  MEMORY_PROMPT_BUDGET,
-  MEMORY_TURN_NOTE,
-  dateStamp,
-  renderMemoryInjection,
-  whoTag,
-} from './memory/note.ts';
-export type { ContextTagInput, ImageDescriptor, ImageDescriptorInput } from './memory/images.ts';
-export { contextTags, emojiTags, imageDescriptor, latestImageBlob, resolveBlob, sha256Prefix } from './memory/images.ts';
-export type { RebuildReport } from './memory/relations.ts';
-export {
-  driftHints,
-  facetOf,
-  isoWeekKey,
-  personMetaOf,
-  previousWeek,
-  rebuildDerived,
-  topTermsOf,
-  weekStartMs,
-} from './memory/relations.ts';
-export type { ReviewInput } from './memory/review.ts';
-export {
-  REVIEW_CONTEXT_MAX,
-  REVIEW_MAX,
-  REVIEW_PROMPT_BUDGET,
-  REVIEW_TEXT_MAX,
-  decideReview,
-  enqueueReview,
-  generateCandidates,
-  reviewCounts,
-  reviewCountsInScope,
-  reviewInScope,
-  reviewLines,
-} from './memory/review.ts';
-export type { BundleOptions, BundlePerson, BundleRecord, ImportMode, ImportReport, MemoryBundle } from './memory/bundle.ts';
-export {
-  MEMORY_BUNDLE_FORMAT,
-  MEMORY_BUNDLE_VERSION,
-  buildMemoryBundle,
-  importMemoryBundle,
-} from './memory/bundle.ts';
-export { MEMORY_PANEL, MEMORY_PANEL_FACTS, invokeMemoryPanel } from './memory/panel.ts';
-export type { MemoryPanelEnvironment } from './memory/panel.ts';
 export { MEMORY_IMPLEMENTATIONS } from './memory/tools.ts';
+export { MEMORY_PANEL, MEMORY_PANEL_FACTS, invokeMemoryPanel } from './memory/panel.ts';
+export { MEMORY_TURN_NOTE } from './memory/note.ts';
+export { MEMORY_RETENTION_DAYS } from './memory/store.ts';

@@ -8,7 +8,7 @@
  * - 上游 error 原文不回显：只给稳定码对应的自有说明。
  * - pending 由 LoginManager 持有；本模块只读它、更新 nextPollAt / intervalMs，不负责清理。
  */
-import { isRecord } from '../pack-files.ts';
+import { isRecord } from 'humanlike-playbook-schema';
 import {
   checkLoginUrl,
   fetchJson,

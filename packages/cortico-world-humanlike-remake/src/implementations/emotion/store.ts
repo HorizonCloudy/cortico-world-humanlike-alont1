@@ -8,8 +8,11 @@
  */
 import type { ImplementationContext } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
-import { compareCodePoints, isRecord, singleLine } from '../../util.ts';
+import { compareCodePoints } from 'humanlike-playbook-schema';
+import { isRecord, singleLine } from '../../util.ts';
 import {
+  DAY_MS,
+  NO_MODULE_STATE_MESSAGE,
   arrayField,
   clamp,
   clampRetentionDays,
@@ -17,6 +20,7 @@ import {
   recordOf,
   saveState,
   sceneOf,
+  type SceneName,
 } from '../shared.ts';
 import {
   AXIS_KEYS,
@@ -30,7 +34,6 @@ import {
 } from '../axes.ts';
 import { tokenize } from '../bm25.ts';
 import {
-  DAY_MS,
   EMOTION_CHANNEL_MAX,
   EMOTION_EVIDENCE_MAX,
   EMOTION_ID_MAX,
@@ -50,12 +53,7 @@ import {
   type EmotionTombstone,
   type PersonEmotion,
   type RegulationLogEntry,
-  type SceneName,
 } from './types.ts';
-
-/** 与 feeling/emotion 共用的纯函数原样再导出：外层模块的公开面不变。 */
-export { activeAxes, band, decayedValue, snapshotAxes };
-export type { ActiveAxis };
 
 /* ── 空档与清洗 ────────────────────────────────────────────────── */
 
@@ -232,7 +230,7 @@ export function readEmotionArchive(value: unknown): EmotionArchive {
  */
 export function loadEmotion(state: Pick<ImplementationState, 'read'> | undefined): EmotionArchive {
   if (state === undefined) {
-    return { data: emptyEmotionData(), discarded: '当前入口没有模块状态存储' };
+    return { data: emptyEmotionData(), discarded: NO_MODULE_STATE_MESSAGE };
   }
   try {
     return readEmotionArchive(state.read(EMOTION_STATE_NAME));
@@ -246,7 +244,7 @@ export function loadEmotion(state: Pick<ImplementationState, 'read'> | undefined
 
 /** 工具路径的严格读档：坏档要报出来，而不是当成空档（那会静默丢数据）。 */
 export function requireEmotion(state: ImplementationState | undefined): EmotionArchive {
-  if (state === undefined) throw new Error('当前入口没有模块状态存储');
+  if (state === undefined) throw new Error(NO_MODULE_STATE_MESSAGE);
   return readEmotionArchive(state.read(EMOTION_STATE_NAME));
 }
 
@@ -287,9 +285,6 @@ export interface EmotionScope {
   readonly work: boolean;
   readonly scene: SceneName;
 }
-
-/** 场景归一在 shared.ts（emotion 与 social 共用），这里原样再导出。 */
-export { sceneOf };
 
 /** 保留期归一：面板值非数字时用默认；夹到 7–3650 天（与 social 共用夹取）。 */
 export function retentionDaysOf(value: unknown): number {

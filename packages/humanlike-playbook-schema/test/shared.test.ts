@@ -9,7 +9,7 @@ import {
   normalizePath,
   utf8Length,
 } from '../src/index.ts'
-import type { SkipReason } from '../src/index.ts'
+import type { SkipReason } from '../src/plan.ts'
 
 test('normalizePath：合法路径只去掉空段与 .，不改变其余段', () => {
   assert.deepEqual(normalizePath('modules/lookup/prompt.md'), { ok: true, path: 'modules/lookup/prompt.md' })

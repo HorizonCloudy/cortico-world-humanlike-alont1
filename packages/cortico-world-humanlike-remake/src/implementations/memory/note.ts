@@ -5,11 +5,11 @@
  * 会话键用谈话键（conversationKeyOf），与工具写入记录时同一个来源。
  */
 import type { TurnNoteContext, TurnNoteProvider } from '../../registry.ts';
-import { timezoneOf } from '../shared.ts';
+import { conversationKeyOf, timezoneOf } from '../shared.ts';
 import { clipText } from './embedding.ts';
 import { retrieveInScope, MEMORY_TOP_K } from './retrieve.ts';
 import { REVIEW_PROMPT_BUDGET, reviewLines } from './review.ts';
-import { conversationKeyOf, memoryScopeOf, type MemoryScope } from './scope.ts';
+import { memoryScopeOf, type MemoryScope } from './scope.ts';
 import { MEMORY_SUMMARY_MAX, loadMemory, type MemoryData, type MemoryRecord } from './store.ts';
 
 /** 注入块的总预算（字符）：往事与已确认印象共用，不是两块各算各的。 */

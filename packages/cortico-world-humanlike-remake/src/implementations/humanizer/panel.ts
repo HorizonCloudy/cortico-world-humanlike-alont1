@@ -10,7 +10,7 @@
  */
 import type { PanelPort } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
-import { compareCodePoints } from '../../util.ts';
+import { compareCodePoints } from 'humanlike-playbook-schema';
 import { intArg, noArgs } from '../panel-args.ts';
 import { SCENE_NAMES, sceneOf, type SceneName } from '../shared.ts';
 import {

@@ -11,9 +11,8 @@
 import type { ImplementationContext } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
 import { isRecord } from '../../util.ts';
-import { saveState } from '../shared.ts';
+import { DAY_MS, saveState } from '../shared.ts';
 import {
-  DAY_MS,
   LEX_STATUSES,
   LEX_TYPES,
   REVIEW_KINDS,

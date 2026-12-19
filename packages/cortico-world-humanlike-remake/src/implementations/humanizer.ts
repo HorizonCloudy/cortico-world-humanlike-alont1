@@ -47,8 +47,7 @@ import {
 
 export * from './humanizer/tells.ts';
 export * from './humanizer/profile.ts';
-export { HUMANIZER_PANEL, HUMANIZER_PANEL_KEYS, HUMANIZER_PANEL_METHODS, HUMANIZER_MODULE_SWITCH_KEY, HUMANIZER_PANEL_DEFAULTS, invokeHumanizerPanel, panelProfiles } from './humanizer/panel.ts';
-export type { HumanizerPanelEnvironment, HumanizerPanelKey } from './humanizer/panel.ts';
+export { HUMANIZER_PANEL, HUMANIZER_PANEL_METHODS, HUMANIZER_MODULE_SWITCH_KEY, invokeHumanizerPanel } from './humanizer/panel.ts';
 
 /**
  * 这个家族包在壳里的身份：模块 id、附注实现 id 与包 id 只从这里取，

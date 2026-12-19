@@ -11,12 +11,10 @@
  *   （不把私聊内容带进群）。
  * - 工作/技术场景：只给群级记录；任何按人的私人记忆都不读、不删。
  */
-import { conversationKeyOf, groupKeyOf } from '../shared.ts';
+import { DAY_MS, conversationKeyOf, groupKeyOf } from '../shared.ts';
 
-export { conversationKeyOf };
 import { MEMORY_DIM, compareId, l2Normalize } from './embedding.ts';
 import {
-  DAY_MS,
   MEMORY_RETENTION_DAYS,
   recordTime,
   type MemoryData,

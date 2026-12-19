@@ -12,7 +12,7 @@
 import { bm25 } from '../bm25.ts';
 import type { ImplementationContext } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
-import { arrayField, numberField, recordOf, saveState, stringField } from '../shared.ts';
+import { NO_MODULE_STATE_MESSAGE, arrayField, numberField, recordOf, saveState, stringField } from '../shared.ts';
 import { normalizeCorpusText, splitParagraphs } from './text.ts';
 import {
   CORPUS_STATE_NAME,
@@ -175,7 +175,7 @@ export function loadCorpus(state: Pick<ImplementationState, 'read'> | undefined)
 
 /** 工具路径：入口没有状态存储要拒绝，而不是静默丢掉。 */
 export function requireCorpus(state: ImplementationState | undefined): CorpusArchive {
-  if (state === undefined) throw new CorpusStateError('当前入口没有模块状态存储');
+  if (state === undefined) throw new CorpusStateError(NO_MODULE_STATE_MESSAGE);
   return readCorpusArchive(state.read(CORPUS_STATE_NAME));
 }
 

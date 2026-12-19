@@ -6,17 +6,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { hashEmbed, memoryHash } from '../src/implementations/memory/embedding.ts';
 import {
   deletePerson,
-  driftHints,
   emptyMemoryData,
   evictOver,
-  hashEmbed,
-  isoWeekKey,
-  memoryHash,
-  rebuildDerived,
   type MemoryRecord,
-} from '../src/implementations/memory.ts';
+} from '../src/implementations/memory/store.ts';
+import { driftHints, isoWeekKey, rebuildDerived } from '../src/implementations/memory/relations.ts';
 import {
   MEMORY_GROUP_SESSION,
   MEMORY_PACK_ID,

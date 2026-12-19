@@ -4,12 +4,11 @@ import { createHash } from 'node:crypto'
 import test from 'node:test'
 import {
   classifyFile,
-  fileManifest,
   fileManifestText,
   isPackFileKind,
-  needsIsolationPrompt,
   undeclaredPackFiles,
 } from '../src/index.ts'
+import { fileManifest, needsIsolationPrompt } from '../src/files.ts'
 import type { ModuleManifest, Playbook } from '../src/index.ts'
 
 test('classifyFile：数据、代码、脚本、UI、二进制与未知各归各类', () => {

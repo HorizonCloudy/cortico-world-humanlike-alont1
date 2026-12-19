@@ -6,9 +6,9 @@
  * - 新词发现只用可解释的统计量（PMI × 左右熵 × 群特异性 × 爆发度）；
  * - 情绪是词典计分 + 笑声上下文，不假装是模型判断。
  */
-import { entropy } from '../shared.ts';
+import { DAY_MS, entropy } from '../shared.ts';
 import type { StyleFingerprint } from './types.ts';
-import { DAY_MS, SOCIAL_MAX_NEIGHBORS, SOCIAL_TOPIC_LABEL_MAX } from './types.ts';
+import { SOCIAL_MAX_NEIGHBORS, SOCIAL_TOPIC_LABEL_MAX } from './types.ts';
 
 // 香农熵与 corpus 共用 shared.ts 的一份实现；这里保留导出，旧的导入路径不变。
 export { entropy };

@@ -18,7 +18,7 @@ import type {
   TurnNoteContext,
   TurnNoteDecision,
 } from '../../registry.ts';
-import { axisSpecOf } from '../axes.ts';
+import { activeAxes, axisSpecOf, band, decayedValue, snapshotAxes } from '../axes.ts';
 import {
   ImplementationArgError,
   argText,
@@ -27,15 +27,14 @@ import {
   currentPersonOf,
   nowOf,
   permissionsOf,
+  sceneAllows,
+  sceneOf,
 } from '../shared.ts';
-import { regulate, renderEmotionNote, emotionScopeOf, sceneAllows, sceneOf } from './note.ts';
+import { regulate, renderEmotionNote, emotionScopeOf } from './note.ts';
 import {
-  activeAxes,
-  band,
   deleteMemory,
   deletePersonEmotion,
   describeAxes,
-  decayedValue,
   exportBundle,
   loadEmotion,
   memoriesInScope,
@@ -45,7 +44,6 @@ import {
   requireEmotion,
   retentionDaysOf,
   saveEmotion,
-  snapshotAxes,
   sweepRetention,
   tokenizeEmotion,
   trimMemories,

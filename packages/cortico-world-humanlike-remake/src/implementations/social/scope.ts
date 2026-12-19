@@ -12,8 +12,6 @@
 import { personVisibleIn, sceneAllows, sceneOf, speakerScopeOf } from '../shared.ts';
 import type { ChannelKind, SceneName, SocialScopeLike } from './types.ts';
 
-export { sceneAllows, sceneOf };
-
 export type { ChannelKind };
 
 /**

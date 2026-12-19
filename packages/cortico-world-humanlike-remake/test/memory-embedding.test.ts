@@ -4,34 +4,36 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { bm25, tokenize } from '../src/implementations/bm25.ts';
 import {
   MEMORY_DIM,
   MEMORY_MODEL_ID,
-  MEMORY_WEIGHTS,
-  bm25,
   clipText,
-  compactMemory,
   cosine,
-  deleteMemory,
-  emptyMemoryData,
-  evictOver,
   hashEmbed,
   importanceOf,
   l2Normalize,
   memoryHash,
-  memoryScopeOf,
-  mmr,
   redactMemoryText,
+} from '../src/implementations/memory/embedding.ts';
+import {
+  compactMemory,
+  deleteMemory,
+  emptyMemoryData,
+  evictOver,
   rememberRecord,
-  renderMemoryInjection,
-  retrieveMemory,
-  scoreMemory,
   sweepRetention,
-  tokenize,
-  tombstonesInScope,
   type MemoryData,
   type MemoryRecord,
-} from '../src/implementations/memory.ts';
+} from '../src/implementations/memory/store.ts';
+import { memoryScopeOf, tombstonesInScope } from '../src/implementations/memory/scope.ts';
+import {
+  MEMORY_WEIGHTS,
+  mmr,
+  retrieveMemory,
+  scoreMemory,
+} from '../src/implementations/memory/retrieve.ts';
+import { renderMemoryInjection } from '../src/implementations/memory/note.ts';
 
 const NOW = Date.parse('2026-12-18T00:00:00Z');
 

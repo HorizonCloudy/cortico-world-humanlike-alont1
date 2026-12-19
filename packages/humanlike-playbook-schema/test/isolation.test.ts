@@ -4,15 +4,14 @@ import test from 'node:test'
 import {
   BLOCK_ISOLATION_NOTICE,
   DEFAULT_ISOLATION_LEVEL,
-  ISOLATION_LEVELS,
   ISOLATION_OPTIONS,
-  SUBPROCESS_ISOLATION_NOTICE,
   WORKER_ISOLATION_NOTICE,
   isolationFor,
   isolationNotice,
   parseIsolationBook,
   recordIsolation,
 } from '../src/index.ts'
+import { ISOLATION_LEVELS, SUBPROCESS_ISOLATION_NOTICE } from '../src/isolation.ts'
 
 test('三级按 b/c/d 排列，默认 worker', () => {
   assert.deepEqual([...ISOLATION_LEVELS], ['worker', 'subprocess', 'block'])

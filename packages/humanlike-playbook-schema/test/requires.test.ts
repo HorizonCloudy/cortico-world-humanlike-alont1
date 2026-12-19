@@ -1,7 +1,7 @@
 /** 模块依赖图：缺失、成环与合法链。 */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { requiresIssues } from '../src/index.ts'
+import { requiresIssues } from '../src/requires.ts'
 
 test('requiresIssues：缺失依赖逐个报', () => {
   const issues = requiresIssues([{ id: 'a', requires: ['b', 'ghost'] }, { id: 'b' }])

@@ -184,7 +184,7 @@ export function loadState(
  * 调用方只会看到失败/结果未知，不会听到「记下了」。
  */
 export function saveState(ctx: ImplementationContext, name: string, value: unknown): void {
-  if (ctx.state === undefined) throw new Error('当前入口没有模块状态存储');
+  if (ctx.state === undefined) throw new Error(NO_MODULE_STATE_MESSAGE);
   ctx.state.write(name, value);
 }
 
@@ -303,6 +303,12 @@ export function currentGroupOf(senderKeys: ReadonlySet<string>, raw: unknown): s
   }
   return canonical;
 }
+
+/** 一天的毫秒数：保留期、周快照与半衰期共用这一份，不各写一个魔法数。 */
+export const DAY_MS = 86_400_000;
+
+/** 入口没有模块状态存储时的统一文案：失败要说得出口，各家族包不各写一句。 */
+export const NO_MODULE_STATE_MESSAGE = '当前入口没有模块状态存储';
 
 /** 调用时刻：宿主给出时用它的。
  *

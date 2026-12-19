@@ -7,7 +7,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { WORKER_ISOLATION_NOTICE, fileManifest } from 'humanlike-playbook-schema';
+import { WORKER_ISOLATION_NOTICE } from 'humanlike-playbook-schema';
+import { fileManifest } from '../../humanlike-playbook-schema/src/files.ts';
 import { resolveReviewedEntry, reviewedContext } from '../src/reviewed/entry.ts';
 import { RecordIntegrity, resolveIntegrityKey } from '../src/integrity.ts';
 import {

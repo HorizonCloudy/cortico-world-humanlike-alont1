@@ -17,7 +17,6 @@
 export const SOCIAL_STATE_NAME = 'index';
 /** 档案格式版本；形状变化时升版本，旧档整档丢弃并说明原因。 */
 export const SOCIAL_STATE_VERSION = 1;
-export const DAY_MS = 86_400_000;
 
 /** 保留期：超期的人、群、词条、话题与审核项在写入/维护时清理。 */
 export const SOCIAL_RETENTION_DAYS = 180;

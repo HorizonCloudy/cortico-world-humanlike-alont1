@@ -16,8 +16,10 @@ import type {
   RegisteredImplementation,
 } from '../../registry.ts';
 import {
+  DAY_MS,
   ImplementationArgError,
   argText,
+  conversationKeyOf,
   currentGroupOf,
   currentPersonOf,
   groupKeyOf,
@@ -33,14 +35,12 @@ import { generateCandidates, reviewCountsInScope } from './review.ts';
 import { MEMORY_TOP_K, retrieveInScope } from './retrieve.ts';
 import {
   canTouch,
-  conversationKeyOf,
   inMemoryScope,
   memoryScopeOf,
   tombstonesInScope,
 } from './scope.ts';
 import { buildMemoryBundle } from './bundle.ts';
 import {
-  DAY_MS,
   MEMORY_MAX_RECORDS,
   MEMORY_MENTIONS_MAX,
   MEMORY_RETENTION_DAYS,

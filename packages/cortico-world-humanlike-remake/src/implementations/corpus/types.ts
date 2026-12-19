@@ -7,11 +7,11 @@
  * 语料是用户显式导入的资料库：召回对同包共享，但每条来源记着导入者的
  * 会话/人物，导出与删除只作用于自己导入的部分（见 store.ts）。
  */
+import { DAY_MS } from '../shared.ts';
+
 export const CORPUS_STATE_NAME = 'index';
 /** 2：段落字段改名（docs → paragraphs）；旧版本整档保留、拒绝写入，见 store.ts。 */
 export const CORPUS_STATE_VERSION = 2;
-
-export const DAY_MS = 86_400_000;
 
 /** 单次导入的文本上限（字节与字符同口径：UTF-8 后长度的保守上限）。四种导入源统一执行。 */
 export const MAX_IMPORT_BYTES = 512 * 1024;

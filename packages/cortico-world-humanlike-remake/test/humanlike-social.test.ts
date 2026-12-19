@@ -17,30 +17,30 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { validatePack } from 'humanlike-playbook-schema';
 import { readPackDirectory } from '../src/loader.ts';
+import { entropy } from '../src/implementations/shared.ts';
 import {
-  approvedForScope,
   boundaryEntropy,
   emojiTokens,
-  emptySocialData,
-  enqueueReview,
-  entropy,
   extractNgrams,
   foldStyle,
   freshStyle,
   jaccard,
-  knownTerm,
   pmi,
-  refreshGroupSummary,
-  reviewInScope,
   sentimentScore,
   stickerTokens,
   tfidfTop,
   tokenizeSocial,
   weekKey,
-  type LexEntry,
-  type ReviewItem,
-  type SocialData,
-} from '../src/implementations/social.ts';
+} from '../src/implementations/social/text.ts';
+import { emptySocialData } from '../src/implementations/social/store.ts';
+import {
+  approvedForScope,
+  enqueueReview,
+  knownTerm,
+  reviewInScope,
+} from '../src/implementations/social/review.ts';
+import { refreshGroupSummary } from '../src/implementations/social/group.ts';
+import type { LexEntry, ReviewItem, SocialData } from '../src/implementations/social/types.ts';
 import client from '../webui/client.js';
 import { IMPLEMENTATION_INFOS } from '../src/registry.ts';
 import { ManualClock } from './helpers/clock.ts';

@@ -12,7 +12,6 @@
  * 声明了 content-length 的先核，读到的再按实际字节核（后置检查，不是流式截断）。
  */
 import type { FetchPort } from '../../registry.ts';
-import { isPrivateAddress } from '../../net/address.ts';
 import {
   defaultResolve,
   guardedText,
@@ -23,7 +22,6 @@ import { FETCH_MAX_BYTES, FETCH_TIMEOUT_MS, MAX_REDIRECTS } from './types.ts';
 import { CorpusImportError } from './text.ts';
 
 // 地址分类已移入共享网络模块；这里继续导出，旧的导入路径不变。
-export { isPrivateAddress };
 export { defaultResolve };
 export type { ResolveHost };
 

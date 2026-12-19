@@ -7,9 +7,9 @@
  * - 工作场景只给群级摘要；quiet 场景一条都不给；
  * - 每条印象都带「印象，可能不准」的限定，不写成事实。
  */
-import { clampBudgetValue, truncateByLines } from '../shared.ts';
+import { clampBudgetValue, sceneAllows, truncateByLines } from '../shared.ts';
 import type { SocialScope } from './scope.ts';
-import { canSeeGroupProfile, canSeePersonProfile, groupIdOf, sceneAllows } from './scope.ts';
+import { canSeeGroupProfile, canSeePersonProfile, groupIdOf } from './scope.ts';
 import {
   SOCIAL_DEFAULT_BUDGET,
   SOCIAL_MAX_BUDGET,

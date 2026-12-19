@@ -6,10 +6,11 @@
  * - 逐段比较：数字段按数值，字母段按 ASCII，数字段 < 字母段；
  * - 前缀相同时段数少的更小。
  *
- * 共享包只导出 SEMVER_PATTERN 之外的校验入口；版本形状已由共享校验器保证，
+ * 共享包导出 SEMVER_PATTERN 与校验入口；版本形状已由共享校验器保证，
  * 这里自己也解析一遍，坏输入直接抛错而不是悄悄当成 0（旧的 parseInt||0 会把
  * 「1.x.0」当成「1.0.0」）。
  */
+import { SEMVER_PATTERN } from 'humanlike-playbook-schema';
 
 export interface SemverParts {
   readonly major: number;
@@ -17,10 +18,6 @@ export interface SemverParts {
   readonly patch: number;
   readonly prerelease: readonly string[];
 }
-
-/** 与共享校验器的 SEMVER_PATTERN 同形；共享包未从入口导出该常量。 */
-export const SEMVER_PATTERN =
-  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
 export function isSemver(value: unknown): value is string {
   return typeof value === 'string' && SEMVER_PATTERN.test(value);
