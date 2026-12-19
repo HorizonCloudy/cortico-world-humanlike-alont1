@@ -11,6 +11,8 @@ import { byCodePoints } from '../util.ts';
 
 export interface PackToolSummary {
   readonly toolId: string;
+  /** 声明这个工具的模块 id；授权迁移写新记录时用它，不沿用旧模块身份。 */
+  readonly moduleId: string;
   readonly implementation: string;
   /** 声明 ∪ 实现要求，排序去重。 */
   readonly permissions: readonly string[];
@@ -64,6 +66,7 @@ export function summarizePack(
       ].sort(byCodePoints);
       tools.set(binding.id, {
         toolId: binding.id,
+        moduleId: module.id,
         implementation: binding.implementation,
         permissions,
         level: requiredLevelOf(implementation),
@@ -140,6 +143,16 @@ export function diffPacks(before: PackSummary | undefined, after: PackSummary): 
     toolsRemoved: sorted(toolsRemoved),
     toolsChanged: toolsChanged.sort((a, b) => byCodePoints(a.toolId, b.toolId)),
   };
+}
+
+/** 某个工具的级别扩大（没有则 undefined）；调用方不再自己翻 broadened 数组。 */
+export function broadenedFor(diff: PackPermissionDiff, toolId: string): LevelChange | undefined {
+  return diff.broadened.find((change) => change.toolId === toolId);
+}
+
+/** 某个工具新增的权限名（没有变化时为空数组）；与 broadenedFor 同一份 diff。 */
+export function permissionsAddedFor(diff: PackPermissionDiff, toolId: string): readonly string[] {
+  return diff.toolsChanged.find((change) => change.toolId === toolId)?.permissionsAdded ?? [];
 }
 
 /** 给人看的差异行：四类权限变化逐条列出，空类也写明「无」，不静默省略。 */

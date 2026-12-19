@@ -14,6 +14,7 @@ import type { ImplementationInfo } from 'humanlike-playbook-schema';
 import {
   AuthorizationLedger,
   PackManager,
+  authorizationKey,
   builtinPacksRoot,
   fingerprintFiles,
   loadPack,
@@ -275,6 +276,7 @@ test('全新导入：install 提案可确认，用户包目录出现且不写替
 test('降级也是显式提案：版本更低时动作是 downgrade，预览写明并确认后生效', (t) => {
   const h = harness(t);
   writeUser(h, { id: 'down-pack', version: '0.2.0' });
+  const oldKey = grantA(h, 'down-pack', '0.2.0', 'lookup_local');
   const source = writePack(join(h.sourceRoot, 'old'), {
     id: 'down-pack',
     version: '0.1.0',
@@ -287,9 +289,14 @@ test('降级也是显式提案：版本更低时动作是 downgrade，预览写�
   assert.equal(plan.proposal.action, 'downgrade');
   assert.match(plan.proposal.summary, /降级包 down-pack/);
   assert.match(plan.proposal.summary, /同样需要显式确认/);
+  assert.equal(plan.proposal.grantMigration.mode, 'void', '降级不迁移');
 
   const applied = h.manager.apply(plan.proposal, plan.proposal.confirmToken);
   assert.equal(applied.ok, true, applied.ok ? '' : applied.reason);
+  if (!applied.ok) return;
+  assert.equal(applied.migratedGrants, 0);
+  assert.equal(applied.revokedGrants, 1);
+  assert.equal(h.ledger.get(oldKey), undefined, '降级后旧授权不留在台账里');
 });
 
 /* ── 显式替换：先看差异，再用令牌生效 ─────────────────────────── */
@@ -523,12 +530,14 @@ test('staging 之后失败：已写的授权/待确认/台账全部回滚，数�
   assert.deepEqual(leftovers, [], '失败路径清掉 staging');
 });
 
-/* ── 升级成功：旧授权失效、旧请求作废 ─────────────────────────── */
+/* ── 升级成功：A 级迁移、旧请求作废 ─────────────────────────────── */
 
-test('升级成功：旧版本授权不可用，旧待确认请求作废，不能拿新版内容执行旧确认', (t) => {
+test('升级成功：A 级授权迁到新版本键（expiresAt 不变），旧待确认请求作废', (t) => {
   const h = harness(t);
   writeUser(h, { id: 'up-pack', version: '0.1.0' });
   const seeded = grantAndAsk(h, 'up-pack', '0.1.0');
+  const oldGrant = h.ledger.get(seeded.grantKey);
+  assert.ok(oldGrant);
   const source = writePack(join(h.sourceRoot, 'v2'), {
     id: 'up-pack',
     version: '0.2.0',
@@ -539,14 +548,32 @@ test('升级成功：旧版本授权不可用，旧待确认请求作废，不�
   assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
   if (!plan.ok) return;
   assert.equal(plan.proposal.action, 'upgrade');
+  assert.deepEqual(
+    plan.proposal.grantMigration.kept.map((item) => item.toolId),
+    ['lookup_local'],
+  );
+  assert.deepEqual(plan.proposal.grantMigration.reask, []);
+  assert.ok(plan.proposal.lines.some((line) => line.includes('授权迁移：保留 1 条')));
 
   const applied = h.manager.apply(plan.proposal, plan.proposal.confirmToken);
   assert.equal(applied.ok, true, applied.ok ? '' : applied.reason);
   if (!applied.ok) return;
-  assert.equal(applied.revokedGrants, 1);
+  assert.equal(applied.migratedGrants, 1);
+  assert.equal(applied.revokedGrants, 0);
   assert.equal(applied.voidedPending, 1);
 
-  assert.equal(h.ledger.get(seeded.grantKey), undefined, '旧授权已从台账删除');
+  assert.equal(h.ledger.get(seeded.grantKey), undefined, '旧版本键不再存在');
+  const migrated = h.ledger.get(
+    authorizationKey({
+      tool: { pack: { id: 'up-pack', version: '0.2.0' }, toolId: 'lookup_local' },
+      scope: oldGrant.scope,
+      level: oldGrant.level,
+    }),
+  );
+  assert.ok(migrated, '新版本键下有一条等价记录');
+  assert.equal(migrated.expiresAt, oldGrant.expiresAt, '到期时间原样保留');
+  assert.equal(migrated.level, oldGrant.level);
+  assert.deepEqual(migrated.scope, oldGrant.scope);
   assert.equal(h.pending.get(seeded.pendingId), undefined, '旧请求已从队列删除');
 
   const located = locatePack({
@@ -565,7 +592,7 @@ test('升级成功：旧版本授权不可用，旧待确认请求作废，不�
   }
 });
 
-test('升级后 A/B/C 三级旧授权全部失效，三级待确认请求全部作废', (t) => {
+test('升级后只迁 A 级：B/C 旧授权失效，三级待确认请求全部作废', (t) => {
   const h = harness(t, { enablementId: 'en-1' });
   writeUser(h, { id: 'all-levels', version: '0.1.0' });
   const a = grantAndAsk(h, 'all-levels', '0.1.0', { level: 'A' });
@@ -580,15 +607,31 @@ test('升级后 A/B/C 三级旧授权全部失效，三级待确认请求全部�
   const plan = h.manager.plan(source);
   assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
   if (!plan.ok) return;
+  assert.deepEqual(
+    plan.proposal.grantMigration.kept.map((item) => item.level),
+    ['A'],
+  );
+  assert.deepEqual(
+    plan.proposal.grantMigration.reask.map((item) => [item.level, item.reason]).sort(),
+    [
+      ['B', 'level-not-inherited'],
+      ['C', 'level-not-inherited'],
+    ],
+  );
 
   const applied = h.manager.apply(plan.proposal, plan.proposal.confirmToken);
   assert.equal(applied.ok, true, applied.ok ? '' : applied.reason);
   if (!applied.ok) return;
-  assert.equal(applied.revokedGrants, 3);
+  assert.equal(applied.migratedGrants, 1);
+  assert.equal(applied.revokedGrants, 2);
   assert.equal(applied.voidedPending, 3);
 
-  for (const seeded of [a, b, c]) {
+  assert.equal(h.ledger.get(a.grantKey), undefined, 'A 级旧键已迁走');
+  assert.equal(h.ledger.list().filter((grant) => grant.level === 'A').length, 1, 'A 级在新版本键下仍有一条');
+  for (const seeded of [b, c]) {
     assert.equal(h.ledger.get(seeded.grantKey), undefined);
+  }
+  for (const seeded of [a, b, c]) {
     assert.equal(h.pending.get(seeded.pendingId), undefined);
   }
   // C 级令牌也不能再消费。
@@ -859,5 +902,259 @@ test('已批准的用户包校验失败时不静默回退内置包：报错并�
   if (!loaded.ok) {
     assert.match(loaded.reason, /校验失败/);
     assert.match(loaded.reason, /删除替换台账里的 shared-pack 记录/);
+  }
+});
+
+/* ── #32 授权迁移：同版本替换、绑定、降级与执行级证据 ─────────── */
+
+/** 在给定版本键下直接授予一条 A 级（测试夹具，不经面板）。 */
+const grantA = (h: Harness, packId: string, version: string, toolId: string): string =>
+  h.ledger.grant(
+    { tool: { pack: { id: packId, version }, toolId }, scope: sessionScope('sess-1'), level: 'A' },
+    h.clock.wallNow(),
+    60 * 60 * 1000,
+  ).key;
+
+test('同版本替换内置包：B/C 与扩权的 A 作废，未变的 A 原地保留并换模块身份', (t) => {
+  const implementations = new Map(IMPLEMENTATION_INFOS);
+  implementations.set('test.network', { permissions: ['network.fetch'] });
+  const h = harness(t, { implementations, enablementId: 'en-1' });
+  writeBuiltin(h, {
+    version: '0.2.0',
+    modules: [
+      defaultModule({
+        tools: [
+          { id: 'lookup_local', implementation: 'builtin.local_dictionary' },
+          { id: 'net_query', implementation: 'builtin.local_dictionary' },
+        ],
+      }),
+    ],
+  });
+
+  const keepKey = grantA(h, BUILTIN_ID, '0.2.0', 'lookup_local');
+  const widenKey = grantA(h, BUILTIN_ID, '0.2.0', 'net_query');
+  const bKey = h.ledger.grant(
+    {
+      tool: { pack: { id: BUILTIN_ID, version: '0.2.0' }, toolId: 'lookup_local' },
+      scope: enablementScope('en-1'),
+      level: 'B',
+    },
+    h.clock.wallNow(),
+    60 * 60 * 1000,
+  ).key;
+  const cKey = h.ledger.grant(
+    {
+      tool: { pack: { id: BUILTIN_ID, version: '0.2.0' }, toolId: 'lookup_local' },
+      scope: sessionScope('sess-1'),
+      level: 'C',
+    },
+    h.clock.wallNow(),
+    5 * 60 * 1000,
+  ).key;
+
+  const source = writePack(join(h.sourceRoot, 'same-version'), {
+    id: BUILTIN_ID,
+    version: '0.2.0',
+    modules: [
+      defaultModule({
+        id: 'lookup',
+        tools: [
+          { id: 'lookup_local', implementation: 'builtin.local_dictionary' },
+          { id: 'net_query', implementation: 'test.network', permissions: ['network.fetch'] },
+        ],
+      }),
+    ],
+  });
+
+  const plan = h.manager.plan(source, { replaceBuiltin: true });
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  assert.equal(plan.proposal.action, 'replace-builtin');
+  assert.equal(plan.proposal.grantMigration.mode, 'migrate');
+  assert.deepEqual(plan.proposal.grantMigration.kept.map((item) => item.toolId), ['lookup_local']);
+  assert.deepEqual(
+    plan.proposal.grantMigration.reask.map((item) => [item.toolId, item.level, item.reason]).sort(),
+    [
+      ['lookup_local', 'B', 'level-not-inherited'],
+      ['lookup_local', 'C', 'level-not-inherited'],
+      ['net_query', 'A', 'permissions-broadened'],
+    ],
+  );
+
+  const applied = h.manager.apply(plan.proposal, plan.proposal.confirmToken);
+  assert.equal(applied.ok, true, applied.ok ? '' : applied.reason);
+  if (!applied.ok) return;
+  assert.equal(applied.migratedGrants, 1);
+  assert.equal(applied.revokedGrants, 3);
+
+  assert.ok(h.ledger.get(keepKey), '未变的 A 仍在同一个 0.2.0 键上');
+  assert.equal(h.ledger.get(keepKey)?.tool.moduleId, 'lookup');
+  for (const key of [widenKey, bKey, cKey]) assert.equal(h.ledger.get(key), undefined);
+});
+
+test('确认令牌绑定授权迁移：预览后把重问项塞进 kept 会被拒，设置文件逐字节不变', (t) => {
+  const h = harness(t);
+  writeUser(h, {
+    id: 'bind-pack',
+    version: '0.1.0',
+    modules: [defaultModule({ tools: [{ id: 'keep_tool' }, { id: 'grow_tool' }] })],
+  });
+  grantA(h, 'bind-pack', '0.1.0', 'keep_tool');
+  grantA(h, 'bind-pack', '0.1.0', 'grow_tool');
+  const source = writePack(join(h.sourceRoot, 'v2'), {
+    id: 'bind-pack',
+    version: '0.2.0',
+    modules: [
+      defaultModule({
+        tools: [
+          { id: 'keep_tool' },
+          {
+            id: 'grow_tool',
+            permissions: ['dictionary.read_current_session', 'dictionary.extra'],
+          },
+        ],
+      }),
+    ],
+  });
+  const plan = h.manager.plan(source);
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  assert.equal(plan.proposal.grantMigration.kept.length, 1);
+  assert.equal(plan.proposal.grantMigration.reask.length, 1);
+
+  const tampered = {
+    ...plan.proposal,
+    grantMigration: {
+      ...plan.proposal.grantMigration,
+      kept: [
+        ...plan.proposal.grantMigration.kept,
+        {
+          ...plan.proposal.grantMigration.reask[0],
+          outcome: 'keep',
+          reason: 'unchanged',
+          moduleId: 'lookup',
+        },
+      ],
+    },
+  } as unknown as typeof plan.proposal;
+  const before = readFileSync(h.settingsPath, 'utf8');
+
+  const applied = h.manager.apply(tampered, plan.proposal.confirmToken);
+  assert.equal(applied.ok, false);
+  if (!applied.ok) assert.match(applied.reason, /提案在预览后已变化/);
+  assert.equal(readFileSync(h.settingsPath, 'utf8'), before, '拒绝时设置文件逐字节不变');
+});
+
+test('替换内置包且版本更低：按降级处理（不迁移，旧授权作废）', (t) => {
+  const h = harness(t);
+  writeBuiltin(h, { version: '0.3.0' });
+  const oldKey = grantA(h, BUILTIN_ID, '0.3.0', 'lookup_local');
+  const source = writePack(join(h.sourceRoot, 'older'), { id: BUILTIN_ID, version: '0.2.0' });
+
+  const plan = h.manager.plan(source, { replaceBuiltin: true });
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  assert.equal(plan.proposal.action, 'replace-builtin');
+  assert.equal(plan.proposal.grantMigration.mode, 'void');
+  assert.match(plan.proposal.lines.join('\n'), /不迁移.*旧授权一律作废/);
+
+  const applied = h.manager.apply(plan.proposal, plan.proposal.confirmToken);
+  assert.equal(applied.ok, true, applied.ok ? '' : applied.reason);
+  if (!applied.ok) return;
+  assert.equal(applied.migratedGrants, 0);
+  assert.equal(applied.revokedGrants, 1);
+  assert.equal(h.ledger.get(oldKey), undefined);
+});
+
+test('执行级证据：新增权限不清其它、扩大只失效相关、缩小保留；预览逐条给原因', (t) => {
+  const implementations = new Map(IMPLEMENTATION_INFOS);
+  implementations.set('test.network', { permissions: ['network.fetch'] });
+  const h = harness(t, { implementations });
+  writeUser(h, {
+    id: 'evidence-pack',
+    version: '0.1.0',
+    modules: [
+      defaultModule({
+        tools: [
+          { id: 'keep_tool', implementation: 'builtin.local_dictionary' },
+          { id: 'add_tool', implementation: 'builtin.local_dictionary' },
+          { id: 'wide_tool', implementation: 'builtin.local_dictionary' },
+          {
+            id: 'narrow_tool',
+            implementation: 'builtin.local_dictionary',
+            permissions: ['dictionary.read_current_session', 'dictionary.a', 'dictionary.b'],
+          },
+          { id: 'gone_tool', implementation: 'builtin.local_dictionary' },
+        ],
+      }),
+    ],
+  });
+  const toolIds = ['keep_tool', 'add_tool', 'wide_tool', 'narrow_tool', 'gone_tool'];
+  const keys = Object.fromEntries(
+    toolIds.map((toolId) => [toolId, grantA(h, 'evidence-pack', '0.1.0', toolId)]),
+  ) as Record<string, string>;
+  const otherKey = grantA(h, 'other-pack', '9.9.9', 'other_tool');
+
+  const source = writePack(join(h.sourceRoot, 'v2'), {
+    id: 'evidence-pack',
+    version: '0.2.0',
+    modules: [
+      defaultModule({
+        tools: [
+          { id: 'keep_tool', implementation: 'builtin.local_dictionary' },
+          {
+            id: 'add_tool',
+            implementation: 'builtin.local_dictionary',
+            permissions: ['dictionary.read_current_session', 'dictionary.extra'],
+          },
+          {
+            id: 'wide_tool',
+            implementation: 'test.network',
+            permissions: ['dictionary.read_current_session', 'network.fetch'],
+          },
+          {
+            id: 'narrow_tool',
+            implementation: 'builtin.local_dictionary',
+            permissions: ['dictionary.read_current_session', 'dictionary.a'],
+          },
+        ],
+      }),
+    ],
+  });
+
+  const plan = h.manager.plan(source);
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  assert.deepEqual(
+    plan.proposal.grantMigration.kept.map((item) => item.toolId),
+    ['keep_tool', 'narrow_tool'],
+  );
+  const lines = plan.proposal.lines.join('\n');
+  assert.match(lines, /所需权限新增：dictionary\.extra/);
+  assert.match(lines, /所需权限扩大：A → B/);
+  // 原因文案由壳统一拼一次，不出现「所需权限新增：所需权限新增」这样的重复。
+  assert.doesNotMatch(lines, /所需权限新增：所需权限新增/);
+  assert.match(lines, /工具在新包中已不存在/);
+
+  const applied = h.manager.apply(plan.proposal, plan.proposal.confirmToken);
+  assert.equal(applied.ok, true, applied.ok ? '' : applied.reason);
+  if (!applied.ok) return;
+  assert.equal(applied.migratedGrants, 2);
+  assert.equal(applied.revokedGrants, 3);
+
+  const usable = (toolId: string): boolean =>
+    h.ledger.isAuthorized({
+      tool: { pack: { id: 'evidence-pack', version: '0.2.0' }, toolId },
+      scope: sessionScope('sess-1'),
+      level: 'A',
+    });
+  assert.equal(usable('keep_tool'), true, '没变的 A 不被别的工具的变化清掉');
+  assert.equal(usable('narrow_tool'), true, '权限缩小仍保留');
+  assert.equal(usable('add_tool'), false, '新增权限的工具失效');
+  assert.equal(usable('wide_tool'), false, '扩大权限的工具失效');
+  assert.equal(usable('gone_tool'), false, '工具消失则失效');
+  assert.ok(h.ledger.get(otherKey), '别的包的授权不动');
+  for (const toolId of ['add_tool', 'wide_tool', 'gone_tool']) {
+    assert.equal(h.ledger.get(keys[toolId] ?? ''), undefined);
   }
 });

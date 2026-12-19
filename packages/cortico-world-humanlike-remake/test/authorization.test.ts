@@ -13,6 +13,7 @@ import {
   AuthorizationLedger,
   LEVEL_POLICY,
   authorizationKey,
+  builtinPacksRoot,
   levelOfPermission,
   maxLevel,
   requiredLevelOf,
@@ -54,6 +55,8 @@ interface HarnessOptions {
   readonly packVersion?: string;
   /** 测试缝：按写权复读阶段翻转旧世界启用位。 */
   readonly readLegacyGate?: (botDir: string, phase: WritePhase) => LegacyGate;
+  /** 程序目录：默认用真实包目录；要造内置包时换临时目录。 */
+  readonly packageDir?: string;
 }
 
 interface Harness {
@@ -110,7 +113,7 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
       cfg,
       botDir,
       dataDir,
-      packageDir: PACKAGE_DIR,
+      packageDir: options.packageDir ?? PACKAGE_DIR,
       timezone: 'UTC',
       clock,
       ...(options.readLegacyGate === undefined ? {} : { readLegacyGate: options.readLegacyGate }),
@@ -580,12 +583,14 @@ test('包升级：旧授权不匹配、待确认请求作废，不能拿新版�
   assert.equal(isFailed(ok), false, textOf(ok));
 });
 
-test('包升级：A 级授权也因键含包版本而不再匹配（票面 #8 验收）', async (t) => {
+test('包升级：A 级授权按权限差异迁移到新版本键，expiresAt 不变；面板显示迁移报告', async (t) => {
   const h = await harness(t, {
     modules: [defaultModule({ id: MODULE_ID, tools: [{ id: 'lookup_local' }] })],
     grants: [{ toolId: 'lookup_local', scope: sessionScope('sess-1'), packVersion: '0.1.0' }],
   });
   await turn(h.host);
+  const oldGrant = (await grantsOf(h)).find((item) => item.tool.toolId === 'lookup_local');
+  assert.ok(oldGrant);
   const before = await callExec(h.world, execArgs('lookup_local', 'op-va'));
   assert.equal(isFailed(before), false, textOf(before));
 
@@ -594,9 +599,83 @@ test('包升级：A 级授权也因键含包版本而不再匹配（票面 #8 �
     version: '0.2.0',
   });
   h.world.refresh();
+
+  const afterGrants = await grantsOf(h);
+  assert.equal(afterGrants.length, 1, '旧键被迁走，新键下只有一条');
+  const migrated = afterGrants[0];
+  assert.equal(migrated?.tool.pack.version, '0.2.0');
+  assert.equal(migrated?.expiresAt, oldGrant.expiresAt, '到期时间原样保留');
+  assert.equal(migrated?.level, 'A');
+  assert.deepEqual(migrated?.scope, oldGrant.scope, '范围原样保留（同一会话 id）');
+
+  const state = await stateOf(h);
+  const migration = state.migration as { lines: string[] } | null;
+  assert.ok(migration, '面板拿到迁移报告');
+  const report = migration.lines.join('\n');
+  assert.match(report, /授权迁移：保留 1 条；重问 0 条/);
+  assert.match(report, /保留：lookup_local/);
+
   const after = await callExec(h.world, { ...execArgs('lookup_local', 'op-vb'), packVersion: '0.2.0' });
-  assert.ok(isFailed(after), '升级后旧 A 级授权不匹配');
-  assert.match(textOf(after), /A 级/);
+  assert.equal(isFailed(after), false, textOf(after));
+});
+
+test('同版本来源回退（用户包退回内置包）：旧授权按作废处理，不静默保留', async (t) => {
+  const packageDir = tempDir('humanlike-auth-pkg-');
+  t.after(() => rmSync(packageDir, { recursive: true, force: true }));
+  const h = await harness(t, {
+    packageDir,
+    modules: [defaultModule({ id: MODULE_ID, tools: [{ id: 'lookup_local' }] })],
+    grants: [{ toolId: 'lookup_local', scope: sessionScope('sess-1'), packVersion: '0.1.0' }],
+  });
+  await turn(h.host);
+  assert.equal((await grantsOf(h)).length, 1);
+
+  // 同 id 同版本的内置包出现：没有替换批准时内置包优先，来源从用户包变回内置包。
+  writePack(builtinPacksRoot(packageDir), {
+    id: PACK_ID,
+    version: PACK_VERSION,
+    modules: [defaultModule({ id: MODULE_ID, tools: [{ id: 'lookup_local' }] })],
+  });
+  h.world.refresh();
+
+  assert.deepEqual(await grantsOf(h), [], '同版本来源变化也不保留旧授权');
+  const migration = (await stateOf(h)).migration as { lines: string[] } | null;
+  assert.ok(migration, '面板拿到「不迁移」报告');
+  assert.match(migration.lines.join('\n'), /不迁移.*旧授权一律作废/);
+  const after = await callExec(h.world, execArgs('lookup_local', 'op-origin'));
+  assert.ok(isFailed(after), '需要重新授权');
+});
+
+test('运行中迁移失败可重试：写权恢复后旧授权迁到新版本键', async (t) => {
+  const h = await harness(t, {
+    modules: [defaultModule({ id: MODULE_ID, tools: [{ id: 'lookup_local' }] })],
+    grants: [{ toolId: 'lookup_local', scope: sessionScope('sess-1'), packVersion: '0.1.0' }],
+  });
+  await turn(h.host);
+  const oldGrant = (await grantsOf(h)).find((item) => item.tool.toolId === 'lookup_local');
+  assert.ok(oldGrant);
+
+  writePack(h.packsRoot, {
+    modules: [defaultModule({ id: MODULE_ID, tools: [{ id: 'lookup_local' }] })],
+    version: '0.2.0',
+  });
+  // 旧世界在跑：本世界只读，迁移写盘被拒。
+  setLegacy(h.botDir, true);
+  h.world.refresh();
+  assert.equal((await stateOf(h)).migration, null, '失败不显示没兑现的报告');
+  assert.ok(
+    (await grantsOf(h)).some((item) => item.tool.pack.version === '0.1.0'),
+    '失败后旧授权仍在旧键上',
+  );
+
+  // 写权恢复：同一个包状态下一次刷新要重试，而不是因为「版本没再变」就永远跳过。
+  setLegacy(h.botDir, false);
+  h.world.refresh();
+  const migrated = (await grantsOf(h)).find((item) => item.tool.pack.version === '0.2.0');
+  assert.ok(migrated, '下一次刷新重试并迁移');
+  assert.equal(migrated.expiresAt, oldGrant.expiresAt, '到期时间原样保留');
+  const migration = (await stateOf(h)).migration as { lines: string[] };
+  assert.match(migration.lines.join('\n'), /保留 1 条；重问 0 条/);
 });
 
 /* ── 模型文本不算同意 ─────────────────────────────────────────── */

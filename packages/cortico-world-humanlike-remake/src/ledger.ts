@@ -6,8 +6,8 @@
  * - `refresh(now)` 重读文件；文件坏/读不了 → 台账为空并记错误（fail-closed）。
  * - 读方法（`list`、`get`、`isAuthorized`、`hasLiveGrant`）只读最近一次
  *   `refresh` 的快照，不隐式重读。
- * - 写方法（`grant`、`revoke`、`revokeWhere`、`consume`）各自先 `refresh`，再核写权守卫，
- *   落盘成功后才更新内存：守卫拒绝或写盘失败时，内存与文件都不变。
+ * - 写方法（`grant`、`revoke`、`consume`、`migratePackGrants`）各自先
+ *   `refresh`，再核写权守卫，落盘成功后才更新内存：守卫拒绝或写盘失败时，内存与文件都不变。
  *
  * 三级：
  * - A 会话级：范围 = session:<会话 id>；≤24h。
@@ -51,6 +51,37 @@ export interface AuthorizationGrant extends GrantKeyParts {
   /** 授予时的启用期 id；单调锚点只在同一启用期内可比。 */
   readonly enablementId?: string;
   readonly grantedAtMonoMs?: number;
+}
+
+/** 一条要迁到新包版本键下的旧授权；新模块 id 取新包声明。 */
+export interface GrantMigrationMove {
+  /** 旧记录在台账里的键；执行时按它在刷新后的台账里查找，不拿旧快照覆盖新内容。 */
+  readonly oldKey: string;
+  /** 新包声明的模块 id；省略时不带模块身份。 */
+  readonly newModuleId?: string;
+}
+
+/**
+ * 一次包迁移的请求：
+ * - from 是调用方认定的「当前已安装身份」：台账逐条核对来源记录的包 id 与版本，
+ *   不是这个身份的旧键不迁（防调用方拿更旧版本的授权复活到新版本下）；
+ * - to 是新身份；
+ * - moves 是要保留的旧键（及其新模块 id）；
+ * - voidAll 为 true 时不做任何迁移，该包全部记录（含目标版本上的）一律作废。
+ */
+export interface GrantMigrationRequest {
+  readonly from: PackIdentity;
+  readonly to: PackIdentity;
+  readonly moves: readonly GrantMigrationMove[];
+  readonly voidAll?: boolean;
+}
+
+/** 一次迁移的结果：迁成功几条、真正作废几条、因目标键已有授权而跳过的几条。 */
+export interface PackGrantMigrationResult {
+  readonly migrated: number;
+  readonly revoked: number;
+  /** 旧记录删了，但目标键上已有等价授权：没有真正丢失授权。 */
+  readonly skipped: number;
 }
 
 /**
@@ -695,38 +726,147 @@ export class AuthorizationLedger {
     return grant;
   }
 
-  /**
-   * 一次删掉所有命中谓词的授权（包升级/替换时旧版本授权整体失效）。
-   * 没有命中时不落盘；有命中时只写一次，避免逐条撤销留下半套状态。
-   */
-  revokeWhere(predicate: (grant: AuthorizationGrant) => boolean, now: Date = this.clock.wallNow()): number {
-    return this.revokeMatching(predicate, now).removed;
-  }
-
   /** 删掉一条授权；不存在时返回 undefined 且不落盘。 */
   revoke(key: string, now: Date = this.clock.wallNow()): AuthorizationGrant | undefined {
     return this.revokeMatching((grant) => grant.key === key, now).revoked[0];
   }
 
-  /**
-   * revoke 与 revokeWhere 的唯一核心：刷新 → 核可读 → 收集命中 → 有命中才一次落盘。
-   * 返回被删掉的记录与条数，调用方只决定对外暴露哪一部分。
-   */
+  /** revoke 的唯一核心：刷新 → 核可读 → 收集命中 → 有命中才一次落盘。 */
   private revokeMatching(
     predicate: (grant: AuthorizationGrant) => boolean,
     now: Date,
   ): { readonly removed: number; readonly revoked: AuthorizationGrant[] } {
+    return this.writeEntries(now, (entries) => {
+      const revoked: AuthorizationGrant[] = [];
+      for (const [key, grant] of entries) {
+        if (!predicate(grant)) continue;
+        entries.delete(key);
+        revoked.push(grant);
+      }
+      return { result: { removed: revoked.length, revoked }, changed: revoked.length > 0 };
+    });
+  }
+
+  /**
+   * 授权记录的写入口：刷新 → 核可读 → 在副本上改 → 有变化才一次落盘。
+   * mutator 只拿到刷新后的副本；没变化时不写文件，也不动内存快照。
+   */
+  private writeEntries<T>(
+    now: Date,
+    mutate: (entries: Map<string, AuthorizationGrant>) => {
+      readonly result: T;
+      readonly changed: boolean;
+    },
+  ): T {
     this.refresh(now);
     this.assertReadable();
     const next = new Map(this.entries);
-    const revoked: AuthorizationGrant[] = [];
-    for (const [key, grant] of this.entries) {
-      if (!predicate(grant)) continue;
-      next.delete(key);
-      revoked.push(grant);
+    const { result, changed } = mutate(next);
+    if (changed) this.commit(next);
+    return result;
+  }
+
+  /* ── 包升级的逐条迁移 ─────────────────────────────────────────── */
+
+  /**
+   * 升级/替换包时的一次原子迁移（请求形状见 GrantMigrationRequest）：
+   * - 先作废该包里不再成立的记录：`from` 版本上不在 moves 里的（B/C、重问、过期……），
+   *   以及既不是 `from` 也不是 `to` 的更旧遗留；`to` 版本上已有的记录原样保留。
+   *   版本相同时（同版本替换内置包）没有「目标版本原样保留」这一说：全部按 moves 判定。
+   * - 再把每条 move 从旧键写到目标键下：`expiresAt`、级别、范围、授予时间与单调锚点
+   *   逐字段照抄；模块身份取新包声明（`newModuleId`），不带旧的。
+   * - `voidAll: true`（安装/降级/来源回退）不写任何迁移，连目标版本上的记录也作废。
+   * - 来源记录必须是 `from` 声明的身份：更旧版本的键即使被调用方写进 moves 也不迁。
+   *
+   * 只有一次落盘；写权守卫拒绝或写盘失败时抛错，文件与内存都不变。
+   * 旧记录若已被 `refresh` 丢弃（过期上限、时钟被拨回、文件损坏），它不会被迁移：
+   * 读入判据与迁移判据是同一套，不在这里放宽。
+   */
+  migratePackGrants(
+    request: GrantMigrationRequest,
+    now: Date = this.clock.wallNow(),
+  ): PackGrantMigrationResult {
+    const { from, to } = request;
+    if (from.id !== to.id) {
+      throw new Error(`迁移的包 id 不一致：${from.id} → ${to.id}`);
     }
-    if (revoked.length > 0) this.commit(next);
-    return { removed: revoked.length, revoked };
+    const voidAll = request.voidAll === true;
+    return this.writeEntries(now, (entries) => {
+      const moves = new Map<string, GrantMigrationMove>();
+      for (const move of request.moves) {
+        // 同一个旧键重复出现：只认第一次，后面的丢弃。
+        if (!moves.has(move.oldKey)) moves.set(move.oldKey, move);
+      }
+
+      let removed = 0;
+      for (const [key, grant] of entries) {
+        if (grant.tool.pack.id !== from.id) continue;
+        if (voidAll) {
+          entries.delete(key);
+          removed += 1;
+          continue;
+        }
+        if (grant.tool.pack.version === from.version) {
+          // moves 里写了不继承的级别也不留：它不是合法的迁移来源。
+          if (!moves.has(key) || !LEVEL_POLICY[grant.level].survivesRestart) {
+            entries.delete(key);
+            removed += 1;
+          }
+          continue;
+        }
+        // 已经在目标版本上的记录原样保留（版本相同时上面一支已经处理完了）。
+        if (grant.tool.pack.version === to.version) continue;
+        entries.delete(key);
+        removed += 1;
+      }
+
+      let migrated = 0;
+      let skipped = 0;
+      if (!voidAll) {
+        for (const [oldKey, move] of moves) {
+          const current = entries.get(oldKey);
+          // refresh 之后不存在：已过期/被判无效/已被别人撤走，fail-closed 不迁。
+          if (current === undefined) continue;
+          // 再核一次来源身份：moves 是调用方给的，不能凭它把更旧版本的授权迁上来。
+          if (current.tool.pack.id !== from.id || current.tool.pack.version !== from.version) continue;
+          // 只迁跨重启仍有效的级别；B/C 不继承（调用方本就不该传，这里再挡一次）。
+          if (!LEVEL_POLICY[current.level].survivesRestart) continue;
+          const tool: ToolRef = {
+            pack: to,
+            toolId: current.tool.toolId,
+            ...(move.newModuleId === undefined ? {} : { moduleId: move.newModuleId }),
+          };
+          const parts: GrantKeyParts = { tool, scope: current.scope, level: current.level };
+          const key = authorizationKey(parts);
+          if (key !== oldKey && entries.has(key)) {
+            // 目标键已有记录：不覆盖（它可能是用户后来显式授予的），旧记录删掉。
+            entries.delete(oldKey);
+            skipped += 1;
+            continue;
+          }
+          if (key !== oldKey) entries.delete(oldKey);
+          entries.set(key, {
+            ...parts,
+            key,
+            grantedAt: current.grantedAt,
+            expiresAt: current.expiresAt,
+            ...(current.ttlMs === undefined ? {} : { ttlMs: current.ttlMs }),
+            ...(current.enablementId === undefined ? {} : { enablementId: current.enablementId }),
+            ...(current.grantedAtMonoMs === undefined
+              ? {}
+              : { grantedAtMonoMs: current.grantedAtMonoMs }),
+          });
+          migrated += 1;
+        }
+      }
+
+      return {
+        // 迁移成功的旧记录不算「作废」：它在目标版本下继续有效；
+        // 目标键已有授权而跳过的也不算作废（授权仍在目标键上）。
+        result: { migrated, revoked: removed, skipped },
+        changed: removed > 0 || migrated > 0 || skipped > 0,
+      };
+    });
   }
 
   /**

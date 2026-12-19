@@ -678,6 +678,53 @@ test('UI 沙箱与共享 sandbox.ts 逐项一致（防两份实现漂移）', ()
   }
 });
 
+test('授权面板：迁移报告逐行原样渲染壳下发的文案，不在浏览器端重拼条数', async () => {
+  const placeholders: string[] = [];
+  const ui = {
+    h: (tag: string) => taggedNode(tag),
+    sheet: () => ({ el: taggedNode(), body: taggedNode(), note: taggedNode(), desc: null }),
+    section: () => taggedNode('section'),
+    rowbar: () => taggedNode('row'),
+    button: () => taggedNode('button'),
+    msgline: () => taggedNode(),
+    pill: () => taggedNode(),
+    placeholder: (text?: string) => {
+      placeholders.push(text ?? '');
+      return taggedNode();
+    },
+    input: () => taggedNode(),
+    select: () => taggedNode(),
+    field: (_label: string, control: unknown) => control as TaggedNode,
+    disable: () => ({ dispose: () => {} }),
+  };
+  const lines = ['授权迁移：不迁移（p@0.1.0 → p@0.2.0），旧授权一律作废'];
+  const ctx = {
+    ui,
+    root: taggedNode(),
+    invoke: async (method: string) => {
+      if (method === 'state') {
+        return {
+          pack: null,
+          enablement: null,
+          clock: 'now',
+          ledgerError: null,
+          pendingError: null,
+          migration: { lines },
+        };
+      }
+      return [];
+    },
+  };
+
+  await client.panels['authorization']?.mount(ctx);
+  await flush();
+  assert.ok(placeholders.includes(lines[0] as string), '服务端文案原样出现');
+  assert.ok(
+    !placeholders.some((text) => /保留 0 条|重问 0 条/.test(text)),
+    'void 模式不显示 0/0',
+  );
+});
+
 test('UI 沙箱：真 iframe 只用 allow-scripts + srcdoc，消息按 event.source 与 schema 过滤', (t) => {
   const dom = new JSDOM('<!doctype html><body></body>');
   t.after(() => dom.window.close());

@@ -112,6 +112,9 @@ function mount(ctx) {
   const grantsSection = ui.section('已授权', '撤销立即生效；过期的记录不会再放行。');
   const grantsList = ui.h('div');
   grantsSection.append(grantsList);
+  // #32：最近一次包升级的授权迁移报告（壳下发，原因文案由壳给）。
+  const migrationList = ui.h('div');
+  grantsSection.append(migrationList);
 
   const modulesSection = ui.section(
     '模块开关',
@@ -308,6 +311,19 @@ function mount(ctx) {
       row.append(revoke);
       grantsList.append(row);
     }
+  }
+
+  /**
+   * 最近一次包升级的授权迁移报告：逐行原样显示壳下发的文案（保留/重问/原因/不迁移），
+   * 不在这里重新拼条数或猜模式。没有升级过或不显示时不渲染。
+   */
+  function renderMigration(migration) {
+    migrationList.replaceChildren();
+    if (!migration || typeof migration !== 'object') return;
+    const lines = Array.isArray(migration.lines)
+      ? migration.lines.filter((line) => typeof line === 'string' && line !== '')
+      : [];
+    for (const line of lines) migrationList.append(ui.placeholder(line));
   }
 
   function renderModules(list) {
@@ -818,6 +834,7 @@ function mount(ctx) {
       else showOk(`包 ${pack} · 启用期 ${state.enablement ?? '未开始'} · ${state.clock}`);
       renderPending(pending);
       renderGrants(grants);
+      renderMigration(state.migration);
       renderSecurity();
       renderScenes();
       renderModules(panel && Array.isArray(panel.modules) ? panel.modules : []);

@@ -49,6 +49,13 @@ import type { Clock } from '../clock.ts';
 import { SYSTEM_CLOCK } from '../clock.ts';
 import type { AuthorizationLedger } from '../ledger.ts';
 import {
+  grantMigrationDecision,
+  grantMigrationLines,
+  grantMigrationMoves,
+  planGrantMigration,
+} from '../authorization/migration.ts';
+import type { GrantMigrationPreview } from '../authorization/migration.ts';
+import {
   builtinPacksRoot,
   isInsideRoot,
   locatePack,
@@ -130,6 +137,11 @@ export interface PackProposal {
   readonly current?: PackCurrent;
   readonly incoming: PackCandidate;
   readonly permissionDiff: PackPermissionDiff;
+  /**
+   * 升级后的授权去向：哪些 A 级会迁到新版本键、哪些要重问及原因。
+   * 安装/降级是 mode=void（不迁移，旧授权一律作废）。apply 按同一份计划执行。
+   */
+  readonly grantMigration: GrantMigrationPreview;
   /** 包根元信息（author / credits / license / homepage）：预览时显示，安装后随包保留。 */
   readonly meta?: PackMeta;
   /** 受审代码预览；纯数据包也有（说明不需要签名）。 */
@@ -150,6 +162,8 @@ export type PackRejectCode =
   | 'invalid-tool-id'
   | 'current-unreadable'
   | 'current-invalid'
+  /** 授权台账读不了：无法预览或执行升级后的授权迁移。 */
+  | 'ledger-unreadable'
   | 'same-id-builtin'
   | 'same-version'
   | 'unchanged'
@@ -187,6 +201,10 @@ export interface PackApplySuccess {
   readonly version: string;
   readonly action: PackAction;
   readonly revokedGrants: number;
+  /** 从旧版本键迁到新版本键、原样保留到期时间的 A 级授权条数。 */
+  readonly migratedGrants: number;
+  /** 旧记录已删、但目标键上已有等价授权：没有真正丢失授权。 */
+  readonly skippedGrants: number;
   readonly voidedPending: number;
   /** 非致命遗留（例如旧目录清理失败）；新包已经装好。 */
   readonly warnings?: readonly string[];
@@ -232,7 +250,10 @@ export interface PackManagerOptions {
   readonly dataDir: string;
   /** 用户包根；空 = <dataDir>/humanlike-remake/packs。 */
   readonly packsRoot?: string;
-  /** 旧授权台账；替换/升级成功后旧授权整体失效。必填：漏传会静默跳过撤销。 */
+  /**
+   * 授权台账；升级/替换时按权限差异逐条迁移 A 级（见 authorization/migration.ts），
+   * 安装/降级时旧授权整体作废。必填：漏传会静默跳过迁移与作废。
+   */
   readonly ledger: AuthorizationLedger;
   /** 待确认队列；替换/升级成功后旧请求作废。必填：漏传会静默跳过作废。 */
   readonly pending: PendingStore;
@@ -320,9 +341,12 @@ interface Confirmation {
  * 是同一份。任何一项被改过都对不上。
  */
 function bindingOf(
-  proposal: Pick<PackProposal, 'action' | 'id' | 'incoming' | 'current'>,
+  proposal: Pick<PackProposal, 'action' | 'id' | 'incoming' | 'current' | 'grantMigration'>,
   overridesDigest: string,
 ): string {
+  // 授权迁移也在绑定里：apply 按 kept/mode 执行，拿提案与令牌的人不能把
+  // 应重问的记录塞进保留，也不能把作废改成迁移。
+  const migration = proposal.grantMigration;
   return createHash('sha256')
     .update(
       JSON.stringify([
@@ -335,6 +359,12 @@ function bindingOf(
         proposal.current?.id ?? null,
         proposal.current?.version ?? null,
         proposal.current?.fingerprint ?? null,
+        migration.mode,
+        migration.from?.id ?? null,
+        migration.from?.version ?? null,
+        migration.to.id,
+        migration.to.version,
+        migration.kept.map((item) => [item.grantKey, item.moduleId]),
         overridesDigest,
       ]),
     )
@@ -686,6 +716,32 @@ export class PackManager {
             : 'upgrade';
 
     const permissionDiff = diffPacks(before, after);
+
+    // 授权迁移预览：先读台账，再按与执行同一份判据分类。
+    // 台账读不了就拒绝预览：apply 会因同一错误中止，不能先给出迁移承诺。
+    this.ledger.refresh(this.clock.wallNow());
+    const ledgerError = this.ledger.error();
+    if (ledgerError !== undefined) {
+      return reject('ledger-unreadable', `授权台账不可读，无法预览升级后的授权迁移：${ledgerError}`);
+    }
+    // 迁移策略与 world 共用一份：升级/同版本或更高版本的显式替换才迁移，
+    // 安装、降级与来源回退一律作废。
+    const decision = grantMigrationDecision({
+      ...(current === undefined
+        ? {}
+        : { from: { identity: { id: current.id, version: current.version }, origin: current.origin } }),
+      to: { identity: { id: incoming.id, version: incoming.version }, origin: 'user' },
+    });
+    const grantMigration = planGrantMigration({
+      grants: this.ledger.list(),
+      current: current === undefined ? undefined : { id: current.id, version: current.version },
+      incoming: { id: incoming.id, version: incoming.version },
+      before,
+      after,
+      migrate: decision === 'migrate',
+      now: this.clock.wallNow(),
+    });
+
     const summary = PACK_ACTIONS[action].summarize(current, incoming);
     const metaText = formatPackMeta(meta);
 
@@ -695,7 +751,13 @@ export class PackManager {
     this.pruneConfirmations();
     this.confirmations.set(confirmToken, {
       binding: bindingOf(
-        { action, id: incoming.id, incoming, ...(current === undefined ? {} : { current }) },
+        {
+          action,
+          id: incoming.id,
+          incoming,
+          grantMigration,
+          ...(current === undefined ? {} : { current }),
+        },
         overridesDigest(overrides),
       ),
       expiresAt: this.clock.wallNow().getTime() + CONFIRM_TTL_MS,
@@ -710,6 +772,7 @@ export class PackManager {
         ...(current === undefined ? {} : { current }),
         incoming,
         permissionDiff,
+        grantMigration,
         ...(Object.keys(meta).length === 0 ? {} : { meta }),
         ...(reviewSummary === undefined ? {} : { review: reviewSummary }),
         ...(reviewed === undefined ? {} : { reviewed }),
@@ -735,6 +798,7 @@ export class PackManager {
                     ]),
               ]),
           ...diffLines(permissionDiff),
+          ...grantMigrationLines(grantMigration),
           `确认令牌：${confirmToken}`,
         ],
       },
@@ -1009,6 +1073,8 @@ export class PackManager {
     }
 
     let revokedGrants = 0;
+    let migratedGrants = 0;
+    let skippedGrants = 0;
     let voidedPending = 0;
     let movedOld = false;
     let installed = false;
@@ -1066,15 +1132,27 @@ export class PackManager {
       };
     };
 
-    // 1. 旧授权失效（写 settings.json）。
+    // 1. 旧授权：升级/替换逐条迁移 A 级，安装/降级全部作废（写 settings.json，一次原子提交）。
     {
-      const blocked = this.writeBlocked('作废旧授权');
+      const blocked = this.writeBlocked('处理旧授权');
       if (blocked !== undefined) return fail(blocked);
       wrote.push(settingsBackup);
       try {
-        revokedGrants = this.ledger.revokeWhere((grant) => grant.tool.pack.id === proposal.id);
+        const result = this.ledger.migratePackGrants({
+          // 全新安装没有当前身份：voidAll 只按包 id 清理，版本取新包即可。
+          from: {
+            id: proposal.id,
+            version: proposal.current?.version ?? proposal.incoming.version,
+          },
+          to: { id: proposal.incoming.id, version: proposal.incoming.version },
+          moves: grantMigrationMoves(proposal.grantMigration.kept),
+          voidAll: proposal.grantMigration.mode !== 'migrate',
+        });
+        migratedGrants = result.migrated;
+        revokedGrants = result.revoked;
+        skippedGrants = result.skipped;
       } catch (error) {
-        return fail(`旧授权作废失败：${messageOf(error)}`);
+        return fail(`旧授权处理失败：${messageOf(error)}`);
       }
     }
 
@@ -1157,6 +1235,8 @@ export class PackManager {
       version: proposal.incoming.version,
       action: proposal.action,
       revokedGrants,
+      migratedGrants,
+      skippedGrants,
       voidedPending,
       ...(warnings.length === 0 ? {} : { warnings }),
     };

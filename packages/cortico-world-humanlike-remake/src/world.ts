@@ -8,7 +8,8 @@
  *   只有显式替换批准且指纹一致的用户包才例外。
  * - list 只列当前可用能力；exec 每次都重新校验会话、发言人、包版本、实现、参数与授权。
  * - A/B/C 三级授权（会话级、启用级、逐次）与待确认队列：B/C 只认面板 RPC 确认，
- *   模型文本永远不算同意；包升级、宿主重启、过期、撤销都会让旧授权与旧请求失效。
+ *   模型文本永远不算同意；包升级/替换按权限差异逐条迁移 A 级（其余级别与旧请求失效），
+ *   宿主重启、过期、撤销同样让旧授权与旧请求失效。
  * - 写权：preflight/start/每个写点前复读旧世界启用位；读不到就 fail-closed。
  *   只读时同时停写、停注入、停推事件，避免与旧世界双口风叠加。
  * - 三条注入通道：静态前缀开包时组装、当轮事件附注经 pushDeferred 随轮投递、
@@ -88,6 +89,8 @@ import {
 import { rpBoostEffect, staticPrefixParts, staticPrefixText } from './style.ts';
 import { previewPreset, type PresetPreview } from './preset-preview.ts';
 import { AuthorizationService, type AuthorizationTarget } from './authorization/service.ts';
+import { GrantMigrationTracker } from './authorization/migration.ts';
+import { summarizePack } from './packs/diff.ts';
 import { IsolationStore } from './reviewed/isolation.ts';
 import { runReviewed } from './reviewed/isolation.ts';
 import { resolveReviewedEntry, reviewedContext } from './reviewed/entry.ts';
@@ -386,6 +389,8 @@ export class HumanlikeRemakeWorld implements World {
   private codeRuns: ModuleCodeRun[] = [];
   private host: WorldHost | undefined;
   private packState: PackLoadResult;
+  /** 包升级/替换的授权迁移：策略、判定、执行与重试都在 migration.ts，这里只持有它。 */
+  private readonly grantMigration: GrantMigrationTracker;
   /** 当前挂载的包 id；变化时清空当轮上下文，不让旧包的触发事实进新包。 */
   private activePackId: string;
   /**
@@ -463,11 +468,13 @@ export class HumanlikeRemakeWorld implements World {
       integrity,
       onWrite: () => this.baseline.noteWrite(['pending']),
     });
+    this.grantMigration = new GrantMigrationTracker(this.ledger, () => this.clock.wallNow());
     this.authorization = new AuthorizationService({
       ledger: this.ledger,
       pending: this.pending,
       clock: this.clock,
       enablement: () => this.enablement.get(),
+      migration: () => this.grantMigration.report(),
     });
     // 导入只写壳自己的命名空间；写权守卫与其它写点共用同一道闸，每个写点前复读。
     this.legacy = new LegacyImporter({
@@ -613,6 +620,9 @@ export class HumanlikeRemakeWorld implements World {
       this.activePackId = activePack;
       this.turns.clear();
     }
+    // 包版本/来源变化时先处理授权（升级逐条迁移、降级或来源回退作废，失败下次重试），
+    // 再作废旧版本的待确认请求。
+    this.observePackMigration();
     // 包升级/切换后旧版本的待确认请求作废；清理失败不影响后续逐项复核。
     this.authorization.syncPack(this.mountedPack());
     this.refreshPrefix();
@@ -621,6 +631,33 @@ export class HumanlikeRemakeWorld implements World {
     this.refreshHumanizer();
     // 每次刷新都让调度器看一眼：有意图、且静默/间隔/额度都允许时才发送。
     this.pumpProactiveInBackground();
+  }
+
+  /**
+   * 观察包状态：版本/来源变化时按权限差异处理旧授权（spec 第三轮修订、ADR 0005）。
+   * 策略、判定、执行与失败重试都在 authorization/migration.ts 的 GrantMigrationTracker；
+   * 这里只交当前包状态并记日志（不自己再判一次版本高低或来源）。
+   */
+  private observePackMigration(): void {
+    if (!this.packState.ok) return;
+    const pack = this.packState.pack;
+    const run = this.grantMigration.observe({
+      identity: { id: pack.playbook.id, version: pack.playbook.version },
+      origin: pack.origin ?? 'user',
+      summary: summarizePack(pack.modules, this.implementations),
+    });
+    if (run === undefined) return;
+    if (run.error !== undefined) {
+      this.host?.log.warn(`人味·重制：包变化后的授权迁移失败：${run.error}（下次刷新重试）`);
+      return;
+    }
+    const preview = run.preview;
+    if (preview === undefined) return;
+    this.host?.log.info(
+      `人味·重制：包 ${preview.from?.id ?? pack.playbook.id} ` +
+        `${preview.from?.version ?? '?'} → ${preview.to.version}，` +
+        `授权迁移保留 ${preview.kept.length} 条、重问 ${preview.reask.length} 条`,
+    );
   }
 
   /**

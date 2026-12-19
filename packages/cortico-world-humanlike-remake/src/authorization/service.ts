@@ -50,6 +50,8 @@ import {
 import { isRecord, messageOf } from '../util.ts';
 import { oneStringArg } from '../args.ts';
 import { moduleIdOf } from '../presets.ts';
+import type { GrantMigrationPreview } from './migration.ts';
+import { grantMigrationLines } from './migration.ts';
 
 /* ── 目标与决定 ─────────────────────────────────────────────────── */
 
@@ -78,6 +80,8 @@ export interface AuthorizationServiceOptions {
   readonly pending: PendingStore;
   readonly clock: Clock;
   readonly enablement: () => Enablement | undefined;
+  /** 最近一次包升级/替换的授权迁移报告；面板只读显示，缺省不显示。 */
+  readonly migration?: () => GrantMigrationPreview | undefined;
 }
 
 /* ── 面板方法表 ─────────────────────────────────────────────────── */
@@ -147,12 +151,14 @@ export class AuthorizationService {
   private readonly pending: PendingStore;
   private readonly clock: Clock;
   private readonly enablement: () => Enablement | undefined;
+  private readonly migration: (() => GrantMigrationPreview | undefined) | undefined;
 
   constructor(options: AuthorizationServiceOptions) {
     this.ledger = options.ledger;
     this.pending = options.pending;
     this.clock = options.clock;
     this.enablement = options.enablement;
+    this.migration = options.migration;
   }
 
   /* ── 范围 ─────────────────────────────────────────────────────── */
@@ -315,9 +321,21 @@ export class AuthorizationService {
       levels: LEVEL_POLICY,
       grants: this.ledger.list(),
       pending: this.activePending(pack, now),
+      // 最近一次包升级的迁移报告：保留哪些、重问哪些、为什么。没有升级时为 null。
+      migration: this.migrationView(),
       ledgerError: this.ledger.error() ?? null,
       pendingError: pendingError ?? null,
     };
+  }
+
+  /**
+   * 迁移报告的面板形状：只下发浏览器真正渲染的行，摘要与原因文案都由壳生成
+   * （grantMigrationLines 是唯一文案来源），浏览器端不另拼一份。
+   */
+  private migrationView(): Record<string, unknown> | null {
+    const migration = this.migration?.();
+    if (migration === undefined) return null;
+    return { lines: grantMigrationLines(migration) };
   }
 
   /** 待确认（含已拒绝）且仍然有效的请求；旧包、旧启用期、已过期的不列出。 */
