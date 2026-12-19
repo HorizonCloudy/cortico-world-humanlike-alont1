@@ -317,13 +317,16 @@ export const CORPUS_IMPORT_URL: RegisteredImplementation = {
 export const CORPUS_IMPORT_FFA: RegisteredImplementation = {
   id: 'builtin.corpus_import_ffa',
   description:
-    '导入 FFA 内容包（JSON 信封）：给本地文件路径或直接粘贴 JSON，二选一。只取文本内容，不联网、不碰凭据；信封带 SHA-256 时校验，不符就拒绝。',
+    '导入 FFA 内容包（JSON 信封）：给本地文件路径、直接粘贴 JSON，或内容服务上的相对路径，三选一。只取文本内容；service 用已保存的 FFA 安装凭据请求配置的服务基址，凭据不进回执；信封带 SHA-256 时校验，不符就拒绝。',
   permissions: permissionsOf('builtin.corpus_import_ffa'),
   async run(args, ctx): Promise<ImplementationResult> {
     return runImport(ctx, async () => {
       const hasPath = typeof args['path'] === 'string' && args['path'].trim() !== '';
       const hasJson = typeof args['json'] === 'string' && args['json'].trim() !== '';
-      if (hasPath === hasJson) throw new ImplementationArgError('path 与 json 必须给且只给一个');
+      const hasService = typeof args['service'] === 'string' && args['service'].trim() !== '';
+      if ([hasPath, hasJson, hasService].filter(Boolean).length !== 1) {
+        throw new ImplementationArgError('path、json 与 service 必须给且只给一个');
+      }
       let raw: string;
       let bytes: number;
       let originName: string;
@@ -338,6 +341,27 @@ export const CORPUS_IMPORT_FFA: RegisteredImplementation = {
         raw = read.text;
         bytes = read.bytes;
         originName = read.name;
+      } else if (hasService) {
+        const servicePath = (args['service'] as string).trim();
+        // 与网址导入同一核对口径：不把当前会话的私人原话放进请求。
+        const leak = privateLeakOf(ctx, servicePath);
+        if (leak !== undefined) return { failure: leak };
+        const port = ctx.serviceFetch;
+        if (port === undefined) {
+          return { failure: 'FFA 服务导入在当前入口不可用：没有内容服务端口，未发出任何请求。' };
+        }
+        let reply: Awaited<ReturnType<typeof port>>;
+        try {
+          reply = await port(servicePath);
+        } catch (error) {
+          return { failure: `FFA 服务导入失败：${messageOf(error)}` };
+        }
+        if (!reply.ok) {
+          return { failure: `FFA 服务导入失败：HTTP ${reply.status}。` };
+        }
+        raw = reply.text;
+        bytes = byteLength(raw);
+        originName = `服务 ${servicePath}`;
       } else {
         raw = args['json'] as string;
         bytes = byteLength(raw);

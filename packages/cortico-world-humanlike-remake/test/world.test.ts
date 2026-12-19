@@ -27,6 +27,7 @@ import { SOCIAL_PANEL } from '../src/implementations/social.ts';
 import { EMOTION_PANEL } from '../src/implementations/emotion.ts';
 import { CORPUS_PANEL } from '../src/implementations/corpus.ts';
 import { HUMANIZER_PANEL } from '../src/implementations/humanizer.ts';
+import { FFA_PAIRING_PANEL } from '../src/ffa-pairing/panel.ts';
 import { IMPLEMENTATIONS, ImplementationArgError, type RegisteredImplementation } from '../src/registry.ts';
 import { IsolationStore } from '../src/reviewed/isolation.ts';
 import { contentHashOf } from '../src/reviewed/manifest.ts';
@@ -245,6 +246,7 @@ test('定义与工具：id、中文文案、exec 标 write、授权面板已声�
     EMOTION_PANEL,
     CORPUS_PANEL,
     HUMANIZER_PANEL,
+    FFA_PAIRING_PANEL,
   ]);
   assert.equal(typeof decl.invoke, 'function', '授权与回执 RPC 经 webUi().invoke 提供');
   const envDoc = decl.promptDocs?.find((doc) => doc.role === 'envPrompt');

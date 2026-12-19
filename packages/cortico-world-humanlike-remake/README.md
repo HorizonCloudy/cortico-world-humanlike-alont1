@@ -51,13 +51,38 @@
 内置包 `packs/humanlike-corpus/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `corpus`，九个工具：`corpus_import_local`、`corpus_import_url`、`corpus_import_paste`、`corpus_import_ffa`、`corpus_recall`、`corpus_stats`、`corpus_terms`、`corpus_export`、`corpus_forget`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `corpus`。
 
 - **数据**：`<dataDir>/humanlike-remake/state/humanlike-corpus/corpus/index.json`。原文只在数据目录；整档原子替换；删除留墓碑（判别联合：按来源或整库），只留时间与段数，不留正文。
-- **导入**：四种来源（本地绝对路径、http/https、粘贴、FFA 内容包）。单次 512 KiB、总量 2M 字、来源与段落都有上限；超限拒绝新导入，不淘汰旧语料。四种导入都写状态，所以都声明 `state.write.corpus`；本地文件与删除另要 C 级逐次确认。
+- **导入**：四种工具、五种入口（本地绝对路径、http/https、粘贴、FFA 内容包、FFA 内容服务路径）。单次 512 KiB、总量 2M 字、来源与段落都有上限；超限拒绝新导入，不淘汰旧语料。四种导入都写状态，所以都声明 `state.write.corpus`；本地文件与删除另要 C 级逐次确认，服务路径另要 `network.fetch`。
 - **联网**：只用壳注入的网络端口；只 http/https，拒绝内网与 localhost。地址按解析后的字节判定：IPv4 映射/兼容 IPv6、NAT64、6to4、Teredo 里内嵌的 IPv4 与 `fec0::/10` 都算私有，不靠字符串前缀。逐跳复核重定向，8s 超时、不重试、512 KiB 上限。请求前与拿到响应后各解析核对一次；DNS 解析与真正连接之间的换地址（TOCTOU）无法经只接受 URL 的 fetch 端口完全绑定，这是已知残余风险，不声称完全绑定。
 - **私人原话**：与 learn 同一口径；比对前做百分号解码（最多三层），URL 编码不绕过。仍是尽力而为：只比当前会话最近 200 条、逐字包含。
 - **导入者作用域（折中，不是完全按人隔离）**：每条来源记导入者的谈话键与可确定的人物。召回对同包共享（这是用户显式导入的资料库，不是他人画像）；`corpus_export` 与 `corpus_forget` 只作用于自己导入的部分；面板维护能看到全库。完全按人隔离会让群聊用不到别人导入的语料，所以不做。
 - **隐私**：统计只给派生值，梗词只给候选；零模型调用。保留期由写入、删除与面板维护清理，读路径只过滤。
 - **旧档**：版本不符时整档原样保留并拒绝写入（不拿空档覆盖）；备份/处理旧档或升级壳之后才能继续写。
-- **FFA Hub**：旧变体的票据/列表/下载/用量流程没有移植，是有意的行为缩减，理由是不把凭据放进包里。这里只解析内容包 JSON。
+- **FFA Hub**：旧变体的票据/列表/下载/用量流程没有移植，是有意的行为缩减，理由是不把凭据放进包里。内容包 JSON 照常解析；经安装凭据从自己的内容服务导入见下一节。
+
+## FFA 安装配对与内容分发（#33）
+
+World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存宿主密钥；内容分发只请求自己在 FFA 登记的服务。
+
+- **配置**（`worlds.humanlike-remake.ffaPairing.*`）：`enabled`（总开关，默认关）、`hubBaseUrl`（https，由部署填写；代码不写死任何临时入口）、`serviceId`（Hub 登记的服务 id，凭据 audience 必须相等）、`label`（只在 Hub 授权页显示）、`serviceBaseUrl`（自己的内容服务基址，留空 = 本版不支持内容分发）。`issuer` 永远是 `https://ffahub.net`，不用 Hub 基址替换。
+- **配对流程**：面板发起 → Hub 返回短码/授权地址/有效期（协议上限五分钟）→ 本机生成一次性 Ed25519 密钥对并签名证明（私钥用完即弃）→ 人在 Hub 授权 → 面板轮询（首轮也遵守 Hub 的 interval 与 slow_down）→ 核验 issuer/audience/installationId/令牌形状/到期 → 人确认后经 `ctx.storeSecret` 写入宿主密钥。
+- **凭据**：密钥名 `HUMANLIKE_REMAKE_FFA_INSTALLATION`，值是恰好六个字段的紧凑 JSON（issuer/audience/subject/accessToken/expiresAt/installationId），不含 adminKey。写入的是明文 `.env`（0600），并进入 `process.env`；同进程其它 World 也能读到。令牌与 adminKey 不进回执、日志、describe、导出或浏览器。
+- **解除配对**：`storeSecret` 不能删键，用墓碑值 `{"revoked":true}` 覆盖；同时中止在途请求并作废内存态。浏览器端在解除后清空短码与待保存授权。
+- **写权**：confirm / release 写宿主密钥，与其它面板写操作过同一道写权闸；写权不在本 World 时拒绝，不写半份。
+- **内容分发**：`corpus_import_ffa` 的 `service` 参数用已保存的凭据请求 `serviceBaseUrl` 下的相对路径。总开关关闭、没有凭据、凭据过期或 audience 与当前 serviceId 不符时一律拒绝，零请求，不退回匿名。非 2xx 作为结果返回（ok=false），不是异常。
+- **联网守卫**：默认关、每次联网显式同意（面板复选框，动作后复位）；只 https；精确主机允许清单（配置的 Hub/服务主机 + 固定的 ffahub.net）；禁重定向；拒私网/回环/链路本地（含 IPv6 内嵌 IPv4）；超时 10s、响应 64 KiB 上限；任何失败不重试（404 也不）。DNS 解析也在超时赛跑内，请求前与拿到响应后各解析核对一次。
+- **已知残余风险**：端口只接受 URL，不能把连接钉在已解析的 IP 上，所以 DNS 换地址的 TOCTOU 不能完全消除；本实现只做前后两次核对，不声称完全绑定。字节上限是后置检查（端口只给整段正文），不是流式截断。
+
+### 申请材料
+
+在 FFA 开发者中心用维护者账号提交项目接入，说明用途、维护者关系、所需身份/操作权限、回调域名与数据隔离方式；不提交密钥。建议填：项目名「人味·重制（Humanlike Remake）」、GitHub 仓库、npm 包地址、独立服务 id（与 `ffaPairing.serviceId` 相同）、用途「bot 安装配对 + 内容分发（只以 Bearer 调自己的服务）」；不需要人类登录、主运行端或星邮权限。获批后由维护者登记服务与精确回调地址，并通过独立安全通道交付服务端凭据。Hub 若指定了不同的服务 id，先同时改客户端配置与服务端受众再开放配对。
+
+### 服务端部署与令牌轮换
+
+- 自己的内容服务用 Hub 的 `/v1/introspect` 在线核验每个 Bearer 令牌：检查 active、issuer `https://ffahub.net`、audience 等于登记的服务 id、principalType/role/scope、installationId/deviceId 与 expiresAt。不要缓存「曾经允许」的结果，Hub 撤权要在下一次请求生效。
+- 服务端只用 Basic 服务凭据调 Hub；它不能出现在 World 配置、提示词或浏览器端。Hub 不可用时返回临时失败，不能自动放行。
+- 安装凭据有效期由 Hub 决定（协议当前是 30 天），本版不支持静默续期：到期前在面板重新配对，确认后覆盖同一个密钥名。
+- 轮换/撤销顺序：先在 FFA Hub 撤销旧安装，再在面板解除配对（写墓碑），最后重新配对。服务端不需要保存旧令牌。
+- 服务端 Basic 凭据由 Hub 维护者轮换，与安装凭据是两类秘密，互不替代。
 
 ## 家族包：口风校准（humanlike-humanizer，#21）
 
@@ -371,4 +396,5 @@ pnpm --filter cortico-world-humanlike-remake test
 - 授权设置的恢复（#27）；导出已在面板里。
 - 转发、历史等更细的来信归一化：还没有真实事件形状，模块引用这些词时按不可评估不挂载。
 - 跨包往返（#24）与声明式测试运行器（#25）。
+- FFA 市场与在线分发（#33 的 Out of Scope）：本版只做安装配对与自有服务内容导入。
 - 宿主实机验证（#10 只在假宿主与包内测试里验证了超时、中止与回执）。

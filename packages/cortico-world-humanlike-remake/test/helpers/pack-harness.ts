@@ -39,6 +39,9 @@ export interface PackHarnessOptions {
   readonly packageDir?: string;
   readonly clock?: Clock;
   readonly fetch?: FetchPort;
+  /** 宿主密钥读/写端口；FFA 配对用例注入。 */
+  readonly secret?: (name: string) => string;
+  readonly storeSecret?: (name: string, value: string) => void;
   /** 宿主替身：默认 makeFakeHost()。 */
   readonly host?: FakeHost;
   readonly start?: boolean;
@@ -70,6 +73,8 @@ export async function packHarness(t: TestContext, options: PackHarnessOptions): 
     timezone: 'UTC',
     ...(options.clock === undefined ? {} : { clock: options.clock }),
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+    ...(options.secret === undefined ? {} : { secret: options.secret }),
+    ...(options.storeSecret === undefined ? {} : { storeSecret: options.storeSecret }),
   });
   t.after(async () => {
     await world.stop();
@@ -152,6 +157,11 @@ export interface FamilyHarnessOptions extends FamilySettingsOptions, FamilyPackS
   readonly events?: Parameters<typeof makeFakeHost>[0];
   /** 自定义网络端口（例如需要记录每次请求的家族包）；缺省是一调就抛的端口。 */
   readonly fetch?: FetchPort;
+  /** FFA 配对/内容分发配置；缺省不启用。 */
+  readonly ffaPairing?: HumanlikeRemakeSection['ffaPairing'];
+  /** 宿主密钥读/写端口；FFA 用例注入。 */
+  readonly secret?: (name: string) => string;
+  readonly storeSecret?: (name: string, value: string) => void;
   /** 自定义宿主替身（例如要计数 modelFacts 访问）；缺省是 modelFacts 一碰就抛的宿主。 */
   readonly host?: FakeHost;
   /** 注入网络端口被调用时的报错文案（同时证明默认路径不联网）。 */
@@ -202,6 +212,7 @@ export async function familyPackHarness(
       enabled: true,
       activePack: options.activePack ?? options.packId,
       packsRoot: '',
+      ...(options.ffaPairing === undefined ? {} : { ffaPairing: options.ffaPairing }),
     },
     writeSettings: (path, now) =>
       writeFamilySettings(
@@ -217,6 +228,8 @@ export async function familyPackHarness(
       ),
     fetch,
     host,
+    ...(options.secret === undefined ? {} : { secret: options.secret }),
+    ...(options.storeSecret === undefined ? {} : { storeSecret: options.storeSecret }),
     ...(options.clock === undefined ? {} : { clock: options.clock }),
     ...(options.start === undefined ? {} : { start: options.start }),
   });

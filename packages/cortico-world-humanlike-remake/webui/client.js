@@ -2272,6 +2272,248 @@ function mountHumanizer(ctx) {
   void load();
 }
 
+const FFA_PAIRING = 'ffa-pairing';
+
+/** 把毫秒时间渲染成 ISO；非法值不抛 RangeError，只显示一句说明。 */
+function ffaWhen(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '时间未知';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '时间无效';
+  try {
+    return date.toISOString();
+  } catch {
+    return '时间无效';
+  }
+}
+
+/** 终态失败后不再保留浏览器端的短码/待保存授权；pending 类错误仍可重试。 */
+const FFA_TERMINAL_CODES = [
+  'pairing_denied',
+  'pairing_expired',
+  'pairing_superseded',
+  'pairing_not_started',
+  'request_aborted',
+  'credential_expired',
+  'credential_invalid',
+];
+
+function ffaTerminal(error) {
+  const text = String(error?.message ?? error);
+  return FFA_TERMINAL_CODES.some((code) => text.includes(`[${code}]`));
+}
+
+/**
+ * FFA 配对面板：状态、发起配对（显示短码与授权地址）、轮询、确认保存、解除。
+ * 每个动作前都要勾选同意，动作结束后自动复位；不把 true 硬编码进请求。
+ * 令牌只在壳里，浏览器端只拿到主体、服务 id 与到期时间。
+ */
+function mountFfaPairing(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: 'FFA 配对',
+    desc: '安装凭据只保存在宿主密钥里；面板与回执不显示令牌、pollingSecret 或 adminKey。',
+  });
+  root.append(sheet.el);
+  const status = ui.msgline();
+  const { showError, showOk, call, act } = panelKit(ctx, status);
+  const actions = ui.rowbar();
+  const refresh = ui.button('刷新', { size: 'sm', onClick: () => act(refresh, load) });
+  actions.append(refresh, status);
+
+  const consent = ui.checkbox('同意本次操作（联网或保存凭据）', {
+    checked: false,
+    title: '每次动作都单独同意，动作结束后自动复位。',
+  });
+  const consentRow = ui.rowbar();
+  consentRow.append(consent.el);
+
+  const statusSection = ui.section('状态', '只显示主体、服务 id、到期时间与是否过期；浏览器端不接触令牌。');
+  const statusBody = ui.h('div');
+  statusSection.append(statusBody);
+
+  const pairSection = ui.section(
+    '发起配对',
+    '先在配置里填 Hub 基址与服务 id，并打开 FFA 配对；每次联网都要单独同意。',
+  );
+  const pairBody = ui.h('div');
+  pairSection.append(pairBody);
+
+  const pendingSection = ui.section('待授权', '在 Hub 里核对短码后授权；轮询按 Hub 要求的间隔进行。');
+  const pendingBody = ui.h('div');
+  pendingSection.append(pendingBody);
+
+  const confirmSection = ui.section('确认保存', '只有轮询到 approved 后才能确认；到期需重新配对。');
+  const confirmBody = ui.h('div');
+  confirmSection.append(confirmBody);
+
+  const releaseSection = ui.section('解除配对', '写入墓碑值覆盖旧凭据（不能删除宿主密钥里的键）。');
+  const releaseBody = ui.h('div');
+  releaseSection.append(releaseBody);
+
+  sheet.body.append(
+    actions,
+    consentRow,
+    statusSection,
+    pairSection,
+    pendingSection,
+    confirmSection,
+    releaseSection,
+  );
+
+  let pending = null;
+  let approved = null;
+
+  function requireConsent() {
+    if (!consent.checked) throw new Error('请先勾选同意本次操作。');
+  }
+
+  function renderStatus(state) {
+    statusBody.replaceChildren();
+    if (!state.paired) {
+      statusBody.append(ui.h('div', null, '未配对。'), ui.h('div', null, '没有保存的凭据。'));
+      return;
+    }
+    const mismatch =
+      state.audienceMatches === false
+        ? '（与当前配置的服务 id 不一致：改回配置或重新配对）'
+        : '';
+    statusBody.append(
+      ui.h('div', null, `已配对：${state.subject}`),
+      ui.h('div', null, `服务 id：${state.audience ?? '未知'}${mismatch}`),
+      ui.h('div', null, `到期：${ffaWhen(state.expiresAt)}${state.expired ? '（已过期）' : ''}`),
+    );
+  }
+
+  function renderPending() {
+    pendingBody.replaceChildren();
+    if (pending === null) {
+      pendingBody.append(ui.placeholder('没有进行中的配对。'));
+      return;
+    }
+    const pollButton = ui.button('查询授权', {
+      size: 'sm',
+      onClick: () => act(pollButton, poll),
+    });
+    pendingBody.append(
+      ui.h('div', null, `短码：${pending.code}`),
+      ui.h('div', null, `授权地址：${pending.url}`),
+      ui.h('div', null, `有效期至：${ffaWhen(pending.expiresAt)}`),
+      ui.h('div', null, pending.notice),
+      pollButton,
+    );
+  }
+
+  function renderApproved() {
+    confirmBody.replaceChildren();
+    if (approved === null) {
+      confirmBody.append(ui.placeholder('还没有可保存的授权。'));
+      return;
+    }
+    const saveButton = ui.button('确认保存到宿主密钥', {
+      size: 'sm',
+      onClick: () => act(saveButton, save),
+    });
+    confirmBody.append(
+      ui.h('div', null, `主体：${approved.subject}`),
+      ui.h('div', null, `到期：${ffaWhen(approved.expiresAt)}`),
+      ui.h('div', null, approved.notice),
+      saveButton,
+    );
+  }
+
+  async function load() {
+    renderStatus(await call('status'));
+  }
+
+  async function begin() {
+    try {
+      requireConsent();
+      pending = await call('begin', [true]);
+      approved = null;
+      renderPending();
+      renderApproved();
+      showOk('已发起配对：请在 Hub 核对短码。');
+    } catch (error) {
+      // 壳侧的 begin 一开始就作废旧配对：浏览器端也不留旧短码。
+      pending = null;
+      approved = null;
+      renderPending();
+      renderApproved();
+      throw error;
+    } finally {
+      consent.setChecked(false);
+    }
+  }
+
+  async function poll() {
+    try {
+      requireConsent();
+      approved = await call('poll', [true]);
+      pending = null;
+      renderPending();
+      renderApproved();
+      showOk('Hub 已授权：确认后才会保存凭据。');
+    } catch (error) {
+      if (ffaTerminal(error)) {
+        pending = null;
+        approved = null;
+        renderPending();
+        renderApproved();
+      }
+      throw error;
+    } finally {
+      consent.setChecked(false);
+    }
+  }
+
+  async function save() {
+    try {
+      requireConsent();
+      const saved = await call('confirm', [true]);
+      approved = null;
+      renderApproved();
+      showOk(`已保存：${saved.subject}`);
+      await load();
+    } catch (error) {
+      if (ffaTerminal(error)) {
+        approved = null;
+        renderApproved();
+      }
+      throw error;
+    } finally {
+      consent.setChecked(false);
+    }
+  }
+
+  const beginButton = ui.button('开始配对', {
+    size: 'sm',
+    onClick: () => act(beginButton, begin),
+  });
+  pairBody.append(beginButton);
+  const releaseButton = ui.button('解除配对（写墓碑）', {
+    size: 'sm',
+    variant: 'danger',
+    onClick: () =>
+      act(releaseButton, async () => {
+        try {
+          const result = await call('release');
+          showOk(result.notice);
+        } finally {
+          // 壳侧 release 已作废内存态；浏览器端同步清掉短码与待保存授权。
+          pending = null;
+          approved = null;
+          renderPending();
+          renderApproved();
+          await load().catch(() => {});
+        }
+      }),
+  });
+  releaseBody.append(releaseButton);
+  renderPending();
+  renderApproved();
+  act(refresh, load);
+}
+
 
 /**
  * UI 沙箱规则（与共享 schema 的 sandbox.ts 同一语义，测试逐项对照，防漂移）：
@@ -2424,6 +2666,7 @@ export default {
     [EMOTION]: { mount: mountEmotion },
     [CORPUS]: { mount: mountCorpus },
     [HUMANIZER]: { mount: mountHumanizer },
+    [FFA_PAIRING]: { mount: mountFfaPairing },
   },
   sandbox,
 };

@@ -51,16 +51,19 @@ tools:
     output: {text: string}
   - id: corpus_import_ffa
     implementation: builtin.corpus_import_ffa
-    permissions: [local.file, state.write.corpus]
+    permissions: [local.file, network.fetch, state.write.corpus]
     input:
       type: object
       properties:
         path:
           type: string
-          description: 本地 FFA 内容包文件的绝对路径（与 json 二选一）
+          description: 本地 FFA 内容包文件的绝对路径（与 json、service 三选一）
         json:
           type: string
-          description: 直接粘贴的 FFA 内容包 JSON（与 path 二选一）
+          description: 直接粘贴的 FFA 内容包 JSON（与 path、service 三选一）
+        service:
+          type: string
+          description: 内容服务上的相对路径（以 / 开头）；用已保存的 FFA 安装凭据请求配置的服务基址（三选一）
         title: {type: string}
       additionalProperties: false
     output: {text: string}

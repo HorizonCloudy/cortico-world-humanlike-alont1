@@ -166,6 +166,9 @@ import {
 import { readDeploymentRisks } from './risks.ts';
 import { PROACTIVE_PANEL, invokeProactive } from './proactive/panel.ts';
 import { ProactiveScheduler } from './proactive/scheduler.ts';
+import { FFA_PAIRING_PANEL } from './ffa-pairing/types.ts';
+import { FfaPairing } from './ffa-pairing/pairing.ts';
+import { invokeFfaPairing } from './ffa-pairing/panel.ts';
 import type {
   ProactiveAuthorizationCheck,
   ProactiveDeclaration,
@@ -270,10 +273,15 @@ export interface HumanlikeRemakeOptions {
    */
   readonly fetch?: FetchPort;
   /**
-   * 宿主密钥读取（WorldContext.secret）：完整性签名用它。
+   * 宿主密钥读取（WorldContext.secret）：完整性签名用它，FFA 配对凭据也读它。
    * 缺省或返回空串时退回 0600 本地密钥文件，并明确告警。
    */
   readonly secret?: (name: string) => string;
+  /**
+   * 宿主密钥写入（WorldContext.storeSecret）：FFA 配对只在用户显式确认后调用。
+   * 缺省时配对面板明确拒绝保存，不假装成功。
+   */
+  readonly storeSecret?: (name: string, value: string) => void;
 }
 
 /* ── 小工具 ───────────────────────────────────────────────────────── */
@@ -355,6 +363,8 @@ export class HumanlikeRemakeWorld implements World {
   private readonly clock: Clock;
   /** 网络端口：生产全局 fetch，测试注入假实现；实现只经它联网。 */
   private readonly fetchPort: FetchPort;
+  /** FFA 安装配对：Hub 基址与出网都来自配置/端口；令牌只在内存与宿主密钥里。 */
+  private readonly pairing: FfaPairing;
   /** 一次 start–stop 的启用期：B 级范围与 B/C 的单调过期锚点都绑它。 */
   private readonly enablement = new EnablementState();
   /** 记录完整性：台账、队列、回执、计数与基线共用一套密钥。 */
@@ -438,6 +448,13 @@ export class HumanlikeRemakeWorld implements World {
     this.opts = opts;
     this.clock = opts.clock ?? SYSTEM_CLOCK;
     this.fetchPort = opts.fetch ?? GLOBAL_FETCH;
+    this.pairing = new FfaPairing({
+      // 活配置：面板与配置热改后下一次操作立即生效。
+      config: () => this.opts.cfg.ffaPairing,
+      fetch: this.fetchPort,
+      ...(opts.secret === undefined ? {} : { secret: opts.secret }),
+      ...(opts.storeSecret === undefined ? {} : { storeSecret: opts.storeSecret }),
+    });
     this.activePackId = opts.cfg.activePack.trim();
     const dir = join(opts.dataDir, DATA_NAMESPACE);
     // 密钥优先来自宿主 secret；拿不到时退回 0600 本地密钥文件并告警。
@@ -1517,6 +1534,8 @@ export class HumanlikeRemakeWorld implements World {
       now: this.clock.wallNow(),
       timezone: this.opts.timezone,
       fetch: this.fetchPort,
+      // 内容服务：实现只能经 FFA 配对客户端请求配置的服务基址，拿不到令牌本身。
+      serviceFetch: (path, request) => this.pairing.fetchService(path, request, ctx.signal),
       // 附件句柄解析：实现只能读已有附件，不能保存新附件。
       blob: (handle) => host.blob(handle),
       ...(personProfile === undefined ? {} : { personProfile }),
@@ -1663,6 +1682,12 @@ export class HumanlikeRemakeWorld implements World {
           description:
             '查看按谈话与模型家族统计的口风档案；切换场景预设，设置保留期、最少样本、一行条数与提示预算；按谈话/家族删除或按保留期清理。',
         },
+        {
+          id: FFA_PAIRING_PANEL,
+          title: 'FFA 配对',
+          description:
+            '连接配置的 FFA Hub 完成安装配对；每次联网都需显式同意，凭据只在确认后写入宿主密钥。只显示主体与到期时间，不显示令牌。',
+        },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
       config: [HUMANLIKE_REMAKE_CONFIG_GROUP],
@@ -1710,6 +1735,16 @@ export class HumanlikeRemakeWorld implements World {
     if (panel === EMOTION_PANEL) return this.invokeEmotionPanel(method, args);
     if (panel === CORPUS_PANEL) return this.invokeCorpusPanel(method, args);
     if (panel === HUMANIZER_PANEL) return this.invokeHumanizerPanelRpc(method, args);
+    // FFA 配对：联网每次显式同意；凭据只在确认后写宿主密钥，回执不含令牌。
+    // confirm / release 写宿主密钥，因此和其它面板写操作过同一道写权闸。
+    if (panel === FFA_PAIRING_PANEL) {
+      return invokeFfaPairing(this.pairing, method, args, {
+        assertWritable: () => {
+          const blocked = this.writerBlocked('panel');
+          if (blocked !== undefined) throw new Error(`FFA 配对操作被拒：${blocked}`);
+        },
+      });
+    }
     // 旧配置与旧档的一次性导入（#15）：预览只读；导入与回滚是写操作，
     // 由导入服务在每个写点前复读写权，失去写权时停止并保留现场。
     if (panel === AUTHORIZATION_PANEL && Object.hasOwn(LEGACY_IMPORT_METHODS, method)) {
@@ -2721,6 +2756,8 @@ export class HumanlikeRemakeWorld implements World {
     this.checkStartupBaseline(host);
     // 新的启用期允许调度器发送；stop 时立刻收回。
     this.proactive.attach();
+    // FFA 配对的生命周期跟随启用期：stop 时中止在途请求并作废内存态。
+    this.pairing.start();
     // 新的启用期重新计持有者变化，不在第一轮 refresh 里误报「写权回到本世界」。
     this.lastHolder = undefined;
     // 首次挂载或游标回退只记基线：不追挂载前的历史，也不因回退长期不投递。
@@ -2734,6 +2771,8 @@ export class HumanlikeRemakeWorld implements World {
 
   async stop(): Promise<void> {
     this.ticker.stop();
+    // 配对的中止与内存清理不依赖宿主：先做，避免在途请求带着凭据继续。
+    this.pairing.stop();
     // 先收回发送权，再断开宿主：在途 pump 的下一次检查不会再推送。
     this.proactive.detach();
     this.detachHost();

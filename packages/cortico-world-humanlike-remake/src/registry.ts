@@ -77,14 +77,46 @@ export interface IncomingImageBlob {
 }
 
 /**
+ * 网络端口的一次请求参数：只暴露实现真正需要的字段。
+ * redirect 由调用方决定：'error' 不跟随；'manual' 手动逐跳复核（重定向地址也要过守卫）。
+ * method/headers/body 只在需要 POST JSON 的实现（如 FFA 配对）里用；缺省是 GET。
+ */
+export interface FetchInit {
+  readonly signal?: AbortSignal;
+  readonly redirect?: 'error' | 'manual';
+  readonly method?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: string;
+}
+
+/**
  * 网络端口：实现不直接摸全局 fetch，由壳注入。
  * 生产是全局 fetch，测试是假实现；调用方自己负责地址守卫、超时、字节上限与「不重试」。
- * redirect 由调用方决定：'error' 不跟随；'manual' 手动逐跳复核（重定向地址也要过守卫）。
  */
-export type FetchPort = (
-  url: string,
-  init: { readonly signal?: AbortSignal; readonly redirect?: 'error' | 'manual' },
-) => Promise<FetchResponseLike>;
+export type FetchPort = (url: string, init: FetchInit) => Promise<FetchResponseLike>;
+
+/** 内容服务的请求形状：只给相对路径与可选的请求体，凭据由端口自己加。 */
+export interface ServiceFetchRequest {
+  readonly method?: string;
+  readonly body?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+/** 内容服务的响应：状态、是否 2xx 与正文；不回请求、不回凭据。 */
+export interface ServiceFetchReply {
+  readonly status: number;
+  readonly ok: boolean;
+  readonly text: string;
+}
+
+/**
+ * 内容服务端口：World 用 FFA 安装凭据请求配置的服务基址。
+ * 入口不提供时为 undefined；实现必须如实说不可用，绝不退回匿名请求。
+ */
+export type ServiceFetchPort = (
+  path: string,
+  request?: ServiceFetchRequest,
+) => Promise<ServiceFetchReply>;
 
 /**
  * 同包内的人物档案简报：affinity 正本的只读投影（称呼、雷点、标签）。
@@ -155,6 +187,11 @@ export interface ImplementationContext {
    * 生产由壳注入全局 fetch，测试注入假实现。
    */
   readonly fetch?: FetchPort;
+  /**
+   * 内容服务端口（FFA 安装凭据 + 配置的服务基址）；入口不提供时为 undefined。
+   * 只用于读取自己在 FFA 登记的服务内容，不暴露令牌。
+   */
+  readonly serviceFetch?: ServiceFetchPort;
   /**
    * 附件句柄解析端口（log:/mem:）；入口不提供时为 undefined。
    * 只用于对已有附件做哈希/读字节，不提供保存新附件的入口。

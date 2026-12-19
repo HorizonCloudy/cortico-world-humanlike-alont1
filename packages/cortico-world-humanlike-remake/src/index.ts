@@ -4,6 +4,7 @@
  */
 import type { WorldDefinition } from 'cortico/world.ts';
 import { HUMANLIKE_REMAKE_DEFAULTS, type HumanlikeRemakeSection } from './config.ts';
+import { FFA_PAIRING_DEFAULTS } from './ffa-pairing/types.ts';
 import { WORLD_ID } from './identity.ts';
 import { PROACTIVE_DEFAULTS } from './proactive/config.ts';
 import { PROACTIVE_TYPE } from './proactive/types.ts';
@@ -15,8 +16,12 @@ import { HumanlikeRemakeWorld, TOOL_EXEC, TOOL_LIST } from './world.ts';
 export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
   id: WORLD_ID,
   label: TEXT.label,
-  // 嵌套的 proactive 默认段也要新对象：浅拷贝会让多个实例共享同一个对象。
-  defaults: () => ({ ...HUMANLIKE_REMAKE_DEFAULTS, proactive: { ...PROACTIVE_DEFAULTS } }),
+  // 嵌套的默认段也要新对象：浅拷贝会让多个实例共享同一个对象。
+  defaults: () => ({
+    ...HUMANLIKE_REMAKE_DEFAULTS,
+    proactive: { ...PROACTIVE_DEFAULTS },
+    ffaPairing: { ...FFA_PAIRING_DEFAULTS },
+  }),
   preflight: (ctx) => {
     // 第 1 点复读：preflight 与 start 各读一次，不共用一次判断。
     const gate = writerGateOf(readLegacyEnableGate(ctx.botDir));
@@ -31,6 +36,8 @@ export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
       timezone: ctx.timezone,
       // 完整性签名密钥优先来自部署 .env；拿不到时壳退回 0600 本地密钥文件并告警。
       secret: (name) => ctx.secret(name),
+      // FFA 凭据只在用户在面板显式确认后写入；storeSecret 的明文 .env 行为由宿主负责。
+      storeSecret: (name, value) => ctx.storeSecret(name, value),
     }),
   // 实例的 tools() 是这里的子集。
   describe: {

@@ -323,6 +323,43 @@ test('FFA 导入：JSON 信封与本地路径两种入口；SHA-256 不符拒绝
   assert.equal(stored(h).sources.length, 2, '参数错误不落盘');
 });
 
+test('FFA 服务导入：用已保存的安装凭据请求服务基址，Bearer 不进回执', async (t) => {
+  const token = 'tok_abcdefgh';
+  const credential = JSON.stringify({
+    issuer: 'https://ffahub.net',
+    audience: 'humanlike-remake',
+    subject: 'ffa_bot_1',
+    accessToken: token,
+    expiresAt: Date.now() + 60_000,
+    installationId: 'install-1',
+  });
+  const fake = makeCorpusFetch(async () =>
+    okResponse(JSON.stringify({ item: 'remote', content: '来自服务的内容。' })),
+  );
+  const h = await corpusHarness(t, {
+    respond: fake.port,
+    secret: () => credential,
+    ffaPairing: {
+      enabled: true,
+      hubBaseUrl: 'https://hub.test',
+      serviceId: 'humanlike-remake',
+      label: '',
+      // 公网 IP 字面量：不查 DNS，测试不出网。
+      serviceBaseUrl: 'https://93.184.216.34/api',
+    },
+  });
+  await corpusAskPrivate(h, '在吗');
+  const { after } = await corpusAuthorizeAndExec(h, 'corpus_import_ffa', {
+    service: '/v1/content/1',
+  });
+  assert.match(after, /导入了来源 s1/);
+  assert.equal(stored(h).sources[0]!.origin, 'FFA remote');
+  assert.equal(fake.calls.length, 1);
+  assert.equal(fake.calls[0]!.url, 'https://93.184.216.34/api/v1/content/1');
+  assert.equal(fake.calls[0]!.headers?.authorization, `Bearer ${token}`);
+  assert.ok(!after.includes(token), '回执不能出现令牌');
+});
+
 test('FFA 信封的 title/origin 有长度上限：不放大进每个段落标题', async (t) => {
   const long = 'x'.repeat(500);
   const parsed = parseFfaBundle(JSON.stringify({ item: long, version: long, title: long, content: '正文。' }));
@@ -348,7 +385,7 @@ test('网址守卫：localhost、内网字面量、非 http(s) 都拒绝，0 请
   const first = await corpusAuthorizeAndExec(h, 'corpus_import_url', {
     url: 'http://localhost:8080/corpus.txt',
   });
-  assert.match(first.after, /拒绝导入内网/);
+  assert.match(first.after, /拒绝内网/);
   assert.equal(fake.calls.length, 0);
   for (const url of [
     'http://10.0.0.1/corpus.txt',
@@ -412,7 +449,7 @@ test('重定向逐跳复核：302 指向内网时第二跳不发', async (t) => 
   const { after } = await corpusAuthorizeAndExec(h, 'corpus_import_url', {
     url: 'https://93.184.216.34/start.txt',
   });
-  assert.match(after, /拒绝导入内网/);
+  assert.match(after, /拒绝内网/);
   assert.equal(fake.calls.length, 1, '第一跳发了；第二跳在守卫处被拦，不再请求');
 });
 

@@ -9,6 +9,7 @@ import {
   PROACTIVE_LIMITS,
   type ProactiveConfig,
 } from './proactive/config.ts';
+import { FFA_PAIRING_DEFAULTS, type FfaPairingConfig } from './ffa-pairing/types.ts';
 
 export interface HumanlikeRemakeSection {
   enabled: boolean;
@@ -18,6 +19,8 @@ export interface HumanlikeRemakeSection {
   packsRoot: string;
   /** 主动联系的硬限制；缺省由 defaults() 补齐，运行期每次判定都重读。 */
   proactive?: ProactiveConfig;
+  /** FFA 安装配对与内容分发；缺省全关，运行期每次操作都重读。 */
+  ffaPairing?: FfaPairingConfig;
 }
 
 export const HUMANLIKE_REMAKE_DEFAULTS: HumanlikeRemakeSection = {
@@ -26,6 +29,7 @@ export const HUMANLIKE_REMAKE_DEFAULTS: HumanlikeRemakeSection = {
   activePack: 'humanlike-default',
   packsRoot: '',
   proactive: { ...PROACTIVE_DEFAULTS },
+  ffaPairing: { ...FFA_PAIRING_DEFAULTS },
 };
 
 export const HUMANLIKE_REMAKE_CONFIG_GROUP: ConfigGroup = {
@@ -92,6 +96,39 @@ export const HUMANLIKE_REMAKE_CONFIG_GROUP: ConfigGroup = {
         minimum: PROACTIVE_LIMITS.backoffMinutes.min,
         maximum: PROACTIVE_LIMITS.backoffMinutes.max,
         'x-suffix': '分钟',
+        'x-hot': true,
+      },
+      [configKey('ffaPairing.enabled')]: {
+        type: 'boolean',
+        title: 'FFA 配对',
+        description:
+          '总开关，默认关。打开后仍需在面板里对每次联网显式同意；凭据只在面板确认后写入宿主密钥。',
+        'x-hot': true,
+      },
+      [configKey('ffaPairing.hubBaseUrl')]: {
+        type: 'string',
+        title: 'FFA Hub 基址',
+        description:
+          '必须是 https 地址，由部署填写；代码里不写死任何临时入口。issuer 始终按 https://ffahub.net 核验。',
+        'x-hot': true,
+      },
+      [configKey('ffaPairing.serviceId')]: {
+        type: 'string',
+        title: '服务 id',
+        description: '在 FFA Hub 登记的服务 id；配对凭据的 audience 必须与它相等。',
+        'x-hot': true,
+      },
+      [configKey('ffaPairing.label')]: {
+        type: 'string',
+        title: '安装名称',
+        description: '只显示在 Hub 授权页，用来区分这次安装；留空用默认名。',
+        'x-hot': true,
+      },
+      [configKey('ffaPairing.serviceBaseUrl')]: {
+        type: 'string',
+        title: '内容服务基址',
+        description:
+          '你自己的内容服务 https 基址。留空表示本版未支持内容分发；填了也只允许请求这个基址下的相对路径。',
         'x-hot': true,
       },
     },

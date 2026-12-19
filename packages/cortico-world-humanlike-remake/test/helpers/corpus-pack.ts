@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import type { ToolOutcome } from 'cortico/core/types.ts';
 import type { Clock } from '../../src/clock.ts';
+import type { HumanlikeRemakeSection } from '../../src/index.ts';
 import type { FetchPort, FetchResponseLike } from '../../src/registry.ts';
 import { makeFakeHost } from './fake-host.ts';
 import type { FakeHost } from './fake-host.ts';
@@ -47,6 +48,9 @@ export const CORPUS_READ_TOOLS = [
 export interface FakeFetchCall {
   readonly url: string;
   readonly redirect?: 'error' | 'manual';
+  readonly method?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: string;
 }
 
 /** 假网络：记录每次请求；respond 决定响应，不出网。 */
@@ -55,7 +59,13 @@ export function makeCorpusFetch(
 ): { readonly port: FetchPort; readonly calls: FakeFetchCall[] } {
   const calls: FakeFetchCall[] = [];
   const port: FetchPort = async (url, init) => {
-    calls.push({ url, ...(init.redirect === undefined ? {} : { redirect: init.redirect }) });
+    calls.push({
+      url,
+      ...(init.redirect === undefined ? {} : { redirect: init.redirect }),
+      ...(init.method === undefined ? {} : { method: init.method }),
+      ...(init.headers === undefined ? {} : { headers: init.headers }),
+      ...(init.body === undefined ? {} : { body: init.body }),
+    });
     return respond(url, init);
   };
   return { port, calls };
@@ -83,6 +93,10 @@ export interface CorpusHarnessOptions extends FamilySettingsOptions {
   readonly events?: Parameters<typeof makeFakeHost>[0];
   /** 网址导入用例的响应；不传时网络端口一调就抛。 */
   readonly respond?: (url: string, init: { signal?: AbortSignal }) => Promise<FetchResponseLike>;
+  /** FFA 服务导入用例的配对配置与宿主密钥端口。 */
+  readonly ffaPairing?: HumanlikeRemakeSection['ffaPairing'];
+  readonly secret?: (name: string) => string;
+  readonly storeSecret?: (name: string, value: string) => void;
 }
 
 export async function corpusHarness(
@@ -120,6 +134,9 @@ export async function corpusHarness(
     panel: options.panel,
     fetch: fetch.port,
     host,
+    ...(options.ffaPairing === undefined ? {} : { ffaPairing: options.ffaPairing }),
+    ...(options.secret === undefined ? {} : { secret: options.secret }),
+    ...(options.storeSecret === undefined ? {} : { storeSecret: options.storeSecret }),
     clock: options.clock,
     start: options.start,
     events: options.events,

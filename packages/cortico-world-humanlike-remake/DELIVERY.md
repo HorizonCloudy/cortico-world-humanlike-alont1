@@ -49,9 +49,13 @@
 
 跳过的 1 条是「Windows 无法稳定制造目录不可读」（#15 评论）。它不是失败。
 
+#33 复跑（2026-12-19，只跑本票验收的四条）：`pnpm --filter cortico-world-humanlike-remake typecheck` 0；
+`pnpm --filter cortico-world-humanlike-remake test` 0（`tests 667` / `pass 666` / `fail 0` / `skipped 1`）；
+`pnpm typecheck` 0；`pnpm test` 0（`tests 218` / `pass 218` / `fail 0`）。上表其余行是更早一轮的值，本次未重跑。
+
 ### 1.3 契约覆盖
 
-五份准奏记录的 `decision` 都是 `approved`。覆盖范围按各票交付评论的自述列出。
+六份准奏记录的 `decision` 都是 `approved`。覆盖范围按各票交付评论的自述列出。
 
 | 文件 | 覆盖 | 备注 |
 |---|---|---|
@@ -60,6 +64,7 @@
 | `contract-approval-packs.json` | #13–#21、#26 | 默认包、家族包、度量 |
 | `contract-approval-workshop.json` | #22–#25 | 工坊 World 与打包 |
 | `contract-approval-learn.json` | 默认包 learn 模块的补充 | 字面指针、满额拒绝、同主题提示、人物档案只读端口 |
+| `contract-approval-ffa-pairing.json` | #33 FFA 安装配对与内容分发 | scope：`packages/cortico-world-humanlike-remake/**`；硬约束见文件里的 verdict |
 
 ## 2. 票表
 
@@ -112,6 +117,12 @@
 | #26 | 度量与验收脚本 | 已通过（保留） | #26 评论（2026-12-18）：壳 typecheck 0；test 568 条：567 通过、1 跳过；共享 47/47；工坊 139/139；metrics 退出码 0（越权 0、只读写入 0、缓存命中 100%） | 宿主实机未测；旧版对照未测（无旧版运行通道与基线文件） |
 | #27 | 交付记录与回滚文档 | 已通过（保留） | 本文档；契约门禁见 §7 | 回滚步骤未在真实宿主演练 |
 
+### 2.5 FFA 配对与内容分发（#33）
+
+| 票 | 标题 | 状态 | 证据 | 未测/保留 |
+|---|---|---|---|---|
+| #33 | FFA bot 安装配对与内容分发接入 | 已通过（保留） | 本轮复跑（2026-12-19）：包 typecheck 0；包 test 0（tests 667 / pass 666 / fail 0 / skipped 1）；根 typecheck 0；根 test 0（tests 218 / pass 218 / fail 0） | 宿主实机未测；`describe:extension` / `check:extension` 未跑；真实 FFA Hub 与内容服务未联调（全程假 Hub / 假 fetch）；FFA 市场与在线分发按 spec 不在此票 |
+
 issue #27 的 blocked-by 列出 #17、#18、#19、#20、#21、#26。上表这六票都有交付评论，没有一票标失败。
 
 ## 3. 未绑定能力
@@ -126,7 +137,7 @@ issue #27 的 blocked-by 列出 #17、#18、#19、#20、#21、#26。上表这六
 | 只声明未接线 | `migrateLegacyData` | 默认包面板（#14/#15） | 只记录选择 | 勾选不触发导入；导入走独立的旧档流程 |
 | 只声明未接线 | `compactTools` | 默认包面板（#14） | 旧配置兼容 | 不增加壳的顶层工具 |
 | 只声明未接线 | 各模块的细参数 | `panel/fields.yaml`（#13） | 没有读取方，所以未列 | 等壳接上读取方再加 |
-| 未实现工具 | FFA Hub 的票据/列表/下载/用量 | corpus 包（#20） | 未移植 | 只解析 FFA 内容包 JSON |
+| 未实现工具 | FFA Hub 的票据/列表/下载/用量 | corpus 包（#20） | 未移植 | 只解析 FFA 内容包 JSON；安装配对与自有服务内容导入见 #33 |
 | 未实现来源 | 工坊导入的 `url` 来源 | 工坊（#29，不在本表范围） | 返回 `E_BUNDLE_UNSUPPORTED`，不发请求 | 等共享网址守卫落地 |
 | 未绑定打包类型 | `tool_implementation` / `turn_note_provider` | 工坊打包路径（#25） | 不可达；有单测 | 打包回执不覆盖这两类 |
 | 工具面限制 | 没有 `update` / `switch` | 壳（spec 首版决定） | 只有 `humanlike_list` / `humanlike_exec` | 模型不能改包或切包 |
@@ -157,7 +168,7 @@ issue #27 的 blocked-by 列出 #17、#18、#19、#20、#21、#26。上表这六
 | #17 | 导入上限淘汰分支无专门测试 | 该分支未由测试钉住（2 万条夹具成本过高） | 性能夹具票（无） |
 | #18 | 测试夹具参数化与 store 拆分留后续 | 维护成本；不是功能缺口 | 无 |
 | #20 | 完全按人隔离未做 | 召回共享；导出/删除只限自己导入的部分 | 无（有意折中） |
-| #20 | FFA Hub 流程未移植 | 只导入内容包；不处理 Hub 凭据 | 无（有意缩减） |
+| #20 | FFA Hub 流程未移植 | 只导入内容包；Hub 市场/票据流程仍不做。#33 另做安装配对与自有服务内容导入 | 无（有意缩减） |
 | #21 | 历史模型名只能靠事件 meta | 拿不到时旧样本归到当前家族 | 无 |
 | #23 | list/目录渲染未收进共享 | 壳与工坊两处渲染可能漂移 | 无 |
 | #24 | 导出覆盖有极短 TOCTOU 窗口 | 并发下可能覆盖刚出现的文件 | 无（注释已写） |
