@@ -37,7 +37,6 @@ import type { EventEnvelope, EventTag } from 'cortico/core/types.ts';
 import type { WorldHost } from 'cortico/core/types.ts';
 import { TRIGGER_VOCABULARY, planTurn, triggerTokensOf } from 'humanlike-playbook-schema';
 import type { ModuleManifest, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
-import { channelTexts } from './channels.ts';
 import { WORLD_ID } from './identity.ts';
 import type { IncomingImageBlob } from './registry.ts';
 
@@ -560,18 +559,6 @@ export function planEvaluated(
     usable.push(module);
   }
   return { plan: planTurn(usable, facts), unevaluable };
-}
-
-/**
- * 只取已挂载且声明 turn_event 的模块正文。
- * 停用、未授权、冲突与去重已由 planTurn 按同一份事实处理；这里不再另判一套。
- */
-export function turnNoteText(
-  modules: readonly ModuleManifest[],
-  files: ReadonlyMap<string, string>,
-  plan: TurnPlan,
-): string | undefined {
-  return channelTexts(modules, files, plan, 'turn_event');
 }
 
 /** 宿主事件库的末尾游标；读不到或形状不对时返回 undefined，交给下次重试。 */

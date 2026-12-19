@@ -10,7 +10,7 @@
  */
 import type { PanelPort } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
-import { enumArg, intArg, noArgs, textArg } from '../panel-args.ts';
+import { intArg, noArgs, textArg } from '../panel-args.ts';
 import { band, snapshotAxes } from '../axes.ts';
 import {
   EMOTION_MAX_BUDGET,

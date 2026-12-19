@@ -29,6 +29,7 @@ import type {
   RegisteredImplementation,
 } from '../registry.ts';
 import { messageOf } from '../util.ts';
+import { guardedText } from '../net/guarded.ts';
 import {
   ImplementationArgError,
   argText,
@@ -459,16 +460,6 @@ export const LEARN_FORGET: RegisteredImplementation = {
   },
 };
 
-/** 只允许 https + 允许清单里的主机；解析不了的目标一律不发。 */
-function allowedTarget(url: string): boolean {
-  try {
-    const target = new URL(url);
-    return target.protocol === 'https:' && ALLOWED_HOSTS.has(target.hostname);
-  } catch {
-    return false;
-  }
-}
-
 /** 查询地址：主机与路径都在本文件里固定，查询词只进 srsearch 参数。 */
 function searchUrl(query: string): string {
   const url = new URL(SEARCH_ENDPOINT);
@@ -520,47 +511,49 @@ function materialsOf(raw: string): string[] | undefined {
   }).slice(0, MATERIAL_LIMIT);
 }
 
-/** 一次联网：超时、不重试、不跟随重定向、响应有上限；只经注入的端口。 */
+/**
+ * 一次联网：与语料导入、FFA 配对共用 net/guarded.ts 的地址守卫
+ * （https + 精确主机允许清单 + 解析结果公网判定 + 请求前后各核一次地址）、
+ * 超时与响应字节上限；不重试、不跟随重定向；只经注入的端口。
+ */
 async function searchOnce(
   port: FetchPort,
   url: string,
   ctx: ImplementationContext,
 ): Promise<{ readonly ok: true; readonly materials: string[] } | { readonly ok: false; readonly text: string }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  const onAbort = (): void => controller.abort();
-  ctx.signal?.addEventListener('abort', onAbort, { once: true });
   try {
-    const response = await port(url, { signal: controller.signal, redirect: 'error' });
-    if (!response.ok) {
+    const reply = await guardedText({
+      fetch: port,
+      url,
+      allowHosts: [...ALLOWED_HOSTS],
+      timeoutMs: FETCH_TIMEOUT_MS,
+      maxBytes: FETCH_MAX_BYTES,
+      redirect: 'error',
+      ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+      failures: {
+        address: (message) => new Error(message),
+        tooLarge: (message) => new Error(message),
+        aborted: () => new Error('调用已中止'),
+        timeout: (milliseconds) => new Error(`超时（${milliseconds} 毫秒）`),
+      },
+    });
+    if (!reply.ok) {
       return {
         ok: false,
-        text: `联网查询失败：HTTP ${response.status}。只试了一次，没有重试；可以先查本地笔记，稍后再试。`,
+        text: `联网查询失败：HTTP ${reply.status}。只试了一次，没有重试；可以先查本地笔记，稍后再试。`,
       };
     }
-    const raw = await response.text();
-    // 字节上限：先量再解析，超限就丢弃，不把整个页面读进上下文。
-    const bytes = new TextEncoder().encode(raw).length;
-    if (bytes > FETCH_MAX_BYTES) {
-      return {
-        ok: false,
-        text: `联网查询失败：响应 ${bytes} 字节，超过上限 ${FETCH_MAX_BYTES}，已丢弃。只试了一次，没有重试。`,
-      };
-    }
-    const materials = materialsOf(raw);
+    const materials = materialsOf(reply.text);
     if (materials === undefined) {
       return { ok: false, text: '联网查询失败：响应不是预期的 JSON 形状，没有结果可用。只试了一次，没有重试。' };
     }
     return { ok: true, materials };
   } catch (error) {
-    const why = controller.signal.aborted ? '超时或调用已中止' : messageOf(error);
+    const why = ctx.signal?.aborted === true ? '调用已中止' : messageOf(error);
     return {
       ok: false,
       text: `联网查询失败（${why}）：只试了一次，没有重试；也没有把任何聊天内容补发出去。`,
     };
-  } finally {
-    clearTimeout(timer);
-    ctx.signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -592,9 +585,6 @@ export const LEARN_QUERY: RegisteredImplementation = {
       };
     }
     const url = searchUrl(query);
-    if (!allowedTarget(url)) {
-      return { text: '联网查询被拒：目标不在 https 允许清单里，未发出任何请求。', failed: true };
-    }
     const result = await searchOnce(port, url, ctx);
     if (!result.ok) return { text: result.text, failed: true };
     if (result.materials.length === 0) {

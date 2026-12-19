@@ -148,6 +148,8 @@ export interface ReceiptStoreOptions {
   readonly limit?: number;
   /** 记录完整性：给了就逐条签名并校验；生产由 World 传入。 */
   readonly integrity?: RecordIntegrity;
+  /** 成功落盘后的通知（基线把 receipts.json 的新哈希记进去）。 */
+  readonly onWrite?: () => void;
 }
 
 export class ReceiptStore {
@@ -156,6 +158,7 @@ export class ReceiptStore {
   private readonly now: () => Date;
   private readonly limit: number;
   private readonly integrity: RecordIntegrity | undefined;
+  private readonly onWrite: (() => void) | undefined;
   private entries = new Map<string, Receipt>();
   private loaded = false;
   private loadError: string | undefined;
@@ -169,6 +172,7 @@ export class ReceiptStore {
     this.now = options.now ?? (() => new Date());
     this.limit = options.limit ?? RECEIPT_LIMIT;
     this.integrity = options.integrity;
+    this.onWrite = options.onWrite;
   }
 
   /** 当前读取错误；没有就 undefined。读失败不缓存，文件修好后这里会变回 undefined。 */
@@ -269,6 +273,7 @@ export class ReceiptStore {
     );
     this.legacyUnsigned = false;
     this.sawSigned = integrity !== undefined;
+    this.onWrite?.();
   }
 
   /**
@@ -298,6 +303,7 @@ export class ReceiptStore {
     this.loaded = true;
     this.legacyUnsigned = false;
     this.sawSigned = true;
+    this.onWrite?.();
     return true;
   }
 

@@ -738,7 +738,7 @@ export function deletePerson(data: MemoryData, personId: string, now: number): n
   const doomed = data.records.filter((record) => record.personId === personId).map((record) => record.id);
   for (const id of doomed) deleteMemory(data, id, now);
   delete data.people[personId];
-  for (const [id, edge] of Object.entries(data.edges)) {
+  for (const [id] of Object.entries(data.edges)) {
     if (edgeTouches(id, personId)) delete data.edges[id];
   }
   data.review = data.review.filter(

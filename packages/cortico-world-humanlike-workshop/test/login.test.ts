@@ -689,6 +689,24 @@ test('FFA：discovery 里清单外的端点被拒绝', async () => {
   assert.equal(calls.length, 1);
 });
 
+test('FFA：discovery 端点必须钉在 issuer 主机，允许清单只作第二道', async () => {
+  // github.com 在允许清单里，但它不是 issuer 主机：origin 检查必须先拒绝。
+  const { fetch: fetchImpl, calls } = recorder(() =>
+    json({
+      ...BASE_DISCOVERY,
+      authorization_endpoint: 'https://github.com/authorize',
+    }),
+  );
+  const m = manager(fetchImpl);
+  const result = await m.beginFfa(true);
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.code, 'E_LOGIN_CONFIG');
+    assert.match(result.reason, /ffahub\.net/);
+  }
+  assert.equal(calls.length, 1);
+});
+
 test('author：登录名只作默认值，不覆盖手填；登出不消手填值', () => {
   assert.deepEqual(effectiveAuthor('', { loginAccount: 'octocat' }), {
     author: 'octocat',
@@ -712,6 +730,7 @@ test('World：create/start/webUi/state 零请求，account 面板存在', async 
     cfg: {
       enabled: true,
       draftsRoot: '',
+      allowedRoots: '',
       author: '',
       login: { ...HUMANLIKE_WORKSHOP_LOGIN_DEFAULTS },
     },

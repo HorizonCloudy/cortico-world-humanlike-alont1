@@ -102,10 +102,6 @@ export const ed25519Verifier: SignatureVerifier = (message, signature, publicKey
   }
 };
 
-/** 需要隔离级别弹窗的文件类型：代码或脚本。 */
-const isRunnable = (entry: FileManifestEntry): boolean =>
-  entry.kind === 'code' || entry.kind === 'script';
-
 /**
  * 审一份 bundle 文本。
  * anchors 是 TOFU 信任锚（包 id → 公钥）；新键默认拒绝，只有调用方在用户确认后

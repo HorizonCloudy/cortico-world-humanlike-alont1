@@ -27,6 +27,13 @@ export interface HumanlikeWorkshopSection {
   /** 草稿根目录；空 = <dataDir>/humanlike-workshop/drafts。相对路径按数据目录解析。 */
   draftsRoot: string;
   /**
+   * 工具参数里绝对路径的白名单目录（用户显式配置），多个目录用系统路径分隔符
+   * （Windows 是 `;`，其它是 `:`）分隔。
+   * out / draft / bundle 的绝对路径必须落在数据目录或这里列出的目录内；
+   * 留空 = 只接受数据目录内的绝对路径（相对路径不受影响）。
+   */
+  allowedRoots: string;
+  /**
    * 制作者身份（GitHub / FFA handle）；空 = 从本次运行登录的账户或本机 git / gh / FFA
    * 本地凭据推导。导出前仍为空就明确拒绝，不编造。
    */
@@ -39,6 +46,7 @@ export interface HumanlikeWorkshopSection {
 export const HUMANLIKE_WORKSHOP_DEFAULTS: HumanlikeWorkshopSection = Object.freeze({
   enabled: false,
   draftsRoot: '',
+  allowedRoots: '',
   author: '',
   login: HUMANLIKE_WORKSHOP_LOGIN_DEFAULTS,
 });
@@ -135,6 +143,13 @@ export const HUMANLIKE_WORKSHOP_CONFIG_GROUP: ConfigGroup = {
         title: '草稿目录',
         description:
           '留空时用数据目录下的 humanlike-workshop/drafts；相对路径按数据目录解析且不能越出数据目录；绝对路径原样使用。',
+        'x-hot': true,
+      },
+      'worlds.humanlike-workshop.allowedRoots': {
+        type: 'string',
+        title: '绝对路径白名单',
+        description:
+          '工具参数 out / draft / bundle 的绝对路径只允许落在数据目录或这里列出的目录内；多个目录用系统路径分隔符分隔。留空时只接受数据目录内的绝对路径。相对路径不受影响。',
         'x-hot': true,
       },
       'worlds.humanlike-workshop.author': {

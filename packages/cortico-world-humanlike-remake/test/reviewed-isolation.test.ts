@@ -4,13 +4,15 @@
  * （权限模型不可用时明确跳过，不伪装成通过）。
  */
 import assert from 'node:assert/strict';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { WORKER_ISOLATION_NOTICE, fileManifest } from 'humanlike-playbook-schema';
 import { resolveReviewedEntry, reviewedContext } from '../src/reviewed/entry.ts';
+import { RecordIntegrity, resolveIntegrityKey } from '../src/integrity.ts';
 import {
   IsolationStore,
+  REVIEWED_LIMITS,
   REVIEWED_SUBPROCESS_BOOTSTRAP,
   REVIEWED_WORKER_BOOTSTRAP,
   runReviewed,
@@ -54,6 +56,27 @@ test('IsolationStore：按包 id + 哈希保存；换版本重新询问', (t) =>
   assert.deepEqual(store.lookup('pack-a', 'h1'), { level: 'subprocess', needsPrompt: false, changed: false });
   assert.deepEqual(store.lookup('pack-a', 'h2'), { level: 'worker', needsPrompt: true, changed: true });
   assert.throws(() => store.choose('pack-a', 'h1', 'root' as never), /未知隔离级别/);
+});
+
+test('IsolationStore：签名不符时当作没选过（重新询问）', (t) => {
+  const dir = tempDir('isolation-signed-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const integrity = new RecordIntegrity(resolveIntegrityKey({ dataDir: dir }));
+  const store = new IsolationStore(dir, { integrity });
+  store.choose('pack-a', 'h1', 'block');
+  assert.deepEqual(store.lookup('pack-a', 'h1'), {
+    level: 'block',
+    needsPrompt: false,
+    changed: false,
+  });
+  const file = JSON.parse(readFileSync(store.path, 'utf8')) as Record<string, any>;
+  file['pack-a'].level = 'worker';
+  writeFileSync(store.path, JSON.stringify(file));
+  assert.deepEqual(store.lookup('pack-a', 'h1'), {
+    level: 'worker',
+    needsPrompt: true,
+    changed: false,
+  });
 });
 
 test('runReviewed：阻断级别不加载代码', async (t) => {
@@ -183,6 +206,71 @@ test('runReviewed：子进程权限模型可用时，环境变量已清洗', asy
   if (!result.ran) return;
   assert.deepEqual(result.output, { keys: ['panel'], panel: { 'a.b': 1 }, secret: null });
   assert.match(result.notice, /不拦截网络/);
+});
+
+test('runReviewed：worker 输出超过上限被终止并按失败回执', async (t) => {
+  const source = "export async function run() { return 'x'.repeat(2 * 1024 * 1024); }\n";
+  const f = fixture(t, source);
+  const entry = resolveReviewedEntry(f.packDir, 'run.mjs');
+  assert.equal(entry.ok, true);
+  if (!entry.ok) return;
+  const result = await runReviewed({
+    level: 'worker',
+    entry: entry.entry,
+    packDir: f.packDir,
+    files: fileManifest([{ path: 'run.mjs', text: source }]),
+    context: reviewedContext({}),
+    timeoutMs: 8000,
+  });
+  assert.equal(result.ran, false);
+  assert.match(result.reason, /输出超过上限/);
+  assert.ok(REVIEWED_LIMITS.maxOutputBytes > 0);
+});
+
+test('runReviewed：worker 堆超过 resourceLimits 被终止', async (t) => {
+  const source = [
+    'export async function run() {',
+    '  const held = [];',
+    '  while (true) held.push(new Array(1_000_000).fill(1));',
+    '}',
+  ].join('\n');
+  const f = fixture(t, source);
+  const entry = resolveReviewedEntry(f.packDir, 'run.mjs');
+  assert.equal(entry.ok, true);
+  if (!entry.ok) return;
+  const result = await runReviewed({
+    level: 'worker',
+    entry: entry.entry,
+    packDir: f.packDir,
+    files: fileManifest([{ path: 'run.mjs', text: source }]),
+    context: reviewedContext({}),
+    timeoutMs: 15000,
+  });
+  assert.equal(result.ran, false);
+  assert.match(result.reason, /内存|heap|worker 错误|超时/i);
+});
+
+test('runReviewed：子进程 stdout 超过上限被终止', async (t) => {
+  const source =
+    "export async function run() { process.stdout.write('x'.repeat(2 * 1024 * 1024)); return 1; }\n";
+  const f = fixture(t, source);
+  const entry = resolveReviewedEntry(f.packDir, 'run.mjs');
+  assert.equal(entry.ok, true);
+  if (!entry.ok) return;
+  const result = await runReviewed({
+    level: 'subprocess',
+    entry: entry.entry,
+    packDir: f.packDir,
+    files: fileManifest([{ path: 'run.mjs', text: source }]),
+    context: reviewedContext({}),
+    timeoutMs: 8000,
+  });
+  if (!result.ran && /permission|unknown option|not allowed|权限/i.test(result.reason)) {
+    t.diagnostic(`当前 Node 不支持该权限模型组合，跳过：${result.reason}`);
+    return;
+  }
+  assert.equal(result.ran, false);
+  assert.match(result.reason, /输出超过上限/);
 });
 
 test('sanitizedEnv：白名单之外与像密钥的变量都不传', () => {

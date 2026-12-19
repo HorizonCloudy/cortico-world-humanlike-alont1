@@ -192,7 +192,6 @@ export {
   verifyBundleSignature,
 } from './signature.ts'
 export type {
-  BundleSignature as SignedBundleSignature,
   SignatureVerdict,
   SignatureVerifier,
   TrustAnchors,

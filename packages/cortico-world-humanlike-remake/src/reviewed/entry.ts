@@ -7,7 +7,7 @@
  * - 拒二进制/程序；
  * - 模块解析不得经 node_modules 逃出包目录：静态 import/export/require 的说明符
  *   只接受 node: 内建与解析后仍在包目录内的相对路径；裸包名、data:/http: 一律拒绝；
- * - 每次 import 前复核哈希；
+ * - 每次运行前复核整张模块图的哈希（不是每次 import）；
  * - 不把 ctx.secret 值或 process.env 传给包代码；
  * - 失败 fail-closed。
  *
@@ -110,19 +110,193 @@ export function recheckEntry(entry: ResolvedEntry): string | undefined {
   return undefined;
 }
 
-/** 静态模块说明符：from '…'、import('…')、require('…')、副作用 import '…'。 */
+/** 词法记号：只区分标识符、字符串与标点；字符串的值不含引号。 */
+interface SourceToken {
+  readonly kind: 'ident' | 'string' | 'punct';
+  readonly value: string;
+}
+
+/** 正则字面量前的上一个记号：这些情况下 `/` 是正则开头，不是除号。 */
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'typeof',
+  'instanceof',
+  'in',
+  'of',
+  'new',
+  'delete',
+  'void',
+  'throw',
+  'case',
+  'else',
+  'do',
+  'yield',
+  'await',
+]);
+
+const REGEX_PRECEDING_PUNCT = new Set(['(', ',', '=', ':', '[', '!', '&', '|', '?', '{', '}', ';', '=>']);
+
+/**
+ * 源码词法扫描：先剥注释与字符串，再做 import 匹配。
+ * - 行注释、块注释跳过；
+ * - '…' 与 "…" 只留内容；模板字面量的文本跳过，`${…}` 里的代码照常扫描；
+ * - 正则字面量按前一个记号判定（启发式），整段跳过，避免里面的引号/花括号打乱状态。
+ * 这是守卫，不是解析器：认不出的写法宁可少收说明符，也不把注释/字符串里的字样当成 import。
+ */
+function tokensOf(source: string): SourceToken[] {
+  const tokens: SourceToken[] = [];
+  const modes: Array<'code' | 'template'> = ['code'];
+  let braceDepth = 0;
+  let i = 0;
+  const n = source.length;
+  const lastSignificant = (): SourceToken | undefined => tokens[tokens.length - 1];
+  const regexAllowed = (): boolean => {
+    const previous = lastSignificant();
+    if (previous === undefined) return true;
+    if (previous.kind === 'ident') return REGEX_PRECEDING_KEYWORDS.has(previous.value);
+    return previous.kind === 'punct' && REGEX_PRECEDING_PUNCT.has(previous.value);
+  };
+  while (i < n) {
+    const mode = modes[modes.length - 1];
+    const ch = source[i] as string;
+    if (mode === 'template') {
+      if (ch === '\\') i += 2;
+      else if (ch === '`') {
+        modes.pop();
+        i += 1;
+      } else if (ch === '$' && source[i + 1] === '{') {
+        modes.push('code');
+        braceDepth = 0;
+        i += 2;
+      } else i += 1;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      const end = source.indexOf('\n', i);
+      i = end < 0 ? n : end + 1;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      const end = source.indexOf('*/', i + 2);
+      i = end < 0 ? n : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let value = '';
+      i += 1;
+      while (i < n) {
+        const current = source[i] as string;
+        if (current === '\\') {
+          value += source[i + 1] ?? '';
+          i += 2;
+          continue;
+        }
+        if (current === quote) {
+          i += 1;
+          break;
+        }
+        value += current;
+        i += 1;
+      }
+      tokens.push({ kind: 'string', value });
+      continue;
+    }
+    if (ch === '`') {
+      modes.push('template');
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && regexAllowed()) {
+      // 正则字面量：跳过字符类里的 /，再跳过 flags。
+      i += 1;
+      let inClass = false;
+      while (i < n) {
+        const current = source[i] as string;
+        if (current === '\\') {
+          i += 2;
+          continue;
+        }
+        if (current === '[') inClass = true;
+        else if (current === ']') inClass = false;
+        else if (current === '/' && !inClass) {
+          i += 1;
+          break;
+        } else if (current === '\n') break;
+        i += 1;
+      }
+      while (i < n && /[a-z]/i.test(source[i] as string)) i += 1;
+      tokens.push({ kind: 'punct', value: 'regex' });
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth += 1;
+      tokens.push({ kind: 'punct', value: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      if (braceDepth === 0 && modes.length > 1) {
+        modes.pop();
+        i += 1;
+        continue;
+      }
+      braceDepth = Math.max(0, braceDepth - 1);
+      tokens.push({ kind: 'punct', value: ch });
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let word = '';
+      while (i < n && /[A-Za-z0-9_$]/.test(source[i] as string)) {
+        word += source[i];
+        i += 1;
+      }
+      tokens.push({ kind: 'ident', value: word });
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    tokens.push({ kind: 'punct', value: ch });
+    i += 1;
+  }
+  return tokens;
+}
+
+/**
+ * 静态模块说明符：from '…'、import('…')、require('…')、副作用 import '…'。
+ * 先做词法扫描（剥注释与字符串内容），所以 import 与说明符之间夹着注释也收得到，
+ * 而注释或普通字符串里的 from '…' 不会被误当成 import。
+ */
 export function importSpecifiersOf(source: string): string[] {
+  const tokens = tokensOf(source);
   const specs: string[] = [];
-  const patterns = [
-    /\bfrom\s+['"]([^'"]+)['"]/g,
-    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
-    /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
-    /\bimport\s+['"]([^'"]+)['"]/g,
-  ];
-  for (const pattern of patterns) {
-    for (const match of source.matchAll(pattern)) {
-      const spec = match[1];
-      if (spec !== undefined && !specs.includes(spec)) specs.push(spec);
+  const add = (spec: string): void => {
+    if (!specs.includes(spec)) specs.push(spec);
+  };
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index] as SourceToken;
+    if (token.kind !== 'ident') continue;
+    const next = tokens[index + 1];
+    if (token.value === 'from') {
+      if (next?.kind === 'string') add(next.value);
+      continue;
+    }
+    if (token.value !== 'import' && token.value !== 'require') continue;
+    if (next?.kind === 'string' && token.value === 'import') {
+      add(next.value); // 副作用 import '…'
+      continue;
+    }
+    if (
+      next?.kind === 'punct' &&
+      next.value === '(' &&
+      tokens[index + 2]?.kind === 'string' &&
+      tokens[index + 3]?.kind === 'punct' &&
+      tokens[index + 3]?.value === ')'
+    ) {
+      add((tokens[index + 2] as SourceToken).value);
     }
   }
   return specs;

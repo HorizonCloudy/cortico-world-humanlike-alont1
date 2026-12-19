@@ -50,7 +50,6 @@ import {
   type EmotionTombstone,
   type PersonEmotion,
   type RegulationLogEntry,
-  type RegulationStrategy,
   type SceneName,
 } from './types.ts';
 

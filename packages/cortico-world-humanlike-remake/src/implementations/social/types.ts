@@ -346,16 +346,6 @@ export interface SocialArchive {
   discarded?: string;
 }
 
-/** 一次同步的结果。 */
-export interface SocialObserveResult {
-  events: number;
-  messages: number;
-  people: number;
-  groups: number;
-  candidates: number;
-  cursor: number;
-}
-
 /** 删除一个人的报告：每一类都给出实际删除的数量。 */
 export interface SocialDeleteReport {
   person: boolean;

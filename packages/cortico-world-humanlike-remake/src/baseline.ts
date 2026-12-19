@@ -21,7 +21,18 @@ import {
 import { isRecord, messageOf, sha256, stableJson } from './util.ts';
 
 /** 基线条目；顺序固定，面板与测试都按它。 */
-export const BASELINE_ITEMS = ['config', 'settings', 'pending', 'overrides', 'packs'] as const;
+export const BASELINE_ITEMS = [
+  'config',
+  'settings',
+  'pending',
+  'overrides',
+  'receipts',
+  'guard',
+  'isolation',
+  'trust',
+  'proactive',
+  'packs',
+] as const;
 export type BaselineItem = (typeof BASELINE_ITEMS)[number];
 
 export const BASELINE_ITEM_TITLES: Readonly<Record<BaselineItem, string>> = {
@@ -29,6 +40,11 @@ export const BASELINE_ITEM_TITLES: Readonly<Record<BaselineItem, string>> = {
   settings: '授权台账 settings.json',
   pending: '待确认队列 pending.json',
   overrides: '替换台账 overrides.json',
+  receipts: '回执账本 receipts.json',
+  guard: '防护计数 guard.json',
+  isolation: '隔离级别 isolation.json',
+  trust: '作者公钥信任锚 reviewed-trust.json',
+  proactive: '主动联系台账 proactive.json',
   packs: '已挂载包清单',
 };
 
@@ -37,6 +53,11 @@ export const BASELINE_ITEM_HINTS: Readonly<Record<BaselineItem, string>> = {
   settings: '确认这次面板/授权改动是你做的；若不是，检查 settings.json 的来源后再重建基线。',
   pending: '确认队列改动是你处理的；若不是，拒绝可疑请求并检查 pending.json。',
   overrides: '替换台账只应由包管理写入；若不是你操作，先检查用户包再重建基线。',
+  receipts: '回执只应由工具执行写入；若不是你操作，先检查回执账本与运行日志。',
+  guard: '防护计数只应由本 World 累加；计数被改过说明数据目录可能被别人写过。',
+  isolation: '隔离级别只应由你在面板选择；不是你的选择就先停用包，再重建基线。',
+  trust: '作者公钥信任锚变了：先核对指纹，不是你的确认就不要重建基线。',
+  proactive: '主动联系台账只应由调度器写入；不是你的操作就先检查待发意图。',
   packs: '包目录被增删或当前包被换过；确认是你安装/升级的包后再重建基线。',
 };
 
@@ -83,6 +104,11 @@ export interface StartupBaselineOptions {
   readonly compute: (item: BaselineItem) => string;
   /** 写权守卫（只含旧世界启用位；基线异常本身不拦重建）。 */
   readonly canWrite: () => string | undefined;
+  /**
+   * 基线缺失时，检查数据目录里是否已有先前状态（返回一句描述，或 undefined）。
+   * 有先前状态却没有基线 = 不是第一次启动，不能静默重建信任。
+   */
+  readonly priorState?: () => string | undefined;
   /** 时间来源；缺省系统时间。 */
   readonly now?: () => Date;
 }
@@ -97,6 +123,7 @@ export class StartupBaseline {
   private readonly integrity: RecordIntegrity;
   private readonly compute: (item: BaselineItem) => string;
   private readonly canWrite: () => string | undefined;
+  private readonly priorState: (() => string | undefined) | undefined;
   private readonly now: () => Date;
   private current: BaselineSnapshot = { state: 'unchecked', reason: '尚未检查启动基线' };
 
@@ -105,6 +132,7 @@ export class StartupBaseline {
     this.integrity = options.integrity;
     this.compute = options.compute;
     this.canWrite = options.canWrite;
+    this.priorState = options.priorState;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -130,7 +158,9 @@ export class StartupBaseline {
 
   /**
    * 启动时比对：
-   * - 没有基线 → 首次建立（信任当前状态，之后任何变化都要解释）。
+   * - 没有基线且没有任何先前状态 → 首次建立（信任当前状态，之后任何变化都要解释）。
+   * - 没有基线但已有先前状态（签名过的台账 / 数据目录内容）→ 异常：
+   *   基线被删或被藏起来了，不能静默重建信任，也不能把旧档重新签名。
    * - 基线读不懂/签名不符 → 异常（不猜哪一部分可信）。
    * - 任一项哈希变化 → 异常并列出差异。
    */
@@ -138,7 +168,18 @@ export class StartupBaseline {
     const now = this.now();
     const read = readJsonFile(this.path);
     if (!read.ok) {
-      if (read.missing) return this.establish('首次建立启动基线', now);
+      if (read.missing) {
+        const prior = this.priorState?.();
+        if (prior !== undefined) {
+          this.current = {
+            state: 'anomaly',
+            reason: `启动基线缺失，但数据目录里已有先前状态（${prior}）：不自动重建信任。`,
+            differences: [],
+          };
+          return this.current;
+        }
+        return this.establish('首次建立启动基线', now);
+      }
       this.current = {
         state: 'anomaly',
         reason: `启动基线不可读：${read.reason}`,
@@ -218,12 +259,12 @@ export class StartupBaseline {
   /**
    * 本面板刚写完一项：把该项的新哈希记进基线。
    * 只在基线状态为 ok 时更新：异常期间不洗掉差异，先让人看见。
+   * 不再看写权：调用方已经写成功了，若因旧世界刚被启用而不记，下次启动
+   * 会把自己的写入误报成外部篡改。
    */
   noteWrite(items: readonly BaselineItem[]): void {
     if (items.length === 0) return;
     if (this.current.state !== 'ok') return;
-    const blocked = this.canWrite();
-    if (blocked !== undefined) return;
     const previous = this.readValid();
     if (previous === undefined) return;
     const next: Record<BaselineItem, string> = { ...previous.items };

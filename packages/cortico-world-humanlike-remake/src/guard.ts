@@ -40,6 +40,8 @@ export interface GuardCanaryOptions {
   readonly now?: () => Date;
   /** 写权守卫：返回原因时不落盘，只在内存计数并记下原因。 */
   readonly canWrite?: () => string | undefined;
+  /** 成功落盘后的通知（基线把 guard.json 的新哈希记进去）。 */
+  readonly onPersist?: () => void;
 }
 
 /** 一段文本里标记出现的次数（非重叠）。 */
@@ -54,6 +56,7 @@ export class GuardCanary {
   private readonly integrity: RecordIntegrity | undefined;
   private readonly now: () => Date;
   private readonly canWrite: (() => string | undefined) | undefined;
+  private readonly onPersist: (() => void) | undefined;
   private count = 0;
   private bySource: Record<string, number> = {};
   private lastAt: string | undefined;
@@ -66,6 +69,7 @@ export class GuardCanary {
     this.integrity = options.integrity;
     this.now = options.now ?? (() => new Date());
     this.canWrite = options.canWrite;
+    this.onPersist = options.onPersist;
     this.load();
   }
 
@@ -155,6 +159,7 @@ export class GuardCanary {
       );
       this.error = undefined;
       this.legacyUnsigned = false;
+      this.onPersist?.();
     } catch (error) {
       this.error = `防护计数未落盘：${messageOf(error)}`;
     }

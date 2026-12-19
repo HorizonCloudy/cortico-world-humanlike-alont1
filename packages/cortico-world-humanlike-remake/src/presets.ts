@@ -32,12 +32,6 @@ export const MODULE_IDS = [
 ] as const;
 export type ModuleId = (typeof MODULE_IDS)[number];
 
-const MODULE_ID_SET: ReadonlySet<string> = new Set(MODULE_IDS);
-
-export function isModuleId(value: unknown): value is ModuleId {
-  return typeof value === 'string' && MODULE_ID_SET.has(value);
-}
-
 /** 模块开关的面板键：包内约定只有 `<模块 id>.enabled` 这一种形状。 */
 export function moduleEnabledKey(moduleId: string): string {
   return `${moduleId}.enabled`;

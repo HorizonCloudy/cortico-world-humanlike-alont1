@@ -27,7 +27,7 @@
  * 账户面板（#30）：GitHub device flow / FFA OIDC，默认关闭；登录名只作 author 的默认值。
  * 网络只在面板 RPC 的 start / complete / poll 里发生，边界全在 login/ 与 login-net.ts。
  */
-import { isAbsolute } from 'node:path';
+import { delimiter, isAbsolute, resolve } from 'node:path';
 import type { Language } from 'cortico/core/language.ts';
 import type {
   ToolCallContext,
@@ -75,7 +75,7 @@ import { failureText, issueLine } from './issues.ts';
 import { packBundle, unboundLabel } from './pack.ts';
 import { isRecord } from './pack-files.ts';
 import { formatPackMeta } from './pack-meta.ts';
-import { DRAFT_ERROR_CODES } from './paths.ts';
+import { DRAFT_ERROR_CODES, isInsideRoot } from './paths.ts';
 import {
   EXPORT_TOOL_PARAMETERS,
   IMPORT_TOOL_PARAMETERS,
@@ -355,6 +355,32 @@ export class HumanlikeWorkshopWorld implements World {
   }
 
   /**
+   * 模型给的绝对路径只允许落在数据目录或用户显式配置的白名单目录内
+   * （worlds.humanlike-workshop.allowedRoots）。相对路径不受影响：它们已经按
+   * 数据目录 / 草稿根解析，并由 realpath 前缀守卫逐段核对。
+   */
+  private absolutePathProblem(raw: string, label: string): string | undefined {
+    const trimmed = raw.trim();
+    if (trimmed === '' || !isAbsolute(trimmed)) return undefined;
+    // UNC / 设备路径交给各入口原有的守卫拒绝（带 [E_BUNDLE_PATH] / E_DRAFT_* 码）。
+    if (trimmed.replace(/\//g, '\\').startsWith('\\\\')) return undefined;
+    const target = resolve(trimmed);
+    const roots = [
+      resolve(this.opts.dataDir),
+      ...this.opts.cfg.allowedRoots
+        .split(delimiter)
+        .map((item) => item.trim())
+        .filter((item) => item !== '')
+        .map((item) => resolve(item)),
+    ];
+    if (roots.some((root) => isInsideRoot(root, target))) return undefined;
+    return (
+      `${label} 的绝对路径不在允许目录内：${target}；` +
+      '只允许数据目录或 worlds.humanlike-workshop.allowedRoots 里显式配置的目录，或改用相对路径'
+    );
+  }
+
+  /**
    * files / draft 的统一读取与守卫：validate 与 preview 共用同一套路径检查。
    * 只读数据文件，绝不执行包内代码。
    */
@@ -383,6 +409,8 @@ export class HumanlikeWorkshopWorld implements World {
       if (typeof draftArg !== 'string' || draftArg.trim() === '') {
         return { ok: false, reason: 'draft 必须是非空字符串' };
       }
+      const draftProblem = this.absolutePathProblem(draftArg, 'draft');
+      if (draftProblem !== undefined) return { ok: false, reason: draftProblem };
       if (!this.opts.cfg.enabled) {
         return {
           ok: false,
@@ -472,6 +500,8 @@ export class HumanlikeWorkshopWorld implements World {
     }
     const overwrite = booleanArg(args, 'overwrite');
     if (!overwrite.ok) return { ok: false, outcome: failed(overwrite.reason) };
+    const outProblem = this.absolutePathProblem(out, 'out');
+    if (outProblem !== undefined) return { ok: false, outcome: failed(outProblem) };
     const trimmed = out.trim();
     if ((trimmed === '' || !isAbsolute(trimmed)) && !this.opts.cfg.enabled) {
       return {
@@ -576,6 +606,8 @@ export class HumanlikeWorkshopWorld implements World {
     if (sourceKey === 'bundle') {
       const bundle = stringArg(args, 'bundle');
       if (!bundle.ok) return failed(bundle.reason);
+      const bundleProblem = this.absolutePathProblem(bundle.value, 'bundle');
+      if (bundleProblem !== undefined) return failed(bundleProblem);
       source = { kind: 'file', bundlePath: bundle.value };
     } else if (sourceKey === 'text') {
       const text = stringArg(args, 'text');

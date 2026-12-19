@@ -26,6 +26,7 @@ import {
   BUNDLE_FORMAT_VERSION,
   TOOL_EXPORT,
   TOOL_IMPORT,
+  TOOL_PREVIEW,
   buildBundle,
   parseBundle,
   readDraft,
@@ -510,9 +511,9 @@ test('导出的相对目标越界：拒绝写，也不留空的导出目录', as
 
 /* ── 启用位与参数 ──────────────────────────────────────────────── */
 
-test('未启用：相对导出与导入都拒绝，绝对导出仍可用', async (t) => {
-  const h = await harness(t, { enabled: false });
+test('未启用：相对导出与导入都拒绝，白名单内的绝对导出仍可用', async (t) => {
   const outside = outsideDir(t);
+  const h = await harness(t, { enabled: false, allowedRoots: [outside] });
 
   const relative = await call(h.world, TOOL_EXPORT, { files: firstPack(), out: 'x.json' });
   assert.ok(isFailed(relative));
@@ -524,6 +525,49 @@ test('未启用：相对导出与导入都拒绝，绝对导出仍可用', async
   const imported = await call(h.world, TOOL_IMPORT, { bundle: join(outside, 'x.json') });
   assert.ok(isFailed(imported));
   assert.match(textOf(imported), /未启用/);
+});
+
+test('绝对路径只允许在数据目录或用户显式配置的白名单目录内', async (t) => {
+  const outside = outsideDir(t);
+  const h = await harness(t, { allowedRoots: [] });
+
+  // out：白名单为空时，数据目录之外一律拒绝。
+  const rejectedOut = await call(h.world, TOOL_EXPORT, {
+    files: firstPack(),
+    out: join(outside, 'x.json'),
+  });
+  assert.ok(isFailed(rejectedOut));
+  assert.match(textOf(rejectedOut), /绝对路径不在允许目录内/);
+
+  // 数据目录内的绝对路径不受影响。
+  const inside = await call(h.world, TOOL_EXPORT, {
+    files: firstPack(),
+    out: join(h.dataDir, 'inside.json'),
+  });
+  assert.equal(isFailed(inside), false, textOf(inside));
+
+  // bundle：同样的门禁在导入读路径上。
+  const rejectedBundle = await call(h.world, TOOL_IMPORT, {
+    bundle: join(outside, 'x.json'),
+    name: 'x',
+  });
+  assert.ok(isFailed(rejectedBundle));
+  assert.match(textOf(rejectedBundle), /绝对路径不在允许目录内/);
+
+  // draft：preview / validate 读草稿目录也走同一门禁。
+  const rejectedDraft = await call(h.world, TOOL_PREVIEW, {
+    draft: join(outside, 'draft'),
+  });
+  assert.ok(isFailed(rejectedDraft));
+  assert.match(textOf(rejectedDraft), /绝对路径不在允许目录内/);
+
+  // 用户显式配置白名单后放行。
+  const allowed = await harness(t, { allowedRoots: [outside] });
+  const okOutcome = await call(allowed.world, TOOL_EXPORT, {
+    files: firstPack(),
+    out: join(outside, 'y.json'),
+  });
+  assert.equal(isFailed(okOutcome), false, textOf(okOutcome));
 });
 
 test('未知参数与错误类型显式拒绝', async (t) => {

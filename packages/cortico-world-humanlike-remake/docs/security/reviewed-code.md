@@ -62,8 +62,10 @@
 - 静态 `import` / `export … from` / `import()` / `require()` 的说明符：
   只允许 `node:` 内建与解析后仍在包目录内的相对路径；
   裸包名（会经 `node_modules`）、`data:`/`http:` 等 URL 一律拒绝。
-- 每次 import 前复核整张模块图：入口与每个静态 import 的文件都必须出现在包清单里，
-  逐文件重算 sha256 并与清单比对；任何一步失败都 fail-closed，不加载。
+  提取说明符前先做词法扫描（剥注释与字符串内容），`import/*x*/'…'` 这类写法也收得到；
+  这是守卫不是解析器，动态拼接的说明符仍不在保证范围内。
+- 每次 `run` 前复核整张模块图（不是每次 import）：入口与每个静态 import 的文件都必须
+  出现在包清单里，逐文件重算 sha256 并与清单比对；任何一步失败都 fail-closed，不加载。
 
 这是外层守卫，不是沙箱：动态拼接的说明符无法被静态检查，真正的隔离仍取决于
 第 4 节的级别与 OS 边界。
@@ -84,8 +86,14 @@
 ```
 default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'（或 nonce）;
 connect-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none';
-child-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'
+child-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; navigate-to 'none'
 ```
+
+`navigate-to 'none'` 是纵深防御：**主流浏览器目前还不支持它**，支持时禁止帧自我导航
+把数据外带；真正挡住外带的是 sandbox 没有 `allow-top-navigation`、以及
+`connect-src` / `form-action` / `base-uri` 全禁。父页**不向帧发送敏感数据**：
+`createFrame` 自己不发送任何东西；`post` 只发 JSON 可表示、有字节上限的消息，
+调用方只放展示所需的最小数据（不放密钥、台账原文或聊天原文）。
 
 两端用 `postMessage` 通信：父页校验 **`event.source` 是否就是该 iframe 的
 `contentWindow`** 与消息 schema（`{type, id, payload?}`），并核对 id；

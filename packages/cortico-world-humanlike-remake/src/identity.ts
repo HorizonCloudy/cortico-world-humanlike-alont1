@@ -37,8 +37,6 @@ export interface ToolRef {
   readonly moduleId?: string;
 }
 
-export const packIdentity = (id: string, version: string): PackIdentity => ({ id, version });
-
 export function toolRef(
   pack: PackIdentity,
   toolId: string,
@@ -49,9 +47,6 @@ export function toolRef(
 
 export const samePack = (a: PackIdentity, b: PackIdentity): boolean =>
   a.id === b.id && a.version === b.version;
-
-export const sameTool = (a: ToolRef, b: ToolRef): boolean =>
-  samePack(a.pack, b.pack) && a.toolId === b.toolId;
 
 /** 工具 id 的字符集：键的组件不再靠转义兜底，先在这里限制可写范围。 */
 export const TOOL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;

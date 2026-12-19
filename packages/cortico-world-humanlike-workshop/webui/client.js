@@ -383,6 +383,8 @@ export const sandbox = {
   ],
   messageType: 'humanlike-sandbox',
   messageIdPattern: /^[A-Za-z0-9._-]{1,64}$/,
+  /** 父页发往帧的单条消息上限：只发展示所需的最小数据。 */
+  maxMessageBytes: 64 * 1024,
   csp(nonce) {
     const script =
       typeof nonce === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(nonce)
@@ -402,6 +404,8 @@ export const sandbox = {
       "worker-src 'none'",
       "base-uri 'none'",
       "form-action 'none'",
+      // 纵深防御：支持的实现上禁止帧自我导航外带（主流浏览器暂不支持）。
+      "navigate-to 'none'",
     ].join('; ');
   },
   document(options = {}) {
@@ -477,7 +481,14 @@ export const sandbox = {
       post(message) {
         const data = { type: rules.messageType, ...message };
         if (!rules.isMessage(data)) throw new Error('沙箱消息不符合协议');
-        frame.contentWindow?.postMessage(data, '*');
+        // 只发 JSON 可表示、有上限的数据：函数/符号等宿主对象不发给帧，
+        // 也不允许一次塞进整份台账或聊天原文。createFrame 自己不发送任何东西。
+        const text = JSON.stringify(data);
+        if (text === undefined) throw new Error('沙箱消息不能序列化');
+        if (new TextEncoder().encode(text).length > rules.maxMessageBytes) {
+          throw new Error('沙箱消息超过上限：只发展示所需的最小数据');
+        }
+        frame.contentWindow?.postMessage(JSON.parse(text), '*');
       },
       dispose() {
         view?.removeEventListener('message', handle);

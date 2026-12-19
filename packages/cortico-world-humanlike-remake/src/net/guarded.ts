@@ -12,8 +12,9 @@
  * content-length，读完正文再按实际 UTF-8 字节核一次（与语料导入的既有口径一致）。
  *
  * TOCTOU：DNS 解析与真正的连接之间仍可能被换地址（端口只接受 URL，不能把连接钉在
- * 已解析的 IP 上）。这里做「请求前核一次，拿到响应后再核一次，地址变了就丢弃响应」，
- * 不声称解析结果与实际连接已经完全绑定。
+ * 已解析的 IP 上）。这里做的是**仅事后核对**：请求前解析一次并记下地址集合，拿到响应后
+ * 再解析一次并逐项比较；集合不同就丢弃响应并报错。它不是绑定，也不声称连接一定去往
+ * 第一次解析出的地址。
  */
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
@@ -27,6 +28,16 @@ export const defaultResolve: ResolveHost = async (host) => {
   const rows = await lookup(host, { all: true });
   return rows.map((row) => row.address);
 };
+
+/** 排序去重后的地址集合：两次解析按集合比较，不受顺序影响。 */
+function addressSetOf(addresses: readonly string[]): readonly string[] {
+  return [...new Set(addresses.map((address) => normalizeHost(address)))].sort();
+}
+
+/** 两个解析结果是否指向同一组地址。 */
+export function sameAddresses(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((address, index) => address === right[index]);
+}
 
 /** 地址守卫的失败工厂：每个调用方用自己的错误类型与稳定码。 */
 export interface GuardFailures {
@@ -45,11 +56,21 @@ export interface UrlGuardOptions {
   readonly protocols?: readonly string[];
 }
 
+/** 地址守卫的结果：规范化 URL 与本次解析出的地址集合。 */
+export interface AddressCheckedUrl {
+  readonly url: URL;
+  /** 本次解析出的地址（已排序去重）；IP 字面量就是它自己。 */
+  readonly addresses: readonly string[];
+}
+
 /**
- * 地址守卫：协议、凭据、主机字面量与解析结果都要过。
+ * 地址守卫：协议、凭据、主机字面量与解析结果都要过，并返回解析出的地址集合。
  * 解析失败一律拒绝（fail-closed）：解析不了就不能证明它是公网地址。
  */
-export async function guardedUrl(raw: string, options: UrlGuardOptions): Promise<URL> {
+export async function guardedUrlAddresses(
+  raw: string,
+  options: UrlGuardOptions,
+): Promise<AddressCheckedUrl> {
   const protocols = options.protocols ?? ['https:'];
   let url: URL;
   try {
@@ -71,24 +92,31 @@ export async function guardedUrl(raw: string, options: UrlGuardOptions): Promise
   if (isPrivateAddress(host)) {
     throw options.deny(`拒绝内网 / 本机 / 链路本地地址：${host}。`);
   }
-  if (isIP(host) === 0) {
-    const resolve = options.resolve ?? defaultResolve;
-    let addresses: readonly string[];
-    try {
-      addresses = await resolve(host);
-    } catch {
-      throw options.deny(`无法解析主机名，拒绝连接：${host}。`);
-    }
-    if (addresses.length === 0) {
-      throw options.deny(`主机名没有解析结果，拒绝连接：${host}。`);
-    }
-    for (const address of addresses) {
-      if (isPrivateAddress(address)) {
-        throw options.deny(`该域名解析到内网 / 本机地址（${address}），已拒绝：${host}。`);
-      }
+  if (isIP(host) !== 0) return { url, addresses: [host] };
+  const resolve = options.resolve ?? defaultResolve;
+  let addresses: readonly string[];
+  try {
+    addresses = await resolve(host);
+  } catch {
+    throw options.deny(`无法解析主机名，拒绝连接：${host}。`);
+  }
+  if (addresses.length === 0) {
+    throw options.deny(`主机名没有解析结果，拒绝连接：${host}。`);
+  }
+  for (const address of addresses) {
+    if (isPrivateAddress(address)) {
+      throw options.deny(`该域名解析到内网 / 本机地址（${address}），已拒绝：${host}。`);
     }
   }
-  return url;
+  return { url, addresses: addressSetOf(addresses) };
+}
+
+/**
+ * 地址守卫：协议、凭据、主机字面量与解析结果都要过。
+ * 解析失败一律拒绝（fail-closed）：解析不了就不能证明它是公网地址。
+ */
+export async function guardedUrl(raw: string, options: UrlGuardOptions): Promise<URL> {
+  return (await guardedUrlAddresses(raw, options)).url;
 }
 
 /**
@@ -187,8 +215,8 @@ export async function guardedText(options: GuardedTextRequest): Promise<GuardedT
   const timer = setTimeout(() => controller.abort(), options.timeoutMs);
   const onAbort = (): void => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
-  const guard = (raw: string): Promise<URL> =>
-    guardedUrl(raw, {
+  const guard = (raw: string): Promise<AddressCheckedUrl> =>
+    guardedUrlAddresses(raw, {
       deny: failures.address,
       ...(options.allowHosts === undefined ? {} : { allowHosts: options.allowHosts }),
       ...(options.resolve === undefined ? {} : { resolve: options.resolve }),
@@ -196,7 +224,8 @@ export async function guardedText(options: GuardedTextRequest): Promise<GuardedT
     });
   try {
     // DNS 解析也放进同一个 race：解析器不认 signal 时调用也不会无限挂住。
-    const url = await raceAbort(guard(options.url), controller.signal);
+    const checked = await raceAbort(guard(options.url), controller.signal);
+    const url = checked.url;
     if (signal?.aborted) throw failures.aborted();
     const response = await raceAbort(
       options.fetch(url.toString(), {
@@ -208,8 +237,14 @@ export async function guardedText(options: GuardedTextRequest): Promise<GuardedT
       }),
       controller.signal,
     );
-    // 解析与连接之间地址可能被换掉：拿到响应后再核一次，变了就丢弃响应。
-    await raceAbort(guard(url.toString()), controller.signal);
+    // 仅事后核对：重新解析并与第一次的地址集合比较，不同就丢弃响应。
+    // 这挡不住「解析与连接之间被换一次又换回来」，也不声称连接已绑定到某个 IP。
+    const rechecked = await raceAbort(guard(url.toString()), controller.signal);
+    if (!sameAddresses(checked.addresses, rechecked.addresses)) {
+      throw failures.address(
+        `请求期间 ${url.hostname} 的解析地址变了（${checked.addresses.join('、') || '无'} → ${rechecked.addresses.join('、') || '无'}），已丢弃响应。`,
+      );
+    }
     if (response.status >= 300 && response.status < 400) {
       // 3xx 的正文对我们没有用处：不读、不量，交给调用方按策略处理。
       return {

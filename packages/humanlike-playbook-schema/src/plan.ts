@@ -18,7 +18,7 @@
  */
 import { INJECTION_CHANNELS, isTriggerToken } from './constants.ts'
 import type { InjectionChannel } from './constants.ts'
-import type { ModuleManifest, WhenExpr, WhenNode, WhenOperand } from './types.ts'
+import type { ModuleManifest, WhenNode, WhenOperand } from './types.ts'
 
 /** 一轮里由壳归一化出来的事实集合，如 direct_request、quoted_only、scene_group。 */
 export interface TurnFacts {
@@ -86,9 +86,6 @@ interface DraftMount {
 
 const holds = (token: string, facts: ReadonlySet<string>): boolean =>
   token === 'always' || facts.has(token)
-
-const isWhenNode = (value: unknown): value is WhenNode =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
 
 /** 操作数 → 子表达式列表：数组是多项，别的都是一个表达式。 */
 const operandsOf = (operand: WhenOperand): readonly WhenOperand[] =>

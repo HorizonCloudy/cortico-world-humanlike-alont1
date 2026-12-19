@@ -91,7 +91,11 @@ function isPrivateIpv4(bytes: readonly number[]): boolean {
   );
 }
 
-/** 从 IPv6 字节里拆出所有内嵌的 IPv4（映射、兼容、NAT64、6to4、Teredo 两端）。 */
+/**
+ * 从 IPv6 字节里拆出所有内嵌的 IPv4（映射、兼容、NAT64、6to4、Teredo 两端）。
+ * NAT64 两个前缀都认：64:ff9b::/96（RFC 6052 知名前缀）与
+ * 64:ff9b:1::/48（RFC 8215 本地使用前缀）。
+ */
 function embeddedIpv4(bytes: readonly number[]): number[][] {
   const out: number[][] = [];
   const at = (start: number): number[] => bytes.slice(start, start + 4);
@@ -110,6 +114,17 @@ function embeddedIpv4(bytes: readonly number[]): number[][] {
   ) {
     out.push(at(12));
   }
+  // 64:ff9b:1::/48（本地 NAT64）：最后 32 位按本实现的地址形态取内嵌 IPv4。
+  if (
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x64 &&
+    bytes[2] === 0xff &&
+    bytes[3] === 0x9b &&
+    bytes[4] === 0x00 &&
+    bytes[5] === 0x01
+  ) {
+    out.push(at(12));
+  }
   // 2002::/16（6to4）：内嵌 IPv4 在 2–5 字节。
   if (bytes[0] === 0x20 && bytes[1] === 0x02) out.push(at(2));
   // 2001:0::/32（Teredo）：4–7 是服务器 IPv4，最后 4 字节是客户端 IPv4 取反。
@@ -121,9 +136,25 @@ function embeddedIpv4(bytes: readonly number[]): number[][] {
 }
 
 /**
+ * 2000::/3 里不是可路由公网地址的文档与保留段：
+ * 2001:db8::/32、3fff::/20（文档），2001:2::/48（基准测试），
+ * 2001:10::/28 与 2001:20::/28（ORCHID）。
+ */
+function isReservedIpv6(bytes: readonly number[]): boolean {
+  const [a, b, c, d] = bytes as [number, number, number, number];
+  if (a === 0x20 && b === 0x01 && c === 0x0d && d === 0xb8) return true; // 2001:db8::/32
+  if (a === 0x3f && b === 0xff && (c & 0xf0) === 0x00) return true; // 3fff::/20
+  if (a === 0x20 && b === 0x01 && c === 0x00 && d === 0x02) return true; // 2001:2::/48
+  if (a === 0x20 && b === 0x01 && c === 0x00 && (d & 0xf0) === 0x10) return true; // 2001:10::/28
+  if (a === 0x20 && b === 0x01 && c === 0x00 && (d & 0xf0) === 0x20) return true; // 2001:20::/28
+  return false;
+}
+
+/**
  * 内网/本机地址判定：IPv4 私有、回环、链路本地、保留、组播段，
- * IPv6 回环、未指定、链路本地、站点本地（fec0::/10）、唯一本地与组播，
- * 以及所有内嵌 IPv4 的过渡形态。
+ * IPv6 回环、未指定、链路本地、唯一本地、组播，
+ * 以及所有内嵌 IPv4 的过渡形态（映射、兼容、NAT64、6to4、Teredo）。
+ * 原生 IPv6 只放行 2000::/3 全球单播，并排除其中的文档/保留段。
  * 主机名交给解析结果再判；本机名直接拒绝。
  */
 export function isPrivateAddress(raw: string): boolean {
@@ -135,13 +166,16 @@ export function isPrivateAddress(raw: string): boolean {
   if (v6 === undefined) return false; // 主机名：交给解析结果再判。
   if (v6.every((byte) => byte === 0)) return true;
   if (v6.slice(0, 15).every((byte) => byte === 0) && v6[15] === 1) return true;
-  for (const embedded of embeddedIpv4(v6)) {
-    if (isPrivateIpv4(embedded)) return true;
+
+  // 过渡/映射形态：以内嵌 IPv4 为准（任一段私有就拒绝），不看 IPv6 前缀。
+  const embedded = embeddedIpv4(v6);
+  if (embedded.length > 0) {
+    return embedded.some((address) => isPrivateIpv4(address));
   }
-  const [first, second] = v6 as [number, number, ...number[]];
-  if ((first & 0xfe) === 0xfc) return true; // fc00::/7 唯一本地。
-  if (first === 0xfe && (second & 0xc0) === 0x80) return true; // fe80::/10 链路本地。
-  if (first === 0xfe && (second & 0xc0) === 0xc0) return true; // fec0::/10 站点本地（已废弃）。
-  if (first === 0xff) return true; // ff00::/8 组播。
+
+  // 原生 IPv6：白名单，只放行 2000::/3（IANA 全球单播），再排除文档/保留段。
+  const first = v6[0] as number;
+  if (first < 0x20 || first > 0x3f) return true;
+  if (isReservedIpv6(v6)) return true;
   return false;
 }

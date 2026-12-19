@@ -48,7 +48,7 @@ import {
 } from './store.ts';
 import { renderStats, styleStatsOf } from './style.ts';
 import { mineTerms, renderTerms } from './terms.ts';
-import { budgetOf, retentionOf } from './settings.ts';
+import { retentionOf } from './settings.ts';
 import {
   MAX_IMPORT_BYTES,
   RECALL_K,

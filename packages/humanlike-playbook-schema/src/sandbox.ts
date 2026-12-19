@@ -39,6 +39,9 @@ export interface SandboxMessage {
 /**
  * CSP：默认全禁；只放行内联样式、data: 图片与带 nonce 的脚本。
  * 没有 nonce 时脚本也不放行（包只想显示静态 HTML/SVG 时这是正确默认）。
+ * `navigate-to 'none'` 是纵深防御：支持的实现上禁止帧自我导航外带；
+ * 目前主流浏览器还不支持它，真正挡住外带的是 sandbox 令牌与
+ * connect-src / form-action / base-uri 全禁。
  */
 export function sandboxCsp(options: { readonly nonce?: string } = {}): string {
   const script =
@@ -59,6 +62,7 @@ export function sandboxCsp(options: { readonly nonce?: string } = {}): string {
     "worker-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
+    "navigate-to 'none'",
   ].join('; ')
 }
 

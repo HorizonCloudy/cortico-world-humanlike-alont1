@@ -244,10 +244,10 @@ function sharedCodes(text: string): string[] {
 test('多类坏包：工坊导入与壳 plan 给出同一组共享错误码', async (t) => {
   const shellApi = await loadShell(t);
   if (shellApi === undefined) return;
-  const shop = await harness(t);
-  const shell = shellHarness(t, shellApi);
   const outside = tempDir('workshop-bad-bundles-');
   t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const shop = await harness(t, { allowedRoots: [outside] });
+  const shell = shellHarness(t, shellApi);
 
   for (const badCase of badCases()) {
     const bundle = buildBundle(badCase.files, PACK);

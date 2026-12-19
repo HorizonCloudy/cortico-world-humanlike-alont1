@@ -223,6 +223,65 @@ test('基线自身被改：签名不符，转只读（不能只改基线不改�
   assert.match(String(snapshot.snapshot.reason), /签名不符/);
 });
 
+test('基线：基线被删但已有已签名状态 → 只读，不自动重建、不重签旧档', async (t) => {
+  const s = space(t);
+  const first = await mount(t, s);
+  // 先制造一份已签名状态（guard.json），模拟正常用过一段时间的数据目录。
+  await pushIncoming(s.host, '[WL-GUARD] 一次', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await s.host.renderNext();
+  await first.stop();
+
+  const dir = join(s.dataDir, 'humanlike-remake');
+  rmSync(join(dir, 'baseline.json'));
+  const settingsPath = join(dir, 'settings.json');
+  const settings = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
+  delete settings['mac'];
+  writeFileSync(settingsPath, JSON.stringify(settings));
+
+  const second = await mount(t, s);
+  const snapshot = (await invoke(second, 'baseline')) as Record<string, any>;
+  assert.equal(snapshot.snapshot.state, 'anomaly');
+  assert.match(String(snapshot.snapshot.reason), /基线缺失/);
+  const after = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
+  assert.equal(after['mac'], undefined, '异常期间不把无签名旧档重新签名');
+  assert.ok(isFailed(await callExec(second, execArgs('op-blocked'))), '转只读');
+});
+
+test('基线：isolation.json 被改 → 下次启动异常（不再静默重新询问）', async (t) => {
+  const s = space(t);
+  const first = await mount(t, s);
+  await first.stop();
+
+  const path = join(s.dataDir, 'humanlike-remake', 'isolation.json');
+  writeFileSync(path, JSON.stringify({ 'test-pack': { hash: 'h1', level: 'block' } }));
+
+  const second = await mount(t, s);
+  const snapshot = (await invoke(second, 'baseline')) as Record<string, any>;
+  assert.equal(snapshot.snapshot.state, 'anomaly');
+  assert.ok(
+    snapshot.snapshot.differences.some((diff: { item: string }) => diff.item === 'isolation'),
+  );
+});
+
+test('基线：proactive.json 被改 → 下次启动异常', async (t) => {
+  const s = space(t);
+  const first = await mount(t, s);
+  await first.stop();
+
+  const path = join(s.dataDir, 'humanlike-remake', 'proactive.json');
+  writeFileSync(
+    path,
+    JSON.stringify({ version: 1, queue: [], sentKeys: [], history: [], declines: 0, sentToday: 0 }),
+  );
+
+  const second = await mount(t, s);
+  const snapshot = (await invoke(second, 'baseline')) as Record<string, any>;
+  assert.equal(snapshot.snapshot.state, 'anomaly');
+  assert.ok(
+    snapshot.snapshot.differences.some((diff: { item: string }) => diff.item === 'proactive'),
+  );
+});
+
 /* ── A5 部署风险 ───────────────────────────────────────────────── */
 
 test('部署风险：只读三个启用位，启用时给出风险与关闭方法，不改配置', (t) => {

@@ -1,7 +1,8 @@
 /** 工坊测试脚手架：world.test.ts 与 preview.test.ts 共用，不各写一份。 */
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import type { ToolCallContext, ToolDef, ToolOutcome } from 'cortico/core/types.ts';
 import { HumanlikeWorkshopWorld } from '../../src/index.ts';
@@ -23,6 +24,8 @@ export interface Harness {
 export interface HarnessOptions {
   enabled?: boolean;
   draftsRoot?: string;
+  /** 绝对路径白名单（worlds.humanlike-workshop.allowedRoots）；省略 = 只允许数据目录。 */
+  allowedRoots?: string[];
   /** 制作者身份；默认给一个测试用 handle，空字符串用来测「未填写」。 */
   author?: string;
   /** 身份推导的来源覆盖：测试不读真实的家目录与仓库配置。 */
@@ -40,6 +43,8 @@ export async function harness(t: TestContext, options: HarnessOptions = {}): Pro
     cfg: {
       enabled: options.enabled ?? true,
       draftsRoot: options.draftsRoot ?? '',
+      // 测试夹具的临时目录都在系统临时目录下；白名单相关的用例自己覆盖这个值。
+      allowedRoots: (options.allowedRoots ?? [tmpdir()]).join(delimiter),
       author: options.author ?? 'workshop-tester',
       login: { ...HUMANLIKE_WORKSHOP_LOGIN_DEFAULTS, ...options.login },
     },

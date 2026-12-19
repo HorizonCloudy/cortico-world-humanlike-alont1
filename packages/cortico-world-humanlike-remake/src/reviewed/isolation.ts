@@ -34,21 +34,39 @@ import type {
 } from 'humanlike-playbook-schema';
 import { DATA_NAMESPACE } from '../identity.ts';
 import { readJsonObject, writeJsonFile } from '../io.ts';
+import type { RecordIntegrity } from '../integrity.ts';
 import { walkModuleGraph, type ResolvedEntry } from './entry.ts';
 
 export const ISOLATION_FILE = 'isolation.json';
 
-/** 隔离选择的持久表；文件坏掉时当作没选过（重新询问，不当成已确认）。 */
+export interface IsolationStoreOptions {
+  /** 记录完整性：给了就写签名，并在读取时核签。 */
+  readonly integrity?: RecordIntegrity;
+  /** 成功落盘后的通知（基线把 isolation.json 的新哈希记进去）。 */
+  readonly onWrite?: () => void;
+}
+
+/**
+ * 隔离选择的持久表；文件坏掉或签名不符时当作没选过
+ * （重新询问，不当成已确认）。签名与其它台账共用同一套 RecordIntegrity。
+ */
 export class IsolationStore {
   readonly path: string;
+  private readonly integrity: RecordIntegrity | undefined;
+  private readonly onWrite: (() => void) | undefined;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, options: IsolationStoreOptions = {}) {
     this.path = join(dataDir, DATA_NAMESPACE, ISOLATION_FILE);
+    this.integrity = options.integrity;
+    this.onWrite = options.onWrite;
   }
 
   book(): IsolationBook {
     const raw = readJsonObject(this.path);
-    return raw === undefined ? {} : parseIsolationBook(raw);
+    if (raw === undefined) return {};
+    // 签名不符：当作没选过（重新询问）。改过的选择不能代表用户的确认。
+    if (this.integrity !== undefined && this.integrity.verify(raw) === 'invalid') return {};
+    return parseIsolationBook(raw);
   }
 
   lookup(packId: string, hash: string): IsolationLookup {
@@ -58,7 +76,13 @@ export class IsolationStore {
   choose(packId: string, hash: string, level: IsolationLevel): IsolationBook {
     if (!isIsolationLevel(level)) throw new Error(`未知隔离级别：${String(level)}`);
     const next = recordIsolation(this.book(), packId, hash, level);
-    writeJsonFile(this.path, next);
+    writeJsonFile(
+      this.path,
+      this.integrity === undefined
+        ? next
+        : this.integrity.sign(next as unknown as Record<string, unknown>),
+    );
+    this.onWrite?.();
     return next;
   }
 }
@@ -151,6 +175,22 @@ export type RunReviewedResult =
 const DEFAULT_TIMEOUT_MS = 10_000;
 
 /**
+ * 受审代码的资源与输出上限：worker 不是安全边界（同进程、能读文件），
+ * 但堆大小与消息/输出累计字节仍要有上限，不能让它拖垮壳或撑爆内存。
+ * 超限一律终止并按失败回执，不作为成功输出。
+ */
+export const REVIEWED_LIMITS = {
+  workerMaxOldGenerationMb: 128,
+  workerMaxYoungGenerationMb: 32,
+  workerStackMb: 4,
+  /** 单次运行累计的消息 / stdout / stderr 字节上限。 */
+  maxOutputBytes: 1024 * 1024,
+} as const;
+
+/** UTF-8 字节数：输出上限按字节算，不按字符算。 */
+const outputBytes = (text: string): number => Buffer.byteLength(text, 'utf8');
+
+/**
  * 加载前的整图复核：入口在清单里、模块图不越界、图内每个文件的哈希与清单一致。
  * 任何一项不满足都返回原因（fail-closed）。
  */
@@ -220,6 +260,12 @@ function runInWorker(options: RunReviewedOptions, timeoutMs: number): Promise<Ru
           env: sanitizedEnv(),
           // 不继承壳的 --inspect / --require 等参数。
           execArgv: [],
+          // 堆、新生代与栈都有上限：超了由 Node 终止 worker，按失败回执。
+          resourceLimits: {
+            maxOldGenerationSizeMb: REVIEWED_LIMITS.workerMaxOldGenerationMb,
+            maxYoungGenerationSizeMb: REVIEWED_LIMITS.workerMaxYoungGenerationMb,
+            stackSizeMb: REVIEWED_LIMITS.workerStackMb,
+          },
         },
       );
     } catch (error) {
@@ -235,7 +281,29 @@ function runInWorker(options: RunReviewedOptions, timeoutMs: number): Promise<Ru
       finish({ ran: false, reason: `worker 超时（${timeoutMs}ms），已终止`, notice: WORKER_ISOLATION_NOTICE });
     }, timeoutMs);
     timer.unref?.();
-    worker.once('message', (message: unknown) => {
+    // 消息累计也有上限：包代码可以绕过引导代码自己 postMessage，不能让它无限撑内存。
+    let received = 0;
+    let handled = false;
+    worker.on('message', (message: unknown) => {
+      let serialized: string;
+      try {
+        serialized = JSON.stringify(message) ?? '';
+      } catch {
+        serialized = '';
+      }
+      received += outputBytes(serialized);
+      if (received > REVIEWED_LIMITS.maxOutputBytes) {
+        clearTimeout(timer);
+        void worker.terminate();
+        finish({
+          ran: false,
+          reason: `worker 输出超过上限（${received} 字节 > ${REVIEWED_LIMITS.maxOutputBytes}），已终止`,
+          notice: WORKER_ISOLATION_NOTICE,
+        });
+        return;
+      }
+      if (handled) return;
+      handled = true;
       clearTimeout(timer);
       void worker.terminate();
       const record =
@@ -289,6 +357,7 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
     }
     let stdout = '';
     let stderr = '';
+    let output = 0;
     let settled = false;
     const finish = (result: RunReviewedResult): void => {
       if (settled) return;
@@ -300,11 +369,28 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
       finish({ ran: false, reason: `子进程超时（${timeoutMs}ms），已终止`, notice: isolationNotice('subprocess') });
     }, timeoutMs);
     timer.unref?.();
+    // stdout / stderr 累计有上限：超了就杀进程并按失败回执，不把整段输出留在内存。
+    const append = (current: string, chunk: Buffer): string | undefined => {
+      output += chunk.length;
+      if (output > REVIEWED_LIMITS.maxOutputBytes) {
+        clearTimeout(timer);
+        child.kill();
+        finish({
+          ran: false,
+          reason: `子进程输出超过上限（> ${REVIEWED_LIMITS.maxOutputBytes} 字节），已终止`,
+          notice: isolationNotice('subprocess'),
+        });
+        return undefined;
+      }
+      return current + chunk.toString('utf8');
+    };
     child.stdout?.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
+      const next = append(stdout, chunk);
+      if (next !== undefined) stdout = next;
     });
     child.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
+      const next = append(stderr, chunk);
+      if (next !== undefined) stderr = next;
     });
     child.once('error', (error: unknown) => {
       clearTimeout(timer);

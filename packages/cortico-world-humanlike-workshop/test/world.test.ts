@@ -458,6 +458,7 @@ test('webUi：配置组用 worlds.humanlike-workshop.* 路径，状态与账户�
   assert.equal(decl.config?.[0]?.id, 'world:humanlike-workshop');
   assert.deepEqual(Object.keys(decl.config?.[0]?.schema.properties ?? {}), [
     'worlds.humanlike-workshop.draftsRoot',
+    'worlds.humanlike-workshop.allowedRoots',
     'worlds.humanlike-workshop.author',
     'worlds.humanlike-workshop.login.enabled',
     'worlds.humanlike-workshop.login.provider',

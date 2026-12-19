@@ -46,7 +46,6 @@ import {
   foldMember,
   rebuildGroupAggregates,
   refreshGroup,
-  summarizeGroup,
 } from './group.ts';
 import { termCount, termFirst, termLast, termNeighbors, termWeeks } from './store.ts';
 

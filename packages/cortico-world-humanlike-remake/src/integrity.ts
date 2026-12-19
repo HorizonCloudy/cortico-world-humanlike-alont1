@@ -115,15 +115,12 @@ function withoutMac(record: Record<string, unknown>): Record<string, unknown> {
  */
 export class RecordIntegrity {
   readonly source: IntegrityKey['source'];
-  /** 本地密钥文件路径（仅 local-file）；给面板提示用。 */
-  readonly keyPath: string | undefined;
   /** 需要告警的话（不含密钥）。 */
   readonly warning: string | undefined;
   private readonly key: Buffer;
 
   constructor(resolved: IntegrityKey) {
     this.source = resolved.source;
-    this.keyPath = resolved.path;
     this.warning = resolved.warning;
     this.key = resolved.key;
   }
@@ -155,8 +152,6 @@ export interface IntegrityMarker {
   version: 1;
   algorithm: 'hmac-sha256';
 }
-
-export const INTEGRITY_MARKER: IntegrityMarker = { version: 1, algorithm: INTEGRITY_ALGORITHM };
 
 export function isIntegrityMarker(value: unknown): value is IntegrityMarker {
   return (

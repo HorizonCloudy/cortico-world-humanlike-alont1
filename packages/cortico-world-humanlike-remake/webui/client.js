@@ -31,6 +31,85 @@ function scopeText(scope) {
   return '未知范围';
 }
 
+/** 浏览器端导出 JSON 文件：各面板共用一份，不各抄一段。 */
+function download(name, value) {
+  const blob = new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+/**
+ * 家族面板共用的「场景 / 保留期 / 注入预算」设置渲染：依赖由调用方传入，
+ * 不在两处逐字复制同一段（情绪与语料面板原本完全相同）。
+ */
+function renderFamilySettings(state, env) {
+  const { body, ui, act, call, showOk, load } = env;
+  body.replaceChildren();
+  let scene = state.scene;
+  let retention = state.retentionDays;
+  let budget = state.budgetChars;
+  const sceneSelect = ui.select({
+    value: state.scene,
+    options: state.scenes.map((name) => ({ value: name, label: name })),
+    onChange: (value) => {
+      scene = value;
+    },
+  });
+  const sceneButton = ui.button('保存场景', {
+    size: 'sm',
+    onClick: () =>
+      act(sceneButton, async () => {
+        const result = await call('setScene', [scene]);
+        showOk(result.text);
+        await load();
+      }),
+  });
+  const retentionInput = ui.input({
+    value: String(state.retentionDays),
+    placeholder: '保留天数（7–3650）',
+    onInput: (value) => {
+      retention = Number(value);
+    },
+  });
+  const retentionButton = ui.button('保存保留期', {
+    size: 'sm',
+    onClick: () =>
+      act(retentionButton, async () => {
+        const result = await call('setRetention', [retention]);
+        showOk(result.text);
+        await load();
+      }),
+  });
+  const budgetInput = ui.input({
+    value: String(state.budgetChars),
+    placeholder: '注入预算（80–1200 字）',
+    onInput: (value) => {
+      budget = Number(value);
+    },
+  });
+  const budgetButton = ui.button('保存预算', {
+    size: 'sm',
+    onClick: () =>
+      act(budgetButton, async () => {
+        const result = await call('setBudget', [budget]);
+        showOk(result.text);
+        await load();
+      }),
+  });
+  body.append(
+    ui.field('场景预设', sceneSelect),
+    sceneButton,
+    ui.field('保留天数', retentionInput),
+    retentionButton,
+    ui.field('注入预算', budgetInput),
+    budgetButton,
+  );
+}
+
 /**
  * 各面板共用的状态行与 RPC 包装：每个面板一份，不各抄一段。
  * act 负责按钮防重与错误上屏；fn 抛错就显示在状态行里。
@@ -1372,16 +1451,6 @@ function mountMemory(ctx) {
     showOk(`找到 ${list.length} 条。`);
   }
 
-  function download(name, value) {
-    const blob = new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = name;
-    link.click();
-    URL.revokeObjectURL(url);
-  }
-
   function addAction(label, run, variant) {
     const button = ui.button(label, {
       size: 'sm',
@@ -1549,16 +1618,6 @@ function mountSocial(ctx) {
     settingsSection,
     maintenanceSection,
   );
-
-  function download(name, value) {
-    const blob = new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = name;
-    link.click();
-    URL.revokeObjectURL(url);
-  }
 
   function renderStatus(state) {
     statusBody.replaceChildren();
@@ -1820,16 +1879,6 @@ function mountEmotion(ctx) {
 
   sheet.body.append(actions, statusSection, peopleSection, memoriesSection, settingsSection, maintenanceSection);
 
-  function download(name, value) {
-    const blob = new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = name;
-    link.click();
-    URL.revokeObjectURL(url);
-  }
-
   function renderStatus(state) {
     statusBody.replaceChildren();
     const lines = [
@@ -1874,66 +1923,8 @@ function mountEmotion(ctx) {
   }
 
   function renderSettings(state) {
-    settingsBody.replaceChildren();
-    let scene = state.scene;
-    let retention = state.retentionDays;
-    let budget = state.budgetChars;
-    const sceneSelect = ui.select({
-      value: state.scene,
-      options: state.scenes.map((name) => ({ value: name, label: name })),
-      onChange: (value) => {
-        scene = value;
-      },
-    });
-    const sceneButton = ui.button('保存场景', {
-      size: 'sm',
-      onClick: () =>
-        act(sceneButton, async () => {
-          const result = await call('setScene', [scene]);
-          showOk(result.text);
-          await load();
-        }),
-    });
-    const retentionInput = ui.input({
-      value: String(state.retentionDays),
-      placeholder: '保留天数（7–3650）',
-      onInput: (value) => {
-        retention = Number(value);
-      },
-    });
-    const retentionButton = ui.button('保存保留期', {
-      size: 'sm',
-      onClick: () =>
-        act(retentionButton, async () => {
-          const result = await call('setRetention', [retention]);
-          showOk(result.text);
-          await load();
-        }),
-    });
-    const budgetInput = ui.input({
-      value: String(state.budgetChars),
-      placeholder: '注入预算（80–1200 字）',
-      onInput: (value) => {
-        budget = Number(value);
-      },
-    });
-    const budgetButton = ui.button('保存预算', {
-      size: 'sm',
-      onClick: () =>
-        act(budgetButton, async () => {
-          const result = await call('setBudget', [budget]);
-          showOk(result.text);
-          await load();
-        }),
-    });
-    settingsBody.append(
-      ui.field('场景预设', sceneSelect),
-      sceneButton,
-      ui.field('保留天数', retentionInput),
-      retentionButton,
-      ui.field('注入预算', budgetInput),
-      budgetButton,
-    );
+    // 与另一个家族面板逐字相同的设置段：实现只有顶层一份。
+    renderFamilySettings(state, { body: settingsBody, ui, act, call, showOk, load });
   }
 
   async function loadMemories() {
@@ -2040,66 +2031,8 @@ function mountCorpus(ctx) {
   }
 
   function renderSettings(state) {
-    settingsBody.replaceChildren();
-    let scene = state.scene;
-    let retention = state.retentionDays;
-    let budget = state.budgetChars;
-    const sceneSelect = ui.select({
-      value: state.scene,
-      options: state.scenes.map((name) => ({ value: name, label: name })),
-      onChange: (value) => {
-        scene = value;
-      },
-    });
-    const sceneButton = ui.button('保存场景', {
-      size: 'sm',
-      onClick: () =>
-        act(sceneButton, async () => {
-          const result = await call('setScene', [scene]);
-          showOk(result.text);
-          await load();
-        }),
-    });
-    const retentionInput = ui.input({
-      value: String(state.retentionDays),
-      placeholder: '保留天数（7–3650）',
-      onInput: (value) => {
-        retention = Number(value);
-      },
-    });
-    const retentionButton = ui.button('保存保留期', {
-      size: 'sm',
-      onClick: () =>
-        act(retentionButton, async () => {
-          const result = await call('setRetention', [retention]);
-          showOk(result.text);
-          await load();
-        }),
-    });
-    const budgetInput = ui.input({
-      value: String(state.budgetChars),
-      placeholder: '注入预算（80–1200 字）',
-      onInput: (value) => {
-        budget = Number(value);
-      },
-    });
-    const budgetButton = ui.button('保存预算', {
-      size: 'sm',
-      onClick: () =>
-        act(budgetButton, async () => {
-          const result = await call('setBudget', [budget]);
-          showOk(result.text);
-          await load();
-        }),
-    });
-    settingsBody.append(
-      ui.field('场景预设', sceneSelect),
-      sceneButton,
-      ui.field('保留天数', retentionInput),
-      retentionButton,
-      ui.field('注入预算', budgetInput),
-      budgetButton,
-    );
+    // 与另一个家族面板逐字相同的设置段：实现只有顶层一份。
+    renderFamilySettings(state, { body: settingsBody, ui, act, call, showOk, load });
   }
 
   async function load() {
@@ -2553,6 +2486,8 @@ export const sandbox = {
   ],
   messageType: 'humanlike-sandbox',
   messageIdPattern: /^[A-Za-z0-9._-]{1,64}$/,
+  /** 父页发往帧的单条消息上限：只发展示所需的最小数据。 */
+  maxMessageBytes: 64 * 1024,
   csp(nonce) {
     const script =
       typeof nonce === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(nonce)
@@ -2572,6 +2507,8 @@ export const sandbox = {
       "worker-src 'none'",
       "base-uri 'none'",
       "form-action 'none'",
+      // 纵深防御：支持的实现上禁止帧自我导航外带（主流浏览器暂不支持）。
+      "navigate-to 'none'",
     ].join('; ');
   },
   document(options = {}) {
@@ -2647,7 +2584,14 @@ export const sandbox = {
       post(message) {
         const data = { type: rules.messageType, ...message };
         if (!rules.isMessage(data)) throw new Error('沙箱消息不符合协议');
-        frame.contentWindow?.postMessage(data, '*');
+        // 只发 JSON 可表示、有上限的数据：函数/符号等宿主对象不发给帧，
+        // 也不允许一次塞进整份台账或聊天原文。createFrame 自己不发送任何东西。
+        const text = JSON.stringify(data);
+        if (text === undefined) throw new Error('沙箱消息不能序列化');
+        if (new TextEncoder().encode(text).length > rules.maxMessageBytes) {
+          throw new Error('沙箱消息超过上限：只发展示所需的最小数据');
+        }
+        frame.contentWindow?.postMessage(JSON.parse(text), '*');
       },
       dispose() {
         view?.removeEventListener('message', handle);

@@ -31,10 +31,7 @@ import {
 } from '../src/index.ts';
 import {
   DEFAULT_PACK_DIR,
-  GROUP_SESSION,
-  MODULE_MARKERS,
   READ_TOOLS,
-  SESSION_A,
   askPrivate,
   assertInjected,
   assertNotInjected,
@@ -47,7 +44,7 @@ import {
 } from './helpers/default-pack.ts';
 import { ManualClock } from './helpers/clock.ts';
 import { tempDir } from './helpers/pack.ts';
-import { PACKAGE_DIR, isFailed, textOf } from './helpers/world.ts';
+import { isFailed, textOf } from './helpers/world.ts';
 
 /** 全部只读工具：授予 A 级后各模块都能挂载。 */
 const ALL_READ_TOOLS = [

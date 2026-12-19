@@ -268,10 +268,6 @@ export const TELLS: readonly TellDef[] = [
   },
 ];
 
-export const TELL_BY_KEY: ReadonlyMap<TellKey, TellDef> = new Map(
-  TELLS.map((tell) => [tell.key, tell] as const),
-);
-
 export interface TellHit {
   readonly key: TellKey;
   readonly label: string;

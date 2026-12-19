@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto';
 import type { WorldHost } from 'cortico/core/types.ts';
 import type { Clock } from '../clock.ts';
 import { WORLD_ID, type PackIdentity } from '../identity.ts';
+import type { RecordIntegrity } from '../integrity.ts';
 import { messageOf } from '../util.ts';
 import { effectiveIntervalMinutes, readProactiveConfig, type ProactiveConfig } from './config.ts';
 import { ProactiveLedger } from './ledger.ts';
@@ -61,6 +62,10 @@ export interface ProactiveSchedulerOptions {
   readonly currentEnablement?: () => string | undefined;
   /** 发送前复核授权；缺省不复核（只有测试会省略）。 */
   readonly authorization?: (intent: ProactiveIntent) => ProactiveAuthorizationCheck;
+  /** 台账完整性：给了就签名并核签（生产由 World 传入）。 */
+  readonly integrity?: RecordIntegrity;
+  /** 台账成功落盘后的通知（基线更新）。 */
+  readonly onWrite?: () => void;
 }
 
 export interface ProactiveQuotaView {
@@ -150,7 +155,10 @@ export class ProactiveScheduler {
 
   constructor(opts: ProactiveSchedulerOptions) {
     this.opts = opts;
-    this.ledger = new ProactiveLedger(opts.ledgerPath);
+    this.ledger = new ProactiveLedger(opts.ledgerPath, {
+      ...(opts.integrity === undefined ? {} : { integrity: opts.integrity }),
+      ...(opts.onWrite === undefined ? {} : { onWrite: opts.onWrite }),
+    });
   }
 
   get ledgerPath(): string {

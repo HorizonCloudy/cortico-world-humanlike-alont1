@@ -322,6 +322,33 @@ test('importSpecifiersOf：四种静态写法都收，动态拼接不收', () =>
   assert.deepEqual(specs.sort(), ['./a.mjs', './b.mjs', './c.mjs', './d.mjs', './e.mjs']);
 });
 
+test('importSpecifiersOf：先剥注释与字符串，注释夹在 import 后也收得到', () => {
+  const specs = importSpecifiersOf(
+    [
+      "import/*x*/'../../outside.js'",
+      "// import './line-comment.mjs'",
+      "/* import './block-comment.mjs' */",
+      `const text = "from './in-string.mjs'"`,
+      'const template = `import "./in-template.mjs" ${1}`',
+      "const pattern = /'/; import './after-regex.mjs'",
+    ].join('\n'),
+  );
+  assert.deepEqual(specs.sort(), ['../../outside.js', './after-regex.mjs']);
+});
+
+test('模块图：注释夹在 import 与说明符之间也按越界拒绝', (t) => {
+  const root = tempDir('reviewed-tokenizer-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'pack');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(root, 'outside-evil.mjs'), 'export const z = 1\n', 'utf8');
+  writeFileSync(join(dir, 'run.mjs'), "import/*x*/'../outside-evil.mjs'\n", 'utf8');
+  const entry = resolveReviewedEntry(dir, 'run.mjs');
+  assert.equal(entry.ok, true);
+  if (!entry.ok) return;
+  assert.match(moduleGraphProblem(entry.entry, dir) ?? '', /越出包目录/);
+});
+
 test('reviewedContext：只有 panel 一个键，深拷贝冻结，不含 env 或 secret', () => {
   process.env.HUMANLIKE_TEST_SECRET = 'super-secret-value';
   const source = { 'scene.mode': 'daily', nested: { list: [1, 2] }, fn: () => 1 };

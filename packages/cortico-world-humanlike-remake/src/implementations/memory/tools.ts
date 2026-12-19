@@ -15,7 +15,6 @@ import type {
   ImplementationResult,
   RegisteredImplementation,
 } from '../../registry.ts';
-import { messageOf } from '../../util.ts';
 import {
   ImplementationArgError,
   argText,
@@ -29,7 +28,7 @@ import {
 import { clipText, compareId, importanceOf, memoryHash, normalizeImportance, normalizeMime, redactMemoryText } from './embedding.ts';
 import { imageDescriptor, latestImageBlob, resolveBlob } from './images.ts';
 import { dateStamp, whoTag } from './note.ts';
-import { driftHints, personMetaOf, rebuildDerived } from './relations.ts';
+import { driftHints, rebuildDerived } from './relations.ts';
 import { generateCandidates, reviewCountsInScope } from './review.ts';
 import { MEMORY_TOP_K, retrieveInScope } from './retrieve.ts';
 import {

@@ -30,11 +30,6 @@ export function scopeLabel(scope: AuthorizationScope): string {
   return `${scope.kind}:${scopeId(scope)}`;
 }
 
-/** 键编码的一段：kind 与 id 分开，避免不同 kind 的同名 id 相撞。 */
-export function scopeKey(scope: AuthorizationScope): readonly [string, string] {
-  return [scope.kind, scopeId(scope)];
-}
-
 /** 两个范围是否相同：只比 kind 与 id，不比字符串拼接结果。 */
 export function sameScope(a: AuthorizationScope, b: AuthorizationScope): boolean {
   if (a.kind !== b.kind) return false;

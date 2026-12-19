@@ -55,7 +55,7 @@ import {
 } from 'humanlike-playbook-schema';
 import type { ModuleManifest, PanelFieldSpec, ToolBinding, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
 import { checkArgs, oneStringArg } from './args.ts';
-import { modulePromptText, mountedModulesOfChannel, promptTextOf } from './channels.ts';
+import { modulePromptText, mountedModulesOfChannel } from './channels.ts';
 import { HUMANLIKE_REMAKE_CONFIG_GROUP, type HumanlikeRemakeSection } from './config.ts';
 import { DATA_NAMESPACE, ENV_PROMPT_KEY, WORLD_ID, toolIdProblem, toolRef as makeToolRef, type PackIdentity, type ToolRef } from './identity.ts';
 import { AuthorizationLedger } from './ledger.ts';
@@ -116,6 +116,7 @@ import {
 import {
   loadPack,
   builtinPacksRoot,
+  readPackDirectory,
   resolvePacksRoot,
   type LoadedPack,
   type PackLoadResult,
@@ -156,6 +157,8 @@ import {
 } from './implementations/humanizer.ts';
 import { ModuleStateStore } from './state.ts';
 import { RecordIntegrity, resolveIntegrityKey } from './integrity.ts';
+import { INTEGRITY_KEY_FILE } from './integrity.ts';
+import { fingerprintFiles } from './packs/fingerprint.ts';
 import { GuardCanary } from './guard.ts';
 import {
   StartupBaseline,
@@ -195,6 +198,7 @@ import {
 } from './turn.ts';
 import type { EvaluatedPlan, TurnContext, UnevaluableModule } from './turn.ts';
 import { isAborted, isRecord, messageOf, sha256, stableJson } from './util.ts';
+import { readJsonFile } from './io.ts';
 
 export { TOOL_EXEC, TOOL_LIST };
 
@@ -478,6 +482,7 @@ export class HumanlikeRemakeWorld implements World {
       integrity,
       now: () => this.clock.wallNow(),
       canWrite: () => this.writerBlocked('guard'),
+      onPersist: () => this.baseline.noteWrite(['guard']),
     });
     // 授权台账与待确认队列都在壳自己的命名空间里，不进包目录。
     const enablementId = () => this.enablement.id();
@@ -520,6 +525,7 @@ export class HumanlikeRemakeWorld implements World {
     this.receipts = new ReceiptStore(join(dir, 'receipts.json'), {
       now: () => this.clock.wallNow(),
       integrity,
+      onWrite: () => this.baseline.noteWrite(['receipts']),
     });
     this.journal = new OperationJournal({
       receipts: this.receipts,
@@ -537,6 +543,9 @@ export class HumanlikeRemakeWorld implements World {
       currentEnablement: () => this.enablement.id(),
       // 发送前复核授权：撤销、过期、重启后旧意图不再发。
       authorization: (intent) => this.checkProactiveAuthorization(intent),
+      // 台账与其它记录共用同一套 HMAC；自己的写入同步进基线。
+      integrity,
+      onWrite: () => this.baseline.noteWrite(['proactive']),
     });
     this.implementations = opts.implementations ?? IMPLEMENTATIONS;
     this.packState = this.loadCurrentPack();
@@ -547,6 +556,7 @@ export class HumanlikeRemakeWorld implements World {
       integrity,
       compute: (item) => this.baselineItem(item),
       canWrite: () => this.writerBlockedLegacyOnly('panel'),
+      priorState: () => this.priorStateOf(dir),
       now: () => this.clock.wallNow(),
     });
     this.refreshPrefix();
@@ -572,15 +582,80 @@ export class HumanlikeRemakeWorld implements World {
         return fileDigest(join(dir, 'pending.json'));
       case 'overrides':
         return fileDigest(join(dir, 'overrides.json'));
+      case 'receipts':
+        return fileDigest(join(dir, 'receipts.json'));
+      case 'guard':
+        return fileDigest(join(dir, 'guard.json'));
+      case 'isolation':
+        return fileDigest(join(dir, 'isolation.json'));
+      case 'trust':
+        return fileDigest(join(dir, 'reviewed-trust.json'));
+      case 'proactive':
+        return fileDigest(join(dir, 'proactive.json'));
       case 'packs':
-        // 只记包目录清单：启用的包 id 在 config 段里，已经在同一份基线中。
-        return `sha256:${sha256(
-          stableJson({
-            builtin: directoryNames(builtinPacksRoot(this.opts.packageDir)),
-            user: directoryNames(resolvePacksRoot(this.opts.dataDir, this.opts.cfg.packsRoot)),
-          }),
-        )}`;
+        return this.packsFingerprint();
     }
+  }
+
+  /**
+   * 已挂载包的内容指纹：目录名 + 每个包的文件内容指纹（与替换台账同一个
+   * fingerprintFiles），不是只哈希目录名。包内文件被改、被换、被加都看得出来。
+   */
+  private packsFingerprint(): string {
+    const roots = [
+      ['builtin', builtinPacksRoot(this.opts.packageDir)],
+      ['user', resolvePacksRoot(this.opts.dataDir, this.opts.cfg.packsRoot)],
+    ] as const;
+    const parts: Record<string, Record<string, string>> = {};
+    for (const [label, root] of roots) {
+      const entries: Record<string, string> = {};
+      for (const name of directoryNames(root)) {
+        try {
+          entries[name] = fingerprintFiles(readPackDirectory(join(root, name)));
+        } catch (error) {
+          entries[name] = `unreadable:${messageOf(error)}`;
+        }
+      }
+      parts[label] = entries;
+    }
+    return `sha256:${sha256(stableJson(parts))}`;
+  }
+
+  /**
+   * 基线缺失时的交叉存在性判定：任何**已签名**的受管文件，或数据目录里
+   * 已知旧档之外的其它内容，都说明「不是第一次启动」。
+   * 无签名的旧档不算（那是首次迁移的正常输入）；integrity.key 与 baseline.json
+   * 是启动自己会生成的，也不算。
+   */
+  private priorStateOf(dir: string): string | undefined {
+    const managed = [
+      'settings.json',
+      'pending.json',
+      'overrides.json',
+      'receipts.json',
+      'guard.json',
+      'isolation.json',
+      'reviewed-trust.json',
+      'proactive.json',
+    ];
+    for (const name of managed) {
+      const read = readJsonFile(join(dir, name));
+      if (!read.ok || !isRecord(read.value)) continue;
+      const value = read.value;
+      // 回执文件是「每条回执自带 mac + 顶层 integrity 标记」，不是顶层 mac。
+      const signed =
+        name === 'receipts.json'
+          ? value['integrity'] !== undefined ||
+            (Array.isArray(value['receipts']) &&
+              value['receipts'].some((item) => isRecord(item) && item['mac'] !== undefined))
+          : this.integrity.verify(value) === 'ok';
+      if (signed) return `${name}（已签名）`;
+    }
+    // 包目录在首次启动前就可能有（用户先导入包再启用），不算可疑内容；
+    // 其余目录/文件（尤其 state/）说明这个数据目录已经被用过。
+    const known = new Set([...managed, INTEGRITY_KEY_FILE, 'baseline.json', 'packs']);
+    const others = directoryNames(dir).filter((name) => !known.has(name));
+    return others.length === 0 ? undefined : `数据目录里有 ${others.slice(0, 5).join('、')}`;
   }
 
   /**
@@ -596,6 +671,9 @@ export class HumanlikeRemakeWorld implements World {
     if (snapshot.state === 'ok' && snapshot.note !== undefined) {
       host.log.info(`人味·重制：${snapshot.note}`);
     }
+    // 只在基线状态正常（存在且签名有效，或是刚建立的无先前状态）时迁移旧档；
+    // 异常期间不把可疑内容签成合法。
+    if (snapshot.state !== 'ok') return;
     this.sealLegacyStores(host);
   }
 
@@ -986,6 +1064,14 @@ export class HumanlikeRemakeWorld implements World {
   /** 模块状态的根目录：附注渲染与工具执行共用同一处，不各拼一次路径。 */
   private stateRoot(): string {
     return join(this.opts.dataDir, DATA_NAMESPACE, 'state');
+  }
+
+  /** 隔离选择表：与其它台账共用同一套 HMAC，自己的写入同步进基线。 */
+  private isolationStore(): IsolationStore {
+    return new IsolationStore(this.opts.dataDir, {
+      integrity: this.integrity,
+      onWrite: () => this.baseline.noteWrite(['isolation']),
+    });
   }
 
   /**
@@ -2539,7 +2625,7 @@ export class HumanlikeRemakeWorld implements World {
     const pack = this.packState.ok ? this.packState.pack : undefined;
     if (pack === undefined) return { pack: null, options: ISOLATION_OPTIONS };
     const hash = this.packContentHash(pack);
-    const store = new IsolationStore(this.opts.dataDir);
+    const store = this.isolationStore();
     return {
       pack: { id: pack.playbook.id, version: pack.playbook.version, hash },
       choice: store.lookup(pack.playbook.id, hash),
@@ -2569,7 +2655,7 @@ export class HumanlikeRemakeWorld implements World {
     }
 
     const hash = this.packContentHash(pack);
-    const lookup = new IsolationStore(this.opts.dataDir).lookup(pack.playbook.id, hash);
+    const lookup = this.isolationStore().lookup(pack.playbook.id, hash);
     const files = manifestEntriesOf([...pack.files].map(([path, text]) => ({ path, text })));
     const runs: ModuleCodeRun[] = [];
     for (const module of withCode) {
@@ -2636,7 +2722,7 @@ export class HumanlikeRemakeWorld implements World {
     const blocked = this.writerBlocked('panel');
     if (blocked !== undefined) throw new Error(`隔离级别保存被拒：${blocked}`);
     const hash = this.packContentHash(pack);
-    const store = new IsolationStore(this.opts.dataDir);
+    const store = this.isolationStore();
     store.choose(pack.playbook.id, hash, level);
     await this.runPackModuleCode();
     return {

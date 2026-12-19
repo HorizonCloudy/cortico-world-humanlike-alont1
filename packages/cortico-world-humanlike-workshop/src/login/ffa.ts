@@ -2,8 +2,8 @@
  * FFA Hub 的 OIDC 授权码登录（S256 PKCE + state + nonce）。
  *
  * 边界：
- * - discovery 的每个端点（授权、token、JWKS、userinfo）都过 login-net 的同一张允许清单；
- *   issuer 必须存在且严格等于 https://ffahub.net。
+ * - discovery 的每个端点（授权、token、JWKS、userinfo）必须先与 issuer 同 origin
+ *   （https://ffahub.net），再过多 login-net 的同一张允许清单；issuer 必须存在且严格相等。
  * - /token 的客户端认证方式读 discovery 的 token_endpoint_auth_methods_supported，
  *   只支持 client_secret_basic（OIDC 缺省）与 client_secret_post。
  * - 回调地址只解析、绝不请求；redirect URI 按登记值逐项比较，不只比 origin + pathname。
@@ -90,7 +90,10 @@ function readTokenAuthMethod(value: unknown): LoginResult<TokenAuthMethod> {
   );
 }
 
-/** discovery 的每个端点都过同一张允许清单；issuer 必须存在且逐字相等。 */
+/**
+ * discovery 的每个端点都必须与 issuer 同 origin（https://ffahub.net）；
+ * 允许清单只是第二道，不替 issuer 主机背书。
+ */
 export function readDiscovery(value: unknown): LoginResult<FfaEndpoints> {
   if (!isRecord(value)) return loginFailure('E_LOGIN_JSON', 'discovery 不是 JSON 对象');
   if (value['issuer'] !== FFA_ISSUER) {
@@ -103,6 +106,14 @@ export function readDiscovery(value: unknown): LoginResult<FfaEndpoints> {
     }
     const checked = checkLoginUrl(raw.trim());
     if (!checked.ok) return checked;
+    // 第一道：端点必须钉在 issuer 主机上。允许清单（checkLoginUrl）只管「能不能连」，
+    // 不能把 github.com 之类的其它允许主机变成 FFA 的端点。
+    if (checked.value.origin !== FFA_ISSUER) {
+      return loginFailure(
+        'E_LOGIN_CONFIG',
+        `discovery 的 ${key} 必须是 ${FFA_ISSUER} 的地址（origin 是 ${checked.value.origin}）`,
+      );
+    }
     return { ok: true, value: checked.value.toString() };
   };
   const authorization = endpoint('authorization_endpoint');

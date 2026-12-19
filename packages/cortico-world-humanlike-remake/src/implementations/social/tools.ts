@@ -17,7 +17,6 @@ import type {
   RegisteredImplementation,
   TurnNoteContext,
 } from '../../registry.ts';
-import type { ImplementationState } from '../../state.ts';
 import { messageOf } from '../../util.ts';
 import {
   ImplementationArgError,
@@ -45,7 +44,6 @@ import {
 import {
   SOCIAL_OBSERVE_LIMIT,
   SOCIAL_OBSERVE_MAX,
-  SOCIAL_RETENTION_DAYS,
   type LexEntry,
   type SceneName,
   type SocialData,
