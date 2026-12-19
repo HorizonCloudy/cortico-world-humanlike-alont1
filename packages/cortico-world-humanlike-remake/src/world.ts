@@ -132,6 +132,7 @@ import {
 import { OperationJournal, execFailure, execRejection } from './operation-journal.ts';
 import {
   IMPLEMENTATIONS,
+  MODULE_REGISTRY,
   TURN_NOTE_MODULE_PROVIDERS,
   TURN_NOTE_PROVIDERS,
   type FetchPort,
@@ -139,8 +140,9 @@ import {
   type PersonProfile,
   type RegisteredImplementation,
 } from './registry.ts';
+import { MEMORY_MODULE_ID } from './modules/registrations.ts';
 import { personProfileOf } from './implementations/affinity.ts';
-import { MEMORY_PANEL, MEMORY_PANEL_FACTS, MEMORY_RETENTION_DAYS, invokeMemoryPanel } from './implementations/memory.ts';
+import { MEMORY_PANEL_FACTS, MEMORY_RETENTION_DAYS, invokeMemoryPanel } from './implementations/memory.ts';
 import { SOCIAL_MODULE_SWITCH_KEY, SOCIAL_PANEL, invokeSocialPanel } from './implementations/social.ts';
 import { EMOTION_MODULE_SWITCH_KEY, EMOTION_PANEL, invokeEmotionPanel } from './implementations/emotion.ts';
 import { CORPUS_PANEL, invokeCorpusPanel } from './implementations/corpus.ts';
@@ -226,6 +228,13 @@ export function mountedModuleIdOf(line: string): string | undefined {
 
 /** 生产网络端口：只转发到全局 fetch，实现拿不到别的全局对象。 */
 const GLOBAL_FETCH: FetchPort = (url, init) => globalThis.fetch(url, init);
+
+/**
+ * 记忆模块的面板身份：面板 id 与开关键只在子模块注册表里写一次。
+ * 注册表在加载期已对账；这里取不到就是编程错误，直接抛错。
+ */
+const MEMORY_PANEL_ID = MODULE_REGISTRY.requirePanelId(MEMORY_MODULE_ID);
+const MEMORY_MODULE_SWITCH = MODULE_REGISTRY.requireSwitchKey(MEMORY_MODULE_ID);
 
 /**
  * 一次模块受审代码的运行记录（面板只读显示）：
@@ -1653,7 +1662,7 @@ export class HumanlikeRemakeWorld implements World {
           description: '查看静默时段、间隔、额度与待发意图；接受或婉拒一次联系，婉拒会拉长下一次间隔。',
         },
         {
-          id: MEMORY_PANEL,
+          id: MEMORY_PANEL_ID,
           title: '记忆维护',
           description:
             '查看记忆后端状态，搜索与过滤，固定/编辑/合并/删除/看邻域；人物向量、关系边与审核队列；重建、压缩、导出、导入与清空。',
@@ -1730,7 +1739,7 @@ export class HumanlikeRemakeWorld implements World {
         args,
       );
     }
-    if (panel === MEMORY_PANEL) return this.invokeMemoryPanel(method, args);
+    if (panel === MEMORY_PANEL_ID) return this.invokeMemoryPanel(method, args);
     if (panel === SOCIAL_PANEL) return this.invokeSocialPanel(method, args);
     if (panel === EMOTION_PANEL) return this.invokeEmotionPanel(method, args);
     if (panel === CORPUS_PANEL) return this.invokeCorpusPanel(method, args);
@@ -1831,8 +1840,9 @@ export class HumanlikeRemakeWorld implements World {
   private invokeMemoryPanel(method: string, args: unknown[]): unknown {
     if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
     const pack = this.packState.pack;
+    const owned = MODULE_REGISTRY.implementationIdsOf(MEMORY_MODULE_ID);
     const module = pack.modules.find((item) =>
-      item.tools.some((tool) => tool.implementation.startsWith('builtin.memory_')),
+      item.tools.some((tool) => owned.includes(tool.implementation)),
     );
     if (module === undefined) throw new Error('当前包没有记忆模块');
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
@@ -1847,7 +1857,7 @@ export class HumanlikeRemakeWorld implements World {
           pack: { id: pack.playbook.id, version: pack.playbook.version },
           module: {
             id: module.id,
-            enabled: this.moduleEnabled(pack, module.enabledBy ?? 'memory.enabled'),
+            enabled: this.moduleEnabled(pack, module.enabledBy ?? MEMORY_MODULE_SWITCH),
           },
           preset: this.presetOf(pack),
           presetSupported: this.presetSupported(pack),
@@ -2050,7 +2060,7 @@ export class HumanlikeRemakeWorld implements World {
    * 工具和附注提供者拿不到整份原始面板。
    */
   private modulePanelPort(pack: LoadedPack, module: ModuleManifest): (key: string) => unknown {
-    const reads = module.reads ?? [];
+    const reads = MODULE_REGISTRY.readsOf(pack.playbook.id, module);
     if (reads.length === 0) return () => undefined;
     const { specs } = this.panelDocumentOf(pack);
     const values = this.ledger.panelValues(pack.playbook.id);
@@ -2069,9 +2079,10 @@ export class HumanlikeRemakeWorld implements World {
     pack: LoadedPack,
     module: ModuleManifest,
   ): Readonly<Record<string, unknown>> | undefined {
-    if (module.reads === undefined || module.reads.length === 0) return undefined;
+    const reads = MODULE_REGISTRY.readsOf(pack.playbook.id, module);
+    if (reads.length === 0) return undefined;
     const { specs } = this.panelDocumentOf(pack);
-    return resolvePanelReads(module.reads, specs, this.ledger.panelValues(pack.playbook.id));
+    return resolvePanelReads(reads, specs, this.ledger.panelValues(pack.playbook.id));
   }
 
   /**

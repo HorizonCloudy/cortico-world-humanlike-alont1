@@ -203,6 +203,12 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 
 包内可以有代码（`.js/.mjs`）、脚本（`.sh/.ps1/.py` 等）与沙箱 UI（`.html/.svg`），但必须在根清单 `code` / `scripts` / `ui` 里显式声明；二进制与程序一律拒绝。单文件包的 `manifest.files` 记录每个文件的类型、sha256 与大小，代码包还要求作者 Ed25519 签名与 TOFU 公钥信任锚；脚本包安装时选隔离级别（worker 默认 / 子进程 + 权限模型 / 阻断），选择按「包 id + 内容哈希」保存。完整边界与逐字措辞见 [`docs/security/reviewed-code.md`](docs/security/reviewed-code.md)。
 
+壳内另有一层**子模块注册表**（`src/modules/`），把「一个模块是谁」收在一处：
+
+- 包侧 `ModuleManifest` 仍是数据（when / inject / prompt / tools / reads / requires），随包加载；壳内 `ModuleRegistration` 只静态登记实现绑定、当轮附注提供者与面板身份（模块开关、维护面板 id）。`RegisteredModule` 是 `manifest + 登记项` 的运行期视图，另给 `reads` / `requires` 的规范化视图。
+- 加载期一次对账：登记的实现必须有运行时实现；工具附注提供者必须指向本模块登记的实现；模块 id、面板 id、面板键与附注提供者 id 不得重复。任一不满足直接失败，不静默落空。
+- 目前 `humanlike-memory/memory` 与 `humanlike-default/learn` 已迁入；其余模块继续走旧路径，按需登记。同名模块在别的包里不借用身份（运行期视图按包 id 校验）。
+
 ## 包加载
 
 - 两类包分开：**内置包**随壳分发，在 `<packageDir>/packs`（程序目录，只读）；**用户包**在 `packsRoot`（缺省 `<dataDir>/humanlike-remake/packs`）。

@@ -11,13 +11,16 @@ import type { ToolOutcome } from 'cortico/core/types.ts';
 import { moduleSwitchKey, sessionScope } from '../../src/index.ts';
 import type { Clock } from '../../src/clock.ts';
 import type { FetchPort } from '../../src/registry.ts';
+import { MODULE_REGISTRY } from '../../src/registry.ts';
+import { MEMORY_MODULE_ID, MEMORY_PACK_ID } from '../../src/modules/registrations.ts';
 import { makeFakeHost } from './fake-host.ts';
 import type { FakeHost } from './fake-host.ts';
 import { writeSettings } from './grants.ts';
 import { packHarness, type PackHarness } from './pack-harness.ts';
 import { PACKAGE_DIR, ask, callExec, isFailed, textOf } from './world.ts';
 
-export const MEMORY_PACK_ID = 'humanlike-memory';
+// 包与模块身份来自壳内注册表，夹具不再手写一份。
+export { MEMORY_MODULE_ID, MEMORY_PACK_ID };
 export const MEMORY_PACK_VERSION = '0.1.0';
 export const MEMORY_PACK_DIR = join(PACKAGE_DIR, 'packs', MEMORY_PACK_ID);
 
@@ -225,11 +228,11 @@ export function memoryInvokePanel(h: MemoryHarness, method: string, args: unknow
   return invoke('authorization', method, args);
 }
 
-/** 记忆维护面板 RPC（panel id = memory）。 */
+/** 记忆维护面板 RPC（panel id 来自注册表）。 */
 export function memoryPanel(h: MemoryHarness, method: string, args: unknown[] = []): Promise<unknown> {
   const invoke = h.world.webUi().invoke;
   if (invoke === undefined) throw new Error('壳没有面板 RPC');
-  return invoke('memory', method, args);
+  return invoke(MODULE_REGISTRY.requirePanelId(MEMORY_MODULE_ID), method, args);
 }
 
 /**

@@ -16,11 +16,9 @@ import { PULSE_NOW, PULSE_UPDATE } from './implementations/pulse.ts';
 import { VOICE_COLLECT, VOICE_SUMMARY } from './implementations/voice.ts';
 import { FEELING_FEEL, FEELING_NOW, FEELING_WAKE } from './implementations/feeling.ts';
 import { CLOCK_NOW } from './implementations/clock.ts';
-import { LEARN_FORGET, LEARN_NOTE, LEARN_QUERY, LEARN_RECALL } from './implementations/learn.ts';
 import { REAL_DESK, REAL_ENV } from './implementations/real.ts';
 import { LOCAL_DICTIONARY } from './implementations/local-dictionary.ts';
 import { PROACTIVE_INTENT } from './implementations/proactive-intent.ts';
-import { MEMORY_IMPLEMENTATIONS, MEMORY_TURN_NOTE } from './implementations/memory.ts';
 import { SOCIAL_IMPLEMENTATIONS, socialTurnNote as SOCIAL_TURN_NOTE } from './implementations/social.ts';
 import { EMOTION_IMPLEMENTATIONS, emotionTurnNote as EMOTION_TURN_NOTE } from './implementations/emotion.ts';
 import { CORPUS_IMPLEMENTATIONS, corpusTurnNote as CORPUS_TURN_NOTE } from './implementations/corpus.ts';
@@ -29,6 +27,8 @@ import {
   humanizerModuleKey,
 } from './implementations/humanizer.ts';
 import { ImplementationArgError } from './implementations/shared.ts';
+import { MODULE_IMPLEMENTATIONS, MODULE_REGISTRATIONS } from './modules/registrations.ts';
+import { createModuleRegistry } from './modules/registry.ts';
 
 // 错误形状的唯一来源在 implementations/shared.ts（实现先于本文件加载，不能反向引用）；
 // 对外仍从 registry 导入，operation-journal 与测试的用法不变。
@@ -305,14 +305,11 @@ export interface RegisteredTurnNoteProvider {
 }
 
 /**
- * 只挂在工具上的附注提供者：实现 id → 渲染函数（工具本身仍由授权服务判定）。
- * memory 的附注挂在 `builtin.memory_recall` 上：它是模块「文本记忆」启用的标志性工具，
- * 附注内容由 MEMORY_TURN_NOTE 统一渲染（与 memory_recall 的检索管线同源），
- * 不按单个工具各写一份。social 同理挂在 `builtin.social_recall` 上，
- * emotion 挂在 `builtin.emotion_recall` 上（场景预设还可以要求收掉静态正文）。
+ * 还没迁入子模块注册表的工具附注提供者：实现 id → 渲染函数
+ * （工具本身仍由授权服务判定）。social / emotion / corpus 保持旧路径；
+ * memory 已由 MODULE_REGISTRY 登记，不在这里手写。
  */
-const TOOL_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
-  ['builtin.memory_recall', MEMORY_TURN_NOTE],
+const LEGACY_TOOL_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
   ['builtin.social_recall', SOCIAL_TURN_NOTE],
   ['builtin.emotion_recall', EMOTION_TURN_NOTE],
   ['builtin.corpus_recall', CORPUS_TURN_NOTE],
@@ -320,16 +317,6 @@ const TOOL_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
 
 /** 模块级提供者：没有工具绑定，按「包/模块」找到。 */
 const MODULE_NOTE_PROVIDERS: readonly RegisteredTurnNoteProvider[] = [HUMANIZER_CALIBRATE];
-
-/**
- * 当轮附注的动态提供者：实现 id → 渲染函数。
- * 模块声明 turn_event 且绑定了这里的实现时，壳在静态正文之后追加它的输出。
- * 没有登记的实现不产生动态附注。
- */
-export const TURN_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
-  ...TOOL_NOTE_PROVIDERS,
-  ...MODULE_NOTE_PROVIDERS.map((provider) => [provider.id, provider.provide] as const),
-]);
 
 /**
  * 模块级附注提供者：`<包 id>/<模块 id>` → 提供者 id。
@@ -363,25 +350,50 @@ const ALL: readonly RegisteredImplementation[] = [
   FEELING_FEEL,
   FEELING_WAKE,
   CLOCK_NOW,
-  LEARN_RECALL,
-  LEARN_NOTE,
-  LEARN_FORGET,
-  LEARN_QUERY,
   REAL_DESK,
   REAL_ENV,
-  // 家族包 humanlike-memory（#16）：索引、检索与注入同源，工具只做薄封装。
-  ...MEMORY_IMPLEMENTATIONS,
   // 家族包 humanlike-social（#18）：画像、审核与隐私裁剪；零模型、零联网。
   ...SOCIAL_IMPLEMENTATIONS,
   // 家族包 humanlike-emotion（#19）：八轴、归因、按人衰减与情绪记忆；零模型、零联网。
   ...EMOTION_IMPLEMENTATIONS,
   // 家族包 humanlike-corpus（#20）：四种导入源、BM25 召回、口风统计与梗词候选；零模型。
   ...CORPUS_IMPLEMENTATIONS,
+  // 已迁入子模块注册表的实现（humanlike-memory/memory、humanlike-default/learn）：
+  // 归属只在 src/modules/registrations.ts 写一次，这里只汇总具体对象。
+  ...MODULE_IMPLEMENTATIONS,
 ];
 
 export const IMPLEMENTATIONS: ReadonlyMap<string, RegisteredImplementation> = new Map(
   ALL.map((implementation) => [implementation.id, implementation] as const),
 );
+
+/**
+ * 子模块注册表：模块身份的唯一来源（实现绑定、附注提供者、面板键、reads/requires 视图）。
+ * 加载期对账在 createModuleRegistry 里一次做完：登记项必须有运行时实现，
+ * 附注提供者必须指向本模块登记的实现，模块 id / 面板 id / 面板键不得重复。
+ */
+export const MODULE_REGISTRY = createModuleRegistry(MODULE_REGISTRATIONS, IMPLEMENTATIONS);
+
+/**
+ * 只挂在工具上的附注提供者：实现 id → 渲染函数（工具本身仍由授权服务判定）。
+ * 已登记模块由注册表给出：memory 的附注挂在 `builtin.memory_recall` 上，
+ * 内容是 MEMORY_TURN_NOTE（与检索管线同源），不按单个工具各写一份。
+ * social / emotion / corpus 仍走旧路径（场景预设还可以要求收掉静态正文）。
+ */
+const TOOL_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
+  ...MODULE_REGISTRY.toolNotes(),
+  ...LEGACY_TOOL_NOTE_PROVIDERS,
+]);
+
+/**
+ * 当轮附注的动态提供者：实现 id → 渲染函数。
+ * 模块声明 turn_event 且绑定了这里的实现时，壳在静态正文之后追加它的输出。
+ * 没有登记的实现不产生动态附注。
+ */
+export const TURN_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
+  ...TOOL_NOTE_PROVIDERS,
+  ...MODULE_NOTE_PROVIDERS.map((provider) => [provider.id, provider.provide] as const),
+]);
 
 // 附注提供者对账（加载期一次做完，不静默落空）：
 // - 工具绑定的提供者必须有运行时实现；

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 子模块注册表（架构深化 #1）：壳内新增 `src/modules/`（类型、注册表、按模块 id 的实现/附注/面板键/reads/requires 查询与加载期对账）。包侧 `ModuleManifest` 仍是数据；壳内 `ModuleRegistration` 静态登记实现绑定、附注提供者与面板键，`RegisteredModule` 是两者的运行期视图。`humanlike-memory/memory` 与 `humanlike-default/learn` 已迁入，其余模块保持旧路径。加载期对账覆盖缺实现、附注提供者不指向本模块实现、重复模块 id / 面板 id / 面板键 / 附注提供者；memory 的面板 id、开关键与附注绑定改由注册表查询，行为与迁移前一致。
 - FFA 安装配对与内容分发（#33）：World 内置配对客户端（begin/prove/poll/confirm/release/status）与 `ffa-pairing` 面板。Hub 基址可配且先规范化（主机小写、默认端口与末尾斜杠去掉）；`issuer` 永远严格等于 `https://ffahub.net`；`expiresIn` 按协议封顶五分钟；`deviceId = sha256(十六进制 adminKey)` 与参考实现一致，adminKey 不保留、不上送。
 - 安装凭据只在面板显式确认后经 `ctx.storeSecret` 写入宿主密钥（明文 `.env` 0600），值是恰好六字段的紧凑 JSON；主体先 trim 并拒绝空白；保存前复核当前 serviceId/audience；解除配对先中止在途请求、递增代次，再写墓碑值。浏览器端在解除或终态失败后清空本地短码/待保存授权，联网同意改为复选框并在每次动作后复位。
 - 联网守卫与语料导入共用 `src/net/`：地址分类按字节（含 IPv6 内嵌 IPv4）、DNS 解析也在超时赛跑内、请求前后各核对一次、禁重定向、超时、字节上限、不重试。`serviceFetch` 先过总开关，非 2xx 作为 `ok=false` 返回；`hub_not_found` 改名为 `not_found`。
