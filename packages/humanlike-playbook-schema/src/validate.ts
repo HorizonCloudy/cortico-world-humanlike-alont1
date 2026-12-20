@@ -20,6 +20,8 @@ import {
   type PackMeta,
 } from './meta.ts'
 import { panelEntries } from './panel.ts'
+import { RULE_MAX_PER_MODULE, readRuleDeclaration, readRuleLimits } from './rules.ts'
+import type { RuleDeclaration, RuleLimits } from './rules.ts'
 import { STATE_MAX_PER_MODULE, readStateDeclaration } from './state.ts'
 import type { StateDeclaration } from './state.ts'
 import {
@@ -594,6 +596,7 @@ function validateModules(
     validatePanelPlaceholders(files, prompt, reads, path, ctx)
 
     const state = validateState(doc.state, path, ctx)
+    const declarations = new Map(state.map((item) => [item.name, item] as const))
 
     const requires = validateIdList(doc.requires, 'requires', path, ERROR_CODES.REQUIRES_SHAPE, ctx)
 
@@ -673,6 +676,9 @@ function validateModules(
     if (tools.length === 0 && inject.length > 0 && inject.every((channel) => channel === 'tool_receipt')) {
       ctx.add(ERROR_CODES.INJECT_SHAPE, '没有绑定工具，不能只靠工具回执注入', path, 'inject')
     }
+    // 规则在模块的工具被调用时由壳解释执行：没有工具就没有授权载体，规则永远跑不到。
+    const rules = validateRules(doc.rules, path, declarations, tools.length > 0, ctx)
+    const ruleLimits = validateRuleLimits(doc.ruleLimits, path, ctx)
 
     modules.push({
       id: moduleId,
@@ -689,6 +695,8 @@ function validateModules(
       ...(moduleUi === undefined ? {} : { ui: moduleUi }),
       ...(moduleUiScript === undefined ? {} : { uiScript: moduleUiScript }),
       ...(state.length === 0 ? {} : { state }),
+      ...(rules.length === 0 ? {} : { rules }),
+      ...(ruleLimits === undefined ? {} : { ruleLimits }),
       tools,
     })
   }
@@ -790,6 +798,61 @@ function validateState(value: unknown, file: string, ctx: Ctx): StateDeclaration
     if (result.declaration !== undefined) declarations.push(result.declaration)
   })
   return declarations
+}
+
+/**
+ * rules（#53）：模块可声明规则。
+ * 每条规则由共享包的 readRuleDeclaration 校验：规则 id 唯一、动作只指向本模块声明的状态、
+ * 类型匹配、条件里的状态也已声明。有问题的规则整条丢弃并逐个报错（fail-closed）。
+ */
+function validateRules(
+  value: unknown,
+  file: string,
+  declarations: ReadonlyMap<string, StateDeclaration>,
+  hasTools: boolean,
+  ctx: Ctx,
+): RuleDeclaration[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) {
+    ctx.add(ERROR_CODES.RULE_SHAPE, 'rules 必须是规则数组（没有规则就省略）', file, 'rules')
+    return []
+  }
+  if (value.length > RULE_MAX_PER_MODULE) {
+    ctx.add(
+      ERROR_CODES.RULE_SHAPE,
+      `一个模块最多声明 ${RULE_MAX_PER_MODULE} 条规则，现在有 ${value.length} 条`,
+      file,
+      'rules',
+    )
+  }
+  if (value.length > 0 && !hasTools) {
+    ctx.add(
+      ERROR_CODES.RULE_SHAPE,
+      '声明了规则就必须至少有一个工具：规则在本模块工具被调用时执行，授权也按工具判定',
+      file,
+      'rules',
+    )
+  }
+  const ids = new Set<string>()
+  const rules: RuleDeclaration[] = []
+  value.forEach((raw, index) => {
+    const field = `rules[${index}]`
+    const result = readRuleDeclaration(raw, ids, declarations, field)
+    for (const problem of result.problems) {
+      ctx.add(problem.code, problem.message, file, problem.field ?? field)
+    }
+    if (result.rule !== undefined) rules.push(result.rule)
+  })
+  return rules
+}
+
+/** ruleLimits：包只能降低硬上限；非法值报错并保留硬上限（fail-closed）。 */
+function validateRuleLimits(value: unknown, file: string, ctx: Ctx): RuleLimits | undefined {
+  const result = readRuleLimits(value, 'ruleLimits')
+  for (const problem of result.problems) {
+    ctx.add(problem.code, problem.message, file, problem.field ?? 'ruleLimits')
+  }
+  return result.limits
 }
 
 /** 提示词模板里的 {{panel.key}} 必须在该模块的 reads 里声明。 */

@@ -91,6 +91,9 @@ const PERMISSION_LEVELS: ReadonlyArray<readonly [string, AuthLevel]> = [
   ['dictionary.', 'A'],
   ['session.read', 'A'],
   ['state.write', 'B'],
+  // 声明式规则的 expression 动作（#53）：只把文本写进本模块的提示通道或工具回执，
+  // 不碰持久状态、不发消息、不调模型。按「写自身状态」定 B，不按只读定 A。
+  ['prompt.inject', 'B'],
   ['network.', 'B'],
   ['proactive.', 'B'],
   ['local.', 'C'],

@@ -394,11 +394,13 @@ export class DeclarativeStateStore {
   /**
    * 写一条状态：先判定（写不受保留期限制，但墓碑仍然压制），再落值与索引。
    * 索引在值之后写：最坏留下孤儿值，不会留下指向空文件的索引。
+   * sources 缺省沿用构造时的来源；#53 的规则写按动作带来源。
    */
   write(
     declaration: StateDeclaration,
     value: boolean | string | number,
     scope?: ScopeDescriptor,
+    sources?: readonly string[],
   ): StateIndexEntry {
     const derived = this.derive(declaration, scope)
     if (derived.missing.length > 0) {
@@ -436,7 +438,7 @@ export class DeclarativeStateStore {
       name,
       derived.scope,
       signed,
-      this.options.sources ?? [],
+      sources ?? this.options.sources ?? [],
     )
     this.writeIndex(declaration, entries)
     return { key, scope: derived.scope, at }

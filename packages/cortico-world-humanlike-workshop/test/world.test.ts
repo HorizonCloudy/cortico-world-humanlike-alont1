@@ -19,6 +19,7 @@ import {
   TOOL_PACK,
   TOOL_PREVIEW,
   TOOL_SCHEMA,
+  TOOL_SIMULATE,
   TOOL_TEMPLATE,
   TOOL_TEST,
   TOOL_VALIDATE,
@@ -66,7 +67,7 @@ function sharedFixture(): PackFile[] {
   ];
 }
 
-test('定义与 describe.json 一致：五个只读工具 + 三个写工具', () => {
+test('定义与 describe.json 一致：六个只读工具 + 三个写工具', () => {
   const raw = readFileSync(join(PACKAGE_DIR, 'describe.json'), 'utf8');
   const onDisk = JSON.parse(raw) as { tools: unknown; events: unknown };
   assert.deepEqual(onDisk.tools, JSON.parse(JSON.stringify(HUMANLIKE_WORKSHOP.describe?.tools)));
@@ -79,6 +80,7 @@ test('定义与 describe.json 一致：五个只读工具 + 三个写工具', ()
     TOOL_VALIDATE,
     TOOL_PREVIEW,
     TOOL_TEST,
+    TOOL_SIMULATE,
     TOOL_PACK,
     TOOL_EXPORT,
     TOOL_IMPORT,
@@ -86,12 +88,12 @@ test('定义与 describe.json 一致：五个只读工具 + 三个写工具', ()
   assert.equal(HUMANLIKE_WORKSHOP.id, 'humanlike-workshop');
   assert.equal(HUMANLIKE_WORKSHOP.label, '人味工坊');
 
-  // 数量口径：read 五个（schema / template / validate / preview / test），write 三个（pack / export / import）。
+  // 数量口径：read 六个（schema / template / validate / preview / test / simulate），write 三个（pack / export / import）。
   const tags = (HUMANLIKE_WORKSHOP.describe?.tools ?? []).map((item) => item.tags?.[0]);
-  assert.deepEqual(tags, ['read', 'read', 'read', 'read', 'read', 'write', 'write', 'write']);
+  assert.deepEqual(tags, ['read', 'read', 'read', 'read', 'read', 'read', 'write', 'write', 'write']);
 });
 
-test('八个工具都能在假宿主上跑', async (t) => {
+test('九个工具都能在假宿主上跑', async (t) => {
   const h = await harness(t);
 
   const schema = textOf(await call(h.world, TOOL_SCHEMA));
@@ -122,6 +124,15 @@ test('八个工具都能在假宿主上跑', async (t) => {
   assert.match(textOf(tested), /结论：通过/);
   assert.match(textOf(tested), /反例集/);
 
+  const simulated = await call(h.world, TOOL_SIMULATE, {
+    files: minimalPackFiles(),
+    turns: [{ triggers: ['direct_request'] }],
+  });
+  assert.equal(isFailed(simulated), false, textOf(simulated));
+  assert.match(textOf(simulated), /模拟对话（1 轮）/);
+  assert.match(textOf(simulated), /挂载 lookup/);
+  assert.match(textOf(simulated), /没有命中规则/);
+
   const packed = await call(h.world, TOOL_PACK, { files: minimalPackFiles() });
   assert.equal(isFailed(packed), false, textOf(packed));
   assert.match(textOf(packed), /打包完成/);
@@ -134,7 +145,7 @@ test('八个工具都能在假宿主上跑', async (t) => {
   assert.equal(isFailed(imported), false, textOf(imported));
 });
 
-test('八个工具统一返回 ToolOutcome 对象', async (t) => {
+test('九个工具统一返回 ToolOutcome 对象', async (t) => {
   const h = await harness(t);
   const out = join(h.dataDir, 'outcome.bundle.json');
   await call(h.world, TOOL_EXPORT, { files: minimalPackFiles(), out });
@@ -144,6 +155,7 @@ test('八个工具统一返回 ToolOutcome 对象', async (t) => {
     [TOOL_VALIDATE, { files: minimalPackFiles() }],
     [TOOL_PREVIEW, { files: minimalPackFiles(), triggers: ['direct_request'] }],
     [TOOL_TEST, { files: minimalPackFiles() }],
+    [TOOL_SIMULATE, { files: minimalPackFiles(), turns: [{ triggers: ['direct_request'] }] }],
     [TOOL_PACK, { files: minimalPackFiles() }],
     [TOOL_EXPORT, { files: minimalPackFiles(), out: join(h.dataDir, 'outcome-2.bundle.json') }],
     [TOOL_IMPORT, { bundle: out, name: 'outcome' }],

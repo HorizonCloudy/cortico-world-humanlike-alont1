@@ -72,6 +72,19 @@
 - **模型入口**：本票不开放任意写入。模型只能经声明式动作改状态（#53）；状态不读密钥，也不拿 `process.env`。
 - **面板**：`state` 面板列出声明、当前作用域的值与已存条目，可调整、重置、导出、清理过期；写操作过写权与模块停用判据，包级范围默认只读、需显式确认。
 
+## 声明式动作与规则（#53）
+
+模块可以在清单里用 `rules` 声明规则：`id`（模块内唯一）、`when` / `unless`（复用模块的复合条件树，并可写状态比较叶子 `{state, op, value}`）与有序的 `actions`。动作只有六种：`set`、`increase`、`decrease`、`append`、`tag`、`expression`。声明与求值规则只有共享包 `src/rules.ts` 一份，非法规则按 `E_RULE_*` 错误码拒绝。
+
+- **目标只能是本模块的状态**：动作与条件引用的状态必须在同一模块的 `state` 里声明，类型必须匹配。`append` 只对 `string`（总长上限 4096）、`tag` 只对 `string` 集合或 `enum`；`increase` / `decrease` 只对 `number`，越界仍按 reads 规则夹取。没有新增第五种状态类型。
+- **执行位置**：规则属于模块，在 `humanlike_exec` 调用本模块工具、工具成功返回之后执行。授权粒度仍是 per tool：入口已对这次调用做过一次授权，整条序列共用它，不登记新的待确认请求。
+- **每步核对，不新造权限表**：每步先算它需要的权限（`state.write.<模块>` 或 `prompt.inject.<模块>`），再核对该权限被工具声明的 `permissions` 覆盖、且所需级别不超过本次授权级别（`levelOfPermission` 同一张表；`prompt.inject` 已入表为 B）。不满足就跳过并写明原因。
+- **包级范围**：自动规则一律不写包级数据（纯 `pack` 声明整步跳过）；只有面板能带 `confirmPack` 显式确认。
+- **上限**：步数、动作数与传播轮数是硬常量（共享包 `RULE_HARD_LIMITS`），模块只能用 `ruleLimits` 降低；每步之前检查中止信号、写权与模块停用。
+- **回执**：未授权、级别不足、包级、缺轴、不可见、超预算逐条列出；部分成功如实列已执行/未执行。规则没跑完（中止、写失败）时整次调用按结果未知收尾，不重试副作用。
+- **expression**：只生成文本，有单项与合计长度上限；只随工具回执返回，不发消息、不调模型。
+- **来源**：状态值封装的 `sources` 标 `rule:<id>` 与 `action:<type>`，导出时能说清依据。
+
 ## 家族包：社交画像（humanlike-social，#18）
 
 内置包 `packs/humanlike-social/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `social`，九个工具：`social_observe`、`social_profile`、`social_recall`、`social_review`、`social_approve`、`social_reject`、`social_forget`、`social_export`、`social_stats`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `social`。

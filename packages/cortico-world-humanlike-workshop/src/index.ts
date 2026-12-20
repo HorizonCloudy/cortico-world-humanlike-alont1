@@ -3,7 +3,8 @@
  * 包 cortico-world-humanlike-workshop，World id humanlike-workshop。
  *
  * 工具：workshop_schema / workshop_template / workshop_validate（#22）、
- * workshop_preview（#23）、workshop_export / workshop_import（#24）。
+ * workshop_preview（#23）、workshop_export / workshop_import（#24）、
+ * workshop_test（#25）、workshop_simulate（#53）。
  *
  * 导出面只留外部真正要用的东西（仓内消费者是测试与 World 装配）：
  * World 定义与工具名、模板、草稿读取、预览，以及 bundle 格式的版本常量与解析入口。
@@ -18,6 +19,7 @@ export {
   TOOL_PACK,
   TOOL_PREVIEW,
   TOOL_SCHEMA,
+  TOOL_SIMULATE,
   TOOL_TEMPLATE,
   TOOL_TEST,
   TOOL_VALIDATE,

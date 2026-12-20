@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 声明式动作与规则（#53）：共享包新增 `rules.ts`（模块清单可声明 `rules`：唯一 id、`when`/`unless` 复用复合条件树并可比较状态、有序动作 `set`/`increase`/`decrease`/`append`/`tag`/`expression`；动作与条件只能引用本模块声明的状态且类型匹配；`append` 只对 string 且总长 ≤4096，`tag` 只对 string 集合或 enum；expression 有长度上限；`ruleLimits` 只能低于硬上限；非法声明按 `E_RULE_*` 拒绝）。纯解释器 `evaluateRules` 逐轮求值、支持传播、循环检测与步数/动作数/轮数上限，壳与工坊共用。
+- 壳新增 `src/declarative-actions.ts`：在模块工具成功返回后执行本模块规则。整条序列共用工具的一次授权；每步只核对 `binding.permissions` 覆盖与 `levelOfPermission` 级别（`prompt.inject` 入表为 B），不新造权限表、不登记新请求。写路径沿用 #52（索引后写、坏档整份拒绝、`sources` 标 `rule:<id>`/`action:<type>`）；包级范围一律跳过；每步前查中止信号、写权与模块停用；缺轴/未声明/未授权/停用/超预算各给确定回执，部分成功如实列出。规则未跑完时操作日志按结果未知收尾，不重试。
 - 声明式状态（#52）：共享包新增 `state.ts`（模块清单可声明 `state`：类型 boolean/string/number/enum、默认值、min/max 或 values、五词作用域子集（缺省全部五词 = 最窄）、可选 label/description/panel/retentionDays；非法声明 fail-closed，按 `E_STATE_*` 错误码拒绝；读取沿用 reads 规则，写入不猜）。壳新增 `src/declarative-state.ts`：每个声明名一份索引、每个作用域一份值，文件名只含声明名与作用域哈希（不拼作用域 id）；读/写/删/导出全走 `decideScope`（经 DataPlanePort，带保留期、墓碑、工作场景与发言人收窄），删除先记墓碑再删值，导出写 `export-audit.json`，坏索引/坏封装/坏 HMAC 整份拒绝；新增 `state` 面板（list/set/reset/delete/export/sweep），写操作过写权与模块停用判据，包级范围默认只读。模型入口本票不开放任意写入（动作在 #53）。
 - 数据作用域定稿（#48）：共享包新增 `scope.ts`（五词 pack/group/private/session/person 的解析、正规格式、组合规则、按顺序判定 `decideScope`、派生交集 `intersectScopes`、覆盖判定 `scopeWithin`、导出清单 `build/parseScopeExportManifest`），表驱动测试；壳新增 `src/scope.ts`（当轮事实归一化、旧口径映射、管理面显式范围）、`src/scoped-state.ts`（按声明的作用域状态视图）、`src/tombstones.ts`（分包 HMAC 墓碑与抑制表）、`src/deletion.ts`（删除级联）、`src/export-audit.ts`（导出审计）与 `src/data-plane.ts`（实现与壳之间的端口）。
 - 记忆模块端到端走新模型（#48）：记录可带作用域轴，旧档按 `sessionKey`/`personId`/`groupId` 映射（未知口径只留 session，不猜）；读、写、删、导出、统计、附注都过同一份判定，工作场景只给群级无主体。`senderKey` 的 `group:` / `private:` 前缀只当产生方约定，解析失败回退为仅 session、无 subject。

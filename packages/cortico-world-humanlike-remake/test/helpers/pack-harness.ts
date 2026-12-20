@@ -12,7 +12,7 @@ import type { ToolOutcome } from 'cortico/core/types.ts';
 import type { HumanlikeRemakeSection } from '../../src/index.ts';
 import { HumanlikeRemakeWorld, moduleSwitchKey, sessionScope } from '../../src/index.ts';
 import type { Clock } from '../../src/clock.ts';
-import type { FetchPort } from '../../src/registry.ts';
+import type { FetchPort, RegisteredImplementation } from '../../src/registry.ts';
 import { makeFakeHost } from './fake-host.ts';
 import type { FakeHost } from './fake-host.ts';
 import { writeSettings } from './grants.ts';
@@ -45,6 +45,8 @@ export interface PackHarnessOptions {
   /** 宿主替身：默认 makeFakeHost()。 */
   readonly host?: FakeHost;
   readonly start?: boolean;
+  /** 测试替身实现目录；缺省用壳的预审实现。 */
+  readonly implementations?: ReadonlyMap<string, RegisteredImplementation>;
 }
 
 /** 旧世界未启用：写权放行。 */
@@ -75,6 +77,7 @@ export async function packHarness(t: TestContext, options: PackHarnessOptions): 
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     ...(options.secret === undefined ? {} : { secret: options.secret }),
     ...(options.storeSecret === undefined ? {} : { storeSecret: options.storeSecret }),
+    ...(options.implementations === undefined ? {} : { implementations: options.implementations }),
   });
   t.after(async () => {
     await world.stop();

@@ -53,7 +53,7 @@ import {
   utf8Length,
   manifestEntriesOf,
 } from 'humanlike-playbook-schema';
-import type { ModuleManifest, PanelFieldSpec, ToolBinding, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
+import type { ModuleManifest, PanelFieldSpec, ScopeDescriptor, ToolBinding, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
 import { checkArgs, oneStringArg } from './args.ts';
 import { modulePromptText, mountedModulesOfChannel } from './channels.ts';
 import { HUMANLIKE_REMAKE_CONFIG_GROUP, type HumanlikeRemakeSection } from './config.ts';
@@ -133,7 +133,7 @@ import {
   invokeReceipts,
   type ReceiptBase,
 } from './receipts.ts';
-import { OperationJournal, execFailure, execRejection } from './operation-journal.ts';
+import { OperationJournal, PartialExecutionError, execFailure, execRejection } from './operation-journal.ts';
 import {
   IMPLEMENTATIONS,
   MODULE_REGISTRY,
@@ -185,6 +185,7 @@ import { FfaPairing } from './ffa-pairing/pairing.ts';
 import { invokeFfaPairing } from './ffa-pairing/panel.ts';
 import { PACK_UI_PANEL, invokePackUi } from './pack-ui.ts';
 import { STATE_PANEL, invokeStatePanel } from './declarative-state.ts';
+import { executeRules } from './declarative-actions.ts';
 import type {
   ProactiveAuthorizationCheck,
   ProactiveDeclaration,
@@ -1776,26 +1777,47 @@ export class HumanlikeRemakeWorld implements World {
       triggers: turn?.triggers ?? new Set<string>(),
     });
 
+    const dataPlane = this.dataPlaneFor(scopeFacts, scopeFacts.scope.subject ?? 'system');
+    const moduleState = new ModuleStateStore(
+      this.stateRoot(),
+      pack.playbook.id,
+      availability.module.id,
+      () => {
+        if (ctx.signal?.aborted === true) return '调用已中止，不再写模块状态';
+        return this.writerBlocked('implementation-write');
+      },
+    );
+    // 规则与工具实现共用一次授权：序列在执行前已按工具的最宽级别判定，
+    // 每步只核对「权限覆盖 + 级别」，不再登记新请求、不再焚毁令牌。
+    const implementation = this.implementationWithRules(
+      {
+        pack,
+        module: availability.module,
+        binding: availability.binding,
+        implementation: availability.implementation,
+      },
+      {
+        level: decision.level,
+        turn,
+        scope: scopeFacts.scope,
+        state: moduleState,
+        dataPlane,
+        signal: ctx.signal,
+      },
+    );
+
     // 令牌的焚毁与写权复读在日志里：先落「执行中」，再复读，最后才 consume。
     return this.journal.execute({
       base,
-      implementation: availability.implementation,
+      implementation,
       args: innerArgs,
       store: host.store,
       turn,
       signal: ctx.signal,
       // 数据面：作用域判定、墓碑抑制、删除级联与导出审计。
-      dataPlane: this.dataPlaneFor(scopeFacts, scopeFacts.scope.subject ?? 'system'),
+      dataPlane,
       // 模块状态：只给本包本模块的命名空间，写入受写权与中止信号约束。
-      state: new ModuleStateStore(
-        this.stateRoot(),
-        pack.playbook.id,
-        availability.module.id,
-        () => {
-          if (ctx.signal?.aborted === true) return '调用已中止，不再写模块状态';
-          return this.writerBlocked('implementation-write');
-        },
-      ),
+      state: moduleState,
       now: this.clock.wallNow(),
       timezone: this.opts.timezone,
       fetch: this.fetchPort,
@@ -1826,6 +1848,78 @@ export class HumanlikeRemakeWorld implements World {
             },
           }),
     });
+  }
+
+  /**
+   * 工具实现外再包一层声明式规则（#53）：工具成功后求值并执行本模块的规则，
+   * 结果拼进同一份回执。
+   *
+   * - 规则与工具共用一次授权（context.level），不登记新的待确认请求、不焚毁第二枚令牌；
+   * - 每步只核对权限覆盖与级别（见 declarative-actions.ts 的 stepPermissionVerdict），
+   *   覆盖来自 binding.permissions，级别来自 levelOfPermission 同一张表，不提升权限；
+   * - 规则写失败 / 中止 / 触及上限时抛 PartialExecutionError：操作日志按结果未知收尾，
+   *   不允许换 operationId 重试（实现与规则都可能已产生副作用）。
+   */
+  private implementationWithRules(
+    availability: {
+      readonly pack: LoadedPack;
+      readonly module: ModuleManifest;
+      readonly binding: ToolBinding;
+      readonly implementation: RegisteredImplementation;
+    },
+    context: {
+      readonly level: AuthLevel;
+      readonly turn: TurnContext | undefined;
+      readonly scope: ScopeDescriptor;
+      readonly state: ModuleStateStore;
+      readonly dataPlane: DataPlanePort;
+      readonly signal: AbortSignal | undefined;
+    },
+  ): RegisteredImplementation {
+    const rules = availability.module.rules ?? [];
+    if (rules.length === 0) return availability.implementation;
+    const base = availability.implementation;
+    const retention = this.panelDocumentOf(availability.pack).defaults.get('retentionDays');
+    return {
+      ...base,
+      run: async (args, ctx) => {
+        const outcome = await base.run(args, ctx);
+        if (outcome.failed === true) return outcome;
+        const result = executeRules({
+          packId: availability.pack.playbook.id,
+          moduleId: availability.module.id,
+          declarations: availability.module.state ?? [],
+          rules,
+          ...(availability.module.ruleLimits === undefined
+            ? {}
+            : { limits: availability.module.ruleLimits }),
+          state: context.state,
+          request: context.scope,
+          dataPlane: context.dataPlane,
+          integrity: this.integrity,
+          now: this.clock.wallNow().getTime(),
+          ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+          permissions: availability.binding.permissions,
+          authorizedLevel: context.level,
+          facts: context.turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
+          evaluable: context.turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
+          ...(context.signal === undefined ? {} : { signal: context.signal }),
+          blocked: () => {
+            if (context.signal?.aborted === true) return '调用已中止，不再写模块状态';
+            const disabled = this.moduleDisabledReason(availability.pack, availability.module);
+            if (disabled !== undefined) return disabled;
+            return this.writerBlocked('implementation-write');
+          },
+        });
+        if (result.text === '') return outcome;
+        if (result.kind === 'stopped' || result.kind === 'failed') {
+          throw new PartialExecutionError(
+            `${outcome.text}\n\n${result.text}\n（工具本身已执行；规则未完成，按结果未知收尾，不重试。）`,
+          );
+        }
+        return { text: `${outcome.text}\n\n${result.text}` };
+      },
+    };
   }
 
   /**

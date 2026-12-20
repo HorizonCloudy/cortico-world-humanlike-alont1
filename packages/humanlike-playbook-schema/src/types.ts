@@ -1,6 +1,7 @@
 /** 共享类型：清单、模块、面板、测试用例与校验结果。 */
 import type { ErrorCode, InjectionChannel, PanelFieldType } from './constants.ts'
 import type { PackMeta } from './meta.ts'
+import type { RuleDeclaration, RuleLimits } from './rules.ts'
 import type { StateDeclaration } from './state.ts'
 
 /** hostApi 接受数字或范围字符串（'6'、'>=6'、'>=6 <7'），语法见 validate。 */
@@ -109,6 +110,13 @@ export interface ModuleManifest {
    * 由壳的通用状态管理持久化；模型只能经声明式动作改变它（#53），本字段不开放任意写入。
    */
   state?: readonly StateDeclaration[]
+  /**
+   * 声明式规则（#53）：条件命中时对本模块声明的状态执行动作序列。
+   * 规则只在本模块工具被调用时由壳解释执行；工坊可纯内存模拟。
+   */
+  rules?: readonly RuleDeclaration[]
+  /** 规则资源上限：只能低于壳的硬常量（校验器拒绝更大的值）。 */
+  ruleLimits?: RuleLimits
   tools: readonly ToolBinding[]
 }
 

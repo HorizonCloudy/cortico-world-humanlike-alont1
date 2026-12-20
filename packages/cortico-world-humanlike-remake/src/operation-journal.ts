@@ -48,6 +48,21 @@ export const execFailure = (text: string): ToolOutcome => ({
 /** 拒绝执行（前置条件不满足，没有产生副作用）。 */
 export const execRejection = (reason: string): ToolOutcome => execFailure(`拒绝：${reason}`);
 
+/**
+ * 执行已经产生（或可能产生）副作用、但结果不完整：声明式动作序列部分成功、中途中止
+ * 或触及上限。操作日志按「结果未知」收尾：不回滚，也不允许换 operationId 重试；
+ * report 是给人看的完整回执（已执行/未执行逐条列出）。
+ */
+export class PartialExecutionError extends Error {
+  readonly report: string
+
+  constructor(report: string) {
+    super(report)
+    this.name = 'PartialExecutionError'
+    this.report = report
+  }
+}
+
 const SUMMARY_LIMIT = 160;
 
 /** 回执摘要：压成一行，超长截断。 */
@@ -288,6 +303,13 @@ export class OperationJournal {
       }
       text = detail === undefined ? outcome.value.text : `${detail}\n\n${outcome.value.text}`;
     } catch (error) {
+      // 声明式动作部分成功：副作用可能已发生，按结果未知收尾，不给重试入口。
+      if (error instanceof PartialExecutionError) {
+        this.settleUnknown(base, error.report)
+        return execFailure(
+          `${error.report}\n本次结果未知：不回滚、不重试；同一 operationId 只会返回这条记录，请先人工核对（面板「回执」可按 operationId 查看）。`,
+        );
+      }
       // ImplementationArgError 的契约是「在任何副作用之前抛出」（见 registry.ts）；
       // 调用已中止时无法确认，按结果未知处理。
       if (error instanceof ImplementationArgError && !isAborted(signal)) {

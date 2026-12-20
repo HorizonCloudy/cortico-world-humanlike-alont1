@@ -187,6 +187,98 @@
       "summary": "跑静态用例与工坊反例集"
     },
     {
+      "name": "workshop_simulate",
+      "description": "在一段模拟对话上运行共享的声明式规则解释器：逐轮按 planTurn 得到挂载模块，再显示命中规则、执行与被策略挡下的动作、生成的表达、触及的上限与最终状态。只做内存模拟，不执行包内代码，也不读写运行时存档。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "files": {
+            "type": "array",
+            "description": "包文件集合：相对包根的路径与原文。与 draft 二选一。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "相对包根的路径，只用 / 分隔。"
+                },
+                "text": {
+                  "type": "string",
+                  "description": "文件原文。"
+                }
+              },
+              "required": [
+                "path",
+                "text"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "draft": {
+            "type": "string",
+            "description": "草稿目录：相对草稿根的名字，或用户明确给定的绝对目录。与 files 二选一；仅在工坊启用时读取。"
+          },
+          "turns": {
+            "type": "array",
+            "description": "模拟对话：每轮的触发事实、停用与未授权模块。省略 = 一轮空事实（只命中 always）。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "triggers": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true,
+                  "description": "本轮事件事实的触发词（共享词表里的字符串，重复项只算一次）。"
+                },
+                "disabled": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true,
+                  "description": "被停用的模块 id。"
+                },
+                "unauthorized": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true,
+                  "description": "当前未授权的模块 id。"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "state": {
+            "type": "object",
+            "description": "模块 id → 状态名 → 初始值；省略的项按声明的默认值。",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "permissions": {
+            "type": "object",
+            "description": "模块 id → 该模块工具声明的权限并集；用来显示哪些动作会被授权。",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": "模拟对话并显示命中规则与状态变化"
+    },
+    {
       "name": "workshop_pack",
       "description": "先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。",
       "parameters": {

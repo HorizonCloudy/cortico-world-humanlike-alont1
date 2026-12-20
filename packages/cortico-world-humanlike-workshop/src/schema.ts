@@ -73,6 +73,15 @@ const ERROR_CODE_NOTES: Record<keyof typeof ERROR_CODES, string> = {
   STATE_RANGE: 'min/max 不合法，或出现在非 number 类型上',
   STATE_ENUM: 'enum 的 values 缺失、重复，或出现在非 enum 类型上',
   STATE_SCOPE: '状态作用域不是五词模型的合法子集',
+  RULE_SHAPE: '规则声明形状不对（未知字段、空动作、规则数超限或没有工具）',
+  RULE_ID: '规则 id 不合命名规则',
+  DUP_RULE_ID: '同一模块里的规则 id 重复',
+  RULE_ACTION: '动作形状不对（未知字段、缺少 by/value、超过动作数上限）',
+  RULE_TARGET: '动作或条件引用了本模块没有声明的状态',
+  RULE_TYPE: '动作或条件的类型与状态声明不匹配',
+  RULE_CONDITION: '规则条件形状不对',
+  RULE_LIMIT: 'ruleLimits 不是正整数，或高于壳的硬上限',
+  RULE_EXPRESSION: 'expression 超长或引用了未声明的状态',
 };
 
 export function schemaText(): string {

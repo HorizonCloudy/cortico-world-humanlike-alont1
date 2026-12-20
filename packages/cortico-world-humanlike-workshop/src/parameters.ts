@@ -1,5 +1,5 @@
 /**
- * 八个工具的参数声明（五个只读：schema / template / validate / preview / test；
+ * 九个工具的参数声明（六个只读：schema / template / validate / preview / test / simulate；
  * 三个写：pack / export / import）。
  *
  * 包输入（files / draft）由 validate、preview、test、pack 与 export 共用同一形状，
@@ -169,6 +169,39 @@ export const IMPORT_TOOL_PARAMETERS: Record<string, unknown> = {
     overwrite: {
       type: 'boolean',
       description: '目标草稿已存在时是否覆盖。默认 false：同 id 覆盖必须显式确认。',
+    },
+  },
+  additionalProperties: false,
+};
+
+/** 模拟一段对话：包输入 + 每轮事实 + 初始状态 + 模块权限。 */
+export const SIMULATE_TOOL_PARAMETERS: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    ...packInputProperties(),
+    turns: {
+      type: 'array',
+      description:
+        '模拟对话：每轮的触发事实、停用与未授权模块。省略 = 一轮空事实（只命中 always）。',
+      items: {
+        type: 'object',
+        properties: {
+          triggers: stringListProperty('本轮事件事实的触发词（共享词表里的字符串，重复项只算一次）。'),
+          disabled: stringListProperty('被停用的模块 id。'),
+          unauthorized: stringListProperty('当前未授权的模块 id。'),
+        },
+        additionalProperties: false,
+      },
+    },
+    state: {
+      type: 'object',
+      description: '模块 id → 状态名 → 初始值；省略的项按声明的默认值。',
+      additionalProperties: { type: 'object', additionalProperties: true },
+    },
+    permissions: {
+      type: 'object',
+      description: '模块 id → 该模块工具声明的权限并集；用来显示哪些动作会被授权。',
+      additionalProperties: { type: 'array', items: { type: 'string' } },
     },
   },
   additionalProperties: false,
