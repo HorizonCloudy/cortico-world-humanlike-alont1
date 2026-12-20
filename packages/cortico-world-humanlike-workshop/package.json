@@ -17,7 +17,7 @@
   "engines": {
     "node": ">=22"
   },
-  "main": "./src/index.ts",
+  "main": "./dist/index.js",
   "cortico": {
     "kind": "world",
     "api": 6,
@@ -29,6 +29,7 @@
   "files": [
     "src",
     "webui",
+    "dist",
     "describe.json",
     "README.md",
     "CHANGELOG.md",
@@ -36,18 +37,19 @@
     "NOTICE"
   ],
   "scripts": {
+    "build": "esbuild src/index.ts --bundle --format=esm --platform=node --target=node22 --outfile=dist/index.js --log-level=warning --banner:js=\"import{createRequire as __cr}from'node:module';const require=__cr(import.meta.url);\"",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "tsx --test test/*.test.ts"
-  },
-  "dependencies": {
-    "humanlike-playbook-schema": "workspace:*",
-    "yaml": "^2.8.1"
+    "test": "tsx --test test/*.test.ts",
+    "verify:install": "tsx scripts/verify-install.ts",
+    "prepack": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "cortico": "^0.2.16",
     "cortico-world-humanlike-remake": "workspace:*",
+    "humanlike-playbook-schema": "workspace:*",
     "tsx": "^4.19.2",
-    "typescript": "^5.7.2"
+    "typescript": "^5.7.2",
+    "yaml": "^2.8.1"
   }
 }

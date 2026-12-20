@@ -1,0 +1,2 @@
+# 构建产物：prepack 会重建（main 指向 dist/index.js）。
+/dist/

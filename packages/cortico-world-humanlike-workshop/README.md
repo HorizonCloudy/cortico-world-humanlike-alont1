@@ -13,6 +13,19 @@
 - World API：6（`cortico.api`）
 - 包名：`cortico-world-humanlike-workshop`
 
+## 安装与分发（#40）
+
+- 自包含：共享 `humanlike-playbook-schema` 与 `yaml` 在构建时内联进 `dist/index.js`，npm 包里没有 `workspace:` / `file:` / `link:` 依赖，安装时不需要本仓的其它包。
+- 入口是预构建的 `dist/index.js`（`main`），源码仍在 `src/`；`prepack` 先跑 `pnpm build`，所以 `pnpm pack` 出来的 tarball 一定带产物。
+- 安装：在宿主的扩展工作区安装 tarball，重启 Cortico，再到 World 页启用。
+
+  ```sh
+  pnpm add ./cortico-world-humanlike-workshop-0.1.0.tgz
+  ```
+
+- 干净环境自检：`pnpm verify:install`（打包 → 解包到空临时目录 → 只靠 tarball import → `dryMountWorld` 干装载）。不联网、不依赖克隆仓库。
+- 限制：本包与 `cortico-world-humanlike-remake` 共享同一份 Playbook schema。两个 World 同时启用时必须是同一包版本；版本不一致会在 `preflight` 被拒绝，文案给出两个包版本、schema 版本与升级步骤。单独启用任意一个不受影响。
+
 ## 工具
 
 | 工具 | 作用 |

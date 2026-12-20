@@ -34,10 +34,6 @@ importers:
         version: 5.9.3
 
   packages/cortico-world-humanlike-remake:
-    dependencies:
-      humanlike-playbook-schema:
-        specifier: workspace:*
-        version: link:../humanlike-playbook-schema
     devDependencies:
       '@types/node':
         specifier: ^22.10.0
@@ -45,6 +41,9 @@ importers:
       cortico:
         specifier: ^0.2.16
         version: 0.2.21(bare-buffer@3.7.4)
+      humanlike-playbook-schema:
+        specifier: workspace:*
+        version: link:../humanlike-playbook-schema
       tsx:
         specifier: ^4.19.2
         version: 4.23.15
@@ -53,13 +52,6 @@ importers:
         version: 5.9.3
 
   packages/cortico-world-humanlike-workshop:
-    dependencies:
-      humanlike-playbook-schema:
-        specifier: workspace:*
-        version: link:../humanlike-playbook-schema
-      yaml:
-        specifier: ^2.8.1
-        version: 2.9.1
     devDependencies:
       '@types/node':
         specifier: ^22.10.0
@@ -70,12 +62,18 @@ importers:
       cortico-world-humanlike-remake:
         specifier: workspace:*
         version: link:../cortico-world-humanlike-remake
+      humanlike-playbook-schema:
+        specifier: workspace:*
+        version: link:../humanlike-playbook-schema
       tsx:
         specifier: ^4.19.2
         version: 4.23.15
       typescript:
         specifier: ^5.7.2
         version: 5.9.3
+      yaml:
+        specifier: ^2.8.1
+        version: 2.9.1
 
   packages/humanlike-playbook-schema:
     dependencies:

@@ -3,6 +3,7 @@
  * id 与 npm 包名分开：包 cortico-world-humanlike-remake，World id humanlike-remake。
  */
 import type { WorldDefinition } from 'cortico/world.ts';
+import { SCHEMA_VERSION } from 'humanlike-playbook-schema';
 import { HUMANLIKE_REMAKE_DEFAULTS, type HumanlikeRemakeSection } from './config.ts';
 import { FFA_PAIRING_DEFAULTS } from './ffa-pairing/types.ts';
 import { WORLD_ID } from './identity.ts';
@@ -11,7 +12,15 @@ import { PROACTIVE_TYPE } from './proactive/types.ts';
 import { readLegacyEnableGate, writerGateOf } from './writer.ts';
 import { EXEC_SUMMARY, EXEC_TOOL_PARAMETERS, LIST_SUMMARY, LIST_TOOL_PARAMETERS, TEXT } from './text.ts';
 import { TURN_NOTE_TAGS, TURN_NOTE_TYPE } from './turn.ts';
+import { packageVersionOf, registerWorldVersion, versionConflict } from './version-registry.ts';
 import { HumanlikeRemakeWorld, TOOL_EXEC, TOOL_LIST } from './world.ts';
+
+/** 本包的版本登记：模块加载即写入；preflight 与同进程其它 World 的登记比对。 */
+const SELF_VERSION = registerWorldVersion({
+  worldId: WORLD_ID,
+  packageVersion: packageVersionOf(),
+  schemaVersion: SCHEMA_VERSION,
+});
 
 export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
   id: WORLD_ID,
@@ -26,6 +35,9 @@ export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
     // 第 1 点复读：preflight 与 start 各读一次，不共用一次判断。
     const gate = writerGateOf(readLegacyEnableGate(ctx.botDir));
     if (gate.state === 'blocked') throw new Error(gate.reason);
+    // 两包同时启用时共享 schema 必须是同一份：版本登记在各自模块加载时写入。
+    const conflict = versionConflict(SELF_VERSION);
+    if (conflict) throw new Error(conflict.message);
   },
   create: (ctx) =>
     new HumanlikeRemakeWorld({

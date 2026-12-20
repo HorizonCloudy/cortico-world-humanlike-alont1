@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 独立安装与分发（#40）：入口改为预构建产物 `dist/index.js`（`main` 指它，`files` 带 `dist`，`prepack` 先构建）。共享 `humanlike-playbook-schema` 与 `yaml` 由 esbuild 内联进产物，出包不再带 `workspace:` 依赖，装包时不需要本仓的其它包。新增 `verify:install`：打包 → 解包到空临时目录 → 只靠 tarball import → 用宿主的 `dryMountWorld` 干装载。新增同进程版本登记：另一个 World 的包版本或共享 schema 版本不一致时，`preflight` 拒绝，并写清两个包版本、schema 版本与升级到同一版本的下一步。
 - 模块扩展（#36）：预览的模块目录显示 `when` 的结构（`{all, any, none}` 布尔树不再压平成 `a+b`）、`reads` 与 `requires`，并对 `requires_unmet` 的模块给出与壳同一句「暂时无法加载 + 解决办法」；`workshop_schema` 说明复合条件、`reads` / `requires` 与新增错误码；家族模板注明推荐平铺或一层嵌套；浏览器端 bundle 提供 UI 沙箱 `createFrame`（真 iframe：`sandbox="allow-scripts"`、`srcdoc`、CSP、postMessage 按 `event.source` 与 schema 校验，不看 origin），与共享 `sandbox.ts` 由测试逐项对照。
 
 - 制作者账户登录（#30）：GitHub device flow 与 FFA OIDC，默认全关。登录名只作 `author` 的

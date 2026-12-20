@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 独立安装与分发（#40）：入口改为预构建产物 `dist/index.js`（`main` 指它，`files` 带 `dist`，`prepack` 先构建）。共享 `humanlike-playbook-schema` 由 esbuild 内联进产物，出包不再带 `workspace:` 依赖，装包时不需要本仓的其它包。新增 `verify:install`：打包 → 解包到空临时目录 → 只靠 tarball import → 用宿主的 `dryMountWorld` 干装载。新增同进程版本登记：另一个 World 的包版本或共享 schema 版本不一致时，`preflight` 拒绝，并写清两个包版本、schema 版本与升级到同一版本的下一步。
 - 移植上游 0.9.13（#37，只重做语义，不 import 根 src）。
 - learn 写盘保护：`learn_note` / `learn_forget` 先成功写盘再回成功；写失败返回确定失败（`[storage] ... 没有改动`，附底层原因），旧笔记原样保留并可重试。保存写回整份档（`{...data, notes}`），不丢以后加的顶层字段。补写盘故障测试（更新与删除两条路径）。
 - 共同经历按会话分区：`threads.json` 的记录、待续话头与暂停话题都在 `byScope[JSON([会话 id, 发言人 id])]` 内；`together_note` 新增 `pause` / `resume`，回忆标出暂停的话题。一次调用只做一件事（pause/resume、resolve、revise、记经历参数互斥）；话题匹配精确优先、其次最长、短于两字不猜；暂停上限是硬上限，满了按 `at` 淘汰已恢复项或明确拒绝。together 的状态版本升到 3（只影响这个模块的档案）：版本 2 一次性导入，版本 1、未知版本与坏档明确不迁移且不覆盖原档。补跨会话/跨发言人隔离、暂停/恢复、上限与旧档测试。

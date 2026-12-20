@@ -38,7 +38,7 @@ import type {
   WorldWebUiDecl,
 } from 'cortico/core/types.ts';
 import type { WorldDefinition } from 'cortico/world.ts';
-import { isRecord, validatePack } from 'humanlike-playbook-schema';
+import { SCHEMA_VERSION, isRecord, validatePack } from 'humanlike-playbook-schema';
 import type { PackFile, TurnFacts } from 'humanlike-playbook-schema';
 import {
   HUMANLIKE_WORKSHOP_CONFIG_GROUP,
@@ -90,6 +90,7 @@ import { renderPreview } from './preview-render.ts';
 import { schemaText } from './schema.ts';
 import { renderTestRun, runPackTests } from './test-runner.ts';
 import { TEMPLATE_KINDS, isTemplateKind, templateText } from './templates.ts';
+import { packageVersionOf, registerWorldVersion, versionConflict } from './version-registry.ts';
 
 export const TOOL_SCHEMA = 'workshop_schema';
 export const TOOL_TEMPLATE = 'workshop_template';
@@ -99,6 +100,16 @@ export const TOOL_TEST = 'workshop_test';
 export const TOOL_PACK = 'workshop_pack';
 export const TOOL_EXPORT = 'workshop_export';
 export const TOOL_IMPORT = 'workshop_import';
+
+/** World id：实例、定义与版本登记共用一处。 */
+export const WORKSHOP_WORLD_ID = 'humanlike-workshop';
+
+/** 本包的版本登记：模块加载即写入；preflight 与同进程其它 World 的登记比对。 */
+const SELF_VERSION = registerWorldVersion({
+  worldId: WORKSHOP_WORLD_ID,
+  packageVersion: packageVersionOf(),
+  schemaVersion: SCHEMA_VERSION,
+});
 
 export const SCHEMA_TOOL_DESCRIPTION =
   '只读查看人味 Playbook schema：World API 与清单格式版本、触发词表、注入通道、面板字段类型、错误码表。不读任何文件。';
@@ -227,7 +238,7 @@ export interface HumanlikeWorkshopOptions {
 }
 
 export class HumanlikeWorkshopWorld implements World {
-  readonly id = 'humanlike-workshop';
+  readonly id = WORKSHOP_WORLD_ID;
 
   private readonly opts: HumanlikeWorkshopOptions;
   private readonly login: LoginManager;
@@ -783,13 +794,18 @@ export class HumanlikeWorkshopWorld implements World {
 }
 
 export const HUMANLIKE_WORKSHOP: WorldDefinition<HumanlikeWorkshopSection> = {
-  id: 'humanlike-workshop',
+  id: WORKSHOP_WORLD_ID,
   label: '人味工坊',
   // 嵌套的 login 段每次也给新对象：部署侧合并会就地改它，不能共享默认值。
   defaults: () => ({
     ...HUMANLIKE_WORKSHOP_DEFAULTS,
     login: { ...HUMANLIKE_WORKSHOP_LOGIN_DEFAULTS },
   }),
+  preflight: () => {
+    // 两包同时启用时共享 schema 必须是同一份：版本登记在各自模块加载时写入。
+    const conflict = versionConflict(SELF_VERSION);
+    if (conflict) throw new Error(conflict.message);
+  },
   create: (ctx) =>
     new HumanlikeWorkshopWorld({
       cfg: ctx.cfg,

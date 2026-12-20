@@ -11,19 +11,23 @@
   "engines": {
     "node": ">=22"
   },
-  "main": "./src/index.ts",
+  "main": "./dist/index.js",
   "cortico": {
     "kind": "world",
     "api": 6,
     "displayName": "人味·重制",
     "describe": "describe.json",
     "webUiClient": "webui/client.js",
-    "tags": ["sensitive-data", "injection-risk"]
+    "tags": [
+      "sensitive-data",
+      "injection-risk"
+    ]
   },
   "files": [
     "src",
     "packs",
     "webui",
+    "dist",
     "describe.json",
     "README.md",
     "CHANGELOG.md",
@@ -31,17 +35,18 @@
     "NOTICE"
   ],
   "scripts": {
+    "build": "esbuild src/index.ts --bundle --format=esm --platform=node --target=node22 --outfile=dist/index.js --log-level=warning --banner:js=\"import{createRequire as __cr}from'node:module';const require=__cr(import.meta.url);\"",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "tsx --test test/*.test.ts",
+    "verify:install": "tsx scripts/verify-install.ts",
     "describe": "tsx scripts/describe.ts",
-    "metrics": "tsx scripts/metrics.ts"
-  },
-  "dependencies": {
-    "humanlike-playbook-schema": "workspace:*"
+    "metrics": "tsx scripts/metrics.ts",
+    "prepack": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "cortico": "^0.2.16",
+    "humanlike-playbook-schema": "workspace:*",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   }

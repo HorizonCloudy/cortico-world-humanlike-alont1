@@ -15,6 +15,19 @@
   - `reviewed-trust.json`：**作者公钥的 TOFU 信任锚**（包 id → PEM 公钥）。首次确认后固定；公钥变化要醒目重确认，不静默替换。
   - `isolation.json`：**脚本包的隔离级别选择**（包 id → `{hash, level}`）。哈希是包内容清单的 sha256；内容一变就重新询问。
 
+## 安装与分发（#40）
+
+- 自包含：共享 `humanlike-playbook-schema` 在构建时内联进 `dist/index.js`，npm 包里没有 `workspace:` / `file:` / `link:` 依赖，安装时不需要本仓的其它包。
+- 入口是预构建的 `dist/index.js`（`main`），源码仍在 `src/`；`prepack` 先跑 `pnpm build`，所以 `pnpm pack` 出来的 tarball 一定带产物。
+- 安装：在宿主的扩展工作区安装 tarball，重启 Cortico，再到 World 页启用。
+
+  ```sh
+  pnpm add ./cortico-world-humanlike-remake-0.1.0.tgz
+  ```
+
+- 干净环境自检：`pnpm verify:install`（打包 → 解包到空临时目录 → 只靠 tarball import → `dryMountWorld` 干装载）。不联网、不依赖克隆仓库。
+- 限制：本包与 `cortico-world-humanlike-workshop` 共享同一份 Playbook schema。两个 World 同时启用时必须是同一包版本；版本不一致会在 `preflight` 被拒绝，文案给出两个包版本、schema 版本与升级步骤。单独启用任意一个不受影响。
+
 ## 家族包：文本记忆（humanlike-memory，#16）
 
 内置包 `packs/humanlike-memory/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `memory`，五个工具：`memory_remember`、`memory_recall`、`memory_inspect`、`memory_stats`、`memory_forget`；注入走 `turn_event` 与 `tool_receipt` 两条通道。

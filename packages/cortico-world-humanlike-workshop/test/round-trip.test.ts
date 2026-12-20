@@ -61,7 +61,8 @@ interface ShellApi {
 /** 装载壳的公共入口与 pending 深路径；壳不可装载时跳过测试。 */
 async function loadShell(t: TestContext): Promise<ShellApi | undefined> {
   try {
-    const entry = 'cortico-world-humanlike-remake';
+    // 直接指源码入口：包的 main 已指向构建产物 dist/index.js，测试不依赖它是否构建过。
+    const entry = 'cortico-world-humanlike-remake/src/index.ts';
     const pending = 'cortico-world-humanlike-remake/src/pending.ts';
     const main = (await import(entry)) as Omit<ShellApi, 'PendingStore'>;
     const pendingModule = (await import(pending)) as { PendingStore: ShellApi['PendingStore'] };
