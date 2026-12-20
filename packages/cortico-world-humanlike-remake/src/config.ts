@@ -17,6 +17,12 @@ export interface HumanlikeRemakeSection {
   activePack: string;
   /** 包根目录；空 = <dataDir>/humanlike-remake/packs。相对路径按数据目录解析，且必须落在数据目录内。 */
   packsRoot: string;
+  /**
+   * 组合档路径；空 = <dataDir>/humanlike-remake/composition.json。
+   * 组合清单与每包开关放在壳自有设置档里（宿主配置页不支持字符串数组，ADR 0003）；
+   * 相对路径按数据目录解析，且必须落在数据目录内。
+   */
+  compositionFile?: string;
   /** 主动联系的硬限制；缺省由 defaults() 补齐，运行期每次判定都重读。 */
   proactive?: ProactiveConfig;
   /** FFA 安装配对与内容分发；缺省全关，运行期每次操作都重读。 */
@@ -41,14 +47,23 @@ export const HUMANLIKE_REMAKE_CONFIG_GROUP: ConfigGroup = {
     properties: {
       [configKey('activePack')]: {
         type: 'string',
-        title: '启用的包',
-        description: 'Playbook 包 id。留空时不挂载任何包；切换后下一轮重新读取。',
+        title: '启用的包（主包）',
+        description:
+          'Playbook 包 id。没有组合档时它就是唯一的包；有组合档时组合档优先，它只作迁移来源与回滚路径（至少一个发布周期）。留空时不挂载任何包；切换后下一轮重新读取。',
         'x-hot': true,
       },
       [configKey('packsRoot')]: {
         type: 'string',
         title: '包目录',
         description: '留空时用数据目录下的 humanlike-remake/packs；相对路径按数据目录解析，必须位于数据目录内。',
+        'x-hot': true,
+      },
+      [configKey('compositionFile')]: {
+        type: 'string',
+        title: '组合档',
+        description:
+          '多包组合（primary + extensions + overrides）的路径。留空时用数据目录下的 humanlike-remake/composition.json；' +
+          '相对路径按数据目录解析，必须位于数据目录内。组合档不存在时按「启用的包」单包运行。',
         'x-hot': true,
       },
       [configKey('proactive.enabled')]: {

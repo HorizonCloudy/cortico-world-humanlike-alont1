@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 组合校验（#61）：`workshop_validate` 新增可选参数 `composition`，与壳共用共享包的同一份组合校验器（`parseComposition` + `resolveComposition`）。只给文档时核对格式版本、包 id、同 id 双槽位、上限与覆盖指向；同时给包文件时再核对包 id 已在组合里声明、覆盖绑定的包版本是否陈旧，并用该包声明的事实跑一遍冲突裁决与逐条回执。工坊不执行包内代码，也不读写壳的运行时数据。
+
 - 时间规则回放（#59）：`workshop_simulate` 的每轮可给 `at`（ISO 时刻），并用 `timezone`（缺省 UTC）注入时钟；与壳同一份共享解释器 `evaluateTimeRules` 在内存里回放，显示到期规则产生的意图、occurrence（去重键 / 起算 / 上次触发）与被硬限制挡住的原因；after-state 按模拟状态值起算与解除。不执行包内代码、不读写存档。
 
 - 数据集合预览（#60）：模块 `collections` 声明进入 `previewPack` 与模块目录：集合名、label/description、字段（类型、必填、min/max、maxLength、enum values）、允许的操作、面板可见性、保留期与有效上限（硬上限与声明逐项取小，与壳同一个 `collectionLimitsOf`）。非法声明由共享校验器按 `E_COLLECTION_*` 拒绝，`workshop_schema` 同步列出这些错误码与集合入口说明；模拟器对集合动作如实标记「需要壳的集合存储，工坊不执行」，不谎报成功。

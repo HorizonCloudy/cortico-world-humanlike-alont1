@@ -491,3 +491,36 @@ export {
   recordIsolation,
 } from './isolation.ts'
 export type { IsolationBook, IsolationLevel, IsolationLookup } from './isolation.ts'
+export {
+  COMPOSITION_CONFLICT_KINDS,
+  COMPOSITION_CONFLICT_POLICIES,
+  COMPOSITION_FORMAT_VERSION,
+  COMPOSITION_LIMITS,
+  EMPTY_COMPOSITION,
+  clampModuleLimits,
+  compositionLines,
+  compositionPackIds,
+  enabledCompositionPackIds,
+  isCompositionDocument,
+  legacyComposition,
+  parseComposition,
+  resolveComposition,
+} from './composition.ts'
+export type {
+  CompositionCheck,
+  CompositionConflict,
+  CompositionConflictKind,
+  CompositionConflictPolicy,
+  CompositionDocument,
+  CompositionExtension,
+  CompositionIssue,
+  CompositionIssueCode,
+  CompositionModuleVerdict,
+  CompositionOverride,
+  CompositionOverrideVerdict,
+  CompositionPackVerdict,
+  CompositionParseOptions,
+  CompositionResolution,
+  ModuleClaims,
+  PackClaims,
+} from './composition.ts'

@@ -30,7 +30,12 @@ export const EXEC_TOOL_PARAMETERS: Record<string, unknown> = {
   type: 'object',
   properties: {
     operationId: { type: 'string', description: '操作 id；同一 id 重复调用返回同一回执，不重复执行。' },
-    packVersion: { type: 'string', description: '调用方看到的包版本；与当前挂载版本不一致时拒绝。' },
+    packId: {
+      type: 'string',
+      description:
+        '包 id。组合里挂了多个包时必填；只挂一个包时可省略。模块 id 在多个包里重名时必须显式指定。',
+    },
+    packVersion: { type: 'string', description: '调用方看到的包版本；与该包当前挂载版本不一致时拒绝。' },
     moduleId: { type: 'string', description: '模块 id。' },
     toolId: { type: 'string', description: '工具绑定 id。' },
     args: { type: 'object', description: '工具参数，按实现的输入约定。', additionalProperties: true },

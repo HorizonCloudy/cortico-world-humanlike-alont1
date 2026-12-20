@@ -20,6 +20,12 @@ export interface PanelTool {
 /** 面板方法能看到的宿主事实；写方法前必须过 assertWritable。 */
 export interface PanelEnvironment {
   readonly pack: () => PackIdentity | undefined;
+  /**
+   * 当前挂载的全部包（组合下是多个）。给定时待确认列表与确认按整个集合核对：
+   * 一个包的请求不会因为另一个包是主包而看不见，也不会被误判成「包已切换」。
+   * 省略时退回单包语义（pack）。
+   */
+  readonly packs?: () => readonly PackIdentity[];
   readonly tools: () => readonly PanelTool[];
   /** 当前包模块声明过的面板键（enabledBy），模块开关面板只列这些。 */
   readonly moduleKeys: () => readonly string[];

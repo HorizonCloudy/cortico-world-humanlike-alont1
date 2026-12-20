@@ -40,7 +40,7 @@
     },
     {
       "name": "workshop_validate",
-      "description": "用壳与工坊共用的静态校验器检查一组包文件或一个草稿目录，返回「通过」或逐条 code、文件、字段与原因。只读数据文件，绝不执行包内代码。",
+      "description": "用壳与工坊共用的静态校验器检查一组包文件或一个草稿目录，返回「通过」或逐条 code、文件、字段与原因。可同时给 composition：用同一份组合校验器检查 primary/extensions/overrides，并核对包 id、版本与覆盖绑定。只读数据文件，绝不执行包内代码。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -69,6 +69,10 @@
           "draft": {
             "type": "string",
             "description": "草稿目录：相对草稿根的名字，或用户明确给定的绝对目录。与 files 二选一；仅在工坊启用时读取。"
+          },
+          "composition": {
+            "type": "object",
+            "description": "可选的 Playbook 组合文档：{formatVersion, primary, extensions:[{id, enabled}], overrides:[...]}。与壳共用同一份校验器；同时给包时还核对包 id、版本与覆盖绑定。"
           }
         },
         "additionalProperties": false

@@ -192,6 +192,59 @@ test('工坊实现表与共享 implementation 表全等', () => {
   );
 });
 
+test('composition：与壳同一份校验器；包 id、版本与覆盖绑定一起核对', async (t) => {
+  const h = await harness(t);
+  const files = minimalPackFiles();
+  const composition = {
+    formatVersion: 1,
+    primary: 'idiom-local',
+    extensions: [{ id: 'other-pack', enabled: true }],
+    overrides: [],
+  };
+  const good = await call(h.world, TOOL_VALIDATE, { files, composition });
+  assert.equal(isFailed(good), false, textOf(good));
+  assert.match(textOf(good), /组合通过/);
+  assert.match(textOf(good), /通过：包 idiom-local@0\.1\.0/);
+
+  // 覆盖绑定到确认时的版本：版本对不上时回执明确说陈旧，不悄悄沿用。
+  const stale = await call(h.world, TOOL_VALIDATE, {
+    files,
+    composition: {
+      ...composition,
+      overrides: [
+        { kind: 'module-id', key: 'lookup', packId: 'idiom-local', packVersion: '9.9.9', action: 'keep' },
+      ],
+    },
+  });
+  assert.equal(isFailed(stale), false, textOf(stale));
+  assert.match(textOf(stale), /stale/);
+
+  // 包不在组合声明里：明确拒绝，不静默忽略。
+  const undeclared = await call(h.world, TOOL_VALIDATE, {
+    files,
+    composition: { formatVersion: 1, primary: 'another-pack', extensions: [], overrides: [] },
+  });
+  assert.ok(isFailed(undeclared));
+  assert.match(textOf(undeclared), /不在组合声明的包里/);
+
+  // 同 id 双槽位：共享校验器一次报出，与壳保存组合时同一条规则。
+  const dup = await call(h.world, TOOL_VALIDATE, {
+    composition: {
+      formatVersion: 1,
+      primary: 'pack-a',
+      extensions: [{ id: 'pack-a', enabled: true }],
+      overrides: [],
+    },
+  });
+  assert.ok(isFailed(dup));
+  assert.match(textOf(dup), /C_DUP_PACK/);
+
+  // 只给组合也能校验（不必同时给包）。
+  const only = await call(h.world, TOOL_VALIDATE, { composition });
+  assert.equal(isFailed(only), false, textOf(only));
+  assert.match(textOf(only), /只校验了组合文档本身/);
+});
+
 test('validate 的错误带文件与字段', async (t) => {
   const h = await harness(t);
   const files = minimalPackFiles().filter((file) => file.path !== 'modules/lookup/prompt.md');
@@ -453,7 +506,7 @@ test('signal 已中止时不读草稿', async (t) => {
   assert.doesNotMatch(textOf(outcome), /不存在/);
 });
 
-test('validate 参数：files 与 draft 只能给一个', async (t) => {
+test('validate 参数：files 与 draft 只能给一个，三者至少给一个', async (t) => {
   const h = await harness(t);
   const both = await call(h.world, TOOL_VALIDATE, { files: [], draft: 'x' });
   assert.ok(isFailed(both));
@@ -461,7 +514,7 @@ test('validate 参数：files 与 draft 只能给一个', async (t) => {
 
   const neither = await call(h.world, TOOL_VALIDATE, {});
   assert.ok(isFailed(neither));
-  assert.match(textOf(neither), /必须给 files 或 draft/);
+  assert.match(textOf(neither), /必须给 files、draft 或 composition/);
 });
 
 test('webUi：配置组用 worlds.humanlike-workshop.* 路径，状态与账户面板可读', async (t) => {

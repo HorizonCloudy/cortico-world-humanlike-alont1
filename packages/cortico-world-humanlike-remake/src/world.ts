@@ -59,8 +59,12 @@ import {
   toolLimitsOf,
   truncateText,
   TOOL_HARD_LIMITS,
+  compositionPackIds,
+  legacyComposition,
+  parseComposition,
 } from 'humanlike-playbook-schema';
 import type {
+  CompositionIssue,
   DeclarativeTool,
   EventEmission,
   ModuleManifest,
@@ -110,7 +114,7 @@ import {
 import { rpBoostEffect, staticPrefixParts, staticPrefixText } from './style.ts';
 import { previewPreset, type PresetPreview } from './preset-preview.ts';
 import { AuthorizationService, type AuthorizationTarget } from './authorization/service.ts';
-import { GrantMigrationTracker } from './authorization/migration.ts';
+import { GrantMigrationTracker, type GrantMigrationPreview } from './authorization/migration.ts';
 import { summarizePack } from './packs/diff.ts';
 import { IsolationStore } from './reviewed/isolation.ts';
 import { runReviewed } from './reviewed/isolation.ts';
@@ -144,7 +148,9 @@ import {
 } from './loader.ts';
 import { LegacyImporter } from './legacy-importer.ts';
 import { TurnNotePump } from './note-pump.ts';
-import { StaticPrefixCache } from './prefix.ts';
+import { PackPrefixCache } from './prefix.ts';
+import { resolveComposition, writeComposition, type ResolvedComposition } from './packs/composition.ts';
+import { loadCompositionMounts, type MountedPacks } from './packs/mounts.ts';
 import {
   RECEIPTS_PANEL,
   ReceiptStore,
@@ -388,6 +394,10 @@ const PRESET_PANEL_METHODS: ReadonlySet<string> = new Set([
   // 脚本包隔离级别：只读查询 + 用户显式选择（按包 id + 内容哈希保存）。
   'isolation',
   'setIsolation',
+  // 组合（#61）：壳自有设置档的读取、保存与回退单包；写操作过写权闸。
+  'composition',
+  'saveComposition',
+  'resetComposition',
 ]);
 
 /**
@@ -445,7 +455,8 @@ export class HumanlikeRemakeWorld implements World {
   /** 删除级联：墓碑 + 回执/主动联系历史脱敏。 */
   private readonly deletionCascade: DeletionCascade;
   private readonly implementations: ReadonlyMap<string, RegisteredImplementation>;
-  private readonly prefix = new StaticPrefixCache();
+  /** 静态前缀按包缓存：一个包失败不清空别的包（#61）。 */
+  private readonly prefix = new PackPrefixCache();
   private readonly ticker = new RefreshTicker();
   private readonly notePump = new TurnNotePump((host) => this.computeTurnNote(host));
   /**
@@ -462,10 +473,16 @@ export class HumanlikeRemakeWorld implements World {
   private codeRuns: ModuleCodeRun[] = [];
   private host: WorldHost | undefined;
   private packState: PackLoadResult;
-  /** 包升级/替换的授权迁移：策略、判定、执行与重试都在 migration.ts，这里只持有它。 */
-  private readonly grantMigration: GrantMigrationTracker;
-  /** 当前挂载的包 id；变化时清空当轮上下文，不让旧包的触发事实进新包。 */
-  private activePackId: string;
+  /** 组合档的解析结果：来源、回退原因与旧 activePack（回滚路径）。 */
+  private composition: ResolvedComposition;
+  /** 本次生效的挂载集合：槽位结果、冲突裁决与按冲突过滤后的包。 */
+  private mounts: MountedPacks;
+  /** 每个包一条升级迁移跟踪：一个包的迁移失败不拖累别的包。 */
+  private readonly grantMigrations = new Map<string, GrantMigrationTracker>();
+  /** 最近一次成功迁移的报告（面板只读显示；多包时是最后完成的那条）。 */
+  private lastMigration: GrantMigrationPreview | undefined;
+  /** 上次挂载集合的快照（id@version）：只清变化包的当轮事实。 */
+  private mountedKey = '';
   /**
    * 已经出过附注的最后一封来信游标。
    * 只按实际看到的来信推进，不按 latestCursor（它含尚未投递的事件）；
@@ -473,9 +490,9 @@ export class HumanlikeRemakeWorld implements World {
    */
   private lastNotedCursor: number | undefined;
   /**
-   * 按会话分区的当轮事实。工具入口（list/exec）只取 ctx.role 对应的那一份：
-   * 别的会话的提问不能给它挂载，它的闲聊也不能挤掉别的会话。
-   * 切包、游标回退、无来信批次、断开宿主都会清空或失效。
+   * 按会话分区的当轮事实，键是 `<包 id>\0<会话>`。
+   * 工具入口（list/exec）只取本包本会话的那一份：别的会话、别的包的提问都不能给它挂载。
+   * 切包只清受影响包的键，没变的包继续用自己的上下文；游标回退、无来信批次与断开宿主才全清。
    */
   private readonly turns = new Map<string, TurnContext>();
   /** 上一次复查看到的写权持有者，只在变化时记一条日志，避免定时复查刷屏。 */
@@ -522,7 +539,6 @@ export class HumanlikeRemakeWorld implements World {
       ...(opts.secret === undefined ? {} : { secret: opts.secret }),
       ...(opts.storeSecret === undefined ? {} : { storeSecret: opts.storeSecret }),
     });
-    this.activePackId = opts.cfg.activePack.trim();
     const dir = join(opts.dataDir, DATA_NAMESPACE);
     // 密钥优先来自宿主 secret；拿不到时退回 0600 本地密钥文件并告警。
     const resolvedKey = resolveIntegrityKey({
@@ -553,13 +569,12 @@ export class HumanlikeRemakeWorld implements World {
       integrity,
       onWrite: () => this.baseline.noteWrite(['pending']),
     });
-    this.grantMigration = new GrantMigrationTracker(this.ledger, () => this.clock.wallNow());
     this.authorization = new AuthorizationService({
       ledger: this.ledger,
       pending: this.pending,
       clock: this.clock,
       enablement: () => this.enablement.get(),
-      migration: () => this.grantMigration.report(),
+      migration: () => this.lastMigration,
     });
     // 导入只写壳自己的命名空间；写权守卫与其它写点共用同一道闸，每个写点前复读。
     this.legacy = new LegacyImporter({
@@ -596,7 +611,8 @@ export class HumanlikeRemakeWorld implements World {
       // 每次判定都重读配置：热改下一轮生效，不缓存放宽限制。
       config: () => this.opts.cfg.proactive,
       canWrite: () => this.writerBlocked('proactive'),
-      currentPack: () => this.mountedPack(),
+      // 整个挂载集合：一个包的卸载只作废它自己的意图。
+      currentPacks: () => this.mountedIdentities(),
       currentEnablement: () => this.enablement.id(),
       // 发送前复核授权：撤销、过期、重启后旧意图不再发。
       authorization: (intent) => this.checkProactiveAuthorization(intent),
@@ -609,14 +625,24 @@ export class HumanlikeRemakeWorld implements World {
       clock: this.clock,
       timezone: () => this.opts.timezone,
       canWrite: () => this.writerBlocked('proactive'),
-      stateFor: (moduleId) =>
-        new ModuleStateStore(
+      stateFor: (moduleId) => {
+        const owner = this.mounts.byModule(moduleId);
+        if (owner === undefined) throw new Error(`模块不存在：${moduleId}`);
+        return new ModuleStateStore(
           this.stateRoot(),
-          this.packState.ok ? this.packState.pack.playbook.id : '',
+          owner.playbook.id,
           moduleId,
           () => this.writerBlocked('proactive'),
-        ),
+        );
+      },
       pack: () => this.mountedPack(),
+      // 组合下逐模块找所属包：缓存键与意图来源不借用主包的身份。
+      packOf: (moduleId) => {
+        const owner = this.mounts.byModule(moduleId);
+        return owner === undefined
+          ? undefined
+          : { id: owner.playbook.id, version: owner.playbook.version };
+      },
       modules: () => this.timeRuleModules(),
       enqueue: (declaration, origin, authorization) =>
         this.proactive.enqueue(declaration, origin, authorization),
@@ -644,7 +670,17 @@ export class HumanlikeRemakeWorld implements World {
       timeRules: this.timeRules,
     });
     this.implementations = opts.implementations ?? IMPLEMENTATIONS;
-    this.packState = this.loadCurrentPack();
+    // 组合先从壳自有设置档读（含 HMAC 校验与旧 activePack 迁移），再逐槽位挂载。
+    // 坏档不在这里抛错：退回 activePack 单包，原因留在 composition.error，面板可见。
+    this.composition = resolveComposition({
+      dataDir: opts.dataDir,
+      activePack: opts.cfg.activePack,
+      compositionFile: opts.cfg.compositionFile ?? '',
+      integrity,
+    });
+    this.mounts = this.loadMounts();
+    this.packState = this.mounts.primaryResult();
+    this.mountedKey = this.mountKeyOf(this.mounts);
     // 基线在包状态之后建立（包清单要读当前包），在第一次 refreshPrefix 之前
     // （写权判定会问它有没有异常）。
     this.baseline = new StartupBaseline({
@@ -801,32 +837,62 @@ export class HumanlikeRemakeWorld implements World {
     return snapshot;
   }
 
-  private loadCurrentPack(): PackLoadResult {
-    return loadPack({
+  /** 本次组合的挂载集合：逐槽位加载，一个包失败不连坐别的包。 */
+  private loadMounts(): MountedPacks {
+    return loadCompositionMounts({
       dataDir: this.opts.dataDir,
       packsRoot: this.opts.cfg.packsRoot,
-      activePack: this.opts.cfg.activePack,
-      // 内置包随壳分发；同 id 用户包只有显式替换批准后才盖过它。
       builtinPacksRoot: builtinPacksRoot(this.opts.packageDir),
-      // 与运行期同一张实现表：测试注入替换实现时，校验器不会把它判成未知实现。
       implementations: this.implementations,
+      composition: this.composition.document,
     });
   }
 
-  /** 定时与启动时重读；配置热改后下一轮生效。切包时清空当轮上下文。 */
+  /** 挂载集合的身份快照：id@version 逐行（包 id 与版本都不含换行）。 */
+  private mountKeyOf(mounts: MountedPacks): string {
+    return mounts.identities().map((item) => `${item.id}@${item.version}`).join('\n');
+  }
+
+  /**
+   * 重读组合与挂载集合（只读，不写任何文件）。
+   * 挂载集合变化时只清受影响包的当轮事实：没变的包继续用同一份上下文。
+   */
+  private reloadMounts(): void {
+    this.composition = resolveComposition({
+      dataDir: this.opts.dataDir,
+      activePack: this.opts.cfg.activePack,
+      compositionFile: this.opts.cfg.compositionFile ?? '',
+      integrity: this.integrity,
+    });
+    const next = this.loadMounts();
+    const nextKey = this.mountKeyOf(next);
+    if (nextKey !== this.mountedKey) {
+      const after = new Set(nextKey === '' ? [] : nextKey.split('\n'));
+      const before = this.mountedKey === '' ? [] : this.mountedKey.split('\n');
+      for (const item of before) {
+        if (after.has(item)) continue;
+        const at = item.lastIndexOf('@');
+        const packId = at < 0 ? item : item.slice(0, at);
+        const prefix = `${packId}\u0000`;
+        for (const key of [...this.turns.keys()]) {
+          if (key.startsWith(prefix)) this.turns.delete(key);
+        }
+      }
+      this.mountedKey = nextKey;
+    }
+    this.mounts = next;
+    this.packState = next.primaryResult();
+  }
+
+  /** 定时与启动时重读；配置热改后下一轮生效。挂载集合变化时只清受影响包。 */
   refresh(): void {
     this.ledger.refresh();
-    this.packState = this.loadCurrentPack();
-    const activePack = this.opts.cfg.activePack.trim();
-    if (activePack !== this.activePackId) {
-      this.activePackId = activePack;
-      this.turns.clear();
-    }
+    this.reloadMounts();
     // 包版本/来源变化时先处理授权（升级逐条迁移、降级或来源回退作废，失败下次重试），
     // 再作废旧版本的待确认请求。
     this.observePackMigration();
-    // 包升级/切换后旧版本的待确认请求作废；清理失败不影响后续逐项复核。
-    this.authorization.syncPack(this.mountedPack());
+    // 包升级/切换后旧版本的待确认请求作废；逐包核对，一个包的变化不牵连别的包。
+    this.authorization.syncPack(this.mounts.identities());
     this.refreshPrefix();
     this.refreshWriter();
     // 口风档案只在自己的回复上累计；默认关闭时这里直接返回。
@@ -847,26 +913,43 @@ export class HumanlikeRemakeWorld implements World {
    * 策略、判定、执行与失败重试都在 authorization/migration.ts 的 GrantMigrationTracker；
    * 这里只交当前包状态并记日志（不自己再判一次版本高低或来源）。
    */
+  /**
+   * 观察包状态：版本/来源变化时按权限差异处理旧授权（spec 第三轮修订、ADR 0005）。
+   * 策略、判定、执行与失败重试都在 authorization/migration.ts 的 GrantMigrationTracker；
+   * 组合下每个包一条跟踪：一个包的迁移失败只重试它自己，别的包的授权不受影响。
+   */
   private observePackMigration(): void {
-    if (!this.packState.ok) return;
-    const pack = this.packState.pack;
-    const run = this.grantMigration.observe({
-      identity: { id: pack.playbook.id, version: pack.playbook.version },
-      origin: pack.origin ?? 'user',
-      summary: summarizePack(pack.modules, this.implementations),
-    });
-    if (run === undefined) return;
-    if (run.error !== undefined) {
-      this.host?.log.warn(`人味·重制：包变化后的授权迁移失败：${run.error}（下次刷新重试）`);
-      return;
+    const mounted = new Set(this.mounts.ids());
+    for (const packId of [...this.grantMigrations.keys()]) {
+      if (!mounted.has(packId)) this.grantMigrations.delete(packId);
     }
-    const preview = run.preview;
-    if (preview === undefined) return;
-    this.host?.log.info(
-      `人味·重制：包 ${preview.from?.id ?? pack.playbook.id} ` +
-        `${preview.from?.version ?? '?'} → ${preview.to.version}，` +
-        `授权迁移保留 ${preview.kept.length} 条、重问 ${preview.reask.length} 条`,
-    );
+    for (const pack of this.mounts.mounted) {
+      let tracker = this.grantMigrations.get(pack.playbook.id);
+      if (tracker === undefined) {
+        tracker = new GrantMigrationTracker(this.ledger, () => this.clock.wallNow());
+        this.grantMigrations.set(pack.playbook.id, tracker);
+      }
+      const run = tracker.observe({
+        identity: { id: pack.playbook.id, version: pack.playbook.version },
+        origin: pack.origin ?? 'user',
+        summary: summarizePack(pack.modules, this.implementations),
+      });
+      if (run === undefined) continue;
+      if (run.error !== undefined) {
+        this.host?.log.warn(
+          `人味·重制：包 ${pack.playbook.id} 变化后的授权迁移失败：${run.error}（下次刷新重试）`,
+        );
+        continue;
+      }
+      const preview = run.preview;
+      if (preview === undefined) continue;
+      this.lastMigration = preview;
+      this.host?.log.info(
+        `人味·重制：包 ${preview.from?.id ?? pack.playbook.id} ` +
+          `${preview.from?.version ?? '?'} → ${preview.to.version}，` +
+          `授权迁移保留 ${preview.kept.length} 条、重问 ${preview.reask.length} 条`,
+      );
+    }
   }
 
   /**
@@ -879,33 +962,37 @@ export class HumanlikeRemakeWorld implements World {
    */
   private refreshHumanizer(): void {
     const host = this.host;
-    if (host === undefined || !this.packState.ok) return;
-    const pack = this.packState.pack;
-    const module = pack.modules.find((item) => item.id === HUMANIZER_MODULE_ID);
-    if (module === undefined) return;
-    // 挂载判定复用与附注、工具同一份计划：不在这里另判一次启用。
-    const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
-    if (!plan.mounted.some((item) => item.id === module.id)) return;
+    if (host === undefined) return;
     const latest = latestCursorOf(host);
     if (latest === undefined) return;
     if (this.writerBlocked('refresh') !== undefined) return;
-    try {
-      const result = maintainHumanizerProfile({
-        store: host.store,
-        latestCursor: latest,
-        state: new ModuleStateStore(this.stateRoot(), pack.playbook.id, module.id, () =>
-          this.writerBlocked('refresh'),
-        ),
-        model: this.modelNameOf(host),
-        retentionDays: humanizerRetentionDaysOf(this.panelPortOf(pack)('humanizer.retentionDays')),
-        now: this.clock.wallNow().getTime(),
-      });
-      if (result.remaining !== undefined && result.remaining > 0) {
-        // 积压超过一次维护的窗口上限：游标停在已处理处，下次继续；这里只留痕。
-        host.log.debug(`人味·重制：口风档案还有 ${result.remaining} 条积压，下次维护继续`);
+    // 每个包各自维护自己的口风档案：状态目录按包分层，一个包失败只记日志、不影响别的包。
+    for (const pack of this.mounts.mounted) {
+      const module = pack.modules.find((item) => item.id === HUMANIZER_MODULE_ID);
+      if (module === undefined) continue;
+      // 挂载判定复用与附注、工具同一份计划：不在这里另判一次启用。
+      const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
+      if (!plan.mounted.some((item) => item.id === module.id)) continue;
+      try {
+        const result = maintainHumanizerProfile({
+          store: host.store,
+          latestCursor: latest,
+          state: new ModuleStateStore(this.stateRoot(), pack.playbook.id, module.id, () =>
+            this.writerBlocked('refresh'),
+          ),
+          model: this.modelNameOf(host),
+          retentionDays: humanizerRetentionDaysOf(this.panelPortOf(pack)('humanizer.retentionDays')),
+          now: this.clock.wallNow().getTime(),
+        });
+        if (result.remaining !== undefined && result.remaining > 0) {
+          // 积压超过一次维护的窗口上限：游标停在已处理处，下次继续；这里只留痕。
+          host.log.debug(
+            `人味·重制：包 ${pack.playbook.id} 的口风档案还有 ${result.remaining} 条积压，下次维护继续`,
+          );
+        }
+      } catch (error) {
+        host.log.warn(`人味·重制：包 ${pack.playbook.id} 的口风档案维护失败：${messageOf(error)}`);
       }
-    } catch (error) {
-      host.log.warn(`人味·重制：口风档案维护失败：${messageOf(error)}`);
     }
   }
 
@@ -927,13 +1014,17 @@ export class HumanlikeRemakeWorld implements World {
    * 与附注、工具同一份挂载计划：不在这里另判一次启用或触发。
    */
   private timeRuleModules(): readonly ModuleManifest[] {
-    if (!this.packState.ok) return [];
-    const pack = this.packState.pack;
-    const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
-    const mounted = new Set(plan.mounted.map((item) => item.id));
-    return pack.modules.filter(
-      (module) => mounted.has(module.id) && (module.timeRules?.length ?? 0) > 0,
-    );
+    const out: ModuleManifest[] = [];
+    for (const pack of this.mounts.mounted) {
+      const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
+      const mounted = new Set(plan.mounted.map((item) => item.id));
+      out.push(
+        ...pack.modules.filter(
+          (module) => mounted.has(module.id) && (module.timeRules?.length ?? 0) > 0,
+        ),
+      );
+    }
+    return out;
   }
 
   /**
@@ -944,8 +1035,9 @@ export class HumanlikeRemakeWorld implements World {
     moduleId: string,
     declaration: StateDeclaration,
   ): TimeStateEntryRead {
-    if (!this.packState.ok) return { ok: false, reason: '当前没有挂载包' };
-    const pack = this.packState.pack;
+    // 模块 id 在挂载集合内唯一（冲突裁决保证）：据此找到它所属的包，不跨包读状态。
+    const pack = this.mounts.byModule(moduleId);
+    if (pack === undefined) return { ok: false, reason: `模块不存在：${moduleId}` };
     const module = pack.modules.find((item) => item.id === moduleId);
     if (module === undefined) return { ok: false, reason: `模块不存在：${moduleId}` };
     const request: ScopeDescriptor = { pack: pack.playbook.id };
@@ -997,11 +1089,17 @@ export class HumanlikeRemakeWorld implements World {
     });
   }
 
-  /** 当前挂载的包身份；未挂载时为 undefined。 */
+  /** 当前主包的身份；未挂载时为 undefined。组合下的其它包见 mounts。 */
   private mountedPack(): PackIdentity | undefined {
-    return this.packState.ok
-      ? { id: this.packState.pack.playbook.id, version: this.packState.pack.playbook.version }
-      : undefined;
+    const pack = this.mounts.primary;
+    return pack === undefined
+      ? undefined
+      : { id: pack.playbook.id, version: pack.playbook.version };
+  }
+
+  /** 当前挂载的全部包身份（授权与待确认队列的清理按这个集合判）。 */
+  private mountedIdentities(): PackIdentity[] {
+    return this.mounts.identities();
   }
 
   /**
@@ -1013,8 +1111,17 @@ export class HumanlikeRemakeWorld implements World {
     if (enablement === undefined || intent.authorization.enablementId !== enablement) {
       return { ok: false, reason: '授权所属启用期已结束（宿主重启或 stop）', disposition: 'drop' };
     }
+    // 意图属于登记它的包：包卸载、升级或停用都只作废这一个包的意图，别的包照常发送。
+    const pack = this.mounts.byId(intent.pack.id);
+    if (pack === undefined || pack.playbook.version !== intent.pack.version) {
+      return {
+        ok: false,
+        reason: `意图所属的包 ${intent.pack.id}@${intent.pack.version} 已卸载或升级`,
+        disposition: 'drop',
+      };
+    }
     // 预设也管后台行为：安静场景下即使有旧意图和旧授权，也不再发送。
-    const preset = this.packState.ok ? this.presetOf(this.packState.pack) : 'custom';
+    const preset = this.presetOf(pack);
     if (!presetPolicy(preset).proactive) {
       return {
         ok: false,
@@ -1027,18 +1134,15 @@ export class HumanlikeRemakeWorld implements World {
     if (error !== undefined) return { ok: false, reason: error, disposition: 'block' };
     // 模块停用（或台账读不了）：发送路径也要核。意图登记时模块是启用的，
     // 之后被停用就不再发送；恢复启用后要重新登记（旧意图已按失效丢弃）。
-    const pack = this.packState.ok ? this.packState.pack : undefined;
-    if (pack !== undefined) {
-      const module = pack.modules.find((item) => item.id === intent.moduleId);
-      if (module !== undefined) {
-        const disabled = this.moduleDisabledReason(pack, module);
-        if (disabled !== undefined) {
-          return {
-            ok: false,
-            reason: `${disabled}：这条主动联系不再发送`,
-            disposition: 'drop',
-          };
-        }
+    const module = pack.modules.find((item) => item.id === intent.moduleId);
+    if (module !== undefined) {
+      const disabled = this.moduleDisabledReason(pack, module);
+      if (disabled !== undefined) {
+        return {
+          ok: false,
+          reason: `${disabled}：这条主动联系不再发送`,
+          disposition: 'drop',
+        };
       }
     }
     const tool = makeToolRef(intent.pack, intent.toolId, intent.moduleId);
@@ -1135,8 +1239,31 @@ export class HumanlikeRemakeWorld implements World {
       return;
     }
     this.prefixSuspended = false;
-    const activePack = this.opts.cfg.activePack.trim();
-    this.prefix.refresh(activePack, this.packState, (pack) => this.renderStaticPrefix(pack));
+    // 逐槽位刷新：一个包读取失败只让它的前缀 stale/empty，别的好前缀原样保留。
+    const order = this.prefixPackIds();
+    for (const slot of this.mounts.slots) {
+      if (slot.status === 'disabled') continue;
+      const load: PackLoadResult =
+        slot.pack === undefined
+          ? { ok: false, reason: slot.reason ?? '未挂载', issues: [] }
+          : { ok: true, pack: slot.pack };
+      this.prefix.refresh(slot.packId, load, (pack) => this.renderStaticPrefix(pack));
+    }
+    // 卸载的包不再注入：它的缓存与旧内容一起消失。
+    this.prefix.prune(new Set(order));
+  }
+
+  /**
+   * 前缀的包顺序：本次组合里声明的槽位（停用除外，同 id 只算一次）。
+   * 槽位加载失败时仍然保留：瞬时失败要沿用该包的上一份好前缀，而不是整段变空。
+   */
+  private prefixPackIds(): string[] {
+    const ids: string[] = [];
+    for (const slot of this.mounts.slots) {
+      if (slot.status === 'disabled') continue;
+      if (!ids.includes(slot.packId)) ids.push(slot.packId);
+    }
+    return ids;
   }
 
   /* ── 事实与挂载计划 ───────────────────────────────────────────── */
@@ -1247,9 +1374,24 @@ export class HumanlikeRemakeWorld implements World {
    * 没有这一会话的当轮事实时返回 undefined，调用方退回无上下文词表；
    * 绝不借用别的会话的触发事实。
    */
-  private entryContext(ctx: ToolCallContext): TurnContext | undefined {
+  private entryContext(ctx: ToolCallContext, packId: string): TurnContext | undefined {
     const key = typeof ctx.role === 'string' ? ctx.role.trim() : '';
-    return key === '' ? undefined : this.turns.get(key);
+    return key === '' ? undefined : this.turns.get(this.turnKey(packId, key));
+  }
+
+  /** 当轮事实的存储键：包 + 会话，两个 id 都不含 NUL。 */
+  private turnKey(packId: string, sessionKey: string): string {
+    return `${packId}\u0000${sessionKey}`;
+  }
+
+  /** 某个包已存的会话事实（供 turnContextsOf 合并 senderKeys）。 */
+  private turnsOf(packId: string): Map<string, TurnContext> {
+    const out = new Map<string, TurnContext>();
+    const prefix = `${packId}\u0000`;
+    for (const [key, context] of this.turns) {
+      if (key.startsWith(prefix)) out.set(key.slice(prefix.length), context);
+    }
+    return out;
   }
 
   /** 模块状态的根目录：附注渲染与工具执行共用同一处，不各拼一次路径。 */
@@ -1401,9 +1543,10 @@ export class HumanlikeRemakeWorld implements World {
     // 只读态同时停注入：前缀即使有旧内容也不给模型，避免与旧世界双口风叠加。
     if (this.writerBlocked('entry') !== undefined) return null;
     if (this.prefixSuspended) this.refreshPrefix();
-    const snapshot = this.prefix.get();
+    // 各包的前缀按槽位顺序拼接；一个包没有内容（或瞬时失败）不会挤掉别的包。
+    const text = this.prefix.text(this.prefixPackIds());
     // 无包（或没有固定内容）时整段省略，不注入模板说明。
-    return snapshot.text === '' ? null : { [STATIC_PREFIX_VAR]: snapshot.text };
+    return text === '' ? null : { [STATIC_PREFIX_VAR]: text };
   }
 
   /* ── 当轮事件附注（turn_event 通道） ─────────────────────────── */
@@ -1450,25 +1593,31 @@ export class HumanlikeRemakeWorld implements World {
     }
     this.lastNotedCursor = incoming.reduce((max, event) => Math.max(max, event.cursor), from);
 
-    // 按会话分组存事实：A 的提问与 B 的闲聊互不覆盖。
-    const contexts = turnContextsOf(incoming, this.turns);
-    for (const [key, context] of contexts) this.turns.set(key, context);
-
-    // 一次渲染只投一条附注：取本批最后一封来信所属的会话，别的会话只存不渲染，
-    // 不把 A 的正文投进 B 的上下文。
-    const current = contexts.get(sessionKeyOf(incoming[incoming.length - 1]));
-    if (current === undefined) return null;
-    return this.renderTurnNote(host, current, incoming);
+    // 按会话分组存事实：每个包各存一份（键含包 id）。A 的提问与 B 的闲聊互不覆盖；
+    // 切包只清受影响包的键，没变的包继续用自己的上下文。
+    const lastKey = sessionKeyOf(incoming[incoming.length - 1]!);
+    const sections: string[] = [];
+    for (const pack of this.mounts.mounted) {
+      const packId = pack.playbook.id;
+      const contexts = turnContextsOf(incoming, this.turnsOf(packId));
+      for (const [key, context] of contexts) this.turns.set(this.turnKey(packId, key), context);
+      // 一次渲染只投本批最后一封来信所属的会话，别的会话只存不渲染，
+      // 不把 A 的正文投进 B 的上下文。
+      const current = contexts.get(lastKey);
+      if (current === undefined) continue;
+      const rendered = this.renderTurnNote(host, pack, current, incoming);
+      if (rendered !== null) sections.push(rendered);
+    }
+    return sections.length === 0 ? null : sections.join('\n\n');
   }
 
-  /** 一个会话的附注：模块静态正文 + 各实现的动态补充。 */
+  /** 一个包的附注：模块静态正文 + 各实现的动态补充。 */
   private renderTurnNote(
     host: WorldHost,
+    pack: LoadedPack,
     current: TurnContext,
     incoming: readonly EventEnvelope[],
   ): string | null {
-    if (!this.packState.ok) return null;
-    const pack = this.packState.pack;
     this.ledger.refresh();
     // 按本批来信所属会话规划：挂载与动态附注的授权判据一致，不借别的会话的授权。
     const { plan } = this.planFor(pack, current.evaluable, current.triggers, current.sessionKey);
@@ -1690,21 +1839,41 @@ export class HumanlikeRemakeWorld implements World {
     const session = sessionOf(ctx);
     if (!session.ok) return `当前没有可用能力：${session.reason}`;
 
-    if (!this.packState.ok) return `未挂载任何包：${this.packState.reason}`;
-    const pack = this.packState.pack;
+    if (this.mounts.mounted.length === 0) {
+      return `未挂载任何包：${this.packState.ok ? '组合为空' : this.packState.reason}`;
+    }
 
-    // 一次调用只刷新一次台账、只规划一次。
+    // 一次调用只刷新一次台账；每个包各自规划，互不借用挂载计划。
     this.ledger.refresh();
     const ledgerError = this.ledger.error();
     if (ledgerError !== undefined) {
       return `当前没有可用能力（授权台账不可读，模块一律按停用处理）：${ledgerError}`;
     }
-    const turn = this.entryContext(ctx);
+
+    const sections = this.mounts.mounted.map((pack) => this.listPack(pack, session.id, ctx));
+    // list 总文本上限：硬常量，包只能降低；取已挂载包所有模块里最严的那个。
+    const listLimit = Math.min(
+      TOOL_HARD_LIMITS.maxListChars,
+      ...this.mounts.mounted.flatMap((pack) =>
+        pack.modules.map((module) => toolLimitsOf(module.toolLimits).maxListChars),
+      ),
+    );
+    const failed = this.mounts.failureLines();
+    const text = [
+      ...sections,
+      ...(failed.length === 0 ? [] : [`其它槽位未挂载（不影响上面的包）：${failed.join('；')}`]),
+    ].join('\n\n');
+    return truncateText(text, listLimit);
+  }
+
+  /** 一个包的目录：可用与待授权能力；总上限在 list 汇总处统一截断。 */
+  private listPack(pack: LoadedPack, sessionId: string, ctx: ToolCallContext): string {
+    const turn = this.entryContext(ctx, pack.playbook.id);
     const { plan, unevaluable } = this.planFor(
       pack,
       turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
       turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
-      session.id,
+      sessionId,
     );
 
     const available: string[] = [];
@@ -1741,7 +1910,7 @@ export class HumanlikeRemakeWorld implements World {
       for (const binding of module.tools) {
         // 预设策略拦下的工具不列、不登记：它不是「待授权」，而是这个预设不提供。
         if (this.presetBlockReason(pack, binding) !== undefined) continue;
-        const usable = this.toolUsable(pack, module, binding, session.id);
+        const usable = this.toolUsable(pack, module, binding, sessionId);
         (usable ? available : requestable).push(toolLine(module, binding, usable));
       }
     }
@@ -1774,7 +1943,7 @@ export class HumanlikeRemakeWorld implements World {
       requestable.push(`- ${requiresUnmetHint(skipped.id, skipped.missing ?? [])}`);
     }
 
-    const header = `可用能力（包 ${pack.playbook.id}@${pack.playbook.version}，会话 ${session.id}）：`;
+    const header = `可用能力（包 ${pack.playbook.id}@${pack.playbook.version}，会话 ${sessionId}）：`;
     const lines: string[] = [header];
     // 同 id 用户包被内置包挡住时说明原因与替换入口，不让用户以为导入失败。
     if (pack.shadowed !== undefined) {
@@ -1784,12 +1953,53 @@ export class HumanlikeRemakeWorld implements World {
     if (requestable.length > 0) {
       lines.push('待授权（调用会登记待确认请求，在面板处理）：', ...requestable);
     }
-    // list 总文本上限：硬常量，包只能降低；取已挂载包所有模块里最严的那个。
-    const listLimit = Math.min(
-      TOOL_HARD_LIMITS.maxListChars,
-      ...pack.modules.map((module) => toolLimitsOf(module.toolLimits).maxListChars),
+    return lines.join('\n');
+  }
+
+  /**
+   * exec 的目标包：给了 packId 就只认它；没给时单包直接用它，
+   * 多包必须能由模块 id 唯一确定，否则拒绝并要求显式 packId（不猜）。
+   */
+  private execPack(
+    packId: string | undefined,
+    moduleId: string,
+  ): { ok: true; pack: LoadedPack } | { ok: false; reason: string } {
+    if (packId !== undefined && packId !== '') {
+      const pack = this.mounts.byId(packId);
+      if (pack !== undefined) return { ok: true, pack };
+      const available = this.mounts.ids();
+      return {
+        ok: false,
+        reason: `包未挂载：${packId}${available.length === 0 ? '' : `（已挂载：${available.join('、')}）`}`,
+      };
+    }
+    if (this.mounts.mounted.length === 0) {
+      return {
+        ok: false,
+        reason: `包未挂载：${this.packState.ok ? '组合为空' : this.packState.reason}`,
+      };
+    }
+    if (this.mounts.mounted.length === 1) {
+      const only = this.mounts.mounted[0];
+      return only === undefined ? { ok: false, reason: '包未挂载' } : { ok: true, pack: only };
+    }
+    const owners = this.mounts.mounted.filter((pack) =>
+      pack.modules.some((module) => module.id === moduleId),
     );
-    return truncateText(lines.join('\n'), listLimit);
+    if (owners.length === 1) {
+      const only = owners[0];
+      return only === undefined ? { ok: false, reason: '包未挂载' } : { ok: true, pack: only };
+    }
+    const ids = (owners.length === 0 ? this.mounts.mounted : owners)
+      .map((pack) => pack.playbook.id)
+      .join('、');
+    return {
+      ok: false,
+      reason:
+        owners.length > 1
+          ? `模块 ${moduleId} 在多个包里重名：请在参数里给出 packId（${ids}）`
+          : `组合里挂载了多个包：请在参数里给出 packId（${ids}）`,
+    };
   }
 
   private async exec(rawArgs: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolOutcome> {
@@ -1800,17 +2010,9 @@ export class HumanlikeRemakeWorld implements World {
     const session = sessionOf(ctx);
     if (!session.ok) return execRejection(session.reason);
 
-    if (!this.packState.ok) return execRejection(`包未挂载：${this.packState.reason}`);
-    const pack = this.packState.pack;
-
     const operationId = rawArgs['operationId'];
     if (typeof operationId !== 'string' || !OPERATION_ID_PATTERN.test(operationId)) {
       return execRejection('operationId 必须是 1–128 位字母、数字或 . _ : -');
-    }
-    const packVersion = rawArgs['packVersion'];
-    if (typeof packVersion !== 'string') return execRejection('packVersion 必须是字符串');
-    if (packVersion !== pack.playbook.version) {
-      return execRejection(`包版本不匹配：调用方 ${packVersion}，当前挂载 ${pack.playbook.id}@${pack.playbook.version}`);
     }
     const moduleId = rawArgs['moduleId'];
     if (typeof moduleId !== 'string' || moduleId === '') return execRejection('moduleId 必须是非空字符串');
@@ -1818,6 +2020,30 @@ export class HumanlikeRemakeWorld implements World {
     if (typeof toolId !== 'string' || toolId === '') return execRejection('toolId 必须是非空字符串');
     const toolProblem = toolIdProblem(toolId);
     if (toolProblem !== undefined) return execRejection(toolProblem);
+
+    // 包引用必须能定位到唯一一个包：显式 packId 优先，单包可省略，多包不猜。
+    const packIdArg = rawArgs['packId'];
+    if (packIdArg !== undefined && typeof packIdArg !== 'string') {
+      return execRejection('packId 必须是字符串');
+    }
+    const selection = this.execPack(packIdArg === undefined ? undefined : packIdArg.trim(), moduleId);
+    if (!selection.ok) return execRejection(selection.reason);
+    const pack = selection.pack;
+
+    // 超限的包已降级：只拒绝它自己，别的包照常执行（逐包故障隔离）。
+    const budget = this.mounts.budgetOf(pack.playbook.id);
+    if (budget?.degraded !== undefined) {
+      return execRejection(`包 ${pack.playbook.id} 已降级：${budget.degraded}；其它包不受影响`);
+    }
+    budget?.beginCall();
+    const stepOver = budget?.noteStep();
+    if (stepOver !== undefined) return execRejection(`${stepOver}；其它包不受影响`);
+
+    const packVersion = rawArgs['packVersion'];
+    if (typeof packVersion !== 'string') return execRejection('packVersion 必须是字符串');
+    if (packVersion !== pack.playbook.version) {
+      return execRejection(`包版本不匹配：调用方 ${packVersion}，包 ${pack.playbook.id} 当前是 ${pack.playbook.version}`);
+    }
     const rawInner = rawArgs['args'];
     if (rawInner !== undefined && !isRecord(rawInner)) return execRejection('args 必须是对象');
     const innerArgs: Record<string, unknown> = rawInner === undefined ? {} : rawInner;
@@ -1843,7 +2069,7 @@ export class HumanlikeRemakeWorld implements World {
         );
       }
     }
-    const turn = this.entryContext(ctx);
+    const turn = this.entryContext(ctx, pack.playbook.id);
     const { plan, unevaluable } = this.planFor(
       pack,
       turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
@@ -2016,40 +2242,53 @@ export class HumanlikeRemakeWorld implements World {
           )
       : undefined;
 
+    // 调用期预算：联网次数逐次记；耗时与堆增量在调用结束后结算（超限只降级本包）。
+    const startedAt = Date.now();
+    const heapBefore = process.memoryUsage().heapUsed;
     // 令牌的焚毁与写权复读在日志里：先落「执行中」，再复读，最后才 consume。
-    return this.journal.execute({
-      base,
-      implementation,
-      args: innerArgs,
-      store: host.store,
-      turn,
-      signal: ctx.signal,
-      // 数据面：作用域判定、墓碑抑制、删除级联与导出审计。
-      dataPlane,
-      // 模块状态：只给本包本模块的命名空间，写入受写权与中止信号约束。
-      state: moduleState,
-      now: this.clock.wallNow(),
-      timezone: this.opts.timezone,
-      fetch: this.fetchPort,
-      // 内容服务：实现只能经 FFA 配对客户端请求配置的服务基址，拿不到令牌本身。
-      serviceFetch: (path, request) => this.pairing.fetchService(path, request, ctx.signal),
-      // 附件句柄解析：实现只能读已有附件，不能保存新附件。
-      blob: (handle) => host.blob(handle),
-      ...(personProfile === undefined ? {} : { personProfile }),
-      // 本包面板值（scene、optOut、retentionDays、promptBudget）只读端口：
-      // 只给本模块 reads 声明过的键，按类型/范围/默认值解析，不是整份原始面板。
-      panel: this.modulePanelPort(pack, availability.module),
-      ...(detail === undefined ? {} : { detail }),
-      // 主动联系意图的登记入口：实现只能登记，发送由调度器另行决定。
-      ...(proactivePort === undefined ? {} : { enqueueProactive: proactivePort }),
-      ...(token === undefined
-        ? {}
-        : {
-            consumeToken: () => {
-              this.authorization.consume(token);
-            },
-          }),
-    });
+    try {
+      return await this.journal.execute({
+        base,
+        implementation,
+        args: innerArgs,
+        store: host.store,
+        turn,
+        signal: ctx.signal,
+        // 数据面：作用域判定、墓碑抑制、删除级联与导出审计。
+        dataPlane,
+        // 模块状态：只给本包本模块的命名空间，写入受写权与中止信号约束。
+        state: moduleState,
+        now: this.clock.wallNow(),
+        timezone: this.opts.timezone,
+        // 联网出口按包计数：超过本包上限就拒绝，不把额度花在别的包上。
+        fetch: (url, init) => {
+          const over = budget?.noteNetwork();
+          if (over !== undefined) throw new Error(over);
+          return this.fetchPort(url, init);
+        },
+        // 内容服务：实现只能经 FFA 配对客户端请求配置的服务基址，拿不到令牌本身。
+        serviceFetch: (path, request) => this.pairing.fetchService(path, request, ctx.signal),
+        // 附件句柄解析：实现只能读已有附件，不能保存新附件。
+        blob: (handle) => host.blob(handle),
+        ...(personProfile === undefined ? {} : { personProfile }),
+        // 本包面板值（scene、optOut、retentionDays、promptBudget）只读端口：
+        // 只给本模块 reads 声明过的键，按类型/范围/默认值解析，不是整份原始面板。
+        panel: this.modulePanelPort(pack, availability.module),
+        ...(detail === undefined ? {} : { detail }),
+        // 主动联系意图的登记入口：实现只能登记，发送由调度器另行决定。
+        ...(proactivePort === undefined ? {} : { enqueueProactive: proactivePort }),
+        ...(token === undefined
+          ? {}
+          : {
+              consumeToken: () => {
+                this.authorization.consume(token);
+              },
+            }),
+      });
+    } finally {
+      // 结算只看本次调用：一个包超限被降级，别的包的预算各自独立。
+      budget?.endCall(Date.now() - startedAt, Math.max(0, process.memoryUsage().heapUsed - heapBefore));
+    }
   }
 
   /**
@@ -2609,20 +2848,26 @@ export class HumanlikeRemakeWorld implements World {
       if (method === 'acceptBaseline') return this.acceptBaselineRpc();
       if (method === 'isolation') return this.isolationSnapshotRpc();
       if (method === 'setIsolation') return this.setIsolationRpc(args);
+      if (method === 'composition') return this.compositionSnapshot();
+      if (method === 'saveComposition') return this.saveCompositionRpc(args);
+      if (method === 'resetComposition') return this.resetCompositionRpc();
       throw new Error(`未知的面板方法：${method}`);
     }
     return this.authorization.invoke(
       {
         pack: () => this.mountedPack(),
+        // 授权面板按整个挂载集合核对：扩展包的待确认请求也能看见、能确认。
+        packs: () => this.mountedIdentities(),
         tools: () => this.panelTools(),
         moduleKeys: () => this.panelModuleKeys(),
         moduleEnabled: (key) => {
-          const pack = this.packState.ok ? this.packState.pack : undefined;
+          const moduleId = moduleIdOf(key);
+          const pack = moduleId === undefined ? undefined : this.mounts.byModule(moduleId);
           return pack === undefined ? false : this.moduleEnabled(pack, key);
         },
         moduleBlocked: (moduleId) => {
-          const pack = this.packState.ok ? this.packState.pack : undefined;
-          if (pack === undefined) return '当前没有挂载包';
+          const pack = this.mounts.byModule(moduleId);
+          if (pack === undefined) return `模块 ${moduleId} 不在已挂载的包里`;
           const module = pack.modules.find((item) => item.id === moduleId);
           if (module === undefined) return `模块 ${moduleId} 不在当前包`;
           return this.moduleDisabledReason(pack, module);
@@ -3335,13 +3580,12 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /**
-   * 当前包模块声明过的面板键（enabledBy），去重并保持声明顺序。
+   * 已挂载包模块声明过的面板键（enabledBy），去重并保持挂载顺序。
    * 模块开关面板只列这些键：不把别的包的键写进本包设置。
    */
   private panelModuleKeys(): readonly string[] {
-    if (!this.packState.ok) return [];
-    const keys = this.packState.pack.modules.flatMap((module) =>
-      module.enabledBy === undefined ? [] : [module.enabledBy],
+    const keys = this.mounts.mounted.flatMap((pack) =>
+      pack.modules.flatMap((module) => (module.enabledBy === undefined ? [] : [module.enabledBy])),
     );
     return [...new Set(keys)];
   }
@@ -3432,6 +3676,8 @@ export class HumanlikeRemakeWorld implements World {
       panelDefaults: clonePanelSettings(PANEL_SETTINGS_DEFAULTS),
       // 安全区：canary、基线、部署风险与密钥来源。只读，恢复基线是单独的方法。
       ...this.hardeningSnapshot(),
+      // 组合（#61）：壳自有设置档的解析结果与逐槽位状态；编辑走 saveComposition。
+      composition: this.compositionSnapshot(),
     };
     if (!this.packState.ok) {
       const settings = clonePanelSettings(PANEL_SETTINGS_DEFAULTS);
@@ -3880,45 +4126,130 @@ export class HumanlikeRemakeWorld implements World {
     };
   }
 
-  /** 面板可见的已挂载工具：id、级别、说明与权限。 */
+  /**
+   * 组合的快照（#61）：来源、路径、回退原因、文档与逐槽位结果。
+   * 面板、诊断与测试共用；不含密钥。
+   */
+  private compositionSnapshot(): Record<string, unknown> {
+    return {
+      source: this.composition.source,
+      path: this.composition.path,
+      error: this.composition.error ?? null,
+      advice: this.composition.advice ?? null,
+      legacyActivePack: this.composition.legacyActivePack,
+      document: this.composition.document,
+      slots: this.mounts.slots.map((slot) => ({
+        role: slot.role,
+        packId: slot.packId,
+        status: slot.status,
+        reason: slot.reason ?? null,
+        droppedModules: slot.droppedModules.map((item) => ({ ...item })),
+      })),
+      lines: this.mounts.lines(),
+    };
+  }
+
+  /**
+   * 保存组合档：先过共享校验器（覆盖只能指向已声明的包），再签名并原子落盘。
+   * 写操作过写权闸；保存后立即重读并刷新，坏档不可能从未经校验的输入产生。
+   */
+  private saveCompositionRpc(args: unknown[]): unknown {
+    this.assertPresetWritable();
+    if (args.length !== 1) throw new Error('saveComposition 只接受一个参数（组合文档）');
+    const issueText = (issues: readonly CompositionIssue[]): string =>
+      issues
+        .map(
+          (issue) =>
+            `${issue.code}${issue.field === undefined ? '' : ` ${issue.field}`}：${issue.message}`,
+        )
+        .join('；');
+    const first = parseComposition(args[0]);
+    if (!first.ok) throw new Error(`组合档不合法：${issueText(first.issues)}`);
+    const second = parseComposition(first.composition, {
+      knownPackIds: compositionPackIds(first.composition),
+    });
+    if (!second.ok) throw new Error(`组合档不合法：${issueText(second.issues)}`);
+    writeComposition(
+      this.opts.dataDir,
+      second.composition,
+      this.integrity,
+      this.opts.cfg.compositionFile ?? '',
+    );
+    this.refresh();
+    return this.compositionSnapshot();
+  }
+
+  /**
+   * 回退单包：把组合档改写成 activePack 的单包组合。
+   * 这是契约要求的迁移与回滚路径：activePack 语义不变，组合档可随时被它覆盖。
+   */
+  private resetCompositionRpc(): unknown {
+    this.assertPresetWritable();
+    writeComposition(
+      this.opts.dataDir,
+      legacyComposition(this.opts.cfg.activePack),
+      this.integrity,
+      this.opts.cfg.compositionFile ?? '',
+    );
+    this.refresh();
+    return this.compositionSnapshot();
+  }
+
+  /** 面板可见的已挂载工具：id、级别、说明与权限（组合下逐包列出）。 */
   private panelTools(): PanelTool[] {
-    if (!this.packState.ok) return [];
-    const pack = this.packState.pack;
-    const defaults = panelDefaults(pack.files, pack.playbook.panel);
-    const preset = this.presetOf(pack);
     const tools: PanelTool[] = [];
-    for (const module of pack.modules) {
-      // 只列当前有效选中的模块；停用的模块不占工具面。
-      if (module.enabledBy !== undefined && !this.moduleEnabled(pack, module.enabledBy, defaults, preset)) {
-        continue;
-      }
-      for (const binding of module.tools) {
-        // 预设不提供的工具不在授权面板出现：授权了也用不了，不能让人白确认。
-        if (this.presetBlockReason(pack, binding) !== undefined) continue;
-        tools.push({
-          moduleId: module.id,
-          toolId: binding.id,
-          level: this.levelOf(binding),
-          description: isToolBinding(binding)
-            ? this.implementations.get(binding.implementation)?.description ?? '实现未登记'
-            : binding.description,
-          permissions: binding.permissions,
-        });
+    for (const pack of this.mounts.mounted) {
+      const defaults = panelDefaults(pack.files, pack.playbook.panel);
+      const preset = this.presetOf(pack);
+      for (const module of pack.modules) {
+        // 只列当前有效选中的模块；停用的模块不占工具面。
+        if (module.enabledBy !== undefined && !this.moduleEnabled(pack, module.enabledBy, defaults, preset)) {
+          continue;
+        }
+        for (const binding of module.tools) {
+          // 预设不提供的工具不在授权面板出现：授权了也用不了，不能让人白确认。
+          if (this.presetBlockReason(pack, binding) !== undefined) continue;
+          tools.push({
+            moduleId: module.id,
+            toolId: binding.id,
+            level: this.levelOf(binding),
+            description: isToolBinding(binding)
+              ? this.implementations.get(binding.implementation)?.description ?? '实现未登记'
+              : binding.description,
+            permissions: binding.permissions,
+          });
+        }
       }
     }
     return tools;
   }
 
   private packLamp(): WorldLamp {
-    if (this.opts.cfg.activePack.trim() === '') {
-      return { label: '包', state: 'offline', hint: '没有启用任何包' };
+    const mounted = this.mounts.mounted;
+    if (mounted.length === 0) {
+      const document = this.composition.document;
+      const requested =
+        document.primary !== '' || document.extensions.some((extension) => extension.enabled);
+      if (!requested) {
+        return {
+          label: '包',
+          state: 'offline',
+          hint: this.composition.error ?? '没有启用任何包',
+        };
+      }
+      const failed = this.mounts.failureLines();
+      const primary = this.mounts.primaryResult();
+      return {
+        label: '包',
+        state: 'error',
+        hint: failed.length > 0 ? failed.join('；') : primary.ok ? '没有挂载任何包' : primary.reason,
+      };
     }
-    if (!this.packState.ok) return { label: '包', state: 'error', hint: this.packState.reason };
-    return {
-      label: '包',
-      state: 'online',
-      hint: `${this.packState.pack.playbook.id}@${this.packState.pack.playbook.version}`,
-    };
+    const ids = mounted.map((pack) => `${pack.playbook.id}@${pack.playbook.version}`).join('、');
+    const failed = this.mounts.failureLines();
+    return failed.length === 0
+      ? { label: '包', state: 'online', hint: ids }
+      : { label: '包', state: 'error', hint: `${ids}；未挂载：${failed.join('；')}` };
   }
 
   /** 同 id 用户包被内置包挡住时的状态灯；没有遮挡时不显示。 */
@@ -3950,7 +4281,7 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   private prefixLamp(): WorldLamp {
-    const snapshot = this.prefix.get();
+    const snapshot = this.prefix.combined(this.prefixPackIds());
     if (snapshot.status === 'ok') {
       return { label: '前缀', state: 'online', hint: '静态前缀已就绪，本启用期内逐字节稳定' };
     }

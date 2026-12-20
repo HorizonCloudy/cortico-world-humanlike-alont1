@@ -58,6 +58,8 @@ export interface ProactiveSchedulerOptions {
   readonly canWrite: () => string | undefined;
   /** 当前挂载的包；包升级/切换/卸载后，旧版本登记的意图作废。 */
   readonly currentPack?: () => PackIdentity | undefined;
+  /** 组合的挂载集合；给了就优先于 currentPack，意图按 id+版本逐条核对（#61）。 */
+  readonly currentPacks?: () => readonly PackIdentity[];
   /** 当前启用期 id；宿主重启或 stop 后，旧意图作废。 */
   readonly currentEnablement?: () => string | undefined;
   /** 发送前复核授权；缺省不复核（只有测试会省略）。 */
@@ -445,7 +447,13 @@ export class ProactiveScheduler {
     now: Date,
     outcomes: ProactiveOutcome[],
   ): ProactiveState | undefined {
-    const pack = this.opts.currentPack?.();
+    const single = this.opts.currentPack?.();
+    const packs =
+      this.opts.currentPacks === undefined
+        ? single === undefined
+          ? undefined
+          : [single]
+        : this.opts.currentPacks();
     const enablement = this.opts.currentEnablement?.();
     const keep: ProactiveIntent[] = [];
     const dropped: Array<{ intent: ProactiveIntent; reason: string }> = [];
@@ -455,12 +463,12 @@ export class ProactiveScheduler {
         continue;
       }
       // 未知不等于匹配：没有挂载包/没有启用期时 fail-closed，旧意图一律作废。
-      if (pack === undefined) {
+      if (packs === undefined || packs.length === 0) {
         dropped.push({ intent, reason: '当前没有挂载包，旧意图作废' });
         continue;
       }
-      if (intent.pack.id !== pack.id || intent.pack.version !== pack.version) {
-        dropped.push({ intent, reason: '包已升级或切换，旧版本的意图作废' });
+      if (!packs.some((pack) => intent.pack.id === pack.id && intent.pack.version === pack.version)) {
+        dropped.push({ intent, reason: `包 ${intent.pack.id} 已卸载或升级，旧版本的意图作废` });
         continue;
       }
       if (enablement === undefined || intent.authorization.enablementId !== enablement) {

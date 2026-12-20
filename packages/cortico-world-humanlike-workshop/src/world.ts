@@ -40,8 +40,16 @@ import type {
   WorldWebUiDecl,
 } from 'cortico/core/types.ts';
 import type { WorldDefinition } from 'cortico/world.ts';
-import { SCHEMA_VERSION, isRecord, validatePack } from 'humanlike-playbook-schema';
-import type { PackFile, TurnFacts } from 'humanlike-playbook-schema';
+import {
+  SCHEMA_VERSION,
+  compositionLines,
+  compositionPackIds,
+  isRecord,
+  parseComposition,
+  resolveComposition,
+  validatePack,
+} from 'humanlike-playbook-schema';
+import type { CompositionIssue, PackClaims, PackFile, TurnFacts } from 'humanlike-playbook-schema';
 import {
   HUMANLIKE_WORKSHOP_CONFIG_GROUP,
   HUMANLIKE_WORKSHOP_DEFAULTS,
@@ -127,7 +135,7 @@ export const TEMPLATE_TOOL_DESCRIPTION =
   '生成一个包骨架的文件清单（路径 + 内容）。kind=minimal 给最小可校验包，kind=family 给家族模块骨架；生成结果能通过 workshop_validate。';
 
 export const VALIDATE_TOOL_DESCRIPTION =
-  '用壳与工坊共用的静态校验器检查一组包文件或一个草稿目录，返回「通过」或逐条 code、文件、字段与原因。只读数据文件，绝不执行包内代码。';
+  '用壳与工坊共用的静态校验器检查一组包文件或一个草稿目录，返回「通过」或逐条 code、文件、字段与原因。可同时给 composition：用同一份组合校验器检查 primary/extensions/overrides，并核对包 id、版本与覆盖绑定。只读数据文件，绝不执行包内代码。';
 
 export const PREVIEW_TOOL_DESCRIPTION =
   '在共享规划器上预览一轮：给定包文件或草稿与触发事实，返回会挂载的模块、各注入通道会进入的文本、每条通道的字符数与近似 token、冲突与跳过原因。static_prefix 按开包事实单独规划，turn_event 与 tool_receipt 按本轮事实。只读数据文件，绝不执行包内代码。';
@@ -146,6 +154,15 @@ export const EXPORT_TOOL_DESCRIPTION =
 
 export const IMPORT_TOOL_DESCRIPTION =
   '读入一个单文件包并写入草稿目录（不直接写壳的 packs/）：来源是本地文件、粘贴文本、FFA 内容包信封或网址（网址在共享守卫落地前明确返回「尚未支持」，不发请求）。核验格式版本、清单哈希、包内容与包元信息，并显示包作者与许可。目标草稿已存在时必须显式确认覆盖；包外路径一律拒绝。';
+
+/** 组合问题的逐条文案：code + 字段 + 原因，与壳的面板同一口径。 */
+const compositionIssueText = (issues: readonly CompositionIssue[]): string =>
+  issues
+    .map(
+      (issue) =>
+        `${issue.code}${issue.field === undefined ? '' : ` ${issue.field}`}：${issue.message}`,
+    )
+    .join('；');
 
 /** 来源类型的中文名；FFA 额外带上信封声明的 origin。 */
 const SOURCE_LABELS: Record<ImportSourceKind, (origin?: string) => string> = {
@@ -364,23 +381,100 @@ export class HumanlikeWorkshopWorld implements World {
   private validate(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
     if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
 
-    const extra = unknownArgs(args, ['files', 'draft']);
+    const extra = unknownArgs(args, ['files', 'draft', 'composition']);
     if (extra !== undefined) {
-      return failed(`未知参数：${extra}；${TOOL_VALIDATE} 只接受 files 或 draft`);
+      return failed(`未知参数：${extra}；${TOOL_VALIDATE} 只接受 files、draft 或 composition`);
     }
 
-    const input = this.readPackFiles(args['files'], args['draft'], ctx);
-    if (!input.ok) return failed(input.reason);
-    const files = input.files;
+    const hasPackInput = args['files'] !== undefined || args['draft'] !== undefined;
+    const compositionArg = args['composition'];
+    if (!hasPackInput && compositionArg === undefined) {
+      return failed('必须给 files、draft 或 composition 之一');
+    }
 
-    if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
+    let packLine: string | undefined;
+    let pack:
+      | { readonly id: string; readonly version: string; readonly claims: PackClaims }
+      | undefined;
+    if (hasPackInput) {
+      const input = this.readPackFiles(args['files'], args['draft'], ctx);
+      if (!input.ok) return failed(input.reason);
+      const files = input.files;
 
-    // 方言来自包根清单（testsSyntax）：这里不传任何覆盖，壳与工坊同一入口同一结果。
-    const result = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS });
-    if (!result.ok) return failed(failureText(result.issues));
-    return ok(
-      `通过：包 ${result.playbook.id}@${result.playbook.version}，模块 ${result.modules.length} 个，文件 ${files.length} 个。`,
-    );
+      if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
+
+      // 方言来自包根清单（testsSyntax）：这里不传任何覆盖，壳与工坊同一入口同一结果。
+      const result = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS });
+      if (!result.ok) return failed(failureText(result.issues));
+      packLine = `通过：包 ${result.playbook.id}@${result.playbook.version}，模块 ${result.modules.length} 个，文件 ${files.length} 个。`;
+      pack = {
+        id: result.playbook.id,
+        version: result.playbook.version,
+        claims: {
+          id: result.playbook.id,
+          version: result.playbook.version,
+          modules: result.modules.map((module) => ({
+            id: module.id,
+            toolIds: module.tools.map((tool) => tool.id),
+            eventNames:
+              module.events === undefined
+                ? []
+                : [
+                    ...module.events.emit.map((item) => item.name),
+                    ...module.events.on.map((item) => item.event),
+                  ],
+            stateNames: (module.state ?? []).map((item) => item.name),
+            promptKeys: [
+              module.prompt,
+              ...(module.reads ?? []),
+              ...(module.enabledBy === undefined ? [] : [module.enabledBy]),
+            ],
+          })),
+        },
+      };
+    }
+
+    if (compositionArg === undefined) return ok(packLine ?? '通过');
+    const composition = this.checkComposition(compositionArg, pack);
+    if (!composition.ok) return failed(composition.reason);
+    return ok([packLine, composition.text].filter((line) => line !== undefined).join('\n'));
+  }
+
+  /**
+   * 组合文档的校验（#61）：与壳共用共享包的 parseComposition / resolveComposition。
+   * 只给文档时核对文档自身；同时给包时再核对包 id 已声明、覆盖绑定的版本是否陈旧，
+   * 并用该包声明的事实跑一遍冲突裁决（工坊没有壳的面板登记表，面板键不参与）。
+   */
+  private checkComposition(
+    value: unknown,
+    pack?: { readonly id: string; readonly version: string; readonly claims: PackClaims },
+  ): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly reason: string } {
+    const first = parseComposition(value);
+    if (!first.ok) return { ok: false, reason: `组合档不合法：${compositionIssueText(first.issues)}` };
+    const declared = compositionPackIds(first.composition);
+    // 第二遍把「覆盖只能指向已声明的包」也核上：与壳保存组合时同一条规则。
+    const second = parseComposition(first.composition, { knownPackIds: declared });
+    if (!second.ok) return { ok: false, reason: `组合档不合法：${compositionIssueText(second.issues)}` };
+    if (pack !== undefined && !declared.includes(pack.id)) {
+      return {
+        ok: false,
+        reason:
+          `包 ${pack.id} 不在组合声明的包里：` +
+          `${declared.length === 0 ? '组合为空' : declared.join('、')}`,
+      };
+    }
+    const enabled = second.composition.extensions.filter((item) => item.enabled).length;
+    const lines = [
+      `组合通过：primary ${second.composition.primary === '' ? '（空）' : second.composition.primary}，` +
+        `扩展 ${second.composition.extensions.length} 个（启用 ${enabled}），覆盖 ${second.composition.overrides.length} 条。`,
+    ];
+    if (pack === undefined) {
+      if (declared.length > 0) lines.push(`  声明的包：${declared.join('、')}`);
+      lines.push('  只校验了组合文档本身；再给包文件才能跑冲突裁决与覆盖版本核对。');
+    } else {
+      lines.push(...compositionLines(resolveComposition([pack.claims], second.composition.overrides)));
+    }
+    return { ok: true, text: lines.join('\n') };
   }
 
   /**

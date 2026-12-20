@@ -232,6 +232,11 @@ export interface TimeRulesEngineOptions {
   /** 本模块的状态命名空间（与 #52 同一个 ModuleStateStore）。 */
   readonly stateFor: (moduleId: string) => ImplementationState;
   readonly pack: () => TimePackIdentity | undefined;
+  /**
+   * 某个模块所属的包（组合下按模块查）：给了就优先于 pack，
+   * 缓存键与意图来源按它逐模块判定，一个包的卸载不牵连别的包（#61）。
+   */
+  readonly packOf?: (moduleId: string) => TimePackIdentity | undefined;
   /** 当前挂载的、声明了时间规则的模块。 */
   readonly modules: () => readonly ModuleManifest[];
   /** 意图登记入口：只能是壳的 ProactiveScheduler.enqueue。 */
@@ -470,12 +475,14 @@ export class TimeRulesEngine {
     commit: boolean,
   ): { readonly removed: number; readonly refusals: readonly string[] } {
     if (scopes.size === 0) return { removed: 0, refusals: [] };
-    const pack = this.opts.pack();
-    if (pack === undefined) return { removed: 0, refusals: [] };
+    const primary = this.opts.pack();
+    if (primary === undefined && this.opts.packOf === undefined) return { removed: 0, refusals: [] };
     const refusals: string[] = [];
     let removed = 0;
     for (const module of this.opts.modules()) {
       if ((module.timeRules ?? []).length === 0) continue;
+      const pack = this.opts.packOf?.(module.id) ?? primary;
+      if (pack === undefined) continue;
       const cache = this.loadCache(this.cacheKey(pack.id, module.id), module.id);
       if (cache.error !== undefined) {
         refusals.push(`${module.id}：${cache.error}`);
@@ -520,8 +527,10 @@ export class TimeRulesEngine {
 
   private tickOnce(generation: number, signal?: AbortSignal): TimeTickReport {
     const blocked: string[] = [];
-    const pack = this.opts.pack();
-    if (pack === undefined) return { evaluated: 0, intents: 0, blocked, skipped: true };
+    const primary = this.opts.pack();
+    if (primary === undefined && this.opts.packOf === undefined) {
+      return { evaluated: 0, intents: 0, blocked, skipped: true };
+    }
     const modules = this.opts
       .modules()
       .filter((module) => (module.timeRules ?? []).length > 0)
@@ -541,6 +550,12 @@ export class TimeRulesEngine {
       if (signal?.aborted === true) {
         blocked.push('调用已中止：不再处理时间规则');
         break;
+      }
+      // 每个模块用自己的包身份：组合下不同模块属于不同的包。
+      const pack = this.opts.packOf?.(module.id) ?? primary;
+      if (pack === undefined) {
+        blocked.push(`${module.id}：所属包不在挂载集合，本次不判定`);
+        continue;
       }
       const cache = this.loadCache(this.cacheKey(pack.id, module.id), module.id);
       if (cache.error !== undefined) {
@@ -764,7 +779,7 @@ export class TimeRulesEngine {
 
   /** 面板/诊断：某模块的 occurrence（只读；读不出来时给原因）。 */
   snapshot(moduleId: string): { readonly occurrences: TimeOccurrences; readonly error?: string } {
-    const pack = this.opts.pack();
+    const pack = this.opts.packOf?.(moduleId) ?? this.opts.pack();
     if (pack === undefined) return { occurrences: {} };
     const cache = this.loadCache(this.cacheKey(pack.id, moduleId), moduleId);
     return {

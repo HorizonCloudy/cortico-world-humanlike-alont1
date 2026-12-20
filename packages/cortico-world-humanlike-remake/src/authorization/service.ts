@@ -86,6 +86,18 @@ export interface AuthorizationServiceOptions {
 
 /* ── 面板方法表 ─────────────────────────────────────────────────── */
 
+/** 面板操作的包集合：单个包（旧调用）或整个挂载集合（组合）。 */
+export type PackSet = PackIdentity | readonly PackIdentity[] | undefined;
+
+const isPackArray = (value: PackIdentity | readonly PackIdentity[]): value is readonly PackIdentity[] =>
+  Array.isArray(value);
+
+/** 归一化成数组：undefined 为空集合（没有挂载包）。 */
+export function packListOf(packs: PackSet): readonly PackIdentity[] {
+  if (packs === undefined) return [];
+  return isPackArray(packs) ? packs : [packs];
+}
+
 interface PanelMethod {
   /** 是否写：true 时先过写权闸。 */
   readonly write: boolean;
@@ -113,8 +125,8 @@ const grantInput = (args: unknown[]): AGrantInput => {
 };
 
 const PANEL_METHODS: Readonly<Record<string, PanelMethod>> = {
-  state: { write: false, run: (service, env) => service.panelState(env.pack()) },
-  pending: { write: false, run: (service, env) => service.activePending(env.pack()) },
+  state: { write: false, run: (service, env) => service.panelState(env.packs?.() ?? env.pack()) },
+  pending: { write: false, run: (service, env) => service.activePending(env.packs?.() ?? env.pack()) },
   grants: { write: false, run: (service) => service.ledger.list() },
   tools: { write: false, run: (_service, env) => env.tools() },
   confirm: {
@@ -122,7 +134,7 @@ const PANEL_METHODS: Readonly<Record<string, PanelMethod>> = {
     run: (service, env, args) =>
       service.confirm(
         oneStringArg(args, 'confirm', 'id 或授权键'),
-        env.pack(),
+        env.packs?.() ?? env.pack(),
         undefined,
         env.moduleBlocked,
       ),
@@ -316,17 +328,20 @@ export class AuthorizationService {
   }
 
   /** 只读状态：包、启用期、两级时钟、台账与队列的错误。 */
-  panelState(pack: PackIdentity | undefined, now: Date = this.clock.wallNow()): Record<string, unknown> {
+  panelState(packs: PackSet, now: Date = this.clock.wallNow()): Record<string, unknown> {
     this.ledger.refresh(now);
     const pendingError = this.pending.error();
+    const mounted = packListOf(packs);
     return {
-      pack: pack ?? null,
+      // pack 保留单包口径（旧浏览器端读它）；packs 是组合下的完整集合。
+      pack: mounted[0] ?? null,
+      packs: mounted,
       clock: now.toISOString(),
       monotonicMs: this.clock.monotonicMs(),
       enablement: this.enablement()?.id ?? null,
       levels: LEVEL_POLICY,
       grants: this.ledger.list(),
-      pending: this.activePending(pack, now),
+      pending: this.activePending(mounted, now),
       // 最近一次包升级的迁移报告：保留哪些、重问哪些、为什么。没有升级时为 null。
       migration: this.migrationView(),
       ledgerError: this.ledger.error() ?? null,
@@ -344,13 +359,19 @@ export class AuthorizationService {
     return { lines: grantMigrationLines(migration) };
   }
 
-  /** 待确认（含已拒绝）且仍然有效的请求；旧包、旧启用期、已过期的不列出。 */
-  activePending(pack: PackIdentity | undefined, now: Date = this.clock.wallNow()): PendingRequest[] {
+  /**
+   * 待确认（含已拒绝）且仍然有效的请求；旧包、旧启用期、已过期的不列出。
+   * packs 是整个挂载集合：组合里任何一个包的请求都列出来，不只是主包。
+   */
+  activePending(packs: PackSet, now: Date = this.clock.wallNow()): PendingRequest[] {
     const enablement = this.enablement();
+    const mounted = packListOf(packs);
     return this.pending.all().filter((request) => {
       if (request.status === 'confirmed') return false;
       if (this.pending.isExpired(request, now)) return false;
-      if (pack === undefined || !samePack(request.tool.pack, pack)) return false;
+      if (mounted.length === 0 || !mounted.some((pack) => samePack(request.tool.pack, pack))) {
+        return false;
+      }
       if (LEVEL_POLICY[request.level].scopeKind === 'enablement') {
         if (enablement === undefined || scopeId(request.scope) !== enablement.id) return false;
       }
@@ -371,7 +392,7 @@ export class AuthorizationService {
    */
   confirm(
     id: string,
-    pack: PackIdentity | undefined,
+    packs: PackSet,
     now: Date = this.clock.wallNow(),
     moduleBlocked?: (moduleId: string) => string | undefined,
   ): Record<string, unknown> {
@@ -380,11 +401,13 @@ export class AuthorizationService {
       this.pending.tryVoidWhere((item) => item.id === id, now);
       throw new Error(`请求 ${id} 已过期，请重新发起`);
     }
-    if (pack === undefined) throw new Error('当前没有挂载包，无法确认授权');
-    if (!samePack(request.tool.pack, pack)) {
+    const mounted = packListOf(packs);
+    if (mounted.length === 0) throw new Error('当前没有挂载包，无法确认授权');
+    if (!mounted.some((pack) => samePack(request.tool.pack, pack))) {
       this.pending.tryVoidWhere((item) => item.id === id, now);
       throw new Error(
-        `请求 ${id} 属于 ${request.tool.pack.id}@${request.tool.pack.version}，当前挂载的是 ${pack.id}@${pack.version}：包已升级或切换，旧请求作废`,
+        `请求 ${id} 属于 ${request.tool.pack.id}@${request.tool.pack.version}，当前挂载的是 ` +
+          `${mounted.map((pack) => `${pack.id}@${pack.version}`).join('、')}：包已升级或切换，旧请求作废`,
       );
     }
     const blocked =
@@ -494,15 +517,17 @@ export class AuthorizationService {
   }
 
   /**
-   * 包身份变化后的清理：过期、旧包、旧启用期的请求一律作废。
+   * 包身份变化后的清理：过期、不在挂载集合里的包、旧启用期的请求一律作废。
+   * 传入的是整个挂载集合（组合下是多个包）：一个包的卸载/升级不牵连别的包。
+   * 空集合表示没有挂载任何包，所有请求都失去归属。
    * 清理失败不影响判定：确认与执行路径仍会逐项复核。
    */
-  syncPack(pack: PackIdentity | undefined, now: Date = this.clock.wallNow()): void {
+  syncPack(packs: readonly PackIdentity[], now: Date = this.clock.wallNow()): void {
     const enablement = this.enablement();
     this.pending.tryVoidWhere(
       (request) =>
         this.pending.isExpired(request, now) ||
-        (pack !== undefined && !samePack(request.tool.pack, pack)) ||
+        !packs.some((pack) => samePack(request.tool.pack, pack)) ||
         (!LEVEL_POLICY[request.level].survivesRestart && request.enablementId !== enablement?.id) ||
         (LEVEL_POLICY[request.level].scopeKind === 'enablement' &&
           (enablement === undefined || scopeId(request.scope) !== enablement.id)),

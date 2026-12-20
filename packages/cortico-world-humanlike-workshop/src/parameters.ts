@@ -77,9 +77,21 @@ export const TEMPLATE_TOOL_PARAMETERS: Record<string, unknown> = {
   additionalProperties: false,
 };
 
+/**
+ * Validate 的参数：包输入（files / draft 二选一）与可选的组合文档。
+ * composition 与壳用同一份校验器（shared composition.ts），工坊不另写一套规则。
+ */
 export const VALIDATE_TOOL_PARAMETERS: Record<string, unknown> = {
   type: 'object',
-  properties: packInputProperties(),
+  properties: {
+    ...packInputProperties(),
+    composition: {
+      type: 'object',
+      description:
+        '可选的 Playbook 组合文档：{formatVersion, primary, extensions:[{id, enabled}], overrides:[...]}。' +
+        '与壳共用同一份校验器；同时给包时还核对包 id、版本与覆盖绑定。',
+    },
+  },
   additionalProperties: false,
 };
 
