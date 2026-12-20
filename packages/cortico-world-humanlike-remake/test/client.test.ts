@@ -976,3 +976,196 @@ test('包界面面板：真的挂 iframe；帧内动作由父页补齐 pack id +
     args: [],
   });
 });
+
+/* ── 声明式界面渲染（#55） ───────────────────────────────────── */
+
+interface UiStub {
+  tag?: string;
+  textContent: string;
+  children: UiStub[];
+  onClick?: () => void;
+  onInput?: (value: string) => void;
+  onChange?: (value: string) => void;
+  classList: { add(): void; remove(): void };
+  append(...items: UiStub[]): void;
+  replaceChildren(...items: UiStub[]): void;
+}
+
+const uiNode = (tag?: string, text = ''): UiStub => ({
+  ...(tag === undefined ? {} : { tag }),
+  textContent: text,
+  children: [],
+  classList: { add: () => {}, remove: () => {} },
+  append(this: UiStub, ...items: UiStub[]) {
+    this.children.push(...items);
+  },
+  replaceChildren(this: UiStub, ...items: UiStub[]) {
+    this.children = items;
+  },
+});
+
+/** 只实现 client.js 真正用到的 UI 助手：每个都返回可断言的桩节点。 */
+const stubUi = () => ({
+  h: (tag: string, _props?: unknown, text?: unknown) =>
+    uiNode(tag, typeof text === 'string' ? text : ''),
+  sheet: (_options?: unknown) => {
+    const body = uiNode('sheet-body');
+    const el = uiNode('sheet');
+    el.append(body);
+    return { el, body, note: uiNode('note'), desc: null };
+  },
+  section: (title: string, desc?: string) =>
+    uiNode('section', [String(title), desc ?? ''].filter((part) => part !== '').join(' ')),
+  rowbar: () => uiNode('rowbar'),
+  button: (label: string, options: { onClick?: () => void } = {}) => {
+    const node = uiNode('button', String(label));
+    node.onClick = options.onClick;
+    return node;
+  },
+  input: (options: { value?: string; onInput?: (value: string) => void } = {}) => {
+    const node = uiNode('input');
+    node.onInput = options.onInput;
+    return node;
+  },
+  select: (options: { value?: string; onChange?: (value: string) => void } = {}) => {
+    const node = uiNode('select');
+    node.onChange = options.onChange;
+    return node;
+  },
+  field: (label: string, control: UiStub) => {
+    const node = uiNode('field', String(label));
+    node.append(control);
+    return node;
+  },
+  placeholder: (text: string) => uiNode('placeholder', String(text)),
+  pill: (text: string) => uiNode('pill', String(text)),
+  msgline: () => uiNode('msgline'),
+  disable: () => ({ dispose: () => {} }),
+});
+
+function findByText(root: UiStub, text: string): UiStub | undefined {
+  if (root.textContent === text) return root;
+  for (const child of root.children) {
+    const found = findByText(child, text);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+function textOfTree(root: UiStub): string {
+  return [root.textContent, ...root.children.map(textOfTree)].filter((part) => part !== '').join(' ');
+}
+
+function findControl(root: UiStub, key: 'onInput' | 'onChange'): UiStub | undefined {
+  if (root[key] !== undefined) return root;
+  for (const child of root.children) {
+    const found = findControl(child, key);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+test('声明式界面渲染：文本节点、分页、搜索、过滤与动作 RPC', async () => {
+  const ui = stubUi();
+  const root = uiNode('root');
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+  const model = {
+    title: '卡片',
+    root: {
+      type: 'page',
+      title: '页面',
+      children: [
+        {
+          type: 'table',
+          id: 'rows',
+          columns: ['名称', '数量'],
+          rows: [
+            { cells: ['苹果', '3'] },
+            { cells: ['香蕉', '5'] },
+            { cells: ['橘子', '1'] },
+          ],
+          page: { pageSize: 2, total: 3, pages: 2, capped: false },
+        },
+        { type: 'search', target: 'rows', placeholder: '搜索' },
+        { type: 'filter', target: 'rows', options: ['苹果', '香蕉'] },
+        { type: 'button', text: '执行', action: 'boost' },
+        { type: 'confirmDialog', title: '包写的确认', text: '这是包内容', action: 'boost' },
+        { type: 'mystery' },
+      ],
+    },
+    notes: [],
+  };
+  const invoke = async (method: string, args: unknown[] = []) => {
+    calls.push({ method, args });
+    if (method === 'list') {
+      return {
+        pack: { id: 'p', version: '1' },
+        entries: [
+          {
+            packId: 'p',
+            version: '1',
+            moduleId: 'm',
+            title: 'm',
+            uiPath: null,
+            scriptPath: null,
+            hasView: true,
+            enabled: true,
+            disabledReason: null,
+            actions: [],
+          },
+        ],
+      };
+    }
+    if (method === 'view') {
+      return { packId: 'p', version: '1', moduleId: 'm', title: 'm', model, actions: ['boost'], limits: {} };
+    }
+    if (method === 'uiAction') return { status: 'executed', text: '动作已执行' };
+    return [];
+  };
+
+  await client.panels[PACK_UI_PANEL]?.mount({ ui, root, invoke });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // 第一页 + 包内容确认框的明确标注 + 未知组件降级。
+  let text = textOfTree(root);
+  assert.match(text, /苹果/);
+  assert.doesNotMatch(text, /橘子/);
+  assert.match(text, /这不是授权确认/);
+  assert.match(text, /未知组件/);
+  assert.match(text, /第 1 \/ 2 页/);
+
+  // 下一页：重渲染后只显示第二页。
+  findByText(root, '下一页')?.onClick?.();
+  text = textOfTree(root);
+  assert.match(text, /橘子/);
+  assert.doesNotMatch(text, /苹果/);
+
+  // 搜索：输入后按子串过滤，页码回到有效范围。
+  findControl(root, 'onInput')?.onInput?.('香蕉');
+  text = textOfTree(root);
+  assert.match(text, /香蕉/);
+  assert.doesNotMatch(text, /苹果/);
+  assert.doesNotMatch(text, /橘子/);
+
+  // 清空搜索后再过滤：下拉值匹配整行。
+  findControl(root, 'onInput')?.onInput?.('');
+  findControl(root, 'onChange')?.onChange?.('苹果');
+  text = textOfTree(root);
+  assert.match(text, /苹果/);
+  assert.doesNotMatch(text, /香蕉/);
+
+  // 按钮动作：身份字段由父页补齐，走 uiAction。
+  findByText(root, '执行')?.onClick?.();
+  await new Promise((resolve) => setImmediate(resolve));
+  const action = calls.find((item) => item.method === 'uiAction');
+  assert.deepEqual(action?.args, [
+    { packId: 'p', version: '1', moduleId: 'm', ruleId: 'boost' },
+  ]);
+});
+
+test('声明式渲染器只用文本节点：产物里没有 HTML 注入入口', () => {
+  const source = readFileSync(join(PACKAGE_DIR, 'webui', 'client.js'), 'utf8');
+  assert.doesNotMatch(source, /\.(innerHTML|outerHTML)\s*=/);
+  assert.doesNotMatch(source, /insertAdjacentHTML\s*\(|document\.write\s*\(|createContextualFragment\s*\(/);
+  assert.doesNotMatch(source, /\beval\s*\(|new\s+Function\s*\(/);
+});

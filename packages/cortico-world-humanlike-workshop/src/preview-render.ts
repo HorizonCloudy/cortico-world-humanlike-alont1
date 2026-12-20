@@ -7,7 +7,7 @@
  * - 每条成本都带字节数，方便用 Buffer.byteLength 复算。
  */
 import { INJECTION_DELIVERY, SKIP_REASON_TEXT } from 'humanlike-playbook-schema';
-import type { InjectionChannel } from 'humanlike-playbook-schema';
+import type { InjectionChannel, UiRenderNode } from 'humanlike-playbook-schema';
 import type {
   ChannelCost,
   FactsView,
@@ -116,6 +116,44 @@ function channelLine(channel: ChannelCost): string {
   return `- ${channel.channel}（${CHANNEL_LABEL[channel.channel]}）：${channel.entries} 条，${SIZE(channel)}（${delivery}）`;
 }
 
+/** 声明式界面的一层节点：只排版模型里的文本与计数，不渲染任何内容。 */
+function uiNodeLines(node: UiRenderNode, depth: number): string[] {
+  const pad = '    '.repeat(depth);
+  const parts = [`${node.type}${node.title === undefined ? '' : ` ${node.title}`}`];
+  if (node.text !== undefined) parts.push(`「${node.text}」`);
+  if (node.valueText !== undefined) parts.push(`= ${node.valueText}`);
+  if (node.percent !== undefined) parts.push(`${node.percent}%`);
+  if (node.gridColumns !== undefined) parts.push(`${node.gridColumns} 列`);
+  if (node.rows !== undefined) parts.push(`${node.rows.length} 行`);
+  if (node.page !== undefined) {
+    parts.push(
+      `每页 ${node.page.pageSize}，共 ${node.page.total} 行 / ${node.page.pages} 页${node.page.capped ? '（已截断）' : ''}`,
+    );
+  }
+  if (node.action !== undefined) parts.push(`动作 ${node.action}`);
+  if (node.target !== undefined) parts.push(`目标 ${node.target}`);
+  if (node.field !== undefined) parts.push(`字段 ${node.field}`);
+  if (node.options !== undefined) parts.push(`选项 ${node.options.join(' / ') || '无'}`);
+  if (node.fields !== undefined) {
+    parts.push(`字段 ${node.fields.map((field) => `${field.name}:${field.type}`).join(' / ') || '无'}`);
+  }
+  if (node.variant !== undefined) parts.push(`样式 ${node.variant}`);
+  if (node.tone !== undefined) parts.push(`色调 ${node.tone}`);
+  if (node.confirmLabel !== undefined) parts.push(`确认按钮 ${node.confirmLabel}`);
+  if (node.note !== undefined) parts.push(node.note);
+  const lines = [`${pad}- ${parts.join(' ')}`];
+  for (const child of node.children ?? []) lines.push(...uiNodeLines(child, depth + 1));
+  for (const tab of node.tabs ?? []) {
+    lines.push(`${pad}  [标签] ${tab.title}`);
+    for (const child of tab.children) lines.push(...uiNodeLines(child, depth + 2));
+  }
+  for (const section of node.sections ?? []) {
+    lines.push(`${pad}  [段] ${section.title}`);
+    for (const child of section.children) lines.push(...uiNodeLines(child, depth + 2));
+  }
+  return lines;
+}
+
 /** 把预览结果渲染成工具回传文本。 */
 export function renderPreview(result: PreviewSuccess): string {
   const lines: string[] = [];
@@ -187,6 +225,18 @@ export function renderPreview(result: PreviewSuccess): string {
         ...item.resultRefs.inputs.map((name) => `input.${name}`),
       ];
       if (refs.length > 0) lines.push(`    模板引用：${refs.join('、')}`);
+    }
+    lines.push('');
+  }
+
+  if (result.ui.length > 0) {
+    lines.push(`声明式界面（${result.ui.length} 个模块；与壳共用同一份校验器与渲染模型）：`);
+    for (const item of result.ui) {
+      lines.push(
+        `- ${item.moduleId}${item.title === undefined ? '' : `：${item.title}`}（动作：${item.actions.join('、') || '无'}）`,
+      );
+      lines.push(...uiNodeLines(item.model.root, 1));
+      for (const note of item.model.notes) lines.push(`    ${note}`);
     }
     lines.push('');
   }

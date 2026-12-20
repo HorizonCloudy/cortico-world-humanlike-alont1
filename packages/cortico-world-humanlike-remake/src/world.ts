@@ -63,6 +63,7 @@ import type {
   ModuleTool,
   PanelFieldSpec,
   ScopeDescriptor,
+  StateDeclaration,
   ToolBinding,
   TurnFacts,
   TurnPlan,
@@ -196,8 +197,8 @@ import { ProactiveScheduler } from './proactive/scheduler.ts';
 import { FFA_PAIRING_PANEL } from './ffa-pairing/types.ts';
 import { FfaPairing } from './ffa-pairing/pairing.ts';
 import { invokeFfaPairing } from './ffa-pairing/panel.ts';
-import { PACK_UI_PANEL, invokePackUi } from './pack-ui.ts';
-import { STATE_PANEL, invokeStatePanel } from './declarative-state.ts';
+import { PACK_UI_PANEL, invokePackUi, packUiRulePlan, type PackUiRuleOutcome, type PackUiStateValue } from './pack-ui.ts';
+import { STATE_PANEL, DeclarativeStateStore, invokeStatePanel } from './declarative-state.ts';
 import { executeRules } from './declarative-actions.ts';
 import { declarativeToolImplementation, declarativeToolLevel } from './declarative-tools.ts';
 import type {
@@ -2230,6 +2231,8 @@ export class HumanlikeRemakeWorld implements World {
     }
     // 包 UI：只回传包文件的文本与只读动作结果。停用判据与挂载计划同一份
     // （moduleDisabledReason），包 id+版本也在这里复核：旧帧的动作一律拒绝。
+    // 声明式界面（#55）的数据与动作同样走这条分支：读状态用包级管理范围，
+    // 动作用 runPackUiRuleAction（授权、写权、停用与 decideScope 都在那里判定）。
     if (panel === PACK_UI_PANEL) {
       const pack = this.packState.ok ? this.packState.pack : undefined;
       return invokePackUi(
@@ -2239,6 +2242,19 @@ export class HumanlikeRemakeWorld implements World {
             pack === undefined ? '当前没有挂载包' : this.moduleDisabledReason(pack, module),
           panelValue: (module, key) =>
             pack === undefined ? undefined : this.modulePanelPort(pack, module)(key),
+          stateValue: (module, declaration): PackUiStateValue =>
+            pack === undefined
+              ? {
+                  value: declaration.default,
+                  usedDefault: true,
+                  visible: false,
+                  reason: '当前没有挂载包',
+                }
+              : this.packUiStateValue(pack, module, declaration),
+          runRuleAction: (module, ruleId): PackUiRuleOutcome =>
+            pack === undefined
+              ? { status: 'unavailable', reason: '当前没有挂载包' }
+              : this.runPackUiRuleAction(pack, module, ruleId),
         },
         method,
         args,
@@ -2386,6 +2402,166 @@ export class HumanlikeRemakeWorld implements World {
       method,
       args,
     );
+  }
+
+  /**
+   * 包界面的状态读端口（#55）：包级管理范围，可见性由 decideScope 判定。
+   * 坏档不当空：读失败时回默认值并说明原因，界面降级但不白屏。
+   */
+  private packUiStateValue(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    declaration: StateDeclaration,
+  ): PackUiStateValue {
+    try {
+      const current = this.packUiStateStore(pack, module).read(declaration);
+      return {
+        value: current.value,
+        usedDefault: current.usedDefault,
+        visible: current.visible,
+        ...(current.reason === undefined ? {} : { reason: current.reason }),
+      };
+    } catch (error) {
+      return {
+        value: declaration.default,
+        usedDefault: true,
+        visible: false,
+        reason: messageOf(error),
+      };
+    }
+  }
+
+  /**
+   * 包界面的状态存档（#55）：包级管理范围，写权守卫与工具写同一个闸。
+   * 面板没有会话上下文：声明了位置/会话/主体轴的状态在写路径由 decideScope 拒绝
+   * （deriveStateScope 的 missing 轴），不会退到更宽的范围。
+   */
+  private packUiStateStore(pack: LoadedPack, module: ModuleManifest): DeclarativeStateStore {
+    const request: ScopeDescriptor = { pack: pack.playbook.id };
+    const retention = this.panelDocumentOf(pack).defaults.get('retentionDays');
+    return new DeclarativeStateStore({
+      packId: pack.playbook.id,
+      moduleId: module.id,
+      declarations: module.state ?? [],
+      state: new ModuleStateStore(this.stateRoot(), pack.playbook.id, module.id, () =>
+        this.writerBlocked('panel'),
+      ),
+      request,
+      dataPlane: this.dataPlaneFor(
+        {
+          scope: request,
+          speakers: new Set<string>(),
+          work: false,
+          scene: 'default',
+          plane: 'management',
+          notes: [],
+        },
+        'panel',
+      ),
+      integrity: this.integrity,
+      now: this.clock.wallNow().getTime(),
+      ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+      sources: ['pack-ui'],
+    });
+  }
+
+  /**
+   * 包界面按钮引用的声明动作（#55）。
+   *
+   * - 授权载体是本模块里覆盖该规则全部所需权限的工具：所需级别取
+   *   levelOfPermission 同一张表，常驻授权用 hasAnyStandingGrant 判定；
+   *   没有常驻授权只回 needs-authorization，不写任何东西。
+   * - 真正的授权确认由壳的授权面板绘制：这里不登记请求、不伪造确认。
+   * - 有授权后，动作序列交给 #53 执行器：写权、模块停用、中止与 decideScope
+   *   都在同一条写路径上判定；包级范围与缺轴状态按执行器既有策略跳过并说明。
+   * - 手动触发：规则条件不参与（动作本身已声明），回执里也如实标出手动来源。
+   */
+  private runPackUiRuleAction(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    ruleId: string,
+  ): PackUiRuleOutcome {
+    const planned = packUiRulePlan(module, ruleId);
+    if (!planned.ok) {
+      return {
+        status: 'unavailable',
+        ...(planned.level === undefined ? {} : { level: planned.level }),
+        ...(planned.permissions === undefined ? {} : { permissions: planned.permissions }),
+        reason: planned.reason,
+      };
+    }
+    const { rule, permissions, level, carrier } = planned;
+    const tool = makeToolRef(
+      { id: pack.playbook.id, version: pack.playbook.version },
+      carrier.id,
+      module.id,
+    );
+    if (!this.authorization.hasAnyStandingGrant(tool, level as AuthLevel)) {
+      return {
+        status: 'needs-authorization',
+        level,
+        permissions,
+        reason: `需要 ${level} 级授权（${permissions.join('、')}）：请在授权面板确认 ${carrier.id}。包界面不能代替授权确认`,
+      };
+    }
+    const blocked = this.writerBlocked('panel');
+    if (blocked !== undefined) return { status: 'failed', reason: blocked };
+    const disabled = this.moduleDisabledReason(pack, module);
+    if (disabled !== undefined) return { status: 'failed', reason: disabled };
+
+    const request: ScopeDescriptor = { pack: pack.playbook.id };
+    const retention = this.panelDocumentOf(pack).defaults.get('retentionDays');
+    const result = executeRules({
+      packId: pack.playbook.id,
+      moduleId: module.id,
+      declarations: module.state ?? [],
+      rules: [{ id: rule.id, unless: [], actions: rule.actions }],
+      ...(module.ruleLimits === undefined ? {} : { limits: module.ruleLimits }),
+      state: new ModuleStateStore(this.stateRoot(), pack.playbook.id, module.id, () =>
+        this.writerBlocked('panel'),
+      ),
+      request,
+      dataPlane: this.dataPlaneFor(
+        {
+          scope: request,
+          speakers: new Set<string>(),
+          work: false,
+          scene: 'default',
+          plane: 'management',
+          notes: [],
+        },
+        'panel',
+      ),
+      integrity: this.integrity,
+      now: this.clock.wallNow().getTime(),
+      ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+      permissions: carrier.permissions,
+      authorizedLevel: level as AuthLevel,
+      facts: new Set(['always']),
+      evaluable: new Set(['always']),
+      // 手动触发：条件不参与，动作序列只执行一次（不传播）。
+      manual: true,
+      blocked: () => {
+        const reason = this.moduleDisabledReason(pack, module);
+        if (reason !== undefined) return reason;
+        return this.writerBlocked('panel');
+      },
+      heading: `界面动作（模块 ${module.id}/${rule.id}，手动触发）`,
+    });
+    return {
+      status:
+        result.kind === 'clean'
+          ? 'executed'
+          : result.kind === 'stopped'
+            ? 'stopped'
+            : result.kind === 'failed'
+              ? 'failed'
+              : 'skipped',
+      level,
+      permissions,
+      text: result.text,
+      values: result.values,
+    };
   }
 
   /**

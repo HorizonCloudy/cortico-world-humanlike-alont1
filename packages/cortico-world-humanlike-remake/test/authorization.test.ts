@@ -32,6 +32,8 @@ import { makeFakeHost, type FakeHost } from './helpers/fake-host.ts';
 import { ManualClock } from './helpers/clock.ts';
 import { seedGrant, writeSettings, type GrantSeed } from './helpers/grants.ts';
 import { PACKAGE_DIR, callExec, callList, isFailed, pushIncoming, textOf } from './helpers/world.ts';
+import { PACK_UI_PANEL } from '../src/pack-ui.ts';
+import { enablementScope } from '../src/authorization/scope.ts';
 
 /* ── 夹具 ───────────────────────────────────────────────────────── */
 
@@ -72,6 +74,8 @@ interface Harness {
   /** 模拟宿主重启：停掉当前世界，在同一数据目录上新建一个（新的启用期）。 */
   remount(): Promise<HumanlikeRemakeWorld>;
   invoke(method: string, ...args: unknown[]): Promise<unknown>;
+  /** 包界面面板的 RPC（#51 / #55）：与授权面板共用同一个 webUi().invoke。 */
+  invokeUi(method: string, ...args: unknown[]): Promise<unknown>;
 }
 
 async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Harness> {
@@ -149,6 +153,11 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
       const decl = world.webUi();
       assert.equal(typeof decl.invoke, 'function', '授权面板 RPC 必须存在');
       return decl.invoke?.(AUTHORIZATION_PANEL, method, args);
+    },
+    invokeUi: async (method, ...args) => {
+      const decl = world.webUi();
+      assert.equal(typeof decl.invoke, 'function', '包界面 RPC 必须存在');
+      return decl.invoke?.(PACK_UI_PANEL, method, args);
     },
   };
 }
@@ -929,4 +938,84 @@ test('list：可用项单列，未授权项明确标为待授权而不是可用'
   assert.match(listed, /lookup_local.*A 级：需在面板授予会话范围/);
   assert.match(listed, /net_query.*B 级：需在面板确认一次/);
   assert.match(listed, /local_peek.*C 级：每次调用都要在面板确认/);
+});
+
+test('包界面：声明式 view 与 uiAction 走同一套身份、停用与授权判定', async (t) => {
+  const moduleWithUi: ModuleFixture = defaultModule({
+    id: MODULE_ID,
+    when: ['always'],
+    inject: ['turn_event', 'tool_receipt'],
+    tools: [
+      {
+        id: 'lookup_local',
+        permissions: ['dictionary.read_current_session', `prompt.inject.${MODULE_ID}`],
+      },
+    ],
+    state: [{ name: 'energy', type: 'number', default: 50 }],
+    rules: [{ id: 'boost', when: 'always', actions: [{ type: 'expression', text: '加油' }] }],
+    uiView: {
+      title: '卡片',
+      root: {
+        type: 'page',
+        children: [
+          { type: 'progress', binding: { source: 'state', name: 'energy' } },
+          { type: 'button', label: '加油', action: 'boost' },
+        ],
+      },
+    },
+  });
+  const h = await harness(t, { modules: [moduleWithUi] });
+  const identity = { packId: PACK_ID, version: PACK_VERSION, moduleId: MODULE_ID };
+
+  const view = (await h.invokeUi('view', identity)) as {
+    actions: string[];
+    model: { root: { children?: Array<Record<string, unknown>> } };
+  };
+  assert.deepEqual(view.actions, ['boost']);
+  assert.equal(view.model.root.children?.[0]?.['valueText'], '50/100');
+
+  // 没有常驻授权：只回结论，不写、不登记待确认请求。
+  const denied = (await h.invokeUi('uiAction', { ...identity, ruleId: 'boost' })) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(denied['status'], 'needs-authorization');
+  assert.equal(denied['level'], 'B');
+  assert.deepEqual(await h.invoke('pending'), []);
+
+  // 给载体工具一条 B 级常驻授权（范围是当前启用期）后，动作真的执行。
+  const panelState = (await h.invoke('state')) as { enablement: string };
+  writeSettings(
+    h.settingsPath,
+    {
+      grants: [
+        {
+          packId: PACK_ID,
+          packVersion: PACK_VERSION,
+          toolId: 'lookup_local',
+          moduleId: MODULE_ID,
+          level: 'B',
+          scope: enablementScope(panelState.enablement),
+          enablementId: panelState.enablement,
+        },
+      ],
+    },
+    h.clock.wallNow(),
+  );
+  const executed = (await h.invokeUi('uiAction', { ...identity, ruleId: 'boost' })) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(executed['status'], 'executed', JSON.stringify(executed));
+  assert.match(String(executed['text']), /加油/);
+
+  // 旧包身份与视图里没有声明的动作都拒绝。
+  await assert.rejects(
+    () => h.invokeUi('uiAction', { ...identity, version: '9.9.9', ruleId: 'boost' }),
+    /包已切换或升级/,
+  );
+  await assert.rejects(
+    () => h.invokeUi('uiAction', { ...identity, ruleId: 'ghost' }),
+    /不在模块/,
+  );
 });

@@ -86,6 +86,11 @@ const ERROR_CODE_NOTES: Record<keyof typeof ERROR_CODES, string> = {
   RULE_CONDITION: '规则条件形状不对',
   RULE_LIMIT: 'ruleLimits 不是正整数，或高于壳的硬上限',
   RULE_EXPRESSION: 'expression 超长或引用了未声明的状态',
+  UI_SHAPE: 'uiView 不是对象、含未知字段或超过字节上限',
+  UI_COMPONENT: '未知组件类型（组件词表是封闭的）',
+  UI_PROP: '组件属性不合法（未知属性、类型/长度/数量不对）',
+  UI_BINDING: '绑定无法解析（面板键不存在或未在 reads 声明、跨模块/歧义名、跨包引用、动作未声明、target 不存在）',
+  UI_LIMIT: '组件数/深度超限，或 uiLimits 不是正整数、高于壳的硬上限',
 };
 
 export function schemaText(): string {

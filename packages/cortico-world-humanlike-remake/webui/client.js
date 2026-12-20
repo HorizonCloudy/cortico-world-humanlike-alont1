@@ -2621,16 +2621,331 @@ function mountState(ctx) {
 }
 
 /**
- * 包界面面板：每个带 UI 的模块一个沙箱帧。
+ * 声明式界面的渲染（#55）。
+ *
+ * 输入是壳的 pack-ui `view` RPC 返回的渲染模型（已由共享包校验并截断）。
+ * 规则：
+ * - 只建元素与文本节点：所有包内容都经 ui.h(tag, null, text) 进 textContent，
+ *   本文件任何地方都不用 innerHTML / outerHTML / insertAdjacentHTML；
+ * - 组件类型按封闭词表分派；未知类型降级成一句占位说明，不抛错、不白屏；
+ * - 包内容不控制属性、URL 或 CSS：标签名由这里的 switch 决定，不是包给的；
+ * - 渲染节点数有防御性上限，超过就截断并说明；
+ * - 真正的授权确认不在这里：confirmDialog 只是包内容，明确标注，按钮走声明动作 RPC。
+ */
+
+/** 防御性渲染上限：共享硬上限是 64，这里留一点余量；超过只截断。 */
+const UI_MAX_RENDER_NODES = 128;
+
+function uiRowText(row) {
+  const cells = Array.isArray(row?.cells) ? row.cells : [];
+  return cells.map((cell) => String(cell)).join(' · ');
+}
+
+/** 一个数据节点的行在搜索 / 过滤之后的结果。 */
+function uiVisibleRows(node, filterState) {
+  const rows = Array.isArray(node.rows) ? node.rows : [];
+  const query = typeof filterState.query === 'string' ? filterState.query.trim().toLowerCase() : '';
+  const value = typeof filterState.value === 'string' ? filterState.value : '';
+  return rows.filter((row) => {
+    const cells = (Array.isArray(row?.cells) ? row.cells : []).map((cell) => String(cell));
+    if (query !== '' && !cells.some((cell) => cell.toLowerCase().includes(query))) return false;
+    if (value === '') return true;
+    const field = typeof filterState.field === 'string' ? filterState.field : undefined;
+    if (field !== undefined && Array.isArray(node.columns)) {
+      const index = node.columns.indexOf(field);
+      if (index >= 0) return (cells[index] ?? '') === value;
+    }
+    return cells.includes(value);
+  });
+}
+
+/** 数据节点：表格或行列表 + 本地分页（行数已在壳侧封顶）。 */
+function uiDataBlock(ui, node, context, path) {
+  const key = typeof node.id === 'string' ? node.id : path;
+  const box = ui.h('div');
+  const body = ui.h('div');
+  const pager = ui.h('div');
+  box.append(body, pager);
+
+  /** 重画这一块：搜索 / 过滤 / 翻页都只重画目标，不重建整棵树（输入框不丢焦点）。 */
+  const paint = () => {
+    body.replaceChildren();
+    pager.replaceChildren();
+    const filterState = context.filter.get(key) ?? {};
+    const rows = uiVisibleRows(node, filterState);
+    const pageSize =
+      Number.isInteger(node.page?.pageSize) && node.page.pageSize > 0 ? node.page.pageSize : 10;
+    const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+    const page = Math.min(Math.max(0, context.page.get(key) ?? 0), pages - 1);
+    const visible = rows.slice(page * pageSize, (page + 1) * pageSize);
+
+    if (node.type === 'table') {
+      const columns = Array.isArray(node.columns) ? node.columns : [];
+      const table = ui.h('table');
+      const head = ui.h('thead');
+      const headRow = ui.h('tr');
+      for (const column of columns) headRow.append(ui.h('th', null, String(column)));
+      head.append(headRow);
+      table.append(head);
+      const rowsBody = ui.h('tbody');
+      for (const row of visible) {
+        const tr = ui.h('tr');
+        for (const cell of Array.isArray(row?.cells) ? row.cells : []) {
+          tr.append(ui.h('td', null, String(cell)));
+        }
+        rowsBody.append(tr);
+      }
+      table.append(rowsBody);
+      body.append(table);
+    } else {
+      if (visible.length === 0) body.append(ui.placeholder('没有可显示的行。'));
+      for (const row of visible) body.append(ui.h('div', null, uiRowText(row)));
+    }
+
+    if (pages > 1) {
+      const status = ui.placeholder(
+        `第 ${page + 1} / ${pages} 页（筛选后 ${rows.length} 行，共 ${node.page?.total ?? rows.length} 行）`,
+      );
+      pager.append(
+        ui.button('上一页', {
+          size: 'sm',
+          onClick: () => {
+            context.page.set(key, Math.max(0, page - 1));
+            paint();
+          },
+        }),
+        status,
+        ui.button('下一页', {
+          size: 'sm',
+          onClick: () => {
+            context.page.set(key, Math.min(pages - 1, page + 1));
+            paint();
+          },
+        }),
+      );
+    } else if (node.page?.capped === true) {
+      pager.append(ui.placeholder(`只显示前 ${rows.length} 行（共 ${node.page.total} 行）：界面有行数上限。`));
+    }
+  };
+
+  context.targets.set(key, paint);
+  paint();
+  return box;
+}
+
+/** 容器：按顺序渲染子节点。 */
+function uiContainer(ui, node, context, path, title) {
+  const box = ui.h('div');
+  if (typeof title === 'string' && title !== '') box.append(ui.h('strong', null, title));
+  if (typeof node.text === 'string' && node.text !== '') box.append(ui.h('div', null, node.text));
+  const children = Array.isArray(node.children) ? node.children : [];
+  children.forEach((child, index) => {
+    box.append(renderUiNode(ui, child, context, `${path}.${index}`));
+  });
+  return box;
+}
+
+/** 单个节点。未知类型只降级，不抛错。 */
+function renderUiNode(ui, node, context, path) {
+  if (node === null || typeof node !== 'object' || Array.isArray(node)) {
+    return ui.placeholder('界面节点缺失，已降级。');
+  }
+  if (context.nodes >= UI_MAX_RENDER_NODES) {
+    return ui.placeholder('界面超过渲染上限，已截断。');
+  }
+  context.nodes += 1;
+  const type = typeof node.type === 'string' ? node.type : 'unknown';
+  switch (type) {
+    case 'page':
+      return uiContainer(ui, node, context, path, node.title);
+    case 'grid':
+    case 'card':
+      return uiContainer(ui, node, context, path, node.title);
+    case 'tabs': {
+      const box = ui.h('div');
+      const tabs = Array.isArray(node.tabs) ? node.tabs : [];
+      tabs.forEach((tab, index) => {
+        const section = ui.section(String(tab?.title ?? `标签 ${index + 1}`), '');
+        const children = Array.isArray(tab?.children) ? tab.children : [];
+        children.forEach((child, childIndex) => {
+          section.append(renderUiNode(ui, child, context, `${path}.t${index}.${childIndex}`));
+        });
+        box.append(section);
+      });
+      return box;
+    }
+    case 'accordion': {
+      const box = ui.h('div');
+      const sections = Array.isArray(node.sections) ? node.sections : [];
+      sections.forEach((section, index) => {
+        const details = ui.h('details');
+        details.append(ui.h('summary', null, String(section?.title ?? `段 ${index + 1}`)));
+        const children = Array.isArray(section?.children) ? section.children : [];
+        children.forEach((child, childIndex) => {
+          details.append(renderUiNode(ui, child, context, `${path}.s${index}.${childIndex}`));
+        });
+        box.append(details);
+      });
+      return box;
+    }
+    case 'divider':
+      return ui.h('hr');
+    case 'text': {
+      const box = ui.h('div', null, node.text ?? node.valueText ?? '');
+      if (typeof node.note === 'string' && node.note !== '') box.append(ui.placeholder(node.note));
+      return box;
+    }
+    case 'badge': {
+      const tone = node.tone === 'warn' || node.tone === 'danger' ? 'off' : 'on';
+      return ui.pill(String(node.valueText ?? node.text ?? ''), tone);
+    }
+    case 'progress': {
+      const percent = Number.isFinite(node.percent) ? Math.max(0, Math.min(100, node.percent)) : 0;
+      return ui.h('div', null, `${String(node.valueText ?? '')}（${percent}%）`);
+    }
+    case 'table':
+    case 'timeline':
+    case 'list':
+      return uiDataBlock(ui, node, context, path);
+    case 'button': {
+      const options = { size: 'sm', onClick: () => context.onAction(node.action) };
+      if (node.variant === 'primary') options.variant = 'primary';
+      if (node.variant === 'danger') options.variant = 'danger';
+      return ui.button(String(node.text ?? '执行'), options);
+    }
+    case 'search': {
+      const key = node.target;
+      const current = context.filter.get(key) ?? {};
+      return ui.input({
+        value: typeof current.query === 'string' ? current.query : '',
+        placeholder: node.placeholder ?? '搜索',
+        onInput: (value) => {
+          context.filter.set(key, { ...(context.filter.get(key) ?? {}), query: value });
+          context.targets.get(key)?.();
+        },
+      });
+    }
+    case 'filter': {
+      const key = node.target;
+      const current = context.filter.get(key) ?? {};
+      const options = [{ value: '', label: '全部' }].concat(
+        (Array.isArray(node.options) ? node.options : []).map((option) => ({
+          value: String(option),
+          label: String(option),
+        })),
+      );
+      return ui.select({
+        value: typeof current.value === 'string' ? current.value : '',
+        options,
+        onChange: (value) => {
+          context.filter.set(key, {
+            ...(context.filter.get(key) ?? {}),
+            value,
+            field: node.field,
+          });
+          context.targets.get(key)?.();
+        },
+      });
+    }
+    case 'form': {
+      const section = ui.section(node.title ?? '表单', '包内容；提交后按声明的动作处理。');
+      const values = {};
+      const fields = Array.isArray(node.fields) ? node.fields : [];
+      for (const field of fields) {
+        const name = String(field?.name ?? '');
+        if (field?.type === 'enum') {
+          const options = (Array.isArray(field.options) ? field.options : []).map((option) => ({
+            value: String(option),
+            label: String(option),
+          }));
+          const control = ui.select({
+            value: options[0]?.value ?? '',
+            options,
+            onChange: (value) => {
+              values[name] = value;
+            },
+          });
+          section.append(ui.field(String(field.label ?? name), control));
+        } else if (field?.type === 'boolean') {
+          values[name] = false;
+          const control = ui.select({
+            value: 'false',
+            options: [
+              { value: 'false', label: '否' },
+              { value: 'true', label: '是' },
+            ],
+            onChange: (value) => {
+              values[name] = value === 'true';
+            },
+          });
+          section.append(ui.field(String(field.label ?? name), control));
+        } else {
+          const control = ui.input({
+            value: '',
+            placeholder: String(field?.label ?? name),
+            onInput: (value) => {
+              values[name] = field?.type === 'number' ? Number(value) : value;
+            },
+          });
+          section.append(ui.field(String(field.label ?? name), control));
+        }
+      }
+      section.append(ui.button('提交', { size: 'sm', onClick: () => context.onAction(node.action, values) }));
+      return section;
+    }
+    case 'confirmDialog': {
+      const section = ui.section(
+        node.title ?? '包内容确认',
+        '包内容：这不是授权确认。真正的授权确认由壳的授权面板绘制，包不能代替或仿冒。',
+      );
+      if (typeof node.text === 'string') section.append(ui.h('div', null, node.text));
+      if (typeof node.action === 'string') {
+        section.append(
+          ui.button(String(node.confirmLabel ?? '继续'), { size: 'sm', onClick: () => context.onAction(node.action) }),
+        );
+      }
+      return section;
+    }
+    default:
+      return ui.placeholder(`未知组件 ${JSON.stringify(type)}，已降级。`);
+  }
+}
+
+/**
+ * 把渲染模型画进一个容器。options 带持久状态（筛选与页码）与动作回调：
+ * 搜索 / 过滤 / 翻页只重画目标数据块，不重建整棵树。
+ */
+function renderUiModel(ui, model, options) {
+  const context = {
+    nodes: 0,
+    filter: options.filter,
+    page: options.page,
+    onAction: options.onAction,
+    targets: new Map(),
+  };
+  const host = ui.h('div');
+  if (model !== null && typeof model === 'object' && typeof model.title === 'string') {
+    host.append(ui.h('strong', null, model.title));
+  }
+  host.append(renderUiNode(ui, model?.root, context, 'r'));
+  const notes = Array.isArray(model?.notes) ? model.notes : [];
+  for (const note of notes) host.append(ui.placeholder(String(note)));
+  return host;
+}
+
+/**
+ * 包界面面板：每个带 UI 的模块一条。沙箱帧（#51）与声明式界面（#55）是两条路径：
+ * 有 ui / uiScript 就挂帧，有 uiView 就渲染声明式组件。
  * 包文件正文只经 invoke 回传（不读文件、不拼进父页面板 DOM）；帧内动作由这里
  * 补齐 pack id / 版本 / module id 再转发，壳在服务端用停用判据复核。
- * 授权确认永远不经过这条桥：桥只暴露 action，帧拿不到 ctx.invoke 或 ui。
+ * 授权确认永远不经过这条桥：桥只暴露 action，帧拿不到 ctx.invoke 或 ui；
+ * 声明式 confirmDialog 只是包内容，真正的确认在壳的授权面板。
  */
 function mountPackUi(ctx) {
   const { ui, root } = ctx;
   const sheet = ui.sheet({
     title: '包界面',
-    desc: '包提供的 HTML/SVG/JS 只在 sandbox="allow-scripts" 的 iframe 里运行；动作按白名单转发，停用或换包后旧按钮会被服务端拒绝。',
+    desc: '包提供的 HTML/SVG/JS 只在 sandbox="allow-scripts" 的 iframe 里运行；声明式组件只渲染文本节点。动作按声明转发，停用或换包后旧按钮会被服务端拒绝。',
   });
   root.append(sheet.el);
 
@@ -2642,7 +2957,7 @@ function mountPackUi(ctx) {
   sheet.body.append(actions, list);
 
   const { showError, showOk, call } = panelKit(ctx, status);
-  /** key → { box, header, notice, frameBox, entry, handle, mounting } */
+  /** key → { box, header, notice, frameBox, viewBox, entry, handle, mounting, viewMounted, filter, page } */
   const items = new Map();
 
   const frameKey = (entry) => `${entry.packId}@${entry.version}/${entry.moduleId}`;
@@ -2652,9 +2967,22 @@ function mountPackUi(ctx) {
     const header = ui.h('div');
     const notice = ui.h('div');
     const frameBox = ui.h('div');
-    box.append(header, notice, frameBox);
+    const viewBox = ui.h('div');
+    box.append(header, notice, frameBox, viewBox);
     list.append(box);
-    const item = { box, header, notice, frameBox, entry, handle: null, mounting: false };
+    const item = {
+      box,
+      header,
+      notice,
+      frameBox,
+      viewBox,
+      entry,
+      handle: null,
+      mounting: false,
+      viewMounting: false,
+      filter: new Map(),
+      page: new Map(),
+    };
     items.set(frameKey(entry), item);
     return item;
   }
@@ -2671,7 +2999,8 @@ function mountPackUi(ctx) {
       item.notice.append(ui.placeholder(entry.disabledReason ?? '模块已停用'));
       return;
     }
-    void mountEntry(item);
+    if (entry.uiPath !== null || entry.scriptPath !== null) void mountEntry(item);
+    if (entry.hasView === true) void mountView(item);
   }
 
   async function mountEntry(item) {
@@ -2722,6 +3051,91 @@ function mountPackUi(ctx) {
       item.notice.append(ui.placeholder(String(error)));
     } finally {
       item.mounting = false;
+    }
+  }
+
+  /** 声明式界面：取模型 → 渲染。坏组件只降级，不白屏。 */
+  async function mountView(item) {
+    if (item.viewMounting) return;
+    const entry = item.entry;
+    item.viewMounting = true;
+    try {
+      const loaded = await call('view', [
+        { packId: entry.packId, version: entry.version, moduleId: entry.moduleId },
+      ]);
+      if (
+        loaded.packId !== entry.packId ||
+        loaded.version !== entry.version ||
+        loaded.moduleId !== entry.moduleId
+      ) {
+        throw new Error('包界面身份不匹配：拒绝挂载');
+      }
+      item.viewModel = loaded;
+      drawView(item);
+    } catch (error) {
+      item.notice.append(ui.placeholder(String(error)));
+    } finally {
+      item.viewMounting = false;
+    }
+  }
+
+  function drawView(item) {
+    item.viewBox.replaceChildren();
+    // 壳自己的边界说明：包内容不是授权入口，按钮只执行包内声明的动作。
+    item.viewBox.append(
+      ui.placeholder('包内容：界面由包声明，按钮只执行包内声明的动作；授权确认由壳的授权面板绘制。'),
+    );
+    try {
+      item.viewBox.append(
+        renderUiModel(ui, item.viewModel?.model, {
+          filter: item.filter,
+          page: item.page,
+          onAction: (action, values) => void runViewAction(item, action, values),
+        }),
+      );
+    } catch (error) {
+      item.viewBox.append(ui.placeholder(`界面渲染失败，已降级：${String(error)}`));
+    }
+  }
+
+  /**
+   * 声明动作：身份字段由父页补齐。需要授权时只显示壳的结论，
+   * 不在这里画确认框（包内容不能代替授权确认）。
+   */
+  async function runViewAction(item, action, values) {
+    if (typeof action !== 'string' || action === '') {
+      item.notice.replaceChildren(ui.placeholder('这个控件没有绑定动作。'));
+      return;
+    }
+    const entry = item.entry;
+    try {
+      const result = await call('uiAction', [
+        {
+          packId: entry.packId,
+          version: entry.version,
+          moduleId: entry.moduleId,
+          ruleId: action,
+          ...(values === undefined ? {} : { values }),
+        },
+      ]);
+      if (result?.status === 'needs-authorization') {
+        item.notice.replaceChildren(
+          ui.placeholder(
+            `需要授权（${String(result.level ?? '')} 级）：请在授权面板确认。包界面不能代替授权确认。`,
+          ),
+        );
+        return;
+      }
+      const text =
+        typeof result?.text === 'string' && result.text !== ''
+          ? result.text
+          : typeof result?.reason === 'string' && result.reason !== ''
+            ? result.reason
+            : `动作 ${action} 已处理（${String(result?.status ?? '未知结果')}）。`;
+      item.notice.replaceChildren(ui.placeholder(text));
+      await mountView(item);
+    } catch (error) {
+      item.notice.replaceChildren(ui.placeholder(String(error)));
     }
   }
 

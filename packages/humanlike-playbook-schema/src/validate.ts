@@ -24,6 +24,8 @@ import { RULE_MAX_PER_MODULE, readRuleDeclaration, readRuleLimits } from './rule
 import type { RuleDeclaration, RuleLimits } from './rules.ts'
 import { STATE_MAX_PER_MODULE, readStateDeclaration } from './state.ts'
 import type { StateDeclaration } from './state.ts'
+import { UI_HARD_LIMITS, readUiLimits, readUiView } from './ui.ts'
+import type { UiLimits } from './ui.ts'
 import {
   TOOL_HARD_LIMITS,
   readDeclarativeTool,
@@ -603,6 +605,13 @@ function validateModules(
   const modules: ModuleManifest[] = []
   const moduleIds = new Set<string>()
   const toolIds = new Set<string>()
+  // uiView 在全部模块读完后统一校验：跨模块 / 歧义名需要全包的命名空间。
+  const pendingUi: Array<{
+    index: number
+    rawView: unknown
+    limits: UiLimits | undefined
+    path: string
+  }> = []
   for (const path of paths) {
     const doc = readYaml(files, path, ctx)
     if (!isRecord(doc)) {
@@ -741,6 +750,10 @@ function validateModules(
     // 规则在模块的工具被调用时由壳解释执行：没有工具就没有授权载体，规则永远跑不到。
     const rules = validateRules(doc.rules, path, declarations, tools.length > 0, ctx)
     const ruleLimits = validateRuleLimits(doc.ruleLimits, path, ctx)
+    const uiLimits = validateUiLimits(doc.uiLimits, path, ctx)
+    if (doc.uiView !== undefined) {
+      pendingUi.push({ index: modules.length, rawView: doc.uiView, limits: uiLimits, path })
+    }
 
     modules.push({
       id: moduleId,
@@ -760,6 +773,7 @@ function validateModules(
       ...(rules.length === 0 ? {} : { rules }),
       ...(ruleLimits === undefined ? {} : { ruleLimits }),
       ...(toolLimits === undefined ? {} : { toolLimits }),
+      ...(uiLimits === undefined ? {} : { uiLimits }),
       tools,
     })
   }
@@ -780,6 +794,35 @@ function validateModules(
         paths[0],
         'requires',
       )
+    }
+  }
+
+  // 声明式 UI（#55）：全部模块读完后统一解析绑定。
+  // 状态名与规则 id 都是模块命名空间内的名字：别的模块有同名项时按跨模块（歧义）拒绝。
+  if (pendingUi.length > 0) {
+    const namespaces = modules.map((module) => ({
+      id: module.id,
+      stateNames: new Set((module.state ?? []).map((item) => item.name)),
+      ruleIds: new Set((module.rules ?? []).map((item) => item.id)),
+    }))
+    for (const pending of pendingUi) {
+      const module = modules[pending.index]
+      if (module === undefined) continue
+      const result = readUiView(pending.rawView, {
+        panelKeys,
+        reads: module.reads ?? [],
+        declarations: new Map((module.state ?? []).map((item) => [item.name, item] as const)),
+        ruleIds: new Set((module.rules ?? []).map((item) => item.id)),
+        otherModules: namespaces.filter((_, index) => index !== pending.index),
+        ...(pending.limits === undefined ? {} : { limits: pending.limits }),
+        field: 'uiView',
+      })
+      for (const problem of result.problems) {
+        ctx.add(problem.code, problem.message, pending.path, problem.field ?? 'uiView')
+      }
+      if (result.view !== undefined) {
+        modules[pending.index] = { ...module, uiView: result.view }
+      }
     }
   }
   return modules
@@ -923,6 +966,15 @@ function validateRuleLimits(value: unknown, file: string, ctx: Ctx): RuleLimits 
   const result = readRuleLimits(value, 'ruleLimits')
   for (const problem of result.problems) {
     ctx.add(problem.code, problem.message, file, problem.field ?? 'ruleLimits')
+  }
+  return result.limits
+}
+
+/** uiLimits（#55）：包只能降低硬上限；非法值报错并保留硬上限（fail-closed）。 */
+function validateUiLimits(value: unknown, file: string, ctx: Ctx): UiLimits | undefined {
+  const result = readUiLimits(value, 'uiLimits')
+  for (const problem of result.problems) {
+    ctx.add(problem.code, problem.message, file, problem.field ?? 'uiLimits')
   }
   return result.limits
 }

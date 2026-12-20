@@ -199,5 +199,11 @@ export const ERROR_CODES = {
   RULE_CONDITION: 'E_RULE_CONDITION',
   RULE_LIMIT: 'E_RULE_LIMIT',
   RULE_EXPRESSION: 'E_RULE_EXPRESSION',
+  // 声明式 UI（#55）：形状、组件词表、属性、绑定解析与资源上限。
+  UI_SHAPE: 'E_UI_SHAPE',
+  UI_COMPONENT: 'E_UI_COMPONENT',
+  UI_PROP: 'E_UI_PROP',
+  UI_BINDING: 'E_UI_BINDING',
+  UI_LIMIT: 'E_UI_LIMIT',
 } as const
 export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES]

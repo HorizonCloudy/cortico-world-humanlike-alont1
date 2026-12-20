@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 声明式界面（#55）：共享包新增 `ui.ts`（模块可声明 `uiView` + `uiLimits`：布局/数据/交互三组封闭组件词表，未知组件与未知属性静态拒绝；绑定一次解析——面板键须存在且在模块 `reads` 内、状态名须属本模块（跨模块歧义名拒绝）、动作名须是本模块规则 id，`: / @` 明确按跨包拒绝；`UI_HARD_LIMITS` 覆盖节点数/深度/列表行数/分页/文本与渲染预算，包只能降低；`buildUiRenderModel` 产出只含文本与有上限行的模型，壳与工坊共用）。壳的 `pack-ui` 面板新增 `view` / `uiAction`：`view` 复用 `requireCurrent` 与停用判据回传模型；`uiAction` 只执行视图里声明的动作，按规则权限并集定级、以覆盖权限的工具为授权载体，无常驻授权只回 `needs-authorization`（不登记请求、不伪造确认）。#53 执行器新增手动触发（`manualRuleEvaluation`：不判条件、不传播，动作仍逐项过权限/级别/写权/`decideScope`）。浏览器端产物新增声明式渲染器：只建元素与文本节点、无 `innerHTML`、未知组件降级、分页与搜索/过滤、`confirmDialog` 明确标注为包内容。工坊预览加入同一份渲染模型并展示组件树。
+
 - 声明式工具（#54）：共享包新增 `tools.ts`（模块 `tools` 条目是判别联合：实现绑定或声明式工具；id 与实现绑定共用 pack 级集合、禁 `humanlike_` 前缀；`input` 只收 `checkArgs` 子集，子集外关键字与未知 type 名静态拒绝；`actions` 复用 #53 动作校验；`result` 只引用已声明状态与输入；`toolLimits` 只能降低九项硬上限；`validate.ts` 的两处「有工具」判据同时认声明式工具）。壳新增 `src/declarative-tools.ts`：`humanlike_exec` 按内层工具 id 派发，入口一次授权、每步核对权限与级别、每步查中止信号；动作走 #53 执行器与 #52 存储；模板与逐步汇总同时返回；有副作用未跑完按结果未知收尾（不回 `failed:true`、不换 operationId），同一 operationId 走回执重放。
 - 声明式动作与规则（#53）：共享包新增 `rules.ts`（模块清单可声明 `rules`：唯一 id、`when`/`unless` 复用复合条件树并可比较状态、有序动作 `set`/`increase`/`decrease`/`append`/`tag`/`expression`；动作与条件只能引用本模块声明的状态且类型匹配；`append` 只对 string 且总长 ≤4096，`tag` 只对 string 集合或 enum；expression 有长度上限；`ruleLimits` 只能低于硬上限；非法声明按 `E_RULE_*` 拒绝）。纯解释器 `evaluateRules` 逐轮求值、支持传播、循环检测与步数/动作数/轮数上限，壳与工坊共用。
 - 壳新增 `src/declarative-actions.ts`：在模块工具成功返回后执行本模块规则。整条序列共用工具的一次授权；每步只核对 `binding.permissions` 覆盖与 `levelOfPermission` 级别（`prompt.inject` 入表为 B），不新造权限表、不登记新请求。写路径沿用 #52（索引后写、坏档整份拒绝、`sources` 标 `rule:<id>`/`action:<type>`）；包级范围一律跳过；每步前查中止信号、写权与模块停用；缺轴/未声明/未授权/停用/超预算各给确定回执，部分成功如实列出。规则未跑完时操作日志按结果未知收尾，不重试。

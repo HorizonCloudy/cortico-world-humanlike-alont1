@@ -22,14 +22,19 @@ import {
   INJECTION_CHANNELS,
   INJECTION_DELIVERY,
   TRIGGER_VOCABULARY,
+  buildUiRenderModel,
   isDeclarativeTool,
   isToolBinding,
   normalizePath,
   planTurn,
   requiresUnmetHint,
+  resolvePanelValue,
   ruleActionPermission,
+  panelSpecs,
   stateScopeText,
   toolResultRefs,
+  uiViewActions,
+  uiViewBindings,
   utf8Length,
   validatePack,
 } from 'humanlike-playbook-schema';
@@ -48,6 +53,8 @@ import type {
   StateType,
   TurnFacts,
   TurnPlan,
+  UiLimits,
+  UiRenderModel,
   ValidationIssue,
   WhenExpr,
   WhenNode,
@@ -183,6 +190,8 @@ export interface PreviewSuccess {
   readonly state: readonly StatePreview[];
   /** 声明式工具：id、说明、参数字段、动作与模板引用（只预览，不执行）。 */
   readonly tools: readonly ToolPreview[];
+  /** 声明式界面（#55）：与壳共用同一份校验器与渲染模型。 */
+  readonly ui: readonly UiPreview[];
   /** 包级 always 文件：不属于任何模块，但进静态前缀。 */
   readonly alwaysPrompt?: InjectionEntry;
   /** 开包时的静态前缀规划（always + speaker_unknown + 停用/未授权）。 */
@@ -198,6 +207,19 @@ export interface PreviewSuccess {
   };
   readonly baseline: PreviewBaseline;
   readonly notes: readonly string[];
+}
+
+/**
+ * 一个模块的声明式界面预览（#55）：与壳 pack-ui 的 view 用同一个
+ * buildUiRenderModel，输入也是同一类值（面板默认值与模拟状态值）。
+ */
+export interface UiPreview {
+  readonly moduleId: string;
+  readonly title?: string;
+  /** 界面里声明的动作 id（本模块规则）。 */
+  readonly actions: readonly string[];
+  readonly model: UiRenderModel;
+  readonly limits: UiLimits;
 }
 
 export interface PreviewFailure {
@@ -365,6 +387,7 @@ function catalogText(playbook: Playbook, modules: readonly ModuleManifest[]): st
         `reads: ${module.reads?.join('、') ?? '无'}`,
         `requires: ${module.requires?.join('、') ?? '无'}`,
         `state: ${module.state?.map((item) => `${item.name}(${item.type})`).join('、') ?? '无'}`,
+        `ui: ${module.uiView === undefined ? '无' : `${module.uiView.root.type}（动作 ${uiViewActions(module.uiView).join('、') || '无'}）`}`,
         `prompt: ${module.prompt}`,
         `tools: ${tools}`,
       ].join('；'),
@@ -504,6 +527,34 @@ export function previewPack(files: readonly PackFile[], facts: TurnFacts): Previ
       .filter(isDeclarativeTool)
       .map((declaration) => toolPreviewOf(module.id, declaration)),
   );
+  // 声明式界面（#55）：值与壳同类（面板默认值 + 模拟状态值），模型同一个函数。
+  const panelSpec = panelSpecs(texts, playbook.panel);
+  const simulatedState = new Map(
+    state.map((item) => [`${item.moduleId}/${item.name}`, item.simulated] as const),
+  );
+  const ui: UiPreview[] = modules.flatMap((module) => {
+    const view = module.uiView;
+    if (view === undefined) return [];
+    const panel: Record<string, unknown> = {};
+    const stateValues: Record<string, unknown> = {};
+    for (const binding of uiViewBindings(view)) {
+      if (binding.source === 'panel') {
+        panel[binding.name] = resolvePanelValue(binding.name, panelSpec[binding.name], {}).value;
+      } else {
+        const value = simulatedState.get(`${module.id}/${binding.name}`);
+        if (value !== undefined) stateValues[binding.name] = value;
+      }
+    }
+    return [
+      {
+        moduleId: module.id,
+        ...(view.title === undefined ? {} : { title: view.title }),
+        actions: uiViewActions(view),
+        model: buildUiRenderModel(view, { panel, state: stateValues }),
+        limits: view.limits,
+      },
+    ];
+  });
 
   // 开包事实：always 恒真，没有当轮上下文（speaker_unknown），再叠加停用与授权。
   // 壳的静态前缀就是这样组装的，之后整段缓存，不随每轮触发词重算。
@@ -621,6 +672,7 @@ export function previewPack(files: readonly PackFile[], facts: TurnFacts): Previ
     playbook: { id: playbook.id, version: playbook.version },
     state,
     tools,
+    ui,
     ...(alwaysPrompt === undefined ? {} : { alwaysPrompt }),
     staticPrefix: staticPreview.section,
     turn: turnPreview.section,

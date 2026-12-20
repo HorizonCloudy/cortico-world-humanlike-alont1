@@ -11,7 +11,23 @@
  * - 授权确认、拒绝、授予、撤销永远不经过这条桥：这里有一份独立的硬拒名单，
  *   不依赖浏览器端的白名单。
  */
-import { isToolBinding, type ModuleManifest } from 'humanlike-playbook-schema';
+import {
+  buildUiRenderModel,
+  isToolBinding,
+  permissionCovered,
+  ruleActionPermission,
+  uiViewActions,
+  uiViewBindings,
+  type ModuleManifest,
+  type ModuleTool,
+  type RuleDeclaration,
+  type StateDeclaration,
+  type UiFormField,
+  type UiNode,
+  type UiRenderModel,
+  type UiView,
+} from 'humanlike-playbook-schema';
+import { levelOfPermission, maxLevel } from './authorization/levels.ts';
 import type { LoadedPack } from './loader.ts';
 
 /** 包 UI 面板 id；world.ts 的面板声明与浏览器端产物共用。 */
@@ -38,7 +54,26 @@ export const PACK_UI_FORBIDDEN_ACTIONS = [
 /** 单个 UI 文件与脚本的读取上限：与 loader 的包内文件上限同量级。 */
 export const MAX_PACK_UI_BYTES = 512 * 1024;
 
-const ACTION_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
+/** 包界面 RPC 的全部方法：沙箱路径（list / load / action）与声明式路径（view / uiAction）。 */
+export const PACK_UI_METHODS = ['list', 'load', 'action', 'view', 'uiAction'] as const;
+
+/** 界面动作的结论。授权确认不在这里：需要授权时只回结论，确认由壳的授权面板绘制。 */
+export interface PackUiRuleOutcome {
+  readonly status: 'executed' | 'skipped' | 'failed' | 'stopped' | 'needs-authorization' | 'unavailable';
+  readonly level?: string;
+  readonly permissions?: readonly string[];
+  readonly reason?: string;
+  readonly text?: string;
+  readonly values?: Readonly<Record<string, unknown>>;
+}
+
+/** 一条状态值的解析结果：不可见时给默认值与原因，不泄露已存值。 */
+export interface PackUiStateValue {
+  readonly value: unknown;
+  readonly usedDefault: boolean;
+  readonly visible: boolean;
+  readonly reason?: string;
+}
 
 export interface PackUiEnvironment {
   /** 当前挂载的包；没有包时为 undefined。 */
@@ -47,10 +82,17 @@ export interface PackUiEnvironment {
   readonly moduleBlocked: (module: ModuleManifest) => string | undefined;
   /** 模块 reads 声明过的面板键的只读端口。 */
   readonly panelValue: (module: ModuleManifest, key: string) => unknown;
+  /** 模块声明的状态：按包级管理范围读取（可见性由 decideScope 判定）。 */
+  readonly stateValue: (module: ModuleManifest, declaration: StateDeclaration) => PackUiStateValue;
+  /** 执行界面按钮引用的声明动作：授权、写权、停用与作用域判定都在壳里。 */
+  readonly runRuleAction: (module: ModuleManifest, ruleId: string) => PackUiRuleOutcome;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** 沙箱桥的动作名：小写字母开头，只含小写字母、数字、点、下划线、连字符。 */
+const ACTION_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
 
 /** 只接受恰好一个对象参数，且键集合完全一致：多余字段一律拒绝。 */
 function singleObject(args: unknown[], allowed: readonly string[], method: string): Record<string, unknown> {
@@ -144,15 +186,18 @@ const extensionOf = (path: string): string => {
 };
 
 /**
- * 面板 RPC 分派。方法只有 list / load / action：
- * - list 只给元信息（不含文件正文）；
- * - load 按当前包身份回传 UI 文档与脚本正文；
- * - action 过白名单后执行只读动作。
+ * 面板 RPC 分派。方法分两条路径：
+ * - 沙箱路径（#51）：list 只给元信息、load 按当前包身份回传 UI 文档与脚本正文、
+ *   action 过白名单后执行只读动作；
+ * - 声明式路径（#55）：view 回传有上限的渲染模型、uiAction 执行界面声明的动作。
+ * 两条路径共用同一份 requireCurrent 与停用判据。
  */
 export function invokePackUi(env: PackUiEnvironment, method: string, args: unknown[]): unknown {
   if (method === 'list') return packUiList(env);
   if (method === 'load') return packUiLoad(env, args);
   if (method === 'action') return packUiAction(env, args);
+  if (method === 'view') return packUiView(env, args);
+  if (method === 'uiAction') return packUiUiAction(env, args);
   throw new Error(`未知的包 UI 方法：${method}`);
 }
 
@@ -161,7 +206,7 @@ export function packUiList(env: PackUiEnvironment): unknown {
   const pack = env.pack();
   if (pack === undefined) return { pack: null, entries: [] };
   const entries = pack.modules
-    .filter((module) => module.ui !== undefined)
+    .filter((module) => module.ui !== undefined || module.uiView !== undefined)
     .map((module) => {
       const blocked = env.moduleBlocked(module);
       return {
@@ -171,6 +216,8 @@ export function packUiList(env: PackUiEnvironment): unknown {
         title: module.id,
         uiPath: module.ui ?? null,
         scriptPath: module.uiScript ?? null,
+        // 声明式界面与沙箱帧是两条路径：有哪个就挂哪个。
+        hasView: module.uiView !== undefined,
         enabled: blocked === undefined,
         disabledReason: blocked ?? null,
         actions: blocked === undefined ? packUiActionsOf(module) : [],
@@ -243,4 +290,195 @@ export function packUiAction(env: PackUiEnvironment, args: unknown[]): unknown {
   }
   const value = env.panelValue(module, key);
   return { key, value: value === undefined ? null : value };
+}
+
+/**
+ * 界面动作的静态计划：规则、所需权限、所需级别与授权载体（覆盖全部权限的工具）。
+ * 失败时带上已算出的部分，回执能说清缺什么。
+ */
+export type PackUiRulePlanResult =
+  | {
+      readonly ok: true;
+      readonly rule: RuleDeclaration;
+      readonly permissions: readonly string[];
+      readonly level: string;
+      readonly carrier: ModuleTool;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly permissions?: readonly string[];
+      readonly level?: string;
+    };
+
+/**
+ * 把界面动作解析成可执行的计划：
+ * - 规则必须是本模块声明的（调用方另外核对它在视图里声明过）；
+ * - 所需权限由 ruleActionPermission 给出，级别由 levelOfPermission 同一张表给出；
+ * - 授权载体必须是本模块里覆盖全部所需权限的工具：没有载体就没有授权判定对象。
+ */
+export function packUiRulePlan(module: ModuleManifest, ruleId: string): PackUiRulePlanResult {
+  const rule = (module.rules ?? []).find((item) => item.id === ruleId);
+  if (rule === undefined) return { ok: false, reason: `规则未声明：${ruleId}` };
+  const permissions: string[] = [];
+  for (const action of rule.actions) {
+    const permission = ruleActionPermission(action, module.id);
+    if (!permissions.includes(permission)) permissions.push(permission);
+  }
+  const level = maxLevel(permissions.map(levelOfPermission));
+  const carrier = module.tools.find((tool) =>
+    permissions.every((permission) => permissionCovered(tool.permissions, permission)),
+  );
+  if (carrier === undefined) {
+    return {
+      ok: false,
+      level,
+      permissions,
+      reason: `模块没有覆盖 ${permissions.join('、')} 的工具；界面动作没有授权载体`,
+    };
+  }
+  return { ok: true, rule, permissions, level, carrier };
+}
+
+/* ── 声明式界面（#55） ───────────────────────────────────────── */
+
+/** 模块的声明式视图；没有就报错，不返回空视图冒充。 */
+function requireView(module: ModuleManifest): UiView {
+  if (module.uiView === undefined) {
+    throw new Error(`模块 ${module.id} 没有声明声明式 UI`);
+  }
+  return module.uiView;
+}
+
+/**
+ * 视图要读的值：只按绑定逐项取。
+ * 面板键已经过 reads 校验；状态按模块声明的名字取，可见性由壳的 decideScope 判定。
+ */
+function bindingValues(
+  env: PackUiEnvironment,
+  module: ModuleManifest,
+  view: UiView,
+): { panel: Record<string, unknown>; state: Record<string, unknown> } {
+  const panel: Record<string, unknown> = {};
+  const state: Record<string, unknown> = {};
+  const declarations = new Map((module.state ?? []).map((item) => [item.name, item] as const));
+  for (const binding of uiViewBindings(view)) {
+    if (binding.source === 'panel') {
+      panel[binding.name] = env.panelValue(module, binding.name);
+      continue;
+    }
+    const declaration = declarations.get(binding.name);
+    if (declaration === undefined) continue;
+    state[binding.name] = env.stateValue(module, declaration).value;
+  }
+  return { panel, state };
+}
+
+/**
+ * view：按当前包身份回传声明式界面的渲染模型。
+ * 模型只含文本与有上限的行；整份档案永远不进 DOM。
+ */
+export function packUiView(env: PackUiEnvironment, args: unknown[]): unknown {
+  const input = singleObject(args, ['packId', 'version', 'moduleId'], 'view');
+  const { pack, module } = requireCurrent(env, input);
+  const view = requireView(module);
+  const model: UiRenderModel = buildUiRenderModel(view, bindingValues(env, module, view));
+  return {
+    packId: pack.playbook.id,
+    version: pack.playbook.version,
+    moduleId: module.id,
+    title: view.title ?? module.id,
+    model,
+    actions: uiViewActions(view),
+    limits: view.limits,
+  };
+}
+
+/** 一个表单节点的字段表：同一动作被多个表单引用时逐个尝试。 */
+function formsFor(view: UiView, action: string): UiFormField[][] {
+  const forms: UiFormField[][] = [];
+  const visit = (node: UiNode): void => {
+    if (node.type === 'form' && node.action === action) forms.push([...(node.fields ?? [])]);
+    for (const child of node.children ?? []) visit(child);
+    for (const tab of node.tabs ?? []) for (const child of tab.children) visit(child);
+    for (const section of node.sections ?? []) for (const child of section.children) visit(child);
+  };
+  visit(view.root);
+  return forms;
+}
+
+/**
+ * 表单值的静态核对：未知字段、缺必填、标量类型与 enum 取值。
+ * 返回 undefined 表示这组字段接受这份值。
+ */
+function formValuesProblem(
+  fields: readonly UiFormField[],
+  values: Record<string, unknown>,
+): string | undefined {
+  const byName = new Map(fields.map((field) => [field.name, field] as const));
+  for (const key of Object.keys(values)) {
+    if (!byName.has(key)) return `未声明的表单字段：${key}`;
+  }
+  for (const field of fields) {
+    if (field.required && !Object.hasOwn(values, field.name)) return `缺少必填字段：${field.name}`;
+    if (!Object.hasOwn(values, field.name)) continue;
+    const value = values[field.name];
+    switch (field.type) {
+      case 'string':
+        if (typeof value !== 'string') return `${field.name} 必须是字符串`;
+        break;
+      case 'number':
+        if (typeof value !== 'number' || !Number.isFinite(value)) return `${field.name} 必须是有限数字`;
+        break;
+      case 'boolean':
+        if (typeof value !== 'boolean') return `${field.name} 必须是布尔值`;
+        break;
+      case 'enum':
+        if (typeof value !== 'string' || !(field.options ?? []).includes(value)) {
+          return `${field.name} 必须是 ${(field.options ?? []).join('、')} 之一`;
+        }
+        break;
+      default:
+        return `${field.name} 的字段类型未知：${field.type}`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * uiAction：执行界面声明的动作。
+ * - 身份、停用、动作是否在视图里声明，三项都在 requireCurrent 之后复核；
+ * - 表单值按表单字段核对（只收标量）；
+ * - 授权、写权与作用域由壳的 runRuleAction 判定：需要授权时只回结论，
+ *   真正的确认由壳的授权面板绘制，包内容不能代替它。
+ */
+export function packUiUiAction(env: PackUiEnvironment, args: unknown[]): unknown {
+  const input = singleObject(args, ['packId', 'version', 'moduleId', 'ruleId', 'values'], 'uiAction');
+  const { pack, module } = requireCurrent(env, input);
+  const view = requireView(module);
+  const ruleId = requireString(input, 'ruleId');
+  if (!uiViewActions(view).includes(ruleId)) {
+    throw new Error(`动作 ${ruleId} 不在模块 ${module.id} 的界面声明里`);
+  }
+  let values: Record<string, unknown> | undefined;
+  const rawValues = input['values'];
+  if (rawValues !== undefined) {
+    if (!isRecord(rawValues)) throw new Error('uiAction.values 必须是对象');
+    const forms = formsFor(view, ruleId);
+    if (forms.length === 0) throw new Error(`动作 ${ruleId} 没有表单字段，不接受 values`);
+    const problems = forms.map((fields) => formValuesProblem(fields, rawValues));
+    if (!problems.some((item) => item === undefined)) {
+      throw new Error(`表单值不合法：${problems[0] ?? '没有匹配的表单'}`);
+    }
+    values = { ...rawValues };
+  }
+  const outcome = env.runRuleAction(module, ruleId);
+  return {
+    packId: pack.playbook.id,
+    version: pack.playbook.version,
+    moduleId: module.id,
+    ruleId,
+    ...(values === undefined ? {} : { values }),
+    ...outcome,
+  };
 }

@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { PackFile } from 'humanlike-playbook-schema';
+import { panelSpecs, resolvePanelValue, validatePack } from 'humanlike-playbook-schema';
+import { packUiView } from 'cortico-world-humanlike-remake/src/pack-ui.ts';
 import {
   TOOL_PREVIEW,
   measureText,
   previewPack,
   renderPreview,
 } from '../src/index.ts';
+import { WORKSHOP_IMPLEMENTATIONS } from '../src/implementations.ts';
+import { simulateStateValue } from '../src/preview.ts';
 import { call, callContext, harness, isFailed, textOf } from './helpers/harness.ts';
 import { writeDraft } from './helpers/draft.ts';
 
@@ -501,4 +505,116 @@ test('声明式状态：预览列出声明、范围与模拟值', () => {
   assert.match(text, /lookup\/energy：类型 number/)
   assert.match(text, /模拟值：51/)
   assert.match(text, /lookup\/mood：类型 enum/)
+});
+
+test('声明式界面：工坊预览与壳 pack-ui 的 view 是同一个渲染模型', () => {
+  const files: PackFile[] = [
+    packFile(['modules/lookup/module.yaml'], ['panel: panel.yaml']),
+    file(
+      'panel.yaml',
+      [
+        'scene:',
+        '  type: string',
+        '  default: daily',
+        '  label: 场景',
+        '  description: 场景',
+        '  storage: pack',
+        '  privacy: pack',
+        '  recover: 默认',
+        '',
+      ].join('\n'),
+    ),
+    file(
+      'modules/lookup/module.yaml',
+      [
+        'id: lookup',
+        'when: [direct_request]',
+        'unless: []',
+        'inject: [turn_event]',
+        'prompt: modules/lookup/prompt.md',
+        'reads: [scene]',
+        'state:',
+        '  - {name: energy, type: number, default: 50, min: 0, max: 100}',
+        'rules:',
+        '  - id: boost',
+        '    when: always',
+        '    actions:',
+        "      - {type: expression, text: '加油'}",
+        'tools:',
+        '  - id: lookup_local',
+        '    implementation: builtin.local_dictionary',
+        '    permissions: [dictionary.read_current_session, prompt.inject.lookup]',
+        'uiLimits: {maxListItems: 20}',
+        'uiView:',
+        '  title: 卡片',
+        '  root:',
+        '    type: page',
+        '    title: 页面',
+        '    children:',
+        '      - {type: text, binding: {source: panel, name: scene}}',
+        '      - {type: progress, binding: {source: state, name: energy}}',
+        '      - {type: button, label: 加油, action: boost}',
+        '      - {type: list, id: items, binding: {source: state, name: energy}, pageSize: 5}',
+        '      - {type: search, target: items}',
+        '',
+      ].join('\n'),
+    ),
+    promptFile('lookup', '查词典。\n'),
+  ];
+
+  const result = previewPack(files, { triggers: new Set(['direct_request']) });
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues));
+  if (!result.ok) return;
+  assert.equal(result.ui.length, 1);
+  const preview = result.ui[0]!;
+  assert.equal(preview.title, '卡片');
+  assert.deepEqual(preview.actions, ['boost']);
+  assert.equal(preview.model.root.children?.[0]?.valueText, 'daily');
+  assert.equal(preview.model.root.children?.[1]?.valueText, '51/100');
+  assert.equal(preview.model.root.children?.[3]?.rows?.length, 1);
+  assert.equal(preview.limits.maxListItems, 20);
+
+  const text = renderPreview(result);
+  assert.match(text, /声明式界面（1 个模块/);
+  assert.match(text, /动作：boost/);
+  assert.match(text, /text = daily/);
+
+  // 壳侧：同一份包经共享校验器后，packUiView 得到同一个模型（同源，不是两套实现）。
+  const validated = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS });
+  assert.equal(validated.ok, true, validated.ok ? '' : JSON.stringify(validated.issues));
+  if (!validated.ok) return;
+  const module = validated.modules[0]!;
+  const texts = new Map(files.map((item) => [item.path, item.text] as const));
+  const specs = panelSpecs(texts, validated.playbook.panel);
+  const simulated = new Map(
+    (module.state ?? []).map(
+      (declaration) => [declaration.name, simulateStateValue(declaration).value] as const,
+    ),
+  );
+  const shellModel = packUiView(
+    {
+      pack: () => ({
+        dir: '/tmp/preview-pack',
+        playbook: validated.playbook,
+        modules: validated.modules,
+        files: texts,
+      }),
+      moduleBlocked: () => undefined,
+      panelValue: (_module, key) => resolvePanelValue(key, specs[key], {}).value,
+      stateValue: (_module, declaration) => ({
+        value: simulated.get(declaration.name),
+        usedDefault: false,
+        visible: true,
+      }),
+      runRuleAction: () => ({ status: 'executed' }),
+    },
+    [
+      {
+        packId: validated.playbook.id,
+        version: validated.playbook.version,
+        moduleId: module.id,
+      },
+    ],
+  ) as { model: unknown };
+  assert.deepEqual(shellModel.model, preview.model);
 });

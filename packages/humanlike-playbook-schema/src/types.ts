@@ -4,6 +4,7 @@ import type { PackMeta } from './meta.ts'
 import type { RuleAction, RuleDeclaration, RuleLimits } from './rules.ts'
 import type { StateDeclaration } from './state.ts'
 import type { ToolLimits } from './tools.ts'
+import type { UiLimits, UiView } from './ui.ts'
 
 /** hostApi 接受数字或范围字符串（'6'、'>=6'、'>=6 <7'），语法见 validate。 */
 export type HostApi = number | string
@@ -156,6 +157,13 @@ export interface ModuleManifest {
   ruleLimits?: RuleLimits
   /** 工具资源上限（#54）：只能低于壳的硬常量（校验器拒绝更大的值）。 */
   toolLimits?: ToolLimits
+  /**
+   * 声明式 UI（#55）：组件树。组件类型封闭，绑定只引用本模块已声明的
+   * 面板 reads 键、状态名与规则 id；壳渲染成只含文本节点的面板。
+   */
+  uiView?: UiView
+  /** UI 资源上限（#55）：只能低于壳的硬常量。 */
+  uiLimits?: UiLimits
   /** 工具条目：实现绑定或声明式工具，共用 pack 级 id 集合。 */
   tools: readonly ModuleTool[]
 }

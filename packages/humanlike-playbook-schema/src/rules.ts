@@ -912,6 +912,72 @@ export function renderRuleExpression(
 }
 
 /**
+ * 手动触发一条规则（#55 的包界面按钮）：不做条件求值与传播，只把这条规则的
+ * 动作序列展开成一次计划。动作顺序、状态取值与 applyRuleAction 的语义与
+ * evaluateRules 完全相同；命中列表只有这一条规则。
+ *
+ * 用途是「人点了按钮，执行这个已命名的动作序列」：条件在按钮上不参与判定，
+ * 但每个动作仍由调用方逐项核对权限与级别、逐项写路径判定。
+ */
+export function manualRuleEvaluation(input: {
+  readonly rule: RuleDeclaration
+  readonly declarations: readonly StateDeclaration[]
+  readonly values: Readonly<Record<string, unknown>>
+}): RuleEvaluation {
+  const declarations = new Map(input.declarations.map((item) => [item.name, item] as const))
+  const values: Record<string, unknown> = { ...input.values }
+  const changes: RuleChange[] = []
+  const expressions: RuleExpression[] = []
+  let stopped: RuleStop | undefined
+  input.rule.actions.forEach((action, actionIndex) => {
+    if (stopped !== undefined) return
+    if (action.type === 'expression') {
+      expressions.push({
+        ruleId: input.rule.id,
+        actionIndex,
+        text: renderRuleExpression(action.text, declarations, values),
+      })
+      return
+    }
+    const declaration = declarations.get(action.state)
+    if (declaration === undefined) {
+      stopped = {
+        reason: 'invalid_action',
+        ruleId: input.rule.id,
+        message: `动作指向未声明的状态：${action.state}`,
+      }
+      return
+    }
+    const before = resolveStateValue(declaration, values[action.state]).value
+    const applied = applyRuleAction(action, declaration, before)
+    if (!applied.ok) {
+      stopped = {
+        reason: 'invalid_action',
+        ruleId: input.rule.id,
+        message: `动作无法执行：${applied.reason}`,
+      }
+      return
+    }
+    changes.push({
+      ruleId: input.rule.id,
+      actionIndex,
+      action,
+      before,
+      after: applied.value,
+      ...(applied.note === undefined ? {} : { note: applied.note }),
+    })
+    values[action.state] = applied.value
+  })
+  return {
+    hits: [{ ruleId: input.rule.id, round: 0, actions: input.rule.actions.length }],
+    changes,
+    expressions,
+    values,
+    ...(stopped === undefined ? {} : { stopped }),
+  }
+}
+
+/**
  * 求值规则集：逐轮判定并应用动作，直到没有规则命中或到达上限。
  *
  * 结果确定：规则按声明顺序、动作按声明顺序；同一输入永远得到同一份计划。

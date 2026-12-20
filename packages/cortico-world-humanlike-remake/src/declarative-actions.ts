@@ -28,6 +28,7 @@ import {
   EXPRESSION_TOTAL_MAX,
   applyRuleAction,
   evaluateRules,
+  manualRuleEvaluation,
   permissionCovered,
   ruleActionPermission,
   ruleTriggerTokens,
@@ -99,6 +100,11 @@ export interface RuleExecutionEnv {
   readonly blocked: () => string | undefined
   /** 回执首行的人读名；缺省「规则（模块 <id>）」。声明式工具用它标明动作属于哪个工具。 */
   readonly heading?: string
+  /**
+   * 手动触发（#55 包界面按钮）：不做条件求值与传播，只执行第一条规则的动作序列一次。
+   * 每个动作仍逐项核对权限、级别、写权与作用域。
+   */
+  readonly manual?: boolean
 }
 
 const levelRank = (level: AuthLevel): number => LEVEL_POLICY[level].rank
@@ -211,13 +217,17 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
   // 实际执行后的快照：模板只能看到真正落盘的值，不拿解释器的模拟值冒充。
   const appliedValues: Record<string, unknown> = { ...values }
 
-  const evaluation: RuleEvaluation = evaluateRules({
-    rules: env.rules,
-    declarations: env.declarations,
-    facts: env.facts,
-    values,
-    ...(env.limits === undefined ? {} : { limits: env.limits }),
-  })
+  const manualRule = env.rules[0]
+  const evaluation: RuleEvaluation =
+    env.manual === true && manualRule !== undefined
+      ? manualRuleEvaluation({ rule: manualRule, declarations: env.declarations, values })
+      : evaluateRules({
+          rules: env.rules,
+          declarations: env.declarations,
+          facts: env.facts,
+          values,
+          ...(env.limits === undefined ? {} : { limits: env.limits }),
+        })
   for (const hit of evaluation.hits) hits.push(hit.ruleId)
 
   let stoppedReason: string | undefined

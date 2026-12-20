@@ -184,6 +184,7 @@ export {
   evaluateRuleCondition,
   evaluateRules,
   expressionStateRefs,
+  manualRuleEvaluation,
   permissionCovered,
   readRuleActions,
   readRuleDeclaration,
@@ -244,6 +245,50 @@ export {
   truncateText,
 } from './tools.ts'
 export type { ToolInputType, ToolLimitKey, ToolLimits, ToolProblem } from './tools.ts'
+export {
+  UI_BADGE_TONES,
+  UI_BINDING_SOURCES,
+  UI_BUTTON_VARIANTS,
+  UI_COMPONENT_GROUPS,
+  UI_COMPONENT_TYPES,
+  UI_CONTAINER_TYPES,
+  UI_DATA_TYPES,
+  UI_FIELD_NAME_PATTERN,
+  UI_FORM_FIELD_TYPES,
+  UI_HARD_LIMITS,
+  UI_INTERACTION_TYPES,
+  UI_LIMIT_KEYS,
+  UI_NODE_ID_PATTERN,
+  buildUiRenderModel,
+  readUiLimits,
+  readUiView,
+  uiRenderActions,
+  uiRenderNodeCount,
+  uiValueText,
+  uiViewActions,
+  uiViewBindings,
+} from './ui.ts'
+export type {
+  UiAccordionSection,
+  UiBinding,
+  UiBindingSource,
+  UiComponentType,
+  UiFormField,
+  UiFormFieldType,
+  UiLimitKey,
+  UiLimits,
+  UiNode,
+  UiOtherModule,
+  UiPageInfo,
+  UiProblem,
+  UiRenderModel,
+  UiRenderNode,
+  UiRenderRow,
+  UiRenderValues,
+  UiTab,
+  UiView,
+  UiViewContext,
+} from './ui.ts'
 export { classifyFile, fileManifestText, isPackFileKind } from './files.ts'
 export type { FileManifestEntry } from './files.ts'
 export {

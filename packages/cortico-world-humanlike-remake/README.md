@@ -97,6 +97,18 @@
 - **部分成功与结果未知**：模板与逐步汇总同时返回，模板不能隐藏汇总。有副作用未跑完（中止、写失败、上限）按结果未知收尾：不返回「确定失败」、不换 operationId，同一 operationId 只重放回执。
 - **上限**：`toolLimits` 可降低共享包的硬常量（`TOOL_HARD_LIMITS`：工具数、动作数、schema 字节/键数/深度、args 字节、模板/回执长度、list 总文本）；高于硬常量被拒绝。
 
+## 声明式界面（#55）
+
+模块可以在清单里用 `uiView` 声明自己的面板，用 `uiLimits` 降低资源上限。组件由壳的浏览器端产物渲染成普通 DOM（只进文本节点），数据来自模块 `reads` 已声明的面板键、本模块的状态与规则。
+
+- **三组组件（封闭词表）**：布局 `page` / `grid` / `card` / `tabs` / `accordion` / `divider`；数据 `text` / `table` / `timeline` / `progress` / `badge` / `list`；交互 `button` / `search` / `filter` / `form` / `confirmDialog`。未知组件、未知属性与超量结构由共享校验器静态拒绝。
+- **绑定一次解析**：`binding` 只有两个来源。`panel` 必须是根面板里存在的键，且在该模块 `reads` 里声明过；`state` 必须是本模块 `state` 声明的名字。别的模块声明过同名状态按跨模块拒绝，多个模块同名按歧义拒绝；带 `:` / `/` / `@` 的名字明确按跨包引用拒绝。按钮 / 表单 / 确认框的 `action` 必须是本模块 `rules` 声明的规则 id，且只能执行 `uiView` 里出现过的动作。
+- **只进文本节点**：浏览器端产物不开放包控制的属性、URL 或 CSS，代码里没有 `innerHTML` / `outerHTML` / `insertAdjacentHTML`。自定义 HTML/SVG/JS 仍只走 #51 的沙箱 iframe，不接触面板 DOM。
+- **渲染预算与列表上限**：`UI_HARD_LIMITS`（节点数、深度、子节点数、标签页/段/列/字段/选项数、单项文本、每组件行数、每页行数、整次渲染字符预算、视图字节）是壳的硬常量，包只能在 `uiLimits` 里降低。数据组件最多带硬上限行，浏览器端再按 `pageSize` 分页；整份档案永不进 DOM。
+- **动作路径**：按钮 / 表单 / 确认框的请求带 pack id + 包版本 + module id，分派处复用挂载计划的停用判据与 `requireCurrent`（旧帧、旧包、旧模块 id 一律拒绝）。执行前按规则动作的权限并集定级（`levelOfPermission` 同一张表），授权载体是模块里覆盖这些权限的工具；没有常驻授权时只回 `needs-authorization`，不登记请求、不写任何东西。
+- **授权确认由壳绘制**：`confirmDialog` 只是包内容，界面里明确标注「这不是授权确认」。真正的 A/B/C 确认只在授权面板，包不能参数化或仿冒它。
+- **执行语义**：有授权后动作序列交给 #53 执行器手动执行一次（不传播、不判条件）：每步仍核对权限覆盖与级别，写路径仍过 `decideScope`、写权闸、模块停用与中止判定。面板没有会话上下文，因此需要会话/主体/位置轴的状态写与包级范围写都会按既有策略跳过并在回执里说明。
+
 ## 家族包：社交画像（humanlike-social，#18）
 
 内置包 `packs/humanlike-social/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `social`，九个工具：`social_observe`、`social_profile`、`social_recall`、`social_review`、`social_approve`、`social_reject`、`social_forget`、`social_export`、`social_stats`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `social`。
