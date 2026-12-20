@@ -11,6 +11,8 @@
   - `pending.json`：**待确认队列**（A/B/C 请求、状态、决定时间、确认后对应的授权键）。面板确认/拒绝时写它；执行 C 级后作废对应请求。
   - `receipts.json`：**回执账本 v2**：每条含会话 + operationId、去重键、工具身份（包 id/版本、模块、工具）、状态（`running` / `succeeded` / `failed` / `unknown`）、创建与更新时间、摘要和结果正文。
   - `proactive.json`：**主动联系台账**：待发意图（含登记时的包身份、启用期与授权级别/会话）、已提醒或婉拒的事件键、发送历史、最后一次发送/婉拒时刻、连续婉拒次数与当日额度。读失败或任一条坏记录（含解析不出的时间/日期）都让整个调度 fail-closed（不登记、不发送），不当成空台账。
+  - `suppression.json`：**删除抑制表（墓碑）**。每条只有分包 HMAC 后的 id、正文与范围标签以及时间，不含明文；文件级签名与其它台账同一套密钥。它**不随包导出**，只随删除凭据（同一份密钥 + 这个文件）一起备份/迁移。
+  - `export-audit.json`：**导出审计**。每次导出的时刻、操作者、范围、段计数与是否包级二次确认；只记元数据，不记正文。
   - `import/`：**旧档一次性导入**的产物（#15）。`humanlike/<文件名>` 是旧档副本（原样保留，卸载也不删），`snapshot.json` 是导入前的现场快照（设置文件是否存在与逐键原值、每个副本的原字节、已完成的写入记录），回滚成功后删除。
   - `reviewed-trust.json`：**作者公钥的 TOFU 信任锚**（包 id → PEM 公钥）。首次确认后固定；公钥变化要醒目重确认，不静默替换。
   - `isolation.json`：**脚本包的隔离级别选择**（包 id → `{hash, level}`）。哈希是包内容清单的 sha256；内容一变就重新询问。
@@ -32,10 +34,31 @@
 
 内置包 `packs/humanlike-memory/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `memory`，五个工具：`memory_remember`、`memory_recall`、`memory_inspect`、`memory_stats`、`memory_forget`；注入走 `turn_event` 与 `tool_receipt` 两条通道。
 
-- **数据**：`<dataDir>/humanlike-remake/state/humanlike-memory/memory/index.json`。整档原子替换；删除是墓碑（正文立即消失，只留标识与作用域字段），压缩墓碑走 `memory_forget {compact:true}`。
+- **数据**：`<dataDir>/humanlike-remake/state/humanlike-memory/memory/index.json`。整档原子替换；删除是墓碑（正文立即消失，只留标识与作用域字段），压缩墓碑走 `memory_forget {compact:true}`。每条记录可带作用域轴（位置/会话/主体）；旧档没有它时按 `sessionKey`/`personId`/`groupId` 映射，未知口径只保留会话，不猜。
 - **两个键**：宿主会话键（`ToolCallContext.role` / 附注 `sessionKey`）只用于授权与回执；谈话键由发送者键派生（群 `group:<id>`、私聊 `private:<人>`），用于记录归档与作用域过滤。定义在 `src/implementations/memory.ts`。
-- **作用域**：私聊按人跨会话；群聊群级 + 本群内当前发言人；工作场景只给群级（附注与工具同一规则）。保留期 180 天，超期在写入与 `memory_stats` 时清理。
-- **隐私**：入库前压成单行并脱敏；按人删除（`memory_forget {person}`）与按人导出（`memory_inspect {person, export}`）；默认 hash 嵌入，零模型调用、零联网。
+- **作用域**：走五词模型（pack/group/private/session/person，见下文「数据作用域、删除与导出」）。私聊按人跨私聊会话；群级对全群可见；某人写在群里的只在该群、且本人发言时可见；工作场景只给群级、无主体（附注与工具同一规则）。保留期 180 天，超期在写入与 `memory_stats` 时清理。
+- **隐私**：入库前压成单行并脱敏；按人删除（`memory_forget {person}`）与按人导出（`memory_inspect {person, export}`）；导出默认当前范围、带导出清单并记审计；删除会级联脱敏回执与主动联系历史，并写不可复活的墓碑。默认 hash 嵌入，零模型调用、零联网。
+
+## 数据作用域、删除与导出（#48）
+
+五词模型只有一份定义：共享包 `src/scope.ts`（解析、格式化、组合规则、判定、派生交集、导出清单）。壳的归一化在 `src/scope.ts`，记忆模块用同一份判定，不另写规则。
+
+- **五个词**：`pack` 是根容器；`group` / `private` 是谈话位置；`session` 是位置下的叶子会话；`person` 是主体轴，单独出现只用于管理面（面板/导出）。
+- **组合规则**：至多一个位置、至多一个主体；`private` 与 `person` 必须是同一个 id；群里某人只在该群、会话里某人只在该会话；`person` 单独只用于管理面。
+- **默认最小**：缺省字段就是最窄范围。扩大只能由用户显式开关或逐次授权；`private → group`、`group G → group H`、`person P → person Q` 永远禁止。
+- **判定顺序**（`decideScope`）：保留期/墓碑 → pack → 工作收窄 → 位置/会话匹配 → 主体 ∈ 当前发言人 → 场景。第一个拒绝即返回，并带规则名（`retention`/`tombstone`/`pack`/`work`/`location`/`subject`/`scene`）。
+- **旧口径**：`senderKey` 的 `group:` / `private:` 前缀是产生方约定，不是宿主契约；解析不出唯一位置时回退成「仅 session、无 subject」，绝不猜。
+- **派生数据**：范围 = 来源范围的最严交集（`intersectScopes`），带来源标签；聚合、摘要、编码不得变宽。导出清单逐段核对「不得变宽」（`scopeWithin`）。
+
+### 删除与导出
+
+- **删除是墓碑 + 级联**：正文从记忆档案里立即消失；回执账本与主动联系台账里的副本一起脱敏（正文换占位符，operation id、状态、结局与时间保留）；命中的待发主动联系意图直接作废，不能再发出去。
+- **墓碑不存明文**：id、正文与范围标签都用分包密钥的 HMAC 子密钥（`HMAC(master, 'humanlike-remake/tombstone/v1')`，条目再做域分离），不存裸散列，避免用候选正文离线穷举确认。抑制表不随包导出，只随删除凭据走。
+- **不可验证的墓碑 fail-closed**：换机、丢密钥、文件被改或截断时，恢复闸拒绝导入任何旧备份，直到密钥恢复；不会因为「验不过」就把数据放进来。
+- **换机恢复顺序**：先恢复密钥（宿主 secret 或 0600 本地密钥文件），再恢复数据（含 `suppression.json`）。反过来导入会被拒绝，这是有意的。
+- **真实边界**：World 只能读宿主事件库、不能删改；所以「删除后不可检索」只覆盖壳自有文件。宿主事件库、模型上下文与已经发出去的消息不可撤回，这里不假装能撤回。
+- **导出默认当前范围**：`person` 是上限，不自动扩权（群里导出自己不会吐出私聊）；包级导出（面板没有位置/会话/主体时）必须二次确认；每次导出都写审计（谁/何时/范围/段计数）。面板 RPC 提供 `deletePreview`、`export`、`exportAudit`、`suppression`。
+- **面板设置不按人覆盖**：设置仍是包级配置（ADR 0003），不按人存第二份；按人的差异只体现在数据本身与导出/删除时的显式范围参数里。
 
 ## 家族包：社交画像（humanlike-social，#18）
 

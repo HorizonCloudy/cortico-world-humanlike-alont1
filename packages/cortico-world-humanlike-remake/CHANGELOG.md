@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 数据作用域定稿（#48）：共享包新增 `scope.ts`（五词 pack/group/private/session/person 的解析、正规格式、组合规则、按顺序判定 `decideScope`、派生交集 `intersectScopes`、覆盖判定 `scopeWithin`、导出清单 `build/parseScopeExportManifest`），表驱动测试；壳新增 `src/scope.ts`（当轮事实归一化、旧口径映射、管理面显式范围）、`src/scoped-state.ts`（按声明的作用域状态视图）、`src/tombstones.ts`（分包 HMAC 墓碑与抑制表）、`src/deletion.ts`（删除级联）、`src/export-audit.ts`（导出审计）与 `src/data-plane.ts`（实现与壳之间的端口）。
+- 记忆模块端到端走新模型（#48）：记录可带作用域轴，旧档按 `sessionKey`/`personId`/`groupId` 映射（未知口径只留 session，不猜）；读、写、删、导出、统计、附注都过同一份判定，工作场景只给群级无主体。`senderKey` 的 `group:` / `private:` 前缀只当产生方约定，解析失败回退为仅 session、无 subject。
+- 删除与导出（#48）：删除先落记忆再记墓碑并级联脱敏回执与主动联系历史（正文换占位符，id/状态/结局保留；命中的待发意图作废）。墓碑用分包 HMAC 子密钥，不存明文 id、正文或范围；抑制表 `suppression.json` 不随包导出，只随删除凭据走。换机/丢密钥/被篡改/截断时恢复闸 fail-closed，拒绝导入旧备份（恢复顺序：先密钥、后数据）。导出默认当前范围，`person` 是上限不自动扩权，包级导出需 `confirmPack` 二次确认，每次导出写 `export-audit.json`。面板新增 `deletePreview` / `exportAudit` / `suppression`，`export` 支持显式范围对象。
+- 文档写明删除的真实边界：只覆盖壳自有文件；宿主事件库、模型上下文与已发消息不可撤回。
 - 独立安装与分发（#40）：入口改为预构建产物 `dist/index.js`（`main` 指它，`files` 带 `dist`，`prepack` 先构建）。共享 `humanlike-playbook-schema` 由 esbuild 内联进产物，出包不再带 `workspace:` 依赖，装包时不需要本仓的其它包。新增 `verify:install`：打包 → 解包到空临时目录 → 只靠 tarball import → 用宿主的 `dryMountWorld` 干装载。新增同进程版本登记：另一个 World 的包版本或共享 schema 版本不一致时，`preflight` 拒绝，并写清两个包版本、schema 版本与升级到同一版本的下一步。
 - 移植上游 0.9.13（#37，只重做语义，不 import 根 src）。
 - learn 写盘保护：`learn_note` / `learn_forget` 先成功写盘再回成功；写失败返回确定失败（`[storage] ... 没有改动`，附底层原因），旧笔记原样保留并可重试。保存写回整份档（`{...data, notes}`），不丢以后加的顶层字段。补写盘故障测试（更新与删除两条路径）。

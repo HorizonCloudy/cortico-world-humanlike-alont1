@@ -256,7 +256,37 @@ export class ReceiptStore {
     // 先删后插：Map 的插入顺序就是最近写入顺序，recent 直接取尾部。
     next.delete(key);
     next.set(key, receipt);
-    const kept = this.trim([...next.values()]);
+    this.persist([...next.values()]);
+  }
+
+  /**
+   * 删除级联的脱敏：命中的回执只保留 id、状态、时间与工具身份，
+   * 正文、摘要与错误原因换成占位符。返回脱敏条数。
+   * 账本读不了时抛错（级联据此如实报告，不假装脱敏成功）。
+   */
+  redact(match: (receipt: Receipt) => boolean, marker: string): number {
+    this.load();
+    if (this.loadError !== undefined) throw new Error(this.loadError);
+    let changed = 0;
+    const next = [...this.entries.values()].map((receipt) => {
+      if (!match(receipt)) return receipt;
+      if (receipt.text === marker && receipt.summary === marker) return receipt;
+      changed += 1;
+      return {
+        ...receipt,
+        summary: marker,
+        text: marker,
+        ...(receipt.error === undefined ? {} : { error: marker }),
+      };
+    });
+    if (changed === 0) return 0;
+    this.persist(next);
+    return changed;
+  }
+
+  /** 落盘一次：裁剪上限、逐条签名、成功后替换内存。 */
+  private persist(list: readonly Receipt[]): void {
+    const kept = this.trim(list);
     const integrity = this.integrity;
     const body: ReceiptFile = {
       version: 2,

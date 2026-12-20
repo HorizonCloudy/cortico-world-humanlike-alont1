@@ -10,6 +10,8 @@
  * - 旧版没有 format 的 `version: 2` 只按 records 子集兼容，明确标记 legacy，不假装全量。
  */
 import { isRecord } from '../../util.ts';
+import { legacyScopeOf } from '../../scope.ts';
+import { scopeWithPack, type ScopeDescriptor, type ScopeExportManifest } from 'humanlike-playbook-schema';
 import { MEMORY_EMBEDDING, compareId } from './embedding.ts';
 import { personMetaOf, rebuildDerived } from './relations.ts';
 import { REVIEW_MAX } from './review.ts';
@@ -57,6 +59,10 @@ export interface MemoryBundle {
   /** 用户的决定（批准/拒绝）与删除标识：导入原样恢复。 */
   readonly review: ReviewCandidate[];
   readonly tombstones: MemoryTombstone[];
+  /** 导出时的上限范围：清单与正文同一份范围。旧 bundle 没有它。 */
+  readonly scope?: ScopeDescriptor;
+  /** 导出清单：谁、何时、按什么范围（不含正文）。旧 bundle 没有它。 */
+  readonly manifest?: ScopeExportManifest;
 }
 
 export interface BundleOptions {
@@ -65,6 +71,13 @@ export interface BundleOptions {
   readonly person?: string;
   /** 已按作用域过滤好的记录；缺省按 person 过滤档案。 */
   readonly records?: readonly MemoryRecord[];
+  /** 这次导出的上限范围（写进 bundle，导入方可核对）。 */
+  readonly scope?: ScopeDescriptor;
+  /** 已按范围过滤好的派生段；缺省按 person 过滤档案。 */
+  readonly people?: readonly BundlePerson[];
+  readonly edges?: readonly RelationEdge[];
+  readonly review?: readonly ReviewCandidate[];
+  readonly tombstones?: readonly MemoryTombstone[];
 }
 
 /** 构造导出：工具与面板同一条路径。 */
@@ -74,24 +87,36 @@ export function buildMemoryBundle(data: MemoryData, options: BundleOptions): Mem
     .slice()
     .sort((a, b) => a.at - b.at || compareId(a.id, b.id))
     .map(({ vector: _vector, ...rest }) => rest);
-  const people = Object.values(data.people)
-    .filter((item) => person === undefined || item.personId === person)
-    .sort((a, b) => compareId(a.personId, b.personId))
-    .map(personMetaOf);
-  const edges = Object.values(data.edges)
-    .filter((edge) => person === undefined || edgeTouches(edge.id, person))
-    .sort((a, b) => compareId(a.id, b.id));
-  const review = data.review
-    .filter(
-      (candidate) =>
-        person === undefined ||
-        candidate.personId === person ||
-        (candidate.edgeId !== undefined && edgeTouches(candidate.edgeId, person)),
-    )
-    .sort((a, b) => compareId(a.id, b.id));
-  const tombstones = data.tombstones
-    .filter((item) => person === undefined || item.personId === person)
-    .sort((a, b) => b.at - a.at || compareId(a.id, b.id));
+  const people = (
+    options.people ??
+    Object.values(data.people)
+      .filter((item) => person === undefined || item.personId === person)
+      .sort((a, b) => compareId(a.personId, b.personId))
+      .map(personMetaOf)
+  ).slice();
+  const edges = (
+    options.edges ??
+    Object.values(data.edges)
+      .filter((edge) => person === undefined || edgeTouches(edge.id, person))
+      .sort((a, b) => compareId(a.id, b.id))
+  ).slice();
+  const review = (
+    options.review ??
+    data.review
+      .filter(
+        (candidate) =>
+          person === undefined ||
+          candidate.personId === person ||
+          (candidate.edgeId !== undefined && edgeTouches(candidate.edgeId, person)),
+      )
+      .sort((a, b) => compareId(a.id, b.id))
+  ).slice();
+  const tombstones = (
+    options.tombstones ??
+    data.tombstones
+      .filter((item) => person === undefined || item.personId === person)
+      .sort((a, b) => b.at - a.at || compareId(a.id, b.id))
+  ).slice();
   return {
     format: MEMORY_BUNDLE_FORMAT,
     version: MEMORY_BUNDLE_VERSION,
@@ -103,15 +128,31 @@ export function buildMemoryBundle(data: MemoryData, options: BundleOptions): Mem
     derived: { people, edges },
     review,
     tombstones,
+    ...(options.scope === undefined ? {} : { scope: options.scope }),
   };
 }
 
 export type ImportMode = 'merge' | 'replace';
 
+export interface ImportOptions {
+  /** 当前包 id：墓碑比对与范围映射都要它。 */
+  readonly pack?: string;
+  /**
+   * 抑制表：删除过的正文不能再借旧备份回来。
+   * 恢复闸不过（换机/丢密钥/截断/文件损坏）时整次导入拒绝。
+   */
+  readonly suppression?: {
+    isSuppressed(record: { readonly id: string; readonly text: string; readonly scope: ScopeDescriptor }): boolean;
+    restoreGate(): { readonly ok: true } | { readonly ok: false; readonly reason: string };
+  };
+}
+
 export interface ImportReport {
   readonly mode: ImportMode;
   readonly imported: number;
   readonly skipped: number;
+  /** 因抑制表（删除过的正文）被跳过的条数。 */
+  readonly suppressed: number;
   /** 导入过程中因记录上限被淘汰的条数。
    * 注意：rememberRecord 在「新记录自己就被淘汰」时也计入这里，调用方据此如实回执。 */
   readonly evicted: number;
@@ -137,8 +178,15 @@ export function importMemoryBundle(
   raw: unknown,
   mode: ImportMode,
   now: number,
+  options: ImportOptions = {},
 ): ImportReport {
   if (!isRecord(raw)) throw new Error('导入的 bundle 必须是对象');
+  // 恢复闸先于任何解析与写入：不可验证的墓碑一律拒绝，不让旧备份复活正文。
+  if (options.suppression !== undefined) {
+    const gate = options.suppression.restoreGate();
+    if (!gate.ok) throw new Error(`导入被拒：${gate.reason}`);
+  }
+  const pack = options.pack ?? 'memory';
   const format = raw['format'];
   const legacy = format === undefined;
   if (legacy) {
@@ -175,8 +223,11 @@ export function importMemoryBundle(
   for (const record of data.records) seen.set(dedupeKeyOf(record), record);
   let imported = 0;
   let skipped = 0;
+  let suppressed = 0;
   let evicted = 0;
   const persons = new Set<string>();
+  /** 被抑制表挡下的原始 id：审核候选据此一并跳过，别让正文借审核队列回来。 */
+  const suppressedIds = new Set<string>();
   for (const item of rawRecords) {
     if (!isRecord(item)) {
       skipped += 1;
@@ -191,6 +242,25 @@ export function importMemoryBundle(
     });
     if (fields === undefined) {
       skipped += 1;
+      continue;
+    }
+    const originalId = typeof item['id'] === 'string' && item['id'] !== '' ? item['id'] : 'incoming';
+    const dataScope =
+      fields.scope !== undefined
+        ? scopeWithPack(pack, fields.scope)
+        : legacyScopeOf({
+            pack,
+            sessionKey: fields.sessionKey,
+            ...(fields.personId === undefined ? {} : { personId: fields.personId }),
+            ...(fields.groupId === undefined ? {} : { groupId: fields.groupId }),
+          });
+    if (
+      options.suppression?.isSuppressed({ id: originalId, text: fields.text, scope: dataScope }) === true
+    ) {
+      // 删除过的正文：不导入、不计数为普通跳过，回执里单独说明。
+      suppressed += 1;
+      skipped += 1;
+      suppressedIds.add(originalId);
       continue;
     }
     const key = dedupeKeyOf(fields);
@@ -209,6 +279,7 @@ export function importMemoryBundle(
       kind: fields.kind,
       ...(fields.media === undefined ? {} : { media: fields.media }),
       importance: fields.importance,
+      ...(fields.scope === undefined ? {} : { scope: fields.scope }),
       ...(fields.personId === undefined ? {} : { personId: fields.personId }),
       ...(fields.groupId === undefined ? {} : { groupId: fields.groupId }),
       ...(fields.mentions === undefined ? {} : { mentions: fields.mentions }),
@@ -232,6 +303,8 @@ export function importMemoryBundle(
     for (const item of Array.isArray(raw['review']) ? raw['review'] : []) {
       const candidate = reviewOf(item);
       if (candidate === undefined || reviewKeys.has(candidate.key)) continue;
+      // 证据里有被删除的记录：候选正文可能复述了它，不导入。
+      if (candidate.evidenceIds.some((id) => suppressedIds.has(id))) continue;
       if (data.review.length >= REVIEW_MAX) {
         const drop = data.review.findIndex((entry) => entry.status !== 'approved');
         if (drop < 0) break;
@@ -261,6 +334,7 @@ export function importMemoryBundle(
     mode,
     imported,
     skipped,
+    suppressed,
     evicted,
     persons: [...persons].sort(),
     restored,

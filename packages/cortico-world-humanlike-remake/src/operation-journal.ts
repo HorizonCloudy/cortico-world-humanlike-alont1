@@ -15,6 +15,7 @@
  * （写权复读 + 中止信号）逐次检查，不因收尾记录不过闸而放宽。
  */
 import type { EventStoreReader, ToolOutcome } from 'cortico/core/types.ts';
+import type { DataPlanePort } from './data-plane.ts';
 import type { Clock } from './clock.ts';
 import {
   receiptKey,
@@ -90,6 +91,8 @@ export interface OperationContext {
   readonly personProfile?: (person: string) => PersonProfile | null;
   /** 本包面板里的原始偏好（只读）；由 World 按当前包注入。 */
   readonly panel?: PanelPort;
+  /** 数据面端口：作用域判定、墓碑抑制、删除级联与导出审计；由 World 按当轮事实注入。 */
+  readonly dataPlane?: DataPlanePort;
   /** C 级一次性令牌的焚毁动作；在「执行中」落盘、最后一次写权复读之后调用。 */
   readonly consumeToken?: () => void;
 }
@@ -199,7 +202,7 @@ export class OperationJournal {
   /* ── 状态机 ──────────────────────────────────────────────────── */
 
   private async run(context: OperationContext): Promise<ToolOutcome> {
-    const { base, implementation, args, store, turn, signal, detail, enqueueProactive, consumeToken, state, now, timezone, fetch, serviceFetch, blob, personProfile, panel } = context;
+    const { base, implementation, args, store, turn, signal, detail, enqueueProactive, consumeToken, state, now, timezone, fetch, serviceFetch, blob, personProfile, panel, dataPlane } = context;
 
     // 先落「执行中」：之后无论崩溃、超时还是失去写权，同一 operationId / 同一去重键都会
     // 按未知挡住重发。写不进去就说明写权或磁盘有问题，此时还没执行，可以直接拒绝。
@@ -261,6 +264,7 @@ export class OperationJournal {
           ...(blob === undefined ? {} : { blob }),
           ...(personProfile === undefined ? {} : { personProfile }),
           ...(panel === undefined ? {} : { panel }),
+          ...(dataPlane === undefined ? {} : { dataPlane }),
           ...(enqueueProactive === undefined ? {} : { enqueueProactive }),
           // 只读历史时排除本批来信：提问里出现词本身不算词条。
           ...(turn === undefined ? {} : { beforeCursor: turn.fromCursor }),

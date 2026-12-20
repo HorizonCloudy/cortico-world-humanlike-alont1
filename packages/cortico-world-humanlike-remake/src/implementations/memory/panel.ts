@@ -11,7 +11,15 @@
  */
 import type { ImplementationState } from '../../state.ts';
 import { isRecord } from '../../util.ts';
+import type { DataPlanePort } from '../../data-plane.ts';
+import { managementScopeOf } from '../../scope.ts';
 import { boolArg, intArg, noArgs, numberArg, textArg } from '../panel-args.ts';
+import {
+  buildScopeExportManifest,
+  isValidScope,
+  scopeLabel,
+  type ScopeDescriptor,
+} from 'humanlike-playbook-schema';
 import { clipText, compareId, cosine, hashEmbed, memoryHash, normalizeImportance, redactMemoryText } from './embedding.ts';
 import {
   MEMORY_HALF_LIFE_DAYS,
@@ -25,6 +33,7 @@ import {
   deleteMemory,
   emptyMemoryData,
   readMemoryArchive,
+  recordTime,
   sweepRetention,
   type MemoryData,
   type MemoryRecord,
@@ -35,6 +44,7 @@ import { driftHints, personMetaOf, rebuildDerived, topTermsOf } from './relation
 import { decideReview, reviewCounts } from './review.ts';
 import { MEMORY_MIN_SCORE, MEMORY_MMR_LAMBDA, MEMORY_TOP_K, retrieveMemory } from './retrieve.ts';
 import { buildMemoryBundle, importMemoryBundle, type ImportMode } from './bundle.ts';
+import { bundleSectionsInScope, recordScopeOf } from './scope.ts';
 
 /** 面板 id；world.ts 的 webUi 声明与 webui/client.js 共用。 */
 export const MEMORY_PANEL = 'memory';
@@ -58,6 +68,11 @@ export interface MemoryPanelEnvironment {
   readonly settings: () => Record<string, unknown>;
   /** 当前包/模块信息，只用于状态显示；没有挂载时返回 null。 */
   readonly pack: () => { id: string; version: string; moduleId: string; mounted: boolean } | null;
+  /**
+   * 数据面端口工厂：面板没有会话上下文，范围只来自显式参数。
+   * 缺省时（直接单测面板）作用域相关的导出/删除预览不可用，方法明确报错。
+   */
+  readonly dataPlane?: (request: ScopeDescriptor) => DataPlanePort;
 }
 
 interface Method {
@@ -73,6 +88,93 @@ function requireData(env: MemoryPanelEnvironment): MemoryData {
 
 function save(env: MemoryPanelEnvironment, data: MemoryData): void {
   env.state.write(MEMORY_STATE_NAME, data);
+}
+
+/** 面板所属包：没有挂载包时（直接单测）用一个稳定占位，判定仍同一套。 */
+function packIdOf(env: MemoryPanelEnvironment): string {
+  return env.pack()?.id ?? 'memory';
+}
+
+/** 取数据面端口；面板没有端口时明确拒绝，不静默降级成更宽的导出。 */
+function requirePlane(env: MemoryPanelEnvironment, request: ScopeDescriptor): DataPlanePort {
+  if (env.dataPlane === undefined) throw new Error('面板没有数据面端口：无法判定作用域');
+  return env.dataPlane(request);
+}
+
+/** 一条记录的墓碑比对目标：正文只用于 HMAC。 */
+function targetOf(record: MemoryRecord, pack: string): { id: string; text: string; scope: ScopeDescriptor } {
+  const scope = recordScopeOf(record, pack);
+  return { id: record.id, text: record.text, scope };
+}
+
+interface DeleteSelector {
+  readonly id?: string;
+  readonly person?: string;
+  readonly group?: string;
+  readonly all?: boolean;
+  readonly scope?: unknown;
+}
+
+/** 删除选择器：字段逐个校验，必须且只能给一个删除目标。 */
+function selectorOf(value: unknown): DeleteSelector {
+  if (value === undefined) throw new Error('删除预览需要一个选择器（id / person / group / all 之一）');
+  if (!isRecord(value)) throw new Error('删除选择器必须是对象');
+  const out: { id?: string; person?: string; group?: string; all?: boolean; scope?: unknown } = {};
+  for (const key of Object.keys(value).sort()) {
+    const item = value[key];
+    switch (key) {
+      case 'id':
+        out.id = textArg(item, 'selector.id');
+        break;
+      case 'person':
+        out.person = textArg(item, 'selector.person');
+        break;
+      case 'group':
+        out.group = textArg(item, 'selector.group');
+        break;
+      case 'all':
+        out.all = boolArg(item, 'selector.all');
+        break;
+      case 'scope':
+        out.scope = item;
+        break;
+      default:
+        throw new Error(`删除选择器不支持字段 ${key}`);
+    }
+  }
+  const targets = [out.id !== undefined, out.person !== undefined, out.group !== undefined, out.all === true].filter(Boolean).length;
+  if (targets !== 1) throw new Error('删除选择器必须且只能给 id / person / group / all 之一');
+  return out;
+}
+
+/** 按选择器与请求范围找出可删的记录（与工具删除同一套判定）。 */
+function recordsForDelete(
+  data: MemoryData,
+  request: ScopeDescriptor,
+  selector: DeleteSelector,
+  port: DataPlanePort,
+  pack: string,
+): MemoryRecord[] {
+  const allowed = (record: MemoryRecord): boolean =>
+    port.decide(request, recordScopeOf(record, pack), 'delete', {
+      dataAt: recordTime(record),
+      retentionDays: MEMORY_RETENTION_DAYS,
+      tombstone: targetOf(record, pack),
+    }).allowed;
+  let candidates: MemoryRecord[];
+  if (selector.id !== undefined) {
+    candidates = data.records.filter((record) => record.id === selector.id);
+  } else if (selector.person !== undefined) {
+    candidates = data.records.filter((record) => record.personId === selector.person);
+  } else if (selector.group !== undefined) {
+    const canonical = selector.group.startsWith('group:')
+      ? selector.group
+      : `group:${selector.group}`;
+    candidates = data.records.filter((record) => record.groupId === canonical);
+  } else {
+    candidates = [...data.records];
+  }
+  return candidates.filter(allowed);
 }
 
 function findRecord(data: MemoryData, id: string): MemoryRecord {
@@ -204,6 +306,8 @@ const METHODS: Readonly<Record<string, Method>> = {
         weeks: data.snapshots.slice(-4).map((snapshot) => snapshot.week),
         drift: driftHints(data, env.now(), 8),
         derivedAt: data.derivedAt ?? null,
+        suppression:
+          env.dataPlane?.(managementScopeOf(packIdOf(env), undefined))?.suppression?.status?.() ?? null,
         settings: env.settings(),
       };
     },
@@ -442,10 +546,23 @@ const METHODS: Readonly<Record<string, Method>> = {
       if (args.length !== 1) throw new Error('remove 只接受一个参数（id）');
       const id = textArg(args[0], 'remove 的 id');
       const data = requireData(env);
+      const record = findRecord(data, id);
       if (!deleteMemory(data, id, env.now())) throw new Error(`没有找到记忆 ${id}`);
       rebuildDerived(data, env.now());
       save(env, data);
-      return { removed: id };
+      // 档案落盘之后再做墓碑与级联脱敏：级联失败不回滚删除。
+      const pack = packIdOf(env);
+      const request = managementScopeOf(pack, undefined);
+      let cascadeError: string | undefined;
+      try {
+        requirePlane(env, request).deletion?.onDelete({
+          records: [{ id: record.id, text: record.text, scope: recordScopeOf(record, pack) }],
+          scope: request,
+        });
+      } catch (error) {
+        cascadeError = error instanceof Error ? error.message : String(error);
+      }
+      return { removed: id, ...(cascadeError === undefined ? {} : { cascadeError }) };
     },
   },
 
@@ -509,14 +626,171 @@ const METHODS: Readonly<Record<string, Method>> = {
   export: {
     write: false,
     run: (env, args) => {
-      if (args.length > 1) throw new Error('export 只接受一个可选 person');
-      const person = args.length === 0 ? undefined : textArg(args[0], 'export 的 person');
+      if (args.length > 1) throw new Error('export 只接受一个可选参数（person 或选项对象）');
+      const raw = args[0];
+      let person: string | undefined;
+      let scopeArg: unknown;
+      let confirmPack = false;
+      if (typeof raw === 'string') {
+        person = textArg(raw, 'export 的 person');
+      } else if (raw !== undefined) {
+        if (!isRecord(raw)) throw new Error('export 的参数必须是 person 字符串或选项对象');
+        for (const key of Object.keys(raw).sort()) {
+          const item = raw[key];
+          switch (key) {
+            case 'person':
+              person = textArg(item, 'export.person');
+              break;
+            case 'scope':
+              scopeArg = item;
+              break;
+            case 'confirmPack':
+              confirmPack = boolArg(item, 'export.confirmPack');
+              break;
+            default:
+              throw new Error(`export 的选项不支持字段 ${key}`);
+          }
+        }
+      }
+      const pack = packIdOf(env);
+      // 默认当前范围：面板没有会话，所谓「当前」就是显式参数；什么都没给时是包级。
+      const request: ScopeDescriptor =
+        scopeArg !== undefined
+          ? managementScopeOf(pack, scopeArg)
+          : person !== undefined
+            ? { pack, subject: person }
+            : { pack };
+      if (!isValidScope(request, { plane: 'management' })) {
+        throw new Error(`导出范围不合法：${scopeLabel(request)}`);
+      }
+      // person 是上限，不是扩权：范围已经限定到某人时，不能再导出别人。
+      if (person !== undefined && request.subject !== undefined && person !== request.subject) {
+        throw new Error(
+          `导出被拒：当前范围的主体是 ${request.subject}，不能导出 ${person}（person 是上限，不自动扩权）。`,
+        );
+      }
+      const packLevel =
+        request.location === undefined && request.session === undefined && request.subject === undefined;
+      if (packLevel && !confirmPack) {
+        throw new Error('导出被拒：这是包级导出，请显式带 confirmPack: true 再导一次。');
+      }
+      const port = requirePlane(env, request);
       const data = requireData(env);
-      // 与 memory_inspect 的导出同一条构造（bundle.ts），两边不再各写一套 schema。
-      return buildMemoryBundle(data, {
-        now: env.now(),
+      const now = env.now();
+      const recordAllowed = (record: MemoryRecord): boolean =>
+        port.decide(request, recordScopeOf(record, pack), 'export', {
+          dataAt: recordTime(record),
+          retentionDays: MEMORY_RETENTION_DAYS,
+          tombstone: targetOf(record, pack),
+        }).allowed;
+      const visible = (record: MemoryRecord): boolean =>
+        (person === undefined || record.personId === person) && recordAllowed(record);
+      const records = data.records
+        .filter(visible)
+        .sort((a, b) => a.at - b.at || compareId(a.id, b.id));
+      // 派生段不得比来源宽：人物元数据按范围重算，关系边、审核候选与墓碑同范围裁。
+      const derived = bundleSectionsInScope(
+        data,
+        pack,
+        (dataScope) => port.decide(request, dataScope, 'export').allowed,
+        recordAllowed,
+        person,
+      );
+      const people = derived.people;
+      const edges = derived.edges;
+      const review = derived.review;
+      const tombstones = derived.tombstones;
+      const bundle = buildMemoryBundle(data, {
+        now,
         ...(person === undefined ? {} : { person }),
+        records,
+        scope: request,
+        people,
+        edges,
+        review,
+        tombstones,
       });
+      const sections = [
+        { name: 'records', count: records.length },
+        { name: 'people', count: people.length },
+        { name: 'edges', count: edges.length },
+        { name: 'review', count: review.length },
+        { name: 'tombstones', count: tombstones.length },
+      ];
+      const manifest = buildScopeExportManifest({
+        now,
+        operator: request.subject ?? 'panel',
+        operatorPack: pack,
+        scope: request,
+        sections: sections.map((section) => ({ ...section, scope: request })),
+      });
+      if (!manifest.ok) throw new Error(`导出被拒：${manifest.reason}`);
+      port.audit?.record({
+        scope: request,
+        sections,
+        confirmedPack: packLevel && confirmPack,
+      });
+      return { ...bundle, manifest: manifest.manifest };
+    },
+  },
+
+  /** 删除预览：只算会命中多少条，不写任何东西。 */
+  deletePreview: {
+    write: false,
+    run: (env, args) => {
+      if (args.length > 1) throw new Error('deletePreview 只接受一个选择器');
+      const selector = selectorOf(args[0]);
+      const pack = packIdOf(env);
+      const request = managementScopeOf(pack, selector.scope);
+      if (!isValidScope(request, { plane: 'management' })) {
+        throw new Error(`预览范围不合法：${scopeLabel(request)}`);
+      }
+      const port = requirePlane(env, request);
+      const data = requireData(env);
+      const records = recordsForDelete(data, request, selector, port, pack);
+      const preview = port.deletion?.preview?.({
+        records: records.map((record) => ({
+          id: record.id,
+          text: record.text,
+          scope: recordScopeOf(record, pack),
+        })),
+        scope: request,
+        ...(selector.person === undefined ? {} : { person: selector.person }),
+        ...(selector.group === undefined ? {} : { group: selector.group }),
+        ...(selector.all === true ? { all: true } : {}),
+      }) ?? {
+        tombstones: records.length,
+        receipts: 0,
+        proactiveQueue: 0,
+        proactiveHistory: 0,
+      };
+      return {
+        scope: request,
+        scopeLabel: scopeLabel(request),
+        recordIds: records.map((record) => record.id),
+        preview,
+      };
+    },
+  },
+
+  /** 抑制表状态：只读，条数与密钥来源，不含范围明文。 */
+  suppression: {
+    write: false,
+    run: (env, args) => {
+      noArgs(args, 'suppression');
+      const pack = packIdOf(env);
+      return requirePlane(env, { pack }).suppression?.status?.() ?? null;
+    },
+  },
+
+  /** 导出审计：谁、何时、按什么范围导出过什么（不含正文）。 */
+  exportAudit: {
+    write: false,
+    run: (env, args) => {
+      if (args.length > 1) throw new Error('exportAudit 只接受一个可选 limit');
+      const limit = args.length === 0 ? 20 : intArg(args[0], 'exportAudit 的 limit', 1, 200);
+      const pack = packIdOf(env);
+      return requirePlane(env, { pack }).audit?.recent?.(limit) ?? [];
     },
   },
 
@@ -528,8 +802,13 @@ const METHODS: Readonly<Record<string, Method>> = {
       const mode = args.length === 2 ? args[1] : 'merge';
       if (mode !== 'merge' && mode !== 'replace') throw new Error('import 的 mode 只能是 merge 或 replace');
       const data = requireData(env);
-      // 校验、清洗、记录上限与派生重建都在 bundle.ts：面板只负责拿档案与落盘。
-      const report = importMemoryBundle(data, bundle, mode as ImportMode, env.now());
+      const pack = packIdOf(env);
+      const port = env.dataPlane?.(managementScopeOf(pack, undefined));
+      // 校验、清洗、记录上限、恢复闸与派生重建都在 bundle.ts：面板只负责拿档案与落盘。
+      const report = importMemoryBundle(data, bundle, mode as ImportMode, env.now(), {
+        pack,
+        ...(port?.suppression === undefined ? {} : { suppression: port.suppression }),
+      });
       save(env, data);
       return report;
     },
@@ -551,6 +830,8 @@ const METHODS: Readonly<Record<string, Method>> = {
         edges: Object.keys(data.edges).length,
         review: data.review.length,
       };
+      // 清记录前先留一份要级联的记录（正文只在级联里用于 HMAC/匹配）。
+      const doomed = target === 'records' || target === 'all' ? [...data.records] : [];
       if (target === 'all') {
         // 整体清空是一个分支：不再先分项清、再整体清（那会重复做同一件事）。
         const fresh = emptyMemoryData();
@@ -581,7 +862,26 @@ const METHODS: Readonly<Record<string, Method>> = {
       // 清关系/审核/全部时重建会把刚清掉的段又算回来，等于按钮没生效。
       if (target === 'records') rebuildDerived(data, env.now());
       save(env, data);
-      return { cleared: target, before };
+      // 档案已落盘，再做墓碑与级联脱敏；失败只报告，不回滚。
+      const pack = packIdOf(env);
+      const request = managementScopeOf(pack, undefined);
+      let cascadeError: string | undefined;
+      if (doomed.length > 0) {
+        try {
+          requirePlane(env, request).deletion?.onDelete({
+            records: doomed.map((record) => ({
+              id: record.id,
+              text: record.text,
+              scope: recordScopeOf(record, pack),
+            })),
+            scope: request,
+            all: target === 'all',
+          });
+        } catch (error) {
+          cascadeError = error instanceof Error ? error.message : String(error);
+        }
+      }
+      return { cleared: target, before, ...(cascadeError === undefined ? {} : { cascadeError }) };
     },
   },
 };

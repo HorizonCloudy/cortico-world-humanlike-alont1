@@ -8,6 +8,7 @@
  *   中止后不再产生副作用。
  * - 文件名是固定的小写标识（如 bonds、mind），实现不拿用户输入拼路径。
  */
+import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { PACK_ID_PATTERN } from 'humanlike-playbook-schema';
 import { readJsonFile, writeJsonFile } from './io.ts';
@@ -36,6 +37,8 @@ export function moduleNamespace(packId: string, moduleId: string): string {
 export interface ImplementationState {
   read(name: string): unknown;
   write(name: string, value: unknown): void;
+  /** 删除一份状态（可选：只读视图不实现它，按作用域视图据此判断能不能真删）。 */
+  remove?(name: string): void;
 }
 
 /** 写状态前的守卫：返回原因即拒写（写权不在本世界、调用已中止时由壳传入）。 */
@@ -69,5 +72,12 @@ export class ModuleStateStore implements ImplementationState {
     const blocked = this.guard();
     if (blocked !== undefined) throw new Error(`写模块状态被拒：${blocked}`);
     writeJsonFile(this.pathOf(name), value);
+  }
+
+  /** 删除一份状态：与写入同一道守卫；文件不存在不算失败。 */
+  remove(name: string): void {
+    const blocked = this.guard();
+    if (blocked !== undefined) throw new Error(`删除模块状态被拒：${blocked}`);
+    rmSync(this.pathOf(name), { force: true });
   }
 }

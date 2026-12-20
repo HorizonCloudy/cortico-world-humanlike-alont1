@@ -87,6 +87,11 @@ export const MEMORY_TURN_NOTE: TurnNoteProvider = (ctx: TurnNoteContext) => {
     ctx.senderKeys,
     ctx.speakerIds,
     ctx.triggers.has('scene_work'),
+    {
+      sessionId: ctx.sessionKey,
+      now: ctx.now.getTime(),
+      ...(ctx.dataPlane === undefined ? {} : { dataPlane: ctx.dataPlane }),
+    },
   );
   return renderMemoryInjection(data, scope, ctx.latestText, ctx.now.getTime(), ctx.timezone);
 };

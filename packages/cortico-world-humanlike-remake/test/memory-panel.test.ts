@@ -176,17 +176,26 @@ test('维护：固定/编辑/合并/删除/重建/压缩/导出/导入/清空', 
   assert.ok(rebuild.people >= 1);
   assert.ok(rebuild.snapshots >= 1);
 
-  const bundle = await memoryPanel(h, 'export');
+  const bundle = await memoryPanel(h, 'export', [{ confirmPack: true }]);
   await memoryPanel(h, 'clear', ['records']);
   assert.equal(readState(h).records.length, 0);
-  const imported = (await memoryPanel(h, 'import', [bundle, 'merge'])) as { imported: number; mode: string };
-  assert.equal(imported.imported, 1);
+  // 删除过的正文不会再借旧备份回来：导入 0 条，抑制表挡下 1 条。
+  const imported = (await memoryPanel(h, 'import', [bundle, 'merge'])) as {
+    imported: number;
+    suppressed: number;
+    mode: string;
+  };
+  assert.equal(imported.imported, 0);
+  assert.equal(imported.suppressed, 1);
   assert.equal(imported.mode, 'merge');
   const restored = (await memoryPanel(h, 'search', ['改过'])) as Array<{ id: string }>;
-  assert.equal(restored.length, 1);
+  assert.equal(restored.length, 0);
 
+  // 新写一条，继续走维护动作。
+  await memoryExec(h, 'memory', 'memory_remember', { text: '第三条' });
   await memoryPanel(h, 'compact');
-  await memoryPanel(h, 'remove', [restored[0]!.id]);
+  const third = (await memoryPanel(h, 'search', ['第三条'])) as Array<{ id: string }>;
+  await memoryPanel(h, 'remove', [third[0]!.id]);
   assert.equal(readState(h).records.length, 0);
 
   await memoryPanel(h, 'clear', ['all']);
@@ -319,9 +328,10 @@ test('导出/导入往返：记录、人物、关系、审核与墓碑一起恢�
   assert.ok(before.review.length >= 1, '导出前应有审核候选');
   assert.ok(before.tombstones.length >= 1, '导出前应有墓碑');
 
-  const bundle = await memoryPanel(h, 'export');
-  await memoryPanel(h, 'clear', ['all']);
-  const report = (await memoryPanel(h, 'import', [bundle, 'replace'])) as {
+  const bundle = await memoryPanel(h, 'export', [{ confirmPack: true }]);
+  // 换一个干净的数据目录导入：同一目录里的删除墓碑会（正确地）挡住旧备份。
+  const h2 = await memoryHarness(t, { scopes: [MEMORY_GROUP_SESSION] });
+  const report = (await memoryPanel(h2, 'import', [bundle, 'replace'])) as {
     imported: number;
     restored: string[];
     rebuilt: string[];
@@ -332,7 +342,7 @@ test('导出/导入往返：记录、人物、关系、审核与墓碑一起恢�
   assert.deepEqual(report.restored, ['records', 'review', 'tombstones']);
   assert.deepEqual(report.rebuilt, ['people', 'edges', 'snapshots']);
 
-  const after = readState(h);
+  const after = readState(h2);
   assert.equal(after.records.length, 2);
   assert.ok(Object.keys(after.people).length >= 2, 'people 从记录重建');
   assert.ok(Object.keys(after.edges).length >= 1, 'edges 从记录重建');

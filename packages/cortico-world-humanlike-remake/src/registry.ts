@@ -6,6 +6,7 @@
 import { BUILTIN_IMPLEMENTATIONS, BUILTIN_TURN_NOTE_PROVIDERS } from 'humanlike-playbook-schema';
 import type { ImplementationInfo } from 'humanlike-playbook-schema';
 import type { EventStoreReader } from 'cortico/core/types.ts';
+import type { DataPlanePort } from './data-plane.ts';
 import type { ProactiveDeclaration, ProactiveEnqueue } from './proactive/types.ts';
 import type { ImplementationState } from './state.ts';
 import { AFFINITY_LOOKUP, AFFINITY_UPDATE } from './implementations/affinity.ts';
@@ -216,6 +217,11 @@ export interface ImplementationContext {
    */
   readonly lastActivityAt?: Date;
   /**
+   * 数据面端口：作用域判定、墓碑抑制、删除级联与导出审计。
+   * 入口不提供时为 undefined；实现必须按最小范围降级，绝不放宽。
+   */
+  readonly dataPlane?: DataPlanePort;
+  /**
    * 宿主放弃本次调用时触发（关机、循环换代、跨进程代理超时）。
    * 耗时或会产生副作用的实现必须在提交副作用前检查它；中止后不得继续写。
    */
@@ -282,6 +288,8 @@ export interface TurnNoteContext {
    * 实现不得据此查询模型能力或调用模型。
    */
   readonly modelName?: () => string;
+  /** 数据面端口：附注渲染只做只读判定与抑制比对，不写任何东西。 */
+  readonly dataPlane?: DataPlanePort;
   readonly now: Date;
   readonly timezone: string;
 }

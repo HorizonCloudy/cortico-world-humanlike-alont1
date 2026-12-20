@@ -116,6 +116,14 @@ const MINUTE_MS = 60_000;
 const pushBounded = <T>(list: readonly T[], item: T, limit: number): T[] =>
   [...list, item].slice(-limit);
 
+/** 待发意图的正文匹配：内容与理由都算正文。 */
+const matchesIntent = (intent: ProactiveIntent, match: (text: string) => boolean): boolean =>
+  match(intent.content) || match(intent.reason);
+
+/** 发送历史的正文匹配：内容、理由与备注。 */
+const matchesRecord = (record: ProactiveRecord, match: (text: string) => boolean): boolean =>
+  match(record.content) || match(record.reason) || (record.note !== undefined && match(record.note));
+
 /** 记下事件键；已存在时原样返回，不重复追加。 */
 const withKey = (keys: readonly string[], key: string): readonly string[] =>
   keys.includes(key) ? keys : [...keys, key];
@@ -726,6 +734,56 @@ export class ProactiveScheduler {
     const load = this.ledger.load();
     if (!load.ok) throw new Error(`主动联系台账不可读：${load.reason}`);
     return load.state.history.slice(-Math.max(1, limit)).reverse();
+  }
+
+  /* ── 删除级联的脱敏 ─────────────────────────────────────────── */
+
+  /**
+   * 预览：命中正文的待发意图与历史各有多少条。只读，不改台账。
+   * 台账不可读时返回 reason（不把「读不到」当成 0）。
+   */
+  previewRedaction(match: (text: string) => boolean): {
+    readonly queue: number;
+    readonly history: number;
+    readonly reason?: string;
+  } {
+    const load = this.ledger.load();
+    if (!load.ok) return { queue: 0, history: 0, reason: load.reason };
+    return {
+      queue: load.state.queue.filter((intent) => matchesIntent(intent, match)).length,
+      history: load.state.history.filter((record) => matchesRecord(record, match)).length,
+    };
+  }
+
+  /**
+   * 删除级联：命中正文的待发意图**作废**（留在队列里可能被发出去），
+   * 发送历史的 content/reason/note 换成占位符；id、事件键、结局与时间保留。
+   * 写点前复读写权；台账不可读或不可写时抛错（调用方如实报告，不假装脱敏成功）。
+   */
+  redactDeletion(
+    match: (text: string) => boolean,
+    marker: string,
+  ): { readonly queue: number; readonly history: number } {
+    const load = this.ledger.load();
+    if (!load.ok) throw new Error(`主动联系台账不可读：${load.reason}`);
+    const blocked = this.opts.canWrite();
+    if (blocked !== undefined) throw new Error(`主动联系台账不可写：${blocked}`);
+    const queue = load.state.queue.filter((intent) => matchesIntent(intent, match));
+    const keep = load.state.queue.filter((intent) => !matchesIntent(intent, match));
+    let changed = queue.length;
+    const history = load.state.history.map((record) => {
+      if (!matchesRecord(record, match)) return record;
+      changed += 1;
+      return {
+        ...record,
+        content: marker,
+        reason: marker,
+        ...(record.note === undefined ? {} : { note: marker }),
+      };
+    });
+    if (changed === 0) return { queue: 0, history: 0 };
+    this.ledger.save({ ...load.state, queue: keep, history });
+    return { queue: queue.length, history: changed - queue.length };
   }
 
   status(): ProactiveStatus {

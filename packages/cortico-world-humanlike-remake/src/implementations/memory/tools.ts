@@ -15,6 +15,7 @@ import type {
   ImplementationResult,
   RegisteredImplementation,
 } from '../../registry.ts';
+import { messageOf } from '../../util.ts';
 import {
   DAY_MS,
   ImplementationArgError,
@@ -27,6 +28,7 @@ import {
   permissionsOf,
   timezoneOf,
 } from '../shared.ts';
+import { buildScopeExportManifest, decideScope, type ScopeAxes, type ScopeDescriptor } from 'humanlike-playbook-schema';
 import { clipText, compareId, importanceOf, memoryHash, normalizeImportance, normalizeMime, redactMemoryText } from './embedding.ts';
 import { imageDescriptor, latestImageBlob, resolveBlob } from './images.ts';
 import { dateStamp, whoTag } from './note.ts';
@@ -34,10 +36,14 @@ import { driftHints, rebuildDerived } from './relations.ts';
 import { generateCandidates, reviewCountsInScope } from './review.ts';
 import { MEMORY_TOP_K, retrieveInScope } from './retrieve.ts';
 import {
+  bundleSectionsInScope,
+  canExport,
   canTouch,
   inMemoryScope,
   memoryScopeOf,
+  recordScopeOf,
   tombstonesInScope,
+  type MemoryScope,
 } from './scope.ts';
 import { buildMemoryBundle } from './bundle.ts';
 import {
@@ -60,6 +66,7 @@ import {
   sweepRetention,
   type MemoryArchive,
   type MemoryMedia,
+  type MemoryRecord,
 } from './store.ts';
 
 /** 回执里最多列多少字；详情另有正文上限。 */
@@ -71,13 +78,65 @@ function noticeOf(archive: MemoryArchive): string {
 }
 
 /** 当前谈话的作用域：谈话键、发言人、群与工作场景，所有工具共用。 */
-function scopeOf(ctx: ImplementationContext): ReturnType<typeof memoryScopeOf> {
+function scopeOf(ctx: ImplementationContext): MemoryScope {
+  const now = nowOf(ctx.now).getTime();
   return memoryScopeOf(
     conversationKeyOf(ctx.senderKeys, ctx.sessionId),
     ctx.senderKeys,
     ctx.speakerIds,
     ctx.triggers.has('scene_work'),
+    {
+      ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
+      sessionId: ctx.sessionId,
+      now,
+    },
   );
+}
+
+/**
+ * 一条记录的数据范围（轴，不含 pack）：
+ * - 群级/群里某人的数据是位置级，不带 session：换会话仍是同一份群记忆；
+ * - 私聊某人的数据也是位置级（private:<人>），私聊跨会话共享；
+ * - 既无人物也无群的才是会话局部数据，带 session。
+ * 这样「同一人换会话仍可见、同一会话换人不可见」由范围本身决定，不靠额外分支。
+ */
+function dataScopeOf(scope: MemoryScope, personId: string, group: string | undefined): ScopeAxes {
+  if (group !== undefined) {
+    const id = group.startsWith('group:') ? group.slice('group:'.length) : group;
+    return { location: { kind: 'group', id }, ...(personId === '' ? {} : { subject: personId }) };
+  }
+  if (personId !== '') {
+    return { location: { kind: 'private', id: personId }, subject: personId };
+  }
+  return scope.request.session === undefined ? {} : { session: scope.request.session };
+}
+
+/**
+ * 删除后的级联：记忆已经落盘，再记墓碑并脱敏回执/主动联系历史。
+ * 级联失败不回滚删除（隐私优先），只把原因拼进回执，不谎报「全部完成」。
+ */
+function cascadeDelete(
+  ctx: ImplementationContext,
+  scope: MemoryScope,
+  records: readonly MemoryRecord[],
+  extra: { readonly person?: string; readonly group?: string; readonly all?: boolean },
+): string {
+  const deletion = ctx.dataPlane?.deletion;
+  if (deletion === undefined || records.length === 0) return '';
+  try {
+    deletion.onDelete({
+      records: records.map((record) => ({
+        id: record.id,
+        text: record.text,
+        scope: recordScopeOf(record, scope.pack),
+      })),
+      scope: scope.request,
+      ...extra,
+    });
+    return '';
+  } catch (error) {
+    return `（删除已生效，但墓碑/级联脱敏失败：${messageOf(error)}）`;
+  }
 }
 
 function integerArg(value: unknown, name: string, min: number, max: number, fallback: number): number {
@@ -168,6 +227,7 @@ export const MEMORY_REMEMBER: RegisteredImplementation = {
           : '';
     const sessionKey = conversationKeyOf(ctx.senderKeys, ctx.sessionId);
     const now = nowOf(ctx.now).getTime();
+    const scope = scopeOf(ctx);
     const archive = requireMemory(ctx.state);
     const data = archive.data;
     const notice = noticeOf(archive);
@@ -234,6 +294,10 @@ export const MEMORY_REMEMBER: RegisteredImplementation = {
       existing.repeatCount += 1;
       existing.lastRepeatAt = now;
       existing.importance = normalizeImportance(existing.importance + (rawImportance ?? 0.05));
+      // 旧记录没有显式范围：补上这条数据应有的轴，之后按新模型判定。
+      if (existing.scope === undefined) {
+        existing.scope = dataScopeOf(scope, existing.personId ?? '', existing.groupId);
+      }
       if (mentions.length > 0) {
         existing.mentions = [...new Set([...(existing.mentions ?? []), ...mentions])]
           .sort()
@@ -251,6 +315,7 @@ export const MEMORY_REMEMBER: RegisteredImplementation = {
       text: clean,
       at: now,
       sessionKey,
+      scope: dataScopeOf(scope, personId, group),
       ...(image ? { kind: 'image' as const } : {}),
       ...(media === undefined ? {} : { media }),
       importance: rawImportance ?? importanceOf(clean),
@@ -322,7 +387,7 @@ export const MEMORY_INSPECT: RegisteredImplementation = {
       if (record === undefined || recordTime(record) < now - MEMORY_RETENTION_DAYS * DAY_MS) {
         return { text: `没有找到记忆 [${id}]：可能已经删掉或从未存在。`, failed: true };
       }
-      if (!canTouch(record, scope, now)) {
+      if (!inMemoryScope(record, scope, now)) {
         return {
           text: `记忆 [${id}] 不在当前作用域可见范围：不读别人的档案${scope.work ? '（工作场景只提供群级记忆）' : ''}。`,
           failed: true,
@@ -355,18 +420,94 @@ export const MEMORY_INSPECT: RegisteredImplementation = {
     if (scope.work) {
       return { text: '工作场景不读私人记忆：这里只提供群级记忆。', failed: true };
     }
+    const exporting = args['export'] === true;
+    // person 是上限，不是扩权：请求范围已经限定到某人时，不能借 person 参数导出别人。
+    if (exporting && scope.request.subject !== undefined && person !== scope.request.subject) {
+      return {
+        text: `导出被拒：当前范围的主体是 ${scope.request.subject}，不能导出 ${person}（person 是上限，不自动扩权）。`,
+        failed: true,
+      };
+    }
+    const confirmPack = args['confirmPack'] === true;
+    const packLevel = scope.request.location === undefined && scope.request.session === undefined;
+    if (exporting && packLevel && !confirmPack) {
+      return {
+        text: '导出被拒：当前没有位置与会话，属于包级导出；请显式带 confirmPack: true 再导一次。',
+        failed: true,
+      };
+    }
     const records = data.records
       // 保留期外与作用域外的正文都不出现在列出与导出里（清理在写入/统计时落盘）。
       .filter(
         (record) =>
           record.personId === person &&
           recordTime(record) >= now - MEMORY_RETENTION_DAYS * DAY_MS &&
-          inMemoryScope(record, scope, now),
+          (exporting ? canExport(record, scope, now) : inMemoryScope(record, scope, now)),
       )
       .sort((a, b) => b.at - a.at || compareId(a.id, b.id));
-    if (args['export'] === true) {
+    if (exporting) {
       // 与面板导出同一份 MemoryBundle（format + 版本）：两个入口不再各写一套 schema。
-      return { text: JSON.stringify(buildMemoryBundle(data, { now, person, records }), null, 2) };
+      // 范围与清单一起导出：清单写明这次是谁、按哪个范围导的。
+      const allowDerived = (dataScope: ScopeDescriptor): boolean =>
+        scope.dataPlane !== undefined
+          ? scope.dataPlane.decide(scope.request, dataScope, 'export').allowed
+          : decideScope(dataScope, scope.request, {
+              action: 'export',
+              now,
+              workScene: scope.work,
+              speakers: scope.speakers,
+              scene: scope.scene,
+            }).allowed;
+      // 派生段不得比来源宽：人物元数据按范围重算，关系边、审核候选与墓碑同范围裁。
+      const derived = bundleSectionsInScope(
+        data,
+        scope.pack,
+        allowDerived,
+        (record) => canExport(record, scope, now),
+        person,
+      );
+      const bundle = buildMemoryBundle(data, {
+        now,
+        person,
+        records,
+        scope: scope.request,
+        people: derived.people,
+        edges: derived.edges,
+        review: derived.review,
+        tombstones: derived.tombstones,
+      });
+      const sections = [
+        { name: 'records', count: records.length },
+        { name: 'people', count: bundle.derived.people.length },
+        { name: 'edges', count: bundle.derived.edges.length },
+        { name: 'review', count: bundle.review.length },
+        { name: 'tombstones', count: bundle.tombstones.length },
+      ];
+      const manifest = buildScopeExportManifest({
+        now,
+        operator: scope.request.subject ?? 'system',
+        operatorPack: scope.pack,
+        scope: scope.request,
+        sections: sections.map((section) => ({ ...section, scope: scope.request })),
+      });
+      if (manifest.ok) {
+        const audited = { ...bundle, manifest: manifest.manifest };
+        try {
+          ctx.dataPlane?.audit?.record({
+            scope: scope.request,
+            sections,
+            confirmedPack: packLevel && confirmPack,
+          });
+        } catch (error) {
+          // 审计记不下就不交付导出：没有审计的导出不符合契约。
+          return {
+            text: `导出被拒：审计记不下（${messageOf(error)}）。先修好 export-audit.json 或写权，再导一次。`,
+            failed: true,
+          };
+        }
+        return { text: JSON.stringify(audited, null, 2) };
+      }
+      return { text: `导出被拒：${manifest.reason}`, failed: true };
     }
     if (records.length === 0) return { text: `${person} 名下没有记忆。` };
     const limit = integerArg(args['limit'], 'limit', 1, 50, 20);
@@ -417,6 +558,7 @@ export const MEMORY_STATS: RegisteredImplementation = {
     ).length;
     const review = reviewCountsInScope(data, scope);
     const hints = driftHints(data, now, 5, scope.speakers);
+    const suppression = scope.dataPlane?.suppression?.status?.();
     return {
       text: [
         `记忆索引：${data.modelId}（${data.dim} 维，扁平索引；文本与图片同索引）`,
@@ -433,6 +575,15 @@ export const MEMORY_STATS: RegisteredImplementation = {
         `人物向量 ${vectors} 个（当前作用域）· 关系边 ${edges} 条（当前作用域） · 审核 待 ${review.pending} / 准 ${review.approved} / 拒 ${review.rejected}`,
         ...hints.map((hint) => `关系提示：${hint}`),
         `保留期：${MEMORY_RETENTION_DAYS} 天（超期在写入与面板维护时清理）· 按人删除/导出：memory_forget / memory_inspect`,
+        ...(suppression === undefined
+          ? []
+          : [
+              `删除抑制表：${suppression.count} 条墓碑（密钥来源 ${suppression.keySource}${
+                suppression.keyAvailable ? '' : '，当前不可用'
+              }${suppression.unverifiable > 0 ? `，其中 ${suppression.unverifiable} 条无法验证` : ''}${
+                suppression.truncated ? '，已截断' : ''
+              }${suppression.problem === null ? '' : `；${suppression.problem}`}）`,
+            ]),
         ...(archive.discarded === undefined ? [] : [`旧档已丢弃：${archive.discarded}`]),
       ].join('\n'),
     };
@@ -449,11 +600,16 @@ export const MEMORY_FORGET: RegisteredImplementation = {
     const archive = requireMemory(ctx.state);
     const data = archive.data;
     const scope = scopeOf(ctx);
-    // 每个删除分支都先改内存、再重建派生索引、最后落盘：收在一处，不各写一遍。
-    const commit = (text: string): ImplementationResult => {
+    // 每个删除分支都先改内存、再重建派生索引、落盘，最后做墓碑/级联脱敏：
+    // 落盘在前，级联失败不会把删除回滚。
+    const commit = (
+      text: string,
+      deleted: readonly MemoryRecord[] = [],
+      extra: { readonly person?: string; readonly group?: string; readonly all?: boolean } = {},
+    ): ImplementationResult => {
       rebuildDerived(data, now);
       saveMemory(ctx, data);
-      return { text };
+      return { text: `${text}${cascadeDelete(ctx, scope, deleted, extra)}` };
     };
 
     if (args['compact'] === true) {
@@ -470,7 +626,7 @@ export const MEMORY_FORGET: RegisteredImplementation = {
         return { text: `记忆 [${id}] 不在当前作用域可见范围：不删别人的档案。`, failed: true };
       }
       deleteMemory(data, id, now);
-      return commit(`已忘掉 [${id}]：正文已删除，墓碑保留，不可再检索。`);
+      return commit(`已忘掉 [${id}]：正文已删除，墓碑保留，不可再检索。`, [record]);
     }
 
     const person = currentPersonOf(ctx.speakerIds, args['person']);
@@ -478,25 +634,31 @@ export const MEMORY_FORGET: RegisteredImplementation = {
       if (scope.work) {
         return { text: '工作场景只处理群级记忆：按人删除请回到私人会话。', failed: true };
       }
+      const deleted = data.records.filter((record) => record.personId === person);
       const count = deletePerson(data, person, now);
       return commit(
         `已删掉 ${person} 的 ${count} 条记忆（跨会话、跨群，含图片、关系边与审核候选）：不可再检索，墓碑保留。`,
+        deleted,
+        { person },
       );
     }
 
     if (args['group'] !== undefined) {
       const canonical = currentGroupOf(ctx.senderKeys, args['group']);
+      const deleted = data.records.filter((record) => record.groupId === canonical);
       const count = deleteGroup(data, canonical, now);
-      return commit(`已删掉群 ${canonical} 的 ${count} 条记忆：不可再检索，墓碑保留。`);
+      return commit(`已删掉群 ${canonical} 的 ${count} 条记忆：不可再检索，墓碑保留。`, deleted, {
+        group: canonical,
+      });
     }
 
     if (args['all'] === true) {
-      const doomed = data.records
-        .filter((record) => inMemoryScope(record, scope, now))
-        .map((record) => record.id);
-      for (const item of doomed) deleteMemory(data, item, now);
+      const doomed = data.records.filter((record) => inMemoryScope(record, scope, now));
+      for (const record of doomed) deleteMemory(data, record.id, now);
       return commit(
         `已删掉当前作用域可见的 ${doomed.length} 条记忆（私聊按人跨会话；群聊是本群群级 + 当前发言人；工作场景只有群级）：不可再检索，墓碑保留。`,
+        doomed,
+        { all: true },
       );
     }
 

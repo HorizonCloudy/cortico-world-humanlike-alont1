@@ -240,3 +240,41 @@ export {
 export type { BaselineDifference, BaselineItem, BaselineSnapshot } from './baseline.ts';
 export { RISK_WORLDS, readDeploymentRisks } from './risks.ts';
 export type { DeploymentRisk, DeploymentRiskReport } from './risks.ts';
+export {
+  conversationScopeFacts,
+  legacyScopeOf,
+  managementScopeOf,
+  scopeKeyOf,
+  uniqueLocationOf,
+} from './scope.ts';
+export type { ConversationScopeInput, LegacyScopeInput, ScopeFacts } from './scope.ts';
+export {
+  SUPPRESSION_FILE,
+  TOMBSTONE_CAP,
+  TombstoneLedger,
+  deriveTombstoneKey,
+} from './tombstones.ts';
+export type {
+  SuppressionTarget,
+  SuppressionVerdict,
+  TombstoneEntry,
+  TombstoneKey,
+  TombstoneStatus,
+} from './tombstones.ts';
+export { DeletionCascade, REDACTED_MARKER, matches, needlesOf } from './deletion.ts';
+export type {
+  DataPlanePort,
+  DeletedRecord,
+  DeletionPort,
+  DeletionPreview,
+  DeletionReport,
+  DeletionRequest,
+  ExportAuditInput,
+  ExportAuditPort,
+  ExportAuditView,
+  SuppressionPort,
+} from './data-plane.ts';
+export { EXPORT_AUDIT_LIMIT, ExportAuditStore } from './export-audit.ts';
+export type { ExportAuditEntry, ExportAuditStoreOptions } from './export-audit.ts';
+export { SCOPED_STATE_VERSION, ScopedState } from './scoped-state.ts';
+export type { ScopedStateEnvelope, ScopedStateOptions } from './scoped-state.ts';

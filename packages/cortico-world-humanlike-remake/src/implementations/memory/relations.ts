@@ -16,6 +16,7 @@ import { DAY_MS } from '../shared.ts';
 import {
   PERSON_FACETS,
   edgeIdOf,
+  recordTime,
   type EdgeKind,
   type MemoryData,
   type MemoryRecord,
@@ -464,6 +465,40 @@ export function personMetaOf(person: PersonVector): {
     drift: person.drift,
     facets: PERSON_FACETS.filter((facet) => person.facets[facet] !== undefined)
       .map((facet) => ({ name: facet, count: person.facets[facet]!.count }))
+      .sort((a, b) => b.count - a.count || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+  };
+}
+
+/**
+ * 按范围投影的人物元数据：只统计 accept 放行的记录。
+ *
+ * 直接导出全量人物质心会把范围外的记录（别的群、别的会话）带出去，
+ * 所以导出时按当前范围重算条数与面计数，而不是复用整份档案的聚合。
+ * drift 相对的是全量周快照，范围投影里不报它（记 0），避免带出范围外的波动。
+ */
+export function personMetaInScope(
+  data: MemoryData,
+  personId: string,
+  accept: (record: MemoryRecord) => boolean,
+): ReturnType<typeof personMetaOf> | undefined {
+  const records = stableRecords(data).filter(
+    (record) => record.personId === personId && accept(record),
+  );
+  if (records.length === 0) return undefined;
+  const counts = new Map<PersonFacet, number>();
+  let updatedAt = 0;
+  for (const record of records) {
+    const facet = facetOf(record);
+    counts.set(facet, (counts.get(facet) ?? 0) + 1);
+    updatedAt = Math.max(updatedAt, recordTime(record));
+  }
+  return {
+    personId,
+    sampleCount: records.length,
+    updatedAt,
+    drift: 0,
+    facets: PERSON_FACETS.filter((facet) => counts.has(facet))
+      .map((facet) => ({ name: facet, count: counts.get(facet)! }))
       .sort((a, b) => b.count - a.count || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
   };
 }

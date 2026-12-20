@@ -159,6 +159,12 @@ import {
   retentionDaysOf as humanizerRetentionDaysOf,
 } from './implementations/humanizer.ts';
 import { ModuleStateStore } from './state.ts';
+import { conversationScopeFacts, type ScopeFacts } from './scope.ts';
+import { SUPPRESSION_FILE, TombstoneLedger, deriveTombstoneKey } from './tombstones.ts';
+import { DeletionCascade } from './deletion.ts';
+import { ExportAuditStore } from './export-audit.ts';
+import type { DataPlanePort, SuppressionPort } from './data-plane.ts';
+import { decideScope } from 'humanlike-playbook-schema';
 import { RecordIntegrity, resolveIntegrityKey } from './integrity.ts';
 import { INTEGRITY_KEY_FILE } from './integrity.ts';
 import { fingerprintFiles } from './packs/fingerprint.ts';
@@ -397,6 +403,12 @@ export class HumanlikeRemakeWorld implements World {
   /** 旧配置与旧档的一次性导入：只读旧命名空间，只写壳自己的设置与导入目录。 */
   private readonly legacy: LegacyImporter;
   private readonly receipts: ReceiptStore;
+  /** 删除抑制表：墓碑只存分包 HMAC，不存明文范围或正文。 */
+  private readonly tombstones: TombstoneLedger;
+  /** 导出审计：谁、何时、按什么范围导出了什么（不含正文）。 */
+  private readonly exportAudit: ExportAuditStore;
+  /** 删除级联：墓碑 + 回执/主动联系历史脱敏。 */
+  private readonly deletionCascade: DeletionCascade;
   private readonly implementations: ReadonlyMap<string, RegisteredImplementation>;
   private readonly prefix = new StaticPrefixCache();
   private readonly ticker = new RefreshTicker();
@@ -553,6 +565,23 @@ export class HumanlikeRemakeWorld implements World {
       integrity,
       onWrite: () => this.baseline.noteWrite(['proactive']),
     });
+    // 删除抑制表：与完整性签名同一个主密钥做域分离；拿不到密钥时台账拒绝记录
+    //（删除仍执行，但恢复闸会拦导入，见 tombstones.ts 文件头）。
+    this.tombstones = new TombstoneLedger({
+      path: join(dir, SUPPRESSION_FILE),
+      key: deriveTombstoneKey(resolvedKey.key, resolvedKey.source),
+      integrity,
+    });
+    this.exportAudit = new ExportAuditStore({
+      path: join(dir, 'export-audit.json'),
+      integrity,
+      now: () => this.clock.wallNow(),
+    });
+    this.deletionCascade = new DeletionCascade({
+      tombstones: this.tombstones,
+      receipts: this.receipts,
+      proactive: this.proactive,
+    });
     this.implementations = opts.implementations ?? IMPLEMENTATIONS;
     this.packState = this.loadCurrentPack();
     // 基线在包状态之后建立（包清单要读当前包），在第一次 refreshPrefix 之前
@@ -643,6 +672,8 @@ export class HumanlikeRemakeWorld implements World {
       'isolation.json',
       'reviewed-trust.json',
       'proactive.json',
+      'suppression.json',
+      'export-audit.json',
     ];
     for (const name of managed) {
       const read = readJsonFile(join(dir, name));
@@ -1095,6 +1126,62 @@ export class HumanlikeRemakeWorld implements World {
     return join(this.opts.dataDir, DATA_NAMESPACE, 'state');
   }
 
+  /**
+   * 数据面端口：把当轮事实绑定到一次实现调用或面板 RPC。
+   * 判定顺序与规则只有共享包 decideScope 一处；这里只补包身份与墓碑查询。
+   * facts 缺省（入口没有当轮上下文）时按最严：谈话面、发言人未知。
+   */
+  private dataPlaneFor(facts: ScopeFacts | undefined, operator: string): DataPlanePort {
+    const packId = facts?.scope.pack ?? (this.packState.ok ? this.packState.pack.playbook.id : '');
+    const suppression: SuppressionPort = {
+      isSuppressed: (target) => this.tombstones.isSuppressed(target).suppressed,
+      restoreGate: () => this.tombstones.restoreGate(),
+      status: () => this.tombstones.status(),
+    };
+    return {
+      packId,
+      operator,
+      decide: (request, data, action, extra) => {
+        const tombstone =
+          extra?.tombstone === undefined ? undefined : this.tombstones.isSuppressed(extra.tombstone);
+        return decideScope(data, request, {
+          action,
+          now: this.clock.wallNow().getTime(),
+          ...(extra?.dataAt === undefined ? {} : { dataAt: extra.dataAt }),
+          ...(extra?.retentionDays === undefined ? {} : { retentionDays: extra.retentionDays }),
+          ...(tombstone?.suppressed === true ? { tombstoned: true } : {}),
+          ...(facts === undefined
+            ? {}
+            : {
+                workScene: facts.work,
+                speakers: facts.speakers,
+                scene: facts.scene,
+                plane: facts.plane,
+              }),
+        });
+      },
+      suppression,
+      deletion: {
+        onDelete: (request) => {
+          this.deletionCascade.commit(request);
+        },
+        preview: (request) => this.deletionCascade.preview(request),
+      },
+      audit: {
+        record: (input) => {
+          this.exportAudit.append({
+            operator: input.operator ?? operator,
+            scope: input.scope,
+            sections: input.sections,
+            records: input.sections.reduce((sum, section) => sum + section.count, 0),
+            confirmedPack: input.confirmedPack,
+          });
+        },
+        recent: (limit) => this.exportAudit.recent(limit),
+      },
+    };
+  }
+
   /** 隔离选择表：与其它台账共用同一套 HMAC，自己的写入同步进基线。 */
   private isolationStore(): IsolationStore {
     return new IsolationStore(this.opts.dataDir, {
@@ -1239,6 +1326,15 @@ export class HumanlikeRemakeWorld implements World {
   ): string[] {
     const latest = incoming[incoming.length - 1];
     const latestText = latest === undefined ? '' : ownBodyOf(latest).text;
+    // 附注也是读取：用与本批来信同一份当轮事实做作用域判定，不借别的会话的范围。
+    const noteFacts = conversationScopeFacts({
+      pack: pack.playbook.id,
+      sessionId: current.sessionKey,
+      senderKeys: current.senderKeys,
+      speakerIds: current.speakerIds,
+      triggers: current.triggers,
+    });
+    const noteDataPlane = this.dataPlaneFor(noteFacts, noteFacts.scope.subject ?? 'system');
     const sections: string[] = [];
     for (const module of mountedModulesOfChannel(pack.modules, plan, 'turn_event')) {
       // 提供者也是读取：按本批来信所属的会话判定授权，不借用别的会话的常驻授权。
@@ -1279,6 +1375,8 @@ export class HumanlikeRemakeWorld implements World {
           now: this.clock.wallNow(),
           timezone: this.opts.timezone,
           panel: this.modulePanelPort(pack, module),
+          // 数据面：附注只读判定与抑制比对（渲染路径不写任何东西）。
+          dataPlane: noteDataPlane,
           // 惰性端口：只有真的要分模型家族的实现才会读它（corpus 等不碰 modelFacts）。
           modelName: () => this.modelNameOf(host),
         });
@@ -1665,6 +1763,16 @@ export class HumanlikeRemakeWorld implements World {
       new Set(plan.mounted.map((item) => item.id)),
     );
 
+    // 当轮事实 → 作用域：位置只从发送者键推，session 是宿主会话键，主体只认唯一发言人。
+    // turn 缺失（工具入口没有当轮上下文）时按最严：没有位置、发言人未知。
+    const scopeFacts = conversationScopeFacts({
+      pack: pack.playbook.id,
+      sessionId: session.id,
+      senderKeys: turn?.senderKeys ?? new Set<string>(),
+      speakerIds: turn?.speakerIds ?? new Set<string>(),
+      triggers: turn?.triggers ?? new Set<string>(),
+    });
+
     // 令牌的焚毁与写权复读在日志里：先落「执行中」，再复读，最后才 consume。
     return this.journal.execute({
       base,
@@ -1673,6 +1781,8 @@ export class HumanlikeRemakeWorld implements World {
       store: host.store,
       turn,
       signal: ctx.signal,
+      // 数据面：作用域判定、墓碑抑制、删除级联与导出审计。
+      dataPlane: this.dataPlaneFor(scopeFacts, scopeFacts.scope.subject ?? 'system'),
       // 模块状态：只给本包本模块的命名空间，写入受写权与中止信号约束。
       state: new ModuleStateStore(
         this.stateRoot(),
@@ -2014,6 +2124,19 @@ export class HumanlikeRemakeWorld implements World {
     return invokeMemoryPanel(
       {
         ...this.familyPanelEnv(pack, module, plan, '记忆'),
+        // 面板没有会话上下文：管理面的范围只来自显式参数（请求由面板方法给出）。
+        dataPlane: (request) =>
+          this.dataPlaneFor(
+            {
+              scope: request,
+              speakers: new Set<string>(),
+              work: false,
+              scene: 'default',
+              plane: 'management',
+              notes: [],
+            },
+            request.subject ?? 'panel',
+          ),
         settings: () => ({
           pack: { id: pack.playbook.id, version: pack.playbook.version },
           module: {

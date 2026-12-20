@@ -8,6 +8,7 @@
 import type { ImplementationContext } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
 import { isRecord } from '../../util.ts';
+import { parseScopeAxes, type ScopeAxes } from 'humanlike-playbook-schema';
 import { DAY_MS, NO_MODULE_STATE_MESSAGE, saveState } from '../shared.ts';
 import {
   MEMORY_DIM,
@@ -82,6 +83,11 @@ export interface MemoryRecord {
   sessionKey: string;
   personId?: string;
   groupId?: string;
+  /**
+   * 数据作用域的轴（位置/会话/主体），pack 由运行期补。
+   * 新记录写它；旧档没有时按 sessionKey/personId/groupId 映射（见 scope.ts）。
+   */
+  scope?: ScopeAxes;
   /** 同一内容被重复记过的次数（不是被检索次数：检索是只读的）。 */
   repeatCount: number;
   /** 最后一次重复记的时刻；新鲜度按它和 at 的较晚者算。 */
@@ -328,6 +334,9 @@ export function recordFieldsOf(value: unknown): Omit<MemoryRecord, 'vector'> | u
   if (kind === 'image' && media === undefined) return undefined;
   const mentions = stringListOf(value['mentions'], MEMORY_MENTIONS_MAX, 80);
   const replyTo = shortOf(value['replyTo']);
+  // 作用域轴：坏值当缺失（旧字段仍能映射），不让一条坏轴丢掉整条记忆。
+  const parsedScope = parseScopeAxes(value['scope']);
+  const scope = parsedScope.ok ? parsedScope.axes : undefined;
   return {
     id,
     kind,
@@ -340,6 +349,7 @@ export function recordFieldsOf(value: unknown): Omit<MemoryRecord, 'vector'> | u
     sessionKey: shortOf(value['sessionKey']) ?? '',
     ...(personId === undefined ? {} : { personId }),
     ...(groupId === undefined ? {} : { groupId }),
+    ...(scope === undefined ? {} : { scope }),
     repeatCount: Math.max(0, Math.floor(finite(value['repeatCount']) ?? 0)),
     lastRepeatAt: finite(value['lastRepeatAt']) ?? at,
     ...(mentions.length === 0 ? {} : { mentions }),
@@ -368,6 +378,7 @@ export interface NewMemoryInput {
   readonly importance?: number;
   readonly personId?: string;
   readonly groupId?: string;
+  readonly scope?: ScopeAxes;
   readonly mentions?: readonly string[];
   readonly replyTo?: string;
   readonly repeatCount?: number;
@@ -405,6 +416,7 @@ export function newMemoryRecord(input: NewMemoryInput): MemoryRecord {
     sessionKey: input.sessionKey,
     ...(input.personId === undefined ? {} : { personId: input.personId }),
     ...(input.groupId === undefined ? {} : { groupId: input.groupId }),
+    ...(input.scope === undefined ? {} : { scope: input.scope }),
     repeatCount: Math.max(0, Math.floor(input.repeatCount ?? 0)),
     lastRepeatAt: input.lastRepeatAt ?? input.at,
     vector: hashEmbed(text),

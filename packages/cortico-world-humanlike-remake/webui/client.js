@@ -1466,15 +1466,35 @@ function mountMemory(ctx) {
     await load();
   });
   addAction('导出全部', async () => {
-    const bundle = await call('export');
+    if (typeof confirm === 'function' && !confirm('导出全部范围（包级）？这次导出会记入审计。')) return;
+    const bundle = await call('export', [{ confirmPack: true }]);
     download(`humanlike-memory-${Date.now()}.json`, bundle);
-    showOk('已导出全部记忆。');
+    showOk('已导出全部记忆（已记审计）。');
   });
   addAction('导出此人', async () => {
     if (person.trim() === '') throw new Error('先在「人物」输入框填一个 id');
     const bundle = await call('export', [person.trim()]);
     download(`humanlike-memory-${person.trim()}-${Date.now()}.json`, bundle);
     showOk(`已导出 ${person.trim()}。`);
+  });
+  addAction('删除预览', async () => {
+    const selector = person.trim() === '' ? { all: true } : { person: person.trim() };
+    const preview = await call('deletePreview', [selector]);
+    showOk(
+      `删除预览（${preview.scopeLabel}）：记录 ${preview.recordIds.length} 条 · 墓碑 ${preview.preview.tombstones} · 回执 ${preview.preview.receipts} · 主动联系 ${preview.preview.proactiveQueue + preview.preview.proactiveHistory}${
+        preview.preview.refusal === undefined ? '' : ` · 注意：${preview.preview.refusal}`
+      }`,
+    );
+  });
+  addAction('导出审计', async () => {
+    const entries = await call('exportAudit', [10]);
+    showOk(
+      entries.length === 0
+        ? '还没有导出记录。'
+        : entries
+            .map((entry) => `${entry.at} ${entry.operator} ${entry.scope.pack} 记录 ${entry.records}`)
+            .join(' · '),
+    );
   });
   addAction('导入 JSON', async () => {
     const parsed = JSON.parse(importText);
