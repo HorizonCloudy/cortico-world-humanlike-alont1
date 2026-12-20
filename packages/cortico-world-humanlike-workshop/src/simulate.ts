@@ -14,7 +14,9 @@
  */
 import {
   applyRuleAction,
+  evaluateMachine,
   evaluateRules,
+  machineStateName,
   permissionCovered,
   planTurn,
   resolveStateValue,
@@ -78,6 +80,17 @@ export interface SimulatedLimit {
   readonly message: string
 }
 
+/** 状态机的一步：与壳同一份共享解释器选出的迁移，再按权限回放。 */
+export interface SimulatedMachineTransition {
+  readonly moduleId: string
+  readonly machineId: string
+  readonly transitionId: string
+  readonly from: string
+  readonly to: string
+  readonly status: 'executed' | 'skipped'
+  readonly reason?: string
+}
+
 /** 一轮的模拟结果。 */
 export interface SimulatedTurn {
   readonly index: number
@@ -89,6 +102,8 @@ export interface SimulatedTurn {
   readonly skips: readonly SimulatedSkip[]
   readonly expressions: readonly SimulatedExpression[]
   readonly limits: readonly SimulatedLimit[]
+  /** 状态机的迁移回执（与规则同一轮、同一份权限判定）。 */
+  readonly machineTransitions: readonly SimulatedMachineTransition[]
   /** 本轮结束后的状态（模块 id → 状态名 → 值）。 */
   readonly values: Readonly<Record<string, Readonly<Record<string, unknown>>>>
 }
@@ -106,6 +121,7 @@ function replayModule(
   readonly actions: SimulatedAction[]
   readonly skips: SimulatedSkip[]
   readonly expressions: SimulatedExpression[]
+  readonly machineTransitions: SimulatedMachineTransition[]
   readonly limit?: SimulatedLimit
 } {
   const declarations = new Map((module.state ?? []).map((item) => [item.name, item] as const))
@@ -137,6 +153,7 @@ function replayModule(
       actions,
       skips,
       expressions: [],
+      machineTransitions: [],
       limit: { moduleId: module.id, reason: 'disabled', message: `模块 ${module.id} 已停用：规则不执行` },
     }
   }
@@ -191,20 +208,128 @@ function replayModule(
     })
   }
 
+  // 状态机（#58）：与壳同一份纯解释器选迁移；这里再按同一套权限/包级判据回放动作。
+  const machineTransitions: SimulatedMachineTransition[] = []
+  let machineLimit: SimulatedLimit | undefined
+  const machine = module.machine
+  if (machine !== undefined) {
+    const machineState = machineStateName(machine.id)
+    const machineDeclaration = declarations.get(machineState)
+    if (machineDeclaration !== undefined) {
+      const planned = evaluateMachine({
+        machine,
+        declarations: [...declarations.values()],
+        facts,
+        values,
+        ...(module.machineLimits === undefined ? {} : { limits: module.machineLimits }),
+      })
+      for (const step of planned.steps) {
+        const writePermission = ruleActionPermission(
+          { type: 'set', state: machineState, value: step.to },
+          module.id,
+        )
+        if (machineDeclaration.scope.every((word) => word === 'pack')) {
+          machineTransitions.push({
+            moduleId: module.id,
+            machineId: machine.id,
+            transitionId: step.transitionId,
+            from: step.from,
+            to: step.to,
+            status: 'skipped',
+            reason: '包级范围只读：自动迁移不写包级数据',
+          })
+          break
+        }
+        if (!permissionCovered(declared, writePermission)) {
+          machineTransitions.push({
+            moduleId: module.id,
+            machineId: machine.id,
+            transitionId: step.transitionId,
+            from: step.from,
+            to: step.to,
+            status: 'skipped',
+            reason: `未授权：模块工具没有声明 ${writePermission}`,
+          })
+          break
+        }
+        let blocked: string | undefined
+        for (const action of step.actions) {
+          const permission = ruleActionPermission(action, module.id)
+          if (!permissionCovered(declared, permission)) {
+            blocked = `未授权：模块工具没有声明 ${permission}`
+            break
+          }
+          if (action.type === 'expression') {
+            expressions.push({ moduleId: module.id, ruleId: step.transitionId, text: action.text })
+            continue
+          }
+          if (action.type === 'emit') continue
+          const target = declarations.get(action.state)
+          if (target === undefined) {
+            blocked = `动作指向未声明的状态：${action.state}`
+            break
+          }
+          if (target.scope.every((word) => word === 'pack')) {
+            blocked = '包级范围只读：自动迁移不写包级数据'
+            break
+          }
+          const current = resolveStateValue(target, values[action.state]).value
+          const applied = applyRuleAction(action, target, current)
+          if (!applied.ok) {
+            blocked = applied.reason
+            break
+          }
+          values[action.state] = applied.value
+        }
+        if (blocked !== undefined) {
+          machineTransitions.push({
+            moduleId: module.id,
+            machineId: machine.id,
+            transitionId: step.transitionId,
+            from: step.from,
+            to: step.to,
+            status: 'skipped',
+            reason: blocked,
+          })
+          break
+        }
+        values[machineState] = step.to
+        machineTransitions.push({
+          moduleId: module.id,
+          machineId: machine.id,
+          transitionId: step.transitionId,
+          from: step.from,
+          to: step.to,
+          status: 'executed',
+        })
+      }
+      if (planned.stopped !== undefined) {
+        machineLimit = {
+          moduleId: module.id,
+          reason: planned.stopped.reason,
+          message: planned.stopped.message,
+        }
+      }
+    }
+  }
+
   return {
     values,
     hits: evaluation.hits.map((hit) => ({ moduleId: module.id, ruleId: hit.ruleId })),
     actions,
     skips,
     expressions,
-    ...(evaluation.stopped === undefined
+    machineTransitions,
+    ...((machineLimit ?? evaluation.stopped) === undefined
       ? {}
       : {
-          limit: {
-            moduleId: module.id,
-            reason: evaluation.stopped.reason,
-            message: evaluation.stopped.message,
-          },
+          limit:
+            machineLimit ??
+            ({
+              moduleId: module.id,
+              reason: evaluation.stopped!.reason,
+              message: evaluation.stopped!.message,
+            } as SimulatedLimit),
         }),
   }
 }
@@ -232,13 +357,14 @@ export function simulateConversation(options: SimulateOptions): SimulatedTurn[] 
     const skips: SimulatedSkip[] = []
     const expressions: SimulatedExpression[] = []
     const limits: SimulatedLimit[] = []
+    const machineTransitions: SimulatedMachineTransition[] = []
     const mounted: string[] = []
 
     for (const mountedModule of plan.mounted) {
       const module = byId.get(mountedModule.id)
       if (module === undefined) continue
       mounted.push(module.id)
-      if ((module.rules ?? []).length === 0) continue
+      if ((module.rules ?? []).length === 0 && module.machine === undefined) continue
       const result = replayModule(
         module,
         facts,
@@ -251,6 +377,7 @@ export function simulateConversation(options: SimulateOptions): SimulatedTurn[] 
       actions.push(...result.actions)
       skips.push(...result.skips)
       expressions.push(...result.expressions)
+      machineTransitions.push(...result.machineTransitions)
       if (result.limit !== undefined) limits.push(result.limit)
     }
 
@@ -264,6 +391,7 @@ export function simulateConversation(options: SimulateOptions): SimulatedTurn[] 
       skips,
       expressions,
       limits,
+      machineTransitions,
       values: Object.fromEntries(
         Object.entries(state).map(([moduleId, values]) => [moduleId, { ...values }]),
       ),
@@ -294,13 +422,25 @@ export function renderSimulation(turns: readonly SimulatedTurn[]): string {
     for (const skip of turn.skips) {
       lines.push(`- 未执行 ${skip.moduleId}/${skip.ruleId}#${skip.actionIndex}：${skip.reason}`)
     }
+    for (const item of turn.machineTransitions) {
+      lines.push(
+        `- 机器 ${item.moduleId}/${item.machineId} ${item.transitionId}：${item.from} → ${item.to}${
+          item.status === 'executed' ? '' : `（未执行：${item.reason ?? '原因未知'}）`
+        }`,
+      )
+    }
     for (const expression of turn.expressions) {
       lines.push(`- 表达 ${expression.moduleId}/${expression.ruleId}：${expression.text}`)
     }
     for (const limit of turn.limits) {
       lines.push(`- 上限 ${limit.moduleId}（${limit.reason}）：${limit.message}`)
     }
-    if (turn.hits.length === 0 && turn.skips.length === 0 && turn.limits.length === 0) {
+    if (
+      turn.hits.length === 0 &&
+      turn.skips.length === 0 &&
+      turn.machineTransitions.length === 0 &&
+      turn.limits.length === 0
+    ) {
       lines.push('- （没有命中规则）')
     }
   }

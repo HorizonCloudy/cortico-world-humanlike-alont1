@@ -42,6 +42,7 @@ import {
 } from 'humanlike-playbook-schema'
 import type { AuthLevel } from './authorization/levels.ts'
 import { executeRules } from './declarative-actions.ts'
+import { executeMachine } from './declarative-machine.ts'
 import type { DataPlanePort } from './data-plane.ts'
 import type { RecordIntegrity } from './integrity.ts'
 import type { LoadedPack } from './loader.ts'
@@ -288,35 +289,72 @@ export class ModuleEventBus {
         },
         heading: `事件 ${step.envelope.event} 的处理器（模块 ${module.id}）`,
       })
-      const executed = result.steps.some((item) => item.status === 'executed')
-      if (result.kind === 'stopped') {
-        return { kind: 'aborted', reason: result.text }
+      // 状态机（#58）：处理器动作跑完后推进本模块的机器；动作仍走 #53 同一路径。
+      const blocked = (): string | undefined => {
+        if (env.signal?.aborted === true) return '调用已中止，不再写模块状态'
+        const reason = env.moduleDisabled(module.id)
+        if (reason !== undefined) return reason
+        return env.writerBlocked()
       }
-      if (result.kind === 'failed') {
+      const machineResult =
+        module.machine === undefined || (result.kind !== 'clean' && result.kind !== 'skipped')
+          ? undefined
+          : executeMachine({
+              packId: env.pack.playbook.id,
+              moduleId: module.id,
+              machine: module.machine,
+              declarations: module.state ?? [],
+              ...(module.machineLimits === undefined ? {} : { limits: module.machineLimits }),
+              ...(module.events === undefined ? {} : { events: module.events }),
+              eventLimits: limits,
+              state,
+              request: env.request,
+              dataPlane: env.dataPlane,
+              ...(env.integrity === undefined ? {} : { integrity: env.integrity }),
+              now: env.now,
+              ...(env.retentionDays === undefined ? {} : { retentionDays: env.retentionDays }),
+              permissions: effectivePermissions,
+              authorizedLevel: env.level,
+              facts: env.facts,
+              evaluable: env.evaluable,
+              ...(env.signal === undefined ? {} : { signal: env.signal }),
+              blocked,
+              heading: `事件 ${step.envelope.event} 的状态机（模块 ${module.id}）`,
+            })
+      const executed =
+        result.steps.some((item) => item.status === 'executed') ||
+        (machineResult?.steps.some((item) => item.status === 'executed') ?? false)
+      const text = [result.text, machineResult?.text ?? ''].filter((part) => part !== '').join('\n\n')
+      const emissions = [...result.emissions, ...(machineResult?.emissions ?? [])]
+      const stopReason = result.stopReason ?? machineResult?.stopReason
+      if (result.kind === 'stopped' || machineResult?.kind === 'stopped') {
+        return { kind: 'aborted', reason: text }
+      }
+      if (result.kind === 'failed' || machineResult?.kind === 'failed') {
         return {
           kind: 'failed',
-          reason: result.text,
+          reason: text,
           acted: executed,
           code: EVENT_REASONS.HANDLER,
         }
       }
-      if (result.kind === 'skipped' && !executed) {
+      if ((result.kind === 'skipped' || machineResult?.kind === 'skipped') && !executed) {
         // 处理器只跑一轮：传播上限是设计使然，不是问题。
-        if (result.stopReason === 'propagation_limit') {
-          return { kind: 'executed', text: result.text, emissions: result.emissions, acted: false }
+        if (stopReason === 'propagation_limit') {
+          return { kind: 'executed', text, emissions, acted: false }
         }
         const code =
-          result.stopReason === 'cycle'
+          stopReason === 'cycle'
             ? EVENT_REASONS.LOOP
-            : result.stopReason === undefined
+            : stopReason === undefined
               ? EVENT_REASONS.UNAUTHORIZED
               : EVENT_REASONS.LIMIT
-        return { kind: 'skipped', reason: result.text, code }
+        return { kind: 'skipped', reason: text, code }
       }
       return {
         kind: 'executed',
-        text: result.text,
-        emissions: result.emissions,
+        text,
+        emissions,
         acted: executed,
       }
     } catch (error) {

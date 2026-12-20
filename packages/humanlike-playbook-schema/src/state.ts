@@ -107,7 +107,11 @@ export type StateWriteResult =
 const isFiniteNumber = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value)
 
-function scopeWordsOf(raw: unknown): { words?: StateScopeWord[]; problem?: string } {
+/**
+ * 读作用域子集（五词模型）。缺省是全部五词（最窄）。
+ * 状态（#52）与状态机（#58）共用这一份，不各写一套词表校验。
+ */
+export function readStateScopeWords(raw: unknown): { words?: StateScopeWord[]; problem?: string } {
   if (raw === undefined) return { words: [...DEFAULT_STATE_SCOPE] }
   if (!Array.isArray(raw) || raw.length === 0) {
     return { problem: 'scope 必须是非空数组（pack / group / private / session / person 的子集）' }
@@ -257,7 +261,7 @@ export function readStateDeclaration(
     }
   }
 
-  const scope = scopeWordsOf(record['scope'])
+  const scope = readStateScopeWords(record['scope'])
   if (scope.problem !== undefined) {
     problems.push({ code: ERROR_CODES.STATE_SCOPE, message: scope.problem, field })
   }

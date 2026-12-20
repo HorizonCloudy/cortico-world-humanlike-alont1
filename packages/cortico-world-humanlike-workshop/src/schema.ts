@@ -99,6 +99,12 @@ const ERROR_CODE_NOTES: Record<keyof typeof ERROR_CODES, string> = {
   EVENT_HANDLER: '事件处理器不合法（rules/actions 二选一、引用未声明规则、重复或超过上限）',
   EVENT_LIMIT: 'eventLimits 不是正整数，或高于壳的硬上限',
   EVENT_SCOPE: '事件作用域判定拒绝（跨包/跨会话/跨人，或负载来源范围不可见）',
+  MACHINE_SHAPE: '状态机声明形状不对（未知字段、label/description 不合法，或没有工具）',
+  MACHINE_ID: '状态机 id 不合规则或保留状态名冲突（machine.<id> 最长 24）',
+  MACHINE_STATE: '状态集合为空/重复/超限，或 initial 不在 states 里',
+  MACHINE_TRANSITION: '迁移形状不对（未知字段、id 重复、from/to 不在 states、动作不合法或超限）',
+  MACHINE_LIMIT: 'machineLimits 不是正整数，或高于壳的硬上限',
+  MACHINE_RESERVED: '作者声明或作者动作占用了状态机的保留状态名 machine.<id>',
 };
 
 export function schemaText(): string {
@@ -120,6 +126,12 @@ export function schemaText(): string {
     '',
     '模块扩展：reads 声明读取的面板键（值进 {{panel.key}} 与工具只读参数 ctx.panel）；',
     'requires 声明必须先挂载的模块（缺失或成环是校验错误）。',
+    '',
+    '状态机（machine）：声明 id、initial、states 与 transitions（from/to 必须是 states 里的状态；',
+    'when 复用规则条件树，actions 复用规则动作序列）；scope 与状态声明同一个五词模型。',
+    '机器当前状态自动并入 state，名字是保留前缀 machine.<id>（id 最长 16，状态名总长不超过 24），',
+    '计入每模块 64 个状态的上限，面板只读：作者规则、工具动作与事件动作都不能读写它。',
+    '迁移只在模块工具被调用或模块事件处理器执行时推进；machineLimits 只能降低壳的硬上限。',
     '',
     '注入通道（模块至少声明一条；纯提示词模块不能只靠工具回执）',
     ...INJECTION_CHANNELS.map((channel) => `- ${channel}：${CHANNEL_NOTES[channel]}`),

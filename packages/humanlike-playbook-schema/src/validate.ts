@@ -20,8 +20,22 @@ import {
   type PackMeta,
 } from './meta.ts'
 import { panelEntries } from './panel.ts'
-import { RULE_MAX_PER_MODULE, readRuleDeclaration, readRuleLimits } from './rules.ts'
-import type { RuleDeclaration, RuleEmitContext, RuleLimits } from './rules.ts'
+import {
+  MACHINE_STATE_PREFIX,
+  machineStateDeclaration,
+  machineStateName,
+  readMachineDeclaration,
+  readMachineLimits,
+} from './machine.ts'
+import type { MachineDeclaration } from './machine.ts'
+import {
+  RULE_MAX_PER_MODULE,
+  expressionStateRefs,
+  readRuleDeclaration,
+  readRuleLimits,
+  ruleStateRefs,
+} from './rules.ts'
+import type { RuleAction, RuleDeclaration, RuleEmitContext, RuleLimits, RuleOperand } from './rules.ts'
 import {
   EVENT_MAX_HANDLERS_PER_MODULE,
   EVENT_MAX_PER_MODULE,
@@ -39,6 +53,7 @@ import { UI_HARD_LIMITS, readUiLimits, readUiView } from './ui.ts'
 import type { UiLimits } from './ui.ts'
 import {
   TOOL_HARD_LIMITS,
+  isDeclarativeTool,
   readDeclarativeTool,
   readToolLimits,
   type ToolLimits,
@@ -668,14 +683,33 @@ function validateModules(
     const reads = validateReads(doc.reads, path, panelKeys, ctx)
     validatePanelPlaceholders(files, prompt, reads, path, ctx)
 
-    const state = validateState(doc.state, path, ctx)
-    const declarations = new Map(state.map((item) => [item.name, item] as const))
+    const authorState = validateState(doc.state, path, ctx)
+    const authorDeclarations = new Map(authorState.map((item) => [item.name, item] as const))
 
     // 模块事件（#57）：emit 先读（事件名跨模块唯一），规则与工具的动作才能引用它；
     // on 要等规则读完（它引用规则 id），未知事件名在全部模块读完后统一核对。
     const eventLimits = validateEventLimits(doc.eventLimits, path, ctx)
     const emits = validateEventEmits(doc.events, moduleId, eventNames, path, ctx)
-    const eventContext = emitContextOf(emits, declarations, eventLimits)
+    // 事件负载只认作者状态：机器状态是保留名，作者动作与负载都不引用它（#58）。
+    const eventContext = emitContextOf(emits, authorDeclarations, eventLimits)
+
+    // 状态机（#58）：读机器声明并把它当前状态并进本模块的 #52 状态表。
+    // 机器状态计入 STATE_MAX_PER_MODULE，不另立存储或上限。
+    const machine = validateMachine(doc.machine, path, authorDeclarations, eventContext, ctx)
+    const machineLimits = validateMachineLimits(doc.machineLimits, path, ctx)
+    const state = [
+      ...authorState,
+      ...(machine === undefined ? [] : [machineStateDeclaration(machine)]),
+    ]
+    if (state.length > STATE_MAX_PER_MODULE) {
+      ctx.add(
+        ERROR_CODES.STATE_SHAPE,
+        `一个模块最多声明 ${STATE_MAX_PER_MODULE} 个状态变量（含状态机的当前状态），现在有 ${state.length} 个`,
+        path,
+        'state',
+      )
+    }
+    const declarations = new Map(state.map((item) => [item.name, item] as const))
 
     const requires = validateIdList(doc.requires, 'requires', path, ERROR_CODES.REQUIRES_SHAPE, ctx)
 
@@ -779,6 +813,20 @@ function validateModules(
       path,
       ctx,
     )
+    // 状态机的迁移也在工具调用 / 事件处理器里执行：没有工具就没有授权载体。
+    if (machine !== undefined && tools.length === 0) {
+      ctx.add(
+        ERROR_CODES.MACHINE_SHAPE,
+        '声明了状态机就必须至少有一个工具：迁移在工具调用或事件处理器里执行，授权也按工具判定',
+        path,
+        'machine',
+      )
+    }
+    // 保留名：作者规则、工具动作、事件内联动作与迁移动作都不能读写机器状态。
+    // 机器状态只由解释器写；读它只允许出现在只读展示（UI 绑定、工具结果模板）。
+    if (machine !== undefined) {
+      checkMachineReserved(path, machine, rules, tools, handlers, ctx)
+    }
     const uiLimits = validateUiLimits(doc.uiLimits, path, ctx)
     if (doc.uiView !== undefined) {
       pendingUi.push({ index: modules.length, rawView: doc.uiView, limits: uiLimits, path })
@@ -801,6 +849,8 @@ function validateModules(
       ...(state.length === 0 ? {} : { state }),
       ...(rules.length === 0 ? {} : { rules }),
       ...(ruleLimits === undefined ? {} : { ruleLimits }),
+      ...(machine === undefined ? {} : { machine }),
+      ...(machineLimits === undefined ? {} : { machineLimits }),
       ...(emits.length === 0 && handlers.length === 0
         ? {}
         : { events: { emit: emits, on: handlers } }),
@@ -944,6 +994,16 @@ function validateState(value: unknown, file: string, ctx: Ctx): StateDeclaration
   const declarations: StateDeclaration[] = []
   value.forEach((raw, index) => {
     const field = `state[${index}]`
+    // 保留前缀：机器状态由机器解释器维护，作者不能声明同名状态（#58）。
+    if (isRecord(raw) && typeof raw['name'] === 'string' && raw['name'].startsWith(MACHINE_STATE_PREFIX)) {
+      ctx.add(
+        ERROR_CODES.MACHINE_RESERVED,
+        `${MACHINE_STATE_PREFIX} 是状态机的保留前缀，作者不能声明状态 ${raw['name']}`,
+        file,
+        field,
+      )
+      return
+    }
     const result = readStateDeclaration(raw, names, field)
     for (const problem of result.problems) {
       ctx.add(problem.code, problem.message, file, problem.field ?? field)
@@ -1016,6 +1076,89 @@ function validateRuleLimits(value: unknown, file: string, ctx: Ctx): RuleLimits 
     ctx.add(problem.code, problem.message, file, problem.field ?? 'ruleLimits')
   }
   return result.limits
+}
+
+/** machine（#58）：图校验结果进模块；有问题的机器整台丢弃并逐个报错（fail-closed）。 */
+function validateMachine(
+  value: unknown,
+  file: string,
+  declarations: ReadonlyMap<string, StateDeclaration>,
+  emit: RuleEmitContext,
+  ctx: Ctx,
+): MachineDeclaration | undefined {
+  if (value === undefined) return undefined
+  const result = readMachineDeclaration(value, declarations, 'machine', emit)
+  for (const problem of result.problems) {
+    ctx.add(problem.code, problem.message, file, problem.field ?? 'machine')
+  }
+  return result.machine
+}
+
+/** machineLimits：与 ruleLimits 同一份判定，只能降低。 */
+function validateMachineLimits(value: unknown, file: string, ctx: Ctx): RuleLimits | undefined {
+  const result = readMachineLimits(value, 'machineLimits')
+  for (const problem of result.problems) {
+    ctx.add(problem.code, problem.message, file, problem.field ?? 'machineLimits')
+  }
+  return result.limits
+}
+
+/**
+ * 保留名判定（#58）：机器状态只由机器解释器写。
+ * 作者规则（条件与动作）、声明式工具动作、事件处理器内联动作与迁移动作都不能读写它；
+ * UI 状态绑定与工具结果模板是只读展示，允许引用。
+ */
+function checkMachineReserved(
+  file: string,
+  machine: MachineDeclaration,
+  rules: readonly RuleDeclaration[],
+  tools: readonly ModuleTool[],
+  handlers: readonly EventHandlerDeclaration[],
+  ctx: Ctx,
+): void {
+  const stateName = machineStateName(machine.id)
+  const reject = (field: string, why: string): void => {
+    ctx.add(
+      ERROR_CODES.MACHINE_RESERVED,
+      `${stateName} 属于状态机 ${machine.id}，只由机器解释器维护：${why}`,
+      file,
+      field,
+    )
+  }
+  const checkActions = (actions: readonly RuleAction[], field: string): void => {
+    actions.forEach((action, index) => {
+      if (action.type === 'expression') {
+        for (const name of expressionStateRefs(action.text)) {
+          if (name === stateName) reject(`${field}[${index}]`, '表达不能引用它')
+        }
+        return
+      }
+      if (action.type === 'emit') return
+      if (action.state === stateName) reject(`${field}[${index}]`, '作者动作不能读写它')
+    })
+  }
+  const checkCondition = (operand: RuleOperand | undefined, field: string): void => {
+    if (operand === undefined) return
+    for (const name of ruleStateRefs(operand)) {
+      if (name === stateName) reject(field, '规则条件不能引用它')
+    }
+  }
+  rules.forEach((rule, index) => {
+    checkCondition(rule.when, `rules[${index}].when`)
+    rule.unless.forEach((operand, unlessIndex) =>
+      checkCondition(operand, `rules[${index}].unless[${unlessIndex}]`),
+    )
+    checkActions(rule.actions, `rules[${index}].actions`)
+  })
+  tools.forEach((tool, index) => {
+    if (isDeclarativeTool(tool)) checkActions(tool.actions, `tools[${index}].actions`)
+  })
+  handlers.forEach((handler, index) => {
+    checkActions(handler.actions, `events.on[${index}].actions`)
+  })
+  machine.transitions.forEach((transition, index) => {
+    checkActions(transition.actions, `machine.transitions[${index}].actions`)
+  })
 }
 
 /** 事件上限（#57）：包只能降低硬上限；非法值报错并保留硬上限（fail-closed）。 */

@@ -54,6 +54,7 @@ import {
   manifestEntriesOf,
   isToolBinding,
   effectiveEventLimits,
+  machineStateName,
   toolLimitsOf,
   truncateText,
   TOOL_HARD_LIMITS,
@@ -202,6 +203,7 @@ import { invokeFfaPairing } from './ffa-pairing/panel.ts';
 import { PACK_UI_PANEL, invokePackUi, packUiRulePlan, type PackUiRuleOutcome, type PackUiStateValue } from './pack-ui.ts';
 import { STATE_PANEL, DeclarativeStateStore, invokeStatePanel } from './declarative-state.ts';
 import { executeRules } from './declarative-actions.ts';
+import { executeMachine, type MachineExecutionResult } from './declarative-machine.ts';
 import { declarativeToolImplementation, declarativeToolLevel } from './declarative-tools.ts';
 import { ModuleEventBus, type ModuleEventDispatch } from './module-events.ts';
 import type {
@@ -1947,7 +1949,8 @@ export class HumanlikeRemakeWorld implements World {
     },
   ): RegisteredImplementation {
     const rules = availability.module.rules ?? [];
-    if (rules.length === 0) return availability.implementation;
+    const machine = availability.module.machine;
+    if (rules.length === 0 && machine === undefined) return availability.implementation;
     const base = availability.implementation;
     const retention = this.panelDocumentOf(availability.pack).defaults.get('retentionDays');
     return {
@@ -1955,6 +1958,12 @@ export class HumanlikeRemakeWorld implements World {
       run: async (args, ctx) => {
         const outcome = await base.run(args, ctx);
         if (outcome.failed === true) return outcome;
+        const blocked = (): string | undefined => {
+          if (context.signal?.aborted === true) return '调用已中止，不再写模块状态';
+          const disabled = this.moduleDisabledReason(availability.pack, availability.module);
+          if (disabled !== undefined) return disabled;
+          return this.writerBlocked('implementation-write');
+        };
         const result = executeRules({
           packId: availability.pack.playbook.id,
           moduleId: availability.module.id,
@@ -1978,17 +1987,33 @@ export class HumanlikeRemakeWorld implements World {
           facts: context.turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
           evaluable: context.turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
           ...(context.signal === undefined ? {} : { signal: context.signal }),
-          blocked: () => {
-            if (context.signal?.aborted === true) return '调用已中止，不再写模块状态';
-            const disabled = this.moduleDisabledReason(availability.pack, availability.module);
-            if (disabled !== undefined) return disabled;
-            return this.writerBlocked('implementation-write');
-          },
+          blocked,
         });
-        if (result.text === '' && result.emissions.length === 0) return outcome;
-        if (result.kind === 'stopped' || result.kind === 'failed') {
+        // 规则跑完（或本来没有规则）才推进状态机：规则失败/中止时不叠加新的副作用。
+        const machineResult =
+          machine === undefined || (result.kind !== 'clean' && result.kind !== 'skipped')
+            ? undefined
+            : this.advanceMachine(availability.pack, availability.module, {
+                level: context.level,
+                turn: context.turn,
+                scope: context.scope,
+                state: context.state,
+                dataPlane: context.dataPlane,
+                signal: context.signal,
+                permissions: availability.binding.permissions,
+                blocked,
+              });
+        const emissions = [...result.emissions, ...(machineResult?.emissions ?? [])];
+        const text = [result.text, machineResult?.text ?? ''].filter((part) => part !== '').join('\n\n');
+        if (text === '' && emissions.length === 0) return outcome;
+        const incomplete =
+          machineResult !== undefined &&
+          (machineResult.kind === 'stopped' || machineResult.kind === 'failed')
+            ? machineResult.kind
+            : result.kind;
+        if (incomplete === 'stopped' || incomplete === 'failed') {
           throw new PartialExecutionError(
-            `${outcome.text}\n\n${result.text}\n（工具本身已执行；规则未完成，按结果未知收尾，不重试。）`,
+            `${outcome.text}\n\n${text}\n（工具本身已执行；规则或状态机未完成，按结果未知收尾，不重试。）`,
           );
         }
         const dispatched = this.dispatchModuleEvents(
@@ -1996,17 +2021,60 @@ export class HumanlikeRemakeWorld implements World {
           availability.module.id,
           availability.binding.permissions,
           context,
-          result.emissions,
+          emissions,
         );
-        const text = [result.text, dispatched?.text ?? ''].filter((part) => part !== '').join('\n\n');
+        const dispatchedText = [text, dispatched?.text ?? ''].filter((part) => part !== '').join('\n\n');
         if (dispatched?.incomplete === true && dispatched.acted) {
           throw new PartialExecutionError(
-            `${outcome.text}\n\n${text}\n（事件处理器已有动作执行但链未完成，按结果未知收尾，不重试。）`,
+            `${outcome.text}\n\n${dispatchedText}\n（事件处理器已有动作执行但链未完成，按结果未知收尾，不重试。）`,
           );
         }
-        return text === '' ? outcome : { text: `${outcome.text}\n\n${text}` };
+        return dispatchedText === '' ? outcome : { text: `${outcome.text}\n\n${dispatchedText}` };
       },
     };
+  }
+
+  /**
+   * 推进模块状态机（#58）：授权、持久化与墓碑判据都在 executeMachine / #52 存档里。
+   * 迁移动作与规则同一条执行路径（executeRules），本方法只组装环境。
+   */
+  private advanceMachine(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    context: {
+      readonly level: AuthLevel;
+      readonly turn: TurnContext | undefined;
+      readonly scope: ScopeDescriptor;
+      readonly state: ModuleStateStore;
+      readonly dataPlane: DataPlanePort;
+      readonly signal: AbortSignal | undefined;
+      readonly permissions: readonly string[];
+      readonly blocked: () => string | undefined;
+    },
+  ): MachineExecutionResult | undefined {
+    if (module.machine === undefined) return undefined;
+    const retention = this.panelDocumentOf(pack).defaults.get('retentionDays');
+    return executeMachine({
+      packId: pack.playbook.id,
+      moduleId: module.id,
+      machine: module.machine,
+      declarations: module.state ?? [],
+      ...(module.machineLimits === undefined ? {} : { limits: module.machineLimits }),
+      ...(module.events === undefined ? {} : { events: module.events }),
+      eventLimits: effectiveEventLimits([module]),
+      state: context.state,
+      request: context.scope,
+      dataPlane: context.dataPlane,
+      integrity: this.integrity,
+      now: this.clock.wallNow().getTime(),
+      ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+      permissions: context.permissions,
+      authorizedLevel: context.level,
+      facts: context.turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
+      evaluable: context.turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
+      ...(context.signal === undefined ? {} : { signal: context.signal }),
+      blocked: context.blocked,
+    });
   }
 
   /**
@@ -2058,6 +2126,12 @@ export class HumanlikeRemakeWorld implements World {
       integrity: this.integrity,
       now: this.clock.wallNow().getTime(),
       ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+      ...(availability.module.machine === undefined
+        ? {}
+        : { machine: availability.module.machine }),
+      ...(availability.module.machineLimits === undefined
+        ? {}
+        : { machineLimits: availability.module.machineLimits }),
       authorizedLevel: context.level,
       facts: context.turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
       evaluable: context.turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
@@ -2455,7 +2529,21 @@ export class HumanlikeRemakeWorld implements World {
     if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
     const pack = this.packState.pack;
     const bindings = pack.modules.flatMap((module) =>
-      (module.state ?? []).map((declaration) => ({ moduleId: module.id, declaration })),
+      (module.state ?? []).map((declaration) => ({
+        moduleId: module.id,
+        declaration,
+        // 机器状态在面板里只读，reset/delete 另有判据：这里把归属如实带过去。
+        ...(module.machine === undefined ||
+        declaration.name !== machineStateName(module.machine.id)
+          ? {}
+          : {
+              machine: {
+                id: module.machine.id,
+                initial: module.machine.initial,
+                states: module.machine.states,
+              },
+            }),
+      })),
     );
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
     const retention = defaults.get('retentionDays');

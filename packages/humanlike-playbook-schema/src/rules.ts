@@ -483,8 +483,11 @@ export function ruleTriggerTokens(operand: RuleOperand): string[] {
   return tokens
 }
 
-/** 读条件树；触发词必须在封闭词表里，状态比较必须指向已声明状态且类型匹配。 */
-function readCondition(
+/**
+ * 读条件树；触发词必须在封闭词表里，状态比较必须指向已声明状态且类型匹配。
+ * 规则（#53）、状态机迁移（#58）与事件负载共用这一份语义。
+ */
+export function readRuleCondition(
   raw: unknown,
   field: string,
   declarations: ReadonlyMap<string, StateDeclaration>,
@@ -508,7 +511,7 @@ function readCondition(
     }
     const list: RuleOperand[] = []
     for (const item of raw) {
-      const child = readCondition(item, field, declarations, problems)
+      const child = readRuleCondition(item, field, declarations, problems)
       if (child !== undefined) list.push(child)
     }
     return list
@@ -621,7 +624,7 @@ function readCondition(
   const node: { all?: RuleOperand; any?: RuleOperand; none?: RuleOperand } = {}
   for (const key of ['all', 'any', 'none'] as const) {
     if (!Object.hasOwn(raw, key)) continue
-    const child = readCondition(raw[key], field, declarations, problems)
+    const child = readRuleCondition(raw[key], field, declarations, problems)
     if (child !== undefined) node[key] = child
   }
   return node
@@ -698,7 +701,7 @@ export function readRuleDeclaration(
   }
 
   const when =
-    raw['when'] === undefined ? undefined : readCondition(raw['when'], `${field}.when`, declarations, problems)
+    raw['when'] === undefined ? undefined : readRuleCondition(raw['when'], `${field}.when`, declarations, problems)
 
   const unless: RuleOperand[] = []
   const rawUnless = raw['unless']
@@ -707,7 +710,7 @@ export function readRuleDeclaration(
       problems.push({ code: ERROR_CODES.RULE_CONDITION, message: 'unless 必须是条件数组', field: `${field}.unless` })
     } else {
       for (const item of rawUnless) {
-        const condition = readCondition(item, `${field}.unless`, declarations, problems)
+        const condition = readRuleCondition(item, `${field}.unless`, declarations, problems)
         if (condition !== undefined) unless.push(condition)
       }
     }
@@ -732,19 +735,21 @@ export function readRuleDeclaration(
 /**
  * ruleLimits：包只能把三项上限降到硬常量以下。
  * 省略的键取硬常量；高于硬常量、非正整数、未知键都报错（fail-closed，不悄悄夹取）。
+ * code 供同一形状的其它上限字段（#58 的 machineLimits）复用，判定不另写一份。
  */
 export function readRuleLimits(
   raw: unknown,
   field: string,
+  code: ErrorCode = ERROR_CODES.RULE_LIMIT,
 ): { limits?: RuleLimits; problems: RuleProblem[] } {
   if (raw === undefined) return { problems: [] }
   const problems: RuleProblem[] = []
   if (!isRecord(raw)) {
-    return { problems: [{ code: ERROR_CODES.RULE_LIMIT, message: 'ruleLimits 必须是对象', field }] }
+    return { problems: [{ code, message: `${field} 必须是对象`, field }] }
   }
   for (const key of Object.keys(raw).sort()) {
     if (!(RULE_LIMIT_KEYS as readonly string[]).includes(key)) {
-      problems.push({ code: ERROR_CODES.RULE_LIMIT, message: `ruleLimits 不支持字段 ${key}`, field })
+      problems.push({ code, message: `${field} 不支持字段 ${key}`, field })
     }
   }
   const limits: Record<RuleLimitKey, number> = { ...RULE_HARD_LIMITS }
@@ -753,7 +758,7 @@ export function readRuleLimits(
     const value = raw[key]
     if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > RULE_HARD_LIMITS[key]) {
       problems.push({
-        code: ERROR_CODES.RULE_LIMIT,
+        code,
         message: `${key} 必须是 1–${RULE_HARD_LIMITS[key]} 的整数（包只能降低壳的硬上限）`,
         field,
       })
@@ -974,15 +979,18 @@ export function ruleMatches(
   )
 }
 
-/** 确定性序列化：循环检测的状态指纹。只含声明里的标量/数组，不遇循环引用。 */
-function canonical(value: unknown): string {
+/**
+ * 确定性序列化：循环检测的状态指纹。只含声明里的标量/数组，不遇循环引用。
+ * 规则（#53）与状态机（#58）用同一份判据。
+ */
+export function canonicalRuleValues(value: unknown): string {
   if (value === null || value === undefined) return String(value)
   if (typeof value !== 'object') return JSON.stringify(value) ?? 'null'
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`
+  if (Array.isArray(value)) return `[${value.map(canonicalRuleValues).join(',')}]`
   const record = value as Record<string, unknown>
   return `{${Object.keys(record)
     .sort()
-    .map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`)
+    .map((key) => `${JSON.stringify(key)}:${canonicalRuleValues(record[key])}`)
     .join(',')}}`
 }
 
@@ -1109,7 +1117,7 @@ export function evaluateRules(input: RuleEvaluationInput): RuleEvaluation {
         }
         break
       }
-      const signature = `${rule.id}|${canonical(values)}`
+      const signature = `${rule.id}|${canonicalRuleValues(values)}`
       if (seen.has(signature)) {
         stopped = {
           reason: 'cycle',

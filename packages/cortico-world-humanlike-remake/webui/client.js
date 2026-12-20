@@ -2537,6 +2537,7 @@ function mountState(ctx) {
 
   function stateRow(row) {
     const box = ui.h('div');
+    const machine = row.machine;
     box.append(
       ui.h('strong', null, `${row.module}/${row.name}${row.label === undefined ? '' : `（${row.label}）`}`),
     );
@@ -2548,8 +2549,16 @@ function mountState(ctx) {
       ),
     );
     if (row.description !== undefined) box.append(ui.h('div', null, row.description));
-    if (!row.writable) {
-      box.append(ui.h('div', null, `只读：${row.blocked ?? '写权不在本世界'}`));
+    if (machine !== undefined) {
+      box.append(
+        ui.h(
+          'div',
+          null,
+          `机器状态（${machine.id}，初始 ${machine.initial}）：${machine.writeHint ?? '由机器解释器维护，面板只读。'}`,
+        ),
+      );
+    } else if (!row.writable) {
+      box.append(ui.h('div', null, `只读：${row.writableReason ?? row.blocked ?? '写权不在本世界'}`));
     }
     let nextValue = String(row.value);
     const input = ui.input({
@@ -2584,7 +2593,29 @@ function mountState(ctx) {
           await load();
         }),
     });
-    bar.append(input, saveButton, resetButton);
+    if (machine === undefined) {
+      bar.append(input, saveButton, resetButton);
+    } else {
+      // 机器状态只读：不提供输入与重置；删除是永久的（墓碑），先确认再带 confirmMachine。
+      const deleteButton = ui.button('删除（写墓碑）', {
+        size: 'sm',
+        variant: 'danger',
+        onClick: () =>
+          act(deleteButton, async () => {
+            const hint = machine.deleteHint ?? '删除会写墓碑，机器之后停在初始状态只读。';
+            if (typeof confirm === 'function' && !confirm(`${row.module}/${row.name}：${hint}\n继续？`)) return;
+            const result = await call('delete', [
+              { module: row.module, name: row.name, ...writeOptions(), confirmMachine: true },
+            ]);
+            const warnings = result.machineWarnings ?? [];
+            showOk(
+              `已删除 ${result.deleted} 条${warnings.length === 0 ? '。' : `：${warnings.join('；')}`}`,
+            );
+            await load();
+          }),
+      });
+      bar.append(deleteButton);
+    }
     box.append(bar);
     if (row.entries.length > 0) {
       box.append(

@@ -21,14 +21,18 @@ import {
   BYTES_PER_TOKEN,
   INJECTION_CHANNELS,
   INJECTION_DELIVERY,
+  RULE_HARD_LIMITS,
   TRIGGER_VOCABULARY,
   buildUiRenderModel,
+  evaluateMachine,
   isDeclarativeTool,
   isToolBinding,
+  machineStateName,
   normalizePath,
   planTurn,
   requiresUnmetHint,
   resolvePanelValue,
+  resolveStateValue,
   ruleActionPermission,
   panelSpecs,
   stateScopeText,
@@ -49,6 +53,9 @@ import type {
   PlanConflict,
   Playbook,
   RuleAction,
+  RuleLimits,
+  RuleNode,
+  RuleOperand,
   SkippedModule,
   StateDeclaration,
   StateScopeWord,
@@ -147,6 +154,8 @@ export interface StatePreview {
   readonly description?: string;
   readonly panel: boolean;
   readonly retentionDays?: number;
+  /** 这条声明是状态机的当前状态时，机器 id（面板只读）。 */
+  readonly machine?: string;
   readonly simulated: unknown;
   readonly simulatedNote: string;
 }
@@ -215,6 +224,43 @@ export interface EventPreview {
   readonly limits?: EventLimits;
 }
 
+/** 一条迁移的预览：端点、条件文本、动作与各自的权限名。 */
+export interface MachineTransitionPreview {
+  readonly id: string;
+  readonly from: string;
+  readonly to: string;
+  readonly when?: string;
+  readonly actions: readonly {
+    readonly type: RuleAction['type'];
+    readonly state?: string;
+    readonly text?: string;
+    readonly permission: string;
+  }[];
+}
+
+/**
+ * 状态机（#58）的预览：声明 + 用共享纯解释器跑出的示例计划。
+ * simulated 与壳/工坊模拟调用同一个 evaluateMachine，输入相同就结果相同。
+ */
+export interface MachinePreview {
+  readonly moduleId: string;
+  readonly id: string;
+  /** 机器当前状态在 #52 状态表里的名字（machine.<id>）。 */
+  readonly stateName: string;
+  readonly initial: string;
+  readonly states: readonly string[];
+  readonly scope: readonly StateScopeWord[];
+  readonly scopeText: string;
+  readonly limits: RuleLimits;
+  readonly transitions: readonly MachineTransitionPreview[];
+  readonly simulated: {
+    readonly facts: readonly string[];
+    readonly steps: readonly string[];
+    readonly state: string;
+    readonly stopped?: string;
+  };
+}
+
 /** 一个字段的范围说明：类型 + 该类型自己的约束，不编造没有的约束。 */
 function eventFieldDetail(field: EventFieldDeclaration): string {
   switch (field.type) {
@@ -246,6 +292,8 @@ export interface PreviewSuccess {
   readonly ui: readonly UiPreview[];
   /** 模块事件（#57）：每模块的 emit / on 声明与降低后的上限。 */
   readonly events: readonly EventPreview[];
+  /** 状态机（#58）：声明、迁移图与共享解释器的示例计划。 */
+  readonly machine: readonly MachinePreview[];
   /** 包级 always 文件：不属于任何模块，但进静态前缀。 */
   readonly alwaysPrompt?: InjectionEntry;
   /** 开包时的静态前缀规划（always + speaker_unknown + 停用/未授权）。 */
@@ -441,6 +489,7 @@ function catalogText(playbook: Playbook, modules: readonly ModuleManifest[]): st
         `reads: ${module.reads?.join('、') ?? '无'}`,
         `requires: ${module.requires?.join('、') ?? '无'}`,
         `state: ${module.state?.map((item) => `${item.name}(${item.type})`).join('、') ?? '无'}`,
+        `machine: ${module.machine === undefined ? '无' : `${module.machine.id}（初始 ${module.machine.initial}；${module.machine.states.length} 状态 / ${module.machine.transitions.length} 迁移）`}`,
         `ui: ${module.uiView === undefined ? '无' : `${module.uiView.root.type}（动作 ${uiViewActions(module.uiView).join('、') || '无'}）`}`,
         `prompt: ${module.prompt}`,
         `tools: ${tools}`,
@@ -521,7 +570,11 @@ function toolPreviewOf(moduleId: string, tool: DeclarativeTool): ToolPreview {
 }
 
 /** 一条状态声明的预览：声明原样 + 作用域文字 + 模拟值。 */
-function statePreviewOf(moduleId: string, declaration: StateDeclaration): StatePreview {
+function statePreviewOf(
+  moduleId: string,
+  declaration: StateDeclaration,
+  machine?: ModuleManifest['machine'],
+): StatePreview {
   const simulated = simulateStateValue(declaration);
   return {
     moduleId,
@@ -539,8 +592,90 @@ function statePreviewOf(moduleId: string, declaration: StateDeclaration): StateP
     ...(declaration.retentionDays === undefined
       ? {}
       : { retentionDays: declaration.retentionDays }),
+    ...(machine === undefined || declaration.name !== machineStateName(machine.id)
+      ? {}
+      : { machine: machine.id }),
     simulated: simulated.value,
     simulatedNote: simulated.note,
+  };
+}
+
+/**
+ * 条件树的结构化文本：触发词、数组 AND 与布尔树原样显示，状态比较叶子写成
+ * `state op value`。只用于预览，不参与判定（判定是共享包的 evaluateRuleCondition）。
+ */
+export function ruleOperandText(operand: RuleOperand): string {
+  if (typeof operand === 'string') return operand;
+  if (Array.isArray(operand)) {
+    const items = operand as readonly RuleOperand[];
+    return items.length === 0 ? '（空数组）' : items.map(ruleOperandText).join(' + ');
+  }
+  const node = operand as RuleNode;
+  if (typeof node.state === 'string') {
+    return `${node.state} ${node.op ?? 'eq'} ${JSON.stringify(node.value)}`;
+  }
+  const parts: string[] = [];
+  for (const key of ['all', 'any', 'none'] as const) {
+    const clause = node[key];
+    if (clause !== undefined) parts.push(`${key}(${ruleOperandText(clause)})`);
+  }
+  return parts.length === 0 ? '（空节点）' : parts.join(' 且 ');
+}
+
+/**
+ * 一个模块的状态机预览：声明 + 共享解释器在默认值上的示例计划。
+ * 与壳、工坊模拟调用同一个 evaluateMachine。
+ */
+function machinePreviewOf(module: ModuleManifest): MachinePreview | undefined {
+  const machine = module.machine;
+  if (machine === undefined) return undefined;
+  const declarations = module.state ?? [];
+  const values: Record<string, unknown> = {};
+  for (const declaration of declarations) {
+    values[declaration.name] = resolveStateValue(declaration, undefined).value;
+  }
+  const limits = module.machineLimits ?? RULE_HARD_LIMITS;
+  const evaluation = evaluateMachine({
+    machine,
+    declarations,
+    facts: new Set(['always']),
+    values,
+    limits,
+  });
+  return {
+    moduleId: module.id,
+    id: machine.id,
+    stateName: machineStateName(machine.id),
+    initial: machine.initial,
+    states: machine.states,
+    scope: machine.scope,
+    scopeText: machine.scope.join('+'),
+    limits,
+    transitions: machine.transitions.map((transition) => ({
+      id: transition.id,
+      from: transition.from,
+      to: transition.to,
+      ...(transition.when === undefined ? {} : { when: ruleOperandText(transition.when) }),
+      actions: transition.actions.map((action) => ({
+        type: action.type,
+        ...(action.type === 'expression'
+          ? { text: action.text }
+          : action.type === 'emit'
+            ? { text: `emit ${action.event}` }
+            : { state: action.state }),
+        permission: ruleActionPermission(action, module.id),
+      })),
+    })),
+    simulated: {
+      facts: ['always'],
+      steps: evaluation.steps.map(
+        (step) => `${step.transitionId}: ${step.from} → ${step.to}`,
+      ),
+      state: evaluation.state,
+      ...(evaluation.stopped === undefined
+        ? {}
+        : { stopped: `${evaluation.stopped.reason}: ${evaluation.stopped.message}` }),
+    },
   };
 }
 
@@ -578,8 +713,12 @@ export function previewPack(files: readonly PackFile[], facts: TurnFacts): Previ
   const notes: string[] = [];
   // 状态与工具声明按模块顺序展开：同一份清单在壳与工坊得到同一个顺序。
   const state = modules.flatMap((module) =>
-    (module.state ?? []).map((declaration) => statePreviewOf(module.id, declaration)),
+    (module.state ?? []).map((declaration) => statePreviewOf(module.id, declaration, module.machine)),
   );
+  const machine = modules.flatMap((module) => {
+    const item = machinePreviewOf(module);
+    return item === undefined ? [] : [item];
+  });
   const tools = modules.flatMap((module) =>
     module.tools
       .filter(isDeclarativeTool)
@@ -759,6 +898,7 @@ export function previewPack(files: readonly PackFile[], facts: TurnFacts): Previ
     tools,
     ui,
     events,
+    machine,
     ...(alwaysPrompt === undefined ? {} : { alwaysPrompt }),
     staticPrefix: staticPreview.section,
     turn: turnPreview.section,

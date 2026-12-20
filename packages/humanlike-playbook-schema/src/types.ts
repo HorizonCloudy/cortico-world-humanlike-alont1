@@ -1,6 +1,7 @@
 /** 共享类型：清单、模块、面板、测试用例与校验结果。 */
 import type { ErrorCode, InjectionChannel, PanelFieldType } from './constants.ts'
 import type { EventLimits, ModuleEvents } from './events.ts'
+import type { MachineDeclaration } from './machine.ts'
 import type { PackMeta } from './meta.ts'
 import type { RuleAction, RuleDeclaration, RuleLimits } from './rules.ts'
 import type { StateDeclaration } from './state.ts'
@@ -156,6 +157,13 @@ export interface ModuleManifest {
   rules?: readonly RuleDeclaration[]
   /** 规则资源上限：只能低于壳的硬常量（校验器拒绝更大的值）。 */
   ruleLimits?: RuleLimits
+  /**
+   * 状态机（#58）：初始状态、状态集合与迁移图。
+   * 机器当前状态并入 state（保留前缀 machine.），由壳的机器解释器维护。
+   */
+  machine?: MachineDeclaration
+  /** 状态机资源上限：与 ruleLimits 同一组键，只能低于壳的硬常量。 */
+  machineLimits?: RuleLimits
   /**
    * 模块事件（#57）：本模块能发的事件（emit，带封闭负载字段集）与能收的事件
    * （on，命中后执行本模块的规则或动作）。可选字段，旧包没有它就是没有事件。

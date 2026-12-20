@@ -63,7 +63,37 @@ const DAY_MS = 86_400_000
 export interface StateBinding {
   readonly moduleId: string
   readonly declaration: StateDeclaration
+  /** 这条声明是状态机的当前状态时，机器归属（面板据此判只读与删除确认）。 */
+  readonly machine?: MachineStateOwner
 }
+
+/** 机器状态的归属信息：面板只做判据，不做机器判定。 */
+export interface MachineStateOwner {
+  readonly id: string
+  readonly initial: string
+  readonly states: readonly string[]
+}
+
+/**
+ * 严格读存档的结果：区分「从没存过」与「存过但读不出来」。
+ * 机器状态用它：没存过才回到初始状态；存坏了必须拒绝，不靠默认值蒙混。
+ */
+export type StateArchiveRead =
+  | {
+      readonly kind: 'missing'
+      readonly scope: ScopeDescriptor
+      /** 没有值文件、但墓碑压着它：不是「从没存过」。 */
+      readonly reason?: string
+    }
+  | {
+      readonly kind: 'stored'
+      readonly scope: ScopeDescriptor
+      /** 存档里的原始值（未按声明解析）。 */
+      readonly value: unknown
+      readonly at: number
+      readonly visible: boolean
+      readonly reason?: string
+    }
 
 /** 索引的一条：作用域键（哈希）与它的原始作用域、写入时刻。 */
 export interface StateIndexEntry {
@@ -332,6 +362,58 @@ export class DeclarativeStateStore {
       visible: true,
       scope: derived.scope,
       at: envelope.payload.at,
+    }
+  }
+
+  /**
+   * 严格读一条存档：区分「从没存过」与「存过但不可用」。
+   * - 文件不存在：missing（调用方可以按声明的默认值开始）；
+   * - 文件存在但封装/签名/作用域坏了：抛错（不静默当空）；
+   * - 文件存在但按范围/墓碑/保留期不可见：stored + visible:false + 原因。
+   * 返回的是原始值，不按声明解析：机器要自己判断它是不是合法状态。
+   */
+  readArchive(declaration: StateDeclaration, scope?: ScopeDescriptor): StateArchiveRead {
+    const derived = this.derive(declaration, scope)
+    const key = stateScopeKey(derived.scope)
+    const envelope = this.envelopeOf(declaration, key, derived.scope)
+    if (envelope === undefined) {
+      // 值文件不在了，但墓碑可能还在：删除过的数据不能被当成「从没存过」而重新开始。
+      const decision = this.decide(declaration, derived.scope, 'read', { tombstone: true })
+      return decision.allowed
+        ? { kind: 'missing', scope: derived.scope }
+        : { kind: 'missing', scope: derived.scope, reason: decision.reason }
+    }
+    const name = stateValueName(declaration.name, key)
+    const payload = this.scopedFor(
+      declaration,
+      derived.scope,
+      derived.packLevel,
+      envelope.payload.at,
+      envelope.payload.value,
+      true,
+    ).read(name)
+    if (payload === undefined) {
+      const decision = this.decide(declaration, derived.scope, 'read', {
+        at: envelope.payload.at,
+        value: envelope.payload.value,
+        packLevel: derived.packLevel,
+        tombstone: true,
+      })
+      return {
+        kind: 'stored',
+        scope: derived.scope,
+        value: envelope.payload.value,
+        at: envelope.payload.at,
+        visible: false,
+        reason: decision.allowed ? '这条状态按作用域不可见' : decision.reason,
+      }
+    }
+    return {
+      kind: 'stored',
+      scope: derived.scope,
+      value: envelope.payload.value,
+      at: envelope.payload.at,
+      visible: true,
     }
   }
 
@@ -721,11 +803,51 @@ function storeOf(
   })
 }
 
-function groupByModule(bindings: readonly StateBinding[]): Map<string, StateDeclaration[]> {
-  const out = new Map<string, StateDeclaration[]>()
+/**
+ * 面板里机器状态的读法：比通用 read 多区分「没存过 / 删除过 / 坏档」。
+ * 删除后值文件不在了，通用 read 会把它当默认值显示；这里如实标不可见与原因。
+ */
+function machineRowRead(
+  store: DeclarativeStateStore,
+  declaration: StateDeclaration,
+): StateReadResult {
+  const archive = store.readArchive(declaration)
+  if (archive.kind === 'missing') {
+    return archive.reason === undefined
+      ? { value: declaration.default, usedDefault: true, visible: true, scope: archive.scope }
+      : {
+          value: declaration.default,
+          usedDefault: true,
+          visible: false,
+          scope: archive.scope,
+          reason: archive.reason,
+        }
+  }
+  if (!archive.visible) {
+    return {
+      value: declaration.default,
+      usedDefault: true,
+      visible: false,
+      scope: archive.scope,
+      at: archive.at,
+      reason: archive.reason ?? '按作用域不可见',
+    }
+  }
+  const resolved = resolveStateValue(declaration, archive.value)
+  return {
+    value: resolved.value,
+    usedDefault: resolved.usedDefault,
+    visible: true,
+    scope: archive.scope,
+    at: archive.at,
+  }
+}
+
+function groupByModule(bindings: readonly StateBinding[]): Map<string, StateBinding[]> {
+  const out = new Map<string, StateBinding[]>()
   for (const binding of bindings) {
     const list = out.get(binding.moduleId) ?? []
-    list.push(binding.declaration)
+    list.push(binding)
     out.set(binding.moduleId, list)
   }
   return out
@@ -759,12 +881,17 @@ export function invokeStatePanel(
     const rows: unknown[] = []
     // 写权与模块停用判据在一次 RPC 里只读一次：每条状态用同一份结论。
     const writeBlocked = env.writeBlocked()
-    for (const [moduleId, declarations] of groupByModule(env.bindings)) {
+    for (const [moduleId, moduleBindings] of groupByModule(env.bindings)) {
       if (moduleFilter !== undefined && moduleId !== moduleFilter) continue
       const store = storeOf(env, moduleId, request)
       const blocked = env.moduleBlocked(moduleId)
-      for (const declaration of declarations) {
-        const current = store.read(declaration)
+      for (const binding of moduleBindings) {
+        const declaration = binding.declaration
+        const machine = binding.machine
+        const current = machine === undefined ? store.read(declaration) : machineRowRead(store, declaration)
+        // 面板可写 = 声明允许显示 + 不是机器状态 + 写权与模块都放行。
+        const writable =
+          declaration.panel && machine === undefined && writeBlocked === undefined && blocked === undefined
         rows.push({
           module: moduleId,
           name: declaration.name,
@@ -787,7 +914,30 @@ export function invokeStatePanel(
           ...(current.at === undefined ? {} : { at: current.at }),
           currentScope: current.scope,
           entries: store.entries(declaration),
-          writable: writeBlocked === undefined && blocked === undefined,
+          writable,
+          ...(machine === undefined
+            ? {}
+            : {
+                machine: {
+                  id: machine.id,
+                  initial: machine.initial,
+                  states: machine.states,
+                  stateName: declaration.name,
+                  writeHint: '机器状态由机器解释器维护：面板只读，不能设置或重置。',
+                  deleteHint:
+                    '删除会写墓碑，机器之后停在初始状态只读；删除需要 confirmMachine: true。',
+                },
+              }),
+          ...(writable
+            ? {}
+            : {
+                writableReason:
+                  machine !== undefined
+                    ? '机器状态由机器解释器维护，面板只读'
+                    : !declaration.panel
+                      ? '面板不显示这条状态，不能从面板调整'
+                      : '写权或模块启用状态不允许写',
+              }),
           ...(writeBlocked === undefined ? {} : { blocked: blocked ?? writeBlocked }),
           ...(blocked === undefined ? {} : { moduleBlocked: blocked }),
         })
@@ -809,6 +959,10 @@ export function invokeStatePanel(
     const moduleId = requiredText(record, 'module')
     const name = requiredText(record, 'name')
     const binding = bindingOf(env, moduleId, name)
+    // 机器状态只由机器解释器写：面板设置入口先于其它判据拒绝。
+    if (binding.machine !== undefined) {
+      throw new Error(`机器状态 ${moduleId}/${name} 只由机器解释器写：面板不能设置`)
+    }
     requireWritable(env, moduleId)
     if (!binding.declaration.panel) {
       throw new Error(`状态 ${moduleId}/${name} 不在面板显示，不能从面板调整`)
@@ -840,6 +994,12 @@ export function invokeStatePanel(
     const moduleId = requiredText(record, 'module')
     const name = requiredText(record, 'name')
     const binding = bindingOf(env, moduleId, name)
+    // 重置会绕过墓碑把机器倒回旧状态：机器状态只能经 delete（写墓碑）永久删除。
+    if (binding.machine !== undefined) {
+      throw new Error(
+        `机器状态 ${moduleId}/${name} 不能从面板重置：要永久删除请用 delete（会写墓碑，机器之后停在初始状态只读）`,
+      )
+    }
     requireWritable(env, moduleId)
     const request = scopeArg(record['scope'], env.packId)
     const store = storeOf(env, moduleId, request)
@@ -860,7 +1020,7 @@ export function invokeStatePanel(
 
   if (method === 'delete') {
     const record = objectArg(arg, method)
-    rejectUnknownKeys(record, ['module', 'name', 'scope', 'all', 'confirmPack'], method)
+    rejectUnknownKeys(record, ['module', 'name', 'scope', 'all', 'confirmPack', 'confirmMachine'], method)
     const all = record['all'] === true
     const moduleId = record['module']
     const name = record['name']
@@ -873,21 +1033,41 @@ export function invokeStatePanel(
       throw new Error('包级范围只读：请给出更窄的 scope（位置/会话/主体），或显式 confirmPack')
     }
     const exactScope = record['scope'] === undefined ? undefined : request
+    // 机器状态删除是永久的（墓碑）：没有明确确认就不删，先把后果说清楚。
+    const confirmMachine = record['confirmMachine'] === true
     let deleted = 0
     const refused: string[] = []
+    const machineWarnings: string[] = []
     for (const binding of bindings) {
+      if (binding.machine !== undefined && !confirmMachine) {
+        refused.push(
+          `${binding.moduleId}/${binding.declaration.name}: 机器状态删除会写墓碑并让机器停在初始状态；确认请传 confirmMachine: true`,
+        )
+        continue
+      }
       requireWritable(env, binding.moduleId)
       const store = storeOf(env, binding.moduleId, request)
       for (const entry of store.readIndex(binding.declaration)) {
         if (exactScope !== undefined && !sameScope(entry.scope, exactScope)) continue
         const result = store.remove(binding.declaration, entry)
-        if (result.removed) deleted += 1
-        else if (result.reason !== undefined) {
+        if (result.removed) {
+          deleted += 1
+          if (binding.machine !== undefined) {
+            machineWarnings.push(
+              `${binding.moduleId}/${binding.declaration.name}（${entry.key}）：已写墓碑，机器之后停在初始状态只读`,
+            )
+          }
+        } else if (result.reason !== undefined) {
           refused.push(`${binding.moduleId}/${binding.declaration.name}: ${result.reason}`)
         }
       }
     }
-    return { ok: true, deleted, refused }
+    return {
+      ok: true,
+      deleted,
+      refused,
+      ...(machineWarnings.length === 0 ? {} : { machineWarnings }),
+    }
   }
 
   if (method === 'export') {
@@ -931,13 +1111,23 @@ export function invokeStatePanel(
       throw new Error('包级范围只读：请给出更窄的 scope（位置/会话/主体），或显式 confirmPack')
     }
     let removed = 0
-    for (const moduleId of groupByModule(env.bindings).keys()) {
+    let machineRemoved = 0
+    for (const [moduleId, moduleBindings] of groupByModule(env.bindings)) {
       requireWritable(env, moduleId)
-      removed += storeOf(env, moduleId, request).sweep()
+      const store = storeOf(env, moduleId, request)
+      // 机器状态也受保留期约束：记下清理前的条数，回执里如实分开报。
+      const machineBefore = moduleBindings
+        .filter((binding) => binding.machine !== undefined)
+        .map((binding) => [binding.declaration, store.readIndex(binding.declaration).length] as const)
+      removed += store.sweep()
+      for (const [declaration, before] of machineBefore) {
+        machineRemoved += Math.max(0, before - store.readIndex(declaration).length)
+      }
     }
     return {
       ok: true,
       removed,
+      machineRemoved,
       note: '过期条目已从存档移除；在此之前的读/导出早已按保留期隐藏它们',
     }
   }

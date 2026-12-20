@@ -30,13 +30,16 @@ import {
   type DeclarativeTool,
   type EventEmission,
   type EventLimits,
+  type MachineDeclaration,
   type ModuleEvents,
+  type RuleLimits,
   type ScopeDescriptor,
   type StateDeclaration,
   type ToolLimits,
 } from 'humanlike-playbook-schema'
 import { levelOfPermission, maxLevel, type AuthLevel } from './authorization/levels.ts'
 import { executeRules } from './declarative-actions.ts'
+import { executeMachine } from './declarative-machine.ts'
 import type { DataPlanePort } from './data-plane.ts'
 import type { RecordIntegrity } from './integrity.ts'
 import { ImplementationArgError } from './implementations/shared.ts'
@@ -61,6 +64,9 @@ export interface DeclarativeToolEnv {
   /** 本模块的事件声明与有效上限（#57）：动作里的 emit 用它们解析。 */
   readonly events?: ModuleEvents
   readonly eventLimits?: EventLimits
+  /** 本模块的状态机（#58）与降低后的上限：工具动作之后由机器解释器推进。 */
+  readonly machine?: MachineDeclaration
+  readonly machineLimits?: RuleLimits
   /** 事件派发入口：由 World 注入，信封、作用域与处理器执行都在壳的总线上。 */
   readonly dispatchEvents?: (emissions: readonly EventEmission[]) => ModuleEventDispatch | undefined
   /** 本次调用已获得的授权级别（入口按工具权限判定）。 */
@@ -121,20 +127,58 @@ export function declarativeToolImplementation(env: DeclarativeToolEnv): Register
         heading: `工具 ${tool.id} 的动作（模块 ${env.moduleId}）`,
       })
 
+      // 状态机（#58）：工具动作跑完（或本来就没有问题）后推进机器；
+      // 迁移动作仍走 #53 同一路径，机器状态由解释器写。
+      const machineResult =
+        env.machine === undefined || (result.kind !== 'clean' && result.kind !== 'skipped')
+          ? undefined
+          : executeMachine({
+              packId: env.packId,
+              moduleId: env.moduleId,
+              machine: env.machine,
+              declarations: env.declarations,
+              ...(env.machineLimits === undefined ? {} : { limits: env.machineLimits }),
+              ...(env.events === undefined ? {} : { events: env.events }),
+              ...(env.eventLimits === undefined ? {} : { eventLimits: env.eventLimits }),
+              state: env.state,
+              request: env.request,
+              ...(env.dataPlane === undefined ? {} : { dataPlane: env.dataPlane }),
+              ...(env.integrity === undefined ? {} : { integrity: env.integrity }),
+              now: env.now,
+              ...(env.retentionDays === undefined ? {} : { retentionDays: env.retentionDays }),
+              permissions: tool.permissions,
+              authorizedLevel: env.authorizedLevel,
+              facts: env.facts,
+              evaluable: env.evaluable,
+              ...(env.signal === undefined ? {} : { signal: env.signal }),
+              blocked: env.blocked,
+            })
+
       // 动作里发出的事件在同一轮里派发；回执并入汇总，不被模板吞掉。
+      const emissions: EventEmission[] = [
+        ...result.emissions,
+        ...(machineResult?.emissions ?? []),
+      ]
       const dispatched =
-        result.emissions.length === 0 ? undefined : env.dispatchEvents?.(result.emissions)
+        emissions.length === 0 ? undefined : env.dispatchEvents?.(emissions)
+      const finalValues = { ...result.values, ...(machineResult?.values ?? {}) }
       const template =
         tool.result === undefined
           ? ''
-          : renderToolResult(tool.result, declarations, result.values, args)
-      const summary = [result.text, dispatched?.text ?? '']
+          : renderToolResult(tool.result, declarations, finalValues, args)
+      const summary = [result.text, machineResult?.text ?? '', dispatched?.text ?? '']
         .filter((part) => part !== '')
         .join('\n\n')
       const text = composeReceipt(template, summary, limits)
 
-      const executed = result.steps.filter((step) => step.status === 'executed').length
-      const incomplete = result.kind === 'failed' || result.kind === 'stopped'
+      const executed =
+        result.steps.filter((step) => step.status === 'executed').length +
+        (machineResult?.steps.filter((step) => step.status === 'executed').length ?? 0)
+      const incomplete =
+        result.kind === 'failed' ||
+        result.kind === 'stopped' ||
+        machineResult?.kind === 'failed' ||
+        machineResult?.kind === 'stopped'
       if (incomplete) {
         // 一个动作都没执行：确定失败、没有副作用，允许换新 operationId。
         if (executed === 0) return { text, failed: true }
