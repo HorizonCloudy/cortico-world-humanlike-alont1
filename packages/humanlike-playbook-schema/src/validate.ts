@@ -11,6 +11,7 @@ import {
   type TestCaseSyntax,
 } from './cases.ts'
 import { isNonEmptyString, isRecord, isStringArray, isUnsafePanelKey } from './guards.ts'
+import { readDerivation, type DerivationRecord } from './derivation.ts'
 import {
   PACK_META_FIELDS,
   PACK_META_ITEM_MAX,
@@ -1559,6 +1560,24 @@ function readRootMeta(root: Record<string, unknown>, ctx: Ctx): PackMeta {
   return meta
 }
 
+/**
+ * 派生记录（#62）：playbook.yaml 的可选字段 derived。
+ * 形状与上限由共享的 derivation.ts 定义；不合法逐条报 E_ROOT_FIELD，不悄悄丢弃。
+ * 记录只说明来源，不引用任何旁车文件，也不改变 bundle 的固定形状。
+ */
+function readRootDerivation(root: Record<string, unknown>, ctx: Ctx): DerivationRecord | undefined {
+  const raw = root['derived']
+  if (raw === undefined || raw === null) return undefined
+  const read = readDerivation(raw)
+  if (!read.ok) {
+    for (const problem of read.problems) {
+      ctx.add(ERROR_CODES.ROOT_FIELD, problem.message, ROOT_FILE, problem.field)
+    }
+    return undefined
+  }
+  return read.record
+}
+
 function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefined {
   if (!files.has(ROOT_FILE)) {
     ctx.add(ERROR_CODES.ROOT_MISSING, `包根必须有 ${ROOT_FILE}`, ROOT_FILE)
@@ -1654,6 +1673,17 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
   // 包元信息：author / credits 可以是字符串或字符串数组（去重），license / homepage 只认字符串。
   const meta = readRootMeta(root, ctx)
 
+  // 派生记录（#62）：只作为根清单的可选字段，不塞进 packMeta，也不改 bundle 形状。
+  const derived = readRootDerivation(root, ctx)
+  if (derived !== undefined && typeof root.id === 'string' && derived.parent.id === root.id) {
+    ctx.add(
+      ERROR_CODES.ROOT_FIELD,
+      `派生记录的父包 id 不能与包自己的 id 相同（${root.id}）：同 id 会被替换/升级规则接管，成品必须用独立包 id`,
+      ROOT_FILE,
+      'derived.parent.id',
+    )
+  }
+
   const playbook: Playbook = {
     id: typeof root.id === 'string' ? root.id : '',
     version: versionLabel,
@@ -1668,6 +1698,7 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     ...(scriptFiles.size === 0 ? {} : { scripts: [...scriptFiles] }),
     ...(uiFiles.size === 0 ? {} : { ui: [...uiFiles] }),
     ...meta,
+    ...(derived === undefined ? {} : { derived }),
     testsSyntax,
   }
   return { playbook, modulePaths, panelKeys, codeFiles, scriptFiles, uiFiles }

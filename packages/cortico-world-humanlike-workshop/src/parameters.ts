@@ -1,9 +1,10 @@
 /**
- * 十个工具的参数声明（七个只读：schema / template / validate / preview / test / simulate / debug；
- * 三个写：pack / export / import）。
+ * 十四个工具的参数声明（八个只读：schema / template / validate / preview / test / simulate /
+ * debug / diff；六个写：pack / export / import / derive / update / expand）。
  *
- * 包输入（files / draft）由 validate、preview、test、debug、pack 与 export 共用同一形状，
- * 但各工具 schema 不能共享同一批嵌套对象引用：`packInputProperties()` 每次调用都新建一份。
+ * 包输入（files / draft）由 validate、preview、test、debug、pack、export、diff、update 与 expand
+ * 共用同一形状，但各工具 schema 不能共享同一批嵌套对象引用：`packInputProperties()` 每次调用
+ * 都新建一份。
  */
 import { TEMPLATE_KINDS } from './templates.ts';
 
@@ -258,6 +259,98 @@ export const DEBUG_TOOL_PARAMETERS: Record<string, unknown> = {
     maxChars: {
       type: 'integer',
       description: '本次输出的字符上限；省略用共享默认上限。',
+    },
+  },
+  additionalProperties: false,
+};
+
+/* ── 继承与派生（#62） ──────────────────────────────────────────── */
+
+/** 父包来源选择：diff / update 用（父包 id 来自派生记录，不再手填）。 */
+function parentSelectorProperties(): Record<string, unknown> {
+  return {
+    parentVersion: {
+      type: 'string',
+      description:
+        '父包版本：只接受精确 semver（如 1.2.3），不接受区间或标签。同 id 多候选时用它选版本。',
+    },
+    parentPath: {
+      type: 'string',
+      description:
+        '候选的真实路径（回执里列出的那个，绝对路径）：同 id 同版本有多个来源时用它消歧。',
+    },
+    parentBundle: {
+      type: 'string',
+      description:
+        '父包单文件包路径：相对路径按工坊导出目录解析；绝对路径视为用户明确给定（必须在数据目录或 allowedRoots 内）。',
+    },
+    parentDraft: {
+      type: 'string',
+      description: '已导入的父包草稿名（草稿根下的相对路径）。仅在工坊启用时可读。',
+    },
+  };
+}
+
+export const DERIVE_TOOL_PARAMETERS: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    parent: {
+      type: 'string',
+      description:
+        '父包 id。只从显式来源查找：allowedRoots、数据目录默认包根（humanlike-remake/packs）、parentBundle 或 parentDraft；不猜、不静默取第一个。',
+    },
+    ...parentSelectorProperties(),
+    id: {
+      type: 'string',
+      description:
+        '派生包自己的包 id；省略 = <父包 id>-derived。必须与父包不同：同 id 会被壳的替换/升级规则接管。',
+    },
+    version: { type: 'string', description: '派生包版本（semver）；省略 0.1.0。' },
+    name: { type: 'string', description: '目标草稿名（草稿根下的相对路径）；省略 = 派生包 id。' },
+    overwrite: {
+      type: 'boolean',
+      description: '目标草稿已存在时是否覆盖。默认 false：已存在就拒绝。',
+    },
+  },
+  required: ['parent'],
+  additionalProperties: false,
+};
+
+export const DIFF_TOOL_PARAMETERS: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    ...packInputProperties(),
+    ...parentSelectorProperties(),
+  },
+  additionalProperties: false,
+};
+
+export const UPDATE_TOOL_PARAMETERS: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    ...packInputProperties(),
+    ...parentSelectorProperties(),
+    apply: {
+      type: 'boolean',
+      description:
+        'false（默认）= 只报告合并计划；true = 没有冲突时把合并结果写回 draft（必须用 draft 输入，不能用 files）。有冲突时整批拒绝。',
+    },
+  },
+  additionalProperties: false,
+};
+
+export const EXPAND_TOOL_PARAMETERS: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    ...packInputProperties(),
+    out: {
+      type: 'string',
+      description:
+        '成品单文件包路径：相对路径按工坊导出目录解析；绝对路径视为用户明确给定。省略 = 导出目录下的 <id>-<version>.humanlike.json。',
+    },
+    overwrite: {
+      type: 'boolean',
+      description: '目标已存在时是否覆盖。默认 false：已存在就拒绝。',
     },
   },
   additionalProperties: false,

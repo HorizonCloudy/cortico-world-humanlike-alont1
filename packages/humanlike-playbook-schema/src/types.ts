@@ -1,6 +1,7 @@
 /** 共享类型：清单、模块、面板、测试用例与校验结果。 */
 import type { ErrorCode, InjectionChannel, PanelFieldType } from './constants.ts'
 import type { CollectionDeclaration } from './collections.ts'
+import type { DerivationRecord } from './derivation.ts'
 import type { EventLimits, ModuleEvents } from './events.ts'
 import type { MachineDeclaration } from './machine.ts'
 import type { PackMeta } from './meta.ts'
@@ -67,6 +68,11 @@ export interface Playbook extends PackMeta {
   scripts?: readonly string[]
   /** 沙箱 UI 文件（.html/.svg）：只在 iframe 沙箱里显示，必须显式列出。 */
   ui?: readonly string[]
+  /**
+   * 派生记录（#62）：父包身份、版本与元信息快照。可选；成品包用独立包 id，
+   * 记录只说明来源，不代表运行时依赖父包，也不代表获得再分发授权。
+   */
+  derived?: DerivationRecord
 }
 
 export interface ToolBinding {

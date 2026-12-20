@@ -15,6 +15,9 @@ export { HUMANLIKE_WORKSHOP as default, HUMANLIKE_WORKSHOP } from './world.ts';
 export {
   HumanlikeWorkshopWorld,
   TOOL_DEBUG,
+  TOOL_DERIVE,
+  TOOL_DIFF,
+  TOOL_EXPAND,
   TOOL_EXPORT,
   TOOL_IMPORT,
   TOOL_PACK,
@@ -23,6 +26,7 @@ export {
   TOOL_SIMULATE,
   TOOL_TEMPLATE,
   TOOL_TEST,
+  TOOL_UPDATE,
   TOOL_VALIDATE,
 } from './world.ts';
 export type { IdentityOptions } from './identity.ts';

@@ -379,6 +379,223 @@
       "summary": "解释为何触发/未触发：挂载、依赖、作用域、规则、时间"
     },
     {
+      "name": "workshop_derive",
+      "description": "从父包生成派生草稿：拷贝父包全部文件，换成独立包 id 与版本，写派生记录（父包 id、版本、内容摘要与元信息快照），credits 固定以 HorizonCloudy、ALonT1 开头并追加去重父包作者与致谢（撞 500 字符 / 32 项上限就明确失败，不截断）。父包只从显式来源查找（allowedRoots、数据目录默认包根、parentBundle、parentDraft）；同 id 多候选必须用 parentVersion（精确 semver）或 parentPath 显式选择，解析不到就报不可达并给导入办法。许可以父包声明为准只记录事实并警告，不代表已获授权。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "parent": {
+            "type": "string",
+            "description": "父包 id。只从显式来源查找：allowedRoots、数据目录默认包根（humanlike-remake/packs）、parentBundle 或 parentDraft；不猜、不静默取第一个。"
+          },
+          "parentVersion": {
+            "type": "string",
+            "description": "父包版本：只接受精确 semver（如 1.2.3），不接受区间或标签。同 id 多候选时用它选版本。"
+          },
+          "parentPath": {
+            "type": "string",
+            "description": "候选的真实路径（回执里列出的那个，绝对路径）：同 id 同版本有多个来源时用它消歧。"
+          },
+          "parentBundle": {
+            "type": "string",
+            "description": "父包单文件包路径：相对路径按工坊导出目录解析；绝对路径视为用户明确给定（必须在数据目录或 allowedRoots 内）。"
+          },
+          "parentDraft": {
+            "type": "string",
+            "description": "已导入的父包草稿名（草稿根下的相对路径）。仅在工坊启用时可读。"
+          },
+          "id": {
+            "type": "string",
+            "description": "派生包自己的包 id；省略 = <父包 id>-derived。必须与父包不同：同 id 会被壳的替换/升级规则接管。"
+          },
+          "version": {
+            "type": "string",
+            "description": "派生包版本（semver）；省略 0.1.0。"
+          },
+          "name": {
+            "type": "string",
+            "description": "目标草稿名（草稿根下的相对路径）；省略 = 派生包 id。"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "目标草稿已存在时是否覆盖。默认 false：已存在就拒绝。"
+          }
+        },
+        "required": [
+          "parent"
+        ],
+        "additionalProperties": false
+      },
+      "tags": [
+        "write"
+      ],
+      "summary": "从父包生成派生草稿并记录父包身份"
+    },
+    {
+      "name": "workshop_diff",
+      "description": "把派生包与父包当前版本逐文件对比：新增、删除、改动、相同，并标出「派生包与父包都相对基线改过且结果不同」的冲突文件。派生记录里的基线版本可达时做三方判定；不可达时只做两方判定并明确说明。只读，不写任何文件。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "files": {
+            "type": "array",
+            "description": "包文件集合：相对包根的路径与原文。与 draft 二选一。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "相对包根的路径，只用 / 分隔。"
+                },
+                "text": {
+                  "type": "string",
+                  "description": "文件原文。"
+                }
+              },
+              "required": [
+                "path",
+                "text"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "draft": {
+            "type": "string",
+            "description": "草稿目录：相对草稿根的名字，或用户明确给定的绝对目录。与 files 二选一；仅在工坊启用时读取。"
+          },
+          "parentVersion": {
+            "type": "string",
+            "description": "父包版本：只接受精确 semver（如 1.2.3），不接受区间或标签。同 id 多候选时用它选版本。"
+          },
+          "parentPath": {
+            "type": "string",
+            "description": "候选的真实路径（回执里列出的那个，绝对路径）：同 id 同版本有多个来源时用它消歧。"
+          },
+          "parentBundle": {
+            "type": "string",
+            "description": "父包单文件包路径：相对路径按工坊导出目录解析；绝对路径视为用户明确给定（必须在数据目录或 allowedRoots 内）。"
+          },
+          "parentDraft": {
+            "type": "string",
+            "description": "已导入的父包草稿名（草稿根下的相对路径）。仅在工坊启用时可读。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": "与父包逐文件对比并标出冲突"
+    },
+    {
+      "name": "workshop_update",
+      "description": "对比上游更新并三方合并：派生包没改的文件采用父包更新，父包没改的文件保留派生包改动，两边改成同一份内容也算一致；同文件冲突必须显式报告，绝不自动覆盖。apply=false（默认）只给合并计划；apply=true 且没有冲突时写回 draft。合并后刷新派生记录的父包身份与 credits（只追加去重）。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "files": {
+            "type": "array",
+            "description": "包文件集合：相对包根的路径与原文。与 draft 二选一。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "相对包根的路径，只用 / 分隔。"
+                },
+                "text": {
+                  "type": "string",
+                  "description": "文件原文。"
+                }
+              },
+              "required": [
+                "path",
+                "text"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "draft": {
+            "type": "string",
+            "description": "草稿目录：相对草稿根的名字，或用户明确给定的绝对目录。与 files 二选一；仅在工坊启用时读取。"
+          },
+          "parentVersion": {
+            "type": "string",
+            "description": "父包版本：只接受精确 semver（如 1.2.3），不接受区间或标签。同 id 多候选时用它选版本。"
+          },
+          "parentPath": {
+            "type": "string",
+            "description": "候选的真实路径（回执里列出的那个，绝对路径）：同 id 同版本有多个来源时用它消歧。"
+          },
+          "parentBundle": {
+            "type": "string",
+            "description": "父包单文件包路径：相对路径按工坊导出目录解析；绝对路径视为用户明确给定（必须在数据目录或 allowedRoots 内）。"
+          },
+          "parentDraft": {
+            "type": "string",
+            "description": "已导入的父包草稿名（草稿根下的相对路径）。仅在工坊启用时可读。"
+          },
+          "apply": {
+            "type": "boolean",
+            "description": "false（默认）= 只报告合并计划；true = 没有冲突时把合并结果写回 draft（必须用 draft 输入，不能用 files）。有冲突时整批拒绝。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "tags": [
+        "write"
+      ],
+      "summary": "三方合并上游更新，冲突不自动覆盖"
+    },
+    {
+      "name": "workshop_expand",
+      "description": "把派生包展开成独立可安装的成品单文件包：删掉派生记录、确认包 id 与父包不同、重新校验后按导出管线落盘（默认导出目录下的 <id>-<version>.humanlike.json）。成品运行时不读父包，provenance 留在 credits。工坊没有可用的签名密钥来源，所以只产出纯数据成品：含 code / scripts / ui 的派生包会被明确拒绝（未签名代码包会被壳拒装），不假装签过名。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "files": {
+            "type": "array",
+            "description": "包文件集合：相对包根的路径与原文。与 draft 二选一。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "相对包根的路径，只用 / 分隔。"
+                },
+                "text": {
+                  "type": "string",
+                  "description": "文件原文。"
+                }
+              },
+              "required": [
+                "path",
+                "text"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "draft": {
+            "type": "string",
+            "description": "草稿目录：相对草稿根的名字，或用户明确给定的绝对目录。与 files 二选一；仅在工坊启用时读取。"
+          },
+          "out": {
+            "type": "string",
+            "description": "成品单文件包路径：相对路径按工坊导出目录解析；绝对路径视为用户明确给定。省略 = 导出目录下的 <id>-<version>.humanlike.json。"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "目标已存在时是否覆盖。默认 false：已存在就拒绝。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "tags": [
+        "write"
+      ],
+      "summary": "展开为独立成品包（纯数据，不签名）"
+    },
+    {
       "name": "workshop_pack",
       "description": "先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。",
       "parameters": {

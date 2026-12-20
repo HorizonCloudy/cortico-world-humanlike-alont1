@@ -11,9 +11,9 @@
  * `...` 之后的字段属于下一份文档：第一份文档没声明的键会到后续文档里补，让旧版
  * 写入器追加在文档结束符之后的元信息仍能读回。
  *
- * 写入只替换 author 与 credits 两个键（缺就插在第一个文档结束符之前，或追加到末尾），
- * 其余字节原样保留：逐行保留各自的换行符（混合 CRLF / LF 不被统一），也不改变
- * 「末尾有没有换行」。写入结果可被本文件的读取器逐字读回（幂等）。
+ * 写入只替换调用方指定的顶层字段（author / credits 或派生记录等），缺就插在第一个
+ * 文档结束符之前，或追加到末尾，其余字节原样保留：逐行保留各自的换行符（混合 CRLF / LF
+ * 不被统一），也不改变「末尾有没有换行」。写入结果可被本文件的读取器逐字读回（幂等）。
  */
 import { parseAllDocuments } from 'yaml';
 import {
@@ -281,6 +281,35 @@ export function writePackMeta(files: readonly PackFile[], write: PackMetaWrite):
   lines = setField(lines, 'author', authorLine);
   lines = setField(lines, 'credits', creditsLines);
 
+  const next = [...files];
+  next[index] = { path: root.path, text: joinLines(lines) };
+  return { ok: true, files: next };
+}
+
+export type RootFieldWriteResult =
+  | { readonly ok: true; readonly files: PackFile[] }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * 把一个顶层字段块写进包根清单：其它字节保留，换行符与文件末尾状态不变。
+ * block 为空数组时删除该字段（不存在则原样返回）。
+ * 派生记录、包身份字段与元信息共用这一份行处理，不各写一套。
+ */
+export function writeRootField(
+  files: readonly PackFile[],
+  key: string,
+  block: readonly string[],
+): RootFieldWriteResult {
+  const index = files.findIndex((file) => file.path === ROOT_FILE_PATH);
+  if (index === -1) return { ok: false, reason: `包里没有 ${ROOT_FILE_PATH}，无法写 ${key}` };
+  const root = files[index];
+  let lines = splitLines(root.text);
+  if (block.length === 0) {
+    const span = fieldSpans(lines).get(key);
+    if (span !== undefined) lines = [...lines.slice(0, span.start), ...lines.slice(span.end)];
+  } else {
+    lines = setField(lines, key, block);
+  }
   const next = [...files];
   next[index] = { path: root.path, text: joinLines(lines) };
   return { ok: true, files: next };

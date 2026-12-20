@@ -15,6 +15,9 @@ import {
   HUMANLIKE_WORKSHOP,
   TEMPLATE_KINDS,
   TOOL_DEBUG,
+  TOOL_DERIVE,
+  TOOL_DIFF,
+  TOOL_EXPAND,
   TOOL_EXPORT,
   TOOL_IMPORT,
   TOOL_PACK,
@@ -23,6 +26,7 @@ import {
   TOOL_SIMULATE,
   TOOL_TEMPLATE,
   TOOL_TEST,
+  TOOL_UPDATE,
   TOOL_VALIDATE,
   WORKSHOP_IMPLEMENTATIONS,
   readDraft,
@@ -68,7 +72,7 @@ function sharedFixture(): PackFile[] {
   ];
 }
 
-test('定义与 describe.json 一致：七个只读工具 + 三个写工具', () => {
+test('定义与 describe.json 一致：十四个工具的声明顺序与标签', () => {
   const raw = readFileSync(join(PACKAGE_DIR, 'describe.json'), 'utf8');
   const onDisk = JSON.parse(raw) as { tools: unknown; events: unknown };
   assert.deepEqual(onDisk.tools, JSON.parse(JSON.stringify(HUMANLIKE_WORKSHOP.describe?.tools)));
@@ -83,6 +87,10 @@ test('定义与 describe.json 一致：七个只读工具 + 三个写工具', ()
     TOOL_TEST,
     TOOL_SIMULATE,
     TOOL_DEBUG,
+    TOOL_DERIVE,
+    TOOL_DIFF,
+    TOOL_UPDATE,
+    TOOL_EXPAND,
     TOOL_PACK,
     TOOL_EXPORT,
     TOOL_IMPORT,
@@ -90,13 +98,33 @@ test('定义与 describe.json 一致：七个只读工具 + 三个写工具', ()
   assert.equal(HUMANLIKE_WORKSHOP.id, 'humanlike-workshop');
   assert.equal(HUMANLIKE_WORKSHOP.label, '人味工坊');
 
-  // 数量口径：read 七个（schema / template / validate / preview / test / simulate / debug），write 三个（pack / export / import）。
+  // 数量口径：read 八个（schema / template / validate / preview / test / simulate / debug / diff），
+  // write 六个（derive / update / expand / pack / export / import）。
   const tags = (HUMANLIKE_WORKSHOP.describe?.tools ?? []).map((item) => item.tags?.[0]);
-  assert.deepEqual(tags, ['read', 'read', 'read', 'read', 'read', 'read', 'read', 'write', 'write', 'write']);
+  assert.deepEqual(tags, [
+    'read',
+    'read',
+    'read',
+    'read',
+    'read',
+    'read',
+    'read',
+    'write',
+    'read',
+    'write',
+    'write',
+    'write',
+    'write',
+    'write',
+  ]);
 });
 
-test('十个工具都能在假宿主上跑', async (t) => {
-  const h = await harness(t);
+test('十四个工具都能在假宿主上跑', async (t) => {
+  // 派生父包放在临时目录，作为显式 allowedRoots（工坊只从显式来源查父包）。
+  const parentRoot = tempDir('workshop-parent-');
+  t.after(() => rmSync(parentRoot, { recursive: true, force: true }));
+  writeDraft(parentRoot, 'idiom-local', templateFiles('minimal'));
+  const h = await harness(t, { allowedRoots: [parentRoot] });
 
   const schema = textOf(await call(h.world, TOOL_SCHEMA));
   assert.match(schema, new RegExp(`World API：${WORLD_API}`));
@@ -145,9 +173,23 @@ test('十个工具都能在假宿主上跑', async (t) => {
   assert.equal(isFailed(exported), false, textOf(exported));
   const imported = await call(h.world, TOOL_IMPORT, { bundle: out, name: 'smoke' });
   assert.equal(isFailed(imported), false, textOf(imported));
+
+  // 派生四件套：父包在上面的 allowedRoots 里。
+  const derived = await call(h.world, TOOL_DERIVE, { parent: 'idiom-local' });
+  assert.equal(isFailed(derived), false, textOf(derived));
+  assert.match(textOf(derived), /派生完成/);
+  const diffed = await call(h.world, TOOL_DIFF, { draft: 'idiom-local-derived' });
+  assert.equal(isFailed(diffed), false, textOf(diffed));
+  assert.match(textOf(diffed), /冲突：无/);
+  const updated = await call(h.world, TOOL_UPDATE, { draft: 'idiom-local-derived' });
+  assert.equal(isFailed(updated), false, textOf(updated));
+  assert.match(textOf(updated), /仅报告，未写入/);
+  const expanded = await call(h.world, TOOL_EXPAND, { draft: 'idiom-local-derived' });
+  assert.equal(isFailed(expanded), false, textOf(expanded));
+  assert.match(textOf(expanded), /展开完成/);
 });
 
-test('十个工具统一返回 ToolOutcome 对象', async (t) => {
+test('十个基础工具统一返回 ToolOutcome 对象（派生四件套在 derivation.test.ts 覆盖）', async (t) => {
   const h = await harness(t);
   const out = join(h.dataDir, 'outcome.bundle.json');
   await call(h.world, TOOL_EXPORT, { files: minimalPackFiles(), out });

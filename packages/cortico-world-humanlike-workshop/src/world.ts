@@ -1,9 +1,10 @@
 /**
- * 人味工坊 World：六个只读工具 + 三个写工具（打包、导出、导入）。
+ * 人味工坊 World：八个只读工具 + 六个写工具（打包、导出、导入、派生、更新、展开）。
  *
  * 只读（tags: ['read']）：workshop_schema、workshop_template、workshop_validate、
- * workshop_preview、workshop_test、workshop_simulate。
- * 写入（tags: ['write']）：workshop_pack、workshop_export、workshop_import。
+ * workshop_preview、workshop_test、workshop_simulate、workshop_debug、workshop_diff。
+ * 写入（tags: ['write']）：workshop_pack、workshop_export、workshop_import、
+ * workshop_derive、workshop_update、workshop_expand。
  *
  * - workshop_schema：共享包的版本常量、触发词表、注入通道、面板字段类型与错误码表。
  * - workshop_template：生成一个能被共享校验器通过的包骨架（minimal / family）。
@@ -88,6 +89,9 @@ import { DRAFT_ERROR_CODES, isInsideRoot } from './paths.ts';
 import {
   EXPORT_TOOL_PARAMETERS,
   DEBUG_TOOL_PARAMETERS,
+  DERIVE_TOOL_PARAMETERS,
+  DIFF_TOOL_PARAMETERS,
+  EXPAND_TOOL_PARAMETERS,
   IMPORT_TOOL_PARAMETERS,
   PACK_TOOL_PARAMETERS,
   PREVIEW_TOOL_PARAMETERS,
@@ -95,9 +99,19 @@ import {
   SIMULATE_TOOL_PARAMETERS,
   TEMPLATE_TOOL_PARAMETERS,
   TEST_TOOL_PARAMETERS,
+  UPDATE_TOOL_PARAMETERS,
   VALIDATE_TOOL_PARAMETERS,
-} from './parameters.ts';
+} from './parameters.ts'
 import { debugWorkshopPack } from './debug.ts'
+import {
+  derivePack,
+  diffPack,
+  expandPack,
+  updatePack,
+  type DerivationContext,
+  type ParentSelection,
+} from './derive.ts'
+import { PARENT_SOURCE_LABELS } from './parents.ts'
 import { previewPack } from './preview.ts'
 import {
   renderSimulation,
@@ -117,6 +131,10 @@ export const TOOL_PREVIEW = 'workshop_preview';
 export const TOOL_TEST = 'workshop_test';
 export const TOOL_SIMULATE = 'workshop_simulate';
 export const TOOL_DEBUG = 'workshop_debug';
+export const TOOL_DERIVE = 'workshop_derive';
+export const TOOL_DIFF = 'workshop_diff';
+export const TOOL_UPDATE = 'workshop_update';
+export const TOOL_EXPAND = 'workshop_expand';
 export const TOOL_PACK = 'workshop_pack';
 export const TOOL_EXPORT = 'workshop_export';
 export const TOOL_IMPORT = 'workshop_import';
@@ -151,6 +169,18 @@ export const SIMULATE_TOOL_DESCRIPTION =
 
 export const DEBUG_TOOL_DESCRIPTION =
   '行为调试器：用同一份共享解释器解释一次判定为什么触发或没触发。给出挂载/跳过原因、依赖缺失、冲突组、逐原子触发树；选定模块时再解释作用域判定的每一步、规则会命中哪些动作、时间规则是否到期。只做内存回放并用注入时钟，不执行包内代码，不读写运行时存档；同一输入同一输出。';
+
+export const DERIVE_TOOL_DESCRIPTION =
+  '从父包生成派生草稿：拷贝父包全部文件，换成独立包 id 与版本，写派生记录（父包 id、版本、内容摘要与元信息快照），credits 固定以 HorizonCloudy、ALonT1 开头并追加去重父包作者与致谢（撞 500 字符 / 32 项上限就明确失败，不截断）。父包只从显式来源查找（allowedRoots、数据目录默认包根、parentBundle、parentDraft）；同 id 多候选必须用 parentVersion（精确 semver）或 parentPath 显式选择，解析不到就报不可达并给导入办法。许可以父包声明为准只记录事实并警告，不代表已获授权。'
+
+export const DIFF_TOOL_DESCRIPTION =
+  '把派生包与父包当前版本逐文件对比：新增、删除、改动、相同，并标出「派生包与父包都相对基线改过且结果不同」的冲突文件。派生记录里的基线版本可达时做三方判定；不可达时只做两方判定并明确说明。只读，不写任何文件。'
+
+export const UPDATE_TOOL_DESCRIPTION =
+  '对比上游更新并三方合并：派生包没改的文件采用父包更新，父包没改的文件保留派生包改动，两边改成同一份内容也算一致；同文件冲突必须显式报告，绝不自动覆盖。apply=false（默认）只给合并计划；apply=true 且没有冲突时写回 draft。合并后刷新派生记录的父包身份与 credits（只追加去重）。'
+
+export const EXPAND_TOOL_DESCRIPTION =
+  '把派生包展开成独立可安装的成品单文件包：删掉派生记录、确认包 id 与父包不同、重新校验后按导出管线落盘（默认导出目录下的 <id>-<version>.humanlike.json）。成品运行时不读父包，provenance 留在 credits。工坊没有可用的签名密钥来源，所以只产出纯数据成品：含 code / scripts / ui 的派生包会被明确拒绝（未签名代码包会被壳拒装），不假装签过名。'
 
 export const PACK_TOOL_DESCRIPTION =
   '先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。';
@@ -356,6 +386,34 @@ export class HumanlikeWorkshopWorld implements World {
         handler: async (args, ctx) => this.debug(args, ctx),
       },
       {
+        name: TOOL_DERIVE,
+        description: DERIVE_TOOL_DESCRIPTION,
+        parameters: DERIVE_TOOL_PARAMETERS,
+        tags: ['write'],
+        handler: async (args, ctx) => this.derive(args, ctx),
+      },
+      {
+        name: TOOL_DIFF,
+        description: DIFF_TOOL_DESCRIPTION,
+        parameters: DIFF_TOOL_PARAMETERS,
+        tags: ['read'],
+        handler: async (args, ctx) => this.diff(args, ctx),
+      },
+      {
+        name: TOOL_UPDATE,
+        description: UPDATE_TOOL_DESCRIPTION,
+        parameters: UPDATE_TOOL_PARAMETERS,
+        tags: ['write'],
+        handler: async (args, ctx) => this.update(args, ctx),
+      },
+      {
+        name: TOOL_EXPAND,
+        description: EXPAND_TOOL_DESCRIPTION,
+        parameters: EXPAND_TOOL_PARAMETERS,
+        tags: ['write'],
+        handler: async (args, ctx) => this.expand(args, ctx),
+      },
+      {
         name: TOOL_PACK,
         description: PACK_TOOL_DESCRIPTION,
         parameters: PACK_TOOL_PARAMETERS,
@@ -490,6 +548,14 @@ export class HumanlikeWorkshopWorld implements World {
     return { ok: true, text: lines.join('\n') };
   }
 
+  /** allowedRoots 配置拆成目录列表：多个目录用系统路径分隔符分隔。 */
+  private allowedRootList(): string[] {
+    return this.opts.cfg.allowedRoots
+      .split(delimiter)
+      .map((item) => item.trim())
+      .filter((item) => item !== '')
+  }
+
   /**
    * 模型给的绝对路径只允许落在数据目录或用户显式配置的白名单目录内
    * （worlds.humanlike-workshop.allowedRoots）。相对路径不受影响：它们已经按
@@ -501,14 +567,7 @@ export class HumanlikeWorkshopWorld implements World {
     // UNC / 设备路径交给各入口原有的守卫拒绝（带 [E_BUNDLE_PATH] / E_DRAFT_* 码）。
     if (trimmed.replace(/\//g, '\\').startsWith('\\\\')) return undefined;
     const target = resolve(trimmed);
-    const roots = [
-      resolve(this.opts.dataDir),
-      ...this.opts.cfg.allowedRoots
-        .split(delimiter)
-        .map((item) => item.trim())
-        .filter((item) => item !== '')
-        .map((item) => resolve(item)),
-    ];
+    const roots = [resolve(this.opts.dataDir), ...this.allowedRootList().map((item) => resolve(item))];
     if (roots.some((root) => isInsideRoot(root, target))) return undefined;
     return (
       `${label} 的绝对路径不在允许目录内：${target}；` +
@@ -722,6 +781,266 @@ export class HumanlikeWorkshopWorld implements World {
       ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
     });
     return result.ok ? ok(result.document.text) : failed(result.text);
+  }
+
+  /* ── 继承与派生（#62） ──────────────────────────────────────── */
+
+  /** 派生工具共用的上下文：草稿根、显式 allowedRoots 与本次制作者身份。 */
+  private derivationContext(
+    ctx: ToolCallContext,
+  ): { readonly ok: true; readonly context: DerivationContext } | { readonly ok: false; readonly reason: string } {
+    const resolved = resolveWorkshopPaths(this.opts.dataDir, this.opts.cfg.draftsRoot);
+    if (!resolved.ok) return { ok: false, reason: `[${resolved.code}] ${resolved.reason}` };
+    return {
+      ok: true,
+      context: {
+        paths: resolved.paths,
+        allowedRoots: this.allowedRootList(),
+        author: this.authorIdentity().author,
+        ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+      },
+    };
+  }
+
+  /**
+   * 父包选择参数（不带 parent id）：版本只接受精确 semver（查找时再核一次），
+   * parentPath 必须是绝对路径，parentBundle 绝对路径过 allowedRoots 守卫，
+   * parentDraft 只在工坊启用时可读。
+   */
+  private parentSelector(
+    args: Record<string, unknown>,
+  ): { readonly ok: true; readonly value: Omit<ParentSelection, 'parent'> } | { readonly ok: false; readonly reason: string } {
+    const text = (field: string): string | undefined | { readonly reason: string } => {
+      const raw = args[field];
+      if (raw === undefined) return undefined;
+      if (typeof raw !== 'string' || raw.trim() === '') return { reason: `${field} 必须是非空字符串` };
+      return raw.trim();
+    };
+    const parentVersion = text('parentVersion');
+    if (parentVersion !== undefined && typeof parentVersion === 'object') return { ok: false, reason: parentVersion.reason };
+    const parentPath = text('parentPath');
+    if (parentPath !== undefined && typeof parentPath === 'object') return { ok: false, reason: parentPath.reason };
+    if (parentPath !== undefined && !isAbsolute(parentPath)) {
+      return { ok: false, reason: `parentPath 必须是绝对路径（回执里列出的那个）：${parentPath}` };
+    }
+    const parentBundle = text('parentBundle');
+    if (parentBundle !== undefined && typeof parentBundle === 'object') return { ok: false, reason: parentBundle.reason };
+    const parentDraft = text('parentDraft');
+    if (parentDraft !== undefined && typeof parentDraft === 'object') return { ok: false, reason: parentDraft.reason };
+
+    for (const [value, label] of [
+      [parentPath, 'parentPath'],
+      [parentBundle, 'parentBundle'],
+    ] as const) {
+      if (value === undefined) continue;
+      const problem = this.absolutePathProblem(value, label);
+      if (problem !== undefined) return { ok: false, reason: problem };
+    }
+    if (parentDraft !== undefined && !this.opts.cfg.enabled) {
+      return {
+        ok: false,
+        reason: '工坊未启用（worlds.humanlike-workshop.enabled=false），不读草稿目录；请先启用，或改用 parentBundle / 目录来源',
+      };
+    }
+    return {
+      ok: true,
+      value: {
+        ...(parentVersion === undefined ? {} : { parentVersion }),
+        ...(parentPath === undefined ? {} : { parentPath }),
+        ...(parentBundle === undefined ? {} : { parentBundle }),
+        ...(parentDraft === undefined ? {} : { parentDraft }),
+      },
+    };
+  }
+
+  private derive(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
+    if (ctx.signal?.aborted) return cancelled(BUNDLE_ERROR_CODES.CANCELLED);
+    const extra = unknownArgs(args, [
+      'parent',
+      'parentVersion',
+      'parentPath',
+      'parentBundle',
+      'parentDraft',
+      'id',
+      'version',
+      'name',
+      'overwrite',
+    ]);
+    if (extra !== undefined) {
+      return failed(
+        `未知参数：${extra}；${TOOL_DERIVE} 只接受 parent、parentVersion、parentPath、parentBundle、parentDraft、id、version、name、overwrite`,
+      );
+    }
+    const parent = stringArg(args, 'parent');
+    if (!parent.ok) return failed(parent.reason);
+    const selector = this.parentSelector(args);
+    if (!selector.ok) return failed(selector.reason);
+    const overwrite = booleanArg(args, 'overwrite');
+    if (!overwrite.ok) return failed(overwrite.reason);
+    const optional = (field: string): string | undefined | ToolOutcome => {
+      const raw = args[field];
+      if (raw === undefined) return undefined;
+      if (typeof raw !== 'string' || raw.trim() === '') return failed(`${field} 必须是非空字符串`);
+      return raw.trim();
+    };
+    const id = optional('id');
+    if (id !== undefined && typeof id !== 'string') return id;
+    const version = optional('version');
+    if (version !== undefined && typeof version !== 'string') return version;
+    const name = optional('name');
+    if (name !== undefined && typeof name !== 'string') return name;
+
+    if (!this.opts.cfg.enabled) {
+      return failed('工坊未启用（worlds.humanlike-workshop.enabled=false），不写草稿目录；请先启用');
+    }
+    const context = this.derivationContext(ctx);
+    if (!context.ok) return failed(context.reason);
+
+    const result = derivePack({
+      parent: parent.value,
+      ...selector.value,
+      ...(id === undefined ? {} : { id }),
+      ...(version === undefined ? {} : { version }),
+      ...(name === undefined ? {} : { name }),
+      overwrite: overwrite.value,
+      context: context.context,
+    });
+    if (!result.ok) return failed(bundleFailureText(result));
+
+    const lines = [
+      `派生完成：包 ${result.id}@${result.version} → ${result.draft}`,
+      `父包：${result.parent.id}@${result.parent.version}（来源 ${PARENT_SOURCE_LABELS[result.parent.source]}）${result.parent.path}`,
+      `派生记录：父包 ${result.record.parent.id}@${result.record.parent.version}` +
+        `${result.record.parent.digest === undefined ? '' : `；基线摘要 ${result.record.parent.digest}`}`,
+      `credits（${result.credits.length} 项）：${result.credits.join('、')}`,
+      ...result.warnings,
+    ];
+    return ok(lines.join('\n'));
+  }
+
+  private diff(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
+    if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
+    const extra = unknownArgs(args, ['files', 'draft', 'parentVersion', 'parentPath', 'parentBundle', 'parentDraft']);
+    if (extra !== undefined) {
+      return failed(
+        `未知参数：${extra}；${TOOL_DIFF} 只接受 files、draft、parentVersion、parentPath、parentBundle、parentDraft`,
+      );
+    }
+    const selector = this.parentSelector(args);
+    if (!selector.ok) return failed(selector.reason);
+    const input = this.readPackFiles(args['files'], args['draft'], ctx);
+    if (!input.ok) return failed(input.reason);
+    const context = this.derivationContext(ctx);
+    if (!context.ok) return failed(context.reason);
+
+    const result = diffPack({ files: input.files, ...selector.value, context: context.context });
+    if (!result.ok) return failed(bundleFailureText(result));
+
+    const counts = { added: 0, removed: 0, changed: 0, unchanged: 0 };
+    for (const entry of result.entries) counts[entry.status] += 1;
+    const lines = [
+      `派生包：${result.child.id}@${result.child.version} ← 父包 ${result.parent.id}@${result.parent.version}（${result.parent.path}）`,
+      result.baseAvailable
+        ? `基线：${result.baseVersion} 可达，三方判定${result.baseReason === undefined ? '' : `（注意：${result.baseReason}）`}`
+        : `基线：${result.baseVersion} 不可达${result.baseReason === undefined ? '' : `（${result.baseReason}）`}，只做两方判定`,
+      `文件：新增 ${counts.added}、删除 ${counts.removed}、改动 ${counts.changed}、相同 ${counts.unchanged}`,
+    ];
+    for (const entry of result.entries) {
+      if (entry.status === 'unchanged') continue;
+      const mark = entry.status === 'added' ? '+' : entry.status === 'removed' ? '-' : '~';
+      lines.push(`  ${mark} ${entry.path}${entry.conflict ? '（冲突）' : ''}`);
+    }
+    lines.push(
+      result.conflicts.length === 0
+        ? '冲突：无'
+        : `冲突（${result.conflicts.length}）：${result.conflicts.map((entry) => `${entry.path}（${entry.reason ?? '冲突'}）`).join('；')}`,
+    );
+    return ok(lines.join('\n'));
+  }
+
+  private update(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
+    if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
+    const extra = unknownArgs(args, ['files', 'draft', 'parentVersion', 'parentPath', 'parentBundle', 'parentDraft', 'apply']);
+    if (extra !== undefined) {
+      return failed(
+        `未知参数：${extra}；${TOOL_UPDATE} 只接受 files、draft、parentVersion、parentPath、parentBundle、parentDraft、apply`,
+      );
+    }
+    const apply = booleanArg(args, 'apply');
+    if (!apply.ok) return failed(apply.reason);
+    if (apply.value && args['files'] !== undefined) {
+      return failed('apply=true 时必须用 draft 输入（合并结果要写回草稿目录），不能传 files');
+    }
+    const selector = this.parentSelector(args);
+    if (!selector.ok) return failed(selector.reason);
+    const input = this.readPackFiles(args['files'], args['draft'], ctx);
+    if (!input.ok) return failed(input.reason);
+    const draftName = typeof args['draft'] === 'string' ? args['draft'].trim() : undefined;
+    const context = this.derivationContext(ctx);
+    if (!context.ok) return failed(context.reason);
+
+    const result = updatePack({
+      files: input.files,
+      ...(draftName === undefined || draftName === '' ? {} : { draft: draftName }),
+      ...selector.value,
+      apply: apply.value,
+      context: context.context,
+    });
+    if (!result.ok) return failed(bundleFailureText(result));
+
+    const lines = [
+      `更新检查：派生包 ${result.child.id}@${result.child.version} ← 父包 ${result.parent.id}@${result.parent.version}`,
+      result.applied ? `已写回草稿：${draftName ?? ''}` : '仅报告，未写入（apply=false）',
+    ];
+    for (const entry of result.merged) {
+      if (entry.action === 'keep-child') continue;
+      lines.push(`  ${entry.action} ${entry.path}：${entry.reason ?? ''}`);
+    }
+    lines.push(`冲突：${result.conflicts.length === 0 ? '无' : result.conflicts.map((entry) => entry.path).join('、')}`);
+    lines.push(`credits（${result.credits.length} 项）：${result.credits.join('、')}`);
+    lines.push(...result.warnings);
+    return ok(lines.join('\n'));
+  }
+
+  private expand(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
+    if (ctx.signal?.aborted) return cancelled(BUNDLE_ERROR_CODES.CANCELLED);
+    const extra = unknownArgs(args, ['files', 'draft', 'out', 'overwrite']);
+    if (extra !== undefined) {
+      return failed(`未知参数：${extra}；${TOOL_EXPAND} 只接受 files、draft、out、overwrite`);
+    }
+    const overwrite = booleanArg(args, 'overwrite');
+    if (!overwrite.ok) return failed(overwrite.reason);
+    let out = '';
+    if (args['out'] !== undefined) {
+      const parsed = stringArg(args, 'out');
+      if (!parsed.ok) return failed(parsed.reason);
+      out = parsed.value;
+      const problem = this.absolutePathProblem(out, 'out');
+      if (problem !== undefined) return failed(problem);
+    }
+    const trimmedOut = out.trim();
+    if ((trimmedOut === '' || !isAbsolute(trimmedOut)) && !this.opts.cfg.enabled) {
+      return failed(
+        '工坊未启用（worlds.humanlike-workshop.enabled=false），不写工坊数据目录；请先启用，或把 out 写成绝对路径',
+      );
+    }
+    const input = this.readPackFiles(args['files'], args['draft'], ctx);
+    if (!input.ok) return failed(input.reason);
+    const context = this.derivationContext(ctx);
+    if (!context.ok) return failed(context.reason);
+
+    const result = expandPack({ files: input.files, out, overwrite: overwrite.value, context: context.context });
+    if (!result.ok) return failed(bundleFailureText(result));
+
+    return ok(
+      [
+        `展开完成：独立成品包 ${result.id}@${result.version} → ${result.out}`,
+        `清单 sha256：${result.digest}；字节数：${result.bytes}`,
+        `父包记录：${result.parentId}@${result.parentVersion}（成品不再引用父包）`,
+        result.unsigned,
+        ...result.warnings,
+      ].join('\n'),
+    );
   }
 
   /** turns：每轮的事实；省略是一轮空事实。 */
@@ -1166,6 +1485,34 @@ export const HUMANLIKE_WORKSHOP: WorldDefinition<HumanlikeWorkshopSection> = {
         parameters: DEBUG_TOOL_PARAMETERS,
         tags: ['read'],
         summary: '解释为何触发/未触发：挂载、依赖、作用域、规则、时间',
+      },
+      {
+        name: TOOL_DERIVE,
+        description: DERIVE_TOOL_DESCRIPTION,
+        parameters: DERIVE_TOOL_PARAMETERS,
+        tags: ['write'],
+        summary: '从父包生成派生草稿并记录父包身份',
+      },
+      {
+        name: TOOL_DIFF,
+        description: DIFF_TOOL_DESCRIPTION,
+        parameters: DIFF_TOOL_PARAMETERS,
+        tags: ['read'],
+        summary: '与父包逐文件对比并标出冲突',
+      },
+      {
+        name: TOOL_UPDATE,
+        description: UPDATE_TOOL_DESCRIPTION,
+        parameters: UPDATE_TOOL_PARAMETERS,
+        tags: ['write'],
+        summary: '三方合并上游更新，冲突不自动覆盖',
+      },
+      {
+        name: TOOL_EXPAND,
+        description: EXPAND_TOOL_DESCRIPTION,
+        parameters: EXPAND_TOOL_PARAMETERS,
+        tags: ['write'],
+        summary: '展开为独立成品包（纯数据，不签名）',
       },
       {
         name: TOOL_PACK,

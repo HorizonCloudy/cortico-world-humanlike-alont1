@@ -28,6 +28,18 @@ export {
 } from './meta.ts'
 export type { PackMeta } from './meta.ts'
 export {
+  DERIVATION_FORMAT_VERSION,
+  DERIVATION_LIMITS,
+  derivationParentLabel,
+  readDerivation,
+} from './derivation.ts'
+export type {
+  DerivationParent,
+  DerivationProblem,
+  DerivationRead,
+  DerivationRecord,
+} from './derivation.ts'
+export {
   BUNDLE_CANCELLED_MESSAGE,
   BUNDLE_ERROR_CODES,
   BUNDLE_FORMAT,
