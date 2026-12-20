@@ -37,7 +37,7 @@ import {
 import type { AuthLevel } from './authorization/levels.ts'
 import { executeRules, stepPermissionVerdict, type RuleStepReceipt } from './declarative-actions.ts'
 import type { CollectionActionPort } from './declarative-collections.ts'
-import { DeclarativeStateStore, type StateArchiveRead } from './declarative-state.ts'
+import { DeclarativeStateStore, type StateArchiveRead, type StateWriteObserver } from './declarative-state.ts'
 import type { DataPlanePort } from './data-plane.ts'
 import type { RecordIntegrity } from './integrity.ts'
 import type { ImplementationState } from './state.ts'
@@ -102,6 +102,8 @@ export interface MachineExecutionEnv {
   readonly collections?: CollectionActionPort
   readonly signal?: AbortSignal
   readonly blocked: () => string | undefined
+  /** 状态写入/删除后的通知（时间规则的 after-state 起算用）。 */
+  readonly stateObserver?: StateWriteObserver
   readonly heading?: string
 }
 
@@ -185,6 +187,7 @@ export function executeMachine(env: MachineExecutionEnv): MachineExecutionResult
     ...(env.integrity === undefined ? {} : { integrity: env.integrity }),
     now: env.now,
     ...(env.retentionDays === undefined ? {} : { retentionDays: env.retentionDays }),
+    ...(env.stateObserver === undefined ? {} : { observer: env.stateObserver }),
     sources: [`machine:${machine.id}`],
   })
   const derived = store.derive(declaration)

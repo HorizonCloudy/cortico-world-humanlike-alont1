@@ -42,6 +42,9 @@ export interface ModuleFixture {
   /** 声明式界面（#55）与它的资源上限：原样写进模块清单。 */
   readonly uiView?: Readonly<Record<string, unknown>>;
   readonly uiLimits?: Readonly<Record<string, number>>;
+  /** 时间规则（#59）与它的资源上限：原样写进模块清单。 */
+  readonly timeRules?: readonly Record<string, unknown>[];
+  readonly timeLimits?: Readonly<Record<string, number>>;
 }
 
 export interface PackFixture {
@@ -124,6 +127,8 @@ function moduleYaml(module: ModuleFixture): string {
     ...(module.toolLimits === undefined ? [] : [`toolLimits: ${JSON.stringify(module.toolLimits)}`]),
     ...(module.uiView === undefined ? [] : [`uiView: ${JSON.stringify(module.uiView)}`]),
     ...(module.uiLimits === undefined ? [] : [`uiLimits: ${JSON.stringify(module.uiLimits)}`]),
+    ...(module.timeRules === undefined ? [] : [`timeRules: ${JSON.stringify(module.timeRules)}`]),
+    ...(module.timeLimits === undefined ? [] : [`timeLimits: ${JSON.stringify(module.timeLimits)}`]),
     `prompt: modules/${module.id}/prompt.md`,
   ];
   if (tools.length === 0) {

@@ -136,7 +136,7 @@ export const TEST_TOOL_DESCRIPTION =
   '解释包里的 tests/cases.yaml（共享封闭语法；方言由根清单 testsSyntax 决定，缺省 closed）并只跑纯静态子集：validatePack 的错误码、planTurn 的挂载/跳过/冲突、挂载模块的注入正文与通道、成本。词表里归为运行时的键（fixture、settings / grants、input.text / sender / tool、工具回执、状态文件等）需要壳的真实状态，逐条列为「需要壳运行时」跳过，不假装跑过。counterexamples=true 时同时跑工坊自维护的坏包反例集（独立阶段；不通过说明运行器自身有 bug）。只读数据文件，绝不执行包内代码。';
 
 export const SIMULATE_TOOL_DESCRIPTION =
-  '在一段模拟对话上运行共享的声明式规则解释器：逐轮按 planTurn 得到挂载模块，再显示命中规则、执行与被策略挡下的动作、生成的表达、触及的上限与最终状态。只做内存模拟，不执行包内代码，也不读写运行时存档。';
+  '在一段模拟对话上运行共享的声明式规则解释器：逐轮按 planTurn 得到挂载模块，再显示命中规则、执行与被策略挡下的动作、生成的表达、触及的上限与最终状态。每轮可给一个时刻（at）与时区（timezone），用同一份共享时间规则解释器回放到期规则、意图、occurrence 与被硬限制挡住的原因。只做内存模拟，不执行包内代码，也不读写运行时存档。';
 
 export const PACK_TOOL_DESCRIPTION =
   '先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。';
@@ -506,10 +506,10 @@ export class HumanlikeWorkshopWorld implements World {
    */
   private simulate(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
     if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
-    const extra = unknownArgs(args, ['files', 'draft', 'turns', 'state', 'permissions']);
+    const extra = unknownArgs(args, ['files', 'draft', 'turns', 'state', 'permissions', 'timezone']);
     if (extra !== undefined) {
       return failed(
-        `未知参数：${extra}；${TOOL_SIMULATE} 只接受 files、draft、turns、state、permissions`,
+        `未知参数：${extra}；${TOOL_SIMULATE} 只接受 files、draft、turns、state、permissions、timezone`,
       );
     }
     const input = this.readPackFiles(args['files'], args['draft'], ctx);
@@ -521,6 +521,11 @@ export class HumanlikeWorkshopWorld implements World {
     if (!state.ok) return failed(state.reason);
     const permissions = this.simulatedPermissions(args['permissions']);
     if (!permissions.ok) return failed(permissions.reason);
+    const rawTimezone = args['timezone'];
+    if (rawTimezone !== undefined && (typeof rawTimezone !== 'string' || rawTimezone.trim() === '')) {
+      return failed('timezone 必须是非空字符串（IANA 时区名）');
+    }
+    const timezone = typeof rawTimezone === 'string' ? rawTimezone.trim() : undefined;
 
     if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
     const result = validatePack({ files: input.files }, { implementations: WORKSHOP_IMPLEMENTATIONS });
@@ -532,6 +537,7 @@ export class HumanlikeWorkshopWorld implements World {
           turns: turns.value,
           state: state.value,
           permissions: permissions.value,
+          ...(timezone === undefined ? {} : { timezone }),
         }),
       ),
     );
@@ -546,7 +552,7 @@ export class HumanlikeWorkshopWorld implements World {
     const turns: SimulatedTurnInput[] = [];
     for (const [index, item] of value.entries()) {
       if (!isRecord(item)) return { ok: false, reason: `turns[${index}] 必须是对象` };
-      const extra = unknownArgs(item, ['triggers', 'disabled', 'unauthorized']);
+      const extra = unknownArgs(item, ['triggers', 'disabled', 'unauthorized', 'at']);
       if (extra !== undefined) return { ok: false, reason: `turns[${index}] 未知参数：${extra}` };
       const triggers = stringList(item['triggers'], `turns[${index}].triggers`);
       if (!triggers.ok) return triggers;
@@ -554,10 +560,15 @@ export class HumanlikeWorkshopWorld implements World {
       if (!disabled.ok) return disabled;
       const unauthorized = stringList(item['unauthorized'], `turns[${index}].unauthorized`);
       if (!unauthorized.ok) return unauthorized;
+      const rawAt = item['at'];
+      if (rawAt !== undefined && (typeof rawAt !== 'string' || !Number.isFinite(Date.parse(rawAt)))) {
+        return { ok: false, reason: `turns[${index}].at 必须是 ISO 8601 时间字符串` };
+      }
       turns.push({
         triggers: triggers.list,
         disabled: disabled.list,
         unauthorized: unauthorized.list,
+        ...(rawAt === undefined ? {} : { at: rawAt as string }),
       });
     }
     return { ok: true, value: turns };

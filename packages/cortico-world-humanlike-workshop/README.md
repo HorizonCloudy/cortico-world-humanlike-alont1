@@ -35,7 +35,7 @@
 | `workshop_validate` | 对 `files`（路径 + 文本）或 `draft`（草稿目录）跑共享校验器，返回「通过」或逐条 code、文件、字段与原因。 |
 | `workshop_preview` | 对 `files` 或 `draft` 加一轮事件事实（`triggers`，可选 `disabled` / `unauthorized`）跑共享 `planTurn`：`static_prefix` 按开包事实单独规划，`turn_event` / `tool_receipt` 按本轮事实；返回挂载模块、各通道会注入的文本、成本估计、冲突与跳过原因。 |
 | `workshop_test` | 解释 `tests/cases.yaml` 的封闭语法，只跑纯静态子集：校验错误码、挂载/跳过/冲突、注入文本与通道、成本；每条用例给通过/失败/跳过与原因。`fixture` 里的运行时键需要壳的真实状态，逐条跳过并说明。`counterexamples: true` 时同时跑工坊反例集。 |
-| `workshop_simulate` | 在一段模拟对话（`turns`，每轮可给 `triggers` / `disabled` / `unauthorized`）上运行共享规则解释器：逐轮按 `planTurn` 得到挂载模块，显示命中规则、执行与被策略挡下的动作、生成的表达、触及的上限与最终状态。`state` 给初始状态值，`permissions` 给各模块声明的权限。只做内存模拟，不执行包内代码。 |
+| `workshop_simulate` | 在一段模拟对话（`turns`，每轮可给 `triggers` / `disabled` / `unauthorized` / `at`）上运行共享规则解释器：逐轮按 `planTurn` 得到挂载模块，显示命中规则、执行与被策略挡下的动作、生成的表达、触及的上限与最终状态。`state` 给初始状态值，`permissions` 给各模块声明的权限。每轮给了 `at`（ISO 时刻）时，还用同一份共享时间规则解释器回放到期规则、意图、occurrence 与被硬限制挡住的原因；`timezone` 指定回放时区（缺省 UTC）。只做内存模拟，不执行包内代码。 |
 | `workshop_pack` | 先校验，再打成固定命名的分发文件 `<id>-<version>.humanlike.json`（`out` 是目录，默认导出目录），返回清单 sha256、字节数与未绑定能力清单。已存在时必须 `overwrite: true`。 |
 | `workshop_export` | 对 `files` 或 `draft` 重跑共享校验器，通过后打成一个单文件 bundle；`out` 是目标路径，已存在时必须 `overwrite: true`。 |
 | `workshop_import` | 读一个单文件包，核格式版本、清单哈希、包内容与包元信息，再写进草稿目录。来源四选一：`bundle`（本地文件）、`text`（粘贴）、`ffa`（FFA 信封）、`url`（网址，尚未支持，明确拒绝）。`name` 省略时用包 id，目标已存在时必须 `overwrite: true`。 |

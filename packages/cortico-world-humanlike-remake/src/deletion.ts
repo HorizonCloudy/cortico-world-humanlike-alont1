@@ -20,8 +20,10 @@ import type {
   DeletionReport,
   DeletionRequest,
 } from './data-plane.ts';
+import { formatScope } from 'humanlike-playbook-schema';
 import type { ReceiptStore } from './receipts.ts';
 import type { ProactiveScheduler } from './proactive/scheduler.ts';
+import type { TimeRulesEngine } from './time-rules.ts';
 import type { TombstoneLedger } from './tombstones.ts';
 
 /** 脱敏占位：一眼看出是删除造成的，不是原文。 */
@@ -33,6 +35,8 @@ export interface DeletionCascadeOptions {
   readonly tombstones: TombstoneLedger;
   readonly receipts: ReceiptStore;
   readonly proactive: ProactiveScheduler;
+  /** 时间规则的 occurrence 也按作用域清理（可选：单元测试可以只测前两段）。 */
+  readonly timeRules?: TimeRulesEngine;
 }
 
 /** 正文针的最短长度：太短的词（「好」「在」）会命中任何回执。 */
@@ -47,11 +51,13 @@ export class DeletionCascade {
   private readonly tombstones: TombstoneLedger;
   private readonly receipts: ReceiptStore;
   private readonly proactive: ProactiveScheduler;
+  private readonly timeRules: TimeRulesEngine | undefined;
 
   constructor(options: DeletionCascadeOptions) {
     this.tombstones = options.tombstones;
     this.receipts = options.receipts;
     this.proactive = options.proactive;
+    this.timeRules = options.timeRules;
   }
 
   /** 这次删除会在各处命中多少条：不写任何东西。 */
@@ -62,14 +68,18 @@ export class DeletionCascade {
       .all()
       .filter((receipt) => matches(needles, receipt.text, receipt.summary, receipt.error ?? '')).length;
     const { queue, history, reason } = this.proactive.previewRedaction((text) => matches(needles, text));
+    const time = this.timeRules?.previewScopes(scopesOf(request)) ?? { removed: 0, refusals: [] };
     const canRecord = this.tombstones.canRecord();
-    const refusal = canRecord.ok ? reason : canRecord.reason;
+    const refusal = canRecord.ok
+      ? [reason, ...time.refusals].filter((item): item is string => item !== undefined).join('；')
+      : canRecord.reason;
     return {
       tombstones,
       receipts,
       proactiveQueue: queue,
       proactiveHistory: history,
-      ...(refusal === undefined ? {} : { refusal }),
+      timeOccurrences: time.removed,
+      ...(refusal === undefined || refusal === '' ? {} : { refusal }),
     };
   }
 
@@ -108,8 +118,29 @@ export class DeletionCascade {
     } catch (error) {
       refusals.push(`主动联系：${error instanceof Error ? error.message : String(error)}`);
     }
-    return { tombstones, receipts, proactiveQueue, proactiveHistory, refusals };
+    let timeOccurrences = 0;
+    if (this.timeRules !== undefined) {
+      const report = this.timeRules.removeScopes(scopesOf(request));
+      timeOccurrences = report.removed;
+      for (const refusal of report.refusals) refusals.push(`时间规则：${refusal}`);
+    }
+    return {
+      tombstones,
+      receipts,
+      proactiveQueue,
+      proactiveHistory,
+      timeOccurrences,
+      refusals,
+    };
   }
+}
+
+/** 这次删除涉及的已存作用域：occurrence 按作用域文本精确匹配。 */
+function scopesOf(request: DeletionRequest): ReadonlySet<string> {
+  const scopes = new Set<string>();
+  for (const record of request.records) scopes.add(formatScope(record.scope));
+  if (request.scope !== undefined) scopes.add(formatScope(request.scope));
+  return scopes;
 }
 
 /** 这次删除的匹配针：id 的两种写法、正文前缀、被删的人与群。 */

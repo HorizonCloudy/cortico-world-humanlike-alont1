@@ -114,6 +114,9 @@ const ERROR_CODE_NOTES: Record<keyof typeof ERROR_CODES, string> = {
   COLLECTION_LIMIT: 'limits 不是正整数，或高于壳的硬上限',
   COLLECTION_VALUE: '行值或动作里的值规格不合法（未知字段、类型/范围不匹配、引用了未声明的状态/输入）',
   COLLECTION_ACTION: '集合动作形状不对（未声明的集合、操作未允许、id/value/cursor/limit 与 op 不匹配）',
+  TIME_SHAPE: '时间规则声明形状不对（不是数组、为空、条目不是对象或含未知字段）',
+  TIME_RULE: '时间规则不合法（id 重复、时间表字段不匹配、状态/值未声明、文本为空或动作不在词表）',
+  TIME_LIMIT: 'timeLimits 不是正整数、高于壳的硬上限，或规则数与文本长度超过有效上限',
 };
 
 export function schemaText(): string {

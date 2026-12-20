@@ -16,23 +16,30 @@ import {
   applyRuleAction,
   evaluateMachine,
   evaluateRules,
+  evaluateTimeRules,
   machineStateName,
   permissionCovered,
   planTurn,
   resolveStateValue,
   ruleActionPermission,
+  weekdayOfDayKey,
   type ModuleManifest,
   type RuleAction,
   type RuleStateAction,
+  type TimeIntent,
+  type TimeLocalParts,
+  type TimeOccurrences,
+  type TimeStateObservation,
 } from 'humanlike-playbook-schema'
-
-/** 模拟对话的一轮：与壳的当轮事实同一形状。 */
+/** 模拟对话的一轮：与壳的当轮事实同一形状；at 是这一轮的时间（注入时钟）。 */
 export interface SimulatedTurnInput {
   readonly triggers?: readonly string[]
   /** 被停用的模块 id。 */
   readonly disabled?: readonly string[]
   /** 当前未授权的模块 id。 */
   readonly unauthorized?: readonly string[]
+  /** 这一轮的时刻（ISO 8601）；给了才回放时间规则。 */
+  readonly at?: string
 }
 
 /** 模拟输入：模块表、对话、初始状态与每个模块工具声明的权限。 */
@@ -43,6 +50,8 @@ export interface SimulateOptions {
   readonly state?: Readonly<Record<string, Readonly<Record<string, unknown>>>>
   /** 模块 id → 该模块工具声明的权限并集；省略视为无权限。 */
   readonly permissions?: Readonly<Record<string, readonly string[]>>
+  /** 回放时间规则用的时区（IANA）；缺省 UTC。 */
+  readonly timezone?: string
 }
 
 /** 一条实际会执行的动作（权限与包级判据都通过）。 */
@@ -91,6 +100,123 @@ export interface SimulatedMachineTransition {
   readonly reason?: string
 }
 
+/** 时间规则（#59）到期的一条意图：工坊只展示，不发送。 */
+export interface SimulatedTimeIntent extends TimeIntent {
+  readonly moduleId: string
+}
+
+/** 时间规则被挡下的一条：原因码与说明。 */
+export interface SimulatedTimeBlock {
+  readonly moduleId: string
+  readonly ruleId: string
+  readonly code: string
+  readonly reason: string
+}
+
+/**
+ * 一轮的时间回放：注入时钟的那一刻，各模块的到期规则、意图与 occurrence。
+ * 与壳调用同一个共享解释器（evaluateTimeRules），同一输入同一结果。
+ */
+export interface SimulatedTimeTick {
+  readonly at: string
+  readonly timezone: string
+  readonly intents: readonly SimulatedTimeIntent[]
+  readonly blocked: readonly SimulatedTimeBlock[]
+  /** 模块 id → occurrence：展示去重键与起算时刻。 */
+  readonly occurrences: Readonly<Record<string, TimeOccurrences>>
+}
+
+/**
+ * 本地部件：与壳同形（时区由调用方给），工坊不依赖壳的实现。
+ * 时区不合法或部件缺失时 undefined，解释器据此 fail-closed。
+ */
+export function localPartsOf(ms: number, timeZone: string): TimeLocalParts | undefined {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(new Date(ms));
+    const pick = (type: string): number | undefined => {
+      const part = parts.find((item) => item.type === type);
+      if (part === undefined) return undefined;
+      const value = Number(part.value);
+      return Number.isInteger(value) ? value : undefined;
+    };
+    const year = pick('year');
+    const month = pick('month');
+    const day = pick('day');
+    const hour = pick('hour');
+    const minute = pick('minute');
+    if (
+      year === undefined ||
+      month === undefined ||
+      day === undefined ||
+      hour === undefined ||
+      minute === undefined
+    ) {
+      return undefined;
+    }
+    const dayKey = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    const weekday = weekdayOfDayKey(dayKey);
+    if (weekday === undefined) return undefined;
+    // 个别引擎在 h23 下仍给出 24 点表示午夜。
+    return { dayKey, minutes: (hour === 24 ? 0 : hour) * 60 + minute, weekday };
+  } catch {
+    return undefined;
+  }
+}
+
+/** 一个模块在这一 tick 的时间回放：意图、被挡原因与更新后的 occurrence。 */
+function replayTimeRules(input: {
+  readonly module: ModuleManifest;
+  readonly atMs: number;
+  readonly timezone: string;
+  readonly values: Readonly<Record<string, unknown>>;
+  readonly occurrences: TimeOccurrences;
+}):
+  | {
+      readonly intents: SimulatedTimeIntent[];
+      readonly blocked: SimulatedTimeBlock[];
+      readonly occurrences: TimeOccurrences;
+    }
+  | undefined {
+  const rules = input.module.timeRules ?? [];
+  if (rules.length === 0) return undefined;
+  const observations: TimeStateObservation[] = [];
+  for (const rule of rules) {
+    if (rule.schedule.kind !== 'after-state') continue;
+    observations.push({
+      ruleId: rule.id,
+      scopeKey: '',
+      // 工坊只有一个内存值，没有 #52 的多作用域：按声明名的当前值判。
+      inTarget: input.values[rule.schedule.state] === rule.schedule.value,
+      scope: 'workshop',
+    });
+  }
+  const result = evaluateTimeRules({
+    rules,
+    facts: { nowMs: input.atMs, local: localPartsOf(input.atMs, input.timezone) },
+    occurrences: input.occurrences,
+    ...(input.module.timeLimits === undefined ? {} : { limits: input.module.timeLimits }),
+    observations,
+  });
+  return {
+    intents: result.intents.map((intent) => ({ ...intent, moduleId: input.module.id })),
+    blocked: result.blocked.map((block) => ({
+      moduleId: input.module.id,
+      ruleId: block.ruleId,
+      code: block.code,
+      reason: block.reason,
+    })),
+    occurrences: result.occurrences,
+  };
+}
+
 /** 一轮的模拟结果。 */
 export interface SimulatedTurn {
   readonly index: number
@@ -104,6 +230,8 @@ export interface SimulatedTurn {
   readonly limits: readonly SimulatedLimit[]
   /** 状态机的迁移回执（与规则同一轮、同一份权限判定）。 */
   readonly machineTransitions: readonly SimulatedMachineTransition[]
+  /** 时间规则回放（这一轮给了 at 时才有）。 */
+  readonly time?: SimulatedTimeTick
   /** 本轮结束后的状态（模块 id → 状态名 → 值）。 */
   readonly values: Readonly<Record<string, Readonly<Record<string, unknown>>>>
 }
@@ -344,9 +472,12 @@ function replayModule(
  * 返回每轮的命中、动作、跳过、表达、上限记录与最终状态；结果确定。
  */
 export function simulateConversation(options: SimulateOptions): SimulatedTurn[] {
+  const timezone = options.timezone ?? 'UTC'
   let state: Record<string, Record<string, unknown>> = Object.fromEntries(
     Object.entries(options.state ?? {}).map(([moduleId, values]) => [moduleId, { ...values }]),
   )
+  // 时间规则的 occurrence 跨轮保留：这一轮触发后，下一轮看到的是同一份去重键与起算时刻。
+  let timeOccurrences: Record<string, TimeOccurrences> = {}
   const turns: SimulatedTurn[] = []
   options.turns.forEach((turn, index) => {
     const triggers = [...new Set(turn.triggers ?? [])]
@@ -364,11 +495,38 @@ export function simulateConversation(options: SimulateOptions): SimulatedTurn[] 
     const limits: SimulatedLimit[] = []
     const machineTransitions: SimulatedMachineTransition[] = []
     const mounted: string[] = []
+    const timeIntents: SimulatedTimeIntent[] = []
+    const timeBlocked: SimulatedTimeBlock[] = []
+    const atMs = turn.at === undefined ? undefined : Date.parse(turn.at)
+    const tickAt = atMs !== undefined && Number.isFinite(atMs) ? atMs : undefined
 
     for (const mountedModule of plan.mounted) {
       const module = byId.get(mountedModule.id)
       if (module === undefined) continue
       mounted.push(module.id)
+      // 时间回放先于本轮的规则：用的是这一轮开始时的状态值（与壳的 tick 独立于工具调用一致）。
+      if (tickAt !== undefined) {
+        // 与壳的读路径同一规则：显式值优先，其余按声明默认值解析。
+        const valuesAtTick: Record<string, unknown> = {}
+        for (const declaration of module.state ?? []) {
+          valuesAtTick[declaration.name] = resolveStateValue(
+            declaration,
+            state[module.id]?.[declaration.name],
+          ).value
+        }
+        const replay = replayTimeRules({
+          module,
+          atMs: tickAt,
+          timezone,
+          values: valuesAtTick,
+          occurrences: timeOccurrences[module.id] ?? {},
+        })
+        if (replay !== undefined) {
+          timeOccurrences = { ...timeOccurrences, [module.id]: replay.occurrences }
+          timeIntents.push(...replay.intents)
+          timeBlocked.push(...replay.blocked)
+        }
+      }
       if ((module.rules ?? []).length === 0 && module.machine === undefined) continue
       const result = replayModule(
         module,
@@ -397,6 +555,17 @@ export function simulateConversation(options: SimulateOptions): SimulatedTurn[] 
       expressions,
       limits,
       machineTransitions,
+      ...(tickAt === undefined
+        ? {}
+        : {
+            time: {
+              at: new Date(tickAt).toISOString(),
+              timezone,
+              intents: timeIntents,
+              blocked: timeBlocked,
+              occurrences: timeOccurrences,
+            },
+          }),
       values: Object.fromEntries(
         Object.entries(state).map(([moduleId, values]) => [moduleId, { ...values }]),
       ),
@@ -440,11 +609,32 @@ export function renderSimulation(turns: readonly SimulatedTurn[]): string {
     for (const limit of turn.limits) {
       lines.push(`- 上限 ${limit.moduleId}（${limit.reason}）：${limit.message}`)
     }
+    if (turn.time !== undefined) {
+      lines.push(`- 时间 ${turn.time.at}（${turn.time.timezone}）`)
+      for (const intent of turn.time.intents) {
+        lines.push(
+          `  - 意图 ${intent.moduleId}/${intent.ruleId}（${intent.eventKey}）：${intent.content}；${intent.reason}`,
+        )
+      }
+      for (const block of turn.time.blocked) {
+        lines.push(`  - 被挡 ${block.moduleId}/${block.ruleId}（${block.code}）：${block.reason}`)
+      }
+      for (const [moduleId, occurrences] of Object.entries(turn.time.occurrences)) {
+        for (const [key, record] of Object.entries(occurrences)) {
+          lines.push(
+            `  - occurrence ${moduleId}/${key}：lastKey=${record.lastKey ?? '（无）'} ` +
+              `armedAt=${record.armedAt === undefined ? '（无）' : new Date(record.armedAt).toISOString()} ` +
+              `lastFiredAt=${record.lastFiredAt === undefined ? '（无）' : new Date(record.lastFiredAt).toISOString()}`,
+          )
+        }
+      }
+    }
     if (
       turn.hits.length === 0 &&
       turn.skips.length === 0 &&
       turn.machineTransitions.length === 0 &&
-      turn.limits.length === 0
+      turn.limits.length === 0 &&
+      (turn.time === undefined || (turn.time.intents.length === 0 && turn.time.blocked.length === 0))
     ) {
       lines.push('- （没有命中规则）')
     }

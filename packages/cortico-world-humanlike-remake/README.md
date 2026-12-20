@@ -122,6 +122,17 @@
 - **回执与失败**：逐条记 emit / handle / drop / truncate 与确定原因码。坏 schema、越域、未授权、超限、循环、处理器异常各有回执，绝不默认放行；部分成功如实列出。处理器已有副作用却没跑完时按结果未知收尾，不重试；否则事件失败不改变工具调用的成功语义。
 - **当轮内存**：事件队列只在一次工具调用里（World 实例级总线，不落盘），重启即丢。处理器表达可以读事件负载的纯值：`{{event.<字段>}}`。包界面按钮的手动动作没有当轮会话上下文，不派发模块事件（`emit` 步骤记跳过并说明）。
 
+## 时间规则（#59）
+
+模块可以声明时间表（每天 / 每周 / 间隔 / 冷却 / 进入状态后多久），到期时壳只登记一条「想联系」的意图，是否发送仍由主动联系调度决定（静默、间隔、额度、授权、写权都在那里）。
+
+- **声明**：`timeRules` 每条是 `id` + `every` + 时间表字段 + `text` + 可选 `action`（`contact` / `checkin` / `remind` / `celebrate`，只给意图分类，不执行任何动作）。`daily` 用 `at: HH:MM`；`weekly` 再加 `days`（mon…sun）；`interval` 用 `everyMinutes`；`cooldown` 用 `minutes`；`after-state` 用 `state` + `value` + `minutes`（状态必须是本模块已声明的 #52 状态，值要满足它的类型与范围）。
+- **只产生意图**：解释器不写状态、不发事件、不调模型；意图经 `ProactiveScheduler.enqueue` 登记，授权载体是本模块声明 `proactive` 权限的工具，授权身份是 B 级启用期授权。后台 tick 没有会话，`sessionId` 固定是 `background`；没有有效 B 级授权时调度器在发送前复核丢弃，壳不登记新的待确认请求，也不提升级别。
+- **惰性、无每规则定时器**：只在现有的 5 秒 ticker 里求值一次。occurrence 在内存里缓存，第一次见到模块时读一次档；没有到期规则时一次 tick 只做常数次比较，不读盘。规则数、每 tick 检查数、意图数、occurrence 保留数、文本长度与间隔上下限都是硬常量，模块只能在 `timeLimits` 里降低。
+- **occurrence 存档**：`<dataDir>/humanlike-remake/state/<包>/<模块>/time-occurrences.json`，固定小写名，与 #52 状态同一命名空间；写前复读写权，坏档/坏签名整份拒绝（fail-closed），带 RecordIntegrity HMAC；删除级联按作用域清掉 occurrence。
+- **时区与时钟**：时区只取 `WorldContext.timezone`，本地部件复用 `local-time.ts`，比较用绝对毫秒。回拨不触发且幂等（进程内用精确高水位；跨重启以最近一次落盘的高水位为准，去重键本身仍然保证幂等）；前跳只补最近一次；DST 不存在的时刻延后到缺口后的第一个 tick，重复的时刻按本地日期去重；时区变更时保留绝对时刻、清去重键（间隔/冷却照旧，每天/每周在新时区最多再触发一次）。
+- **after-state**：进入目标值时记 `armedAt` 并持久化；同一规则只保留一个 `armedAt`（最近一次进入目标值的状态记录）。重启继续计时，不重新起算；停机期间已过到期时刻的夹到当前，不立即补发。状态离开目标值即解除，再次进入重新起算。
+
 ## 家族包：社交画像（humanlike-social，#18）
 
 内置包 `packs/humanlike-social/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `social`，九个工具：`social_observe`、`social_profile`、`social_recall`、`social_review`、`social_approve`、`social_reject`、`social_forget`、`social_export`、`social_stats`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `social`。

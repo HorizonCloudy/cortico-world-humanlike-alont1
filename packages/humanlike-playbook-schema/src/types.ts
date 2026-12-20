@@ -6,6 +6,7 @@ import type { MachineDeclaration } from './machine.ts'
 import type { PackMeta } from './meta.ts'
 import type { RuleAction, RuleDeclaration, RuleLimits } from './rules.ts'
 import type { StateDeclaration } from './state.ts'
+import type { TimeLimits, TimeRule } from './time.ts'
 import type { ToolLimits } from './tools.ts'
 import type { UiLimits, UiView } from './ui.ts'
 
@@ -177,6 +178,13 @@ export interface ModuleManifest {
   events?: ModuleEvents
   /** 事件资源上限：只能低于壳的硬常量（校验器拒绝更大的值）。 */
   eventLimits?: EventLimits
+  /**
+   * 时间规则（#59）：每天 / 每周 / 间隔 / 冷却 / 进入状态后多久，到期只产生
+   * 「想联系」的意图，是否发送仍由壳的主动联系调度决定。
+   */
+  timeRules?: readonly TimeRule[]
+  /** 时间规则资源上限：只能低于壳的硬常量（校验器拒绝更大的值）。 */
+  timeLimits?: Partial<TimeLimits>
   /** 工具资源上限（#54）：只能低于壳的硬常量（校验器拒绝更大的值）。 */
   toolLimits?: ToolLimits
   /**

@@ -188,7 +188,7 @@
     },
     {
       "name": "workshop_simulate",
-      "description": "在一段模拟对话上运行共享的声明式规则解释器：逐轮按 planTurn 得到挂载模块，再显示命中规则、执行与被策略挡下的动作、生成的表达、触及的上限与最终状态。只做内存模拟，不执行包内代码，也不读写运行时存档。",
+      "description": "在一段模拟对话上运行共享的声明式规则解释器：逐轮按 planTurn 得到挂载模块，再显示命中规则、执行与被策略挡下的动作、生成的表达、触及的上限与最终状态。每轮可给一个时刻（at）与时区（timezone），用同一份共享时间规则解释器回放到期规则、意图、occurrence 与被硬限制挡住的原因。只做内存模拟，不执行包内代码，也不读写运行时存档。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -220,7 +220,7 @@
           },
           "turns": {
             "type": "array",
-            "description": "模拟对话：每轮的触发事实、停用与未授权模块。省略 = 一轮空事实（只命中 always）。",
+            "description": "模拟对话：每轮的触发事实、停用与未授权模块，以及这一轮的时刻（给了 at 才回放时间规则）。省略 = 一轮空事实（只命中 always）。",
             "items": {
               "type": "object",
               "properties": {
@@ -247,6 +247,10 @@
                   },
                   "uniqueItems": true,
                   "description": "当前未授权的模块 id。"
+                },
+                "at": {
+                  "type": "string",
+                  "description": "这一轮的时刻（ISO 8601）：时间规则按它求值，同一输入同一结果。"
                 }
               },
               "additionalProperties": false
@@ -269,6 +273,10 @@
                 "type": "string"
               }
             }
+          },
+          "timezone": {
+            "type": "string",
+            "description": "回放时间规则用的 IANA 时区（如 Asia/Shanghai）；省略按 UTC。"
           }
         },
         "additionalProperties": false

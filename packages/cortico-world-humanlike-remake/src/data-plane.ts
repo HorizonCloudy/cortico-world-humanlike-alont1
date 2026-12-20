@@ -63,6 +63,8 @@ export interface DeletionPreview {
   readonly receipts: number;
   readonly proactiveQueue: number;
   readonly proactiveHistory: number;
+  /** 时间规则里按作用域命中的 occurrence 条数（#59；没有时间规则时省略）。 */
+  readonly timeOccurrences?: number;
   /** 没有密钥/抑制表不可用时的原因；删除仍会执行，但恢复闸会拦导入。 */
   readonly refusal?: string;
 }
@@ -73,6 +75,8 @@ export interface DeletionReport {
   readonly receipts: number;
   readonly proactiveQueue: number;
   readonly proactiveHistory: number;
+  /** 时间规则里按作用域清掉的 occurrence 条数（#59；没有时间规则时省略）。 */
+  readonly timeOccurrences?: number;
   readonly refusals: readonly string[];
 }
 

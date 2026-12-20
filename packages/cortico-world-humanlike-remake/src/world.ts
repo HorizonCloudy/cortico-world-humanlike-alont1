@@ -54,6 +54,7 @@ import {
   manifestEntriesOf,
   isToolBinding,
   effectiveEventLimits,
+  formatScope,
   machineStateName,
   toolLimitsOf,
   truncateText,
@@ -201,7 +202,7 @@ import { FFA_PAIRING_PANEL } from './ffa-pairing/types.ts';
 import { FfaPairing } from './ffa-pairing/pairing.ts';
 import { invokeFfaPairing } from './ffa-pairing/panel.ts';
 import { PACK_UI_PANEL, invokePackUi, packUiRulePlan, type PackUiRuleOutcome, type PackUiStateValue } from './pack-ui.ts';
-import { STATE_PANEL, DeclarativeStateStore, invokeStatePanel } from './declarative-state.ts';
+import { STATE_PANEL, DeclarativeStateStore, invokeStatePanel, stateScopeKey } from './declarative-state.ts';
 import {
   COLLECTIONS_PANEL,
   DeclarativeCollectionStore,
@@ -215,6 +216,7 @@ import { executeRules } from './declarative-actions.ts';
 import { executeMachine, type MachineExecutionResult } from './declarative-machine.ts';
 import { declarativeToolImplementation, declarativeToolLevel } from './declarative-tools.ts';
 import { ModuleEventBus, type ModuleEventDispatch } from './module-events.ts';
+import { TimeRulesEngine, type TimeStateEntry, type TimeStateEntryRead } from './time-rules.ts';
 import type {
   ProactiveAuthorizationCheck,
   ProactiveDeclaration,
@@ -484,6 +486,8 @@ export class HumanlikeRemakeWorld implements World {
   private readonly journal: OperationJournal;
   /** 主动联系调度：唯一持有 pushEvent 的地方（见 proactive/scheduler.ts）。 */
   private readonly proactive: ProactiveScheduler;
+  /** 时间规则（#59）：实例级解释器，只在现有 tick 里求值并登记意图。 */
+  private readonly timeRules: TimeRulesEngine;
   /** 模块事件总线（#57）：World 实例级，不跨部署共享。 */
   private readonly eventBus = new ModuleEventBus();
   /** 只读期间前缀不更新；恢复可写后在下一次取值时补刷新。 */
@@ -600,6 +604,27 @@ export class HumanlikeRemakeWorld implements World {
       integrity,
       onWrite: () => this.baseline.noteWrite(['proactive']),
     });
+    // 时间规则（#59）：只在现有 tick 里求值；意图只能经上面这台调度器登记。
+    this.timeRules = new TimeRulesEngine({
+      clock: this.clock,
+      timezone: () => this.opts.timezone,
+      canWrite: () => this.writerBlocked('proactive'),
+      stateFor: (moduleId) =>
+        new ModuleStateStore(
+          this.stateRoot(),
+          this.packState.ok ? this.packState.pack.playbook.id : '',
+          moduleId,
+          () => this.writerBlocked('proactive'),
+        ),
+      pack: () => this.mountedPack(),
+      modules: () => this.timeRuleModules(),
+      enqueue: (declaration, origin, authorization) =>
+        this.proactive.enqueue(declaration, origin, authorization),
+      enablement: () => this.enablement.id(),
+      integrity,
+      log: (message) => this.host?.log.warn(`人味·重制：${message}`),
+      readStateEntries: (moduleId, declaration) => this.readTimeStateEntries(moduleId, declaration),
+    });
     // 删除抑制表：与完整性签名同一个主密钥做域分离；拿不到密钥时台账拒绝记录
     //（删除仍执行，但恢复闸会拦导入，见 tombstones.ts 文件头）。
     this.tombstones = new TombstoneLedger({
@@ -616,6 +641,7 @@ export class HumanlikeRemakeWorld implements World {
       tombstones: this.tombstones,
       receipts: this.receipts,
       proactive: this.proactive,
+      timeRules: this.timeRules,
     });
     this.implementations = opts.implementations ?? IMPLEMENTATIONS;
     this.packState = this.loadCurrentPack();
@@ -805,6 +831,13 @@ export class HumanlikeRemakeWorld implements World {
     this.refreshWriter();
     // 口风档案只在自己的回复上累计；默认关闭时这里直接返回。
     this.refreshHumanizer();
+    // 时间规则（#59）：惰性求值，只登记意图；没有时间规则时连存档都不读。
+    // 引擎自己 fail-closed；这里再兜一层，绝不让它打断 ticker。
+    try {
+      this.timeRules.tick();
+    } catch (error) {
+      this.host?.log.warn(`人味·重制：时间规则求值失败：${messageOf(error)}`);
+    }
     // 每次刷新都让调度器看一眼：有意图、且静默/间隔/额度都允许时才发送。
     this.pumpProactiveInBackground();
   }
@@ -886,6 +919,63 @@ export class HumanlikeRemakeWorld implements World {
       return typeof name === 'string' ? name.trim().slice(0, 120) : '';
     } catch {
       return '';
+    }
+  }
+
+  /**
+   * 当前挂载、且声明了时间规则的模块。
+   * 与附注、工具同一份挂载计划：不在这里另判一次启用或触发。
+   */
+  private timeRuleModules(): readonly ModuleManifest[] {
+    if (!this.packState.ok) return [];
+    const pack = this.packState.pack;
+    const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
+    const mounted = new Set(plan.mounted.map((item) => item.id));
+    return pack.modules.filter(
+      (module) => mounted.has(module.id) && (module.timeRules?.length ?? 0) > 0,
+    );
+  }
+
+  /**
+   * 时间规则的启动核对：读某状态的全部已存条目（作用域、值、写入时刻）。
+   * 只在挂载/包版本变化后做一次，不在每个 tick 读盘；坏档如实返回原因。
+   */
+  private readTimeStateEntries(
+    moduleId: string,
+    declaration: StateDeclaration,
+  ): TimeStateEntryRead {
+    if (!this.packState.ok) return { ok: false, reason: '当前没有挂载包' };
+    const pack = this.packState.pack;
+    const module = pack.modules.find((item) => item.id === moduleId);
+    if (module === undefined) return { ok: false, reason: `模块不存在：${moduleId}` };
+    const request: ScopeDescriptor = { pack: pack.playbook.id };
+    const store = new DeclarativeStateStore({
+      packId: pack.playbook.id,
+      moduleId,
+      declarations: module.state ?? [],
+      state: new ModuleStateStore(this.stateRoot(), pack.playbook.id, moduleId, () =>
+        this.writerBlocked('proactive'),
+      ),
+      request,
+      dataPlane: this.dataPlaneFor(undefined, 'system'),
+      integrity: this.integrity,
+      now: this.clock.wallNow().getTime(),
+    });
+    try {
+      const entries: TimeStateEntry[] = [];
+      for (const entry of store.readIndex(declaration)) {
+        const archive = store.readArchive(declaration, entry.scope);
+        if (archive.kind !== 'stored' || !archive.visible) continue;
+        entries.push({
+          scopeKey: entry.key,
+          scopeText: formatScope(entry.scope),
+          value: archive.value,
+          at: archive.at,
+        });
+      }
+      return { ok: true, entries };
+    } catch (error) {
+      return { ok: false, reason: `读状态存档失败：${messageOf(error)}` };
     }
   }
 
@@ -2123,6 +2213,7 @@ export class HumanlikeRemakeWorld implements World {
       evaluable: context.turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
       collections: this.collectionPortFor(pack, module, context.state, context.scope, context.dataPlane),
       ...(context.signal === undefined ? {} : { signal: context.signal }),
+      stateObserver: (notice) => this.timeRules.observeStateWrite(notice),
       blocked: context.blocked,
     });
   }
@@ -2193,6 +2284,7 @@ export class HumanlikeRemakeWorld implements World {
       facts: context.turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
       evaluable: context.turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
       ...(context.signal === undefined ? {} : { signal: context.signal }),
+      stateObserver: (notice) => this.timeRules.observeStateWrite(notice),
       blocked: () => {
         if (context.signal?.aborted === true) return '调用已中止，不再写模块状态';
         const disabled = this.moduleDisabledReason(availability.pack, availability.module);
@@ -2646,6 +2738,7 @@ export class HumanlikeRemakeWorld implements World {
             request.subject ?? 'panel',
           ),
         integrity: this.integrity,
+        observer: (notice) => this.timeRules.observeStateWrite(notice),
         ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
       },
       method,
@@ -2845,6 +2938,7 @@ export class HumanlikeRemakeWorld implements World {
       evaluable: new Set(['always']),
       // 手动触发：条件不参与，动作序列只执行一次（不传播）。
       manual: true,
+      stateObserver: (notice) => this.timeRules.observeStateWrite(notice),
       blocked: () => {
         const reason = this.moduleDisabledReason(pack, module);
         if (reason !== undefined) return reason;
@@ -3908,6 +4002,8 @@ export class HumanlikeRemakeWorld implements World {
     this.checkStartupBaseline(host);
     // 新的启用期允许调度器发送；stop 时立刻收回。
     this.proactive.attach();
+    // 时间规则与调度器同一代次：stop 后旧代次不再登记意图。
+    this.timeRules.attach();
     // FFA 配对的生命周期跟随启用期：stop 时中止在途请求并作废内存态。
     this.pairing.start();
     // 新的启用期重新计持有者变化，不在第一轮 refresh 里误报「写权回到本世界」。
@@ -3927,6 +4023,7 @@ export class HumanlikeRemakeWorld implements World {
     this.pairing.stop();
     // 先收回发送权，再断开宿主：在途 pump 的下一次检查不会再推送。
     this.proactive.detach();
+    this.timeRules.detach();
     this.detachHost();
     // 启用期结束：B 级授权与 B/C 待确认请求不再有效（文件里的旧记录下次读入也不匹配）。
     const previous = this.enablement.id();

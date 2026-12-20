@@ -220,6 +220,27 @@ export { PROACTIVE_PANEL } from './proactive/panel.ts';
 export { ProactiveScheduler } from './proactive/scheduler.ts';
 export type { ProactiveFeedbackResult, ProactiveSchedulerOptions } from './proactive/scheduler.ts';
 export {
+  TIME_BACKGROUND_SESSION,
+  TIME_MAX_INTENTS_PER_TICK,
+  TIME_MAX_MODULES_PER_TICK,
+  TIME_OCCURRENCE_STATE_NAME,
+  TIME_OCCURRENCE_VERSION,
+  TimeRulesEngine,
+  intentTtlMs,
+  parseTimeOccurrenceFile,
+  timeLocalParts,
+} from './time-rules.ts';
+export type {
+  TimeOccurrenceFile,
+  TimeOccurrenceRead,
+  TimePackIdentity,
+  TimeRulesEngineOptions,
+  TimeStateEntry,
+  TimeStateEntryRead,
+  TimeTickReport,
+} from './time-rules.ts';
+export type { StateWriteNotice, StateWriteObserver } from './declarative-state.ts';
+export {
   GUARD_INTEGRITY_PREFIX,
   INTEGRITY_SECRET_NAME,
   RecordIntegrity,

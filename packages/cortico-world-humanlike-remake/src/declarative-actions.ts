@@ -47,7 +47,7 @@ import {
 import type { ScopeDescriptor, StateDeclaration } from 'humanlike-playbook-schema'
 import { LEVEL_POLICY, levelOfPermission, type AuthLevel } from './authorization/levels.ts'
 import type { CollectionActionPort } from './declarative-collections.ts'
-import { DeclarativeStateStore } from './declarative-state.ts'
+import { DeclarativeStateStore, type StateWriteObserver } from './declarative-state.ts'
 import type { DataPlanePort } from './data-plane.ts'
 import type { RecordIntegrity } from './integrity.ts'
 import type { ImplementationState } from './state.ts'
@@ -122,6 +122,8 @@ export interface RuleExecutionEnv {
   readonly signal?: AbortSignal
   /** 写权或模块停用的原因；返回字符串即拒绝写。 */
   readonly blocked: () => string | undefined
+  /** 状态写入/删除后的通知（时间规则的 after-state 起算用）。 */
+  readonly stateObserver?: StateWriteObserver
   /** 回执首行的人读名；缺省「规则（模块 <id>）」。声明式工具用它标明动作属于哪个工具。 */
   readonly heading?: string
   /**
@@ -202,6 +204,7 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
     ...(env.integrity === undefined ? {} : { integrity: env.integrity }),
     now: env.now,
     ...(env.retentionDays === undefined ? {} : { retentionDays: env.retentionDays }),
+    ...(env.stateObserver === undefined ? {} : { observer: env.stateObserver }),
     sources: ['declarative-rule'],
   })
 

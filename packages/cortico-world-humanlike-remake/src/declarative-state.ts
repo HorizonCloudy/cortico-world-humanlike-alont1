@@ -122,6 +122,23 @@ export interface StateReadResult {
   readonly reason?: string
 }
 
+/**
+ * 一次状态写入/删除的通知：时间规则（#59）用它维护 after-state 的 armedAt，
+ * 不必每个 tick 重读全部状态。观察者不得抛错、不得改写状态。
+ */
+export interface StateWriteNotice {
+  readonly moduleId: string
+  readonly declaration: StateDeclaration
+  /** 作用域哈希（与存档文件名同一口径）。 */
+  readonly scopeKey: string
+  /** 作用域文本（诊断与会话身份）。 */
+  readonly scopeText: string
+  readonly value: unknown
+  readonly removed: boolean
+}
+
+export type StateWriteObserver = (notice: StateWriteNotice) => void
+
 export interface DeclarativeStateOptions {
   readonly packId: string
   readonly moduleId: string
@@ -135,6 +152,8 @@ export interface DeclarativeStateOptions {
   readonly retentionDays?: number
   /** 来源标签：写进 ScopedState 封装，导出时能说清依据。 */
   readonly sources?: readonly string[]
+  /** 写入/删除后的通知（时间规则维护 after-state）；不得影响写入本身。 */
+  readonly observer?: StateWriteObserver
 }
 
 interface StateIndexFile {
@@ -213,6 +232,23 @@ export class DeclarativeStateStore {
 
   private retentionOf(declaration: StateDeclaration): number | undefined {
     return declaration.retentionDays ?? this.options.retentionDays
+  }
+
+  /** 通知观察者（时间规则）：只带作用域键与文本，不带别的模块的数据。 */
+  private notify(
+    declaration: StateDeclaration,
+    scope: ScopeDescriptor,
+    value: unknown,
+    removed: boolean,
+  ): void {
+    this.options.observer?.({
+      moduleId: this.options.moduleId,
+      declaration,
+      scopeKey: stateScopeKey(scope),
+      scopeText: formatScope(scope),
+      value,
+      removed,
+    })
   }
 
   private decide(
@@ -523,6 +559,7 @@ export class DeclarativeStateStore {
       sources ?? this.options.sources ?? [],
     )
     this.writeIndex(declaration, entries)
+    this.notify(declaration, derived.scope, value, false)
     return { key, scope: derived.scope, at }
   }
 
@@ -579,6 +616,7 @@ export class DeclarativeStateStore {
       false,
     ).remove(name)
     this.dropIndexEntry(declaration, entry.key)
+    this.notify(declaration, entry.scope, envelope.payload.value, true)
     return { removed: true }
   }
 
@@ -681,6 +719,7 @@ export class DeclarativeStateStore {
             false,
             false,
           ).remove(stateValueName(declaration.name, entry.key))
+          this.notify(declaration, entry.scope, envelope.payload.value, true)
           removed += 1
         }
         changed = true
@@ -732,6 +771,8 @@ export interface StatePanelEnvironment {
   readonly integrity?: RecordIntegrity
   /** 包级保留期兜底。 */
   readonly retentionDays?: number
+  /** 状态写入/删除后的通知（时间规则的 after-state 起算用）。 */
+  readonly observer?: StateWriteObserver
 }
 
 function requireWritable(env: StatePanelEnvironment, moduleId: string): void {
@@ -799,6 +840,7 @@ function storeOf(
     ...(env.integrity === undefined ? {} : { integrity: env.integrity }),
     now: env.now(),
     ...(env.retentionDays === undefined ? {} : { retentionDays: env.retentionDays }),
+    ...(env.observer === undefined ? {} : { observer: env.observer }),
     sources: ['declarative-state'],
   })
 }

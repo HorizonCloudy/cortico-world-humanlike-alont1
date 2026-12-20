@@ -48,6 +48,7 @@ import type { ModuleEventDispatch } from './module-events.ts'
 import { IndeterminateExecutionError } from './operation-journal.ts'
 import type { RegisteredImplementation } from './registry.ts'
 import type { ImplementationState } from './state.ts'
+import type { StateWriteObserver } from './declarative-state.ts'
 
 /** 构建声明式工具运行时所需的全部环境；由 World 注入。 */
 export interface DeclarativeToolEnv {
@@ -79,6 +80,8 @@ export interface DeclarativeToolEnv {
   readonly signal?: AbortSignal
   /** 写权或模块停用的原因；返回字符串即拒绝写。 */
   readonly blocked: () => string | undefined
+  /** 状态写入/删除后的通知（时间规则的 after-state 起算用）。 */
+  readonly stateObserver?: StateWriteObserver
 }
 
 /** 工具的权限声明 → 入口授权级别（空声明是最严的 C）。 */
@@ -128,6 +131,7 @@ export function declarativeToolImplementation(env: DeclarativeToolEnv): Register
         args,
         ...(env.collections === undefined ? {} : { collections: env.collections }),
         ...(env.signal === undefined ? {} : { signal: env.signal }),
+        ...(env.stateObserver === undefined ? {} : { stateObserver: env.stateObserver }),
         blocked: env.blocked,
         heading: `工具 ${tool.id} 的动作（模块 ${env.moduleId}）`,
       })
@@ -156,6 +160,7 @@ export function declarativeToolImplementation(env: DeclarativeToolEnv): Register
               facts: env.facts,
               evaluable: env.evaluable,
               ...(env.signal === undefined ? {} : { signal: env.signal }),
+              ...(env.stateObserver === undefined ? {} : { stateObserver: env.stateObserver }),
               blocked: env.blocked,
             })
 

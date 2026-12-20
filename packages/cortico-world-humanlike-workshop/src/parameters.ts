@@ -174,7 +174,7 @@ export const IMPORT_TOOL_PARAMETERS: Record<string, unknown> = {
   additionalProperties: false,
 };
 
-/** 模拟一段对话：包输入 + 每轮事实 + 初始状态 + 模块权限。 */
+/** 模拟一段对话：包输入 + 每轮事实 + 初始状态 + 模块权限 + 时间回放。 */
 export const SIMULATE_TOOL_PARAMETERS: Record<string, unknown> = {
   type: 'object',
   properties: {
@@ -182,13 +182,17 @@ export const SIMULATE_TOOL_PARAMETERS: Record<string, unknown> = {
     turns: {
       type: 'array',
       description:
-        '模拟对话：每轮的触发事实、停用与未授权模块。省略 = 一轮空事实（只命中 always）。',
+        '模拟对话：每轮的触发事实、停用与未授权模块，以及这一轮的时刻（给了 at 才回放时间规则）。省略 = 一轮空事实（只命中 always）。',
       items: {
         type: 'object',
         properties: {
           triggers: stringListProperty('本轮事件事实的触发词（共享词表里的字符串，重复项只算一次）。'),
           disabled: stringListProperty('被停用的模块 id。'),
           unauthorized: stringListProperty('当前未授权的模块 id。'),
+          at: {
+            type: 'string',
+            description: '这一轮的时刻（ISO 8601）：时间规则按它求值，同一输入同一结果。',
+          },
         },
         additionalProperties: false,
       },
@@ -202,6 +206,10 @@ export const SIMULATE_TOOL_PARAMETERS: Record<string, unknown> = {
       type: 'object',
       description: '模块 id → 该模块工具声明的权限并集；用来显示哪些动作会被授权。',
       additionalProperties: { type: 'array', items: { type: 'string' } },
+    },
+    timezone: {
+      type: 'string',
+      description: '回放时间规则用的 IANA 时区（如 Asia/Shanghai）；省略按 UTC。',
     },
   },
   additionalProperties: false,

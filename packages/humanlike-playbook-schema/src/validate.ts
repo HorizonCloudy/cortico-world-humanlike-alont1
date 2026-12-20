@@ -61,6 +61,14 @@ import {
   type ToolLimits,
 } from './tools.ts'
 import {
+  TIME_HARD_LIMITS,
+  TIME_MIN_INTERVAL_MINUTES,
+  effectiveTimeLimits,
+  readTimeLimits,
+  readTimeRules,
+} from './time.ts'
+import type { TimeLimits, TimeRule } from './time.ts'
+import {
   ERROR_CODES,
   INJECTION_CHANNELS,
   MAX_FILES,
@@ -812,6 +820,16 @@ function validateModules(
     // 规则在模块的工具被调用时由壳解释执行：没有工具就没有授权载体，规则永远跑不到。
     const rules = validateRules(doc.rules, path, declarations, tools.length > 0, eventContext, ctx, collectionMap)
     const ruleLimits = validateRuleLimits(doc.ruleLimits, path, ctx)
+    // 时间规则（#59）：先读 timeLimits（只能降低），再按有效上限校验规则。
+    const timeLimits = validateTimeLimits(doc.timeLimits, path, ctx)
+    const timeRules = validateTimeRules(
+      doc.timeRules,
+      path,
+      declarations,
+      effectiveTimeLimits(timeLimits),
+      ctx,
+    )
+    validateTimeAuthorization(timeRules, tools, path, ctx)
     const handlers = validateEventHandlers(
       doc.events,
       new Set(rules.map((rule) => rule.id)),
@@ -864,6 +882,8 @@ function validateModules(
         ? {}
         : { events: { emit: emits, on: handlers } }),
       ...(eventLimits === undefined ? {} : { eventLimits }),
+      ...(timeRules === undefined ? {} : { timeRules }),
+      ...(timeLimits === undefined ? {} : { timeLimits }),
       ...(toolLimits === undefined ? {} : { toolLimits }),
       ...(uiLimits === undefined ? {} : { uiLimits }),
       tools,
@@ -1144,6 +1164,58 @@ function validateMachineLimits(value: unknown, file: string, ctx: Ctx): RuleLimi
     ctx.add(problem.code, problem.message, file, problem.field ?? 'machineLimits')
   }
   return result.limits
+}
+
+/** timeLimits（#59）：包只能降低硬上限；非法值报错并保留硬上限（fail-closed）。 */
+function validateTimeLimits(value: unknown, file: string, ctx: Ctx): Partial<TimeLimits> | undefined {
+  const result = readTimeLimits(value, 'timeLimits')
+  for (const problem of result.problems) {
+    ctx.add(problem.code, problem.message, file, problem.field ?? 'timeLimits')
+  }
+  return result.limits
+}
+
+/**
+ * timeRules（#59）：每天/每周/间隔/冷却/进入状态后多久。
+ * 规则只产生意图，不执行动作；文本与去重键都按模块的有效上限校验。
+ */
+function validateTimeRules(
+  value: unknown,
+  file: string,
+  declarations: ReadonlyMap<string, StateDeclaration>,
+  limits: TimeLimits,
+  ctx: Ctx,
+): TimeRule[] | undefined {
+  if (value === undefined) return undefined
+  const result = readTimeRules(value, declarations, limits, 'timeRules')
+  for (const problem of result.problems) {
+    ctx.add(problem.code, problem.message, file, problem.field ?? 'timeRules')
+  }
+  return result.rules
+}
+
+/**
+ * 时间规则的授权载体：意图必须由一个声明了 proactive 权限的工具承载
+ * （B 级、启用期范围），不新增授权路径。没有这样的工具就不接受 timeRules。
+ */
+function validateTimeAuthorization(
+  timeRules: readonly TimeRule[] | undefined,
+  tools: readonly ModuleTool[],
+  file: string,
+  ctx: Ctx,
+): void {
+  if (timeRules === undefined || timeRules.length === 0) return
+  const canEnqueue = tools.some((tool) =>
+    tool.permissions.some((permission) => permission.startsWith('proactive.')),
+  )
+  if (canEnqueue) return
+  ctx.add(
+    ERROR_CODES.TIME_RULE,
+    '声明了 timeRules 就必须至少有一个声明 proactive 权限的工具（如 builtin.proactive_intent）：' +
+      '意图要经主动联系调度器登记，授权仍按工具判定。',
+    file,
+    'timeRules',
+  )
 }
 
 /**

@@ -120,8 +120,28 @@ test('跨包往返：工坊导出 → 导入草稿 → 壳 plan/apply，字节�
   const shop = await harness(t);
   const shell = shellHarness(t, shellApi);
 
+  // 0. 源草稿：最小包 + 一条时间规则（#59）。两个包共享同一份 schema，
+  //    往返后时间规则必须原样保留，且两端校验都通过。
+  const source = templateFiles('minimal').map((file) =>
+    file.path === 'modules/lookup/module.yaml'
+      ? {
+          ...file,
+          text:
+            `${file.text}` +
+            '  - id: nudge\n' +
+            '    implementation: builtin.proactive_intent\n' +
+            '    permissions: [proactive.contact]\n' +
+            'timeRules:\n' +
+            '  - id: morning\n' +
+            '    every: daily\n' +
+            "    at: '09:00'\n" +
+            '    text: 早上好\n',
+        }
+      : file,
+  );
+
   // 1. 工坊导出。
-  writeDraft(shop.draftsRoot, 'source', templateFiles('minimal'));
+  writeDraft(shop.draftsRoot, 'source', source);
   const exported = await call(shop.world, TOOL_EXPORT, { draft: 'source', out: 'pkg.bundle.json' });
   assert.equal(isFailed(exported), false, textOf(exported));
   const bundlePath = join(exportsDir(shop.dataDir), 'pkg.bundle.json');
@@ -131,7 +151,6 @@ test('跨包往返：工坊导出 → 导入草稿 → 壳 plan/apply，字节�
   };
 
   // 导出只改根清单的 author / credits：其它文件逐字节相同，根清单与 writePackMeta 的结果一致。
-  const source = templateFiles('minimal');
   const expectedRoot = writePackMeta(source, {
     author: 'workshop-tester',
     credits: ['HorizonCloudy', 'ALonT1'],
@@ -170,6 +189,10 @@ test('跨包往返：工坊导出 → 导入草稿 → 壳 plan/apply，字节�
   const installed = shellApi.readPackDirectory(join(shell.userRoot, plan.proposal.incoming.id));
   assert.deepEqual(sortFiles(installed), expected, '安装后的字节与源草稿一致');
   assert.equal(shellApi.fingerprintFiles(installed), plan.proposal.incoming.fingerprint);
+  // 时间规则跨包往返后仍在（共享 schema 在两个包里是同一份）。
+  const installedModule = installed.find((file) => file.path === 'modules/lookup/module.yaml');
+  assert.match(installedModule?.text ?? '', /timeRules:/, '时间规则随包往返保留');
+  assert.match(installedModule?.text ?? '', /proactive_intent/, '主动联系工具随包往返保留');
 
   // 5. 清单哈希：从壳装好的目录再导出，摘要必须不变（稳定 JSON）。
   const reExported = await call(shop.world, TOOL_EXPORT, { files: installed, out: 'again.bundle.json' });
