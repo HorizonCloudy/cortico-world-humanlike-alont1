@@ -151,6 +151,46 @@ export function renderPreview(result: PreviewSuccess): string {
     lines.push('');
   }
 
+  if (result.tools.length > 0) {
+    lines.push(`声明式工具（${result.tools.length} 个；只校验与预览，不执行包内任何代码）：`);
+    for (const item of result.tools) {
+      lines.push(`- ${item.moduleId}/${item.id}：${item.description}`);
+      lines.push(`    权限：${item.permissions.length === 0 ? '无' : item.permissions.join('、')}`);
+      lines.push(
+        `    参数：${
+          item.parameters.length === 0
+            ? '无'
+            : item.parameters
+                .map(
+                  (parameter) =>
+                    `${parameter.name}: ${parameter.type}${parameter.required ? '（必填）' : ''}`,
+                )
+                .join('、')
+        }`,
+      );
+      lines.push(
+        `    动作：${
+          item.actions.length === 0
+            ? '无'
+            : item.actions
+                .map((action) =>
+                  action.type === 'expression'
+                    ? `expression（${action.permission}）`
+                    : `${action.type} ${action.state ?? ''}（${action.permission}）`,
+                )
+                .join('、')
+        }`,
+      );
+      if (item.result !== undefined) lines.push(`    结果模板：${item.result}`);
+      const refs = [
+        ...item.resultRefs.states.map((name) => `state.${name}`),
+        ...item.resultRefs.inputs.map((name) => `input.${name}`),
+      ];
+      if (refs.length > 0) lines.push(`    模板引用：${refs.join('、')}`);
+    }
+    lines.push('');
+  }
+
   lines.push(
     '成本（字符按 Unicode 码点；近似 token = round(UTF-8 字节数 / 2.2)，沿用旧世界养成台的估算，不是壳的能力）：',
   );

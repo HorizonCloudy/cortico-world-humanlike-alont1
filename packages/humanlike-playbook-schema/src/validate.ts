@@ -25,6 +25,12 @@ import type { RuleDeclaration, RuleLimits } from './rules.ts'
 import { STATE_MAX_PER_MODULE, readStateDeclaration } from './state.ts'
 import type { StateDeclaration } from './state.ts'
 import {
+  TOOL_HARD_LIMITS,
+  readDeclarativeTool,
+  readToolLimits,
+  type ToolLimits,
+} from './tools.ts'
+import {
   ERROR_CODES,
   INJECTION_CHANNELS,
   MAX_FILES,
@@ -47,6 +53,7 @@ import type {
   ImplementationInfo,
   JsonObject,
   ModuleManifest,
+  ModuleTool,
   PackSource,
   Playbook,
   ToolBinding,
@@ -472,71 +479,114 @@ function validateTestCases(
   }
 }
 
+/**
+ * tools：模块的工具条目（#54 起是判别联合）。
+ *
+ * - 有 implementation 键：实现绑定，沿用原判据（预审实现、实现要求的权限、input/output 对象）；
+ * - 没有 implementation 键：声明式工具，交给共享包的 readDeclarativeTool（动作序列、
+ *   输入子集、结果模板、资源上限）。
+ *
+ * 两种条目共用同一个 pack 级 id 集合与同一套 id 规则：内层 id 不能占用
+ * humanlike_list / humanlike_exec 的名字或 humanlike_ 前缀。
+ */
 function validateTools(
   value: unknown,
   file: string,
   toolIds: Set<string>,
   implementations: ReadonlyMap<string, ImplementationInfo>,
+  declarations: ReadonlyMap<string, StateDeclaration>,
+  moduleId: string,
+  limits: ToolLimits,
   ctx: Ctx,
-): ToolBinding[] {
-  const tools: ToolBinding[] = []
+): ModuleTool[] {
+  const tools: ModuleTool[] = []
   const list = value === undefined ? [] : value
   if (!Array.isArray(list)) {
     ctx.add(ERROR_CODES.TOOL_SHAPE, 'tools 必须是数组（没有工具就写 []）', file, 'tools')
     return tools
   }
+  if (list.length > limits.maxTools) {
+    ctx.add(
+      ERROR_CODES.TOOL_LIMIT,
+      `一个模块最多 ${limits.maxTools} 个工具条目，现在有 ${list.length} 个`,
+      file,
+      'tools',
+    )
+  }
   for (const raw of list) {
     if (!isRecord(raw)) {
-      ctx.add(ERROR_CODES.TOOL_SHAPE, '工具绑定必须是对象', file, 'tools')
+      ctx.add(ERROR_CODES.TOOL_SHAPE, '工具条目必须是对象', file, 'tools')
       continue
     }
-    let id = ''
-    if (!isNonEmptyString(raw.id)) {
-      ctx.add(ERROR_CODES.TOOL_SHAPE, '工具 id 必须是非空字符串', file, 'tools')
-    } else if (toolIds.has(raw.id)) {
-      ctx.add(ERROR_CODES.DUP_TOOL_ID, `工具 id 重复：${raw.id}`, file, 'tools')
-    } else {
-      toolIds.add(raw.id)
-      id = raw.id
-    }
-
-    let implementation = ''
-    if (!isNonEmptyString(raw.implementation)) {
-      ctx.add(ERROR_CODES.TOOL_SHAPE, 'implementation 必须是非空字符串', file, 'tools')
-    } else {
-      implementation = raw.implementation
-      if (!implementations.has(implementation)) {
-        ctx.add(ERROR_CODES.UNKNOWN_IMPL, `未登记的预审实现：${implementation}`, file, 'tools')
+    const hasImplementation = Object.hasOwn(raw, 'implementation')
+    if (hasImplementation) {
+      const declarativeOnly = ['description', 'actions', 'result'].filter((key) =>
+        Object.hasOwn(raw, key),
+      )
+      if (declarativeOnly.length > 0) {
+        ctx.add(
+          ERROR_CODES.TOOL_SHAPE,
+          `工具条目不能同时是实现绑定与声明式工具（声明式字段：${declarativeOnly.join('、')}）`,
+          file,
+          'tools',
+        )
       }
-    }
 
-    let permissions: string[] = []
-    if (!isStringArray(raw.permissions)) {
-      ctx.add(ERROR_CODES.PERMISSION_MISSING, '必须声明 permissions 字符串数组', file, 'tools')
-    } else {
-      permissions = raw.permissions
-      const required = implementations.get(implementation)?.permissions
-      if (required !== undefined) {
-        const missing = required.filter((permission) => !permissions.includes(permission))
-        if (missing.length > 0) {
-          ctx.add(ERROR_CODES.PERMISSION_MISSING, `缺少实现要求的权限：${missing.join('、')}`, file, 'tools')
+      let id = ''
+      if (!isNonEmptyString(raw.id)) {
+        ctx.add(ERROR_CODES.TOOL_SHAPE, '工具 id 必须是非空字符串', file, 'tools')
+      } else if (toolIds.has(raw.id)) {
+        ctx.add(ERROR_CODES.DUP_TOOL_ID, `工具 id 重复：${raw.id}`, file, 'tools')
+      } else {
+        toolIds.add(raw.id)
+        id = raw.id
+      }
+
+      let implementation = ''
+      if (!isNonEmptyString(raw.implementation)) {
+        ctx.add(ERROR_CODES.TOOL_SHAPE, 'implementation 必须是非空字符串', file, 'tools')
+      } else {
+        implementation = raw.implementation
+        if (!implementations.has(implementation)) {
+          ctx.add(ERROR_CODES.UNKNOWN_IMPL, `未登记的预审实现：${implementation}`, file, 'tools')
         }
       }
-    }
 
-    for (const key of ['input', 'output'] as const) {
-      if (raw[key] !== undefined && !isRecord(raw[key])) {
-        ctx.add(ERROR_CODES.TOOL_SHAPE, `${key} 必须是对象`, file, 'tools')
+      let permissions: string[] = []
+      if (!isStringArray(raw.permissions)) {
+        ctx.add(ERROR_CODES.PERMISSION_MISSING, '必须声明 permissions 字符串数组', file, 'tools')
+      } else {
+        permissions = raw.permissions
+        const required = implementations.get(implementation)?.permissions
+        if (required !== undefined) {
+          const missing = required.filter((permission) => !permissions.includes(permission))
+          if (missing.length > 0) {
+            ctx.add(ERROR_CODES.PERMISSION_MISSING, `缺少实现要求的权限：${missing.join('、')}`, file, 'tools')
+          }
+        }
       }
+
+      for (const key of ['input', 'output'] as const) {
+        if (raw[key] !== undefined && !isRecord(raw[key])) {
+          ctx.add(ERROR_CODES.TOOL_SHAPE, `${key} 必须是对象`, file, 'tools')
+        }
+      }
+
+      tools.push({
+        id,
+        implementation,
+        permissions,
+        ...(isRecord(raw.input) ? { input: raw.input } : {}),
+        ...(isRecord(raw.output) ? { output: raw.output } : {}),
+      })
+      continue
     }
 
-    tools.push({
-      id,
-      implementation,
-      permissions,
-      ...(isRecord(raw.input) ? { input: raw.input } : {}),
-      ...(isRecord(raw.output) ? { output: raw.output } : {}),
-    })
+    const result = readDeclarativeTool(raw, toolIds, declarations, moduleId, limits, 'tools')
+    for (const problem of result.problems) {
+      ctx.add(problem.code, problem.message, file, problem.field ?? 'tools')
+    }
+    if (result.tool !== undefined) tools.push(result.tool)
   }
   return tools
 }
@@ -672,7 +722,19 @@ function validateModules(
       }
     }
 
-    const tools = validateTools(doc.tools, path, toolIds, implementations, ctx)
+    const toolLimits = validateToolLimits(doc.toolLimits, path, ctx)
+    const limits = toolLimits ?? TOOL_HARD_LIMITS
+    const tools = validateTools(
+      doc.tools,
+      path,
+      toolIds,
+      implementations,
+      declarations,
+      moduleId,
+      limits,
+      ctx,
+    )
+    // 声明式工具也是工具：只靠工具回执注入的判据与规则载体判据都认它。
     if (tools.length === 0 && inject.length > 0 && inject.every((channel) => channel === 'tool_receipt')) {
       ctx.add(ERROR_CODES.INJECT_SHAPE, '没有绑定工具，不能只靠工具回执注入', path, 'inject')
     }
@@ -697,6 +759,7 @@ function validateModules(
       ...(state.length === 0 ? {} : { state }),
       ...(rules.length === 0 ? {} : { rules }),
       ...(ruleLimits === undefined ? {} : { ruleLimits }),
+      ...(toolLimits === undefined ? {} : { toolLimits }),
       tools,
     })
   }
@@ -844,6 +907,15 @@ function validateRules(
     if (result.rule !== undefined) rules.push(result.rule)
   })
   return rules
+}
+
+/** toolLimits（#54）：包只能降低硬上限；非法值报错并保留硬上限（fail-closed）。 */
+function validateToolLimits(value: unknown, file: string, ctx: Ctx): ToolLimits | undefined {
+  const result = readToolLimits(value, 'toolLimits')
+  for (const problem of result.problems) {
+    ctx.add(problem.code, problem.message, file, problem.field ?? 'toolLimits')
+  }
+  return result.limits
 }
 
 /** ruleLimits：包只能降低硬上限；非法值报错并保留硬上限（fail-closed）。 */

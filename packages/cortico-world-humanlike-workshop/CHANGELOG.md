@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 声明式工具预览（#54）：模块 `tools` 里的声明式条目进入预览结果与模块目录：id、说明、权限、参数字段、动作与所需权限、结果模板引用；只读声明，不执行动作。`workshop_schema` 同步列出 `E_TOOL_*` 错误码。
 - 规则模拟（#53）：新增只读工具 `workshop_simulate`。在一段模拟对话上调用共享解释器（`evaluateRules` / `applyRuleAction`）与内存状态回放：逐轮显示挂载模块、命中规则、执行/跳过（未授权、包级、类型不合法）/表达/上限与终态；不执行包内代码、不读写运行时存档。`workshop_schema` 同步列出新增的 `E_RULE_*` 错误码。
 - 声明式状态预览（#52）：模块清单的 `state` 声明进入预览结果与模块目录：每条给出类型、默认值、范围/枚举、作用域、是否面板可见、保留期与一个模拟值（只演示类型与范围，动作在 #53 接入）。非法声明由共享校验器按 `E_STATE_*` 拒绝，`workshop_schema` 也列出这些错误码。
 - 独立安装与分发（#40）：入口改为预构建产物 `dist/index.js`（`main` 指它，`files` 带 `dist`，`prepack` 先构建）。共享 `humanlike-playbook-schema` 与 `yaml` 由 esbuild 内联进产物，出包不再带 `workspace:` 依赖，装包时不需要本仓的其它包。新增 `verify:install`：打包 → 解包到空临时目录 → 只靠 tarball import → 用宿主的 `dryMountWorld` 干装载。新增同进程版本登记：另一个 World 的包版本或共享 schema 版本不一致时，`preflight` 拒绝，并写清两个包版本、schema 版本与升级到同一版本的下一步。

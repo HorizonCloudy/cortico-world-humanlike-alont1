@@ -63,6 +63,21 @@ export class PartialExecutionError extends Error {
   }
 }
 
+/**
+ * 结果未知且调用方不应把它当「确定失败」：声明式工具的动作序列在中止、写失败或
+ * 触及上限时可能已有副作用。操作日志按 unknown 收尾，但返回值不带 failed:true
+ * （failed 的契约是「确定失败、没有副作用、可换 operationId 重试」，这里三条都不成立）。
+ */
+export class IndeterminateExecutionError extends Error {
+  readonly report: string
+
+  constructor(report: string) {
+    super(report)
+    this.name = 'IndeterminateExecutionError'
+    this.report = report
+  }
+}
+
 const SUMMARY_LIMIT = 160;
 
 /** 回执摘要：压成一行，超长截断。 */
@@ -303,6 +318,14 @@ export class OperationJournal {
       }
       text = detail === undefined ? outcome.value.text : `${detail}\n\n${outcome.value.text}`;
     } catch (error) {
+      // 声明式工具的动作序列部分成功：同样按结果未知收尾，但不回 failed:true
+      // （那不是「确定失败」，也不允许换 operationId 重试）。
+      if (error instanceof IndeterminateExecutionError) {
+        this.settleUnknown(base, error.report)
+        return {
+          text: `${error.report}\n本次结果未知：不回滚、不重试；同一 operationId 只会返回这条记录，请先人工核对（面板「回执」可按 operationId 查看）。`,
+        }
+      }
       // 声明式动作部分成功：副作用可能已发生，按结果未知收尾，不给重试入口。
       if (error instanceof PartialExecutionError) {
         this.settleUnknown(base, error.report)

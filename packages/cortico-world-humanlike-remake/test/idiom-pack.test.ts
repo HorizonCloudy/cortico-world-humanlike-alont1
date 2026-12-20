@@ -8,7 +8,7 @@ import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'no
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import { utf8Length, validatePack } from 'humanlike-playbook-schema';
+import { isToolBinding, utf8Length, validatePack } from 'humanlike-playbook-schema';
 import type { PackFile } from 'humanlike-playbook-schema';
 import type { EventEnvelope } from 'cortico/core/types.ts';
 import type { HumanlikeRemakeSection } from '../src/index.ts';
@@ -165,9 +165,11 @@ test('样包通过共享校验器：模块触发/通道与工具绑定都合规'
   assert.deepEqual(module.unless, []);
   assert.deepEqual(module.inject, ['turn_event', 'tool_receipt']);
   assert.equal(module.enabledBy, 'lookup.enabled');
-  assert.equal(module.tools[0]?.implementation, 'builtin.local_dictionary');
-  assert.deepEqual(module.tools[0]?.permissions, ['dictionary.read_current_session']);
-  assert.deepEqual(module.tools[0]?.output, { text: 'string' });
+  const first = module.tools[0];
+  assert.ok(first !== undefined && isToolBinding(first), '第一个工具是实现绑定');
+  assert.equal(first.implementation, 'builtin.local_dictionary');
+  assert.deepEqual(first.permissions, ['dictionary.read_current_session']);
+  assert.deepEqual(first.output, { text: 'string' });
 });
 
 /* ── 壳内往返 ───────────────────────────────────────────────────── */

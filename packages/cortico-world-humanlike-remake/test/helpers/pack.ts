@@ -5,9 +5,14 @@ import { dirname, join } from 'node:path';
 
 export interface ToolFixture {
   readonly id: string;
+  /** 有它就是实现绑定；没有就是声明式工具（#54）。 */
   readonly implementation?: string;
   readonly permissions?: readonly string[];
   readonly input?: Record<string, unknown>;
+  /** 声明式工具：说明、动作序列与结果模板。 */
+  readonly description?: string;
+  readonly actions?: readonly Record<string, unknown>[];
+  readonly result?: string;
 }
 
 export interface ModuleFixture {
@@ -27,6 +32,10 @@ export interface ModuleFixture {
   /** 模块的 .js UI 脚本（相对包根）；对应文件写在 PackFixture.code 里。 */
   readonly uiScript?: string;
   readonly tools?: readonly ToolFixture[];
+  /** 声明式状态（#52）与工具上限（#54）：原样写进模块清单。 */
+  readonly state?: readonly Record<string, unknown>[];
+  readonly toolLimits?: Readonly<Record<string, number>>;
+  readonly rules?: readonly Record<string, unknown>[];
 }
 
 export interface PackFixture {
@@ -75,9 +84,16 @@ export function purePromptPack(overrides: Partial<ModuleFixture> = {}): ModuleFi
 function toolYaml(tool: ToolFixture): string[] {
   const lines = [
     `  - id: ${tool.id}`,
-    `    implementation: ${tool.implementation ?? 'builtin.local_dictionary'}`,
     `    permissions: [${(tool.permissions ?? ['dictionary.read_current_session']).join(', ')}]`,
   ];
+  // 有 actions 才是声明式工具；否则仍是实现绑定（缺省绑本地词典，保持旧夹具语义）。
+  if (tool.actions !== undefined) {
+    lines.push(`    description: ${JSON.stringify(tool.description ?? `工具 ${tool.id}`)}`);
+    lines.push(`    actions: ${JSON.stringify(tool.actions)}`);
+    if (tool.result !== undefined) lines.push(`    result: ${JSON.stringify(tool.result)}`);
+  } else {
+    lines.push(`    implementation: ${tool.implementation ?? 'builtin.local_dictionary'}`);
+  }
   if (tool.input !== undefined) lines.push(`    input: ${JSON.stringify(tool.input)}`);
   return lines;
 }
@@ -95,6 +111,9 @@ function moduleYaml(module: ModuleFixture): string {
     ...(module.code === undefined ? [] : [`code: ${module.code}`]),
     ...(module.ui === undefined ? [] : [`ui: ${module.ui}`]),
     ...(module.uiScript === undefined ? [] : [`uiScript: ${module.uiScript}`]),
+    ...(module.state === undefined ? [] : [`state: ${JSON.stringify(module.state)}`]),
+    ...(module.rules === undefined ? [] : [`rules: ${JSON.stringify(module.rules)}`]),
+    ...(module.toolLimits === undefined ? [] : [`toolLimits: ${JSON.stringify(module.toolLimits)}`]),
     `prompt: modules/${module.id}/prompt.md`,
   ];
   if (tools.length === 0) {

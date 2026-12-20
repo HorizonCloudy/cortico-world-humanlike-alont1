@@ -48,11 +48,8 @@ export function toolRef(
 export const samePack = (a: PackIdentity, b: PackIdentity): boolean =>
   a.id === b.id && a.version === b.version;
 
-/** 工具 id 的字符集：键的组件不再靠转义兜底，先在这里限制可写范围。 */
-export const TOOL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
-export function toolIdProblem(id: string): string | undefined {
-  return TOOL_ID_PATTERN.test(id)
-    ? undefined
-    : `工具 id 不合法：${JSON.stringify(id)}（须为 1–128 位字母、数字或 . _ -，且以字母或数字开头）`;
-}
+/**
+ * 工具 id 的字符集与保留命名空间：唯一来源是共享包（#54）。
+ * 内层 id 不能占用 humanlike_ 前缀或 humanlike_list / humanlike_exec 的名字。
+ */
+export { TOOL_ID_PATTERN, toolIdProblem } from 'humanlike-playbook-schema';

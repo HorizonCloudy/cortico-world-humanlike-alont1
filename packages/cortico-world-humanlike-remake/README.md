@@ -85,6 +85,18 @@
 - **expression**：只生成文本，有单项与合计长度上限；只随工具回执返回，不发消息、不调模型。
 - **来源**：状态值封装的 `sources` 标 `rule:<id>` 与 `action:<type>`，导出时能说清依据。
 
+## 声明式工具（#54）
+
+模块可以在清单的 `tools` 里声明两种条目：实现绑定（`implementation`，旧形状）或声明式工具（`id`、`description`、`permissions`、`input`、`actions`、`result`）。模型仍然只看到 `humanlike_list` 与 `humanlike_exec` 两个工具：声明式工具是 `humanlike_exec` 的内层数据，id 在 `humanlike_list` 里列出，不占模型工具名空间。
+
+- **判别与唯一性**：条目有 `implementation` 就是实现绑定；没有就是声明式工具。两种 id 共用 pack 级唯一集合，必须是 1–128 位字母、数字或 `. _ -`，不得占用 `humanlike_` 前缀，也不得与 `humanlike_list` / `humanlike_exec` 同名。
+- **输入子集**：`input` 只收宿主 `checkArgs` 真正执行的键（`type: object`、`properties`、`required`、`additionalProperties`；属性只收 `type` 与说明性的 `description`）。`enum` / `min` / `max` / `pattern` / `items` 等关键字和未知 type 名静态拒绝。校验函数只在共享包 `src/tools.ts` 一处，壳、加载器与工坊共用。
+- **动作**：`actions` 复用 #53 的动作序列与校验（只能引用本模块声明的状态）。工具声明的 `permissions` 必须覆盖每个动作需要的权限。
+- **结果模板**：`result` 只能引用 `{{state.<名>}}`（本模块已声明的状态）与 `{{input.<名>}}`（input 已声明的参数），有总长上限。
+- **执行**：入口按工具权限并集做一次授权；每步再核对权限覆盖与级别，每步之前查中止信号；动作数受上限约束。
+- **部分成功与结果未知**：模板与逐步汇总同时返回，模板不能隐藏汇总。有副作用未跑完（中止、写失败、上限）按结果未知收尾：不返回「确定失败」、不换 operationId，同一 operationId 只重放回执。
+- **上限**：`toolLimits` 可降低共享包的硬常量（`TOOL_HARD_LIMITS`：工具数、动作数、schema 字节/键数/深度、args 字节、模板/回执长度、list 总文本）；高于硬常量被拒绝。
+
 ## 家族包：社交画像（humanlike-social，#18）
 
 内置包 `packs/humanlike-social/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `social`，九个工具：`social_observe`、`social_profile`、`social_recall`、`social_review`、`social_approve`、`social_reject`、`social_forget`、`social_export`、`social_stats`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `social`。

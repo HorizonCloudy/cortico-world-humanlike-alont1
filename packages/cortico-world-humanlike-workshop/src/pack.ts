@@ -18,6 +18,7 @@ import { parse } from 'yaml'
 import {
   BUILTIN_IMPLEMENTATIONS,
   BUILTIN_TURN_NOTE_PROVIDERS,
+  isToolBinding,
   panelDependencies,
   panelEntries,
 } from 'humanlike-playbook-schema'
@@ -104,6 +105,8 @@ export function unboundCapabilities(
 
   for (const module of modules) {
     for (const tool of module.tools) {
+      // 声明式工具（#54）不绑定实现：没有实现可核对，动作与模板已由共享校验器把关。
+      if (!isToolBinding(tool)) continue;
       if (BUILTIN_TURN_NOTE_PROVIDERS.has(tool.implementation)) {
         items.push({
           kind: 'turn_note_provider',

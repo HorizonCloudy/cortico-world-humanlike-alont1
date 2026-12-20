@@ -52,8 +52,21 @@ import {
   triggerTokensOf,
   utf8Length,
   manifestEntriesOf,
+  isToolBinding,
+  toolLimitsOf,
+  truncateText,
+  TOOL_HARD_LIMITS,
 } from 'humanlike-playbook-schema';
-import type { ModuleManifest, PanelFieldSpec, ScopeDescriptor, ToolBinding, TurnFacts, TurnPlan } from 'humanlike-playbook-schema';
+import type {
+  DeclarativeTool,
+  ModuleManifest,
+  ModuleTool,
+  PanelFieldSpec,
+  ScopeDescriptor,
+  ToolBinding,
+  TurnFacts,
+  TurnPlan,
+} from 'humanlike-playbook-schema';
 import { checkArgs, oneStringArg } from './args.ts';
 import { modulePromptText, mountedModulesOfChannel } from './channels.ts';
 import { HUMANLIKE_REMAKE_CONFIG_GROUP, type HumanlikeRemakeSection } from './config.ts';
@@ -186,6 +199,7 @@ import { invokeFfaPairing } from './ffa-pairing/panel.ts';
 import { PACK_UI_PANEL, invokePackUi } from './pack-ui.ts';
 import { STATE_PANEL, invokeStatePanel } from './declarative-state.ts';
 import { executeRules } from './declarative-actions.ts';
+import { declarativeToolImplementation, declarativeToolLevel } from './declarative-tools.ts';
 import type {
   ProactiveAuthorizationCheck,
   ProactiveDeclaration,
@@ -324,8 +338,9 @@ type Availability =
       readonly ok: true;
       readonly pack: LoadedPack;
       readonly module: ModuleManifest;
-      readonly binding: ToolBinding;
-      readonly implementation: RegisteredImplementation;
+      readonly binding: ModuleTool;
+      /** 实现绑定才有；声明式工具在 exec 里按声明构建运行时。 */
+      readonly implementation?: RegisteredImplementation;
     }
   /** 模块本身没问题，只是没有授权：exec 应登记/复用待确认请求，而不是直接拒绝。 */
   | {
@@ -333,8 +348,8 @@ type Availability =
       readonly needsAuthorization: true;
       readonly pack: LoadedPack;
       readonly module: ModuleManifest;
-      readonly binding: ToolBinding;
-      readonly implementation: RegisteredImplementation;
+      readonly binding: ModuleTool;
+      readonly implementation?: RegisteredImplementation;
       readonly reason: string;
     }
   | { readonly ok: false; readonly needsAuthorization?: false; readonly reason: string };
@@ -930,8 +945,13 @@ export class HumanlikeRemakeWorld implements World {
     return { ok: true };
   }
 
-  /** 工具需要哪一级授权：宿主核定，缺省按预审实现的权限；测试可注入判定器。 */
-  private levelOf(binding: ToolBinding): AuthLevel {
+  /**
+   * 工具需要哪一级授权：宿主核定。
+   * 实现绑定按预审实现的权限（测试可注入判定器）；声明式工具按它自己声明的权限，
+   * 取最宽的一级（空声明是 C，fail-closed）。
+   */
+  private levelOf(binding: ModuleTool): AuthLevel {
+    if (!isToolBinding(binding)) return declarativeToolLevel(binding);
     if (this.opts.levelOfTool !== undefined) return this.opts.levelOfTool(binding);
     return requiredLevelOf(this.implementations.get(binding.implementation));
   }
@@ -1061,7 +1081,7 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /** 当前是否有一条可用的授权（含 C 的一次性令牌，但不焚毁）。 */
-  private toolUsable(pack: LoadedPack, module: ModuleManifest, tool: ToolBinding, sessionId?: string): boolean {
+  private toolUsable(pack: LoadedPack, module: ModuleManifest, tool: ModuleTool, sessionId?: string): boolean {
     const ref = this.toolRefOf(pack, tool, module);
     const level = this.levelOf(tool);
     if (sessionId !== undefined && sessionId !== '') {
@@ -1072,7 +1092,7 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /** 包与工具身份的唯一构造点。 */
-  private toolRefOf(pack: LoadedPack, tool: ToolBinding, module?: ModuleManifest): ToolRef {
+  private toolRefOf(pack: LoadedPack, tool: ModuleTool, module?: ModuleManifest): ToolRef {
     return makeToolRef(
       { id: pack.playbook.id, version: pack.playbook.version },
       tool.id,
@@ -1084,15 +1104,16 @@ export class HumanlikeRemakeWorld implements World {
   private targetOf(
     pack: LoadedPack,
     module: ModuleManifest,
-    binding: ToolBinding,
+    binding: ModuleTool,
     sessionId: string,
   ): AuthorizationTarget {
     const level = this.levelOf(binding);
+    const what = isToolBinding(binding) ? binding.implementation : '声明式工具';
     return {
       tool: this.toolRefOf(pack, binding, module),
       sessionId,
       level,
-      reason: `${module.id}/${binding.id}（${binding.implementation}）需要 ${level} 级授权：${levelPurpose(level)}`,
+      reason: `${module.id}/${binding.id}（${what}）需要 ${level} 级授权：${levelPurpose(level)}`,
     };
   }
 
@@ -1208,8 +1229,9 @@ export class HumanlikeRemakeWorld implements World {
         mounted.has(item.id) &&
         item.tools.some(
           (tool) =>
-            tool.implementation === 'builtin.affinity_lookup' ||
-            tool.implementation === 'builtin.affinity_update',
+            isToolBinding(tool) &&
+            (tool.implementation === 'builtin.affinity_lookup' ||
+              tool.implementation === 'builtin.affinity_update'),
         ),
     );
     if (module === undefined) return undefined;
@@ -1344,13 +1366,14 @@ export class HumanlikeRemakeWorld implements World {
       // 提供者也是读取：按本批来信所属的会话判定授权，不借用别的会话的常驻授权。
       const binding = module.tools.find(
         (tool) =>
+          isToolBinding(tool) &&
           TURN_NOTE_PROVIDERS.has(tool.implementation) &&
           this.toolUsable(pack, module, tool, current.sessionKey),
       );
       // 纯提示词模块没有工具绑定：按「包/模块」找它的附注实现（加载期已对账）。
       // 只在模块没有任何工具时回退：有工具但都不可用时附注同样不注入（fail-closed）。
       const providerId =
-        binding?.implementation ??
+        (binding !== undefined && isToolBinding(binding) ? binding.implementation : undefined) ??
         (module.tools.length === 0
           ? TURN_NOTE_MODULE_PROVIDERS.get(`${pack.playbook.id}/${module.id}`)
           : undefined);
@@ -1445,11 +1468,17 @@ export class HumanlikeRemakeWorld implements World {
     // 预设策略先于授权：这个预设不提供的能力，不登记待确认请求，也不读数据。
     const presetBlocked = this.presetBlockReason(pack, binding);
     if (presetBlocked !== undefined) return { ok: false, reason: presetBlocked };
-    const implementation = this.implementations.get(binding.implementation);
-    if (implementation === undefined) return { ok: false, reason: `实现未登记：${binding.implementation}` };
+    // 实现绑定必须有运行时实现；声明式工具没有实现，由 exec 按声明构建。
+    const implementation = isToolBinding(binding)
+      ? this.implementations.get(binding.implementation)
+      : undefined;
+    if (isToolBinding(binding) && implementation === undefined) {
+      return { ok: false, reason: `实现未登记：${binding.implementation}` };
+    }
+    const runtime = implementation === undefined ? {} : { implementation };
 
     if (plan.mounted.some((item) => item.id === module.id)) {
-      return { ok: true, pack, module, binding, implementation };
+      return { ok: true, pack, module, binding, ...runtime };
     }
 
     const skipped = plan.skipped.find((item) => item.id === module.id);
@@ -1461,7 +1490,7 @@ export class HumanlikeRemakeWorld implements World {
         pack,
         module,
         binding,
-        implementation,
+        ...runtime,
         reason: `模块 ${moduleId} 当前未授权`,
       };
     }
@@ -1541,9 +1570,15 @@ export class HumanlikeRemakeWorld implements World {
     const available: string[] = [];
     const requestable: string[] = [];
 
-    const toolLine = (module: ModuleManifest, binding: ToolBinding, usable: boolean): string => {
+    const toolLine = (module: ModuleManifest, binding: ModuleTool, usable: boolean): string => {
       const level = this.levelOf(binding);
-      const implementation = this.implementations.get(binding.implementation);
+      const implementation = isToolBinding(binding)
+        ? this.implementations.get(binding.implementation)
+        : undefined;
+      const what = isToolBinding(binding) ? binding.implementation : '声明式';
+      const description = isToolBinding(binding)
+        ? implementation?.description ?? '实现未登记'
+        : binding.description;
       const permissions = binding.permissions.length > 0 ? binding.permissions.join('、') : '无';
       const policy = LEVEL_POLICY[level];
       const state = usable
@@ -1555,7 +1590,7 @@ export class HumanlikeRemakeWorld implements World {
                 : '需在面板授予会话范围'
               : '每次调用都要在面板确认'
           }`;
-      return `- ${module.id}/${binding.id}（${binding.implementation}）：${implementation?.description ?? '实现未登记'} 权限：${permissions}（${state}）`;
+      return `- ${module.id}/${binding.id}（${what}）：${description} 权限：${permissions}（${state}）`;
     };
 
     for (const mounted of plan.mounted) {
@@ -1609,7 +1644,12 @@ export class HumanlikeRemakeWorld implements World {
     if (requestable.length > 0) {
       lines.push('待授权（调用会登记待确认请求，在面板处理）：', ...requestable);
     }
-    return lines.join('\n');
+    // list 总文本上限：硬常量，包只能降低；取已挂载包所有模块里最严的那个。
+    const listLimit = Math.min(
+      TOOL_HARD_LIMITS.maxListChars,
+      ...pack.modules.map((module) => toolLimitsOf(module.toolLimits).maxListChars),
+    );
+    return truncateText(lines.join('\n'), listLimit);
   }
 
   private async exec(rawArgs: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolOutcome> {
@@ -1789,22 +1829,50 @@ export class HumanlikeRemakeWorld implements World {
     );
     // 规则与工具实现共用一次授权：序列在执行前已按工具的最宽级别判定，
     // 每步只核对「权限覆盖 + 级别」，不再登记新请求、不再焚毁令牌。
-    const implementation = this.implementationWithRules(
-      {
-        pack,
-        module: availability.module,
-        binding: availability.binding,
-        implementation: availability.implementation,
-      },
-      {
-        level: decision.level,
-        turn,
-        scope: scopeFacts.scope,
-        state: moduleState,
-        dataPlane,
-        signal: ctx.signal,
-      },
-    );
+    const runtimeContext = {
+      level: decision.level,
+      turn,
+      scope: scopeFacts.scope,
+      state: moduleState,
+      dataPlane,
+      signal: ctx.signal,
+    };
+    let implementation: RegisteredImplementation;
+    if (isToolBinding(availability.binding)) {
+      const base = availability.implementation;
+      if (base === undefined) {
+        return execRejection(`实现未登记：${availability.binding.implementation}`);
+      }
+      implementation = this.implementationWithRules(
+        {
+          pack,
+          module: availability.module,
+          binding: availability.binding,
+          implementation: base,
+        },
+        runtimeContext,
+      );
+    } else {
+      // 声明式工具：动作序列在壳侧解释，授权、参数、上限与结果汇总见 declarative-tools.ts。
+      implementation = this.declarativeToolRuntime(
+        { pack, module: availability.module, tool: availability.binding },
+        runtimeContext,
+      );
+    }
+
+    // 主动联系意图只有实现绑定能登记：声明式工具的动作词表里没有这类动作。
+    const toolBinding = availability.binding;
+    const proactivePort = isToolBinding(toolBinding)
+      ? (declaration: ProactiveDeclaration): ProactiveEnqueue =>
+          this.enqueueProactive(
+            declaration,
+            pack,
+            availability.module,
+            toolBinding,
+            session.id,
+            decision.level,
+          )
+      : undefined;
 
     // 令牌的焚毁与写权复读在日志里：先落「执行中」，再复读，最后才 consume。
     return this.journal.execute({
@@ -1831,15 +1899,7 @@ export class HumanlikeRemakeWorld implements World {
       panel: this.modulePanelPort(pack, availability.module),
       ...(detail === undefined ? {} : { detail }),
       // 主动联系意图的登记入口：实现只能登记，发送由调度器另行决定。
-      enqueueProactive: (declaration) =>
-        this.enqueueProactive(
-          declaration,
-          pack,
-          availability.module,
-          availability.binding,
-          session.id,
-          decision.level,
-        ),
+      ...(proactivePort === undefined ? {} : { enqueueProactive: proactivePort }),
       ...(token === undefined
         ? {}
         : {
@@ -1920,6 +1980,54 @@ export class HumanlikeRemakeWorld implements World {
         return { text: `${outcome.text}\n\n${result.text}` };
       },
     };
+  }
+
+  /**
+   * 声明式工具的运行时（#54）：把声明、有效上限与本次授权交给 declarative-tools.ts。
+   *
+   * - 与实现绑定同一入口授权（context.level 来自工具声明的权限并集）；
+   * - 动作写入仍走本模块的状态命名空间与数据面，不开第二条写路径；
+   * - 上限是模块 toolLimits 与硬常量的合并值（包只能降低）。
+   */
+  private declarativeToolRuntime(
+    availability: {
+      readonly pack: LoadedPack;
+      readonly module: ModuleManifest;
+      readonly tool: DeclarativeTool;
+    },
+    context: {
+      readonly level: AuthLevel;
+      readonly turn: TurnContext | undefined;
+      readonly scope: ScopeDescriptor;
+      readonly state: ModuleStateStore;
+      readonly dataPlane: DataPlanePort;
+      readonly signal: AbortSignal | undefined;
+    },
+  ): RegisteredImplementation {
+    const retention = this.panelDocumentOf(availability.pack).defaults.get('retentionDays');
+    return declarativeToolImplementation({
+      packId: availability.pack.playbook.id,
+      moduleId: availability.module.id,
+      tool: availability.tool,
+      declarations: availability.module.state ?? [],
+      limits: toolLimitsOf(availability.module.toolLimits),
+      state: context.state,
+      request: context.scope,
+      dataPlane: context.dataPlane,
+      integrity: this.integrity,
+      now: this.clock.wallNow().getTime(),
+      ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+      authorizedLevel: context.level,
+      facts: context.turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
+      evaluable: context.turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
+      ...(context.signal === undefined ? {} : { signal: context.signal }),
+      blocked: () => {
+        if (context.signal?.aborted === true) return '调用已中止，不再写模块状态';
+        const disabled = this.moduleDisabledReason(availability.pack, availability.module);
+        if (disabled !== undefined) return disabled;
+        return this.writerBlocked('implementation-write');
+      },
+    });
   }
 
   /**
@@ -2289,7 +2397,7 @@ export class HumanlikeRemakeWorld implements World {
     const pack = this.packState.pack;
     const owned = MODULE_REGISTRY.implementationIdsOf(MEMORY_MODULE_ID);
     const module = pack.modules.find((item) =>
-      item.tools.some((tool) => owned.includes(tool.implementation)),
+      item.tools.some((tool) => isToolBinding(tool) && owned.includes(tool.implementation)),
     );
     if (module === undefined) throw new Error('当前包没有记忆模块');
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
@@ -2341,7 +2449,9 @@ export class HumanlikeRemakeWorld implements World {
     if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
     const pack = this.packState.pack;
     const module = pack.modules.find((item) =>
-      item.tools.some((tool) => tool.implementation.startsWith('builtin.social_')),
+      item.tools.some(
+        (tool) => isToolBinding(tool) && tool.implementation.startsWith('builtin.social_'),
+      ),
     );
     if (module === undefined) throw new Error('当前包没有社交画像模块');
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
@@ -2373,7 +2483,9 @@ export class HumanlikeRemakeWorld implements World {
     if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
     const pack = this.packState.pack;
     const module = pack.modules.find((item) =>
-      item.tools.some((tool) => tool.implementation.startsWith('builtin.emotion_')),
+      item.tools.some(
+        (tool) => isToolBinding(tool) && tool.implementation.startsWith('builtin.emotion_'),
+      ),
     );
     if (module === undefined) throw new Error('当前包没有情绪模块');
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
@@ -2416,7 +2528,9 @@ export class HumanlikeRemakeWorld implements World {
     if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
     const pack = this.packState.pack;
     const module = pack.modules.find((item) =>
-      item.tools.some((tool) => tool.implementation.startsWith('builtin.corpus_')),
+      item.tools.some(
+        (tool) => isToolBinding(tool) && tool.implementation.startsWith('builtin.corpus_'),
+      ),
     );
     if (module === undefined) throw new Error('当前包没有语料模块');
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
@@ -2640,7 +2754,7 @@ export class HumanlikeRemakeWorld implements World {
   /** 预设策略是否拦下这个工具；放行时 undefined。 */
   private presetBlockReason(
     pack: LoadedPack,
-    binding: ToolBinding,
+    binding: ModuleTool,
     preset: PresetName = this.presetOf(pack),
   ): string | undefined {
     return toolBlockedByPreset(preset, binding);
@@ -2859,7 +2973,13 @@ export class HumanlikeRemakeWorld implements World {
       const promptTokens = Math.round(promptBytes / BYTES_PER_TOKEN);
       const tools = module.tools.filter((tool) => toolBlockedByPreset(settings.preset, tool) === undefined);
       const toolText = tools
-        .map((tool) => JSON.stringify({ id: tool.id, input: tool.input, output: tool.output }))
+        .map((tool) =>
+          JSON.stringify({
+            id: tool.id,
+            input: tool.input,
+            ...(isToolBinding(tool) && tool.output !== undefined ? { output: tool.output } : {}),
+          }),
+        )
         .join('\n');
       const toolsBytes = utf8Length(toolText);
       const moduleToolTokens = Math.round(toolsBytes / BYTES_PER_TOKEN);
@@ -3205,7 +3325,9 @@ export class HumanlikeRemakeWorld implements World {
           moduleId: module.id,
           toolId: binding.id,
           level: this.levelOf(binding),
-          description: this.implementations.get(binding.implementation)?.description ?? '实现未登记',
+          description: isToolBinding(binding)
+            ? this.implementations.get(binding.implementation)?.description ?? '实现未登记'
+            : binding.description,
           permissions: binding.permissions,
         });
       }

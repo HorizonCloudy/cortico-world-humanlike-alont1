@@ -557,6 +557,40 @@ function readCondition(
 }
 
 /**
+ * 校验一段动作序列并归一化。
+ *
+ * 规则（#53）与声明式工具（#54）共用这一份：同样的动作类型、同样的状态引用检查、
+ * 同样的类型匹配与文本上限。max 是这一段的有效动作数上限；subject 只影响给人看的文案。
+ */
+export function readRuleActions(
+  raw: unknown,
+  declarations: ReadonlyMap<string, StateDeclaration>,
+  field: string,
+  max: number = RULE_MAX_ACTIONS,
+  subject = '一条规则',
+): { actions: RuleAction[]; problems: RuleProblem[] } {
+  const problems: RuleProblem[] = []
+  const actions: RuleAction[] = []
+  if (!Array.isArray(raw) || raw.length === 0) {
+    problems.push({ code: ERROR_CODES.RULE_ACTION, message: 'actions 必须是非空数组', field })
+    return { actions, problems }
+  }
+  if (raw.length > max) {
+    problems.push({
+      code: ERROR_CODES.RULE_ACTION,
+      message: `${subject}最多 ${max} 个动作，现在有 ${raw.length} 个`,
+      field,
+    })
+  }
+  raw.forEach((item, index) => {
+    const result = readAction(item, declarations, `${field}[${index}]`)
+    problems.push(...result.problems)
+    if (result.action !== undefined) actions.push(result.action)
+  })
+  return { actions, problems }
+}
+
+/**
  * 校验一条原始规则并归一化。
  * ids 是模块内已出现过的规则 id：合法 id 加进去，重复报 E_DUP_RULE_ID。
  * declarations 是本模块的状态声明：动作与条件只能引用它们。
@@ -606,24 +640,9 @@ export function readRuleDeclaration(
     }
   }
 
-  const actions: RuleAction[] = []
-  const rawActions = raw['actions']
-  if (!Array.isArray(rawActions) || rawActions.length === 0) {
-    problems.push({ code: ERROR_CODES.RULE_ACTION, message: 'actions 必须是非空数组', field })
-  } else {
-    if (rawActions.length > RULE_MAX_ACTIONS) {
-      problems.push({
-        code: ERROR_CODES.RULE_ACTION,
-        message: `一条规则最多 ${RULE_MAX_ACTIONS} 个动作，现在有 ${rawActions.length} 个`,
-        field,
-      })
-    }
-    rawActions.forEach((item, index) => {
-      const result = readAction(item, declarations, `${field}.actions[${index}]`)
-      problems.push(...result.problems)
-      if (result.action !== undefined) actions.push(result.action)
-    })
-  }
+  const actionResult = readRuleActions(raw['actions'], declarations, `${field}.actions`)
+  problems.push(...actionResult.problems)
+  const actions = actionResult.actions
 
   if (problems.length > 0 || typeof id !== 'string') return { problems }
   return {

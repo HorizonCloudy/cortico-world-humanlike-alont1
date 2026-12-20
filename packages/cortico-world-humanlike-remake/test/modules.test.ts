@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { panelSpecs, validatePack } from 'humanlike-playbook-schema';
+import { isToolBinding, panelSpecs, validatePack } from 'humanlike-playbook-schema';
 import type { ModuleManifest } from 'humanlike-playbook-schema';
 import { createModuleRegistry } from '../src/modules/registry.ts';
 import { moduleKeyOf } from '../src/modules/types.ts';
@@ -170,7 +170,7 @@ test('迁移等价：包清单的工具、开关与面板声明与注册表逐�
     const module = result.modules.find((entry) => entry.id === item.moduleId);
     assert.ok(module, `${item.moduleId} 在包里`);
     assert.deepEqual(
-      module.tools.map((tool) => tool.implementation),
+      module.tools.filter(isToolBinding).map((tool) => tool.implementation),
       [...MODULE_REGISTRY.implementationIdsOf(item.moduleId)],
     );
     assert.equal(module.enabledBy, item.switchKey);

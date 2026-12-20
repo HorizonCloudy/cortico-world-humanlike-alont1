@@ -1,8 +1,9 @@
 /** 共享类型：清单、模块、面板、测试用例与校验结果。 */
 import type { ErrorCode, InjectionChannel, PanelFieldType } from './constants.ts'
 import type { PackMeta } from './meta.ts'
-import type { RuleDeclaration, RuleLimits } from './rules.ts'
+import type { RuleAction, RuleDeclaration, RuleLimits } from './rules.ts'
 import type { StateDeclaration } from './state.ts'
+import type { ToolLimits } from './tools.ts'
 
 /** hostApi 接受数字或范围字符串（'6'、'>=6'、'>=6 <7'），语法见 validate。 */
 export type HostApi = number | string
@@ -71,6 +72,42 @@ export interface ToolBinding {
   output?: JsonObject
 }
 
+/** 声明式工具的一个参数：type 是 checkArgs 会执行的类型名（可用 | 组合）。 */
+export interface ToolInputField {
+  readonly type: string
+  readonly description?: string
+}
+
+/**
+ * 声明式工具的输入 schema（#54）：checkArgs 能执行的子集。
+ * 其余关键字（enum / min / max / pattern / items …）由校验器静态拒绝。
+ */
+export interface ToolInputSchema {
+  readonly type: 'object'
+  readonly properties: Readonly<Record<string, ToolInputField>>
+  readonly required: readonly string[]
+  readonly additionalProperties: boolean
+}
+
+/**
+ * 声明式工具（#54）：模块自己声明的工具，不绑定实现。
+ *
+ * - actions：复用 #53 的动作序列，每步独立过权限核对；
+ * - input：参数子集校验；result：只引用已声明状态与已声明输入的模板；
+ * - 模型仍只经 humanlike_exec 调用它，id 在 humanlike_list 里列出。
+ */
+export interface DeclarativeTool {
+  readonly id: string
+  readonly description: string
+  readonly permissions: readonly string[]
+  readonly input?: ToolInputSchema
+  readonly actions: readonly RuleAction[]
+  readonly result?: string
+}
+
+/** 模块里的一个工具条目：实现绑定或声明式工具，二选一。 */
+export type ModuleTool = ToolBinding | DeclarativeTool
+
 export interface ModuleManifest {
   id: string
   /** 触发表达：旧包是触发词数组；新包可用 { all, any, none } 布尔树。 */
@@ -117,7 +154,10 @@ export interface ModuleManifest {
   rules?: readonly RuleDeclaration[]
   /** 规则资源上限：只能低于壳的硬常量（校验器拒绝更大的值）。 */
   ruleLimits?: RuleLimits
-  tools: readonly ToolBinding[]
+  /** 工具资源上限（#54）：只能低于壳的硬常量（校验器拒绝更大的值）。 */
+  toolLimits?: ToolLimits
+  /** 工具条目：实现绑定或声明式工具，共用 pack 级 id 集合。 */
+  tools: readonly ModuleTool[]
 }
 
 /** 面板字段。校验器强制 label/description/storage/privacy/recover/default 都在。 */

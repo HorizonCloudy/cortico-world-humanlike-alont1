@@ -3,10 +3,17 @@
  *
  * 权限取「包声明 ∪ 预审实现要求」的并集：包多报的权限也要给人看（它可能影响
  * 将来的实现核定），实现要求的权限更不能因包少报而消失。
- * 工具级别仍按实现核定（与授权服务同一套 requiredLevelOf），不按包自报。
+ * 实现绑定的工具级别按实现核定（与授权服务同一套 requiredLevelOf），不按包自报；
+ * 声明式工具没有实现，级别按它声明的权限取最宽（与壳 levelOf 同一张表）。
  */
-import type { ImplementationInfo, ModuleManifest } from 'humanlike-playbook-schema';
-import { LEVEL_POLICY, requiredLevelOf, type AuthLevel } from '../authorization/levels.ts';
+import { isToolBinding, type ImplementationInfo, type ModuleManifest } from 'humanlike-playbook-schema';
+import {
+  LEVEL_POLICY,
+  levelOfPermission,
+  maxLevel,
+  requiredLevelOf,
+  type AuthLevel,
+} from '../authorization/levels.ts';
 import { byCodePoints } from '../util.ts';
 
 export interface PackToolSummary {
@@ -59,17 +66,29 @@ export function summarizePack(
 ): PackSummary {
   const tools = new Map<string, PackToolSummary>();
   for (const module of modules) {
-    for (const binding of module.tools) {
-      const implementation = implementations.get(binding.implementation);
-      const permissions = [
-        ...new Set([...binding.permissions, ...(implementation?.permissions ?? [])]),
-      ].sort(byCodePoints);
-      tools.set(binding.id, {
-        toolId: binding.id,
+    for (const tool of module.tools) {
+      if (isToolBinding(tool)) {
+        const implementation = implementations.get(tool.implementation);
+        const permissions = [
+          ...new Set([...tool.permissions, ...(implementation?.permissions ?? [])]),
+        ].sort(byCodePoints);
+        tools.set(tool.id, {
+          toolId: tool.id,
+          moduleId: module.id,
+          implementation: tool.implementation,
+          permissions,
+          level: requiredLevelOf(implementation),
+        });
+        continue;
+      }
+      // 声明式工具没有实现：级别取声明权限里最宽的一级（与壳 levelOf 同一张表）。
+      const permissions = [...new Set(tool.permissions)].sort(byCodePoints);
+      tools.set(tool.id, {
+        toolId: tool.id,
         moduleId: module.id,
-        implementation: binding.implementation,
+        implementation: 'declarative',
         permissions,
-        level: requiredLevelOf(implementation),
+        level: maxLevel(tool.permissions.map((permission) => levelOfPermission(permission))),
       });
     }
   }

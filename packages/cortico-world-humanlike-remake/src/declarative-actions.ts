@@ -68,6 +68,8 @@ export interface RuleExecutionResult {
   readonly hits: readonly string[]
   readonly steps: readonly RuleStepReceipt[]
   readonly expressions: readonly string[]
+  /** 执行后的状态快照：已执行的动作生效，跳过的保持原值；结果模板与诊断用它。 */
+  readonly values: Readonly<Record<string, unknown>>
   /** 给人看的回执正文；没有命中时为空串。 */
   readonly text: string
 }
@@ -95,6 +97,8 @@ export interface RuleExecutionEnv {
   readonly signal?: AbortSignal
   /** 写权或模块停用的原因；返回字符串即拒绝写。 */
   readonly blocked: () => string | undefined
+  /** 回执首行的人读名；缺省「规则（模块 <id>）」。声明式工具用它标明动作属于哪个工具。 */
+  readonly heading?: string
 }
 
 const levelRank = (level: AuthLevel): number => LEVEL_POLICY[level].rank
@@ -142,7 +146,7 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
   const lines: string[] = []
 
   if (env.rules.length === 0) {
-    return { kind: 'clean', hits, steps, expressions, text: '' }
+    return { kind: 'clean', hits, steps, expressions, values: {}, text: '' }
   }
   if (aborted(env.signal)) {
     return {
@@ -150,6 +154,7 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
       hits,
       steps,
       expressions,
+      values: {},
       text: '- 停止：调用已中止，规则未执行',
     }
   }
@@ -198,9 +203,13 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
       hits,
       steps,
       expressions,
+      values: {},
       text: `规则未执行：状态存档不可用（${reason}）。坏档整份拒绝，不当作空值。`,
     }
   }
+
+  // 实际执行后的快照：模板只能看到真正落盘的值，不拿解释器的模拟值冒充。
+  const appliedValues: Record<string, unknown> = { ...values }
 
   const evaluation: RuleEvaluation = evaluateRules({
     rules: env.rules,
@@ -339,6 +348,7 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
       failedReason = reason
       break
     }
+    appliedValues[declaration.name] = applied.value
     steps.push({
       ruleId: change.ruleId,
       actionIndex: change.actionIndex,
@@ -368,7 +378,9 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
   }
 
   if (hits.length > 0) {
-    lines.unshift(`规则（模块 ${env.moduleId}）：命中 ${[...new Set(hits)].join('、')}`)
+    lines.unshift(
+      `${env.heading ?? `规则（模块 ${env.moduleId}）`}：命中 ${[...new Set(hits)].join('、')}`,
+    )
   }
   for (const step of steps) {
     if (step.status === 'executed') {
@@ -400,7 +412,7 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
         : limitReason !== undefined || steps.some((step) => step.status === 'skipped')
           ? 'skipped'
           : 'clean'
-  return { kind, hits, steps, expressions, text: lines.join('\n') }
+  return { kind, hits, steps, expressions, values: appliedValues, text: lines.join('\n') }
 }
 
 /** 规则条件里的触发词（when + unless），诊断与可评估性判定共用。 */

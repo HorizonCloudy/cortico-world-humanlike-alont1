@@ -11,7 +11,7 @@
  * - 授权确认、拒绝、授予、撤销永远不经过这条桥：这里有一份独立的硬拒名单，
  *   不依赖浏览器端的白名单。
  */
-import type { ModuleManifest } from 'humanlike-playbook-schema';
+import { isToolBinding, type ModuleManifest } from 'humanlike-playbook-schema';
 import type { LoadedPack } from './loader.ts';
 
 /** 包 UI 面板 id；world.ts 的面板声明与浏览器端产物共用。 */
@@ -227,7 +227,8 @@ export function packUiAction(env: PackUiEnvironment, args: unknown[]): unknown {
       reads: [...(module.reads ?? [])],
       tools: module.tools.map((tool) => ({
         id: tool.id,
-        implementation: tool.implementation,
+        // 声明式工具没有实现：如实给 null，不编一个实现名。
+        implementation: isToolBinding(tool) ? tool.implementation : null,
         permissions: [...tool.permissions],
       })),
     };

@@ -71,10 +71,14 @@ export type { PlanConflict, SkippedModule, TurnFacts, TurnPlan } from './plan.ts
 export type {
   HostApi,
   ImplementationInfo,
+  DeclarativeTool,
   ModuleManifest,
+  ModuleTool,
   PackFile,
   Playbook,
   ToolBinding,
+  ToolInputField,
+  ToolInputSchema,
   ValidationIssue,
   ValidationResult,
   WhenExpr,
@@ -181,6 +185,7 @@ export {
   evaluateRules,
   expressionStateRefs,
   permissionCovered,
+  readRuleActions,
   readRuleDeclaration,
   readRuleLimits,
   renderRuleExpression,
@@ -210,6 +215,35 @@ export type {
   RuleStateAction,
   RuleStop,
 } from './rules.ts'
+export {
+  RESERVED_TOOL_IDS,
+  RESERVED_TOOL_PREFIX,
+  TOOL_DESCRIPTION_MAX,
+  TOOL_HARD_LIMITS,
+  TOOL_ID_PATTERN,
+  TOOL_INPUT_KEY_PATTERN,
+  TOOL_INPUT_TYPES,
+  TOOL_LIMIT_KEYS,
+  TOOL_RESULT_REF,
+  argsBytesProblem,
+  checkToolArgs,
+  isDeclarativeTool,
+  isToolBinding,
+  jsonBytes,
+  permissionProblem,
+  readDeclarativeTool,
+  readInputType,
+  readToolInput,
+  readToolLimits,
+  readToolResult,
+  renderToolResult,
+  toolActionsAsRule,
+  toolIdProblem,
+  toolLimitsOf,
+  toolResultRefs,
+  truncateText,
+} from './tools.ts'
+export type { ToolInputType, ToolLimitKey, ToolLimits, ToolProblem } from './tools.ts'
 export { classifyFile, fileManifestText, isPackFileKind } from './files.ts'
 export type { FileManifestEntry } from './files.ts'
 export {

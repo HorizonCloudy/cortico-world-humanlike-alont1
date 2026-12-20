@@ -22,20 +22,26 @@ import {
   INJECTION_CHANNELS,
   INJECTION_DELIVERY,
   TRIGGER_VOCABULARY,
+  isDeclarativeTool,
+  isToolBinding,
   normalizePath,
   planTurn,
   requiresUnmetHint,
+  ruleActionPermission,
   stateScopeText,
+  toolResultRefs,
   utf8Length,
   validatePack,
 } from 'humanlike-playbook-schema';
 import type {
+  DeclarativeTool,
   InjectionChannel,
   InjectionDelivery,
   ModuleManifest,
   PackFile,
   PlanConflict,
   Playbook,
+  RuleAction,
   SkippedModule,
   StateDeclaration,
   StateScopeWord,
@@ -136,11 +142,47 @@ export interface StatePreview {
   readonly simulatedNote: string;
 }
 
+/** 声明式工具的一个参数：名字、类型、是否必填与说明。 */
+export interface ToolParameterPreview {
+  readonly name: string;
+  readonly type: string;
+  readonly required: boolean;
+  readonly description?: string;
+}
+
+/** 声明式工具的一个动作：类型、目标状态、需要的权限与表达正文。 */
+export interface ToolActionPreview {
+  readonly type: RuleAction['type'];
+  readonly state?: string;
+  readonly permission: string;
+  readonly text?: string;
+}
+
+/**
+ * 一条声明式工具的预览（#54）：只读声明，不执行任何动作。
+ * resultRefs 是模板真正引用的状态与输入，校验器已保证它们都已声明。
+ */
+export interface ToolPreview {
+  readonly moduleId: string;
+  readonly id: string;
+  readonly description: string;
+  readonly permissions: readonly string[];
+  readonly parameters: readonly ToolParameterPreview[];
+  readonly actions: readonly ToolActionPreview[];
+  readonly result?: string;
+  readonly resultRefs: {
+    readonly states: readonly string[];
+    readonly inputs: readonly string[];
+  };
+}
+
 export interface PreviewSuccess {
   readonly ok: true;
   readonly playbook: { readonly id: string; readonly version: string };
   /** 声明式状态：每条声明的类型、默认值、范围、作用域与模拟值。 */
   readonly state: readonly StatePreview[];
+  /** 声明式工具：id、说明、参数字段、动作与模板引用（只预览，不执行）。 */
+  readonly tools: readonly ToolPreview[];
   /** 包级 always 文件：不属于任何模块，但进静态前缀。 */
   readonly alwaysPrompt?: InjectionEntry;
   /** 开包时的静态前缀规划（always + speaker_unknown + 停用/未授权）。 */
@@ -308,7 +350,10 @@ function operandText(key: 'all' | 'any' | 'none', operand: WhenOperand): string 
 function catalogText(playbook: Playbook, modules: readonly ModuleManifest[]): string {
   const lines = [`包 ${playbook.id}@${playbook.version} 的模块目录：`];
   for (const module of modules) {
-    const tools = module.tools.map((tool) => `${tool.id}(${tool.implementation})`).join('、') || '无';
+    const tools =
+      module.tools
+        .map((tool) => `${tool.id}(${isToolBinding(tool) ? tool.implementation : '声明式'})`)
+        .join('、') || '无';
     lines.push(
       [
         `- ${module.id}`,
@@ -365,6 +410,35 @@ export function simulateStateValue(declaration: StateDeclaration): {
   }
 }
 
+/**
+ * 一条声明式工具的预览：只读声明，不跑动作。
+ * 动作用的权限名由共享包 ruleActionPermission 给出（与壳同一份），不在这里拼字符串。
+ */
+function toolPreviewOf(moduleId: string, tool: DeclarativeTool): ToolPreview {
+  const parameters = Object.entries(tool.input?.properties ?? {}).map(([name, field]) => ({
+    name,
+    type: field.type,
+    required: (tool.input?.required ?? []).includes(name),
+    ...(field.description === undefined ? {} : { description: field.description }),
+  }));
+  const actions = tool.actions.map((action) => ({
+    type: action.type,
+    ...(action.type === 'expression' ? { text: action.text } : { state: action.state }),
+    permission: ruleActionPermission(action, moduleId),
+  }));
+  const refs = tool.result === undefined ? { states: [], inputs: [] } : toolResultRefs(tool.result);
+  return {
+    moduleId,
+    id: tool.id,
+    description: tool.description,
+    permissions: [...tool.permissions],
+    parameters,
+    actions,
+    ...(tool.result === undefined ? {} : { result: tool.result }),
+    resultRefs: { states: refs.states, inputs: refs.inputs },
+  };
+}
+
 /** 一条状态声明的预览：声明原样 + 作用域文字 + 模拟值。 */
 function statePreviewOf(moduleId: string, declaration: StateDeclaration): StatePreview {
   const simulated = simulateStateValue(declaration);
@@ -402,7 +476,9 @@ function listText(
     invariant(module !== undefined, `可用能力清单里出现了包内不存在的模块：${item.id}`);
     lines.push(`- ${item.id}：模块（通道：${item.channels.join('、')}）`);
     for (const tool of module.tools) {
-      lines.push(`- ${item.id}/${tool.id}（${tool.implementation}）`);
+      lines.push(
+        `- ${item.id}/${tool.id}（${isToolBinding(tool) ? tool.implementation : '声明式'}）`,
+      );
     }
   }
   return lines.join('\n');
@@ -419,9 +495,14 @@ export function previewPack(files: readonly PackFile[], facts: TurnFacts): Previ
   const byId = new Map(modules.map((module) => [module.id, module] as const));
   const texts = textByPath(files);
   const notes: string[] = [];
-  // 状态声明按模块顺序展开：同一份清单在壳与工坊得到同一个顺序。
+  // 状态与工具声明按模块顺序展开：同一份清单在壳与工坊得到同一个顺序。
   const state = modules.flatMap((module) =>
     (module.state ?? []).map((declaration) => statePreviewOf(module.id, declaration)),
+  );
+  const tools = modules.flatMap((module) =>
+    module.tools
+      .filter(isDeclarativeTool)
+      .map((declaration) => toolPreviewOf(module.id, declaration)),
   );
 
   // 开包事实：always 恒真，没有当轮上下文（speaker_unknown），再叠加停用与授权。
@@ -539,6 +620,7 @@ export function previewPack(files: readonly PackFile[], facts: TurnFacts): Previ
     ok: true,
     playbook: { id: playbook.id, version: playbook.version },
     state,
+    tools,
     ...(alwaysPrompt === undefined ? {} : { alwaysPrompt }),
     staticPrefix: staticPreview.section,
     turn: turnPreview.section,
