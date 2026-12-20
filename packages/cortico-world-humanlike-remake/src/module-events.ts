@@ -42,11 +42,12 @@ import {
 } from 'humanlike-playbook-schema'
 import type { AuthLevel } from './authorization/levels.ts'
 import { executeRules } from './declarative-actions.ts'
+import type { CollectionActionPort } from './declarative-collections.ts'
 import { executeMachine } from './declarative-machine.ts'
 import type { DataPlanePort } from './data-plane.ts'
 import type { RecordIntegrity } from './integrity.ts'
 import type { LoadedPack } from './loader.ts'
-import { ModuleStateStore } from './state.ts'
+import { ModuleStateStore, type ImplementationState } from './state.ts'
 import type { ModuleManifest } from 'humanlike-playbook-schema'
 
 /** 一次派发的结果：链回执 + 供工具回执使用的摘要。 */
@@ -85,6 +86,11 @@ export interface ModuleEventEnv {
   readonly moduleDisabled: (moduleId: string) => string | undefined
   /** 写权或全局写闸的原因；返回字符串即拒绝写。 */
   readonly writerBlocked: () => string | undefined
+  /** 集合动作端口（#60）：按处理器模块与它的命名空间构造；没有声明集合时返回 undefined。 */
+  readonly collectionsFor?: (
+    moduleId: string,
+    state: ImplementationState,
+  ) => CollectionActionPort | undefined
   /**
    * 接收方范围：生产恒为当轮范围（缺省）。
    * 只有诊断与测试会注入别的范围，用来验证跨包 / 跨会话 / 跨人不投递。
@@ -255,6 +261,7 @@ export class ModuleEventBus {
     })
 
     try {
+      const collections = env.collectionsFor?.(module.id, state)
       const result = executeRules({
         packId: env.pack.playbook.id,
         moduleId: module.id,
@@ -278,6 +285,7 @@ export class ModuleEventBus {
         authorizedLevel: env.level,
         facts: env.facts,
         evaluable: env.evaluable,
+        ...(collections === undefined ? {} : { collections }),
         // 负载只以纯值进入表达；来源标记留在信封里，不进模板。
         event: eventPayloadValues(step.envelope.payload),
         ...(env.signal === undefined ? {} : { signal: env.signal }),
@@ -317,6 +325,7 @@ export class ModuleEventBus {
               authorizedLevel: env.level,
               facts: env.facts,
               evaluable: env.evaluable,
+              ...(collections === undefined ? {} : { collections }),
               ...(env.signal === undefined ? {} : { signal: env.signal }),
               blocked,
               heading: `事件 ${step.envelope.event} 的状态机（模块 ${module.id}）`,

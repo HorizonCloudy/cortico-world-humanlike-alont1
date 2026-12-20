@@ -42,6 +42,7 @@ import {
   type ScopeSourceTag,
 } from './scope.ts'
 import type { StateDeclaration } from './state.ts'
+import type { CollectionDeclaration } from './collections.ts'
 
 /* ── 事件名 ─────────────────────────────────────────────────────── */
 
@@ -853,6 +854,7 @@ export function readEventHandler(
   declarations: ReadonlyMap<string, StateDeclaration>,
   emitContext: RuleEmitContext,
   field: string,
+  collections?: ReadonlyMap<string, CollectionDeclaration>,
 ): { handler?: EventHandlerDeclaration; problems: RuleProblem[] } {
   const problems: RuleProblem[] = []
   if (!isRecord(raw)) {
@@ -914,6 +916,7 @@ export function readEventHandler(
       EVENT_HARD_LIMITS.maxActionsPerHandler,
       '一个事件处理器',
       emitContext,
+      collections === undefined ? {} : { collections },
     )
     problems.push(...result.problems)
     actions = result.actions

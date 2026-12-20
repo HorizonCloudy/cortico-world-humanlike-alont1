@@ -36,6 +36,7 @@ import {
 } from 'humanlike-playbook-schema'
 import type { AuthLevel } from './authorization/levels.ts'
 import { executeRules, stepPermissionVerdict, type RuleStepReceipt } from './declarative-actions.ts'
+import type { CollectionActionPort } from './declarative-collections.ts'
 import { DeclarativeStateStore, type StateArchiveRead } from './declarative-state.ts'
 import type { DataPlanePort } from './data-plane.ts'
 import type { RecordIntegrity } from './integrity.ts'
@@ -97,6 +98,8 @@ export interface MachineExecutionEnv {
   readonly authorizedLevel: AuthLevel
   readonly facts: ReadonlySet<string>
   readonly evaluable: ReadonlySet<string>
+  /** 集合动作端口（#60）：迁移动作里的集合操作交给壳的集合存储。 */
+  readonly collections?: CollectionActionPort
   readonly signal?: AbortSignal
   readonly blocked: () => string | undefined
   readonly heading?: string
@@ -359,6 +362,7 @@ export function executeMachine(env: MachineExecutionEnv): MachineExecutionResult
       authorizedLevel: env.authorizedLevel,
       facts: env.facts,
       evaluable: env.evaluable,
+      ...(env.collections === undefined ? {} : { collections: env.collections }),
       ...(env.signal === undefined ? {} : { signal: env.signal }),
       blocked: env.blocked,
       manual: true,

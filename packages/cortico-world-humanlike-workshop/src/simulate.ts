@@ -264,6 +264,11 @@ function replayModule(
             continue
           }
           if (action.type === 'emit') continue
+          if (action.type === 'collection') {
+            // 工坊只有内存状态表：集合动作需要壳的集合存储，模拟里不执行也不谎报成功。
+            blocked = '集合动作需要壳的集合存储：工坊模拟不执行'
+            break
+          }
           const target = declarations.get(action.state)
           if (target === undefined) {
             blocked = `动作指向未声明的状态：${action.state}`

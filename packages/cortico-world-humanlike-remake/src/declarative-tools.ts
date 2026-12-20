@@ -39,6 +39,7 @@ import {
 } from 'humanlike-playbook-schema'
 import { levelOfPermission, maxLevel, type AuthLevel } from './authorization/levels.ts'
 import { executeRules } from './declarative-actions.ts'
+import type { CollectionActionPort } from './declarative-collections.ts'
 import { executeMachine } from './declarative-machine.ts'
 import type { DataPlanePort } from './data-plane.ts'
 import type { RecordIntegrity } from './integrity.ts'
@@ -69,6 +70,8 @@ export interface DeclarativeToolEnv {
   readonly machineLimits?: RuleLimits
   /** 事件派发入口：由 World 注入，信封、作用域与处理器执行都在壳的总线上。 */
   readonly dispatchEvents?: (emissions: readonly EventEmission[]) => ModuleEventDispatch | undefined
+  /** 集合动作端口（#60）：动作里的集合操作交给壳的集合存储。 */
+  readonly collections?: CollectionActionPort
   /** 本次调用已获得的授权级别（入口按工具权限判定）。 */
   readonly authorizedLevel: AuthLevel
   readonly facts: ReadonlySet<string>
@@ -122,6 +125,8 @@ export function declarativeToolImplementation(env: DeclarativeToolEnv): Register
         authorizedLevel: env.authorizedLevel,
         facts: env.facts,
         evaluable: env.evaluable,
+        args,
+        ...(env.collections === undefined ? {} : { collections: env.collections }),
         ...(env.signal === undefined ? {} : { signal: env.signal }),
         blocked: env.blocked,
         heading: `工具 ${tool.id} 的动作（模块 ${env.moduleId}）`,

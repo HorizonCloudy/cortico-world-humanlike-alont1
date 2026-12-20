@@ -49,6 +49,8 @@ import {
 } from './events.ts'
 import { STATE_MAX_PER_MODULE, readStateDeclaration } from './state.ts'
 import type { StateDeclaration } from './state.ts'
+import { COLLECTION_MAX_PER_MODULE, readCollectionDeclaration } from './collections.ts'
+import type { CollectionDeclaration } from './collections.ts'
 import { UI_HARD_LIMITS, readUiLimits, readUiView } from './ui.ts'
 import type { UiLimits } from './ui.ts'
 import {
@@ -527,6 +529,7 @@ function validateTools(
   limits: ToolLimits,
   emit: RuleEmitContext,
   ctx: Ctx,
+  collections?: ReadonlyMap<string, CollectionDeclaration>,
 ): ModuleTool[] {
   const tools: ModuleTool[] = []
   const list = value === undefined ? [] : value
@@ -611,7 +614,7 @@ function validateTools(
       continue
     }
 
-    const result = readDeclarativeTool(raw, toolIds, declarations, moduleId, limits, 'tools', emit)
+    const result = readDeclarativeTool(raw, toolIds, declarations, moduleId, limits, 'tools', emit, collections)
     for (const problem of result.problems) {
       ctx.add(problem.code, problem.message, file, problem.field ?? 'tools')
     }
@@ -685,6 +688,9 @@ function validateModules(
 
     const authorState = validateState(doc.state, path, ctx)
     const authorDeclarations = new Map(authorState.map((item) => [item.name, item] as const))
+    // 集合（#60）：工具、规则、事件处理器与迁移的动作只能引用本模块声明的集合。
+    const collections = validateCollections(doc.collections, path, ctx)
+    const collectionMap = new Map(collections.map((item) => [item.name, item] as const))
 
     // 模块事件（#57）：emit 先读（事件名跨模块唯一），规则与工具的动作才能引用它；
     // on 要等规则读完（它引用规则 id），未知事件名在全部模块读完后统一核对。
@@ -695,7 +701,7 @@ function validateModules(
 
     // 状态机（#58）：读机器声明并把它当前状态并进本模块的 #52 状态表。
     // 机器状态计入 STATE_MAX_PER_MODULE，不另立存储或上限。
-    const machine = validateMachine(doc.machine, path, authorDeclarations, eventContext, ctx)
+    const machine = validateMachine(doc.machine, path, authorDeclarations, eventContext, ctx, collectionMap)
     const machineLimits = validateMachineLimits(doc.machineLimits, path, ctx)
     const state = [
       ...authorState,
@@ -797,13 +803,14 @@ function validateModules(
       limits,
       eventContext,
       ctx,
+      collectionMap,
     )
     // 声明式工具也是工具：只靠工具回执注入的判据与规则载体判据都认它。
     if (tools.length === 0 && inject.length > 0 && inject.every((channel) => channel === 'tool_receipt')) {
       ctx.add(ERROR_CODES.INJECT_SHAPE, '没有绑定工具，不能只靠工具回执注入', path, 'inject')
     }
     // 规则在模块的工具被调用时由壳解释执行：没有工具就没有授权载体，规则永远跑不到。
-    const rules = validateRules(doc.rules, path, declarations, tools.length > 0, eventContext, ctx)
+    const rules = validateRules(doc.rules, path, declarations, tools.length > 0, eventContext, ctx, collectionMap)
     const ruleLimits = validateRuleLimits(doc.ruleLimits, path, ctx)
     const handlers = validateEventHandlers(
       doc.events,
@@ -812,6 +819,7 @@ function validateModules(
       eventContext,
       path,
       ctx,
+      collectionMap,
     )
     // 状态机的迁移也在工具调用 / 事件处理器里执行：没有工具就没有授权载体。
     if (machine !== undefined && tools.length === 0) {
@@ -847,6 +855,7 @@ function validateModules(
       ...(moduleUi === undefined ? {} : { ui: moduleUi }),
       ...(moduleUiScript === undefined ? {} : { uiScript: moduleUiScript }),
       ...(state.length === 0 ? {} : { state }),
+      ...(collections.length === 0 ? {} : { collections }),
       ...(rules.length === 0 ? {} : { rules }),
       ...(ruleLimits === undefined ? {} : { ruleLimits }),
       ...(machine === undefined ? {} : { machine }),
@@ -1014,6 +1023,38 @@ function validateState(value: unknown, file: string, ctx: Ctx): StateDeclaration
 }
 
 /**
+ * collections（#60）：模块可声明自己的数据集合。
+ * 每条声明由共享包的 readCollectionDeclaration 校验；有问题的声明整条丢弃并逐个报错
+ * （fail-closed：坏声明不会被悄悄当成一张空表）。
+ */
+function validateCollections(value: unknown, file: string, ctx: Ctx): CollectionDeclaration[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) {
+    ctx.add(ERROR_CODES.COLLECTION_SHAPE, 'collections 必须是声明数组（没有集合就省略）', file, 'collections')
+    return []
+  }
+  if (value.length > COLLECTION_MAX_PER_MODULE) {
+    ctx.add(
+      ERROR_CODES.COLLECTION_SHAPE,
+      `一个模块最多声明 ${COLLECTION_MAX_PER_MODULE} 个集合，现在有 ${value.length} 个`,
+      file,
+      'collections',
+    )
+  }
+  const names = new Set<string>()
+  const declarations: CollectionDeclaration[] = []
+  value.forEach((raw, index) => {
+    const field = `collections[${index}]`
+    const result = readCollectionDeclaration(raw, names, field)
+    for (const problem of result.problems) {
+      ctx.add(problem.code, problem.message, file, problem.field ?? field)
+    }
+    if (result.declaration !== undefined) declarations.push(result.declaration)
+  })
+  return declarations
+}
+
+/**
  * rules（#53）：模块可声明规则。
  * 每条规则由共享包的 readRuleDeclaration 校验：规则 id 唯一、动作只指向本模块声明的状态、
  * 类型匹配、条件里的状态也已声明。有问题的规则整条丢弃并逐个报错（fail-closed）。
@@ -1025,6 +1066,7 @@ function validateRules(
   hasTools: boolean,
   emit: RuleEmitContext,
   ctx: Ctx,
+  collections?: ReadonlyMap<string, CollectionDeclaration>,
 ): RuleDeclaration[] {
   if (value === undefined) return []
   if (!Array.isArray(value)) {
@@ -1051,7 +1093,7 @@ function validateRules(
   const rules: RuleDeclaration[] = []
   value.forEach((raw, index) => {
     const field = `rules[${index}]`
-    const result = readRuleDeclaration(raw, ids, declarations, field, emit)
+    const result = readRuleDeclaration(raw, ids, declarations, field, emit, collections === undefined ? {} : { collections })
     for (const problem of result.problems) {
       ctx.add(problem.code, problem.message, file, problem.field ?? field)
     }
@@ -1085,9 +1127,10 @@ function validateMachine(
   declarations: ReadonlyMap<string, StateDeclaration>,
   emit: RuleEmitContext,
   ctx: Ctx,
+  collections?: ReadonlyMap<string, CollectionDeclaration>,
 ): MachineDeclaration | undefined {
   if (value === undefined) return undefined
-  const result = readMachineDeclaration(value, declarations, 'machine', emit)
+  const result = readMachineDeclaration(value, declarations, 'machine', emit, collections)
   for (const problem of result.problems) {
     ctx.add(problem.code, problem.message, file, problem.field ?? 'machine')
   }
@@ -1134,6 +1177,27 @@ function checkMachineReserved(
         return
       }
       if (action.type === 'emit') return
+      if (action.type === 'collection') {
+        // 集合动作的值规格不能读机器状态：它同样是作者动作，不是只读展示。
+        const specs = [
+          action.id,
+          action.cursor,
+          action.limit,
+          ...Object.values(action.value ?? {}),
+        ]
+        for (const spec of specs) {
+          if (spec === undefined) continue
+          if (typeof spec === 'object' && !Array.isArray(spec) && 'state' in spec && spec.state === stateName) {
+            reject(`${field}[${index}]`, '集合动作不能引用它')
+          }
+          if (typeof spec === 'object' && !Array.isArray(spec) && 'template' in spec) {
+            for (const name of expressionStateRefs(spec.template)) {
+              if (name === stateName) reject(`${field}[${index}]`, '集合动作不能引用它')
+            }
+          }
+        }
+        return
+      }
       if (action.state === stateName) reject(`${field}[${index}]`, '作者动作不能读写它')
     })
   }
@@ -1228,6 +1292,7 @@ function validateEventHandlers(
   emit: RuleEmitContext,
   file: string,
   ctx: Ctx,
+  collections?: ReadonlyMap<string, CollectionDeclaration>,
 ): EventHandlerDeclaration[] {
   if (!isRecord(value) || value['on'] === undefined) return []
   const raw = value['on']
@@ -1247,7 +1312,7 @@ function validateEventHandlers(
   const seen = new Set<string>()
   raw.forEach((item, index) => {
     const field = `events.on[${index}]`
-    const result = readEventHandler(item, ruleIds, declarations, emit, field)
+    const result = readEventHandler(item, ruleIds, declarations, emit, field, collections)
     for (const problem of result.problems) {
       ctx.add(problem.code, problem.message, file, problem.field ?? field)
     }

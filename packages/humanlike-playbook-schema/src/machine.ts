@@ -28,6 +28,7 @@
  * 只能降低；循环判据也相同（(迁移 id, canonical(values)) 重复即循环）。
  */
 import { ERROR_CODES } from './constants.ts'
+import type { CollectionDeclaration } from './collections.ts'
 import { isRecord } from './guards.ts'
 import {
   RULE_HARD_LIMITS,
@@ -141,6 +142,7 @@ export function readMachineDeclaration(
   declarations: ReadonlyMap<string, StateDeclaration>,
   field: string,
   emit?: RuleEmitContext,
+  collections?: ReadonlyMap<string, CollectionDeclaration>,
 ): { machine?: MachineDeclaration; problems: MachineProblem[] } {
   const problems: MachineProblem[] = []
   if (!isRecord(raw)) {
@@ -346,6 +348,7 @@ export function readMachineDeclaration(
             RULE_MAX_ACTIONS,
             '一条迁移',
             emit,
+            collections === undefined ? {} : { collections },
           )
           problems.push(...result.problems)
           actions = result.actions
@@ -492,7 +495,7 @@ export function evaluateMachine(input: MachineEvaluationInput): MachineEvaluatio
         break
       }
       actionCount += 1
-      if (action.type === 'expression' || action.type === 'emit') continue
+      if (action.type === 'expression' || action.type === 'emit' || action.type === 'collection') continue
       const declaration = declarations.get(action.state)
       if (declaration === undefined) {
         stopped = {

@@ -175,7 +175,7 @@ import {
   maintainHumanizerProfile,
   retentionDaysOf as humanizerRetentionDaysOf,
 } from './implementations/humanizer.ts';
-import { ModuleStateStore } from './state.ts';
+import { ModuleStateStore, type ImplementationState } from './state.ts';
 import { conversationScopeFacts, type ScopeFacts } from './scope.ts';
 import { SUPPRESSION_FILE, TombstoneLedger, deriveTombstoneKey } from './tombstones.ts';
 import { DeletionCascade } from './deletion.ts';
@@ -202,6 +202,15 @@ import { FfaPairing } from './ffa-pairing/pairing.ts';
 import { invokeFfaPairing } from './ffa-pairing/panel.ts';
 import { PACK_UI_PANEL, invokePackUi, packUiRulePlan, type PackUiRuleOutcome, type PackUiStateValue } from './pack-ui.ts';
 import { STATE_PANEL, DeclarativeStateStore, invokeStatePanel } from './declarative-state.ts';
+import {
+  COLLECTIONS_PANEL,
+  DeclarativeCollectionStore,
+  collectionActionPortOf,
+  invokeCollectionsPanel,
+  scanCollectionUsage,
+  type CollectionActionPort,
+  type CollectionBinding,
+} from './declarative-collections.ts';
 import { executeRules } from './declarative-actions.ts';
 import { executeMachine, type MachineExecutionResult } from './declarative-machine.ts';
 import { declarativeToolImplementation, declarativeToolLevel } from './declarative-tools.ts';
@@ -1158,6 +1167,39 @@ export class HumanlikeRemakeWorld implements World {
     return join(this.opts.dataDir, DATA_NAMESPACE, 'state');
   }
 
+  /** 数据集合的根目录：与状态分开命名空间，文件名仍以 World id 开头。 */
+  private collectionsRoot(): string {
+    return join(this.opts.dataDir, DATA_NAMESPACE, 'collections');
+  }
+
+  /**
+   * 集合动作端口（#60）：一个模块、一次请求范围、一份模块命名空间。
+   * 没有声明集合就返回 undefined（执行器据此跳过并说明）；上限、作用域与墓碑都在存储里。
+   */
+  private collectionPortFor(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    state: ImplementationState,
+    request: ScopeDescriptor,
+    dataPlane: DataPlanePort,
+  ): CollectionActionPort | undefined {
+    if ((module.collections ?? []).length === 0) return undefined;
+    const retention = this.panelDocumentOf(pack).defaults.get('retentionDays');
+    const store = new DeclarativeCollectionStore({
+      packId: pack.playbook.id,
+      moduleId: module.id,
+      declarations: module.collections ?? [],
+      state,
+      request,
+      dataPlane,
+      integrity: this.integrity,
+      now: this.clock.wallNow().getTime(),
+      ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+      usage: () => scanCollectionUsage(this.collectionsRoot(), pack.playbook.id),
+    });
+    return collectionActionPortOf(store);
+  }
+
   /**
    * 数据面端口：把当轮事实绑定到一次实现调用或面板 RPC。
    * 判定顺序与规则只有共享包 decideScope 一处；这里只补包身份与墓碑查询。
@@ -1986,6 +2028,13 @@ export class HumanlikeRemakeWorld implements World {
           authorizedLevel: context.level,
           facts: context.turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
           evaluable: context.turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
+          collections: this.collectionPortFor(
+            availability.pack,
+            availability.module,
+            context.state,
+            context.scope,
+            context.dataPlane,
+          ),
           ...(context.signal === undefined ? {} : { signal: context.signal }),
           blocked,
         });
@@ -2072,6 +2121,7 @@ export class HumanlikeRemakeWorld implements World {
       authorizedLevel: context.level,
       facts: context.turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
       evaluable: context.turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
+      collections: this.collectionPortFor(pack, module, context.state, context.scope, context.dataPlane),
       ...(context.signal === undefined ? {} : { signal: context.signal }),
       blocked: context.blocked,
     });
@@ -2126,6 +2176,13 @@ export class HumanlikeRemakeWorld implements World {
       integrity: this.integrity,
       now: this.clock.wallNow().getTime(),
       ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+      collections: this.collectionPortFor(
+        availability.pack,
+        availability.module,
+        context.state,
+        context.scope,
+        context.dataPlane,
+      ),
       ...(availability.module.machine === undefined
         ? {}
         : { machine: availability.module.machine }),
@@ -2170,6 +2227,7 @@ export class HumanlikeRemakeWorld implements World {
     if (emissions.length === 0) return undefined;
     const retention = this.panelDocumentOf(pack).defaults.get('retentionDays');
     const facts = context.scopeFacts;
+    const eventDataPlane = this.dataPlaneFor(facts, facts.scope.subject ?? 'system');
     return this.eventBus.dispatch(moduleId, emissions, {
       pack,
       request: facts.scope,
@@ -2179,7 +2237,7 @@ export class HumanlikeRemakeWorld implements World {
       level: context.level,
       permissions,
       stateRoot: this.stateRoot(),
-      dataPlane: this.dataPlaneFor(facts, facts.scope.subject ?? 'system'),
+      dataPlane: eventDataPlane,
       integrity: this.integrity,
       now: this.clock.wallNow().getTime(),
       ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
@@ -2187,6 +2245,12 @@ export class HumanlikeRemakeWorld implements World {
       facts: context.turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
       evaluable: context.turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
       mounted: context.mounted,
+      collectionsFor: (targetModuleId, moduleState) => {
+        const target = pack.modules.find((item) => item.id === targetModuleId);
+        return target === undefined
+          ? undefined
+          : this.collectionPortFor(pack, target, moduleState, facts.scope, eventDataPlane);
+      },
       moduleDisabled: (id) => {
         const module = pack.modules.find((item) => item.id === id);
         return module === undefined ? `模块不存在：${id}` : this.moduleDisabledReason(pack, module);
@@ -2332,6 +2396,12 @@ export class HumanlikeRemakeWorld implements World {
           description:
             '查看模块声明的状态变量（当前作用域的值与已存条目），按作用域调整、重置、导出或删除；写操作过写权与模块停用判据，包级范围需显式确认。',
         },
+        {
+          id: COLLECTIONS_PANEL,
+          title: '数据集合',
+          description:
+            '浏览模块声明的数据集合：搜索、分页、单条查看、按作用域增改、导出与清除；删除先记墓碑，写操作过写权与模块停用判据，包级范围需显式确认。',
+        },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
       config: [HUMANLIKE_REMAKE_CONFIG_GROUP],
@@ -2383,6 +2453,7 @@ export class HumanlikeRemakeWorld implements World {
     if (panel === CORPUS_PANEL) return this.invokeCorpusPanel(method, args);
     if (panel === HUMANIZER_PANEL) return this.invokeHumanizerPanelRpc(method, args);
     if (panel === STATE_PANEL) return this.invokeStatePanelRpc(method, args);
+    if (panel === COLLECTIONS_PANEL) return this.invokeCollectionsPanelRpc(method, args);
     // FFA 配对：联网每次显式同意；凭据只在确认后写宿主密钥，回执不含令牌。
     // confirm / release 写宿主密钥，因此和其它面板写操作过同一道写权闸。
     if (panel === FFA_PAIRING_PANEL) {
@@ -2583,6 +2654,58 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /**
+   * 数据集合面板（#60）：统一管理各模块声明的集合。
+   * - 集合落本包本模块的命名空间（humanlike-remake/collections/<包>/<模块>），
+   *   文件名以 World id 开头，行键是 sha256 前缀；
+   * - 每行的可见性/导出/删除都走数据面端口（decideScope + 墓碑 + 审计）；
+   * - 面板没有会话上下文：管理面的范围只来自显式参数，包级范围要显式确认；
+   * - 模块停用判据与挂载计划同一份（moduleDisabledReason）。
+   */
+  private invokeCollectionsPanelRpc(method: string, args: unknown[]): unknown {
+    if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
+    const pack = this.packState.pack;
+    const bindings: CollectionBinding[] = pack.modules.flatMap((module) =>
+      (module.collections ?? []).map((declaration) => ({ moduleId: module.id, declaration })),
+    );
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const retention = defaults.get('retentionDays');
+    return invokeCollectionsPanel(
+      {
+        packId: pack.playbook.id,
+        bindings,
+        now: () => this.clock.wallNow().getTime(),
+        writeBlocked: () => this.writerBlocked('panel'),
+        moduleBlocked: (moduleId) => {
+          const module = pack.modules.find((item) => item.id === moduleId);
+          if (module === undefined) return `模块 ${moduleId} 不在当前包`;
+          return this.moduleDisabledReason(pack, module);
+        },
+        stateFor: (moduleId) =>
+          new ModuleStateStore(this.collectionsRoot(), pack.playbook.id, moduleId, () =>
+            this.writerBlocked('panel'),
+          ),
+        dataPlane: (request) =>
+          this.dataPlaneFor(
+            {
+              scope: request,
+              speakers: new Set<string>(),
+              work: false,
+              scene: 'default',
+              plane: 'management',
+              notes: [],
+            },
+            request.subject ?? 'panel',
+          ),
+        integrity: this.integrity,
+        usage: () => scanCollectionUsage(this.collectionsRoot(), pack.playbook.id),
+        ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+      },
+      method,
+      args,
+    );
+  }
+
+  /**
    * 包界面的状态读端口（#55）：包级管理范围，可见性由 decideScope 判定。
    * 坏档不当空：读失败时回默认值并说明原因，界面降级但不白屏。
    */
@@ -2689,30 +2812,33 @@ export class HumanlikeRemakeWorld implements World {
 
     const request: ScopeDescriptor = { pack: pack.playbook.id };
     const retention = this.panelDocumentOf(pack).defaults.get('retentionDays');
+    const panelState = new ModuleStateStore(this.stateRoot(), pack.playbook.id, module.id, () =>
+      this.writerBlocked('panel'),
+    );
+    const panelDataPlane = this.dataPlaneFor(
+      {
+        scope: request,
+        speakers: new Set<string>(),
+        work: false,
+        scene: 'default',
+        plane: 'management',
+        notes: [],
+      },
+      'panel',
+    );
     const result = executeRules({
       packId: pack.playbook.id,
       moduleId: module.id,
       declarations: module.state ?? [],
       rules: [{ id: rule.id, unless: [], actions: rule.actions }],
       ...(module.ruleLimits === undefined ? {} : { limits: module.ruleLimits }),
-      state: new ModuleStateStore(this.stateRoot(), pack.playbook.id, module.id, () =>
-        this.writerBlocked('panel'),
-      ),
+      state: panelState,
       request,
-      dataPlane: this.dataPlaneFor(
-        {
-          scope: request,
-          speakers: new Set<string>(),
-          work: false,
-          scene: 'default',
-          plane: 'management',
-          notes: [],
-        },
-        'panel',
-      ),
+      dataPlane: panelDataPlane,
       integrity: this.integrity,
       now: this.clock.wallNow().getTime(),
       ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+      collections: this.collectionPortFor(pack, module, panelState, request, panelDataPlane),
       permissions: carrier.permissions,
       authorizedLevel: level as AuthLevel,
       facts: new Set(['always']),

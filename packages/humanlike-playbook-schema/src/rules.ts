@@ -26,6 +26,16 @@
  * - 同一条规则在同一个状态快照上重复命中判为循环，立即停止并记录原因。
  */
 import { ERROR_CODES, type ErrorCode } from './constants.ts'
+import {
+  COLLECTION_HARD_LIMITS,
+  COLLECTION_OPERATIONS,
+  COLLECTION_ROW_ID_PATTERN,
+  readCollectionValueSpec,
+  type CollectionDeclaration,
+  type CollectionOperation,
+  type CollectionProblem,
+  type CollectionValueSpec,
+} from './collections.ts'
 import { isRecord } from './guards.ts'
 import { coerceStateValue, resolveStateValue, type StateDeclaration } from './state.ts'
 
@@ -82,7 +92,16 @@ export const RULE_HARD_LIMITS: RuleLimits = {
 /* ── 动作 ───────────────────────────────────────────────────────── */
 
 /** 动作类型（封闭词表）。 */
-export const RULE_ACTION_TYPES = ['set', 'increase', 'decrease', 'append', 'tag', 'expression', 'emit'] as const
+export const RULE_ACTION_TYPES = [
+  'set',
+  'increase',
+  'decrease',
+  'append',
+  'tag',
+  'expression',
+  'emit',
+  'collection',
+] as const
 export type RuleActionType = (typeof RULE_ACTION_TYPES)[number]
 
 /** 写状态的动作：目标必须是本模块声明的状态。 */
@@ -112,7 +131,25 @@ export interface RuleEmitAction {
   readonly payload: Readonly<Record<string, unknown>>
 }
 
-export type RuleAction = RuleStateAction | RuleExpressionAction | RuleEmitAction
+export type RuleAction = RuleStateAction | RuleExpressionAction | RuleEmitAction | RuleCollectionAction
+
+/**
+ * 集合动作（#60）：对本模块声明的集合做一次 add / get / update / remove / list。
+ *
+ * - 值可以是字面量，也可以是 `{ input }` / `{ state }` / `{ template }` 规格，
+ *   由壳在运行时按本次工具入参与已存状态解析（静态校验时核对引用是否存在）；
+ * - id、cursor、limit 同样是值规格：模型的入参不能变成任意路径或任意 id；
+ * - 执行由壳负责：作用域判定、上限、分页、墓碑与导出都不在这里，本类型只是计划。
+ */
+export interface RuleCollectionAction {
+  readonly type: 'collection'
+  readonly collection: string
+  readonly op: CollectionOperation
+  readonly id?: CollectionValueSpec
+  readonly value?: Readonly<Record<string, CollectionValueSpec>>
+  readonly cursor?: CollectionValueSpec
+  readonly limit?: CollectionValueSpec
+}
 
 /**
  * 规则动作里的 emit 校验上下文：由 events.ts 提供实现，
@@ -129,15 +166,29 @@ export interface RuleEmitContext {
 export const RULE_PERMISSION_STATE_WRITE = 'state.write'
 export const RULE_PERMISSION_PROMPT_INJECT = 'prompt.inject'
 export const RULE_PERMISSION_EVENT_EMIT = 'event.emit'
+/** 数据集合（#60）：读、写、删分三档，删除与清空按最严处理。 */
+export const RULE_PERMISSION_COLLECTION_READ = 'collection.read'
+export const RULE_PERMISSION_COLLECTION_WRITE = 'collection.write'
+export const RULE_PERMISSION_COLLECTION_DELETE = 'collection.delete'
 
 /**
  * 一个动作需要的权限名。
  * 状态动作是 `state.write.<模块>`（与 #52 工具声明的 state.write.<模块> 同一形状）；
  * expression 是 `prompt.inject.<模块>`：它只写本模块的提示文本，不碰状态、不发消息；
- * emit 是 `event.emit.<模块>`：事件会触发别的模块的动作，发出本身也要被声明覆盖。
+ * emit 是 `event.emit.<模块>`：事件会触发别的模块的动作，发出本身也要被声明覆盖；
+ * 集合动作按操作分档：get/list 是读，add/update 是写，remove 是删。
  */
 export function ruleActionPermission(action: RuleAction, moduleId: string): string {
   if (action.type === 'emit') return `${RULE_PERMISSION_EVENT_EMIT}.${moduleId}`
+  if (action.type === 'collection') {
+    const prefix =
+      action.op === 'remove'
+        ? RULE_PERMISSION_COLLECTION_DELETE
+        : action.op === 'add' || action.op === 'update'
+          ? RULE_PERMISSION_COLLECTION_WRITE
+          : RULE_PERMISSION_COLLECTION_READ
+    return `${prefix}.${moduleId}`
+  }
   return action.type === 'expression'
     ? `${RULE_PERMISSION_PROMPT_INJECT}.${moduleId}`
     : `${RULE_PERMISSION_STATE_WRITE}.${moduleId}`
@@ -224,12 +275,203 @@ function valueMatchesType(declaration: StateDeclaration, value: unknown): string
   }
 }
 
+/** 动作校验的可选上下文：集合声明与工具入参名。 */
+export interface RuleActionContext {
+  /** 本模块声明的集合；集合动作只能引用它们。 */
+  readonly collections?: ReadonlyMap<string, CollectionDeclaration>
+  /** 工具入参名；只有声明式工具的动作能引用入参。 */
+  readonly inputNames?: ReadonlySet<string>
+}
+
+/** 集合动作的一个问题：错误码 + 原因 + 字段。 */
+const collectionProblem = (problem: CollectionProblem): RuleProblem => ({
+  code: problem.code,
+  message: problem.message,
+  ...(problem.field === undefined ? {} : { field: problem.field }),
+})
+
+/**
+ * 读一个集合动作并校验（#60）：
+ * - collection 必须是本模块声明的集合，op 必须在该声明允许的操作里；
+ * - id 只对 get / update / remove 有意义，value 只对 add / update，cursor / limit 只对 list；
+ * - 每个值规格都核对引用（状态已声明、输入已在工具里声明），字面量按字段类型核对。
+ */
+function readCollectionAction(
+  raw: Record<string, unknown>,
+  field: string,
+  context: RuleActionContext,
+  declarations: ReadonlyMap<string, StateDeclaration>,
+): { action?: RuleCollectionAction; problems: RuleProblem[] } {
+  const problems: RuleProblem[] = []
+  for (const key of Object.keys(raw).sort()) {
+    if (!['type', 'collection', 'op', 'id', 'value', 'cursor', 'limit'].includes(key)) {
+      problems.push({ code: ERROR_CODES.COLLECTION_ACTION, message: `集合动作不支持字段 ${key}`, field })
+    }
+  }
+  const collectionName = raw['collection']
+  const declaration =
+    typeof collectionName === 'string' ? context.collections?.get(collectionName) : undefined
+  if (typeof collectionName !== 'string' || collectionName.trim() === '') {
+    problems.push({ code: ERROR_CODES.COLLECTION_ACTION, message: 'collection 必须是非空字符串', field })
+  } else if (context.collections === undefined) {
+    problems.push({
+      code: ERROR_CODES.COLLECTION_ACTION,
+      message: `本模块没有声明 collections，不能用集合动作：${collectionName}`,
+      field,
+    })
+  } else if (declaration === undefined) {
+    problems.push({
+      code: ERROR_CODES.COLLECTION_ACTION,
+      message: `集合动作只能操作本模块声明的集合：${collectionName}`,
+      field,
+    })
+  }
+  const opRaw = raw['op']
+  const op = (COLLECTION_OPERATIONS as readonly string[]).includes(opRaw as string)
+    ? (opRaw as CollectionOperation)
+    : undefined
+  if (op === undefined) {
+    problems.push({
+      code: ERROR_CODES.COLLECTION_ACTION,
+      message: `op 必须是 ${COLLECTION_OPERATIONS.join('、')}`,
+      field,
+    })
+  } else if (declaration !== undefined && !declaration.operations.includes(op)) {
+    problems.push({
+      code: ERROR_CODES.COLLECTION_ACTION,
+      message: `集合 ${declaration.name} 没有允许操作 ${op}（允许：${declaration.operations.join('、')}）`,
+      field,
+    })
+  }
+
+  const specContext = {
+    stateNames: new Set(declarations.keys()),
+    ...(context.inputNames === undefined ? {} : { inputNames: context.inputNames }),
+  }
+  const readSpec = (
+    key: 'id' | 'cursor' | 'limit',
+  ): CollectionValueSpec | undefined => {
+    const value = raw[key]
+    if (value === undefined) return undefined
+    const result = readCollectionValueSpec(value, undefined, `${field}.${key}`, specContext)
+    problems.push(...result.problems.map(collectionProblem))
+    if (result.spec === undefined) return undefined
+    if (key !== 'limit' && typeof result.spec !== 'string' && !isRecord(result.spec)) {
+      problems.push({
+        code: ERROR_CODES.COLLECTION_ACTION,
+        message: `${key} 必须是字符串或 input / state / template 规格`,
+        field: `${field}.${key}`,
+      })
+      return undefined
+    }
+    if (key === 'id' && typeof result.spec === 'string' && !COLLECTION_ROW_ID_PATTERN.test(result.spec)) {
+      problems.push({
+        code: ERROR_CODES.COLLECTION_ACTION,
+        message: 'id 必须是壳生成的 16 位十六进制行 id（或 input / state / template 规格）',
+        field: `${field}.id`,
+      })
+      return undefined
+    }
+    if (key === 'limit' && typeof result.spec === 'number') {
+      if (
+        !Number.isInteger(result.spec) ||
+        result.spec < 1 ||
+        result.spec > COLLECTION_HARD_LIMITS.maxPageSize
+      ) {
+        problems.push({
+          code: ERROR_CODES.COLLECTION_ACTION,
+          message: `limit 必须是 1–${COLLECTION_HARD_LIMITS.maxPageSize} 的整数`,
+          field: `${field}.limit`,
+        })
+        return undefined
+      }
+    }
+    return result.spec
+  }
+
+  const id = readSpec('id')
+  const cursor = readSpec('cursor')
+  const limit = readSpec('limit')
+  if (id !== undefined && op !== undefined && (op === 'add' || op === 'list')) {
+    problems.push({ code: ERROR_CODES.COLLECTION_ACTION, message: `${op} 不接受 id`, field: `${field}.id` })
+  }
+  if (id === undefined && op !== undefined && (op === 'get' || op === 'update' || op === 'remove')) {
+    problems.push({ code: ERROR_CODES.COLLECTION_ACTION, message: `${op} 需要 id`, field: `${field}.id` })
+  }
+  if ((cursor !== undefined || limit !== undefined) && op !== undefined && op !== 'list') {
+    problems.push({
+      code: ERROR_CODES.COLLECTION_ACTION,
+      message: 'cursor / limit 只在 list 操作里有意义',
+      field,
+    })
+  }
+
+  let value: Record<string, CollectionValueSpec> | undefined
+  const rawValue = raw['value']
+  if (rawValue !== undefined) {
+    if (op !== undefined && op !== 'add' && op !== 'update') {
+      problems.push({ code: ERROR_CODES.COLLECTION_ACTION, message: `${op} 不接受 value`, field: `${field}.value` })
+    } else if (!isRecord(rawValue)) {
+      problems.push({ code: ERROR_CODES.COLLECTION_ACTION, message: 'value 必须是对象', field: `${field}.value` })
+    } else if (declaration !== undefined) {
+      const fields = new Map(declaration.fields.map((item) => [item.name, item] as const))
+      const out: Record<string, CollectionValueSpec> = {}
+      for (const key of Object.keys(rawValue).sort()) {
+        if (!fields.has(key)) {
+          problems.push({
+            code: ERROR_CODES.COLLECTION_ACTION,
+            message: `集合 ${declaration.name} 没有字段：${key}`,
+            field: `${field}.value.${key}`,
+          })
+        }
+      }
+      for (const item of declaration.fields) {
+        const spec = rawValue[item.name]
+        if (spec === undefined) {
+          if (op === 'add' && item.required) {
+            problems.push({
+              code: ERROR_CODES.COLLECTION_ACTION,
+              message: `add 缺少必填字段：${item.name}`,
+              field: `${field}.value`,
+            })
+          }
+          continue
+        }
+        const result = readCollectionValueSpec(spec, item, `${field}.value.${item.name}`, specContext)
+        problems.push(...result.problems.map(collectionProblem))
+        if (result.spec !== undefined) out[item.name] = result.spec
+      }
+      if (op === 'update' && Object.keys(out).length === 0 && problems.length === 0) {
+        problems.push({ code: ERROR_CODES.COLLECTION_ACTION, message: 'update 至少要改一个字段', field: `${field}.value` })
+      }
+      value = out
+    }
+  } else if (op === 'add') {
+    problems.push({ code: ERROR_CODES.COLLECTION_ACTION, message: 'add 需要 value', field: `${field}.value` })
+  }
+
+  if (problems.length > 0 || declaration === undefined || op === undefined) return { problems }
+  return {
+    action: {
+      type: 'collection',
+      collection: declaration.name,
+      op,
+      ...(id === undefined ? {} : { id }),
+      ...(value === undefined ? {} : { value }),
+      ...(cursor === undefined ? {} : { cursor }),
+      ...(limit === undefined ? {} : { limit }),
+    },
+    problems,
+  }
+}
+
 /** 读一个动作并校验；目标状态必须在 declarations 里，类型必须匹配。 */
 function readAction(
   raw: unknown,
   declarations: ReadonlyMap<string, StateDeclaration>,
   field: string,
   emit?: RuleEmitContext,
+  context: RuleActionContext = {},
 ): { action?: RuleAction; problems: RuleProblem[] } {
   const problems: RuleProblem[] = []
   if (!isRecord(raw)) {
@@ -285,6 +527,10 @@ function readAction(
     return problems.length === 0
       ? { action: { type: 'emit', event, payload: (payload ?? {}) as Record<string, unknown> }, problems }
       : { problems }
+  }
+
+  if (actionType === 'collection') {
+    return readCollectionAction(raw, field, context, declarations)
   }
 
   if (actionType === 'expression') {    for (const key of Object.keys(raw).sort()) {
@@ -643,6 +889,7 @@ export function readRuleActions(
   max: number = RULE_MAX_ACTIONS,
   subject = '一条规则',
   emit?: RuleEmitContext,
+  context: RuleActionContext = {},
 ): { actions: RuleAction[]; problems: RuleProblem[] } {
   const problems: RuleProblem[] = []
   const actions: RuleAction[] = []
@@ -658,7 +905,7 @@ export function readRuleActions(
     })
   }
   raw.forEach((item, index) => {
-    const result = readAction(item, declarations, `${field}[${index}]`, emit)
+    const result = readAction(item, declarations, `${field}[${index}]`, emit, context)
     problems.push(...result.problems)
     if (result.action !== undefined) actions.push(result.action)
   })
@@ -676,6 +923,7 @@ export function readRuleDeclaration(
   declarations: ReadonlyMap<string, StateDeclaration>,
   field: string,
   emit?: RuleEmitContext,
+  context: RuleActionContext = {},
 ): { rule?: RuleDeclaration; problems: RuleProblem[] } {
   const problems: RuleProblem[] = []
   if (!isRecord(raw)) {
@@ -716,7 +964,7 @@ export function readRuleDeclaration(
     }
   }
 
-  const actionResult = readRuleActions(raw['actions'], declarations, `${field}.actions`, RULE_MAX_ACTIONS, '一条规则', emit)
+  const actionResult = readRuleActions(raw['actions'], declarations, `${field}.actions`, RULE_MAX_ACTIONS, '一条规则', emit, context)
   problems.push(...actionResult.problems)
   const actions = actionResult.actions
 
@@ -817,6 +1065,13 @@ export interface RuleEmission {
   readonly action: RuleEmitAction
 }
 
+/** 一次待执行的集合动作（#60）：只是计划，存储、作用域与上限由壳负责。 */
+export interface RuleCollectionOp {
+  readonly ruleId: string
+  readonly actionIndex: number
+  readonly action: RuleCollectionAction
+}
+
 /** 解释器停下的原因与位置。 */
 export interface RuleStop {
   readonly reason: 'step_limit' | 'action_limit' | 'propagation_limit' | 'cycle' | 'invalid_action'
@@ -824,12 +1079,14 @@ export interface RuleStop {
   readonly message: string
 }
 
-/** 一次求值的计划：命中、状态变化、表达、待发事件与最终快照。 */
+/** 一次求值的计划：命中、状态变化、表达、待发事件、待执行集合动作与最终快照。 */
 export interface RuleEvaluation {
   readonly hits: readonly RuleHit[]
   readonly changes: readonly RuleChange[]
   readonly expressions: readonly RuleExpression[]
   readonly emissions: readonly RuleEmission[]
+  /** 集合动作（#60）：纯解释器只排计划，不执行。 */
+  readonly collectionOps: readonly RuleCollectionOp[]
   readonly values: Readonly<Record<string, unknown>>
   readonly stopped?: RuleStop
 }
@@ -853,6 +1110,8 @@ export function applyRuleAction(
       return { ok: false, reason: 'expression 不写状态' }
     case 'emit':
       return { ok: false, reason: 'emit 不写状态' }
+    case 'collection':
+      return { ok: false, reason: '集合动作不写状态：由壳的集合存储执行' }
     case 'set':
       return coerceStateValue(declaration, action.value)
     case 'increase':
@@ -1033,6 +1292,7 @@ export function manualRuleEvaluation(input: {
   const changes: RuleChange[] = []
   const expressions: RuleExpression[] = []
   const emissions: RuleEmission[] = []
+  const collectionOps: RuleCollectionOp[] = []
   let stopped: RuleStop | undefined
   input.rule.actions.forEach((action, actionIndex) => {
     if (stopped !== undefined) return
@@ -1046,6 +1306,10 @@ export function manualRuleEvaluation(input: {
     }
     if (action.type === 'emit') {
       emissions.push({ ruleId: input.rule.id, actionIndex, action })
+      return
+    }
+    if (action.type === 'collection') {
+      collectionOps.push({ ruleId: input.rule.id, actionIndex, action })
       return
     }
     const declaration = declarations.get(action.state)
@@ -1082,6 +1346,7 @@ export function manualRuleEvaluation(input: {
     changes,
     expressions,
     emissions,
+    collectionOps,
     values,
     ...(stopped === undefined ? {} : { stopped }),
   }
@@ -1101,6 +1366,7 @@ export function evaluateRules(input: RuleEvaluationInput): RuleEvaluation {
   const changes: RuleChange[] = []
   const expressions: RuleExpression[] = []
   const emissions: RuleEmission[] = []
+  const collectionOps: RuleCollectionOp[] = []
   const seen = new Set<string>()
   let stopped: RuleStop | undefined
 
@@ -1129,7 +1395,10 @@ export function evaluateRules(input: RuleEvaluationInput): RuleEvaluation {
       seen.add(signature)
       hits.push({ ruleId: rule.id, round, actions: rule.actions.length })
       for (const [actionIndex, action] of rule.actions.entries()) {
-        if (changes.length + expressions.length + emissions.length >= limits.maxActions) {
+        if (
+          changes.length + expressions.length + emissions.length + collectionOps.length >=
+          limits.maxActions
+        ) {
           stopped = {
             reason: 'action_limit',
             ruleId: rule.id,
@@ -1147,6 +1416,10 @@ export function evaluateRules(input: RuleEvaluationInput): RuleEvaluation {
         }
         if (action.type === 'emit') {
           emissions.push({ ruleId: rule.id, actionIndex, action })
+          continue
+        }
+        if (action.type === 'collection') {
+          collectionOps.push({ ruleId: rule.id, actionIndex, action })
           continue
         }
         const declaration = declarations.get(action.state)
@@ -1199,6 +1472,7 @@ export function evaluateRules(input: RuleEvaluationInput): RuleEvaluation {
     changes,
     expressions,
     emissions,
+    collectionOps,
     values,
     ...(stopped === undefined ? {} : { stopped }),
   }

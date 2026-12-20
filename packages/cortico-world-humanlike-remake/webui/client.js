@@ -25,6 +25,7 @@ const RECEIPTS = 'receipts';
 const PROACTIVE = 'proactive';
 const PACK_UI = 'pack-ui';
 const STATE = 'state';
+const COLLECTIONS = 'collections';
 
 function scopeText(scope) {
   if (!scope || typeof scope !== 'object') return '未知范围';
@@ -2652,6 +2653,240 @@ function mountState(ctx) {
 }
 
 /**
+ * 数据集合面板（#60）：浏览声明、搜索、分页、单条查看、导出与清除。
+ * 所有判断都在壳的面板 RPC 里；这里只经 ctx.invoke 调用，不自己判定可见性或写权。
+ * 内容一律经 textContent 渲染，不拼 HTML。
+ */
+function mountCollections(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '数据集合',
+    desc: '模块声明的数据表按作用域保存。这里只调用壳的 RPC：每行都过作用域判定，写操作由壳复核写权与模块停用判据，包级范围需要显式确认。',
+  });
+  root.append(sheet.el);
+
+  const status = ui.msgline();
+  let scopeText = '';
+  let confirmPack = false;
+  const scopeInput = ui.input({
+    value: '',
+    placeholder: '作用域（留空=包级；也可写 pack:p/group:g1/session:s/subject:u）',
+    onInput: (value) => {
+      scopeText = value;
+    },
+  });
+  const confirmButton = ui.button('确认包级范围：否', {
+    size: 'sm',
+    onClick: () => {
+      confirmPack = !confirmPack;
+      confirmButton.textContent = `确认包级范围：${confirmPack ? '是' : '否'}`;
+    },
+  });
+  const actions = ui.rowbar();
+  actions.append(scopeInput, confirmButton, status);
+  const list = ui.h('div');
+  sheet.body.append(actions, list);
+
+  const { showError, showOk, call, act } = panelKit(ctx, status);
+
+  function scopeArg() {
+    const text = scopeText.trim();
+    return text === '' ? {} : { scope: text };
+  }
+
+  function writeOptions() {
+    return { ...scopeArg(), confirmPack };
+  }
+
+  /** 每个集合的浏览状态：搜索词、游标栈（第一页是 undefined）。 */
+  const browsing = new Map();
+
+  function rowView(collection, row) {
+    const box = ui.h('div');
+    box.append(ui.h('strong', null, `${collection.module}/${collection.name} · ${row.id}`));
+    box.append(
+      ui.h(
+        'div',
+        null,
+        `${row.scopeLabel} · ${new Date(row.at).toISOString()} · ${JSON.stringify(row.fields)}`,
+      ),
+    );
+    const bar = ui.rowbar();
+    const deleteButton = ui.button('删除（写墓碑）', {
+      size: 'sm',
+      variant: 'danger',
+      onClick: () =>
+        act(deleteButton, async () => {
+          if (typeof confirm === 'function' && !confirm(`删除这一行会写墓碑，之后不可检索。\n继续？`)) return;
+          const result = await call('remove', [
+            { module: collection.module, collection: collection.name, id: row.id, ...writeOptions() },
+          ]);
+          showOk(result.removed ? '已删除并记墓碑。' : (result.reason ?? '没有删除。'));
+          await loadCollection(collection);
+        }),
+    });
+    bar.append(deleteButton);
+    box.append(bar);
+    return box;
+  }
+
+  async function loadCollection(collection) {
+    const view = browsing.get(`${collection.module}/${collection.name}`);
+    if (view === undefined) return;
+    view.body.replaceChildren();
+    try {
+      const result = await call('list', [
+        {
+          module: collection.module,
+          collection: collection.name,
+          ...scopeArg(),
+          ...(view.search === '' ? {} : { search: view.search }),
+          ...(view.stack.length === 0 ? {} : { cursor: view.stack[view.stack.length - 1] }),
+        },
+      ]);
+      view.body.append(
+        ui.h('div', null, `范围：${result.scopeLabel} · 本页 ${result.rows.length} 条${result.hasMore ? '（还有下一页）' : ''}`),
+      );
+      if (result.rows.length === 0) {
+        view.body.append(ui.placeholder('这一页没有可见的行。'));
+      }
+      for (const row of result.rows) view.body.append(rowView(collection, row));
+      const pager = ui.rowbar();
+      const prev = ui.button('上一页', {
+        size: 'sm',
+        onClick: () => {
+          view.stack.pop();
+          void loadCollection(collection);
+        },
+      });
+      prev.disabled = view.stack.length === 0;
+      const next = ui.button('下一页', {
+        size: 'sm',
+        onClick: () => {
+          if (!result.hasMore || result.nextCursor === undefined) return;
+          view.stack.push(result.nextCursor);
+          void loadCollection(collection);
+        },
+      });
+      next.disabled = !result.hasMore;
+      pager.append(prev, next);
+      view.body.append(pager);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  function collectionView(collection) {
+    const box = ui.h('div');
+    box.append(
+      ui.h(
+        'strong',
+        null,
+        `${collection.module}/${collection.name}${collection.label === undefined ? '' : `（${collection.label}）`}`,
+      ),
+    );
+    box.append(
+      ui.h(
+        'div',
+        null,
+        `操作 ${collection.operations.join('/')} · 字段 ${collection.fields.map((field) => `${field.name}:${field.type}${field.required ? '!' : ''}`).join('、')} · 已存 ${collection.rows} 行 · 保留期 ${collection.retentionDays ?? '未声明'}`,
+      ),
+    );
+    if (collection.description !== undefined) box.append(ui.h('div', null, collection.description));
+    box.append(
+      ui.h(
+        'div',
+        null,
+        `上限 min(声明,壳)：行 ${collection.limits.maxRows} · 行字节 ${collection.limits.maxRowBytes} · 包总量 ${collection.limits.maxTotalBytes} · 索引 ${collection.limits.maxIndexEntries} · 页 ${collection.limits.maxPageSize} · 导出 ${collection.limits.maxExportBytes}`,
+      ),
+    );
+    let search = '';
+    const searchInput = ui.input({
+      value: '',
+      placeholder: '搜索这一页（字段值的子串）',
+      onInput: (value) => {
+        search = value;
+      },
+    });
+    const browseButton = ui.button('浏览 / 搜索', {
+      size: 'sm',
+      onClick: () => {
+        const key = `${collection.module}/${collection.name}`;
+        const existing = browsing.get(key);
+        if (existing === undefined) {
+          browsing.set(key, { search, stack: [], body: ui.h('div') });
+        } else {
+          existing.search = search;
+          existing.stack = [];
+        }
+        void loadCollection(collection);
+      },
+    });
+    const bar = ui.rowbar();
+    bar.append(searchInput, browseButton);
+    box.append(bar);
+    const existing = browsing.get(`${collection.module}/${collection.name}`);
+    if (existing !== undefined) box.append(existing.body);
+    return box;
+  }
+
+  async function load() {
+    list.replaceChildren();
+    try {
+      const catalog = await call('list', [{}]);
+      if (catalog.collections.length === 0) {
+        list.append(ui.placeholder('当前包没有声明集合。'));
+        return;
+      }
+      const exportButton = ui.button('导出', {
+        size: 'sm',
+        onClick: () =>
+          act(exportButton, async () => {
+            const data = await call('export', [writeOptions()]);
+            download(`humanlike-collections-${Date.now()}.json`, data);
+            showOk(data.truncated ? (data.reason ?? '已导出（有截断）。') : '已导出当前范围的集合。');
+          }),
+      });
+      const clearButton = ui.button('清除当前范围', {
+        size: 'sm',
+        variant: 'danger',
+        onClick: () =>
+          act(clearButton, async () => {
+            if (
+              typeof confirm === 'function' &&
+              !confirm('清除会逐行写墓碑并删除，之后不可检索。\n继续？')
+            ) {
+              return;
+            }
+            const result = await call('clear', [{ all: true, ...writeOptions() }]);
+            showOk(
+              `已删除 ${result.deleted} 行${result.refused.length === 0 ? '。' : `；拒绝：${result.refused.join('；')}`}`,
+            );
+            await load();
+          }),
+      });
+      const sweepButton = ui.button('清理过期', {
+        size: 'sm',
+        onClick: () =>
+          act(sweepButton, async () => {
+            const result = await call('sweep', [writeOptions()]);
+            showOk(result.note ?? `已清理 ${result.removed} 行。`);
+            await load();
+          }),
+      });
+      const tools = ui.rowbar();
+      tools.append(exportButton, clearButton, sweepButton);
+      list.append(tools);
+      for (const collection of catalog.collections) list.append(collectionView(collection));
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  void load();
+}
+
+/**
  * 声明式界面的渲染（#55）。
  *
  * 输入是壳的 pack-ui `view` RPC 返回的渲染模型（已由共享包校验并截断）。
@@ -3557,6 +3792,7 @@ export default {
     [FFA_PAIRING]: { mount: mountFfaPairing },
     [PACK_UI]: { mount: mountPackUi },
     [STATE]: { mount: mountState },
+    [COLLECTIONS]: { mount: mountCollections },
   },
   sandbox,
 };

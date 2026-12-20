@@ -1,5 +1,6 @@
 /** 共享类型：清单、模块、面板、测试用例与校验结果。 */
 import type { ErrorCode, InjectionChannel, PanelFieldType } from './constants.ts'
+import type { CollectionDeclaration } from './collections.ts'
 import type { EventLimits, ModuleEvents } from './events.ts'
 import type { MachineDeclaration } from './machine.ts'
 import type { PackMeta } from './meta.ts'
@@ -150,6 +151,11 @@ export interface ModuleManifest {
    * 由壳的通用状态管理持久化；模型只能经声明式动作改变它（#53），本字段不开放任意写入。
    */
   state?: readonly StateDeclaration[]
+  /**
+   * 声明式数据集合（#60）：表结构、允许的操作、保留期、面板可见性与降低后的上限。
+   * 存储、作用域、分页、导出与删除由壳统一负责；模型只能经声明式工具 / 动作读写。
+   */
+  collections?: readonly CollectionDeclaration[]
   /**
    * 声明式规则（#53）：条件命中时对本模块声明的状态执行动作序列。
    * 规则只在本模块工具被调用时由壳解释执行；工坊可纯内存模拟。

@@ -18,6 +18,7 @@
  * 纯函数：不读环境、不写盘、不依赖宿主。
  */
 import { ERROR_CODES, type ErrorCode } from './constants.ts'
+import type { CollectionDeclaration } from './collections.ts'
 import { isRecord } from './guards.ts'
 import { utf8Length } from './measure.ts'
 import {
@@ -627,6 +628,8 @@ export function permissionProblem(permission: unknown): string | undefined {
  * declarations 是本模块声明的状态：动作只能引用它们。
  * moduleId 用于核定动作需要的权限名（state.write.<模块> / prompt.inject.<模块>）。
  * limits 是模块的有效上限（硬常量或包降低后的值）。
+ * collections 是本模块声明的集合（#60）：集合动作只能引用它们；
+ * 工具的入参名同时交给动作校验，`{ input }` 规格只能指向已声明参数。
  */
 export function readDeclarativeTool(
   raw: Record<string, unknown>,
@@ -636,6 +639,7 @@ export function readDeclarativeTool(
   limits: ToolLimits,
   field: string,
   emit?: RuleEmitContext,
+  collections?: ReadonlyMap<string, CollectionDeclaration>,
 ): { tool?: DeclarativeTool; problems: ToolProblem[] } {
   const problems: ToolProblem[] = []
   for (const key of Object.keys(raw).sort()) {
@@ -700,7 +704,19 @@ export function readDeclarativeTool(
 
   const input = readToolInput(raw['input'], `${field}.input`, limits)
 
-  const actions = readRuleActions(raw['actions'], declarations, `${field}.actions`, limits.maxActions, '一个工具', emit)
+  const inputNames = new Set(Object.keys(input.input?.properties ?? {}))
+  const actions = readRuleActions(
+    raw['actions'],
+    declarations,
+    `${field}.actions`,
+    limits.maxActions,
+    '一个工具',
+    emit,
+    {
+      ...(collections === undefined ? {} : { collections }),
+      inputNames,
+    },
+  )
   for (const action of actions.actions) {
     const needed = ruleActionPermission(action, moduleId)
     if (!permissionCovered(permissions, needed)) {

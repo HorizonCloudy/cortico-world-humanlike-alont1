@@ -46,6 +46,7 @@ import {
 } from 'humanlike-playbook-schema'
 import type { ScopeDescriptor, StateDeclaration } from 'humanlike-playbook-schema'
 import { LEVEL_POLICY, levelOfPermission, type AuthLevel } from './authorization/levels.ts'
+import type { CollectionActionPort } from './declarative-collections.ts'
 import { DeclarativeStateStore } from './declarative-state.ts'
 import type { DataPlanePort } from './data-plane.ts'
 import type { RecordIntegrity } from './integrity.ts'
@@ -114,6 +115,10 @@ export interface RuleExecutionEnv {
   readonly facts: ReadonlySet<string>
   /** 本轮能评估的触发词集合：规则引用其它词时不执行并说明。 */
   readonly evaluable: ReadonlySet<string>
+  /** 本次工具调用的参数：集合动作里的 `{ input }` / `{{input.x}}` 从这里取值。 */
+  readonly args?: Readonly<Record<string, unknown>>
+  /** 集合动作的执行端口（#60）；缺失时集合动作一律跳过并说明。 */
+  readonly collections?: CollectionActionPort
   readonly signal?: AbortSignal
   /** 写权或模块停用的原因；返回字符串即拒绝写。 */
   readonly blocked: () => string | undefined
@@ -391,6 +396,75 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
       after: applied.value,
       ...(applied.note === undefined ? {} : { note: applied.note }),
     })
+  }
+
+  // 集合动作（#60）：权限覆盖 + 级别与状态动作同一判据；执行交给壳的集合端口
+  // （存储、作用域、上限、分页、墓碑都在那里）。这里只汇总回执与失败语义。
+  for (const op of evaluation.collectionOps) {
+    if (aborted(env.signal)) {
+      stoppedReason = '调用已中止：后续动作不再执行'
+      break
+    }
+    const permission = ruleActionPermission(op.action, env.moduleId)
+    const verdict = stepPermissionVerdict(permission, env.permissions, env.authorizedLevel)
+    if (!verdict.ok) {
+      steps.push({
+        ruleId: op.ruleId,
+        actionIndex: op.actionIndex,
+        action: op.action,
+        status: 'skipped',
+        reason: verdict.reason,
+      })
+      lines.push(`- 未执行 ${op.ruleId}#${op.actionIndex}（集合）：${verdict.reason}`)
+      continue
+    }
+    const blocked = env.blocked()
+    if (blocked !== undefined) {
+      steps.push({
+        ruleId: op.ruleId,
+        actionIndex: op.actionIndex,
+        action: op.action,
+        status: 'failed',
+        reason: blocked,
+      })
+      failedReason = blocked
+      break
+    }
+    if (env.collections === undefined) {
+      steps.push({
+        ruleId: op.ruleId,
+        actionIndex: op.actionIndex,
+        action: op.action,
+        status: 'skipped',
+        reason: '这个执行环境没有集合端口：集合动作不执行',
+      })
+      lines.push(`- 未执行 ${op.ruleId}#${op.actionIndex}（集合）：没有集合端口`)
+      continue
+    }
+    const outcome = env.collections.run(op.action, {
+      ...(env.args === undefined ? {} : { args: env.args }),
+      states: appliedValues,
+      stateDeclarations: declarations,
+    })
+    if (!outcome.ok) {
+      steps.push({
+        ruleId: op.ruleId,
+        actionIndex: op.actionIndex,
+        action: op.action,
+        status: 'failed',
+        reason: outcome.reason,
+      })
+      failedReason = outcome.reason
+      lines.push(`- 失败 ${op.ruleId}#${op.actionIndex}（集合）：${outcome.reason}`)
+      break
+    }
+    steps.push({
+      ruleId: op.ruleId,
+      actionIndex: op.actionIndex,
+      action: op.action,
+      status: 'executed',
+    })
+    lines.push(`- ${outcome.text}`)
   }
 
   // 事件动作（#57）：权限覆盖 + 级别与状态动作同一判据；负载只从本模块已存状态解析。

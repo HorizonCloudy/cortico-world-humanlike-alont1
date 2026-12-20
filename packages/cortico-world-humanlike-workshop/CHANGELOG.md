@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 数据集合预览（#60）：模块 `collections` 声明进入 `previewPack` 与模块目录：集合名、label/description、字段（类型、必填、min/max、maxLength、enum values）、允许的操作、面板可见性、保留期与有效上限（硬上限与声明逐项取小，与壳同一个 `collectionLimitsOf`）。非法声明由共享校验器按 `E_COLLECTION_*` 拒绝，`workshop_schema` 同步列出这些错误码与集合入口说明；模拟器对集合动作如实标记「需要壳的集合存储，工坊不执行」，不谎报成功。
+
 - 模块事件预览与回放（#57）：模块 `events.emit` / `events.on` 与 `eventLimits` 进入 `previewPack` 与排版输出（事件字段的类型/范围/必填、处理器引用的规则或内联动作数、降低后的上限）。新增 `src/events.ts` 的 `simulateEventChain` / `renderEventChainSimulation`：复用共享包的链解释器（信封盖章、作用域再判定、循环与上限截断、来源范围检查）与内存状态表回放处理器动作，显示链、命中、截断原因与每步作用域；不执行包内代码、不读写存档、不碰授权。`workshop_schema` 同步列出 `E_EVENT_*` 错误码。
 - 声明式界面预览（#55）：模块 `uiView` 进入预览结果（`ui`）与模块目录：与壳共用同一个 `buildUiRenderModel`，输入同类值（面板默认值 + 模拟状态值），因此同一份包在工坊与壳得到同一个渲染模型；排版输出组件树（类型、标题、绑定值、行数、分页、动作、目标、选项、字段）。非法组件/属性/绑定由共享校验器按 `E_UI_*` 拒绝，`workshop_schema` 同步列出这些错误码。
 - 声明式工具预览（#54）：模块 `tools` 里的声明式条目进入预览结果与模块目录：id、说明、权限、参数字段、动作与所需权限、结果模板引用；只读声明，不执行动作。`workshop_schema` 同步列出 `E_TOOL_*` 错误码。

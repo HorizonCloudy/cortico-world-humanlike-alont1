@@ -24,6 +24,7 @@ import {
   RULE_HARD_LIMITS,
   TRIGGER_VOCABULARY,
   buildUiRenderModel,
+  collectionLimitsOf,
   evaluateMachine,
   isDeclarativeTool,
   isToolBinding,
@@ -43,6 +44,10 @@ import {
   validatePack,
 } from 'humanlike-playbook-schema';
 import type {
+  CollectionDeclaration,
+  CollectionFieldDeclaration,
+  CollectionLimits,
+  CollectionOperation,
   DeclarativeTool,
   EventFieldDeclaration,
   EventLimits,
@@ -160,8 +165,61 @@ export interface StatePreview {
   readonly simulatedNote: string;
 }
 
-/** 声明式工具的一个参数：名字、类型、是否必填与说明。 */
-export interface ToolParameterPreview {
+/** 集合字段的预览：类型、是否必填与该类型自己的约束。 */
+export interface CollectionFieldPreview {
+  readonly name: string;
+  readonly type: CollectionFieldDeclaration['type'];
+  readonly required: boolean;
+  readonly min?: number;
+  readonly max?: number;
+  readonly maxLength?: number;
+  readonly values?: readonly string[];
+  readonly label?: string;
+  readonly description?: string;
+}
+
+/**
+ * 一条数据集合声明（#60）的预览：声明本身 + 有效上限。
+ * 有效上限是硬上限与包声明逐项取小（包只能降低），与壳同一个 collectionLimitsOf。
+ */
+export interface CollectionPreview {
+  readonly moduleId: string;
+  readonly name: string;
+  readonly label?: string;
+  readonly description?: string;
+  readonly fields: readonly CollectionFieldPreview[];
+  readonly operations: readonly CollectionOperation[];
+  readonly panel: boolean;
+  readonly retentionDays?: number;
+  readonly limits: CollectionLimits;
+}
+
+/** 一条集合声明的预览：不读存档、不执行任何操作。 */
+function collectionPreviewOf(moduleId: string, declaration: CollectionDeclaration): CollectionPreview {
+  return {
+    moduleId,
+    name: declaration.name,
+    ...(declaration.label === undefined ? {} : { label: declaration.label }),
+    ...(declaration.description === undefined ? {} : { description: declaration.description }),
+    fields: declaration.fields.map((field) => ({
+      name: field.name,
+      type: field.type,
+      required: field.required,
+      ...(field.min === undefined ? {} : { min: field.min }),
+      ...(field.max === undefined ? {} : { max: field.max }),
+      ...(field.maxLength === undefined ? {} : { maxLength: field.maxLength }),
+      ...(field.values === undefined ? {} : { values: field.values }),
+      ...(field.label === undefined ? {} : { label: field.label }),
+      ...(field.description === undefined ? {} : { description: field.description }),
+    })),
+    operations: declaration.operations,
+    panel: declaration.panel,
+    ...(declaration.retentionDays === undefined ? {} : { retentionDays: declaration.retentionDays }),
+    limits: collectionLimitsOf(declaration),
+  };
+}
+
+/** 声明式工具的一个参数：名字、类型、是否必填与说明。 */export interface ToolParameterPreview {
   readonly name: string;
   readonly type: string;
   readonly required: boolean;
@@ -286,6 +344,8 @@ export interface PreviewSuccess {
   readonly playbook: { readonly id: string; readonly version: string };
   /** 声明式状态：每条声明的类型、默认值、范围、作用域与模拟值。 */
   readonly state: readonly StatePreview[];
+  /** 数据集合（#60）：字段、操作、面板可见性、保留期与有效上限。 */
+  readonly collections: readonly CollectionPreview[];
   /** 声明式工具：id、说明、参数字段、动作与模板引用（只预览，不执行）。 */
   readonly tools: readonly ToolPreview[];
   /** 声明式界面（#55）：与壳共用同一份校验器与渲染模型。 */
@@ -489,6 +549,14 @@ function catalogText(playbook: Playbook, modules: readonly ModuleManifest[]): st
         `reads: ${module.reads?.join('、') ?? '无'}`,
         `requires: ${module.requires?.join('、') ?? '无'}`,
         `state: ${module.state?.map((item) => `${item.name}(${item.type})`).join('、') ?? '无'}`,
+        `collections: ${
+          module.collections
+            ?.map(
+              (item) =>
+                `${item.name}(${item.fields.length} 字段；${item.operations.join('/')}${item.panel ? '' : '；面板隐藏'})`,
+            )
+            .join('、') ?? '无'
+        }`,
         `machine: ${module.machine === undefined ? '无' : `${module.machine.id}（初始 ${module.machine.initial}；${module.machine.states.length} 状态 / ${module.machine.transitions.length} 迁移）`}`,
         `ui: ${module.uiView === undefined ? '无' : `${module.uiView.root.type}（动作 ${uiViewActions(module.uiView).join('、') || '无'}）`}`,
         `prompt: ${module.prompt}`,
@@ -553,7 +621,9 @@ function toolPreviewOf(moduleId: string, tool: DeclarativeTool): ToolPreview {
       ? { text: action.text }
       : action.type === 'emit'
         ? { text: `emit ${action.event}` }
-        : { state: action.state }),
+        : action.type === 'collection'
+          ? { text: `collection ${action.collection} ${action.op}` }
+          : { state: action.state }),
     permission: ruleActionPermission(action, moduleId),
   }));
   const refs = tool.result === undefined ? { states: [], inputs: [] } : toolResultRefs(tool.result);
@@ -662,7 +732,9 @@ function machinePreviewOf(module: ModuleManifest): MachinePreview | undefined {
           ? { text: action.text }
           : action.type === 'emit'
             ? { text: `emit ${action.event}` }
-            : { state: action.state }),
+            : action.type === 'collection'
+              ? { text: `collection ${action.collection} ${action.op}` }
+              : { state: action.state }),
         permission: ruleActionPermission(action, module.id),
       })),
     })),
@@ -719,6 +791,9 @@ export function previewPack(files: readonly PackFile[], facts: TurnFacts): Previ
     const item = machinePreviewOf(module);
     return item === undefined ? [] : [item];
   });
+  const collections = modules.flatMap((module) =>
+    (module.collections ?? []).map((declaration) => collectionPreviewOf(module.id, declaration)),
+  );
   const tools = modules.flatMap((module) =>
     module.tools
       .filter(isDeclarativeTool)
@@ -895,6 +970,7 @@ export function previewPack(files: readonly PackFile[], facts: TurnFacts): Previ
     ok: true,
     playbook: { id: playbook.id, version: playbook.version },
     state,
+    collections,
     tools,
     ui,
     events,
