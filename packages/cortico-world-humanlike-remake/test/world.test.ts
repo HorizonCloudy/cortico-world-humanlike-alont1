@@ -58,6 +58,8 @@ interface HarnessOptions {
   readonly writeConfig?: boolean;
   readonly start?: boolean;
   readonly grants?: readonly GrantFixture[];
+  /** 模块开关（包内键，写盘时补包 id）；与 grants 一起写进设置文件。 */
+  readonly moduleSwitches?: Readonly<Record<string, boolean>>;
   readonly always?: string;
   readonly panelKeys?: readonly string[];
   /** 受审代码文件：路径 → 正文；每个路径都写进根清单 code。 */
@@ -131,7 +133,9 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
     ...(options.code === undefined ? {} : { code: options.code }),
   });
   const settingsPath = join(dataDir, 'humanlike-remake', 'settings.json');
-  if (options.grants !== undefined && options.grants.length > 0) writeGrants(settingsPath, options.grants);
+  if (options.grants !== undefined || options.moduleSwitches !== undefined) {
+    writeGrants(settingsPath, options.grants ?? [], 'test-pack', options.moduleSwitches);
+  }
 
   const cfg = { enabled: true, activePack: options.activePack ?? 'test-pack', packsRoot: '' };
   const world = new HumanlikeRemakeWorld({
@@ -1891,4 +1895,142 @@ test('模块受审代码：block 不加载，worker 运行且只拿到 reads 解
   assert.equal(ran.run?.ran, true, ran.run?.reason);
   assert.deepEqual(ran.run?.output, { panel: { 'probe.value': true } });
   assert.equal(existsSync(marker), true, 'worker 里代码真的执行了');
+});
+
+/* ── 模块停用：五类入口（#50） ─────────────────────────────────── */
+
+test('停用不等待在途：在途跑完并照实写回执；停用期间不重放、不重发，回执仍可查', async (t) => {
+  const gate = deferred<void>();
+  const started = deferred<void>();
+  let runs = 0;
+  const h = await harness(t, {
+    modules: [defaultModule({ enabledBy: 'lookup.enabled' })],
+    panelKeys: ['lookup.enabled'],
+    grants: [{ toolId: 'lookup_local' }],
+    implementations: overrideImplementation(async () => {
+      runs += 1;
+      started.resolve();
+      await gate.promise;
+      return { text: '慢操作完成' };
+    }),
+  });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+
+  const invoke = h.world.webUi().invoke;
+  assert.ok(invoke);
+  const inflight = callExec(h.world, { ...baseExec, operationId: 'op-inflight' });
+  await started.promise;
+  let inflightSettled = false;
+  void inflight.then(() => {
+    inflightSettled = true;
+  });
+
+  // 停用立即返回：不等待在途，也不中止它。
+  await invoke(AUTHORIZATION_PANEL, 'setModule', [{ key: 'lookup.enabled', enabled: false }]);
+  assert.equal(inflightSettled, false, '停用不等待在途执行');
+
+  gate.resolve();
+  const outcome = await inflight;
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+  assert.equal(runs, 1, '在途只执行一次');
+
+  // 在途的回执照实落账（成功）。
+  const stored = (await invoke(RECEIPTS_PANEL, 'get', ['op-inflight', 'sess-1'])) as Array<{
+    status: string;
+  }>;
+  assert.equal(stored[0]?.status, 'succeeded');
+
+  // 停用期间：同一 operationId 直接拒绝，不查回执「补做」，也不发起第二次执行。
+  const blockedReplay = await callExec(h.world, { ...baseExec, operationId: 'op-inflight' });
+  assert.equal(isFailed(blockedReplay), true);
+  assert.match(textOf(blockedReplay), /已停用/);
+  assert.doesNotMatch(textOf(blockedReplay), /慢操作完成/);
+  assert.equal(runs, 1, '停用期间不重发副作用');
+
+  // 回执查询是只读，停用期间仍可查看（不算重放）。
+  const still = (await invoke(RECEIPTS_PANEL, 'get', ['op-inflight', 'sess-1'])) as Array<{
+    status: string;
+  }>;
+  assert.equal(still[0]?.status, 'succeeded', '停用期间回执仍可人工查看');
+
+  // 重新启用：旧回执原样返回，不重新执行。
+  await invoke(AUTHORIZATION_PANEL, 'setModule', [{ key: 'lookup.enabled', enabled: true }]);
+  const replay = await callExec(h.world, { ...baseExec, operationId: 'op-inflight' });
+  assert.equal(textOf(replay), textOf(outcome));
+  assert.equal(runs, 1, '重新启用只恢复回执，不恢复执行');
+});
+
+test('受审代码：停用不加载；重新启用不自动加载，保存隔离级别时才运行', async (t) => {
+  const markerDir = tempDir('module-code-disabled-');
+  t.after(() => rmSync(markerDir, { recursive: true, force: true }));
+  const marker = join(markerDir, 'ran.txt');
+  const source = [
+    "import { writeFileSync } from 'node:fs';",
+    'export async function run() {',
+    `  writeFileSync(${JSON.stringify(marker)}, 'ran');`,
+    '  return { ok: true };',
+    '}',
+    '',
+  ].join('\n');
+
+  const h = await harness(t, {
+    modules: [
+      defaultModule({
+        id: 'codey',
+        when: ['always'],
+        inject: ['turn_event'],
+        tools: [],
+        enabledBy: 'codey.enabled',
+        code: 'modules/codey/hook.mjs',
+      }),
+    ],
+    moduleSwitches: { 'codey.enabled': false },
+    panelKeys: ['codey.enabled'],
+    code: { 'modules/codey/hook.mjs': source },
+    start: false,
+  });
+  const packDir = join(h.dataDir, 'humanlike-remake', 'packs', 'test-pack');
+  new IsolationStore(h.dataDir).choose('test-pack', contentHashOf(readPackDirectory(packDir)), 'worker');
+  await h.world.start(h.host);
+
+  const invoke = h.world.webUi().invoke;
+  assert.ok(invoke);
+  const runsOf = async (): Promise<Array<{ ran: boolean; reason?: string }>> =>
+    ((await invoke(AUTHORIZATION_PANEL, 'isolation', [])) as {
+      codeRuns: Array<{ ran: boolean; reason?: string }>;
+    }).codeRuns;
+
+  assert.equal((await runsOf())[0]?.ran, false);
+  assert.match((await runsOf())[0]?.reason ?? '', /已停用/);
+  assert.equal(existsSync(marker), false, '停用时不加载也不执行代码');
+
+  // 重新启用：不自动重新加载（本启用期内 codeRuns 不变，marker 仍不存在）。
+  await invoke(AUTHORIZATION_PANEL, 'setModule', [{ key: 'codey.enabled', enabled: true }]);
+  assert.equal(existsSync(marker), false, '重新启用不自动加载');
+
+  // 用户显式保存隔离级别：按新状态重新运行。
+  await invoke(AUTHORIZATION_PANEL, 'setIsolation', [{ level: 'worker' }]);
+  assert.equal((await runsOf())[0]?.ran, true);
+  assert.equal(existsSync(marker), true, '保存隔离级别后代码运行');
+});
+
+test('台账损坏 fail-closed：exec、附注与静态前缀都按停用处理', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'prompt', when: ['always'], inject: ['turn_event', 'static_prefix'], tools: [] }),
+    ],
+  });
+  await pushIncoming(h.host, '在吗', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  assert.match((await h.host.renderNext()) ?? '', /模块 prompt 的固定提示词/);
+
+  writeFileSync(h.settingsPath, '{ 坏掉的 json', 'utf8');
+  h.world.refresh();
+
+  await pushIncoming(h.host, '在吗', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  assert.equal(await h.host.renderNext(), null, '台账读不了时不渲染附注');
+  assert.equal(h.world.envPromptVars(), null, '台账读不了时不注入静态前缀');
+  const outcome = await callExec(h.world, baseExec);
+  assert.equal(isFailed(outcome), true);
+  assert.match(textOf(outcome), /授权台账不可读/);
 });

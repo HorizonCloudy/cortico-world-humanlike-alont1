@@ -17,6 +17,7 @@ import {
   memoryAuthorizeAndExec,
   memoryExec,
   memoryHarness,
+  memoryInvokePanel,
   memoryPanel,
   type MemoryHarness,
 } from './helpers/memory-pack.ts';
@@ -438,4 +439,18 @@ test('状态镜像的挂载标志按当前启用状态，不是无上下文的 s
   const off = await memoryHarness(t, { modules: { 'memory.enabled': false } });
   const statusOff = (await memoryPanel(off, 'status')) as { pack: { mounted: boolean } | null };
   assert.equal(statusOff.pack?.mounted, false);
+});
+
+test('家族面板：模块停用时维护动作被拒，只读查询仍可用；重新启用后恢复', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryInvokePanel(h, 'setModule', [{ key: 'memory.enabled', enabled: false }]);
+
+  // 维护动作（写）拒绝；只读查询照常。
+  await assert.rejects(() => memoryPanel(h, 'clear', ['all']), /已停用/);
+  const status = (await memoryPanel(h, 'status')) as { pack: { mounted: boolean } | null };
+  assert.equal(status.pack?.mounted, false);
+
+  await memoryInvokePanel(h, 'setModule', [{ key: 'memory.enabled', enabled: true }]);
+  const cleared = (await memoryPanel(h, 'clear', ['all'])) as { cleared: string };
+  assert.equal(cleared.cleared, 'all');
 });

@@ -869,6 +869,22 @@ export class HumanlikeRemakeWorld implements World {
     this.ledger.refresh();
     const error = this.ledger.error();
     if (error !== undefined) return { ok: false, reason: error, disposition: 'block' };
+    // 模块停用（或台账读不了）：发送路径也要核。意图登记时模块是启用的，
+    // 之后被停用就不再发送；恢复启用后要重新登记（旧意图已按失效丢弃）。
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    if (pack !== undefined) {
+      const module = pack.modules.find((item) => item.id === intent.moduleId);
+      if (module !== undefined) {
+        const disabled = this.moduleDisabledReason(pack, module);
+        if (disabled !== undefined) {
+          return {
+            ok: false,
+            reason: `${disabled}：这条主动联系不再发送`,
+            disposition: 'drop',
+          };
+        }
+      }
+    }
     const tool = makeToolRef(intent.pack, intent.toolId, intent.moduleId);
     if (!this.authorization.hasUsableGrant(tool, intent.authorization.level, intent.authorization.sessionId)) {
       return {
@@ -983,7 +999,14 @@ export class HumanlikeRemakeWorld implements World {
     const preset = this.presetOf(pack);
     const disabledModules = new Set<string>();
     const unauthorizedModules = new Set<string>();
+    // 台账读不了：所有模块一律按停用处理（fail-closed）。没有 enabledBy 的模块也不能例外：
+    // 「读不到停用记录」不等于「全部启用」。
+    const ledgerError = this.ledger.error();
     for (const module of pack.modules) {
+      if (ledgerError !== undefined) {
+        disabledModules.add(module.id);
+        continue;
+      }
       // 开关按包分层：同名面板键在别的包里被停用，不影响本包。
       if (module.enabledBy !== undefined && !this.moduleEnabled(pack, module.enabledBy, defaults, preset)) {
         disabledModules.add(module.id);
@@ -1401,6 +1424,10 @@ export class HumanlikeRemakeWorld implements World {
 
     // 一次调用只刷新一次台账、只规划一次。
     this.ledger.refresh();
+    const ledgerError = this.ledger.error();
+    if (ledgerError !== undefined) {
+      return `当前没有可用能力（授权台账不可读，模块一律按停用处理）：${ledgerError}`;
+    }
     const turn = this.entryContext(ctx);
     const { plan, unevaluable } = this.planFor(
       pack,
@@ -1515,6 +1542,25 @@ export class HumanlikeRemakeWorld implements World {
 
     // 一次调用只刷新一次台账、只规划一次，后面都用这份结果。
     this.ledger.refresh();
+    // 停用闸：先于授权、先于回执重放。台账读不了同样按停用处理（fail-closed）。
+    const ledgerError = this.ledger.error();
+    if (ledgerError !== undefined) {
+      return execRejection(`授权台账不可读，按停用处理：${ledgerError}`);
+    }
+    const entryModule = pack.modules.find((item) => item.id === moduleId);
+    if (entryModule !== undefined) {
+      const disabled = this.moduleDisabledReason(pack, entryModule);
+      if (disabled !== undefined) {
+        // 不等待在途，也不查回执决定要不要「补做」：同一 operationId 只回人工核对。
+        // 旧回执的选择：停用期间拒绝，但不永久作废（不删记录、不盖墓碑）。
+        // 重新启用后同一 operationId 仍只返回已记录结果；任何时刻都不会因为
+        // 「找不到回执」而重新执行副作用。
+        return execRejection(
+          `${disabled}。停用期间不执行，也不重放旧回执；已有结果请到面板「回执」人工核对，` +
+            '同一 operationId 不会重发副作用。',
+        );
+      }
+    }
     const turn = this.entryContext(ctx);
     const { plan, unevaluable } = this.planFor(
       pack,
@@ -1822,6 +1868,9 @@ export class HumanlikeRemakeWorld implements World {
    * 没有从模型文本到这里的路径。
    */
   private async invoke(panel: string, method: string, args: unknown[]): Promise<unknown> {
+    // 面板入口先重读台账：模块开关、confirm 的停用判定都看当前文件，不看上次快照。
+    // refresh 只读不写；台账坏了也不在这里抛错（回执查询仍要可用）。
+    this.ledger.refresh();
     if (panel === RECEIPTS_PANEL) return invokeReceipts(this.receipts, method, args);
     if (panel === PROACTIVE_PANEL) {
       return invokeProactive(
@@ -1884,6 +1933,13 @@ export class HumanlikeRemakeWorld implements World {
           const pack = this.packState.ok ? this.packState.pack : undefined;
           return pack === undefined ? false : this.moduleEnabled(pack, key);
         },
+        moduleBlocked: (moduleId) => {
+          const pack = this.packState.ok ? this.packState.pack : undefined;
+          if (pack === undefined) return '当前没有挂载包';
+          const module = pack.modules.find((item) => item.id === moduleId);
+          if (module === undefined) return `模块 ${moduleId} 不在当前包`;
+          return this.moduleDisabledReason(pack, module);
+        },
         assertWritable: () => {
           const blocked = this.writerBlocked('panel');
           if (blocked !== undefined) throw new Error(`授权操作被拒：${blocked}`);
@@ -1898,6 +1954,10 @@ export class HumanlikeRemakeWorld implements World {
   /**
    * 家族面板环境的共同部分：状态存档、时钟、写权闸、面板值与挂载状态。
    * label 只进拒绝文案（「记忆操作被拒」…）；各面板再补自己的差异。
+   *
+   * 写动作同时核模块启用状态：停用的模块只保留只读查询（查看档案、搜索），
+   * 维护动作（清空、重建、改档）一律拒绝；重新启用后恢复。判据与挂载计划同一份
+   * （moduleDisabledReason），台账读不了时也拒绝（fail-closed）。
    */
   private familyPanelEnv(
     pack: LoadedPack,
@@ -1919,6 +1979,10 @@ export class HumanlikeRemakeWorld implements World {
       assertWritable: () => {
         const blocked = this.writerBlocked('panel');
         if (blocked !== undefined) throw new Error(`${label}操作被拒：${blocked}`);
+        const disabled = this.moduleDisabledReason(pack, module);
+        if (disabled !== undefined) {
+          throw new Error(`${label}操作被拒：${disabled}。停用期间只保留只读查询，重新启用后再操作。`);
+        }
       },
       panel: this.panelPortOf(pack),
       pack: () => ({
@@ -2097,6 +2161,9 @@ export class HumanlikeRemakeWorld implements World {
    * - custom：设置文件里的显式值 → 包面板声明的 default → 启用；
    * - 其它预设：矩阵选中且未被显式关闭（显式开启不能加回矩阵之外）。
    * real.enabled 的 default: false 因此真正生效，而不只是文档。
+   *
+   * 台账读不了（ledger.error()）时一律 false：模块开关也是授权台账的一段，
+   * 读不到就不能退回调包默认值，那等于把「未知」当「启用」（fail-closed）。
    */
   private moduleEnabled(
     pack: LoadedPack,
@@ -2104,6 +2171,7 @@ export class HumanlikeRemakeWorld implements World {
     defaults: ReadonlyMap<string, unknown> = panelDefaults(pack.files, pack.playbook.panel),
     preset: PresetName = this.presetOf(pack),
   ): boolean {
+    if (this.ledger.error() !== undefined) return false;
     const explicit = this.ledger.moduleSetting(pack.playbook.id, panelKey);
     const moduleId = moduleIdOf(panelKey);
     if (preset !== 'custom' && moduleId !== undefined) {
@@ -2111,6 +2179,30 @@ export class HumanlikeRemakeWorld implements World {
     }
     if (explicit !== undefined) return explicit;
     return defaults.get(panelKey) !== false;
+  }
+
+  /**
+   * 模块停用原因：启用时 undefined，停用或无法判定时返回给人看的一句话。
+   *
+   * 五类入口（exec、当轮附注、受审代码、家族面板、主动联系）共用这一份判据，
+   * 不各自读设置文件或另判一套默认值：
+   * - 台账读不了 → 按停用处理（fail-closed），并说明原因；
+   * - 模块声明了开关 → 用 moduleEnabled（含预设矩阵、显式关闭与包默认值）；
+   * - 没有开关的模块没有停用记录可读，按启用（它的挂载由触发与授权另行判定）。
+   */
+  private moduleDisabledReason(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    defaults: ReadonlyMap<string, unknown> = panelDefaults(pack.files, pack.playbook.panel),
+    preset: PresetName = this.presetOf(pack),
+  ): string | undefined {
+    const ledgerError = this.ledger.error();
+    if (ledgerError !== undefined) {
+      return `授权台账不可读，模块一律按停用处理：${ledgerError}`;
+    }
+    if (module.enabledBy === undefined) return undefined;
+    if (this.moduleEnabled(pack, module.enabledBy, defaults, preset)) return undefined;
+    return `模块 ${module.id} 已停用（开关 ${module.enabledBy} 为关，或当前预设未选中它）：不挂载、不可用`;
   }
 
   /* ── 预设与面板偏好 ───────────────────────────────────────────── */
@@ -2671,6 +2763,11 @@ export class HumanlikeRemakeWorld implements World {
    * - block 不加载任何代码；
    * - 没有保存过隔离选择（needsPrompt）时不运行，等用户在面板确认；
    * - 传给包代码的只有该模块 reads 解析出的只读面板值。
+   *
+   * 启用判据与挂载计划是同一份（moduleDisabledReason → moduleEnabled）：停用的模块
+   * 不加载代码，台账读不了时同样不加载（fail-closed）。重新启用**不自动重新加载**：
+   * 已经加载过的代码是一次性运行，下一次 start 或用户在面板保存隔离级别时才按新状态
+   * 再跑一次（见 setIsolationRpc）。
    */
   private async runPackModuleCode(): Promise<void> {
     const pack = this.packState.ok ? this.packState.pack : undefined;
@@ -2687,9 +2784,24 @@ export class HumanlikeRemakeWorld implements World {
     const hash = this.packContentHash(pack);
     const lookup = this.isolationStore().lookup(pack.playbook.id, hash);
     const files = manifestEntriesOf([...pack.files].map(([path, text]) => ({ path, text })));
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const preset = this.presetOf(pack);
     const runs: ModuleCodeRun[] = [];
     for (const module of withCode) {
       const file = module.code ?? '';
+      // 与挂载计划同一个启用判据：停用（或台账不可读）就不进入加载流程。
+      const disabled = this.moduleDisabledReason(pack, module, defaults, preset);
+      if (disabled !== undefined) {
+        runs.push({
+          moduleId: module.id,
+          file,
+          level: lookup.level,
+          ran: false,
+          reason: `${disabled}：不加载代码（重新启用后不自动加载，下一次 start 或保存隔离级别时再运行）`,
+          notice: isolationNotice(lookup.level),
+        });
+        continue;
+      }
       if (lookup.needsPrompt) {
         runs.push({
           moduleId: module.id,

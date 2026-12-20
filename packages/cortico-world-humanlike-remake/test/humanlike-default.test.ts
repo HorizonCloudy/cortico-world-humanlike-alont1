@@ -29,6 +29,7 @@ import {
   GROUP_SESSION,
   MODULE_MARKERS,
   READ_TOOLS,
+  SENDER_A,
   SESSION_A,
   askGroup,
   askPrivate,
@@ -42,7 +43,7 @@ import {
   invokePanel,
 } from './helpers/default-pack.ts';
 import { tempDir } from './helpers/pack.ts';
-import { PACKAGE_DIR, callList, isFailed, textOf } from './helpers/world.ts';
+import { PACKAGE_DIR, callList, isFailed, pushIncoming, textOf } from './helpers/world.ts';
 
 const MODULES = ['affinity', 'life', 'together', 'mind', 'pulse'] as const;
 /** #13 的五个模块：与 custom 初始五项并列在同一个包里。 */
@@ -334,6 +335,83 @@ test('停用后工具不可调用：不返回数据，也不附模块正文', as
   assert.ok(!textOf(outcome).includes(MODULE_MARKERS['affinity']!), '停用后不返回模块正文');
 });
 
+test('排队后停用：附注在渲染时复读，已排队的一条不再注入；重新启用后恢复', async (t) => {
+  const h = await harness(t);
+  // 先排队（pushDeferred 已入队），渲染前才停用。
+  await pushIncoming(h.host, '在吗', {
+    senderKey: SENDER_A,
+    sessionKey: SESSION_A,
+    meta: { sender: { openid: 'u-a' } },
+  });
+  await invokePanel(h, 'setModule', [{ key: 'affinity.enabled', enabled: false }]);
+  const queued = await h.host.renderNext();
+  assertNotInjected(queued ?? null, 'affinity');
+  assertInjected(queued ?? null, 'life');
+
+  await invokePanel(h, 'setModule', [{ key: 'affinity.enabled', enabled: true }]);
+  await pushIncoming(h.host, '在吗', {
+    senderKey: SENDER_A,
+    sessionKey: SESSION_A,
+    meta: { sender: { openid: 'u-a' } },
+  });
+  assertInjected((await h.host.renderNext()) ?? null, 'affinity');
+});
+
+test('停用后旧回执不重放：停用期间拒绝，重新启用后原样返回已记录结果', async (t) => {
+  const h = await harness(t);
+  await askPrivate(h, '在吗');
+  const first = await exec(h, 'affinity', 'affinity_lookup', { person: 'u-a' }, { operationId: 'op-replay' });
+  assert.equal(isFailed(first), false, textOf(first));
+
+  await invokePanel(h, 'setModule', [{ key: 'affinity.enabled', enabled: false }]);
+  const blocked = await exec(h, 'affinity', 'affinity_lookup', { person: 'u-a' }, { operationId: 'op-replay' });
+  assert.equal(isFailed(blocked), true);
+  assert.match(textOf(blocked), /已停用/);
+  assert.doesNotMatch(textOf(blocked), /交情：/, '停用期间不重放旧回执');
+
+  await invokePanel(h, 'setModule', [{ key: 'affinity.enabled', enabled: true }]);
+  const replayed = await exec(h, 'affinity', 'affinity_lookup', { person: 'u-a' }, { operationId: 'op-replay' });
+  assert.equal(textOf(replayed), textOf(first), '重新启用后只返回已记录结果');
+});
+
+test('模块停用时 confirm 拒绝：请求保留，重新启用后可确认', async (t) => {
+  const h = await harness(t);
+  await askPrivate(h, '在吗');
+  const first = await exec(h, 'together', 'together_note', { text: '记一下' }, { operationId: 'op-confirm-ask' });
+  assert.equal(isFailed(first), true, textOf(first));
+  const pending = (await invokePanel(h, 'pending')) as Array<{ id: string; tool: { toolId: string } }>;
+  const request = pending.find((item) => item.tool.toolId === 'together_note');
+  assert.ok(request, '已登记待确认请求');
+
+  await invokePanel(h, 'setModule', [{ key: 'together.enabled', enabled: false }]);
+  await assert.rejects(() => invokePanel(h, 'confirm', [request.id]), /已停用/);
+  const still = (await invokePanel(h, 'pending')) as Array<{ id: string }>;
+  assert.ok(still.some((item) => item.id === request.id), '停用不作废待确认请求');
+
+  await invokePanel(h, 'setModule', [{ key: 'together.enabled', enabled: true }]);
+  const confirmed = (await invokePanel(h, 'confirm', [request.id])) as { confirmed: string };
+  assert.equal(confirmed.confirmed, request.id);
+});
+
+test('停用/重新启用不撤销也不续期授权：B 级到期时刻与键不变', async (t) => {
+  const h = await harness(t);
+  await askPrivate(h, '在吗');
+  const { after } = await authorizeAndExec(h, 'together', 'together_note', { text: '记一下' });
+  assert.doesNotMatch(after, /未授权/);
+  const grants = (await invokePanel(h, 'grants')) as Array<{ key: string; expiresAt: string; level: string }>;
+  const before = grants.find((item) => item.level === 'B');
+  assert.ok(before, '确认后有一条 B 级授权');
+
+  await invokePanel(h, 'setModule', [{ key: 'together.enabled', enabled: false }]);
+  await invokePanel(h, 'setModule', [{ key: 'together.enabled', enabled: true }]);
+  const afterToggle = (await invokePanel(h, 'grants')) as Array<{ key: string; expiresAt: string }>;
+  assert.deepEqual(
+    afterToggle.find((item) => item.key === before.key),
+    before,
+    '停用与重新启用不删授权、不改到期时刻（不续期）',
+  );
+});
+
 test('面板模块开关：十一个模块的键都在；custom 初始五项与群聊提示默认开，其余按 fields.yaml 默认关', async (t) => {
   const h = await harness(t);
   const modules = (await invokePanel(h, 'modules')) as Array<{ key: string; enabled: boolean }>;
@@ -523,6 +601,36 @@ test('setModule 只改 modules 段：授权记录（含解析不了的）原样�
     };
     assert.deepEqual(saved.authorizedTools, authorizedTools, '授权记录逐字段原样保留');
     assert.equal(saved.modules?.[moduleSwitchKey(DEFAULT_PACK_ID, 'affinity.enabled')], false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('C 级单次令牌：停用/重新启用不重新发牌，执行时只焚毁一次', () => {
+  const dir = tempDir('humanlike-c-token-');
+  try {
+    const path = join(dir, 'settings.json');
+    // C 级只活 15 分钟，且必须绑定当前启用期，否则读入时就按失效丢弃。
+    const grant = seedGrant({
+      toolId: 'lookup_local',
+      level: 'C',
+      scope: sessionScope('sess-1'),
+      enablementId: 'enablement-1',
+      ttlMs: 10 * 60 * 1000,
+    });
+    writeFileSync(path, JSON.stringify({ version: 1, authorizedTools: [grant] }));
+    const ledger = new AuthorizationLedger(path, () => undefined, {
+      enablementId: () => 'enablement-1',
+    });
+    const parts = { tool: grant.tool, scope: grant.scope, level: grant.level };
+    assert.equal(ledger.isAuthorized(parts), true);
+
+    ledger.setModule(DEFAULT_PACK_ID, 'affinity.enabled', false);
+    ledger.setModule(DEFAULT_PACK_ID, 'affinity.enabled', true);
+    assert.deepEqual(ledger.get(grant.key), grant, '开关来回不改令牌，也不续期');
+
+    assert.ok(ledger.consume(parts), '第一次执行焚毁令牌');
+    assert.equal(ledger.consume(parts), undefined, '同一令牌只能用一次，不会被重新启用复活');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -28,6 +28,11 @@ export interface PanelEnvironment {
    * 必填：面板显示的值必须与壳实际挂载判定同源，不能退回另一套简化规则。
    */
   readonly moduleEnabled: (key: string) => boolean;
+  /**
+   * 模块停用原因（启用时 undefined）：confirm 据此拒绝停用模块的待确认请求。
+   * 台账读不了时也返回原因（fail-closed），不把「读不到」当启用。
+   */
+  readonly moduleBlocked: (moduleId: string) => string | undefined;
   /** 写权不在本世界时抛错。 */
   readonly assertWritable: () => void;
 }

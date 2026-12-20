@@ -119,7 +119,13 @@ const PANEL_METHODS: Readonly<Record<string, PanelMethod>> = {
   tools: { write: false, run: (_service, env) => env.tools() },
   confirm: {
     write: true,
-    run: (service, env, args) => service.confirm(oneStringArg(args, 'confirm', 'id 或授权键'), env.pack()),
+    run: (service, env, args) =>
+      service.confirm(
+        oneStringArg(args, 'confirm', 'id 或授权键'),
+        env.pack(),
+        undefined,
+        env.moduleBlocked,
+      ),
   },
   deny: {
     write: true,
@@ -358,8 +364,17 @@ export class AuthorizationService {
   /**
    * 面板确认：只处理 pending；逐项复核过期、包版本与启用期。
    * 包升级后旧请求作废，不能拿新版内容执行旧确认。
+   *
+   * 模块停用时拒绝确认（请求保留到过期，不因停用而作废）：
+   * 停用只关执行入口，不撤销授权、也不清待确认队列；重新启用后可以再确认。
+   * 台账读不了时 moduleBlocked 返回原因，同样拒绝（fail-closed）。
    */
-  confirm(id: string, pack: PackIdentity | undefined, now: Date = this.clock.wallNow()): Record<string, unknown> {
+  confirm(
+    id: string,
+    pack: PackIdentity | undefined,
+    now: Date = this.clock.wallNow(),
+    moduleBlocked?: (moduleId: string) => string | undefined,
+  ): Record<string, unknown> {
     const request = this.pending.requirePending(id);
     if (this.pending.isExpired(request, now)) {
       this.pending.tryVoidWhere((item) => item.id === id, now);
@@ -371,6 +386,11 @@ export class AuthorizationService {
       throw new Error(
         `请求 ${id} 属于 ${request.tool.pack.id}@${request.tool.pack.version}，当前挂载的是 ${pack.id}@${pack.version}：包已升级或切换，旧请求作废`,
       );
+    }
+    const blocked =
+      request.tool.moduleId === undefined ? undefined : moduleBlocked?.(request.tool.moduleId);
+    if (blocked !== undefined) {
+      throw new Error(`不能确认请求 ${id}：${blocked}。请求保留到过期；重新启用模块后再确认。`);
     }
     const enablement = this.enablement();
     if (!LEVEL_POLICY[request.level].survivesRestart && request.enablementId !== enablement?.id) {

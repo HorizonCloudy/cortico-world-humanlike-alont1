@@ -16,6 +16,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import type { ToolBinding } from 'humanlike-playbook-schema';
 import {
+  AUTHORIZATION_PANEL,
   HUMANLIKE_REMAKE,
   HumanlikeRemakeWorld,
   PROACTIVE_DEFAULTS,
@@ -682,6 +683,8 @@ interface WorldHarness {
 
 interface WorldHarnessOptions {
   readonly modules?: readonly ModuleFixture[];
+  /** 面板字段：模块 enabledBy 引用的键必须在这里声明。 */
+  readonly panelKeys?: readonly string[];
   readonly grants?: readonly GrantSeed[];
   readonly implementations?: ReadonlyMap<string, RegisteredImplementation>;
   readonly proactive?: Partial<ProactiveConfig>;
@@ -752,7 +755,10 @@ async function worldHarness(t: TestContext, options: WorldHarnessOptions = {}): 
   );
 
   const packsRoot = join(dataDir, 'humanlike-remake', 'packs');
-  writePack(packsRoot, { modules: options.modules ?? [proactiveModule()] });
+  writePack(packsRoot, {
+    modules: options.modules ?? [proactiveModule()],
+    ...(options.panelKeys === undefined ? {} : { panelKeys: options.panelKeys }),
+  });
 
   const grants = options.grants ?? [{ toolId: 'proactive', moduleId: 'life' }];
   writeSettings(join(dataDir, 'humanlike-remake', 'settings.json'), {
@@ -985,4 +991,30 @@ test('配置组声明六项主动联系设置：中文标题、说明与上下�
   assert.equal(props[`${prefix}proactive.dailyQuota`]?.maximum, PROACTIVE_LIMITS.dailyQuota.max);
   assert.equal(props[`${prefix}proactive.backoffMinutes`]?.minimum, PROACTIVE_LIMITS.backoffMinutes.min);
   assert.equal(props[`${prefix}proactive.backoffMinutes`]?.maximum, PROACTIVE_LIMITS.backoffMinutes.max);
+});
+
+test('模块停用后不发送：发送路径核对停用，重新启用后新意图可发', async (t) => {
+  const h = await worldHarness(t, {
+    modules: [{ ...proactiveModule(), enabledBy: 'life.enabled' }],
+    panelKeys: ['life.enabled'],
+  });
+  const first = await execProactive(h, reminder('ev-1'), 'op-1');
+  assert.equal(isFailed(first), false, textOf(first));
+
+  const invoke = h.world.webUi().invoke;
+  assert.ok(invoke);
+  await invoke(AUTHORIZATION_PANEL, 'setModule', [{ key: 'life.enabled', enabled: false }]);
+
+  h.cfg.proactive = { ...h.cfg.proactive, enabled: true };
+  const outcomes = await h.world.pumpProactive();
+  assert.equal(h.host.pushed.length, 0, '模块停用时不发送');
+  assert.ok(outcomes.some((outcome) => outcome.kind === 'dropped'));
+  assert.equal(((await proactiveInvoke(h.world, 'pending', [])) as unknown[]).length, 0);
+
+  // 重新启用不复活旧意图（它已按失效丢弃）：新意图才会发送。
+  await invoke(AUTHORIZATION_PANEL, 'setModule', [{ key: 'life.enabled', enabled: true }]);
+  const second = await execProactive(h, reminder('ev-2'), 'op-2');
+  assert.equal(isFailed(second), false, textOf(second));
+  await h.world.pumpProactive();
+  assert.equal(h.host.pushed.length, 1, '重新启用后新意图可发');
 });
