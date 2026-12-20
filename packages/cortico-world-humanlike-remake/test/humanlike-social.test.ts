@@ -138,7 +138,7 @@ test('社交家族包通过共享校验器：一个模块、面板可停用、�
 
 test('单装 social、没有 memory 包时可用：观察→画像→关键词回捞，全程零网络零模型', async (t) => {
   const h = await socialHarness(t);
-  assert.deepEqual(h.world.tools().map((tool) => tool.name).sort(), ['humanlike_exec', 'humanlike_list']);
+  assert.deepEqual(h.world.tools().map((tool) => tool.name).sort(), ['humanlike_debug', 'humanlike_exec', 'humanlike_list']);
 
   // 两封私聊来信：观察工具只读「当轮之前」的历史，所以第一条要有一条后文作边界。
   await socialAskPrivate(h, '我喜欢乌龙茶', RECENT);

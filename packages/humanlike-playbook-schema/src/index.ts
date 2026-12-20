@@ -66,8 +66,8 @@ export { SKIP_REASON_TEXT, requiresUnmetHint } from './text.ts'
 export { isRecord, pemPublicKeyProblem } from './guards.ts'
 export { BUILTIN_IMPLEMENTATIONS, BUILTIN_TURN_NOTE_PROVIDERS } from './implementations.ts'
 export { minimalPackFiles } from './samples.ts'
-export { planTurn, triggerTokensOf } from './plan.ts'
-export type { PlanConflict, SkippedModule, TurnFacts, TurnPlan } from './plan.ts'
+export { evaluateWhen, planTurn, triggerTokensOf, walkWhen } from './plan.ts'
+export type { PlanConflict, SkippedModule, TurnFacts, TurnPlan, WhenNodeKind, WhenVisit } from './plan.ts'
 export type {
   HostApi,
   ImplementationInfo,
@@ -110,6 +110,7 @@ export {
   scopeLabel,
   scopeLocation,
   scopeProblems,
+  scopeSteps,
   scopeWithPack,
   scopeWithin,
 } from './scope.ts'
@@ -132,6 +133,7 @@ export type {
   ScopeScene,
   ScopeSourceTag,
   ScopeSpace,
+  ScopeStep,
   ScopeValidationOptions,
 } from './scope.ts'
 export {
@@ -305,6 +307,7 @@ export {
   readTimeRules,
   timeOccurrenceKey,
   timeRuleValueProblem,
+  timeScheduleText,
   weekdayNumber,
   weekdayOfDayKey,
 } from './time.ts'
@@ -369,6 +372,7 @@ export {
   ruleMatches,
   ruleStateRefs,
   ruleTriggerTokens,
+  walkRuleCondition,
 } from './rules.ts'
 export type {
   RuleAction,
@@ -379,7 +383,10 @@ export type {
   RuleCollectionAction,
   RuleCollectionOp,
   RuleCompareOp,
+  RuleConditionAtom,
+  RuleConditionKind,
   RuleConditionValue,
+  RuleConditionVisit,
   RuleDeclaration,
   RuleEmitAction,
   RuleEmitContext,
@@ -524,3 +531,60 @@ export type {
   ModuleClaims,
   PackClaims,
 } from './composition.ts'
+export {
+  DEBUG_LIMITS,
+  DEBUG_REDACTION,
+  DEBUG_REDACTION_OPEN,
+  authorizationSections,
+  buildDebugReport,
+  debugLimitsOf,
+  debugSectionsOf,
+  explainAuthorization,
+  explainPlan,
+  explainRuleCondition,
+  explainRules,
+  explainScope,
+  explainTime,
+  explainWhen,
+  planSections,
+  redactId,
+  redactScope,
+  redactText,
+  redactValue,
+  renderDebug,
+  renderDebugReport,
+  rulesSections,
+  scopeSections,
+  timeSections,
+  whenSections,
+} from './debug.ts'
+export type {
+  AuthorizationCheckResult,
+  AuthorizationExplanation,
+  AuthorizationExplanationInput,
+  DebugDocument,
+  DebugLimits,
+  DebugLimitKey,
+  DebugRedaction,
+  DebugReport,
+  DebugReportInput,
+  DebugRulesInput,
+  DebugScopeInput,
+  DebugSection,
+  DebugSignal,
+  ExplainOptions,
+  ModulePlanExplanation,
+  ModuleWhenExplanation,
+  PlanExplanation,
+  PlannedAction,
+  RuleConditionExplanation,
+  RuleDebugExplanation,
+  RulesExplanation,
+  ScopeExplanation,
+  TimeExplanation,
+  TimeOccurrenceView,
+  TimeRuleExplanation,
+  WhenAtomResult,
+  WhenExplanation,
+  WhenNodeResult,
+} from './debug.ts'

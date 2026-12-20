@@ -120,7 +120,8 @@ import { IsolationStore } from './reviewed/isolation.ts';
 import { runReviewed } from './reviewed/isolation.ts';
 import { resolveReviewedEntry, reviewedContext } from './reviewed/entry.ts';
 import { contentHashOf } from './reviewed/manifest.ts';
-import { LEVEL_POLICY, levelPurpose, requiredLevelOf, type AuthLevel } from './authorization/levels.ts';
+import { LEVEL_POLICY, levelOfPermission, levelPurpose, requiredLevelOf, type AuthLevel } from './authorization/levels.ts';
+import { enablementScope, sameScope, sessionScope } from './authorization/scope.ts';
 import { AUTHORIZATION_PANEL, type PanelTool } from './authorization/panel.ts';
 import { PendingStore, type PendingRequest } from './pending.ts';
 import { EnablementState } from './enablement.ts';
@@ -223,6 +224,18 @@ import { executeMachine, type MachineExecutionResult } from './declarative-machi
 import { declarativeToolImplementation, declarativeToolLevel } from './declarative-tools.ts';
 import { ModuleEventBus, type ModuleEventDispatch } from './module-events.ts';
 import { TimeRulesEngine, type TimeStateEntry, type TimeStateEntryRead } from './time-rules.ts';
+import {
+  DEBUG_HISTORY_MAX,
+  DEBUG_TOOL_DESCRIPTION,
+  DEBUG_TOOL_PARAMETERS,
+  TOOL_DEBUG,
+  runDebug,
+  type DebugHistoryEntry,
+  type DebugPorts,
+  type DebugStateRead,
+  type DebugStateReadResult,
+  type DebugToolGrant,
+} from './debug.ts';
 import type {
   ProactiveAuthorizationCheck,
   ProactiveDeclaration,
@@ -527,6 +540,11 @@ export class HumanlikeRemakeWorld implements World {
       }
     | undefined;
   private panelSeq = 0;
+  /**
+   * 调试历史（#56）：World 实例字段，不是模块级单例；只在内存里，不落盘。
+   * 每次 humanlike_debug 追加一条（kind、字符数与输出哈希），超过上限丢最旧的。
+   */
+  private readonly debugHistory: DebugHistoryEntry[] = [];
 
   constructor(opts: HumanlikeRemakeOptions) {
     this.opts = opts;
@@ -1819,6 +1837,15 @@ export class HumanlikeRemakeWorld implements World {
         handler: async (args, ctx) =>
           this.observeGuard(await this.exec(args, ctx), 'tool:humanlike_exec'),
       },
+      {
+        name: TOOL_DEBUG,
+        description: DEBUG_TOOL_DESCRIPTION,
+        // 只读：不写状态、不 tick、不发事件、不登记授权；结果有 maxDebugChars 上限。
+        parameters: DEBUG_TOOL_PARAMETERS,
+        tags: ['read'],
+        handler: async (args, ctx) =>
+          this.observeGuard(this.debug(args, ctx), 'tool:humanlike_debug'),
+      },
     ];
   }
 
@@ -2616,6 +2643,226 @@ export class HumanlikeRemakeWorld implements World {
       },
       { level, sessionId, enablementId },
     );
+  }
+
+  /* ── 行为调试器（#56）：只读 ──────────────────────────────────── */
+
+  /**
+   * humanlike_debug：只读解释一次判定。
+   *
+   * 取数全走只读入口：planTurn 与 factsFor（纯计算）、DeclarativeStateStore.derive/read、
+   * TimeRulesEngine.snapshot（只读 occurrence 存档）、授权台账的查询方法。
+   * 不调用 TimeRulesEngine.tick、executeRules、事件 dispatch，也不调用授权的
+   * grant / confirm / register；每个入口之前查 ctx.signal。
+   */
+  private debug(rawArgs: Record<string, unknown>, ctx: ToolCallContext): string {
+    const session = sessionOf(ctx);
+    if (!session.ok) return `无法调试：${session.reason}`;
+    const sessionId = session.id;
+    const packOf = (id: string): LoadedPack | undefined =>
+      this.mounts.mounted.find((pack) => pack.playbook.id === id);
+    const turnOf = (id: string): TurnContext | undefined => {
+      const pack = packOf(id);
+      return pack === undefined ? undefined : this.entryContext(ctx, pack.playbook.id);
+    };
+    const ports: DebugPorts = {
+      now: () => this.clock.wallNow().getTime(),
+      timezone: () => this.opts.timezone,
+      packs: () =>
+        this.mounts.mounted.map((pack) => ({
+          id: pack.playbook.id,
+          version: pack.playbook.version,
+          modules: pack.modules,
+          ...(pack.origin === undefined ? {} : { origin: pack.origin }),
+        })),
+      failures: () => this.mounts.failureLines(),
+      session: () => sessionId,
+      facts: (view) => {
+        const turn = turnOf(view.id);
+        return this.factsFor(
+          packOf(view.id),
+          sessionId,
+          turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
+        );
+      },
+      evaluable: (view) => turnOf(view.id)?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
+      unevaluable: (view) => {
+        const pack = packOf(view.id);
+        if (pack === undefined) return [];
+        const turn = turnOf(view.id);
+        return this.planFor(
+          pack,
+          turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
+          turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
+          sessionId,
+        ).unevaluable;
+      },
+      states: (view, moduleId, request) => this.debugStates(view.id, moduleId, request),
+      scope: (view) => {
+        const turn = turnOf(view.id);
+        const facts = conversationScopeFacts({
+          pack: view.id,
+          sessionId,
+          senderKeys: turn?.senderKeys ?? new Set<string>(),
+          speakerIds: turn?.speakerIds ?? new Set<string>(),
+          triggers: turn?.triggers ?? new Set<string>(),
+        });
+        return {
+          request: facts.scope,
+          facts: {
+            action: 'read',
+            now: this.clock.wallNow().getTime(),
+            speakers: facts.speakers,
+            work: facts.work,
+            scene: facts.scene,
+            plane: facts.plane,
+          },
+        };
+      },
+      occurrences: (moduleId) => this.timeRules.snapshot(moduleId),
+      grants: (view, moduleId) => this.debugGrants(view.id, moduleId, sessionId),
+      levelRanks: Object.fromEntries(
+        Object.entries(LEVEL_POLICY).map(([level, policy]) => [level, policy.rank]),
+      ),
+      enablement: () => this.enablement.id() !== undefined,
+      history: () => this.debugHistory,
+      record: (entry) => {
+        this.debugHistory.push(entry);
+        while (this.debugHistory.length > DEBUG_HISTORY_MAX) this.debugHistory.shift();
+      },
+      maxChars: () => this.debugMaxChars(),
+    };
+    return runDebug(rawArgs, ctx.signal, ports);
+  }
+
+  /** 调试上限：硬常量与已挂载模块 toolLimits 的最小值（包只能降低）。 */
+  private debugMaxChars(): number {
+    const declared = this.mounts.mounted.flatMap((pack) =>
+      pack.modules.map((module) => toolLimitsOf(module.toolLimits).maxDebugChars),
+    );
+    return Math.min(TOOL_HARD_LIMITS.maxDebugChars, ...declared);
+  }
+
+  /**
+   * 某模块的状态声明在当前请求范围下的只读结果。
+   * 只读 derive/read：不写、不枚举其它作用域的条目；坏档整份拒绝并只报原因。
+   */
+  private debugStates(
+    packId: string,
+    moduleId: string,
+    request: ScopeDescriptor,
+  ): DebugStateReadResult {
+    const pack = this.mounts.byModule(moduleId) ?? this.mounts.mounted.find((item) => item.playbook.id === packId);
+    if (pack === undefined) return { states: [], error: `模块 ${moduleId} 不属于任何已挂载包` };
+    const module = pack.modules.find((item) => item.id === moduleId);
+    if (module === undefined) return { states: [], error: `模块 ${moduleId} 不在包 ${pack.playbook.id}` };
+    const retention = this.panelDocumentOf(pack).defaults.get('retentionDays');
+    const store = new DeclarativeStateStore({
+      packId: pack.playbook.id,
+      moduleId: module.id,
+      declarations: module.state ?? [],
+      // 调试从不写：这个守卫只在实现越界时兜底，正常路径一次都不会问它。
+      state: new ModuleStateStore(this.stateRoot(), pack.playbook.id, module.id, () =>
+        this.writerBlocked('panel'),
+      ),
+      request,
+      dataPlane: this.dataPlaneFor(
+        {
+          scope: request,
+          speakers: new Set<string>(),
+          work: false,
+          scene: 'default',
+          plane: 'management',
+          notes: [],
+        },
+        request.subject ?? 'debug',
+      ),
+      integrity: this.integrity,
+      now: this.clock.wallNow().getTime(),
+      ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+      sources: ['debugger'],
+    });
+    const states: DebugStateRead[] = [];
+    try {
+      for (const declaration of module.state ?? []) {
+        const derived = store.derive(declaration);
+        const read = store.read(declaration);
+        states.push({
+          declaration,
+          scope: derived.scope,
+          packLevel: derived.packLevel,
+          missing: derived.missing,
+          visible: read.visible,
+          ...(read.reason === undefined ? {} : { reason: read.reason }),
+          ...(read.visible ? { value: read.value } : {}),
+        });
+      }
+    } catch (error) {
+      return { states, error: messageOf(error) };
+    }
+    return { states };
+  }
+
+  /**
+   * 工具的授权事实（只读）：常驻授权、可用令牌与待确认状态。
+   * 只查台账与队列，不登记新请求、不焚毁令牌。
+   */
+  private debugGrants(
+    packId: string,
+    moduleId: string | undefined,
+    sessionId: string,
+  ): DebugToolGrant[] {
+    const pack =
+      moduleId === undefined
+        ? this.mounts.mounted.find((item) => item.playbook.id === packId)
+        : (this.mounts.byModule(moduleId) ?? this.mounts.mounted.find((item) => item.playbook.id === packId));
+    if (pack === undefined) return [];
+    const modules =
+      moduleId === undefined ? pack.modules : pack.modules.filter((item) => item.id === moduleId);
+    const pendingAll = this.pending.all();
+    const now = this.clock.wallNow();
+    const grants: DebugToolGrant[] = [];
+    for (const module of modules) {
+      for (const tool of module.tools) {
+        const level = this.levelOf(tool);
+        const ref = this.toolRefOf(pack, tool, module);
+        // 待确认请求只按本次判定会用的范围匹配：不把别人会话里的请求显示成本会话的。
+        const enablement = this.enablement.id();
+        const scope =
+          LEVEL_POLICY[level].scopeKind === 'session'
+            ? sessionScope(sessionId)
+            : enablement === undefined
+              ? undefined
+              : enablementScope(enablement);
+        const request = pendingAll.find(
+          (item) =>
+            scope !== undefined &&
+            item.tool.pack.id === pack.playbook.id &&
+            item.tool.pack.version === pack.playbook.version &&
+            item.tool.toolId === tool.id &&
+            sameScope(item.scope, scope) &&
+            (item.status === 'pending' || item.status === 'denied') &&
+            !this.pending.isExpired(item, now),
+        );
+        const permission =
+          tool.permissions.find((item) => levelOfPermission(item) === level) ??
+          tool.permissions[0] ??
+          '(没有声明权限)';
+        grants.push({
+          moduleId: module.id,
+          toolId: tool.id,
+          level,
+          permission,
+          permissions: tool.permissions,
+          standing: this.authorization.hasStandingGrant(ref, level, sessionId, now),
+          usable: this.authorization.hasUsableGrant(ref, level, sessionId, now),
+          ...(request === undefined
+            ? {}
+            : { pending: request.status === 'denied' ? 'denied' : 'pending' }),
+        });
+      }
+    }
+    return grants;
   }
 
   /* ── WebUI ────────────────────────────────────────────────────── */

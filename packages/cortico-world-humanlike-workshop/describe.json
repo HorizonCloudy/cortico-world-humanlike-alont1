@@ -291,6 +291,94 @@
       "summary": "模拟对话并显示命中规则与状态变化"
     },
     {
+      "name": "workshop_debug",
+      "description": "行为调试器：用同一份共享解释器解释一次判定为什么触发或没触发。给出挂载/跳过原因、依赖缺失、冲突组、逐原子触发树；选定模块时再解释作用域判定的每一步、规则会命中哪些动作、时间规则是否到期。只做内存回放并用注入时钟，不执行包内代码，不读写运行时存档；同一输入同一输出。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "files": {
+            "type": "array",
+            "description": "包文件集合：相对包根的路径与原文。与 draft 二选一。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "相对包根的路径，只用 / 分隔。"
+                },
+                "text": {
+                  "type": "string",
+                  "description": "文件原文。"
+                }
+              },
+              "required": [
+                "path",
+                "text"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "draft": {
+            "type": "string",
+            "description": "草稿目录：相对草稿根的名字，或用户明确给定的绝对目录。与 files 二选一；仅在工坊启用时读取。"
+          },
+          "moduleId": {
+            "type": "string",
+            "description": "只看这个模块的细节（作用域、规则、时间）；省略时解释全部模块的挂载与触发树。"
+          },
+          "triggers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true,
+            "description": "本轮事件事实的触发词（共享词表里的字符串，重复项只算一次）。省略视为空。"
+          },
+          "disabled": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true,
+            "description": "被停用的模块 id（重复项只算一次）。"
+          },
+          "unauthorized": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true,
+            "description": "当前未授权的模块 id（重复项只算一次）。"
+          },
+          "state": {
+            "type": "object",
+            "description": "模块 id → 状态名 → 当前值；只用于规则解释，省略按声明默认值。",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "at": {
+            "type": "string",
+            "description": "注入时钟（ISO 8601）：时间规则与本地部件按它求值；省略取当前时刻。"
+          },
+          "timezone": {
+            "type": "string",
+            "description": "注入时钟的 IANA 时区（如 Asia/Shanghai）；省略按 UTC。"
+          },
+          "maxChars": {
+            "type": "integer",
+            "description": "本次输出的字符上限；省略用共享默认上限。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": "解释为何触发/未触发：挂载、依赖、作用域、规则、时间"
+    },
+    {
       "name": "workshop_pack",
       "description": "先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。",
       "parameters": {

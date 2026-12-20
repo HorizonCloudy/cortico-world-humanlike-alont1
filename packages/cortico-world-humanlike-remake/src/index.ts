@@ -11,6 +11,7 @@ import { PROACTIVE_DEFAULTS } from './proactive/config.ts';
 import { PROACTIVE_TYPE } from './proactive/types.ts';
 import { readLegacyEnableGate, writerGateOf } from './writer.ts';
 import { EXEC_SUMMARY, EXEC_TOOL_PARAMETERS, LIST_SUMMARY, LIST_TOOL_PARAMETERS, TEXT } from './text.ts';
+import { DEBUG_SUMMARY, DEBUG_TOOL_DESCRIPTION, DEBUG_TOOL_PARAMETERS, TOOL_DEBUG } from './debug.ts';
 import { TURN_NOTE_TAGS, TURN_NOTE_TYPE } from './turn.ts';
 import { packageVersionOf, registerWorldVersion, versionConflict } from './version-registry.ts';
 import { HumanlikeRemakeWorld, TOOL_EXEC, TOOL_LIST } from './world.ts';
@@ -68,6 +69,13 @@ export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
         tags: ['write'],
         summary: EXEC_SUMMARY,
       },
+      {
+        name: TOOL_DEBUG,
+        description: DEBUG_TOOL_DESCRIPTION,
+        parameters: DEBUG_TOOL_PARAMETERS,
+        tags: ['read'],
+        summary: DEBUG_SUMMARY,
+      },
     ],
     events: [
       {
@@ -91,6 +99,7 @@ export default HUMANLIKE_REMAKE;
 /* 只导出测试与外部真正用到的符号；内部模块不整体转出。 */
 export type { HumanlikeRemakeSection } from './config.ts';
 export { HumanlikeRemakeWorld, TOOL_EXEC, TOOL_LIST } from './world.ts';
+export { TOOL_DEBUG } from './debug.ts';
 export { AUTHORIZATION_PANEL } from './authorization/panel.ts';
 export {
   LEVEL_POLICY,

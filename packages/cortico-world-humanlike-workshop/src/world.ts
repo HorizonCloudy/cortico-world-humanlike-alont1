@@ -87,6 +87,7 @@ import { formatPackMeta } from './pack-meta.ts';
 import { DRAFT_ERROR_CODES, isInsideRoot } from './paths.ts';
 import {
   EXPORT_TOOL_PARAMETERS,
+  DEBUG_TOOL_PARAMETERS,
   IMPORT_TOOL_PARAMETERS,
   PACK_TOOL_PARAMETERS,
   PREVIEW_TOOL_PARAMETERS,
@@ -96,6 +97,7 @@ import {
   TEST_TOOL_PARAMETERS,
   VALIDATE_TOOL_PARAMETERS,
 } from './parameters.ts';
+import { debugWorkshopPack } from './debug.ts'
 import { previewPack } from './preview.ts'
 import {
   renderSimulation,
@@ -114,6 +116,7 @@ export const TOOL_VALIDATE = 'workshop_validate';
 export const TOOL_PREVIEW = 'workshop_preview';
 export const TOOL_TEST = 'workshop_test';
 export const TOOL_SIMULATE = 'workshop_simulate';
+export const TOOL_DEBUG = 'workshop_debug';
 export const TOOL_PACK = 'workshop_pack';
 export const TOOL_EXPORT = 'workshop_export';
 export const TOOL_IMPORT = 'workshop_import';
@@ -145,6 +148,9 @@ export const TEST_TOOL_DESCRIPTION =
 
 export const SIMULATE_TOOL_DESCRIPTION =
   '在一段模拟对话上运行共享的声明式规则解释器：逐轮按 planTurn 得到挂载模块，再显示命中规则、执行与被策略挡下的动作、生成的表达、触及的上限与最终状态。每轮可给一个时刻（at）与时区（timezone），用同一份共享时间规则解释器回放到期规则、意图、occurrence 与被硬限制挡住的原因。只做内存模拟，不执行包内代码，也不读写运行时存档。';
+
+export const DEBUG_TOOL_DESCRIPTION =
+  '行为调试器：用同一份共享解释器解释一次判定为什么触发或没触发。给出挂载/跳过原因、依赖缺失、冲突组、逐原子触发树；选定模块时再解释作用域判定的每一步、规则会命中哪些动作、时间规则是否到期。只做内存回放并用注入时钟，不执行包内代码，不读写运行时存档；同一输入同一输出。';
 
 export const PACK_TOOL_DESCRIPTION =
   '先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。';
@@ -341,6 +347,13 @@ export class HumanlikeWorkshopWorld implements World {
         parameters: SIMULATE_TOOL_PARAMETERS,
         tags: ['read'],
         handler: async (args, ctx) => this.simulate(args, ctx),
+      },
+      {
+        name: TOOL_DEBUG,
+        description: DEBUG_TOOL_DESCRIPTION,
+        parameters: DEBUG_TOOL_PARAMETERS,
+        tags: ['read'],
+        handler: async (args, ctx) => this.debug(args, ctx),
       },
       {
         name: TOOL_PACK,
@@ -637,9 +650,82 @@ export class HumanlikeWorkshopWorld implements World {
     );
   }
 
+  /**
+   * 行为调试器（#56）：共享解释器 + 内存回放 + 注入时钟。
+   * 只读数据文件与内存状态，不执行包内代码，不读写运行时存档。
+   */
+  private debug(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
+    if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
+    const extra = unknownArgs(args, [
+      'files',
+      'draft',
+      'moduleId',
+      'triggers',
+      'disabled',
+      'unauthorized',
+      'state',
+      'at',
+      'timezone',
+      'maxChars',
+    ]);
+    if (extra !== undefined) {
+      return failed(
+        `未知参数：${extra}；${TOOL_DEBUG} 只接受 files、draft、moduleId、triggers、disabled、unauthorized、state、at、timezone、maxChars`,
+      );
+    }
+    const input = this.readPackFiles(args['files'], args['draft'], ctx);
+    if (!input.ok) return failed(input.reason);
+
+    const moduleId = args['moduleId'];
+    if (moduleId !== undefined && (typeof moduleId !== 'string' || moduleId.trim() === '')) {
+      return failed('moduleId 必须是非空字符串');
+    }
+    const triggers = stringList(args['triggers'], 'triggers');
+    if (!triggers.ok) return failed(triggers.reason);
+    const disabled = stringList(args['disabled'], 'disabled');
+    if (!disabled.ok) return failed(disabled.reason);
+    const unauthorized = stringList(args['unauthorized'], 'unauthorized');
+    if (!unauthorized.ok) return failed(unauthorized.reason);
+    const state = this.simulatedState(args['state']);
+    if (!state.ok) return failed(state.reason);
+
+    let at: number | undefined;
+    if (args['at'] !== undefined) {
+      if (typeof args['at'] !== 'string' || !Number.isFinite(Date.parse(args['at']))) {
+        return failed('at 必须是 ISO 8601 时间字符串');
+      }
+      at = Date.parse(args['at']);
+    }
+    const timezone = args['timezone'];
+    if (timezone !== undefined && (typeof timezone !== 'string' || timezone.trim() === '')) {
+      return failed('timezone 必须是非空字符串（IANA 时区名）');
+    }
+    const maxChars = args['maxChars'];
+    if (
+      maxChars !== undefined &&
+      (typeof maxChars !== 'number' || !Number.isInteger(maxChars) || maxChars < 1)
+    ) {
+      return failed('maxChars 必须是正整数');
+    }
+    if (ctx.signal?.aborted) return cancelled(DRAFT_ERROR_CODES.CANCELLED);
+
+    const result = debugWorkshopPack({
+      files: input.files,
+      ...(moduleId === undefined ? {} : { moduleId: moduleId as string }),
+      triggers: triggers.list,
+      disabled: disabled.list,
+      unauthorized: unauthorized.list,
+      state: state.value,
+      ...(at === undefined ? {} : { at }),
+      ...(timezone === undefined ? {} : { timezone: timezone as string }),
+      ...(maxChars === undefined ? {} : { maxChars: maxChars as number }),
+      ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+    });
+    return result.ok ? ok(result.document.text) : failed(result.text);
+  }
+
   /** turns：每轮的事实；省略是一轮空事实。 */
-  private simulatedTurns(
-    value: unknown,
+  private simulatedTurns(    value: unknown,
   ): { readonly ok: true; readonly value: SimulatedTurnInput[] } | { readonly ok: false; readonly reason: string } {
     if (value === undefined) return { ok: true, value: [{}] };
     if (!Array.isArray(value)) return { ok: false, reason: 'turns 必须是数组' };
@@ -1073,6 +1159,13 @@ export const HUMANLIKE_WORKSHOP: WorldDefinition<HumanlikeWorkshopSection> = {
         parameters: SIMULATE_TOOL_PARAMETERS,
         tags: ['read'],
         summary: '模拟对话并显示命中规则与状态变化',
+      },
+      {
+        name: TOOL_DEBUG,
+        description: DEBUG_TOOL_DESCRIPTION,
+        parameters: DEBUG_TOOL_PARAMETERS,
+        tags: ['read'],
+        summary: '解释为何触发/未触发：挂载、依赖、作用域、规则、时间',
       },
       {
         name: TOOL_PACK,

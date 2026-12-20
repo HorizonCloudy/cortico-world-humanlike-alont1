@@ -123,12 +123,12 @@ test('默认关：不挂载、不注入、不统计，也不建档案文件', as
   const h = await humanizerHarness(t, { clock: clockOf() });
   assert.equal(await humanizerAsk(h, '在吗'), null);
   assert.equal(readHumanizerState(h), undefined, '关闭时不统计，不落档案');
-  assert.deepEqual(h.world.tools().map((tool) => tool.name).sort(), ['humanlike_exec', 'humanlike_list']);
+  assert.deepEqual(h.world.tools().map((tool) => tool.name).sort(), ['humanlike_debug', 'humanlike_exec', 'humanlike_list']);
 });
 
 test('零工具调用也生效：自己的回复被统计，一行校准随当轮附注到达', async (t) => {
   const h = await seeded(t);
-  assert.deepEqual(h.world.tools().map((tool) => tool.name).sort(), ['humanlike_exec', 'humanlike_list']);
+  assert.deepEqual(h.world.tools().map((tool) => tool.name).sort(), ['humanlike_debug', 'humanlike_exec', 'humanlike_list']);
   const note = await humanizerAsk(h, '在吗');
   assert.ok(note, '零工具调用也要有附注');
   assert.match(note, /口风校准：/, '静态说明先到');

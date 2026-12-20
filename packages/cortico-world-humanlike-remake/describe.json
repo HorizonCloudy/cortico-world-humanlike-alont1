@@ -57,6 +57,48 @@
         "write"
       ],
       "summary": "逐次校验后执行一个已授权工具"
+    },
+    {
+      "name": "humanlike_debug",
+      "description": "只读解释一次框架判定：模块为何挂载或跳过（逐原子触发树、依赖缺失、冲突组）、作用域判定的每一步、规则会命中哪些动作、时间规则是否到期、授权检查链。只展示框架的实际判定，不读模型思考、不调模型；不写状态、不 tick、不发事件、不登记授权。输出有字符上限并脱敏（不回显密钥、他人数据与事件正文）。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "解释哪一类判定：summary / plan / when / scope / rules / time / authorization / history；省略 = summary。"
+          },
+          "moduleId": {
+            "type": "string",
+            "description": "模块 id。when / scope / rules / time / authorization 用它选定模块；省略时解释全部（受上限）。"
+          },
+          "packId": {
+            "type": "string",
+            "description": "包 id。组合里挂了多个包时用它选定一个；省略时逐个解释。"
+          },
+          "scope": {
+            "type": "string",
+            "description": "作用域文本（pack:…/group:…/session:…/subject:…）；省略时用当前会话范围。"
+          },
+          "scene": {
+            "type": "string",
+            "description": "作用域解释的场景：default / group / private / quiet；省略用当前场景。"
+          },
+          "at": {
+            "type": "string",
+            "description": "时间解释的注入时刻（ISO 8601）；省略时用壳的时钟。同一输入同一结果。"
+          },
+          "maxChars": {
+            "type": "integer",
+            "description": "本次回执的字符上限；只能比包降低后的 maxDebugChars 更小。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": "只读解释为何触发/未触发，并给解决办法"
     }
   ],
   "events": [

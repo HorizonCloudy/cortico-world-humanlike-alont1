@@ -110,8 +110,8 @@ test('情绪家族包通过共享校验器：一个模块、面板可停用、�
 
 test('单装 emotion、没有 memory 与默认 feeling 时可用：拨动→回捞→注入，全程零网络零模型', async (t) => {
   const h = await emotionHarness(t);
-  // 壳的顶层工具仍只有两个入口。
-  assert.deepEqual(h.world.tools().map((tool) => tool.name).sort(), ['humanlike_exec', 'humanlike_list']);
+  // 壳的顶层工具仍只有三个入口（list / exec / 只读调试）。
+  assert.deepEqual(h.world.tools().map((tool) => tool.name).sort(), ['humanlike_debug', 'humanlike_exec', 'humanlike_list']);
 
   const listed = textOf(await callList(h.world, EMOTION_SESSION_A));
   assert.match(listed, /- emotion：模块/);

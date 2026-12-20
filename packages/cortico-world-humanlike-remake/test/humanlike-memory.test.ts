@@ -73,8 +73,8 @@ test('记忆家族包通过共享校验器：一个模块、面板可停用、�
 
 test('写入→检索→注入闭环，默认路径零网络零模型', async (t) => {
   const h = await memoryHarness(t);
-  // 工具面仍只有壳的两个入口。
-  assert.deepEqual(h.world.tools().map((tool) => tool.name).sort(), ['humanlike_exec', 'humanlike_list']);
+  // 工具面仍只有壳的三个入口（list / exec / 只读调试）。
+  assert.deepEqual(h.world.tools().map((tool) => tool.name).sort(), ['humanlike_debug', 'humanlike_exec', 'humanlike_list']);
 
   // 写入前：只有静态提示词，没有往事块。
   const before = await memoryAskPrivate(h, '我今天想喝点茶');

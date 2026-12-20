@@ -665,7 +665,8 @@ export function readTimeRules(
 
 const MINUTE_MS = 60_000
 
-const scheduleText = (schedule: TimeSchedule): string => {
+/** 时间表的一行说明；回执与诊断共用。 */
+export function timeScheduleText(schedule: TimeSchedule): string {
   switch (schedule.kind) {
     case 'daily':
       return `每天 ${schedule.at}`
@@ -879,7 +880,7 @@ export function evaluateTimeRules(input: TimeEvaluationInput): TimeEvaluation {
       })
       continue
     }
-    const reason = `时间规则 ${candidate.rule.id} 到期（${scheduleText(candidate.rule.schedule)}）`
+    const reason = `时间规则 ${candidate.rule.id} 到期（${timeScheduleText(candidate.rule.schedule)}）`
     intents.push({
       ruleId: candidate.rule.id,
       occurrenceKey: candidate.key,

@@ -25,6 +25,8 @@ export interface ModuleFixture {
   readonly enabledBy?: string;
   /** 模块读取的面板键：工具 ctx.panel 与 {{panel.key}} 都只认这些。 */
   readonly reads?: readonly string[];
+  /** 模块依赖：这些模块必须先挂载。 */
+  readonly requires?: readonly string[];
   /** 模块的受审代码入口（相对包根）；对应文件写在 PackFixture.code 里。 */
   readonly code?: string;
   /** 模块的沙箱 UI 文档（相对包根）；对应文件写在 PackFixture.ui 里。 */
@@ -117,6 +119,7 @@ function moduleYaml(module: ModuleFixture): string {
     ...(module.priority === undefined ? [] : [`priority: ${module.priority}`]),
     ...(module.enabledBy === undefined ? [] : [`enabledBy: ${module.enabledBy}`]),
     ...(module.reads === undefined ? [] : [`reads: [${module.reads.join(', ')}]`]),
+    ...(module.requires === undefined ? [] : [`requires: [${module.requires.join(', ')}]`]),
     ...(module.code === undefined ? [] : [`code: ${module.code}`]),
     ...(module.ui === undefined ? [] : [`ui: ${module.ui}`]),
     ...(module.uiScript === undefined ? [] : [`uiScript: ${module.uiScript}`]),

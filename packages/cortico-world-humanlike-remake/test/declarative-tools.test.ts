@@ -129,7 +129,7 @@ async function toolsHarness(t: TestContext) {
 
 test('外层工具面不变：声明式工具只经 humanlike_exec 调度', async (t) => {
   const h = await toolsHarness(t)
-  assert.deepEqual(h.world.tools().map((item) => item.name).sort(), ['humanlike_exec', 'humanlike_list'])
+  assert.deepEqual(h.world.tools().map((item) => item.name).sort(), ['humanlike_debug', 'humanlike_exec', 'humanlike_list'])
   // list 里能看到声明式工具，但它不是模型可调用的工具名。
   const listed = await callList(h.world, SESSION_A)
   assert.ok(textOf(listed).includes(`${MODULE}/pet`))

@@ -1,8 +1,8 @@
 /**
- * 九个工具的参数声明（六个只读：schema / template / validate / preview / test / simulate；
+ * 十个工具的参数声明（七个只读：schema / template / validate / preview / test / simulate / debug；
  * 三个写：pack / export / import）。
  *
- * 包输入（files / draft）由 validate、preview、test、pack 与 export 共用同一形状，
+ * 包输入（files / draft）由 validate、preview、test、debug、pack 与 export 共用同一形状，
  * 但各工具 schema 不能共享同一批嵌套对象引用：`packInputProperties()` 每次调用都新建一份。
  */
 import { TEMPLATE_KINDS } from './templates.ts';
@@ -222,6 +222,42 @@ export const SIMULATE_TOOL_PARAMETERS: Record<string, unknown> = {
     timezone: {
       type: 'string',
       description: '回放时间规则用的 IANA 时区（如 Asia/Shanghai）；省略按 UTC。',
+    },
+  },
+  additionalProperties: false,
+};
+
+/**
+ * 行为调试器（#56）：包输入 + 一轮事实 + 内存状态 + 注入时钟。
+ * 只解释共享解释器的判定，不执行包内代码、不读写运行时存档。
+ */
+export const DEBUG_TOOL_PARAMETERS: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    ...packInputProperties(),
+    moduleId: {
+      type: 'string',
+      description: '只看这个模块的细节（作用域、规则、时间）；省略时解释全部模块的挂载与触发树。',
+    },
+    triggers: stringListProperty('本轮事件事实的触发词（共享词表里的字符串，重复项只算一次）。省略视为空。'),
+    disabled: stringListProperty('被停用的模块 id（重复项只算一次）。'),
+    unauthorized: stringListProperty('当前未授权的模块 id（重复项只算一次）。'),
+    state: {
+      type: 'object',
+      description: '模块 id → 状态名 → 当前值；只用于规则解释，省略按声明默认值。',
+      additionalProperties: { type: 'object', additionalProperties: true },
+    },
+    at: {
+      type: 'string',
+      description: '注入时钟（ISO 8601）：时间规则与本地部件按它求值；省略取当前时刻。',
+    },
+    timezone: {
+      type: 'string',
+      description: '注入时钟的 IANA 时区（如 Asia/Shanghai）；省略按 UTC。',
+    },
+    maxChars: {
+      type: 'integer',
+      description: '本次输出的字符上限；省略用共享默认上限。',
     },
   },
   additionalProperties: false,

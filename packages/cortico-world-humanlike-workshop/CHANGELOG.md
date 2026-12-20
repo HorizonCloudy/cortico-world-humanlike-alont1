@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 行为调试器回放（#56）：新增只读工具 `workshop_debug`，与壳共用共享包同一份解释器与渲染（`explainPlan` / `explainWhen` / `explainScope` / `explainRules` / `explainTime`），时钟由 `at` 注入、时区由 `timezone` 注入。给包文件或草稿与一轮事实（triggers / disabled / unauthorized）、内存状态，逐项显示挂载/跳过原因、依赖缺失、冲突组、逐原子触发树；选定 `moduleId` 时再显示作用域判定的每一步、规则条件与计划动作、时间规则是否到期。只做内存回放，不执行包内代码、不读写运行时存档；同一输入同一输出，输出有上限并可截断。
+
 - 组合校验（#61）：`workshop_validate` 新增可选参数 `composition`，与壳共用共享包的同一份组合校验器（`parseComposition` + `resolveComposition`）。只给文档时核对格式版本、包 id、同 id 双槽位、上限与覆盖指向；同时给包文件时再核对包 id 已在组合里声明、覆盖绑定的包版本是否陈旧，并用该包声明的事实跑一遍冲突裁决与逐条回执。工坊不执行包内代码，也不读写壳的运行时数据。
 
 - 时间规则回放（#59）：`workshop_simulate` 的每轮可给 `at`（ISO 时刻），并用 `timezone`（缺省 UTC）注入时钟；与壳同一份共享解释器 `evaluateTimeRules` 在内存里回放，显示到期规则产生的意图、occurrence（去重键 / 起算 / 上次触发）与被硬限制挡住的原因；after-state 按模拟状态值起算与解除。不执行包内代码、不读写存档。

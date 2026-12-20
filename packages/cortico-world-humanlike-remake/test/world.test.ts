@@ -12,6 +12,7 @@ import {
   HumanlikeRemakeWorld,
   PROACTIVE_PANEL,
   RECEIPTS_PANEL,
+  TOOL_DEBUG,
   TOOL_EXEC,
   TOOL_LIST,
   TURN_NOTE_TYPE,
@@ -233,9 +234,9 @@ test('describe.json 与 exportDescribe 的结果整文件一致', async (t) => {
   assert.deepEqual(onDisk, generated);
 });
 
-test('定义与工具：id、中文文案、exec 标 write、授权面板已声明', async (t) => {
+test('定义与工具：id、中文文案、exec 标 write、调试只读、授权面板已声明', async (t) => {
   const h = await harness(t);
-  assert.deepEqual(h.world.tools().map((item) => item.name), [TOOL_LIST, TOOL_EXEC]);
+  assert.deepEqual(h.world.tools().map((item) => item.name), [TOOL_LIST, TOOL_EXEC, TOOL_DEBUG]);
   assert.equal(h.world.id, 'humanlike-remake');
   assert.equal(HUMANLIKE_REMAKE.id, 'humanlike-remake');
   assert.equal(HUMANLIKE_REMAKE.label, '人味·重制');
@@ -243,9 +244,11 @@ test('定义与工具：id、中文文案、exec 标 write、授权面板已声�
   const tools = h.world.tools();
   assert.deepEqual(tools.find((item) => item.name === TOOL_LIST)?.tags, ['read']);
   assert.deepEqual(tools.find((item) => item.name === TOOL_EXEC)?.tags, ['write']);
+  assert.deepEqual(tools.find((item) => item.name === TOOL_DEBUG)?.tags, ['read']);
   // tools() 与 describe 用同一份中文串。
   assert.equal(tools.find((item) => item.name === TOOL_LIST)?.description, HUMANLIKE_REMAKE.describe?.tools[0]?.description);
   assert.equal(tools.find((item) => item.name === TOOL_EXEC)?.description, HUMANLIKE_REMAKE.describe?.tools[1]?.description);
+  assert.equal(tools.find((item) => item.name === TOOL_DEBUG)?.description, HUMANLIKE_REMAKE.describe?.tools[2]?.description);
 
   const decl = h.world.webUi();
   assert.deepEqual(decl.panels?.map((panel) => panel.id), [

@@ -96,6 +96,11 @@ export const TOOL_HARD_LIMITS = {
   maxReceiptChars: 8192,
   /** humanlike_list 回执的总字符上限。 */
   maxListChars: 16384,
+  /**
+   * 行为调试回执的字符上限（#56）。调试文本会进模型上下文，默认比普通回执更小；
+   * 包只能在 toolLimits 里降低，不能放大。
+   */
+  maxDebugChars: 4096,
 } as const
 
 export type ToolLimitKey = keyof typeof TOOL_HARD_LIMITS

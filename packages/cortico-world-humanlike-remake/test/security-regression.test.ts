@@ -11,6 +11,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import {
   HumanlikeRemakeWorld,
+  TOOL_DEBUG,
   TOOL_EXEC,
   TOOL_LIST,
   sessionScope,
@@ -66,11 +67,11 @@ function bareWorld(t: TestContext): HumanlikeRemakeWorld {
   });
 }
 
-test('工具面：只有 list/exec，参数不接受路径、不暴露 shell/进程能力', (t) => {
+test('工具面：只有 list/exec/只读调试，参数不接受路径、不暴露 shell/进程能力', (t) => {
   const world = bareWorld(t);
   assert.deepEqual(
     world.tools().map((item) => item.name),
-    [TOOL_LIST, TOOL_EXEC],
+    [TOOL_LIST, TOOL_EXEC, TOOL_DEBUG],
   );
   const surface = JSON.stringify(EXEC_TOOL_PARAMETERS);
   for (const forbidden of ['"path"', '"cwd"', '"command"', '"shell"', '"argv"', '"env"', '"executable"']) {

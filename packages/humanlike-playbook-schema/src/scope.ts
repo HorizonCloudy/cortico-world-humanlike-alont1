@@ -330,105 +330,212 @@ export function effectiveSubject(scope: ScopeDescriptor): string | undefined {
 }
 
 /**
+ * 判定的一步：哪条规则、哪项检查、结果与原因。
+ * status 的含义：pass 通过；deny 拒绝（判定到此为止）；stop 不再适用后续规则（仍放行）；
+ * skip 这一步不适用于本次判定（不改变结论）。
+ */
+export interface ScopeStep {
+  readonly rule: ScopeRule
+  readonly check: string
+  readonly status: 'pass' | 'deny' | 'stop' | 'skip'
+  readonly reason?: string
+  /**
+   * reason 里嵌着的标识（人 / 会话 / 群）。判定回执原样用它，
+   * 诊断渲染前按这些值逐条脱敏，不靠猜字符串。
+   */
+  readonly ids?: readonly string[]
+}
+
+/**
  * 判定：按固定顺序逐层收窄，第一个拒绝就返回。
  * 1 保留期 / 墓碑 → 2 pack（→ 包级数据到此为止）→ 3 工作收窄 → 4 group/private/session 匹配
  * → 5 subject ∈ 当前发言人 → 6 场景。
  *
  * data 是数据自己的范围，request 是请求方（当前会话或管理面参数）的范围。
  * 顺序是契约的一部分：先否掉过期/已删的，再谈包与身份，避免把别人的数据拿来判身份。
+ *
+ * 本函数是判定的唯一实现；decideScope 只取第一步拒绝，行为调试器读同一份步骤。
  */
-export function decideScope(
+export function scopeSteps(
   data: ScopeDescriptor,
   request: ScopeDescriptor,
   facts: ScopeDecisionFacts,
-): ScopeDecision {
+): ScopeStep[] {
   const plane = facts.plane ?? 'conversation';
+  const steps: ScopeStep[] = [];
+  const add = (
+    rule: ScopeRule,
+    check: string,
+    status: ScopeStep['status'],
+    reason?: string,
+    ids?: readonly string[],
+  ): void => {
+    steps.push({
+      rule,
+      check,
+      status,
+      ...(reason === undefined ? {} : { reason }),
+      ...(ids === undefined || ids.length === 0 ? {} : { ids }),
+    });
+  };
 
   // 1 保留期 / 墓碑
   if (facts.tombstoned === true) {
-    return deny('tombstone', '这条数据已被删除（墓碑压制），任何读写都不再放行');
+    add('tombstone', 'tombstone', 'deny', '这条数据已被删除（墓碑压制），任何读写都不再放行');
+    return steps;
   }
+  add('tombstone', 'tombstone', 'pass');
   if (
     facts.action !== 'write' &&
     facts.dataAt !== undefined &&
     facts.retentionDays !== undefined &&
     facts.dataAt < facts.now - facts.retentionDays * DAY_MS
   ) {
-    return deny('retention', `超过保留期 ${facts.retentionDays} 天，不可见也不可导出`);
+    add('retention', 'retention', 'deny', `超过保留期 ${facts.retentionDays} 天，不可见也不可导出`);
+    return steps;
   }
+  add(
+    'retention',
+    'retention',
+    'pass',
+    facts.action === 'write' ? '写不受保留期限制' : undefined,
+  );
 
   // 2 pack：跨包一律不可见，管理面也一样。
   if (data.pack !== request.pack) {
-    return deny('pack', `包不同：数据属于 ${data.pack}，请求来自 ${request.pack}`);
+    add('pack', 'pack', 'deny', `包不同：数据属于 ${data.pack}，请求来自 ${request.pack}`);
+    return steps;
   }
+  add('pack', 'pack', 'pass');
 
   // 2b 包级数据：只按包隔离。没有位置可匹配，也没有主体可冒充。
-  if (facts.packLevel === true) return ALLOW;
+  if (facts.packLevel === true) {
+    add('pack', 'packLevel', 'stop', '包级数据只按包隔离：位置、主体与场景规则不适用');
+    return steps;
+  }
+  add('pack', 'packLevel', 'skip', '不是包级数据');
 
   // 3 工作场景收窄：只允许群级、无主体的数据。
   // 请求里带着当前发言人（subject）是正常的谈话事实，不因此拒绝；
   // 拒绝的是「数据本身按人或按私聊位置」。私聊内容与按人记录都在这里被挡住。
   if (facts.workScene === true) {
     if (data.subject !== undefined) {
-      return deny('work', '工作场景不读私人（按人）数据：这里只提供群级内容');
+      add('work', 'work.subject', 'deny', '工作场景不读私人（按人）数据：这里只提供群级内容');
+      return steps;
     }
     if (data.location?.kind === 'private') {
-      return deny('work', '工作场景只在群级范围里工作：私聊位置一律不可见');
+      add('work', 'work.location', 'deny', '工作场景只在群级范围里工作：私聊位置一律不可见');
+      return steps;
     }
+    add('work', 'work', 'pass', '工作场景：只收群级、无主体数据');
+  } else {
+    add('work', 'work', 'skip', '不是工作场景');
   }
 
   // 4 位置与会话匹配。group G → group H、private → group 都在这里被否。
   if (request.location !== undefined) {
     if (!locationMatches(data, request)) {
-      return deny('location', '谈话位置不一致：数据只属于它自己的群或私聊');
+      add('location', 'location.match', 'deny', '谈话位置不一致：数据只属于它自己的群或私聊');
+      return steps;
     }
+    add('location', 'location.match', 'pass');
     if (data.session !== undefined && data.session !== request.session) {
-      return deny('location', '会话不一致：叶子会话的数据只在它自己的会话里可见');
+      add('location', 'location.session', 'deny', '会话不一致：叶子会话的数据只在它自己的会话里可见');
+      return steps;
     }
+    add(
+      'location',
+      'location.session',
+      data.session === undefined ? 'skip' : 'pass',
+      data.session === undefined ? '数据不是叶子会话数据' : undefined,
+    );
   } else if (request.session !== undefined) {
     // 请求只有会话（旧口径或未知前缀）：只认同一片叶子，不拿它去匹配群/私聊位置的数据。
     if (data.location !== undefined) {
-      return deny('location', '请求只有会话、数据带位置：无法确认是同一处谈话，不猜');
+      add('location', 'location.noLocation', 'deny', '请求只有会话、数据带位置：无法确认是同一处谈话，不猜');
+      return steps;
     }
+    add('location', 'location.noLocation', 'pass');
     if (data.session !== request.session) {
-      return deny('location', '会话不一致');
+      add('location', 'location.session', 'deny', '会话不一致');
+      return steps;
     }
+    add('location', 'location.session', 'pass');
   } else if (plane !== 'management') {
-    return deny('location', '请求没有位置也没有会话：无法确定范围，不猜');
+    add('location', 'location.request', 'deny', '请求没有位置也没有会话：无法确定范围，不猜');
+    return steps;
+  } else {
+    add('location', 'location.request', 'skip', '管理面：请求只按显式参数判定');
   }
 
   // 5 主体：数据的主体必须就是当前发言的人；P → Q 永远不允许。
   const dataSubject = effectiveSubject(data);
   const requestSubject = effectiveSubject(request);
   if (dataSubject !== undefined && requestSubject !== undefined && dataSubject !== requestSubject) {
-    return deny('subject', `主体不一致：数据属于 ${dataSubject}，请求者是 ${requestSubject}`);
+    add(
+      'subject',
+      'subject.mismatch',
+      'deny',
+      `主体不一致：数据属于 ${dataSubject}，请求者是 ${requestSubject}`,
+      [dataSubject, requestSubject],
+    );
+    return steps;
   }
+  add('subject', 'subject.mismatch', 'pass');
   if (plane === 'conversation') {
     const speakers = facts.speakers ?? new Set<string>();
     if (dataSubject !== undefined && !speakers.has(dataSubject)) {
-      return deny('subject', `数据主体 ${dataSubject} 不是当前发言人，不读他人数据`);
+      add('subject', 'subject.dataSpeaker', 'deny', `数据主体 ${dataSubject} 不是当前发言人，不读他人数据`, [dataSubject]);
+      return steps;
     }
     if (requestSubject !== undefined && !speakers.has(requestSubject)) {
-      return deny('subject', `请求主体 ${requestSubject} 不是当前发言人，不冒充他人`);
+      add('subject', 'subject.requestSpeaker', 'deny', `请求主体 ${requestSubject} 不是当前发言人，不冒充他人`, [requestSubject]);
+      return steps;
     }
+    add('subject', 'subject.speakers', 'pass');
+  } else {
+    add('subject', 'subject.speakers', 'skip', '管理面不核对当前发言人');
   }
 
   // 6 场景：只收窄读与导出；显式写/删由授权管，不由注入场景管。
   if (facts.action === 'read' || facts.action === 'export') {
     const scene = facts.scene ?? 'default';
-    if (scene === 'quiet') return deny('scene', '安静场景不注入、不导出');
+    if (scene === 'quiet') {
+      add('scene', 'scene.quiet', 'deny', '安静场景不注入、不导出');
+      return steps;
+    }
+    add('scene', 'scene.quiet', 'pass');
     if (scene === 'group' && request.location?.kind !== 'group') {
-      return deny('scene', '群聊场景只允许群级范围');
+      add('scene', 'scene.group', 'deny', '群聊场景只允许群级范围');
+      return steps;
     }
+    add('scene', 'scene.group', 'pass');
     if (scene === 'private' && request.location?.kind !== 'private') {
-      return deny('scene', '私聊场景只允许私聊范围');
+      add('scene', 'scene.private', 'deny', '私聊场景只允许私聊范围');
+      return steps;
     }
+    add('scene', 'scene.private', 'pass');
     if (scene === 'private' && facts.workScene === true) {
-      return deny('scene', '工作场景没有私聊注入');
+      add('scene', 'scene.work', 'deny', '工作场景没有私聊注入');
+      return steps;
     }
+    add('scene', 'scene.work', 'pass');
+  } else {
+    add('scene', 'scene', 'skip', '写与删不由注入场景判定');
   }
 
-  return ALLOW;
+  return steps;
+}
+
+/** 判定：取步骤里第一个拒绝；没有就放行。 */
+export function decideScope(
+  data: ScopeDescriptor,
+  request: ScopeDescriptor,
+  facts: ScopeDecisionFacts,
+): ScopeDecision {
+  const denied = scopeSteps(data, request, facts).find((step) => step.status === 'deny');
+  if (denied === undefined) return ALLOW;
+  return deny(denied.rule, denied.reason ?? '');
 }
 
 /** 只要布尔结果的调用方用这一份；判定仍只有 decideScope 一处。 */

@@ -1187,6 +1187,105 @@ function compareState(
 const operandList = (operand: RuleOperand): readonly RuleOperand[] =>
   Array.isArray(operand) ? operand : [operand]
 
+/** 条件遍历看到的节点种类：触发词原子、数组、布尔树节点、状态比较叶子。 */
+export type RuleConditionKind = 'token' | 'array' | 'node' | 'state'
+
+/** 一个条件原子（触发词或状态比较）的求值结果。 */
+export interface RuleConditionAtom {
+  readonly kind: 'token' | 'state'
+  readonly path: string
+  /** token 原子：触发词。 */
+  readonly token?: string
+  /** state 叶子：状态名、运算符、期望值与解析后的当前值（调用方负责脱敏）。 */
+  readonly state?: string
+  readonly op?: RuleCompareOp
+  readonly expected?: RuleConditionValue
+  readonly current?: unknown
+  readonly value: boolean
+}
+
+/** 条件遍历访问器：只观测，不改结果。 */
+export interface RuleConditionVisit {
+  readonly enter?: (path: string, kind: RuleConditionKind) => void
+  readonly atom?: (atom: RuleConditionAtom) => void
+  readonly leave?: (path: string, kind: RuleConditionKind, value: boolean) => void
+}
+
+/**
+ * 条件求值的唯一遍历。语义与 plan.ts 的 walkWhen 相同（数组 AND、空数组按数学语义、
+ * 节点里并存的子句全部满足），额外支持状态比较叶子。
+ * 未声明的状态按不匹配（fail-closed，校验器已拒绝这种包）。
+ * 与 walkWhen 一样不做短路：每个分支都求值，诊断才看得到全部原子。
+ */
+export function walkRuleCondition(
+  operand: RuleOperand,
+  facts: ReadonlySet<string>,
+  declarations: ReadonlyMap<string, StateDeclaration>,
+  values: Readonly<Record<string, unknown>>,
+  visit?: RuleConditionVisit,
+  path = 'when',
+): boolean {
+  if (typeof operand === 'string') {
+    const value = operand === 'always' || facts.has(operand)
+    visit?.enter?.(path, 'token')
+    visit?.atom?.({ kind: 'token', path, token: operand, value })
+    visit?.leave?.(path, 'token', value)
+    return value
+  }
+  if (Array.isArray(operand)) {
+    visit?.enter?.(path, 'array')
+    const items = operand as readonly RuleOperand[]
+    const results = items.map((item, index) =>
+      walkRuleCondition(item, facts, declarations, values, visit, `${path}[${index}]`),
+    )
+    const value = results.every((item) => item)
+    visit?.leave?.(path, 'array', value)
+    return value
+  }
+  const node = operand as RuleNode
+  if (typeof node.state === 'string') {
+    const declaration = declarations.get(node.state)
+    const current =
+      declaration === undefined ? undefined : resolveStateValue(declaration, values[node.state]).value
+    const op = node.op ?? 'eq'
+    const value = declaration === undefined ? false : compareState(current, op, node.value)
+    visit?.enter?.(path, 'state')
+    visit?.atom?.({
+      kind: 'state',
+      path,
+      state: node.state,
+      op,
+      ...(node.value === undefined ? {} : { expected: node.value }),
+      ...(declaration === undefined ? {} : { current }),
+      value,
+    })
+    visit?.leave?.(path, 'state', value)
+    return value
+  }
+  visit?.enter?.(path, 'node')
+  let value = true
+  if (node.all !== undefined) {
+    const results = operandList(node.all).map((item, index) =>
+      walkRuleCondition(item, facts, declarations, values, visit, `${path}.all[${index}]`),
+    )
+    if (!results.every((item) => item)) value = false
+  }
+  if (node.any !== undefined) {
+    const results = operandList(node.any).map((item, index) =>
+      walkRuleCondition(item, facts, declarations, values, visit, `${path}.any[${index}]`),
+    )
+    if (!results.some((item) => item)) value = false
+  }
+  if (node.none !== undefined) {
+    const results = operandList(node.none).map((item, index) =>
+      walkRuleCondition(item, facts, declarations, values, visit, `${path}.none[${index}]`),
+    )
+    if (results.some((item) => item)) value = false
+  }
+  visit?.leave?.(path, 'node', value)
+  return value
+}
+
 /**
  * 条件求值。语义与 plan.ts 的 evaluateWhen 相同（数组 AND、空数组按数学语义、
  * 节点里并存的子句全部满足），额外支持状态比较叶子。
@@ -1198,29 +1297,7 @@ export function evaluateRuleCondition(
   declarations: ReadonlyMap<string, StateDeclaration>,
   values: Readonly<Record<string, unknown>>,
 ): boolean {
-  if (typeof operand === 'string') return operand === 'always' || facts.has(operand)
-  if (Array.isArray(operand)) {
-    return (operand as readonly RuleOperand[]).every((item) =>
-      evaluateRuleCondition(item, facts, declarations, values),
-    )
-  }
-  const node = operand as RuleNode
-  if (typeof node.state === 'string') {
-    const declaration = declarations.get(node.state)
-    if (declaration === undefined) return false
-    const current = resolveStateValue(declaration, values[node.state]).value
-    return compareState(current, node.op ?? 'eq', node.value)
-  }
-  if (node.all !== undefined && !operandList(node.all).every((item) => evaluateRuleCondition(item, facts, declarations, values))) {
-    return false
-  }
-  if (node.any !== undefined && !operandList(node.any).some((item) => evaluateRuleCondition(item, facts, declarations, values))) {
-    return false
-  }
-  if (node.none !== undefined && operandList(node.none).some((item) => evaluateRuleCondition(item, facts, declarations, values))) {
-    return false
-  }
-  return true
+  return walkRuleCondition(operand, facts, declarations, values)
 }
 
 /** 规则是否命中：when 满足且 unless 无一命中。 */

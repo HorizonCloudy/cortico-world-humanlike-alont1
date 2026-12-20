@@ -91,24 +91,76 @@ const holds = (token: string, facts: ReadonlySet<string>): boolean =>
 const operandsOf = (operand: WhenOperand): readonly WhenOperand[] =>
   Array.isArray(operand) ? operand : [operand]
 
-const everyOperand = (operand: WhenOperand, facts: ReadonlySet<string>): boolean =>
-  operandsOf(operand).every((item) => evaluateWhen(item, facts))
-
-const someOperand = (operand: WhenOperand, facts: ReadonlySet<string>): boolean =>
-  operandsOf(operand).some((item) => evaluateWhen(item, facts))
+/** 遍历时看到的节点种类：原子词、数组（AND）、布尔树节点。 */
+export type WhenNodeKind = 'token' | 'array' | 'node'
 
 /**
- * 触发表达的求值（见 types.ts 的 WhenExpr 说明）。
- * 空数组按数学语义：all 真、any 假、none 真；节点里并存的子句全部满足才算命中。
+ * 遍历访问器：只观测，不改结果。
+ * path 是根为 `when` 的结构路径（`when.all[0]`、`when.any[1].none`），
+ * 诊断用它把逐原子结果对回声明里的位置。
  */
-export function evaluateWhen(expr: WhenOperand, facts: ReadonlySet<string>): boolean {
-  if (typeof expr === 'string') return holds(expr, facts)
-  if (Array.isArray(expr)) return (expr as readonly WhenOperand[]).every((item) => evaluateWhen(item, facts))
+export interface WhenVisit {
+  readonly enter?: (path: string, kind: WhenNodeKind) => void
+  readonly atom?: (path: string, token: string, value: boolean) => void
+  readonly leave?: (path: string, kind: WhenNodeKind, value: boolean) => void
+}
+
+/**
+ * 触发表达的唯一遍历（见 types.ts 的 WhenExpr 说明）。
+ * 空数组按数学语义：all 真、any 假、none 真；节点里并存的子句全部满足才算命中。
+ *
+ * 不求值短路：每个子表达式都算一遍（纯判定，没有副作用），诊断才看得到全部分支；
+ * 布尔结果与短路求值完全相同。`evaluateWhen` 与行为调试器共用这一份语义。
+ */
+export function walkWhen(
+  expr: WhenOperand,
+  facts: ReadonlySet<string>,
+  visit?: WhenVisit,
+  path = 'when',
+): boolean {
+  if (typeof expr === 'string') {
+    const value = holds(expr, facts)
+    visit?.enter?.(path, 'token')
+    visit?.atom?.(path, expr, value)
+    visit?.leave?.(path, 'token', value)
+    return value
+  }
+  if (Array.isArray(expr)) {
+    visit?.enter?.(path, 'array')
+    const items = expr as readonly WhenOperand[]
+    const values = items.map((item, index) => walkWhen(item, facts, visit, `${path}[${index}]`))
+    const value = values.every((item) => item)
+    visit?.leave?.(path, 'array', value)
+    return value
+  }
   const node = expr as WhenNode
-  if (node.all !== undefined && !everyOperand(node.all, facts)) return false
-  if (node.any !== undefined && !someOperand(node.any, facts)) return false
-  if (node.none !== undefined && someOperand(node.none, facts)) return false
-  return true
+  visit?.enter?.(path, 'node')
+  let value = true
+  if (node.all !== undefined) {
+    const results = operandsOf(node.all).map((item, index) =>
+      walkWhen(item, facts, visit, `${path}.all[${index}]`),
+    )
+    if (!results.every((item) => item)) value = false
+  }
+  if (node.any !== undefined) {
+    const results = operandsOf(node.any).map((item, index) =>
+      walkWhen(item, facts, visit, `${path}.any[${index}]`),
+    )
+    if (!results.some((item) => item)) value = false
+  }
+  if (node.none !== undefined) {
+    const results = operandsOf(node.none).map((item, index) =>
+      walkWhen(item, facts, visit, `${path}.none[${index}]`),
+    )
+    if (results.some((item) => item)) value = false
+  }
+  visit?.leave?.(path, 'node', value)
+  return value
+}
+
+/** 触发表达的求值：遍历只有 walkWhen 一处。 */
+export function evaluateWhen(expr: WhenOperand, facts: ReadonlySet<string>): boolean {
+  return walkWhen(expr, facts)
 }
 
 /** 触发表达里的全部原子词（去重，按出现顺序）。诊断、可评估性与校验共用。 */
