@@ -8,7 +8,7 @@
  */
 import type { ImplementationContext } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
-import { compareCodePoints } from 'humanlike-playbook-schema';
+import { compareCodePoints, type ScopeDescriptor } from 'humanlike-playbook-schema';
 import { isRecord, singleLine } from '../../util.ts';
 import {
   DAY_MS,
@@ -16,12 +16,20 @@ import {
   arrayField,
   clamp,
   clampRetentionDays,
-  personVisibleIn,
   recordOf,
   saveState,
   sceneOf,
   type SceneName,
 } from '../shared.ts';
+import {
+  decideEntry,
+  entryScopeOf,
+  filterByScope,
+  manifestOf,
+  auditExport,
+  parsedScopeAxes,
+  type ModuleScope,
+} from '../scope-bridge.ts';
 import {
   AXIS_KEYS,
   activeAxes,
@@ -88,8 +96,10 @@ function personOf(id: string, value: unknown): PersonEmotion | undefined {
   const at = finite(record['at']) ?? 0;
   const samples = finite(record['samples']);
   const lastWhy = shortOf(record['lastWhy'], EMOTION_WHY_MAX);
+  const scope = parsedScopeAxes(record['scope']);
   return {
     id,
+    ...(scope === undefined ? {} : { scope }),
     at,
     samples: samples === undefined ? 0 : Math.max(0, Math.floor(samples)),
     axes,
@@ -114,6 +124,7 @@ function memoryOf(value: unknown): EmotionMemory | undefined {
   const why = shortOf(record['why'], EMOTION_WHY_MAX) ?? '';
   const who = shortOf(record['who'], EMOTION_PERSON_ID_MAX);
   const evidence = shortOf(record['evidence'], EMOTION_EVIDENCE_MAX);
+  const scope = parsedScopeAxes(record['scope']);
   const axes: Partial<Record<AxisKey, number>> = {};
   const rawAxes = recordOf(record['axes']);
   if (rawAxes !== undefined) {
@@ -128,6 +139,7 @@ function memoryOf(value: unknown): EmotionMemory | undefined {
     channel,
     ...(personId === undefined ? {} : { personId }),
     ...(groupId === undefined ? {} : { groupId }),
+    ...(scope === undefined ? {} : { scope }),
     label,
     ...(axis === undefined ? {} : { axis }),
     ...(delta === undefined ? {} : { delta: clamp(delta, -1, 1) }),
@@ -148,12 +160,14 @@ function tombstoneOf(value: unknown): EmotionTombstone | undefined {
   const personId = shortOf(record['personId'], EMOTION_PERSON_ID_MAX);
   const groupId = shortOf(record['groupId'], EMOTION_PERSON_ID_MAX);
   const channel = shortOf(record['channel'], EMOTION_CHANNEL_MAX);
+  const scope = parsedScopeAxes(record['scope']);
   return {
     id,
     at,
     ...(personId === undefined ? {} : { personId }),
     ...(groupId === undefined ? {} : { groupId }),
     ...(channel === undefined ? {} : { channel }),
+    ...(scope === undefined ? {} : { scope }),
   };
 }
 
@@ -284,6 +298,8 @@ export interface EmotionScope {
   readonly group?: string;
   readonly work: boolean;
   readonly scene: SceneName;
+  /** 五词模型的请求范围与活事实：判定只走它。 */
+  readonly module: ModuleScope;
 }
 
 /** 保留期归一：面板值非数字时用默认；夹到 7–3650 天（与 social 共用夹取）。 */
@@ -291,24 +307,49 @@ export function retentionDaysOf(value: unknown): number {
   return clampRetentionDays(value, EMOTION_RETENTION_DAYS);
 }
 
-/** 情绪记忆在当前作用域是否可见（保留期外一律不可见）。 */
+/**
+ * 一条情绪记忆自己的范围：新档有 scope 轴就用它；旧档按 channel/personId/groupId
+ * 映射（认不出的 channel 只保留 session，不猜人也不猜群）。
+ */
+export function memoryDataScopeOf(memory: EmotionMemory, pack: string): ScopeDescriptor {
+  return entryScopeOf(pack, memory, {
+    channel: memory.channel,
+    ...(memory.personId === undefined ? {} : { personId: memory.personId }),
+    ...(memory.groupId === undefined ? {} : { groupId: memory.groupId }),
+  });
+}
+
+/**
+ * 一个人的相处感受的范围：它天生是「某个人的私聊」数据。
+ * 旧档只有 personId：映射成 private:<人> + subject（这正是旧可见性规则本身），
+ * 不是把某人的数据算到通道另一个人头上。新档有 scope 轴时以新轴为准。
+ */
+export function personDataScopeOf(person: Pick<PersonEmotion, 'id' | 'scope'>, pack: string): ScopeDescriptor {
+  return entryScopeOf(pack, person, { sessionKey: `private:${person.id}`, personId: person.id });
+}
+
+/** 墓碑的范围：与记忆同口径，只用于统计。 */
+export function tombstoneDataScopeOf(tombstone: EmotionTombstone, pack: string): ScopeDescriptor {
+  return entryScopeOf(pack, tombstone, {
+    ...(tombstone.channel === undefined ? {} : { channel: tombstone.channel }),
+    ...(tombstone.personId === undefined ? {} : { personId: tombstone.personId }),
+    ...(tombstone.groupId === undefined ? {} : { groupId: tombstone.groupId }),
+  });
+}
+
+/** 情绪记忆在当前作用域是否可见（保留期与墓碑由同一判定处理）。 */
 export function memoryInScope(
   memory: EmotionMemory,
   scope: EmotionScope,
   now: number,
   retentionDays: number = EMOTION_RETENTION_DAYS,
 ): boolean {
-  if (memory.at < now - retentionDays * DAY_MS) return false;
-  // 工作场景只碰群级：与 memory 的作用域同一口径（私人档案不读也不删）。
-  if (scope.work) return scope.group !== undefined && memory.groupId === scope.group;
-  if (memory.personId !== undefined) {
-    if (scope.channel !== 'private') return false;
-    return scope.person !== undefined && scope.person === memory.personId;
-  }
-  if (memory.groupId !== undefined) {
-    return scope.group !== undefined && scope.group === memory.groupId;
-  }
-  return scope.conversationKey === memory.channel;
+  const data = memoryDataScopeOf(memory, scope.module.pack);
+  return decideEntry(scope.module, data, 'read', {
+    dataAt: memory.at,
+    retentionDays,
+    tombstone: { id: memory.id, text: `${memory.why} ${memory.evidence ?? ''}`.trim(), scope: data },
+  }).allowed;
 }
 
 /** 当前作用域可见的情绪记忆（新的在前）。 */
@@ -323,9 +364,10 @@ export function memoriesInScope(
     .sort((a, b) => b.at - a.at || compareId(a.id, b.id));
 }
 
-/** 这个人的相处感受在当前作用域是否可见（与 social 同一条规则）。 */
+/** 这个人的相处感受在当前作用域是否可见：只看本人私聊，群聊与工作场景都不行。 */
 export function personVisible(scope: EmotionScope, personId: string): boolean {
-  return personVisibleIn(scope, personId);
+  const data = personDataScopeOf({ id: personId }, scope.module.pack);
+  return decideEntry(scope.module, data, 'read').allowed;
 }
 
 /* ── 墓碑、保留期与上限 ────────────────────────────────────────── */
@@ -337,6 +379,7 @@ function tombstoneFor(data: EmotionData, memory: EmotionMemory, now: number): vo
     ...(memory.personId === undefined ? {} : { personId: memory.personId }),
     ...(memory.groupId === undefined ? {} : { groupId: memory.groupId }),
     ...(memory.channel === '' ? {} : { channel: memory.channel }),
+    ...(memory.scope === undefined ? {} : { scope: memory.scope }),
   });
   if (data.tombstones.length > EMOTION_TOMBSTONE_CAP) {
     data.tombstones = data.tombstones.slice(-EMOTION_TOMBSTONE_CAP);
@@ -519,6 +562,10 @@ export interface EmotionExportBundle {
   readonly limit: number;
   readonly truncated: boolean;
   readonly note?: string;
+  /** 导出时的上限范围：清单与正文同一份范围。 */
+  readonly scope?: ScopeDescriptor;
+  /** 导出清单：谁、何时、按什么范围（不含正文）。 */
+  readonly manifest?: import('humanlike-playbook-schema').ScopeExportManifest;
 }
 
 /** 导出：一个人（或一个群）的情绪档案，JSON 友好；不含别人的数据。 */
@@ -528,7 +575,22 @@ export function exportBundle(
   now: number,
   retentionDays: number,
 ): EmotionExportBundle {
-  const visible = memoriesInScope(data, scope, now, retentionDays);
+  const exported = filterByScope(
+    scope.module,
+    data.memories,
+    (memory) => memoryDataScopeOf(memory, scope.module.pack),
+    'export',
+    (memory) => ({
+      dataAt: memory.at,
+      retentionDays,
+      tombstone: {
+        id: memory.id,
+        text: `${memory.why} ${memory.evidence ?? ''}`.trim(),
+        scope: memoryDataScopeOf(memory, scope.module.pack),
+      },
+    }),
+  );
+  const visible = [...exported.allowed].sort((a, b) => b.at - a.at || compareId(a.id, b.id));
   const memories: EmotionExportMemory[] = visible.slice(0, EMOTION_EXPORT_MAX).map((memory) => ({
     ...memory,
     axes: Object.fromEntries(
@@ -544,14 +606,37 @@ export function exportBundle(
     total: visible.length,
     limit: EMOTION_EXPORT_MAX,
     truncated,
+    scope: scope.module.request,
     ...(truncated
       ? { note: `只导出最近 ${EMOTION_EXPORT_MAX} 条（共 ${visible.length} 条）；更早的仍在档案里，可缩小作用域或按保留期清理。` }
       : {}),
   } as const;
-  if (scope.person !== undefined && personVisible(scope, scope.person)) {
-    const person = data.people[scope.person];
+  const personIncluded = scope.person !== undefined && personVisible(scope, scope.person);
+  const person = personIncluded ? data.people[scope.person!] : undefined;
+  const sections = [
+    { name: 'memories', count: memories.length },
+    { name: 'person', count: personIncluded ? 1 : 0 },
+  ];
+  const manifest = manifestOf({
+    now,
+    operator: scope.person ?? scope.module.request.subject ?? 'system',
+    operatorPack: scope.module.pack,
+    scope: scope.module.request,
+    sections: sections.map((section) => ({ ...section, scope: scope.module.request })),
+  });
+  if (manifest.ok) {
+    auditExport(scope.module, {
+      scope: scope.module.request,
+      sections,
+      confirmedPack:
+        scope.module.request.location === undefined && scope.module.request.session === undefined,
+    });
+  }
+  const withManifest = manifest.ok ? { manifest: manifest.manifest } : {};
+  if (personIncluded) {
     return {
       ...common,
+      ...withManifest,
       person: scope.person,
       axes:
         person === undefined
@@ -562,5 +647,5 @@ export function exportBundle(
       samples: person?.samples ?? 0,
     };
   }
-  return { ...common, group: scope.group ?? null };
+  return { ...common, ...withManifest, group: scope.group ?? null };
 }

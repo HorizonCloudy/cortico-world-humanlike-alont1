@@ -32,6 +32,9 @@ import type {
   RegisteredImplementation,
 } from '../registry.ts';
 import { messageOf } from '../util.ts';
+import { decideEntry, moduleScopeOf, parsedScopeAxes, type ModuleScope } from './scope-bridge.ts';
+import type { ScopeAxes, ScopeDescriptor } from 'humanlike-playbook-schema';
+import { formatScope, intersectScopes } from 'humanlike-playbook-schema';
 import {
   ImplementationArgError,
   argText,
@@ -100,6 +103,8 @@ interface ScopeRecord {
   moments: Moment[];
   threads: Thread[];
   pauses: TopicPause[];
+  /** 数据作用域的轴：新档写 session + subject；旧档没有时按档案键 [会话, 发言人] 映射。 */
+  scope?: ScopeAxes;
 }
 
 interface TogetherData {
@@ -167,7 +172,54 @@ function scopeRecordOf(value: unknown): ScopeRecord | undefined {
     threads: arrayField(item, 'threads').flatMap((thread) => threadOf(thread) ?? []),
     // 版本 2 没有 pauses：迁移时补空数组，不是丢数据。
     pauses: arrayField(item, 'pauses').flatMap((pause) => pauseOf(pause) ?? []),
+    ...(parsedScopeAxes(item['scope']) === undefined ? {} : { scope: parsedScopeAxes(item['scope']) }),
   };
+}
+
+/**
+ * 档案键 → 范围：键是 JSON [会话, 发言人]。
+ * 认不出的键只留包级（不猜会话，也不猜人）。
+ */
+export function recordScopeOf(
+  record: Pick<ScopeRecord, 'scope'>,
+  key: string,
+  pack: string,
+): ScopeDescriptor {
+  if (record.scope !== undefined) return { pack, ...record.scope };
+  try {
+    const value: unknown = JSON.parse(key);
+    if (Array.isArray(value) && typeof value[0] === 'string') {
+      return {
+        pack,
+        session: value[0],
+        ...(typeof value[1] === 'string' ? { subject: value[1] } : {}),
+      };
+    }
+  } catch {
+    // 坏键：不猜。
+  }
+  return { pack };
+}
+
+/**
+ * together 的判定请求：它只按「会话 + 发言人」归档，所以请求也只取这两轴。
+ * 位置只用于「跨会话聚合能不能开」的守卫，不参与单条判定（否则会话数据永远匹配不上位置）。
+ */
+function sessionRequestOf(scope: ModuleScope): ScopeDescriptor {
+  return {
+    pack: scope.pack,
+    ...(scope.request.session === undefined ? {} : { session: scope.request.session }),
+    ...(scope.request.subject === undefined ? {} : { subject: scope.request.subject }),
+  };
+}
+
+function decideTogether(
+  scope: ModuleScope,
+  data: ScopeDescriptor,
+  action: 'read' | 'write' | 'delete',
+): boolean {
+  const module: ModuleScope = { ...scope, request: sessionRequestOf(scope) };
+  return decideEntry(module, data, action).allowed;
 }
 
 /**
@@ -348,10 +400,15 @@ function scopeOf(ctx: ImplementationContext, speaker: string): string {
   return JSON.stringify([ctx.sessionId, who]);
 }
 
-function scopeRecord(data: TogetherData, scope: string): ScopeRecord {
+function scopeRecord(data: TogetherData, scope: string, axes?: ScopeAxes): ScopeRecord {
   const record = data.byScope[scope];
   if (record !== undefined) return record;
-  const created: ScopeRecord = { moments: [], threads: [], pauses: [] };
+  const created: ScopeRecord = {
+    moments: [],
+    threads: [],
+    pauses: [],
+    ...(axes === undefined || Object.keys(axes).length === 0 ? {} : { scope: axes }),
+  };
   data.byScope[scope] = created;
   return created;
 }
@@ -377,7 +434,6 @@ export const TOGETHER_RECALL: RegisteredImplementation = {
     '读取当前会话里与这个发言人的共同经历、待续话头与暂停中的话题。只读本地状态，不跨会话；记录会标明是陈述、承诺还是猜测。',
   permissions: permissionsOf('builtin.together_recall'),
   async run(args, ctx): Promise<ImplementationResult> {
-    const speaker = currentPersonOf(ctx.speakerIds, args['speaker'], 'speaker');
     const rawLimit = args['limit'];
     if (rawLimit !== undefined && (typeof rawLimit !== 'number' || !Number.isInteger(rawLimit))) {
       throw new ImplementationArgError('limit 必须是整数');
@@ -386,8 +442,72 @@ export const TOGETHER_RECALL: RegisteredImplementation = {
     const loaded = load(ctx);
     if (!loaded.ok) return { text: loaded.text, failed: true };
     const data = loaded.data;
+    const requestedSpeaker = currentPersonOf(ctx.speakerIds, args['speaker'], 'speaker');
+    const speaker =
+      requestedSpeaker !== ''
+        ? requestedSpeaker
+        : ctx.speakerIds.size === 1
+          ? [...ctx.speakerIds][0]!
+          : '';
     const scope = scopeOf(ctx, speaker);
-    const record = data.byScope[scope];
+    const module = moduleScopeOf({
+      ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
+      sessionId: ctx.sessionId,
+      senderKeys: ctx.senderKeys,
+      speakerIds: ctx.speakerIds,
+      triggers: ctx.triggers,
+      now: nowOf(ctx.now).getTime(),
+    });
+
+    // 跨会话只读聚合：显式开关、只读、不回写、范围取交集、只在群级请求或管理面。
+    if (args['crossSession'] === true) {
+      if (speaker === '') {
+        return { text: '跨会话聚合需要能确定当前发言人：请用 speaker 指定。', failed: true };
+      }
+      const group = module.request.location?.kind === 'group' ? module.request.location : undefined;
+      if (group === undefined && module.plane !== 'management') {
+        return { text: '跨会话聚合只在群级请求或管理面可用：私聊里只看当前会话。', failed: true };
+      }
+      const entries = Object.entries(data.byScope)
+        .map(([key, value]) => ({ key, record: value, scope: recordScopeOf(value, key, module.pack) }))
+        // 显式跨会话开关：session 轴由开关本身放弃；主体与包仍必须一致。
+        .filter((item) => item.scope.pack === module.pack && item.scope.subject === speaker);
+      if (entries.length === 0) {
+        return { text: '没有可聚合的共同经历：不跨会话拼凑，也不猜。', failed: true };
+      }
+      // 交集：主体必须唯一，位置只能来自请求；结果永不含 session，也永不变宽。
+      const derived = intersectScopes([
+        { source: 'entries', scope: { pack: module.pack, subject: speaker } },
+        {
+          source: 'request',
+          scope: { pack: module.pack, ...(group === undefined ? {} : { location: group }) },
+        },
+      ]);
+      if (!derived.ok) {
+        return { text: `跨会话聚合被拒：${derived.reason}`, failed: true };
+      }
+      const aggregated = entries
+        .flatMap((item) =>
+          item.record.moments.map((moment) => ({ ...moment, session: item.scope.session ?? '' })),
+        )
+        .slice(-limit)
+        .reverse();
+      return {
+        text: [
+          `跨会话聚合（只读，范围 ${formatScope(derived.scope)}；不回写、不导出）：`,
+          ...aggregated.map(
+            (moment) =>
+              `- ${ago(moment.at, nowOf(ctx.now))}${moment.session === '' ? '' : `（会话 ${moment.session}）`}${kindTag(moment.kind)}：${moment.text}`,
+          ),
+        ].join('\n'),
+      };
+    }
+
+    const raw = data.byScope[scope];
+    const record =
+      raw !== undefined && decideTogether(module, recordScopeOf(raw, scope, module.pack), 'read')
+        ? raw
+        : undefined;
     const paused = record === undefined ? [] : record.pauses.filter((pause) => pause.released !== true);
     if (
       record === undefined ||
@@ -493,7 +613,21 @@ export const TOGETHER_NOTE: RegisteredImplementation = {
     if (!loaded.ok) return { text: loaded.text, failed: true };
     const data = loaded.data;
     const scope = scopeOf(ctx, currentPersonOf(ctx.speakerIds, args['speaker'], 'speaker'));
-    const record = scopeRecord(data, scope);
+    const module = moduleScopeOf({
+      ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
+      sessionId: ctx.sessionId,
+      senderKeys: ctx.senderKeys,
+      speakerIds: ctx.speakerIds,
+      triggers: ctx.triggers,
+      now: nowOf(ctx.now).getTime(),
+    });
+    const record = scopeRecord(data, scope, {
+      ...(ctx.sessionId === '' ? {} : { session: ctx.sessionId }),
+      ...(module.request.subject === undefined ? {} : { subject: module.request.subject }),
+    });
+    if (!decideTogether(module, recordScopeOf(record, scope, module.pack), 'write')) {
+      return { text: '当前作用域不能写这段共同经历：不写别人的档案。', failed: true };
+    }
     const now = nowOf(ctx.now);
     const stamp = now.toISOString();
 

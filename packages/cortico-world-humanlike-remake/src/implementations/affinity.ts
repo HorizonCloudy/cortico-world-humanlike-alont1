@@ -39,6 +39,8 @@ import {
   stringField,
   versionedRecord,
 } from './shared.ts';
+import { decideEntry, moduleScopeOf, parsedScopeAxes, type ModuleScope } from './scope-bridge.ts';
+import type { ScopeAxes, ScopeDescriptor } from 'humanlike-playbook-schema';
 
 const STATE_NAME = 'bonds';
 const STATE_VERSION = 1;
@@ -53,12 +55,16 @@ interface PersonRecord {
   tags?: string[];
   firstAt: string;
   lastAt: string;
+  /** 数据作用域的轴；旧档没有时按 personId 映射（private:<人> + subject）。 */
+  scope?: ScopeAxes;
 }
 
 interface GroupRecord {
   name?: string;
   note?: string;
   updatedAt: string;
+  /** 数据作用域的轴；旧档没有时按群键映射。 */
+  scope?: ScopeAxes;
 }
 
 interface AffinityData {
@@ -102,6 +108,7 @@ function personRecordOf(value: unknown): PersonRecord | undefined {
     ...(tags.length === 0 ? {} : { tags }),
     firstAt: stringField(item, 'firstAt') ?? '',
     lastAt: stringField(item, 'lastAt') ?? '',
+    ...(parsedScopeAxes(item['scope']) === undefined ? {} : { scope: parsedScopeAxes(item['scope']) }),
   };
 }
 
@@ -122,9 +129,37 @@ function load(ctx: ImplementationContext): AffinityData {
       ...(name === undefined ? {} : { name }),
       ...(note === undefined ? {} : { note }),
       updatedAt: stringField(item, 'updatedAt') ?? '',
+      ...(parsedScopeAxes(item['scope']) === undefined ? {} : { scope: parsedScopeAxes(item['scope']) }),
     };
   }
   return data;
+}
+
+/** 当前调用的五词作用域：面板/管理面由调用方显式给 plane。 */
+function affinityScopeOf(ctx: ImplementationContext): ModuleScope {
+  return moduleScopeOf({
+    ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
+    sessionId: ctx.sessionId,
+    senderKeys: ctx.senderKeys,
+    speakerIds: ctx.speakerIds,
+    triggers: ctx.triggers,
+    now: nowOf(ctx.now).getTime(),
+  });
+}
+
+/**
+ * 一个人的交情档案的范围：本人私聊 + 主体。
+ * 旧档只有 personId；这正是旧的可见性规则（只在本人私聊里出现），不是猜。
+ * 单独 person（没有位置）只在管理面合法，由共享包的组合规则保证。
+ */
+export function personDataScopeOf(personId: string, pack: string): ScopeDescriptor {
+  return { pack, location: { kind: 'private', id: personId }, subject: personId };
+}
+
+/** 一个群的交情档案的范围：群位置。 */
+export function groupDataScopeOf(groupId: string, pack: string): ScopeDescriptor {
+  const id = groupId.startsWith('group:') ? groupId.slice('group:'.length) : groupId;
+  return { pack, location: { kind: 'group', id } };
 }
 
 function requireTarget(person: string, group: string): void {
@@ -214,23 +249,34 @@ export const AFFINITY_LOOKUP: RegisteredImplementation = {
     const group = currentGroupOf(ctx.senderKeys, args['group']);
     requireTarget(person, group);
     const data = load(ctx);
+    const module = affinityScopeOf(ctx);
     const lines: string[] = [];
     if (person !== '') {
       const record = data.people[person];
+      const readable =
+        record !== undefined &&
+        decideEntry(module, personDataScopeOf(person, module.pack), 'read').allowed;
       lines.push(
         record === undefined
           ? `还没有 ${person} 的交情记录：就按第一次聊来，不假装记得。`
-          : personLine(person, record),
+          : readable
+            ? personLine(person, record)
+            : `${person} 的交情档案不在当前作用域：不读别人的档案。`,
       );
     }
     if (group !== '') {
       const record = data.groups[group];
+      const readable =
+        record !== undefined &&
+        decideEntry(module, groupDataScopeOf(group, module.pack), 'read').allowed;
       lines.push(
         record === undefined
           ? `还没有群 ${group} 的印象记录：不把任何人的私聊画像带进群里。`
-          : `群 ${group}${record.name === undefined ? '' : `（${record.name}）`}：${
-              record.note ?? '还没有写下印象'
-            }${record.updatedAt === '' ? '' : `（更新于 ${record.updatedAt}）`}。`,
+          : !readable
+            ? `群 ${group} 的印象不在当前作用域：不读别的群的档案。`
+            : `群 ${group}${record.name === undefined ? '' : `（${record.name}）`}：${
+                record.note ?? '还没有写下印象'
+              }${record.updatedAt === '' ? '' : `（更新于 ${record.updatedAt}）`}。`,
       );
     }
     return { text: lines.join('\n') };
@@ -265,6 +311,15 @@ export const AFFINITY_UPDATE: RegisteredImplementation = {
       : undefined;
 
     const data = load(ctx);
+    const module = affinityScopeOf(ctx);
+    // 按人的写：只能写当前发言人自己的档案（群聊里也是本人），工作场景不写私人档案。
+    // 读仍按私聊位置隔离（personDataScopeOf），这里不因写放宽读。
+    if (person !== '' && (module.work || module.request.subject !== person)) {
+      throw new ImplementationArgError('不能改这个人的交情档案：只能写当前发言人自己的，且不在工作场景');
+    }
+    if (group !== '' && !decideEntry(module, groupDataScopeOf(group, module.pack), 'write').allowed) {
+      throw new ImplementationArgError('不能改这个群的交情档案：不在当前作用域');
+    }
     // 时间是宿主给的调用时刻，不读系统时钟（单测用固定时钟断言）。
     const stamp = nowOf(ctx.now).toISOString();
     const lines: string[] = [];
@@ -282,6 +337,7 @@ export const AFFINITY_UPDATE: RegisteredImplementation = {
       if (avoid !== '') record.avoid = avoid;
       if (tags !== undefined && tags.length > 0) record.tags = tags;
       record.lastAt = stamp;
+      record.scope = { location: { kind: 'private', id: person } };
       data.people[person] = record;
       lines.push(`记下了：${personLine(person, record)}`);
     }
@@ -293,6 +349,7 @@ export const AFFINITY_UPDATE: RegisteredImplementation = {
       if (groupName !== '') record.name = groupName;
       if (groupNote !== '') record.note = groupNote;
       record.updatedAt = stamp;
+      record.scope = { location: { kind: 'group', id: group.replace(/^group:/, '') } };
       data.groups[group] = record;
       lines.push(`记下了群 ${group} 的印象${record.note === undefined ? '' : `：${record.note}`}。`);
     }

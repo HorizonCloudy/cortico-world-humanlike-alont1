@@ -197,7 +197,8 @@ function freshGroup(id: string, at: number): GroupProfile {
 function ensurePerson(data: SocialData, id: string, at: number): PersonProfile {
   const existing = data.people[id];
   if (existing !== undefined) return existing;
-  const person = freshPerson(id, at);
+  // 新记录写五词轴：私聊位置 + 本人主体；旧档没有轴时读路径按 id 映射成同一条。
+  const person = { ...freshPerson(id, at), scope: { location: { kind: 'private' as const, id }, subject: id } };
   data.people[id] = person;
   return person;
 }
@@ -205,7 +206,7 @@ function ensurePerson(data: SocialData, id: string, at: number): PersonProfile {
 function ensureGroup(data: SocialData, id: string, at: number): GroupProfile {
   const existing = data.groups[id];
   if (existing !== undefined) return existing;
-  const group = freshGroup(id, at);
+  const group = { ...freshGroup(id, at), scope: { location: { kind: 'group' as const, id } } };
   data.groups[id] = group;
   return group;
 }

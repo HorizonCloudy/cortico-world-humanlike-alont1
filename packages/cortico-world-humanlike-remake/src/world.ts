@@ -1149,6 +1149,7 @@ export class HumanlikeRemakeWorld implements World {
           now: this.clock.wallNow().getTime(),
           ...(extra?.dataAt === undefined ? {} : { dataAt: extra.dataAt }),
           ...(extra?.retentionDays === undefined ? {} : { retentionDays: extra.retentionDays }),
+          ...(extra?.packLevel === true ? { packLevel: true } : {}),
           ...(tombstone?.suppressed === true ? { tombstoned: true } : {}),
           ...(facts === undefined
             ? {}
@@ -2205,6 +2206,18 @@ export class HumanlikeRemakeWorld implements World {
     return invokeEmotionPanel(
       {
         ...this.familyPanelEnv(pack, module, plan, '情绪'),
+        dataPlane: (request) =>
+          this.dataPlaneFor(
+            {
+              scope: request,
+              speakers: new Set<string>(),
+              work: false,
+              scene: 'default',
+              plane: 'management',
+              notes: [],
+            },
+            request.subject ?? 'panel',
+          ),
         setPanel: (key, value) => {
           if ((key as string) === EMOTION_MODULE_SWITCH_KEY) {
             throw new Error(`模块开关请走授权面板的 setModule：${key}`);

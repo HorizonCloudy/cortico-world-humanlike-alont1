@@ -12,6 +12,7 @@ import type { ImplementationContext } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
 import { isRecord } from '../../util.ts';
 import { DAY_MS, saveState } from '../shared.ts';
+import { parsedScopeAxes } from '../scope-bridge.ts';
 import {
   LEX_STATUSES,
   LEX_TYPES,
@@ -159,8 +160,10 @@ function stanceOf(value: unknown): PersonProfile['stance'] {
 function personOf(id: string, value: unknown): PersonProfile | undefined {
   if (!isRecord(value)) return undefined;
   const firstSeen = finite(value['firstSeen']) ?? 0;
+  const scope = parsedScopeAxes(value['scope']);
   return {
     id,
+    ...(scope === undefined ? {} : { scope }),
     aliases: stringList(value['aliases'], SOCIAL_MAX_ALIASES),
     displayNames: stringList(value['displayNames'], SOCIAL_MAX_DISPLAY_NAMES),
     firstSeen,
@@ -201,6 +204,9 @@ function groupOf(id: string, value: unknown): GroupProfile | undefined {
   }
   return {
     id,
+    ...(parsedScopeAxes(value['scope']) === undefined
+      ? {}
+      : { scope: parsedScopeAxes(value['scope']) }),
     name: text(value['name']) ?? '',
     msgCount: Math.max(0, Math.floor(finite(value['msgCount']) ?? 0)),
     tokenCount: Math.max(0, Math.floor(finite(value['tokenCount']) ?? 0)),

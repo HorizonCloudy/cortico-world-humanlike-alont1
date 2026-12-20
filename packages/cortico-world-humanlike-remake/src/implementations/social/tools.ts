@@ -35,12 +35,15 @@ import { approveReview, generateCandidates, rejectReview, reviewInScope } from '
 import {
   canSeeGroupProfile,
   canSeePersonProfile,
+  groupDataScopeOf,
   groupIdOf,
   isOptedOut,
+  personDataScopeOf,
   personScopeVisible,
   socialScopeOf,
   type SocialScope,
 } from './scope.ts';
+import { auditExport, manifestOf } from '../scope-bridge.ts';
 import {
   SOCIAL_OBSERVE_LIMIT,
   SOCIAL_OBSERVE_MAX,
@@ -73,7 +76,10 @@ function retentionFrom(ctx: ImplementationContext): number {
 }
 
 function scopeOf(ctx: ImplementationContext): SocialScope {
-  return socialScopeOf(ctx.senderKeys, ctx.speakerIds, ctx.triggers, ctx.sessionId, sceneFrom(ctx));
+  return socialScopeOf(ctx.senderKeys, ctx.speakerIds, ctx.triggers, ctx.sessionId, sceneFrom(ctx), {
+    ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
+    now: nowOf(ctx.now).getTime(),
+  });
 }
 
 /**
@@ -330,12 +336,29 @@ export const SOCIAL_FORGET: RegisteredImplementation = {
   async run(args, ctx): Promise<ImplementationResult> {
     const all = args['all'] === true;
     const data = requireSocial(ctx.state);
+    const scope = scopeOf(ctx);
     if (all) {
+      const records = [
+        ...Object.values(data.people).map((profile) => ({
+          id: `person:${profile.id}`,
+          text: profile.summary,
+          scope: personDataScopeOf(profile.id, scope.module.pack),
+        })),
+        ...Object.values(data.groups).map((profile) => ({
+          id: `group:${profile.id}`,
+          text: profile.summary,
+          scope: groupDataScopeOf(profile.id, scope.module.pack),
+        })),
+      ];
       clearAll(data);
       saveSocial(ctx, data);
+      try {
+        ctx.dataPlane?.deletion?.onDelete({ records, scope: scope.module.request, all: true });
+      } catch {
+        // 删除已经生效；级联失败由墓碑台账的回执路径说明，不回滚删除。
+      }
       return { text: '已清空社交档案（文件保留为空档；不可恢复）。' };
     }
-    const scope = scopeOf(ctx);
     const requested = argText(args['person']);
     const person = requested !== '' ? currentPersonOf(ctx.speakerIds, requested, 'person') : scope.person;
     if (person === undefined || person === '') {
@@ -344,8 +367,24 @@ export const SOCIAL_FORGET: RegisteredImplementation = {
     if (!canSeePersonProfile(scope, person)) {
       throw new ImplementationArgError('只能删当前私聊对象的社交数据；不能删别人的画像');
     }
+    const profile = data.people[person];
     const report = deletePerson(data, person, nowOf(ctx.now).getTime());
     saveSocial(ctx, data);
+    try {
+      ctx.dataPlane?.deletion?.onDelete({
+        records: [
+          {
+            id: `person:${person}`,
+            text: profile?.summary ?? '',
+            scope: personDataScopeOf(person, scope.module.pack),
+          },
+        ],
+        scope: scope.module.request,
+        person,
+      });
+    } catch {
+      // 同上：删除已生效，不回滚。
+    }
     return {
       text:
         `已删除 ${person} 的社交数据：画像 ${report.person ? 1 : 0}、风格卡 ${report.styleCard ? 1 : 0}、` +
@@ -372,7 +411,27 @@ export const SOCIAL_EXPORT: RegisteredImplementation = {
       throw new ImplementationArgError('只能导当前私聊对象的社交数据；不能导别人的画像');
     }
     const data = requireSocial(ctx.state);
-    const payload = exportPerson(data, person);
+    const now = nowOf(ctx.now).getTime();
+    const sections = [{ name: 'person', count: 1 }];
+    const manifest = manifestOf({
+      now,
+      operator: person,
+      operatorPack: scope.module.pack,
+      scope: scope.module.request,
+      sections,
+    });
+    const payload = {
+      ...exportPerson(data, person),
+      scope: scope.module.request,
+      ...(manifest.ok ? { manifest: manifest.manifest } : {}),
+    };
+    if (manifest.ok) {
+      auditExport(scope.module, {
+        scope: scope.module.request,
+        sections,
+        confirmedPack: false,
+      });
+    }
     // 不截断：截断会产出非法 JSON。内容大时由面板导出同一份数据。
     return { text: JSON.stringify(payload, null, 2) };
   },
@@ -445,6 +504,10 @@ export function socialTurnNote(ctx: TurnNoteContext): string | undefined {
       ctx.triggers,
       ctx.sessionKey,
       sceneOf(ctx.panel?.('social.scene')),
+      {
+        ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
+        now: ctx.now.getTime(),
+      },
     );
     // 面板值原样传入：夹取只在 budgetOf 里做一次。
     const rawBudget = ctx.panel?.('social.promptBudget');

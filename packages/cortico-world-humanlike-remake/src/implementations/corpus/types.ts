@@ -77,6 +77,11 @@ export interface CorpusSource {
   readonly paragraphs: number;
   /** 导入者；旧档或面板预置的来源可能没有。没有的记录不参与工具侧的导出/删除。 */
   readonly owner?: CorpusOwner;
+  /**
+   * 数据作用域的轴（位置/会话/主体），pack 由运行期补。
+   * 旧档没有时按 owner 映射（就地加标签，不改写 owner）。
+   */
+  readonly scope?: import('humanlike-playbook-schema').ScopeAxes;
 }
 
 /** 一个段落：导入时按段落/句末切好，不重叠，统计不会重复计数。 */

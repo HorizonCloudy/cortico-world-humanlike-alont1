@@ -258,7 +258,7 @@ test('learn：forget 跨 kind 必须指定；非法 kind 报错；key 用归一�
   assert.match(none, /没什么可删的/);
 });
 
-test('learn：旧档（无 canonical/source）可读；超上限的旧档全部保留并被拒绝写入', async () => {
+test('learn：旧档未分类不参与召回；归类后可读；超上限的旧档全部保留并被拒绝写入', async () => {
   const { ctx, files } = fixture();
   files.set('learn', {
     version: 1,
@@ -273,9 +273,19 @@ test('learn：旧档（无 canonical/source）可读；超上限的旧档全部�
       },
     ],
   });
+  // 旧笔记没有范围：标成未分类，不参与全包召回，但原档一字不改。
   let list = await run('builtin.learn_recall', {}, ctx);
+  assert.doesNotMatch(list, /旧梗/);
+  assert.match(list, /未分类旧笔记/);
+  assert.equal((files.get('learn') as { notes: Array<{ scope?: unknown }> }).notes[0]!.scope, undefined);
+
+  // 归类只补范围，不改正文/用法/来源。
+  const classified = await run('builtin.learn_note', { kind: 'term', key: '旧梗', classify: true }, ctx);
+  assert.match(classified, /已归类/);
+  list = await run('builtin.learn_recall', {}, ctx);
   assert.match(list, /旧梗/);
   assert.match(list, /旧释义/);
+  assert.match(list, /旧用法/);
 
   const updated = await run('builtin.learn_note', { kind: 'term', key: '旧梗', meaning: '新释义' }, ctx);
   assert.match(updated, /更新了/);

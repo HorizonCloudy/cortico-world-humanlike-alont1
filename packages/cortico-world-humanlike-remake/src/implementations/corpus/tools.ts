@@ -31,24 +31,29 @@ import { readLocalText, type LocalRead } from './local.ts';
 import { fetchCorpusUrl, maskedUrl, type FetchedText } from './url.ts';
 import { parseFfaBundle, verifyFfaSha } from './ffa.ts';
 import {
+  corpusInScope,
   deleteAll,
   deleteSource,
   exportBundleOf,
   importText,
+  ownsSource,
   paragraphsOf,
   prunedAnything,
   recallOf,
   requireCorpus,
   saveCorpus,
   sourceById,
+  sourceDataScopeOf,
   sweepRetention,
+  tagLegacyScopes,
   visibleCorpus,
   type ImportOutcome,
   type PruneReport,
 } from './store.ts';
+import { auditExport, decideEntry, manifestOf, moduleScopeOf, type ModuleScope } from '../scope-bridge.ts';
 import { renderStats, styleStatsOf } from './style.ts';
 import { mineTerms, renderTerms } from './terms.ts';
-import { retentionOf } from './settings.ts';
+import { retentionOf, sharedOf as sharedFrom } from './settings.ts';
 import {
   MAX_IMPORT_BYTES,
   RECALL_K,
@@ -83,6 +88,23 @@ const byteLength = (text: string): number => new TextEncoder().encode(text).leng
 const windowOf = (ctx: ImplementationContext) =>
   retentionWindow(nowOf(ctx.now).getTime(), retentionOf(ctx.panel));
 
+/** 当轮的五词作用域：位置来自发送者键，主体只认唯一发言人。 */
+function scopeOf(ctx: ImplementationContext): ModuleScope {
+  return moduleScopeOf({
+    ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
+    sessionId: ctx.sessionId,
+    senderKeys: ctx.senderKeys,
+    speakerIds: ctx.speakerIds,
+    triggers: ctx.triggers,
+    now: nowOf(ctx.now).getTime(),
+  });
+}
+
+/** 同包共享开关：数据层的显式开关，缺省关。 */
+function sharedOf(ctx: ImplementationContext): boolean {
+  return sharedFrom(ctx.panel);
+}
+
 /**
  * 导入/删除者的身份：谈话键 + 可确定的发言人。
  * 没有发送者键时无法判定作用域，调用方必须拒绝（fail-closed）。
@@ -100,22 +122,34 @@ const NO_OWNER = '无法确定当前会话/发言人：拒绝读写这份共享�
 
 /* ── 读路径与写路径 ─────────────────────────────────────────── */
 
-/** 读路径的统一开场：可见视图 + 旧档说明。四个只读工具都用它，不各写一遍。 */
-function openForRead(ctx: ImplementationContext): { data: CorpusData; note: string } {
+/** 读路径的统一开场：按作用域裁剪的可见视图 + 旧档说明。四个只读工具都用它，不各写一遍。 */
+function openForRead(
+  ctx: ImplementationContext,
+  shared = sharedOf(ctx),
+): { data: CorpusData; note: string; scope: ModuleScope } {
   const archive = requireCorpus(ctx.state);
+  const scope = scopeOf(ctx);
   return {
-    data: visibleCorpus(archive.data, windowOf(ctx)),
-    note: archive.discarded === undefined ? '' : `（旧档已丢弃：${archive.discarded}）`,
+    data: corpusInScope(visibleCorpus(archive.data, windowOf(ctx)), scope, shared),
+    note:
+      (archive.discarded === undefined ? '' : `（旧档已丢弃：${archive.discarded}）`) +
+      (shared ? '（同包共享已开：只共享不带主体的包级/群级语料）' : ''),
+    scope,
   };
 }
 
+/** 旧档就地加标签前的备份名：只写一次，不覆盖更早的备份。 */
+export const CORPUS_LEGACY_BACKUP = 'index.pre-scope-backup';
+
 type WriteOpen =
-  | { readonly ok: true; readonly data: CorpusData; readonly now: number }
+  | { readonly ok: true; readonly data: CorpusData; readonly now: number; readonly scope: ModuleScope }
   | { readonly ok: false; readonly text: string };
 
 /**
  * 写路径的统一开场：旧档版本不符时保留原档并拒绝写入，
  * 不拿清洗后的空档覆盖它，直到用户备份/处理旧档。
+ * 旧档（来源没有 scope）在这里就地加标签：先备份原档，只增字段，不改 owner，
+ * 面板里删掉 scope 字段即可撤销。
  */
 function openForWrite(ctx: ImplementationContext): WriteOpen {
   const archive = requireCorpus(ctx.state);
@@ -125,7 +159,15 @@ function openForWrite(ctx: ImplementationContext): WriteOpen {
       text: `旧档不可用（${archive.discarded}）：已保留原档并拒绝写入。先备份并处理旧档（或升级壳）再试。`,
     };
   }
-  return { ok: true, data: archive.data, now: nowOf(ctx.now).getTime() };
+  const scope = scopeOf(ctx);
+  const data = archive.data;
+  if (data.sources.some((source) => source.scope === undefined)) {
+    if (ctx.state?.read(CORPUS_LEGACY_BACKUP) === undefined) {
+      ctx.state?.write(CORPUS_LEGACY_BACKUP, archive.data);
+    }
+    tagLegacyScopes(data, scope.pack);
+  }
+  return { ok: true, data, now: nowOf(ctx.now).getTime(), scope };
 }
 
 function sweepText(report: PruneReport): string {
@@ -481,7 +523,11 @@ export const CORPUS_EXPORT: RegisteredImplementation = {
     const sourceId = argText(args['source']);
     const owner = ownerOf(ctx);
     if (owner === undefined) return failed(NO_OWNER);
-    const { data, note } = openForRead(ctx);
+    const scope = scopeOf(ctx);
+    const archive = requireCorpus(ctx.state);
+    const note = archive.discarded === undefined ? '' : `（旧档已丢弃：${archive.discarded}）`;
+    // 导出永不用共享开关：只在当前作用域、且只能是自己导入的部分。
+    const data = corpusInScope(visibleCorpus(archive.data, windowOf(ctx)), scope, false);
     const outcome = exportBundleOf(data, sourceId === '' ? undefined : sourceId, nowOf(ctx.now), owner);
     if (outcome.kind === 'missing') {
       return failed(`没有来源 [${sourceId}]（现有：${sourceLine(data)}）；也可能已超期清理。${note}`);
@@ -492,7 +538,27 @@ export const CORPUS_EXPORT: RegisteredImplementation = {
     if (outcome.kind === 'empty') {
       return failed(`你没有导入过语料：没有可导出的。面板可以查看全库。${note}`);
     }
-    return { text: JSON.stringify(outcome.bundle, null, 2) };
+    const now = nowOf(ctx.now).getTime();
+    const sections = [
+      { name: 'sources', count: outcome.bundle.sources.length },
+      { name: 'paragraphs', count: outcome.bundle.paragraphs.length },
+    ];
+    const manifest = manifestOf({
+      now,
+      operator: owner.person ?? 'system',
+      operatorPack: scope.pack,
+      scope: scope.request,
+      sections,
+    });
+    const payload = {
+      ...outcome.bundle,
+      scope: scope.request,
+      ...(manifest.ok ? { manifest: manifest.manifest } : {}),
+    };
+    if (manifest.ok) {
+      auditExport(scope, { scope: scope.request, sections, confirmedPack: false });
+    }
+    return { text: JSON.stringify(payload, null, 2) };
   },
 };
 
@@ -511,12 +577,38 @@ export const CORPUS_FORGET: RegisteredImplementation = {
     if (owner === undefined) return failed(NO_OWNER);
     const opened = openForWrite(ctx);
     if (!opened.ok) return failed(opened.text);
-    const { data, now } = opened;
+    const { data, now, scope } = opened;
+    /** 删除后的级联：墓碑 + 回执/主动联系历史脱敏；失败只说明，不回滚删除。 */
+    const cascade = (sources: readonly (typeof data.sources)[number][], all: boolean): void => {
+      if (sources.length === 0) return;
+      try {
+        ctx.dataPlane?.deletion?.onDelete({
+          records: sources.map((source) => {
+            const paragraph = data.paragraphs.find((item) => item.sourceId === source.id);
+            return {
+              id: source.id,
+              text: paragraph?.text ?? source.label,
+              scope: sourceDataScopeOf(source, scope.pack),
+            };
+          }),
+          scope: scope.request,
+          ...(all ? { all: true } : {}),
+        });
+      } catch {
+        // 删除已经生效；级联失败不改变这一事实。
+      }
+    };
     if (all) {
+      const owned = data.sources.filter(
+        (source) =>
+          ownsSource(source, owner) &&
+          decideEntry(scope, sourceDataScopeOf(source, scope.pack), 'delete').allowed,
+      );
       const report = deleteAll(data, now, owner);
       if (report.sources === 0) {
         return failed('你没有导入过语料：没有删除任何东西。别人导入的部分不归你删。');
       }
+      cascade(owned, true);
       const swept = sweepRetention(data, windowOf(ctx));
       saveCorpus(ctx, data);
       return {
@@ -525,6 +617,14 @@ export const CORPUS_FORGET: RegisteredImplementation = {
           `${sweepText(swept)}`,
       };
     }
+    const target = sourceById(data, sourceId);
+    if (
+      target !== undefined &&
+      ownsSource(target, owner) &&
+      !decideEntry(scope, sourceDataScopeOf(target, scope.pack), 'delete').allowed
+    ) {
+      return failed(`来源 [${sourceId}] 不在当前作用域的删除范围：不删别人的语料。`);
+    }
     const outcome = deleteSource(data, sourceId, now, owner);
     if (outcome.kind === 'missing') {
       return failed(`没有来源 [${sourceId}]（现有：${sourceLine(data)}）。没有删除任何东西。`);
@@ -532,6 +632,7 @@ export const CORPUS_FORGET: RegisteredImplementation = {
     if (outcome.kind === 'denied') {
       return failed(`来源 [${sourceId}] 不是你导入的：只能删除自己导入的部分。`);
     }
+    cascade(target === undefined ? [] : [target], false);
     const swept = sweepRetention(data, windowOf(ctx));
     saveCorpus(ctx, data);
     return {

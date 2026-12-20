@@ -40,6 +40,8 @@ import { assertSafeTarget, fetchCorpusUrl } from '../src/implementations/corpus/
 import { mineTerms } from '../src/implementations/corpus/terms.ts';
 import { parseFfaBundle } from '../src/implementations/corpus/ffa.ts';
 import { readLocalText } from '../src/implementations/corpus/local.ts';
+import { corpusInScope } from '../src/implementations/corpus/store.ts';
+import type { ModuleScope } from '../src/implementations/scope-bridge.ts';
 import { splitParagraphs } from '../src/implementations/corpus/text.ts';
 import { styleStatsOf } from '../src/implementations/corpus/style.ts';
 import { isPrivateAddress } from '../src/net/address.ts';
@@ -634,7 +636,7 @@ test('按来源删除后不可检索：召回、导出都不再含它，墓碑�
   assert.doesNotMatch(state, /桂花暗号/, '正文已删除');
 });
 
-test('导入者作用域：导出/删除只作用于自己导入的部分，召回仍共享', async (t) => {
+test('导入者作用域：导出/删除/召回都只作用于自己导入的部分（默认隔离）', async (t) => {
   const h = await corpusHarness(t, { scopes: [CORPUS_SESSION_A, 'sess-b'] });
   await corpusAskPrivate(h, '在吗');
   await corpusAuthorizeAndExec(h, 'corpus_import_paste', { text: 'A 导入的资料。' });
@@ -645,9 +647,9 @@ test('导入者作用域：导出/删除只作用于自己导入的部分，召�
   assert.match(textOf(bExport), /没有可导出的/);
   const bForget = await corpusAuthorizeAndExec(h, 'corpus_forget', { source: 's1' }, { session: 'sess-b' });
   assert.match(bForget.after, /不是你导入的/);
-  // 召回是共享的资料库：B 也能召回 A 导入的语料。
+  // 默认按导入者隔离：B 召回不到 A 的私聊语料。
   const bRecall = textOf(await corpusExec(h, 'corpus_recall', { query: '资料' }, { session: 'sess-b' }));
-  assert.match(bRecall, /A 导入的资料/);
+  assert.doesNotMatch(bRecall, /A 导入的资料/);
 
   // A 自己的导出与删除仍然可用。
   const aExport = textOf(await corpusExec(h, 'corpus_export', {}, { session: 'sess-a' }));
@@ -655,6 +657,49 @@ test('导入者作用域：导出/删除只作用于自己导入的部分，召�
   const aForget = await corpusAuthorizeAndExec(h, 'corpus_forget', { all: true }, { session: 'sess-a' });
   assert.match(aForget.after, /已清空自己导入的语料/);
   assert.equal(stored(h).sources.length, 0);
+});
+
+test('同包共享开关：只放宽不带主体的群级语料，不放宽导出与删除', () => {
+  const owner = { conversation: 'group:g1', person: 'u-a' };
+  const source = {
+    id: 's1',
+    kind: 'paste' as const,
+    label: '群里 A 导入的资料',
+    origin: '粘贴',
+    format: 'text',
+    importedAt: 1,
+    bytes: 1,
+    chars: 1,
+    paragraphs: 1,
+    owner,
+  };
+  const paragraph = { id: 'd1', sourceId: 's1', title: 't', text: '群里 A 导入的资料。', at: 1, chars: 1 };
+  const data = { version: 2 as const, nextSource: 2, nextParagraph: 2, sources: [source], paragraphs: [paragraph], tombstones: [] };
+  const scope: ModuleScope = {
+    pack: CORPUS_PACK_ID,
+    request: {
+      pack: CORPUS_PACK_ID,
+      location: { kind: 'group', id: 'g1' },
+      session: 'sess-g',
+      subject: 'u-b',
+    },
+    speakers: new Set(['u-b']),
+    work: false,
+    scene: 'default',
+    plane: 'conversation',
+    now: Date.now(),
+    notes: [],
+  };
+  // 默认关：B 看不到 A 在群里导入的语料。
+  assert.equal(corpusInScope(data, scope, false).sources.length, 0);
+  // 打开共享：不带主体的群级语料对同群可见。
+  assert.equal(corpusInScope(data, scope, true).sources.length, 1);
+  // 私聊位置永远按人：共享开关也不放宽。
+  const privateData = {
+    ...data,
+    sources: [{ ...source, owner: { conversation: 'private:u-a', person: 'u-a' } }],
+  };
+  assert.equal(corpusInScope(privateData, scope, true).sources.length, 0);
 });
 
 test('保留期：读路径先过滤，下次写入时清理', async (t) => {

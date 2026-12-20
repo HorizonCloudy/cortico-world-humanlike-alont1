@@ -19,6 +19,7 @@ import {
   CORPUS_RETENTION_MIN,
   budgetOf,
   retentionOf,
+  sharedOf,
   type CorpusPanelKey,
 } from './settings.ts';
 import {
@@ -92,6 +93,7 @@ const METHODS: Readonly<Record<string, Method>> = {
         scenes: [...SCENE_NAMES],
         retentionDays: retentionOf(env.panel),
         budgetChars: budgetOf(env.panel),
+        shared: sharedOf(env.panel),
       };
       if (archive.discarded !== undefined) {
         return {
@@ -157,6 +159,25 @@ const METHODS: Readonly<Record<string, Method>> = {
       env.assertWritable();
       env.setPanel('corpus.promptBudget', chars);
       return { chars, saved: true, text: `注入预算已保存：${chars} 字` };
+    },
+  },
+  /**
+   * 同包共享开关：默认关（按导入者隔离）。
+   * 打开只共享不带主体的包级/群级语料，绝不放宽导出与删除；私聊位置永远按人。
+   */
+  setShared: {
+    write: true,
+    run: (env, args) => {
+      if (typeof args[0] !== 'boolean') throw new Error('setShared 需要布尔值');
+      env.assertWritable();
+      env.setPanel('corpus.shared', args[0]);
+      return {
+        shared: args[0],
+        saved: true,
+        text: args[0]
+          ? '同包共享已打开：只共享不带主体的包级/群级语料；导出与删除仍按导入者限定。'
+          : '同包共享已关闭：语料按导入者隔离。',
+      };
     },
   },
   maintain: {

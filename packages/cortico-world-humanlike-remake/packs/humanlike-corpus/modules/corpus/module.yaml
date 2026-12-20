@@ -1,16 +1,16 @@
 # 状态命名空间：humanlike-corpus/corpus（语料按包归档；卸载不删档）
 # 数据：<dataDir>/humanlike-remake/state/humanlike-corpus/corpus/index.json
 # 原文只存在数据目录，绝不写进安装目录（packageDir）；统计只返回派生值。
-# 折中（不是完全的按人隔离）：每条来源记着导入者的会话/人物；召回对同包共享
-# （用户显式导入的资料库，不是他人画像），导出与删除只作用于自己导入的部分；
-# 面板维护能看到全库。完全按人隔离会让群聊用不到别人导入的语料，因此不做。
+# 作用域（#49）：每条来源记着导入者的位置/人物，并映射到五词模型。
+# 召回默认按导入者隔离；「同包共享」是数据层显式开关，只放宽不带主体的
+# 包级/群级语料，绝不放宽导出与删除；面板维护能看到全库。
 id: corpus
 when: [speaker_known]
 inject: [turn_event, tool_receipt]
 priority: 50
 prompt: modules/corpus/prompt.md
 enabledBy: corpus.enabled
-reads: [corpus.scene, corpus.retentionDays, corpus.promptBudget]
+reads: [corpus.scene, corpus.retentionDays, corpus.promptBudget, corpus.shared]
 tools:
   - id: corpus_import_local
     implementation: builtin.corpus_import_local

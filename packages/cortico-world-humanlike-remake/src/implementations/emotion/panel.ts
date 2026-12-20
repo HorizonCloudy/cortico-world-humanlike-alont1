@@ -10,9 +10,12 @@
  */
 import type { PanelPort } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
+import type { DataPlanePort } from '../../data-plane.ts';
+import type { ScopeDescriptor } from 'humanlike-playbook-schema';
 import { intArg, noArgs, textArg } from '../panel-args.ts';
 import { band, snapshotAxes } from '../axes.ts';
 import { sceneOf, SCENE_NAMES, type SceneName } from '../shared.ts';
+import { DEFAULT_MODULE_PACK, type ModuleScope } from '../scope-bridge.ts';
 import {
   EMOTION_MAX_BUDGET,
   EMOTION_MIN_BUDGET,
@@ -57,6 +60,8 @@ export interface EmotionPanelEnvironment {
   readonly setPanel: (key: EmotionPanelKey, value: unknown) => void;
   /** 当前包/模块信息，只用于状态显示。 */
   readonly pack: () => { id: string; version: string; moduleId: string; mounted: boolean } | null;
+  /** 管理面数据面端口：按显式请求范围绑定判定、删除级联与导出审计。 */
+  readonly dataPlane?: (request: ScopeDescriptor) => DataPlanePort;
 }
 
 interface Method {
@@ -93,8 +98,36 @@ function retentionOfPanel(env: EmotionPanelEnvironment): number {
   return retentionDaysOf(env.panel('emotion.retentionDays'));
 }
 
-/** 面板里的作用域：只用于本面板的导出，不参与当轮判定。 */
-function panelScope(person: string | undefined, group: string | undefined): EmotionScope {
+/**
+ * 面板里的作用域：管理面没有当轮上下文，范围只来自显式参数。
+ * person 单独出现是合法的（管理面），group 收窄到群位置。
+ */
+function panelScope(
+  person: string | undefined,
+  group: string | undefined,
+  env: EmotionPanelEnvironment,
+): EmotionScope {
+  const pack = env.pack()?.id ?? DEFAULT_MODULE_PACK;
+  const groupId = group === undefined ? undefined : group.startsWith('group:') ? group.slice('group:'.length) : group;
+  const request: ScopeDescriptor = {
+    pack,
+    ...(groupId === undefined ? {} : { location: { kind: 'group', id: groupId } }),
+    ...(person === undefined
+      ? {}
+      : { location: { kind: 'private', id: person }, subject: person }),
+  };
+  const port = env.dataPlane?.(request);
+  const module: ModuleScope = {
+    pack,
+    request,
+    speakers: new Set<string>(),
+    work: false,
+    scene: 'default',
+    plane: 'management',
+    now: env.now(),
+    ...(port === undefined ? {} : { dataPlane: port }),
+    notes: [],
+  };
   return {
     conversationKey: person === undefined ? (group ?? 'panel') : `private:${person}`,
     channel: person !== undefined ? 'private' : group !== undefined ? 'group' : 'unknown',
@@ -102,7 +135,42 @@ function panelScope(person: string | undefined, group: string | undefined): Emot
     ...(group === undefined ? {} : { group }),
     work: false,
     scene: 'default',
+    module,
   };
+}
+
+/** 面板删除后的级联：墓碑与回执/主动联系历史脱敏；失败只说明原因，不回滚删除。 */
+function cascadePanel(
+  env: EmotionPanelEnvironment,
+  scope: EmotionScope,
+  memories: readonly import('./types.ts').EmotionMemory[],
+  extra: { readonly person?: string; readonly group?: string; readonly all?: boolean },
+): void {
+  const deletion = scope.module.dataPlane?.deletion;
+  if (deletion === undefined || memories.length === 0) return;
+  try {
+    deletion.onDelete({
+      records: memories.map((memory) => ({
+        id: memory.id,
+        text: `${memory.why} ${memory.evidence ?? ''}`.trim() || memory.label,
+        scope: {
+          pack: scope.module.pack,
+          ...(memory.scope ?? {}),
+          ...(memory.scope === undefined
+            ? memory.personId !== undefined
+              ? { location: { kind: 'private' as const, id: memory.personId }, subject: memory.personId }
+              : memory.groupId !== undefined
+                ? { location: { kind: 'group' as const, id: memory.groupId.replace(/^group:/, '') } }
+                : {}
+            : {}),
+        },
+      })),
+      scope: scope.module.request,
+      ...extra,
+    });
+  } catch {
+    // 级联失败不改变「档案已删除」这一事实；原因由墓碑台账自己的回执路径说明。
+  }
 }
 
 const METHODS: Readonly<Record<string, Method>> = {
@@ -184,7 +252,7 @@ const METHODS: Readonly<Record<string, Method>> = {
     run: (env, args) => {
       const person = textArg(args[0], 'person');
       const data = readData(env);
-      return exportBundle(data, panelScope(person, undefined), env.now(), retentionOfPanel(env));
+      return exportBundle(data, panelScope(person, undefined, env), env.now(), retentionOfPanel(env));
     },
   },
   setScene: {
@@ -219,8 +287,11 @@ const METHODS: Readonly<Record<string, Method>> = {
     run: (env, args) => {
       const person = textArg(args[0], 'person');
       const data = readData(env);
+      const scope = panelScope(person, undefined, env);
+      const doomed = data.memories.filter((memory) => memory.personId === person);
       const count = deletePersonEmotion(data, person, env.now());
       writeData(env, data);
+      cascadePanel(env, scope, doomed, { person });
       return { person, memories: count, text: `已删除 ${person} 的情绪档案（${count} 条记忆）。` };
     },
   },
@@ -229,8 +300,11 @@ const METHODS: Readonly<Record<string, Method>> = {
     run: (env, args) => {
       if (args[0] !== true) throw new Error('deleteAll 需要显式传 true');
       const data = readData(env);
+      const doomed = [...data.memories];
+      const scope = panelScope(undefined, undefined, env);
       Object.assign(data, emptyEmotionData());
       writeData(env, data);
+      cascadePanel(env, scope, doomed, { all: true });
       return { cleared: true, text: '情绪档案已清空（文件保留为空档）。' };
     },
   },

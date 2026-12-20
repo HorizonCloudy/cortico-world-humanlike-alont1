@@ -301,6 +301,11 @@ export interface ScopeDecisionFacts {
   readonly tombstoned?: boolean;
   /** 工作/技术场景：只允许群级、无 subject。 */
   readonly workScene?: boolean;
+  /**
+   * 数据是包级（没有位置/会话/主体）：只按包隔离。
+   * 位置、主体与场景规则都不适用（包级数据不是任何人的私人数据）。
+   */
+  readonly packLevel?: boolean;
   /** 当前会话实际发言的人；谈话面必给，空集表示无法确定。 */
   readonly speakers?: ReadonlySet<string>;
   readonly scene?: ScopeScene;
@@ -326,7 +331,7 @@ export function effectiveSubject(scope: ScopeDescriptor): string | undefined {
 
 /**
  * 判定：按固定顺序逐层收窄，第一个拒绝就返回。
- * 1 保留期 / 墓碑 → 2 pack → 3 工作收窄 → 4 group/private/session 匹配
+ * 1 保留期 / 墓碑 → 2 pack（→ 包级数据到此为止）→ 3 工作收窄 → 4 group/private/session 匹配
  * → 5 subject ∈ 当前发言人 → 6 场景。
  *
  * data 是数据自己的范围，request 是请求方（当前会话或管理面参数）的范围。
@@ -356,6 +361,9 @@ export function decideScope(
   if (data.pack !== request.pack) {
     return deny('pack', `包不同：数据属于 ${data.pack}，请求来自 ${request.pack}`);
   }
+
+  // 2b 包级数据：只按包隔离。没有位置可匹配，也没有主体可冒充。
+  if (facts.packLevel === true) return ALLOW;
 
   // 3 工作场景收窄：只允许群级、无主体的数据。
   // 请求里带着当前发言人（subject）是正常的谈话事实，不因此拒绝；

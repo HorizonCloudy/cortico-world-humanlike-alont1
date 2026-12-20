@@ -19,6 +19,8 @@ import {
   truncateByLines,
   type SceneName,
 } from '../shared.ts';
+import { moduleScopeOf, type ModuleScope } from '../scope-bridge.ts';
+import type { DataPlanePort } from '../../data-plane.ts';
 import { activeAxes, snapshotAxes } from '../axes.ts';
 import {
   describeAxes,
@@ -47,6 +49,7 @@ export function budgetOf(value: unknown): number {
 /**
  * 由当轮事实构造作用域：身份只认信封里的发言人 id，不接受模型自报。
  * 一人一批才是「当前发言人」；一批里有多个就只保留群级能力。
+ * 范围判定走五词模型（moduleScopeOf），旧字段只为展示与场景预设保留。
  */
 export function emotionScopeOf(
   senderKeys: ReadonlySet<string>,
@@ -54,8 +57,35 @@ export function emotionScopeOf(
   triggers: ReadonlySet<string>,
   sessionId: string,
   scene: SceneName = 'default',
+  options: {
+    readonly pack?: string;
+    readonly now?: number;
+    readonly retentionDays?: number;
+    readonly dataPlane?: DataPlanePort;
+  } = {},
 ): EmotionScope {
-  return { ...speakerScopeOf(senderKeys, speakers, triggers, sessionId), scene };
+  const base = speakerScopeOf(senderKeys, speakers, triggers, sessionId);
+  const module: ModuleScope = moduleScopeOf({
+    ...(options.pack === undefined ? {} : { pack: options.pack }),
+    sessionId,
+    senderKeys,
+    speakerIds: speakers,
+    triggers,
+    scene,
+    now: options.now ?? 0,
+    ...(options.retentionDays === undefined ? {} : { retentionDays: options.retentionDays }),
+    ...(options.dataPlane === undefined ? {} : { dataPlane: options.dataPlane }),
+  });
+  const location = module.request.location;
+  return {
+    conversationKey: base.conversationKey,
+    channel: location?.kind ?? base.channel,
+    ...(base.person === undefined ? {} : { person: base.person }),
+    ...(location?.kind === 'group' ? { group: `group:${location.id}` } : {}),
+    work: module.work,
+    scene,
+    module,
+  };
 }
 
 /**

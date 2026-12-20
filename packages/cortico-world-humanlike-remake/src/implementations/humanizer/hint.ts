@@ -20,12 +20,14 @@ import {
   HUMANIZER_MODEL_NAMES,
   TELL_COUNT_CAP,
   profileFresh,
+  profileDataScopeOf,
   profileKeyOf,
   retentionDaysOf,
   trimProfiles,
   type HumanizerData,
   type HumanizerProfile,
 } from './archive.ts';
+import { decideEntry, legacyEntryScopeOf, type ModuleScope } from '../scope-bridge.ts';
 import { TELLS, analyzeText, type TellKey } from './tells.ts';
 
 /** 多少条命中算「这一类已经很明显」：观测值封顶用的满额。 */
@@ -89,6 +91,13 @@ export function foldOutput(data: HumanizerData, input: FoldInput): HumanizerProf
         );
   const profile: HumanizerProfile = {
     conversation: input.conversation,
+    // 新档案直接写五词轴；认不出的谈话键只留 session，不猜群或人。
+    ...(() => {
+      const { pack: _pack, ...axes } = legacyEntryScopeOf('validation', {
+        channel: input.conversation,
+      });
+      return Object.keys(axes).length === 0 ? {} : { scope: axes };
+    })(),
     family: input.family,
     label: input.label,
     modelNames,
@@ -140,6 +149,8 @@ export interface HintSettings {
 export interface HintInput {
   readonly now: number;
   readonly settings: HintSettings;
+  /** 当轮作用域：给了就只在该档案可读时提示（读、写、删同一判定）。 */
+  readonly scope?: ModuleScope;
 }
 
 /** 面板原始值：四项都可能是 undefined 或脏值，由这里一次性归一。 */
@@ -172,6 +183,12 @@ export function hintFor(
 ): string | undefined {
   const profile = data.profiles[profileKeyOf(conversation, family)];
   if (profile === undefined) return undefined;
+  if (
+    input.scope !== undefined &&
+    !decideEntry(input.scope, profileDataScopeOf(profile, input.scope.pack), 'read').allowed
+  ) {
+    return undefined;
+  }
   const settings = input.settings;
   if (!profileFresh(profile, input.now, retentionDaysOf(settings.retentionDays))) return undefined;
   if (profile.samples < minSamplesOf(settings.minSamples)) return undefined;

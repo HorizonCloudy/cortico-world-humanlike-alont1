@@ -10,9 +10,11 @@
  * - 保留期与删除在这里落地，读路径只过滤、不返回超期内容。
  */
 import type { ImplementationState } from '../../state.ts';
-import { compareCodePoints } from 'humanlike-playbook-schema';
+import { compareCodePoints, type ScopeAxes, type ScopeDescriptor } from 'humanlike-playbook-schema';
 import { isRecord, singleLine } from '../../util.ts';
 import { DAY_MS, NO_MODULE_STATE_MESSAGE, clampRetentionDays } from '../shared.ts';
+import { parsedScopeAxes } from '../scope-bridge.ts';
+import { legacyEntryScopeOf } from '../scope-bridge.ts';
 import { TELL_KEYS, type TellKey } from './tells.ts';
 
 export const HUMANIZER_STATE_NAME = 'profile';
@@ -50,6 +52,8 @@ export const TELL_COUNT_CAP = 1_000_000;
 export interface HumanizerProfile {
   /** 谈话键（由目标会话或入站发送者键派生）。 */
   readonly conversation: string;
+  /** 数据作用域的轴；旧档没有时按谈话键映射（认不出只留 session）。 */
+  readonly scope?: ScopeAxes;
   readonly family: string;
   readonly label: string;
   /** 见过的完整模型名，最多 HUMANIZER_MODEL_NAMES 个，新的在前。 */
@@ -85,6 +89,17 @@ export function emptyHumanizerData(): HumanizerData {
 /** 档案键：谈话与家族两段都以 \u0000 分隔，键里不会互相串。 */
 export function profileKeyOf(conversation: string, family: string): string {
   return `${conversation}\u0000${family}`;
+}
+
+/** 一条档案自己的范围：新档 scope 优先，旧档按谈话键映射（不猜前缀）。 */
+export function profileDataScopeOf(
+  profile: Pick<HumanizerProfile, 'conversation' | 'scope'>,
+  pack: string,
+): ScopeDescriptor {
+  if (profile.scope !== undefined) {
+    return { pack, ...profile.scope };
+  }
+  return legacyEntryScopeOf(pack, { channel: profile.conversation });
 }
 
 /** 读档结果：整档坏只给原因；个别条目认不出给条数（原值已保留）。 */
@@ -150,6 +165,9 @@ function parseProfile(key: string, value: unknown): HumanizerProfile | undefined
     : [];
   return {
     conversation,
+    ...(parsedScopeAxes(value['scope']) === undefined
+      ? {}
+      : { scope: parsedScopeAxes(value['scope']) }),
     family,
     label: shortOf(value['label'], 64) ?? family,
     modelNames,

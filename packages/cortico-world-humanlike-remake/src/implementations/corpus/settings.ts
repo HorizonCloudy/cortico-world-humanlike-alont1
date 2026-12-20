@@ -9,6 +9,7 @@ export const CORPUS_DEFAULTS = {
   retentionDays: 180,
   promptBudget: 400,
   scene: 'default',
+  shared: false,
 } as const;
 
 export const CORPUS_RETENTION_MIN = 7;
@@ -16,7 +17,16 @@ export const CORPUS_RETENTION_MAX = 3650;
 export const CORPUS_BUDGET_MIN = 80;
 export const CORPUS_BUDGET_MAX = 1200;
 
-export type CorpusPanelKey = 'corpus.scene' | 'corpus.retentionDays' | 'corpus.promptBudget';
+export type CorpusPanelKey =
+  | 'corpus.scene'
+  | 'corpus.retentionDays'
+  | 'corpus.promptBudget'
+  | 'corpus.shared';
+
+/** 同包共享开关：只放宽不带主体的包级/群级语料；缺省关。 */
+export function sharedOf(panel: PanelPort<CorpusPanelKey> | undefined): boolean {
+  return panel?.('corpus.shared') === true;
+}
 
 export function retentionOf(panel: PanelPort<CorpusPanelKey> | undefined): number {
   return clampRetentionDays(panel?.('corpus.retentionDays'), CORPUS_DEFAULTS.retentionDays);

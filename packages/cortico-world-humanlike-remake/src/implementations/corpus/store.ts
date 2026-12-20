@@ -13,6 +13,14 @@ import { bm25 } from '../bm25.ts';
 import type { ImplementationContext } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
 import { NO_MODULE_STATE_MESSAGE, arrayField, numberField, recordOf, saveState, stringField } from '../shared.ts';
+import {
+  decideEntry,
+  entryScopeOf,
+  legacyEntryScopeOf,
+  parsedScopeAxes,
+  type ModuleScope,
+} from '../scope-bridge.ts';
+import type { ScopeDescriptor } from 'humanlike-playbook-schema';
 import { normalizeCorpusText, splitParagraphs } from './text.ts';
 import {
   CORPUS_STATE_NAME,
@@ -89,6 +97,9 @@ function sourceOf(value: unknown): CorpusSource | undefined {
     // 兼容 1 版字段名 docs；2 版写 paragraphs。
     paragraphs: numberField(record, 'paragraphs') ?? numberField(record, 'docs') ?? 0,
     ...(owner === undefined ? {} : { owner }),
+    ...(parsedScopeAxes(record['scope']) === undefined
+      ? {}
+      : { scope: parsedScopeAxes(record['scope']) }),
   };
 }
 
@@ -199,6 +210,73 @@ export function paragraphsOf(data: CorpusData, sourceId?: string): readonly Corp
     : data.paragraphs.filter((paragraph) => paragraph.sourceId === sourceId);
 }
 
+/* ── 五词作用域 ──────────────────────────────────────────────── */
+
+/**
+ * 来源自己的范围（存储与导出的正本）：新档 `scope` 优先，
+ * 旧档按 owner 的谈话键 + 人映射；认不出的谈话键只留 session，不猜群或人。
+ */
+export function sourceDataScopeOf(source: CorpusSource, pack: string): ScopeDescriptor {
+  return entryScopeOf(pack, source, {
+    ...(source.owner === undefined
+      ? {}
+      : {
+          channel: source.owner.conversation,
+          ...(source.owner.person === undefined ? {} : { personId: source.owner.person }),
+        }),
+  });
+}
+
+/**
+ * 读取时的范围：默认按导入者隔离。
+ * - 不带 subject 的包级/群级语料，只有显式 shared 开关才按全包/全群共享；
+ * - 私聊位置隐含主体，shared 也绝不放宽到别人；
+ * - 导出与删除永远用 shared=false（开关只作用于读，不放宽导出与删除）。
+ */
+export function sourceReadScopeOf(source: CorpusSource, pack: string, shared = false): ScopeDescriptor {
+  const base = sourceDataScopeOf(source, pack);
+  const owner = source.owner;
+  if (shared) {
+    // 共享只放宽包级/群级：去掉主体；私聊位置保留（它隐含主体，绝不跨人）。
+    if (base.location?.kind === 'private') return base;
+    const { subject: _subject, ...rest } = base;
+    return rest;
+  }
+  if (owner?.person === undefined) return base;
+  if (base.location?.kind === 'private') return base;
+  return { ...base, subject: owner.person };
+}
+
+/** 读视图：只留当前作用域可读的来源与它们的段落；shared 关时按导入者隔离。 */
+export function corpusInScope(data: CorpusData, scope: ModuleScope, shared: boolean): CorpusData {
+  const sources = data.sources.filter(
+    (source) => decideEntry(scope, sourceReadScopeOf(source, scope.pack, shared), 'read').allowed,
+  );
+  const ids = new Set(sources.map((source) => source.id));
+  return {
+    ...data,
+    sources,
+    paragraphs: data.paragraphs.filter((paragraph) => ids.has(paragraph.sourceId)),
+  };
+}
+
+/**
+ * 旧档就地加标签：只给没有 scope 的来源补上它自己的范围，不改写 owner、
+ * 不删任何段落；调用方负责在写之前备份原档。返回补了几条。
+ */
+export function tagLegacyScopes(data: CorpusData, pack: string): number {
+  let tagged = 0;
+  data.sources = data.sources.map((source) => {
+    if (source.scope !== undefined) return source;
+    tagged += 1;
+    const base = sourceDataScopeOf(source, pack);
+    // 只存位置/会话：主体由读取时的导入者隔离补上（共享开关也只放宽这一层）。
+    const { pack: _root, subject: _subject, ...scope } = base;
+    return { ...source, scope };
+  });
+  return tagged;
+}
+
 export interface PruneReport {
   readonly sources: number;
   readonly paragraphs: number;
@@ -300,6 +378,14 @@ export function importText(data: CorpusData, input: CorpusImportInput): ImportOu
     chars,
     paragraphs: paragraphs.length,
     owner: input.owner,
+    // 新来源直接写五词轴：导入者的谈话位置 + 人；读路径不再需要猜。
+    ...(() => {
+      const { pack, ...axes } = legacyEntryScopeOf('validation', {
+        channel: input.owner.conversation,
+        ...(input.owner.person === undefined ? {} : { personId: input.owner.person }),
+      });
+      return Object.keys(axes).length === 0 ? {} : { scope: axes };
+    })(),
   };
   data.sources.push(source);
   data.paragraphs.push(...paragraphs);

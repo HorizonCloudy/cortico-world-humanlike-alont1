@@ -19,6 +19,9 @@ import type {
   TurnNoteDecision,
 } from '../../registry.ts';
 import { activeAxes, axisSpecOf, band, decayedValue, snapshotAxes } from '../axes.ts';
+import { messageOf } from '../../util.ts';
+import { axesOfScope } from '../scope-bridge.ts';
+import type { ScopeDescriptor } from 'humanlike-playbook-schema';
 import {
   ImplementationArgError,
   argText,
@@ -38,7 +41,9 @@ import {
   exportBundle,
   loadEmotion,
   memoriesInScope,
+  memoryDataScopeOf,
   memoryInScope,
+  personDataScopeOf,
   personVisible,
   rankMemories,
   requireEmotion,
@@ -69,7 +74,51 @@ function scopeOf(ctx: ImplementationContext): EmotionScope {
     ctx.triggers,
     ctx.sessionId,
     sceneOf(ctx.panel?.('emotion.scene')),
+    {
+      ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
+      now: nowOf(ctx.now).getTime(),
+      retentionDays: retentionFrom(ctx),
+    },
   );
+}
+
+/** 这次事件的落档范围：按人 → 私聊位置 + 主体；群 → 群级；否则只留当前会话。 */
+function eventDataScopeOf(scope: EmotionScope, person: string): ScopeDescriptor {
+  const pack = scope.module.pack;
+  if (person !== '') {
+    return { pack, location: { kind: 'private', id: person }, subject: person };
+  }
+  const location = scope.module.request.location;
+  if (location !== undefined) return { pack, location };
+  return {
+    pack,
+    ...(scope.module.request.session === undefined ? {} : { session: scope.module.request.session }),
+  };
+}
+
+/** 删除后的级联：墓碑 + 回执/主动联系历史脱敏；失败只说明原因，不回滚删除。 */
+function cascadeDelete(
+  ctx: ImplementationContext,
+  scope: EmotionScope,
+  memories: readonly EmotionMemory[],
+  extra: { readonly person?: string; readonly group?: string; readonly all?: boolean },
+): string {
+  const deletion = ctx.dataPlane?.deletion;
+  if (deletion === undefined || memories.length === 0) return '';
+  try {
+    deletion.onDelete({
+      records: memories.map((memory) => ({
+        id: memory.id,
+        text: `${memory.why} ${memory.evidence ?? ''}`.trim() || memory.label,
+        scope: memoryDataScopeOf(memory, scope.module.pack),
+      })),
+      scope: scope.module.request,
+      ...extra,
+    });
+    return '';
+  } catch (error) {
+    return `（删除已生效，但墓碑/级联脱敏失败：${messageOf(error)}）`;
+  }
 }
 
 function retentionFrom(ctx: ImplementationContext): number {
@@ -229,6 +278,8 @@ export const EMOTION_FEEL: RegisteredImplementation = {
     let personLine = '';
     if (person !== '') {
       const record = data.people[person] ?? { id: person, at: now, samples: 0, axes: {} };
+      // 新记录写五词轴；旧记录没有轴时保持 undefined，读路径按 personId 映射。
+      record.scope = axesOfScope(personDataScopeOf({ id: person }, scope.module.pack));
       const personCurrent = decayedValue(axis, record.axes[axis.key], now);
       record.axes[axis.key] = { value: clamp(personCurrent + delta, 0, 1), at: now };
       record.at = now;
@@ -252,6 +303,7 @@ export const EMOTION_FEEL: RegisteredImplementation = {
       id: `e${data.nextId}`,
       at: now,
       channel: scope.conversationKey,
+      scope: axesOfScope(eventDataScopeOf(scope, person)),
       ...(person === '' ? {} : { personId: person }),
       ...(scope.group === undefined ? {} : { groupId: scope.group }),
       label: active[0]?.label ?? axis.label,
@@ -334,10 +386,10 @@ export const EMOTION_FORGET: RegisteredImplementation = {
     const archive = requireEmotion(ctx.state);
     const data = archive.data;
     // 每个删除分支都先改内存、统一清理并落盘：收在一处，不各写一遍。
-    const commit = (text: string): ImplementationResult => {
+    const commit = (text: string, cascade = ''): ImplementationResult => {
       sweepRetention(data, now, retention);
       saveEmotion(ctx, data);
-      return { text };
+      return { text: `${text}${cascade}` };
     };
 
     if (args['all'] === true) {
@@ -358,6 +410,7 @@ export const EMOTION_FORGET: RegisteredImplementation = {
             : `当前会话 ${scope.conversationKey}`;
       return commit(
         `已删除${where}的 ${visible.length} 条情绪记忆${personDropped ? '与该人的相处感受' : ''}：不可再检索，墓碑保留。`,
+        cascadeDelete(ctx, scope, visible, { all: true }),
       );
     }
 
@@ -369,7 +422,13 @@ export const EMOTION_FORGET: RegisteredImplementation = {
         return { text: `情绪记忆 [${id}] 不在当前作用域可见范围：不删别人的档案。`, failed: true };
       }
       deleteMemory(data, id, now);
-      return commit(`已删除 [${id}]：正文已删除，墓碑保留，不可再检索。`);
+      return commit(
+        `已删除 [${id}]：正文已删除，墓碑保留，不可再检索。`,
+        cascadeDelete(ctx, scope, [memory], {
+          ...(memory.personId === undefined ? {} : { person: memory.personId }),
+          ...(memory.groupId === undefined ? {} : { group: memory.groupId }),
+        }),
+      );
     }
 
     const requestedPerson = argText(args['person']);
@@ -381,8 +440,12 @@ export const EMOTION_FORGET: RegisteredImplementation = {
       if (!personVisible(scope, person)) {
         throw new ImplementationArgError('只能删当前私聊对象的情绪档案');
       }
+      const doomed = data.memories.filter((memory) => memory.personId === person);
       const count = deletePersonEmotion(data, person, now);
-      return commit(`已删除 ${person} 的情绪档案：按人感受与 ${count} 条情绪记忆，不可再检索，墓碑保留。`);
+      return commit(
+        `已删除 ${person} 的情绪档案：按人感受与 ${count} 条情绪记忆，不可再检索，墓碑保留。`,
+        cascadeDelete(ctx, scope, doomed, { person }),
+      );
     }
 
     throw new ImplementationArgError('id、person、all 至少给一个');
@@ -416,6 +479,11 @@ export function emotionTurnNote(
     ctx.triggers,
     ctx.sessionKey,
     scene,
+    {
+      ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
+      now: ctx.now.getTime(),
+      retentionDays: retentionDaysOf(ctx.panel?.('emotion.retentionDays')),
+    },
   );
   if (!sceneAllows(scene, scope.channel, scope.work)) {
     const mismatched =

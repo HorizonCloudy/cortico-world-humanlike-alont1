@@ -131,6 +131,8 @@ export interface DataPlanePort {
       readonly retentionDays?: number;
       /** 给了就查抑制表：被压制的数据在判定第一步就拒绝。 */
       readonly tombstone?: SuppressionTarget;
+      /** 数据是包级：只按包隔离（pulse/mind/feeling/voice 的包级状态）。 */
+      readonly packLevel?: boolean;
     },
   ): ScopeDecision;
   readonly suppression?: SuppressionPort;

@@ -7,6 +7,7 @@
  *
  * 情绪数据与 affinity（交情分）是两份档案：这里没有分数、档位或任何写 affinity 的入口。
  */
+import type { ScopeAxes } from 'humanlike-playbook-schema';
 import type { AxisKey, AxisMap } from '../axes.ts';
 
 export {
@@ -66,6 +67,8 @@ export interface EmotionMemory {
   channel: string;
   personId?: string;
   groupId?: string;
+  /** 数据作用域的轴（位置/会话/主体），pack 由运行期补；旧档没有时按旧字段映射。 */
+  scope?: ScopeAxes;
   /** 当时最明显的轴（中文标签）。 */
   label: string;
   /** 被拨动的轴与幅度。 */
@@ -83,6 +86,8 @@ export interface EmotionMemory {
 /** 对一个人的相处感受：会按半衰期自己淡下去，与 affinity 分数无关。 */
 export interface PersonEmotion {
   id: string;
+  /** 数据作用域的轴；旧档没有时按 personId 映射（private:<人> + subject）。 */
+  scope?: ScopeAxes;
   /** 最后一次拨动时刻。 */
   at: number;
   samples: number;
@@ -96,6 +101,8 @@ export interface EmotionTombstone {
   personId?: string;
   groupId?: string;
   channel?: string;
+  /** 与记忆同口径的作用域轴：只用于按作用域统计墓碑数（不是正文）。 */
+  scope?: ScopeAxes;
 }
 
 export const REGULATION_STRATEGIES = [

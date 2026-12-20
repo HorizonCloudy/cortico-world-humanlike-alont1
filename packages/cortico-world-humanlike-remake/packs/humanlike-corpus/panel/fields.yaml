@@ -70,3 +70,19 @@ corpus.promptBudget:
   privacy: 只限制注入长度，不改变读取范围。
   recover: 改回 400 并保存。
   dependsOn: [corpus.enabled]
+
+corpus.shared:
+  type: boolean
+  default: false
+  label: 同包共享语料
+  description: >-
+    默认关闭：召回、统计与梗词只看自己导入的语料（按导入者的谈话位置与发言人隔离）。
+    打开后，不带主体的包级/群级语料对同包/同群可见；私聊位置永远按人，不因这个开关放宽。
+    这个开关只影响读取：导出与删除始终只作用于自己导入的部分。
+  default_reason: >-
+    语料里是用户导入的原文，默认按导入者隔离最窄；共享是显式选择，不是默认。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: >-
+    打开只放宽读，不放宽导出与删除；不改变任何来源的 owner 字段与原文。
+  recover: 关掉开关即回到按导入者隔离；已导入的语料不受影响。
+  dependsOn: [corpus.enabled]

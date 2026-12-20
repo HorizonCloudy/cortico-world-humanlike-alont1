@@ -161,6 +161,8 @@ export interface EmojiCount {
  */
 export interface PersonProfile {
   id: string;
+  /** 数据作用域的轴；旧档没有时按「私聊位置 + 本人主体」映射。 */
+  scope?: import('humanlike-playbook-schema').ScopeAxes;
   aliases: string[];
   displayNames: string[];
   firstSeen: number;
@@ -198,6 +200,8 @@ export interface GroupMember {
 /** 一个群的画像：群级事实 + 群内梗。 */
 export interface GroupProfile {
   id: string;
+  /** 数据作用域的轴；旧档没有时按群位置映射。 */
+  scope?: import('humanlike-playbook-schema').ScopeAxes;
   name: string;
   msgCount: number;
   /** 参与群级统计的 token 总数：PMI 的分母。 */
@@ -317,6 +321,8 @@ export interface SocialTombstone {
   at: number;
   personId?: string;
   groupId?: string;
+  /** 与档案同口径的作用域轴：只用于按作用域统计（不是正文）。 */
+  scope?: import('humanlike-playbook-schema').ScopeAxes;
 }
 
 /** 档案：唯一的状态文件。 */

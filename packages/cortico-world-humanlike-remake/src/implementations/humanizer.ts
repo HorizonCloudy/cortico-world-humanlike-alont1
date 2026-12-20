@@ -27,6 +27,7 @@ import type {
 } from '../registry.ts';
 import type { ImplementationState } from '../state.ts';
 import { conversationKeyOf, sceneMatchOf, sceneOf, speakerScopeOf } from './shared.ts';
+import { moduleScopeOf } from './scope-bridge.ts';
 import { TURN_NOTE_TYPE, isSelfAuthored, messageText, sessionAddressOf, sessionKeyOf } from '../turn.ts';
 import { isProactiveSent } from '../proactive/types.ts';
 import {
@@ -268,6 +269,15 @@ export const humanizerTurnNote: TurnNoteProvider = (
   if (archive.discarded !== undefined) return undefined;
   const family = modelFamilyOf(ctx.modelName?.() ?? '');
   const read = (key: string): unknown => ctx.panel?.(key);
+  const module = moduleScopeOf({
+    ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
+    sessionId: ctx.sessionKey,
+    senderKeys: ctx.senderKeys,
+    speakerIds: ctx.speakerIds,
+    triggers: ctx.triggers,
+    scene: sceneOf(ctx.panel?.('humanizer.scene')),
+    now: ctx.now.getTime(),
+  });
   return hintFor(archive.data, scope.conversationKey, family.id, {
     now: ctx.now.getTime(),
     settings: hintSettingsOf({
@@ -276,6 +286,7 @@ export const humanizerTurnNote: TurnNoteProvider = (
       maxTells: read('humanizer.maxTells'),
       budget: read('humanizer.promptBudget'),
     }),
+    scope: module,
   });
 };
 

@@ -10,6 +10,9 @@
  * - 黑名单（人/群）在分析入口就跳过：不建画像、不记词条、不进审核。
  */
 import { personVisibleIn, sceneAllows, sceneOf, speakerScopeOf } from '../shared.ts';
+import { decideEntry, moduleScopeOf, type ModuleScope } from '../scope-bridge.ts';
+import type { DataPlanePort } from '../../data-plane.ts';
+import type { ScopeDescriptor } from 'humanlike-playbook-schema';
 import type { ChannelKind, SceneName, SocialScopeLike } from './types.ts';
 
 export type { ChannelKind };
@@ -54,6 +57,34 @@ export interface SocialScope extends SocialScopeLike {
   /** 唯一可确定的当前发言人；一批里有多个就不猜。 */
   readonly person?: string;
   readonly scene: SceneName;
+  /** 五词模型的请求范围与活事实：可见性判定只走它。 */
+  readonly module: ModuleScope;
+}
+
+export interface SocialScopeOptions {
+  readonly pack?: string;
+  readonly now?: number;
+  readonly dataPlane?: DataPlanePort;
+}
+
+function moduleOf(
+  senderKeys: ReadonlySet<string>,
+  speakers: ReadonlySet<string>,
+  triggers: ReadonlySet<string>,
+  sessionId: string,
+  scene: SceneName,
+  options: SocialScopeOptions,
+): ModuleScope {
+  return moduleScopeOf({
+    ...(options.pack === undefined ? {} : { pack: options.pack }),
+    sessionId,
+    senderKeys,
+    speakerIds: speakers,
+    triggers,
+    scene,
+    now: options.now ?? 0,
+    ...(options.dataPlane === undefined ? {} : { dataPlane: options.dataPlane }),
+  });
 }
 
 export function socialScopeOf(
@@ -62,6 +93,7 @@ export function socialScopeOf(
   triggers: ReadonlySet<string>,
   sessionId: string,
   scene: SceneName = 'default',
+  options: SocialScopeOptions = {},
 ): SocialScope {
   const base = speakerScopeOf(senderKeys, speakers, triggers, sessionId);
   return {
@@ -73,26 +105,34 @@ export function socialScopeOf(
     ...(base.person === undefined ? {} : { person: base.person }),
     work: base.work,
     scene,
+    module: moduleOf(senderKeys, speakers, triggers, sessionId, scene, options),
   };
+}
+
+/** 一个人的画像的数据范围：本人私聊 + 主体（旧档没有新轴时的映射也正是这一条）。 */
+export function personDataScopeOf(personId: string, pack: string): ScopeDescriptor {
+  return { pack, location: { kind: 'private', id: personId }, subject: personId };
+}
+
+/** 一个群的画像的数据范围：群位置。 */
+export function groupDataScopeOf(groupId: string, pack: string): ScopeDescriptor {
+  return { pack, location: { kind: 'group', id: groupId } };
 }
 
 /** 私人画像只在本人私聊里可见（群聊、工作场景、他人私聊都不行）。 */
 export function canSeePersonProfile(scope: SocialScope, personId: string): boolean {
-  return personVisibleIn(
-    {
-      work: scope.work,
-      channel: scope.channelKind ?? 'unknown',
-      ...(scope.person === undefined ? {} : { person: scope.person }),
-    },
-    personId,
-  );
+  return decideEntry(scope.module, personDataScopeOf(personId, scope.module.pack), 'read').allowed;
 }
 
 /**
  * 审核/词典里按人的条目是否可见：与 canSeePersonProfile 同一套规则，
  * 但不依赖完整的 SocialScope（面板与渲染只需要最小形状）。
+ * 没有 module 的旧调用形状按旧规则降级（只在本人私聊）。
  */
-export function personScopeVisible(scope: SocialScopeLike, personId: string): boolean {
+export function personScopeVisible(scope: SocialScopeLike & { readonly module?: ModuleScope }, personId: string): boolean {
+  if (scope.module !== undefined) {
+    return decideEntry(scope.module, personDataScopeOf(personId, scope.module.pack), 'read').allowed;
+  }
   return personVisibleIn(
     {
       work: scope.work,
@@ -105,9 +145,7 @@ export function personScopeVisible(scope: SocialScopeLike, personId: string): bo
 
 /** 群级摘要只在当前群会话里可见；工作场景允许（它只有群级事实）。 */
 export function canSeeGroupProfile(scope: SocialScope, groupId: string): boolean {
-  if (scope.group === undefined) return false;
-  const key = parseScopeKey(scope.group);
-  return key.kind === 'group' && key.id === groupId;
+  return decideEntry(scope.module, groupDataScopeOf(groupId, scope.module.pack), 'read').allowed;
 }
 
 /** 黑名单原文：竖线/逗号/顿号/分号分隔，去空白去重。 */

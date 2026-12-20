@@ -31,6 +31,14 @@ import type {
 import { messageOf } from '../util.ts';
 import { guardedText } from '../net/guarded.ts';
 import {
+  decideEntry,
+  entryScopeOf,
+  moduleScopeOf,
+  parsedScopeAxes,
+  type ModuleScope,
+} from './scope-bridge.ts';
+import type { ScopeAxes, ScopeDescriptor } from 'humanlike-playbook-schema';
+import {
   ImplementationArgError,
   argText,
   arrayField,
@@ -96,6 +104,13 @@ interface LearnNote {
   /** 这条理解的材料来源（链接、截图名、档案名）。 */
   source?: string;
   at: string;
+  /** 数据作用域的轴（位置/会话/主体）：分类后的笔记才参与召回。 */
+  scope?: ScopeAxes;
+  /**
+   * 旧笔记没有范围：未分类，不参与全包召回，也不可删。
+   * 用 learn_note 以同 kind 同 key 重记（或带 classify: true）后才有范围。
+   */
+  unclassified?: boolean;
 }
 
 interface LearnData {
@@ -125,6 +140,10 @@ function noteOf(value: unknown): LearnNote | undefined {
     ...(canonical === undefined || canonical === '' ? {} : { canonical }),
     ...(source === undefined || source === '' ? {} : { source }),
     at: stringField(record, 'at') ?? '',
+    ...(parsedScopeAxes(record['scope']) === undefined
+      ? {}
+      : { scope: parsedScopeAxes(record['scope']) }),
+    ...(record['unclassified'] === true ? { unclassified: true } : {}),
   };
 }
 
@@ -133,11 +152,63 @@ function load(ctx: ImplementationContext): LearnData {
   if (record === undefined) return emptyData();
   // 旧档里可能超过上限：全部读进来，满额时只拒绝新写入，绝不静默丢最旧。
   // 未知的顶层字段原样保留：saveNotes 写回整份档，一次保存不会丢掉以后加的字段。
-  return {
-    ...record,
-    version: STATE_VERSION,
-    notes: arrayField(record, 'notes').flatMap((item) => noteOf(item) ?? []),
-  } as LearnData;
+  const notes = arrayField(record, 'notes')
+    .flatMap((item) => noteOf(item) ?? [])
+    // 旧笔记没有范围：标成未分类（只在内存里），不参与召回也不可删；
+    // 原档字段一个都不改写，直到用户显式重记/分类。
+    .map((note) =>
+      note.scope === undefined && note.unclassified !== true
+        ? { ...note, unclassified: true }
+        : note,
+    );
+  return { ...record, version: STATE_VERSION, notes } as LearnData;
+}
+
+/** 当轮的五词作用域：位置来自发送者键，主体只认唯一发言人。 */
+function scopeOf(ctx: ImplementationContext): ModuleScope {
+  return moduleScopeOf({
+    ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
+    sessionId: ctx.sessionId,
+    senderKeys: ctx.senderKeys,
+    speakerIds: ctx.speakerIds,
+    triggers: ctx.triggers,
+    now: nowOf(ctx.now).getTime(),
+  });
+}
+
+/**
+ * 一条笔记自己的范围：新笔记有 scope 轴就用它；旧笔记没有轴（未分类）时
+ * 只按 session 映射，但调用方先看 unclassified，未分类根本不会走到这里。
+ */
+function noteDataScopeOf(
+  note: Pick<LearnNote, 'scope' | 'unclassified'>,
+  pack: string,
+): ScopeDescriptor | undefined {
+  if (note.unclassified === true) return undefined;
+  return entryScopeOf(pack, note, {});
+}
+
+/**
+ * 分类笔记时写进档的范围：取当前请求的位置/主体，不带 session，
+ * 这样同一群/同一个人换会话仍能召回；认不出位置时才退回 session。
+ */
+function classificationOf(scope: ModuleScope): ScopeAxes {
+  const location = scope.request.location;
+  if (location?.kind === 'group') {
+    return {
+      location,
+      ...(scope.request.subject === undefined ? {} : { subject: scope.request.subject }),
+    };
+  }
+  if (location?.kind === 'private') return { location };
+  if (scope.request.subject !== undefined) return { subject: scope.request.subject };
+  return scope.request.session === undefined ? {} : { session: scope.request.session };
+}
+
+/** 这条笔记在本次作用域里能不能读/删。 */
+function noteAllowed(scope: ModuleScope, note: LearnNote, action: 'read' | 'delete'): boolean {
+  const data = noteDataScopeOf(note, scope.pack);
+  return data !== undefined && decideEntry(scope, data, action).allowed;
 }
 
 const labelOf = (kind: NoteKind, key: string): string =>
@@ -315,7 +386,7 @@ function capacityText(
 export const LEARN_RECALL: RegisteredImplementation = {
   id: 'builtin.learn_recall',
   description:
-    '翻本地学习笔记（按词条/人/游戏查，或列最近的）。只读本地笔记，不联网。笔记是跨会话的长期资料（按包共用，不按会话分区）：别把别的会话的私事带进当前对话。',
+    '翻本地学习笔记（按词条/人/游戏查，或列最近的）。只读本地笔记，不联网。笔记按作用域隔离：只读当前会话/本人/本群可读的已分类笔记；旧笔记未分类时不参与召回（用 classify=true 归类）。别把别的会话的私事带进当前对话。',
   permissions: permissionsOf('builtin.learn_recall'),
   async run(args, ctx): Promise<ImplementationResult> {
     const rawKind = args['kind'];
@@ -325,7 +396,10 @@ export const LEARN_RECALL: RegisteredImplementation = {
     const kind = kindOf(rawKind);
     const query = typeof args['query'] === 'string' ? args['query'].trim().toLowerCase() : '';
     const data = load(ctx);
-    let list = [...data.notes].reverse();
+    const module = scopeOf(ctx);
+    const unclassified = data.notes.filter((note) => note.unclassified === true).length;
+    // 只召回已分类且当前作用域可读的笔记：未分类不参与全包召回。
+    let list = data.notes.filter((note) => noteAllowed(module, note, 'read')).reverse();
     if (kind !== undefined) list = list.filter((note) => note.kind === kind);
     if (query !== '') {
       list = list.filter(
@@ -336,12 +410,16 @@ export const LEARN_RECALL: RegisteredImplementation = {
       );
     }
     const head = '本地学习笔记（没有联网）';
+    const unclassifiedHint =
+      unclassified === 0
+        ? ''
+        : `\n（另有 ${unclassified} 条未分类旧笔记：用 learn_note kind=<...> key=<...> classify=true 归类后才参与召回。）`;
     if (list.length === 0) {
       if (data.notes.length === 0) return { text: `${head}：还什么都没记过。` };
       const scope = kind === undefined ? '' : `${KIND_LABEL[kind]}类`;
       const what = query === '' ? '记录' : `「${String(args['query'])}」`;
       return {
-        text: `${head}：${scope}里没查到${what}（共 ${data.notes.length} 条，别的类别可能有）。这只说明本地没有记录，不代表它不存在；需要外部资料时再走联网查询（要单独授权）。`,
+        text: `${head}：${scope}里没查到${what}（共 ${data.notes.length} 条，别的类别可能有）。这只说明本地没有记录，不代表它不存在；需要外部资料时再走联网查询（要单独授权）。${unclassifiedHint}`,
       };
     }
     return {
@@ -365,7 +443,7 @@ export const LEARN_RECALL: RegisteredImplementation = {
 export const LEARN_NOTE: RegisteredImplementation = {
   id: 'builtin.learn_note',
   description:
-    '记一条本地学习笔记（词/人/游戏、含义、在你们这儿怎么用、来源）。同 kind 同 key 覆盖旧的；满额时拒绝新条目；同主题会提示；人物档案已有的内容不重复记；写成功才回「记住了」。',
+    '记一条本地学习笔记（词/人/游戏、含义、在你们这儿怎么用、来源）。同 kind 同 key 覆盖旧的；满额时拒绝新条目；同主题会提示；人物档案已有的内容不重复记；写成功才回「记住了」。classify=true 只给已有的旧笔记补当前作用域（不改正文）。',
   permissions: permissionsOf('builtin.learn_note'),
   async run(args, ctx): Promise<ImplementationResult> {
     const rawKind = args['kind'];
@@ -376,15 +454,30 @@ export const LEARN_NOTE: RegisteredImplementation = {
     const usage = clampText(typeof args['usage'] === 'string' ? args['usage'] : '', USAGE_MAX);
     const from = clampText(typeof args['from'] === 'string' ? args['from'] : '', FROM_MAX);
     if (key === '') throw new ImplementationArgError('key 不能为空');
-    if (meaning === '') throw new ImplementationArgError('meaning 不能为空');
+    const classify = args['classify'] === true;
+    if (meaning === '' && !classify) throw new ImplementationArgError('meaning 不能为空');
     // 参数错误在任何读写之前抛出：canonical/source 的省略、清空与超长都不碰状态。
     const canonicalArg = refArg(args, 'canonical', CANONICAL_MAX);
     const sourceArg = refArg(args, 'source', SOURCE_MAX);
     const force = args['force'] === true;
 
     const data = load(ctx);
+    const module = scopeOf(ctx);
     const oldIndex = data.notes.findIndex((item) => item.kind === kind && item.key === key);
     const old = oldIndex >= 0 ? data.notes[oldIndex] : undefined;
+
+    // 分类：只给旧笔记补当前作用域，不改正文/用法/来源，也不改别的笔记。
+    if (classify) {
+      if (old === undefined) {
+        return { text: `没有 ${KIND_LABEL[kind]}类「${key}」这条笔记：先 learn_recall 看现有的。`, failed: true };
+      }
+      const { unclassified: _unclassified, ...rest } = old;
+      const classified: LearnNote = { ...rest, scope: classificationOf(module) };
+      const nextNotes = data.notes.map((item, index) => (index === oldIndex ? classified : item));
+      const saveError = saveNotes(ctx, data, nextNotes, '保存');
+      if (saveError !== undefined) return { text: saveError, failed: true };
+      return { text: `已归类：[${KIND_LABEL[kind]}] ${labelOf(kind, key)}（范围已写入，之后按作用域召回）。` };
+    }
     const { exact, near } = similarNotesOf(data.notes, key, kind);
     // exact 排最前：force 越过 exact 时，相近条目仍要包含最相似的那条。
     const similar = [...exact, ...near];
@@ -420,6 +513,7 @@ export const LEARN_NOTE: RegisteredImplementation = {
       ...(canonical === undefined ? {} : { canonical }),
       ...(source === undefined ? {} : { source }),
       at: nowOf(ctx.now).toISOString(),
+      scope: classificationOf(module),
     };
     const nextNotes =
       oldIndex >= 0
@@ -465,7 +559,16 @@ export const LEARN_FORGET: RegisteredImplementation = {
     if (key === '') throw new ImplementationArgError('key 不能为空');
     const target = normalizeNoteKey(key);
     const data = load(ctx);
-    const hits = data.notes.filter((note) => normalizeNoteKey(note.key) === target);
+    const module = scopeOf(ctx);
+    const allHits = data.notes.filter((note) => normalizeNoteKey(note.key) === target);
+    // 只能删当前作用域可删的笔记；未分类旧笔记先归类。
+    const hits = allHits.filter((note) => noteAllowed(module, note, 'delete'));
+    if (allHits.length > 0 && hits.length === 0) {
+      return {
+        text: `「${key}」存在，但不在当前作用域可删范围（或还是未分类旧笔记）：先 learn_note classify=true 归类，再在本会话删。`,
+        failed: true,
+      };
+    }
     if (hits.length === 0) return { text: `没学过「${key}」，没什么可删的。` };
     const kinds = [...new Set(hits.map((note) => note.kind))];
     if (kind === undefined && kinds.length > 1) {
