@@ -184,6 +184,7 @@ import { FFA_PAIRING_PANEL } from './ffa-pairing/types.ts';
 import { FfaPairing } from './ffa-pairing/pairing.ts';
 import { invokeFfaPairing } from './ffa-pairing/panel.ts';
 import { PACK_UI_PANEL, invokePackUi } from './pack-ui.ts';
+import { STATE_PANEL, invokeStatePanel } from './declarative-state.ts';
 import type {
   ProactiveAuthorizationCheck,
   ProactiveDeclaration,
@@ -1958,6 +1959,12 @@ export class HumanlikeRemakeWorld implements World {
           description:
             '在 sandbox="allow-scripts" 的 iframe 里显示包声明的 HTML/SVG/JS；帧内动作经白名单转发，停用或换包后旧按钮由服务端拒绝。',
         },
+        {
+          id: STATE_PANEL,
+          title: '状态变量',
+          description:
+            '查看模块声明的状态变量（当前作用域的值与已存条目），按作用域调整、重置、导出或删除；写操作过写权与模块停用判据，包级范围需显式确认。',
+        },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
       config: [HUMANLIKE_REMAKE_CONFIG_GROUP],
@@ -2008,6 +2015,7 @@ export class HumanlikeRemakeWorld implements World {
     if (panel === EMOTION_PANEL) return this.invokeEmotionPanel(method, args);
     if (panel === CORPUS_PANEL) return this.invokeCorpusPanel(method, args);
     if (panel === HUMANIZER_PANEL) return this.invokeHumanizerPanelRpc(method, args);
+    if (panel === STATE_PANEL) return this.invokeStatePanelRpc(method, args);
     // FFA 配对：联网每次显式同意；凭据只在确认后写宿主密钥，回执不含令牌。
     // confirm / release 写宿主密钥，因此和其它面板写操作过同一道写权闸。
     if (panel === FFA_PAIRING_PANEL) {
@@ -2126,6 +2134,56 @@ export class HumanlikeRemakeWorld implements World {
         mounted: plan.mounted.some((item) => item.id === module.id),
       }),
     };
+  }
+
+  /**
+   * 状态变量面板（#52）：统一管理各模块声明的状态。
+   * - 状态仍落本包本模块的命名空间，写权守卫与工具写同一个闸；
+   * - 每条的可见性/导出/删除都走数据面端口（decideScope + 墓碑 + 审计）；
+   * - 面板没有会话上下文：管理面的范围只来自显式参数，包级范围要显式确认；
+   * - 模块停用判据与挂载计划同一份（moduleDisabledReason）。
+   */
+  private invokeStatePanelRpc(method: string, args: unknown[]): unknown {
+    if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
+    const pack = this.packState.pack;
+    const bindings = pack.modules.flatMap((module) =>
+      (module.state ?? []).map((declaration) => ({ moduleId: module.id, declaration })),
+    );
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const retention = defaults.get('retentionDays');
+    return invokeStatePanel(
+      {
+        packId: pack.playbook.id,
+        bindings,
+        now: () => this.clock.wallNow().getTime(),
+        writeBlocked: () => this.writerBlocked('panel'),
+        moduleBlocked: (moduleId) => {
+          const module = pack.modules.find((item) => item.id === moduleId);
+          if (module === undefined) return `模块 ${moduleId} 不在当前包`;
+          return this.moduleDisabledReason(pack, module);
+        },
+        stateFor: (moduleId) =>
+          new ModuleStateStore(this.stateRoot(), pack.playbook.id, moduleId, () =>
+            this.writerBlocked('panel'),
+          ),
+        dataPlane: (request) =>
+          this.dataPlaneFor(
+            {
+              scope: request,
+              speakers: new Set<string>(),
+              work: false,
+              scene: 'default',
+              plane: 'management',
+              notes: [],
+            },
+            request.subject ?? 'panel',
+          ),
+        integrity: this.integrity,
+        ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+      },
+      method,
+      args,
+    );
   }
 
   /**

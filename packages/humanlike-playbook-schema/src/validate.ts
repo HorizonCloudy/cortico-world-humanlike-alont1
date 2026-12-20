@@ -20,6 +20,8 @@ import {
   type PackMeta,
 } from './meta.ts'
 import { panelEntries } from './panel.ts'
+import { STATE_MAX_PER_MODULE, readStateDeclaration } from './state.ts'
+import type { StateDeclaration } from './state.ts'
 import {
   ERROR_CODES,
   INJECTION_CHANNELS,
@@ -591,6 +593,8 @@ function validateModules(
     const reads = validateReads(doc.reads, path, panelKeys, ctx)
     validatePanelPlaceholders(files, prompt, reads, path, ctx)
 
+    const state = validateState(doc.state, path, ctx)
+
     const requires = validateIdList(doc.requires, 'requires', path, ERROR_CODES.REQUIRES_SHAPE, ctx)
 
     let moduleCode: string | undefined
@@ -684,6 +688,7 @@ function validateModules(
       ...(moduleCode === undefined ? {} : { code: moduleCode }),
       ...(moduleUi === undefined ? {} : { ui: moduleUi }),
       ...(moduleUiScript === undefined ? {} : { uiScript: moduleUiScript }),
+      ...(state.length === 0 ? {} : { state }),
       tools,
     })
   }
@@ -753,6 +758,38 @@ function validateReads(
     }
   }
   return reads
+}
+
+/**
+ * state：模块可声明自己的状态变量（#52）。
+ * 每条声明由共享包的 readStateDeclaration 校验；这里有问题的声明整条丢弃并逐个报错
+ * （fail-closed：坏声明不会被悄悄当成一个默认值）。
+ */
+function validateState(value: unknown, file: string, ctx: Ctx): StateDeclaration[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) {
+    ctx.add(ERROR_CODES.STATE_SHAPE, 'state 必须是声明数组（没有状态就省略）', file, 'state')
+    return []
+  }
+  if (value.length > STATE_MAX_PER_MODULE) {
+    ctx.add(
+      ERROR_CODES.STATE_SHAPE,
+      `一个模块最多声明 ${STATE_MAX_PER_MODULE} 个状态变量，现在有 ${value.length} 个`,
+      file,
+      'state',
+    )
+  }
+  const names = new Set<string>()
+  const declarations: StateDeclaration[] = []
+  value.forEach((raw, index) => {
+    const field = `state[${index}]`
+    const result = readStateDeclaration(raw, names, field)
+    for (const problem of result.problems) {
+      ctx.add(problem.code, problem.message, file, problem.field ?? field)
+    }
+    if (result.declaration !== undefined) declarations.push(result.declaration)
+  })
+  return declarations
 }
 
 /** 提示词模板里的 {{panel.key}} 必须在该模块的 reads 里声明。 */

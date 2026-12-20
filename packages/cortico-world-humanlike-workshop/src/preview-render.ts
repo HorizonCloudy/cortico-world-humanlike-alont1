@@ -132,6 +132,25 @@ export function renderPreview(result: PreviewSuccess): string {
   lines.push(...planLines(result.turn));
   lines.push('');
 
+  if (result.state.length > 0) {
+    lines.push(`状态声明（${result.state.length} 条；模拟值只演示类型与范围，动作在 #53 接入）：`);
+    for (const item of result.state) {
+      const range =
+        item.type === 'number'
+          ? `范围 ${item.min ?? '-∞'}–${item.max ?? '∞'}`
+          : item.type === 'enum'
+            ? `取值 ${item.values?.join('、') ?? '（无）'}`
+            : '无范围';
+      lines.push(
+        `- ${item.moduleId}/${item.name}：类型 ${item.type}；默认 ${JSON.stringify(item.default)}；${range}；` +
+          `作用域 ${item.scopeText}${item.panel ? '' : '（面板隐藏）'}` +
+          `${item.retentionDays === undefined ? '' : `；保留 ${item.retentionDays} 天`}`,
+      );
+      lines.push(`    模拟值：${JSON.stringify(item.simulated)}（${item.simulatedNote}）`);
+    }
+    lines.push('');
+  }
+
   lines.push(
     '成本（字符按 Unicode 码点；近似 token = round(UTF-8 字节数 / 2.2)，沿用旧世界养成台的估算，不是壳的能力）：',
   );

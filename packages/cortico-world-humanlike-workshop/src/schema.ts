@@ -65,6 +65,14 @@ const ERROR_CODE_NOTES: Record<keyof typeof ERROR_CODES, string> = {
   REQUIRES_CYCLE: '模块依赖成环',
   CODE_DECL: '代码/脚本文件没有在根清单声明',
   UI_DECL: 'UI 文件没有在根清单声明',
+  STATE_SHAPE: '状态声明的形状不对（未知字段、label/description/panel/retentionDays 不合法）',
+  STATE_NAME: '状态名不合命名规则',
+  DUP_STATE_NAME: '同一模块里的状态名重复',
+  STATE_TYPE: '状态类型不是 boolean/string/number/enum',
+  STATE_DEFAULT: '状态默认值缺失或不符合类型与范围',
+  STATE_RANGE: 'min/max 不合法，或出现在非 number 类型上',
+  STATE_ENUM: 'enum 的 values 缺失、重复，或出现在非 enum 类型上',
+  STATE_SCOPE: '状态作用域不是五词模型的合法子集',
 };
 
 export function schemaText(): string {

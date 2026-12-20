@@ -134,6 +134,32 @@ export { panelDefaults, panelDependencies, panelEntries, panelSpecs } from './pa
 export { normalizePath, validatePack } from './validate.ts'
 export { renderPanelTemplate, resolvePanelReads, resolvePanelValue } from './reads.ts'
 export type { PanelFieldSpec } from './reads.ts'
+export {
+  DEFAULT_STATE_SCOPE,
+  STATE_DESCRIPTION_MAX,
+  STATE_LABEL_MAX,
+  STATE_MAX_PER_MODULE,
+  STATE_NAME_PATTERN,
+  STATE_RETENTION_MAX_DAYS,
+  STATE_SCOPE_WORDS,
+  STATE_TYPES,
+  coerceStateValue,
+  deriveStateScope,
+  readStateDeclaration,
+  resolveStateValue,
+  stateFieldSpec,
+  stateScopeText,
+} from './state.ts'
+export type {
+  DerivedStateScope,
+  ResolvedStateValue,
+  StateDeclaration,
+  StateProblem,
+  StateScopeAxis,
+  StateScopeWord,
+  StateType,
+  StateWriteResult,
+} from './state.ts'
 export { classifyFile, fileManifestText, isPackFileKind } from './files.ts'
 export type { FileManifestEntry } from './files.ts'
 export {

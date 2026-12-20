@@ -24,6 +24,7 @@ const PANEL = 'authorization';
 const RECEIPTS = 'receipts';
 const PROACTIVE = 'proactive';
 const PACK_UI = 'pack-ui';
+const STATE = 'state';
 
 function scopeText(scope) {
   if (!scope || typeof scope !== 'object') return '未知范围';
@@ -2465,6 +2466,161 @@ function mountFfaPairing(ctx) {
 
 
 /**
+ * 状态变量面板（#52）：列出声明、当前范围的值与已存条目，可按范围调整/重置/导出/清理。
+ * 所有判断都在壳的面板 RPC 里；这里只经 ctx.invoke 调用，不自己判定可见性或写权。
+ */
+function mountState(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '状态变量',
+    desc: '模块声明的状态按作用域保存。这里只调用壳的 RPC：写操作由壳复核写权与模块停用判据，包级范围需要显式确认。',
+  });
+  root.append(sheet.el);
+
+  const status = ui.msgline();
+  let scopeText = '';
+  let confirmPack = false;
+  const scopeInput = ui.input({
+    value: '',
+    placeholder: '作用域（留空=包级；也可写 pack:p/group:g1/session:s/subject:u）',
+    onInput: (value) => {
+      scopeText = value;
+    },
+  });
+  const confirmButton = ui.button('确认包级范围：否', {
+    size: 'sm',
+    onClick: () => {
+      confirmPack = !confirmPack;
+      confirmButton.textContent = `确认包级范围：${confirmPack ? '是' : '否'}`;
+    },
+  });
+  const refreshButton = ui.button('刷新', { size: 'sm', onClick: () => void load() });
+  const exportButton = ui.button('导出', {
+    size: 'sm',
+    onClick: () =>
+      act(exportButton, async () => {
+        const data = await call('export', [writeOptions()]);
+        download(`humanlike-state-${Date.now()}.json`, data);
+        showOk('已导出当前范围的状态。');
+      }),
+  });
+  const sweepButton = ui.button('清理过期', {
+    size: 'sm',
+    onClick: () =>
+      act(sweepButton, async () => {
+        const result = await call('sweep', [writeOptions()]);
+        showOk(result.note ?? `已清理 ${result.removed} 条。`);
+        await load();
+      }),
+  });
+  const actions = ui.rowbar();
+  actions.append(scopeInput, confirmButton, refreshButton, exportButton, sweepButton, status);
+  const list = ui.h('div');
+  sheet.body.append(actions, list);
+
+  const { showError, showOk, call, act } = panelKit(ctx, status);
+
+  function scopeArg() {
+    const text = scopeText.trim();
+    return text === '' ? {} : { scope: text };
+  }
+
+  function writeOptions() {
+    return { ...scopeArg(), confirmPack };
+  }
+
+  function parseValue(type, text) {
+    if (type === 'number') return Number(text);
+    if (type === 'boolean') return text === 'true';
+    return text;
+  }
+
+  function stateRow(row) {
+    const box = ui.h('div');
+    box.append(
+      ui.h('strong', null, `${row.module}/${row.name}${row.label === undefined ? '' : `（${row.label}）`}`),
+    );
+    box.append(
+      ui.h(
+        'div',
+        null,
+        `类型 ${row.type} · 当前值 ${JSON.stringify(row.value)}${row.usedDefault ? '（默认）' : ''} · 声明作用域 ${row.scope.join('+')}${row.visible ? '' : ` · 不可见：${row.reason ?? '按作用域不可见'}`}`,
+      ),
+    );
+    if (row.description !== undefined) box.append(ui.h('div', null, row.description));
+    if (!row.writable) {
+      box.append(ui.h('div', null, `只读：${row.blocked ?? '写权不在本世界'}`));
+    }
+    let nextValue = String(row.value);
+    const input = ui.input({
+      value: String(row.value),
+      placeholder: `新值（${row.type}）`,
+      onInput: (value) => {
+        nextValue = value;
+      },
+    });
+    const bar = ui.rowbar();
+    const saveButton = ui.button('保存', {
+      size: 'sm',
+      onClick: () =>
+        act(saveButton, async () => {
+          const result = await call('set', [
+            { module: row.module, name: row.name, value: parseValue(row.type, nextValue), ...writeOptions() },
+          ]);
+          showOk(
+            `${row.module}/${row.name} = ${JSON.stringify(result.value)}${result.note === undefined ? '' : `（${result.note}）`}`,
+          );
+          await load();
+        }),
+    });
+    const resetButton = ui.button('重置', {
+      size: 'sm',
+      onClick: () =>
+        act(resetButton, async () => {
+          const result = await call('reset', [
+            { module: row.module, name: row.name, ...writeOptions() },
+          ]);
+          showOk(result.removed ? '已删除当前范围的值。' : (result.reason ?? '当前范围没有已存值。'));
+          await load();
+        }),
+    });
+    bar.append(input, saveButton, resetButton);
+    box.append(bar);
+    if (row.entries.length > 0) {
+      box.append(
+        detailBlock(
+          ui,
+          `已存 ${row.entries.length} 条（当前范围可见）`,
+          row.entries
+            .map((entry) => `${entry.scopeLabel} = ${JSON.stringify(entry.value)}（${new Date(entry.at).toISOString()}）`)
+            .join('\n'),
+        ),
+      );
+    }
+    return box;
+  }
+
+  async function load() {
+    list.replaceChildren();
+    try {
+      const result = await call('list', [scopeArg()]);
+      list.append(
+        ui.h('div', null, `范围：${result.scopeLabel} · 保留期：${result.retentionDays ?? '未声明'}`),
+      );
+      if (result.states.length === 0) {
+        list.append(ui.placeholder('当前包没有声明状态变量。'));
+        return;
+      }
+      for (const row of result.states) list.append(stateRow(row));
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  void load();
+}
+
+/**
  * 包界面面板：每个带 UI 的模块一个沙箱帧。
  * 包文件正文只经 invoke 回传（不读文件、不拼进父页面板 DOM）；帧内动作由这里
  * 补齐 pack id / 版本 / module id 再转发，壳在服务端用停用判据复核。
@@ -2955,6 +3111,7 @@ export default {
     [HUMANIZER]: { mount: mountHumanizer },
     [FFA_PAIRING]: { mount: mountFfaPairing },
     [PACK_UI]: { mount: mountPackUi },
+    [STATE]: { mount: mountState },
   },
   sandbox,
 };

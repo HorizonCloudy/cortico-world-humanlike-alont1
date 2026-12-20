@@ -60,6 +60,18 @@
 - **导出默认当前范围**：`person` 是上限，不自动扩权（群里导出自己不会吐出私聊）；包级导出（面板没有位置/会话/主体时）必须二次确认；每次导出都写审计（谁/何时/范围/段计数）。面板 RPC 提供 `deletePreview`、`export`、`exportAudit`、`suppression`。
 - **面板设置不按人覆盖**：设置仍是包级配置（ADR 0003），不按人存第二份；按人的差异只体现在数据本身与导出/删除时的显式范围参数里。
 
+## 声明式状态（#52）
+
+模块可以在清单里用 `state` 声明自己的状态变量：名字、类型（`boolean`/`string`/`number`/`enum`）、默认值、范围（`min`/`max`）或枚举值（`values`）、作用域（五词模型的子集，缺省全部五词 = 最窄）、可选标签与说明、是否面板可见、可选保留期。声明与取值规则只有共享包 `src/state.ts` 一份：非法声明 fail-closed，按 `E_STATE_*` 错误码拒绝；读取沿用面板 `reads` 规则（`number` 越界夹取、类型或 `enum` 非法退回默认值），写入不猜（类型或 `enum` 非法直接拒绝，`number` 越界夹取并明确告知）。
+
+- **存储**：只落壳自己的持久层 `<dataDir>/humanlike-remake/state/<包>/<模块>/`。每个声明名一份索引 `state-<name>-index`，每个作用域一份值 `state-<name>-<sha256 前缀>`；文件名绝不直接拼作用域 id，原始作用域只作为值里的字段保存。
+- **判定**：读、写、删、导出全部走共享 `decideScope`（经壳的 `DataPlanePort`），带保留期、墓碑、工作场景与发言人收窄；不另写一套规则。
+- **删除与导出**：删除先记墓碑再删值（墓碑记不下就不删），索引最后改；导出逐条过 export 判定，段清单由 `buildScopeExportManifest` 核对「不得变宽」并写 `export-audit.json`。宿主事件库、模型上下文与已发消息仍不可撤回。
+- **坏档**：索引、封装、载荷或 HMAC 任何一处不对都整份拒绝，不静默当空，也不把坏封装当成合法值。
+- **保留期**：读取/导出时判定；`sweep` 才会真的删过期条目，过期文件不保证已从磁盘消失。
+- **模型入口**：本票不开放任意写入。模型只能经声明式动作改状态（#53）；状态不读密钥，也不拿 `process.env`。
+- **面板**：`state` 面板列出声明、当前作用域的值与已存条目，可调整、重置、导出、清理过期；写操作过写权与模块停用判据，包级范围默认只读、需显式确认。
+
 ## 家族包：社交画像（humanlike-social，#18）
 
 内置包 `packs/humanlike-social/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `social`，九个工具：`social_observe`、`social_profile`、`social_recall`、`social_review`、`social_approve`、`social_reject`、`social_forget`、`social_export`、`social_stats`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `social`。

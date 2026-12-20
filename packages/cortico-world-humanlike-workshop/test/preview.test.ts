@@ -448,3 +448,57 @@ test('signal 已中止时不读草稿', async (t) => {
   assert.match(textOf(outcome), /已取消/);
   assert.doesNotMatch(textOf(outcome), /不存在/);
 });
+
+test('声明式状态：预览列出声明、范围与模拟值', () => {
+  const files = simplePack().map((item) =>
+    item.path === 'modules/lookup/module.yaml'
+      ? {
+          ...item,
+          text:
+            `${item.text}` +
+            [
+              'state:',
+              '  - name: energy',
+              '    type: number',
+              '    default: 50',
+              '    min: 0',
+              '    max: 100',
+              '    scope: [pack, session]',
+              '    label: 精力',
+              '    retentionDays: 30',
+              '  - name: mood',
+              '    type: enum',
+              '    default: calm',
+              '    values: [calm, tired]',
+              '',
+            ].join('\n'),
+        }
+      : item,
+  );
+  const result = previewPack(files, { triggers: new Set(['direct_request']) });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.state.length, 2);
+  assert.deepEqual(result.state[0], {
+    moduleId: 'lookup',
+    name: 'energy',
+    type: 'number',
+    default: 50,
+    min: 0,
+    max: 100,
+    scope: ['pack', 'session'],
+    scopeText: 'pack+session',
+    label: '精力',
+    panel: true,
+    retentionDays: 30,
+    simulated: 51,
+    simulatedNote: '默认值 +1 并夹到 0–100；动作在 #53 接入',
+  });
+  assert.equal(result.state[1]?.simulated, 'tired');
+
+  const text = renderPreview(result);
+  assert.match(text, /状态声明（2 条/)
+  assert.match(text, /lookup\/energy：类型 number/)
+  assert.match(text, /模拟值：51/)
+  assert.match(text, /lookup\/mood：类型 enum/)
+});

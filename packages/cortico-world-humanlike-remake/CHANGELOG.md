@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 声明式状态（#52）：共享包新增 `state.ts`（模块清单可声明 `state`：类型 boolean/string/number/enum、默认值、min/max 或 values、五词作用域子集（缺省全部五词 = 最窄）、可选 label/description/panel/retentionDays；非法声明 fail-closed，按 `E_STATE_*` 错误码拒绝；读取沿用 reads 规则，写入不猜）。壳新增 `src/declarative-state.ts`：每个声明名一份索引、每个作用域一份值，文件名只含声明名与作用域哈希（不拼作用域 id）；读/写/删/导出全走 `decideScope`（经 DataPlanePort，带保留期、墓碑、工作场景与发言人收窄），删除先记墓碑再删值，导出写 `export-audit.json`，坏索引/坏封装/坏 HMAC 整份拒绝；新增 `state` 面板（list/set/reset/delete/export/sweep），写操作过写权与模块停用判据，包级范围默认只读。模型入口本票不开放任意写入（动作在 #53）。
 - 数据作用域定稿（#48）：共享包新增 `scope.ts`（五词 pack/group/private/session/person 的解析、正规格式、组合规则、按顺序判定 `decideScope`、派生交集 `intersectScopes`、覆盖判定 `scopeWithin`、导出清单 `build/parseScopeExportManifest`），表驱动测试；壳新增 `src/scope.ts`（当轮事实归一化、旧口径映射、管理面显式范围）、`src/scoped-state.ts`（按声明的作用域状态视图）、`src/tombstones.ts`（分包 HMAC 墓碑与抑制表）、`src/deletion.ts`（删除级联）、`src/export-audit.ts`（导出审计）与 `src/data-plane.ts`（实现与壳之间的端口）。
 - 记忆模块端到端走新模型（#48）：记录可带作用域轴，旧档按 `sessionKey`/`personId`/`groupId` 映射（未知口径只留 session，不猜）；读、写、删、导出、统计、附注都过同一份判定，工作场景只给群级无主体。`senderKey` 的 `group:` / `private:` 前缀只当产生方约定，解析失败回退为仅 session、无 subject。
 - 删除与导出（#48）：删除先落记忆再记墓碑并级联脱敏回执与主动联系历史（正文换占位符，id/状态/结局保留；命中的待发意图作废）。墓碑用分包 HMAC 子密钥，不存明文 id、正文或范围；抑制表 `suppression.json` 不随包导出，只随删除凭据走。换机/丢密钥/被篡改/截断时恢复闸 fail-closed，拒绝导入旧备份（恢复顺序：先密钥、后数据）。导出默认当前范围，`person` 是上限不自动扩权，包级导出需 `confirmPack` 二次确认，每次导出写 `export-audit.json`。面板新增 `deletePreview` / `exportAudit` / `suppression`，`export` 支持显式范围对象。

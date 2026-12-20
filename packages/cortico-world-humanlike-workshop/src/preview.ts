@@ -25,6 +25,7 @@ import {
   normalizePath,
   planTurn,
   requiresUnmetHint,
+  stateScopeText,
   utf8Length,
   validatePack,
 } from 'humanlike-playbook-schema';
@@ -36,6 +37,9 @@ import type {
   PlanConflict,
   Playbook,
   SkippedModule,
+  StateDeclaration,
+  StateScopeWord,
+  StateType,
   TurnFacts,
   TurnPlan,
   ValidationIssue,
@@ -110,9 +114,33 @@ export interface PreviewBaseline {
   readonly coldStart: { readonly estimated: false; readonly note: string };
 }
 
+/**
+ * 一条状态声明的预览（#52）：声明本身 + 一个模拟值。
+ * 模拟值只演示类型与范围，不执行任何动作（动作在 #53 接入）。
+ */
+export interface StatePreview {
+  readonly moduleId: string;
+  readonly name: string;
+  readonly type: StateType;
+  readonly default: unknown;
+  readonly min?: number;
+  readonly max?: number;
+  readonly values?: readonly string[];
+  readonly scope: readonly StateScopeWord[];
+  readonly scopeText: string;
+  readonly label?: string;
+  readonly description?: string;
+  readonly panel: boolean;
+  readonly retentionDays?: number;
+  readonly simulated: unknown;
+  readonly simulatedNote: string;
+}
+
 export interface PreviewSuccess {
   readonly ok: true;
   readonly playbook: { readonly id: string; readonly version: string };
+  /** 声明式状态：每条声明的类型、默认值、范围、作用域与模拟值。 */
+  readonly state: readonly StatePreview[];
   /** 包级 always 文件：不属于任何模块，但进静态前缀。 */
   readonly alwaysPrompt?: InjectionEntry;
   /** 开包时的静态前缀规划（always + speaker_unknown + 停用/未授权）。 */
@@ -291,12 +319,74 @@ function catalogText(playbook: Playbook, modules: readonly ModuleManifest[]): st
         `conflictGroup: ${module.conflictGroup ?? '无'}`,
         `reads: ${module.reads?.join('、') ?? '无'}`,
         `requires: ${module.requires?.join('、') ?? '无'}`,
+        `state: ${module.state?.map((item) => `${item.name}(${item.type})`).join('、') ?? '无'}`,
         `prompt: ${module.prompt}`,
         `tools: ${tools}`,
       ].join('；'),
     );
   }
   return lines.join('\n');
+}
+
+/**
+ * 一条声明的模拟值：只演示类型与范围，不执行任何动作。
+ * 动作、条件与真实状态迁移在 #53 接入；这里给工坊一个可预期的示例值。
+ */
+export function simulateStateValue(declaration: StateDeclaration): {
+  readonly value: unknown;
+  readonly note: string;
+} {
+  switch (declaration.type) {
+    case 'boolean':
+      return { value: !declaration.default, note: '取反演示；动作在 #53 接入' };
+    case 'number': {
+      const min = declaration.min ?? Number.NEGATIVE_INFINITY;
+      const max = declaration.max ?? Number.POSITIVE_INFINITY;
+      const base = declaration.default as number;
+      const candidate = base === max && base > min ? base - 1 : base + 1;
+      return {
+        value: Math.min(Math.max(candidate, min), max),
+        note: `默认值 +1 并夹到 ${String(min)}–${String(max)}；动作在 #53 接入`,
+      };
+    }
+    case 'enum': {
+      const values = declaration.values ?? [];
+      const index = values.indexOf(declaration.default as string);
+      return {
+        value: values[(index + 1) % values.length] ?? declaration.default,
+        note: '轮换到下一个枚举值；动作在 #53 接入',
+      };
+    }
+    case 'string':
+      return {
+        value: declaration.default,
+        note: '字符串没有可安全推导的变化：显示默认值；动作在 #53 接入',
+      };
+  }
+}
+
+/** 一条状态声明的预览：声明原样 + 作用域文字 + 模拟值。 */
+function statePreviewOf(moduleId: string, declaration: StateDeclaration): StatePreview {
+  const simulated = simulateStateValue(declaration);
+  return {
+    moduleId,
+    name: declaration.name,
+    type: declaration.type,
+    default: declaration.default,
+    ...(declaration.min === undefined ? {} : { min: declaration.min }),
+    ...(declaration.max === undefined ? {} : { max: declaration.max }),
+    ...(declaration.values === undefined ? {} : { values: declaration.values }),
+    scope: declaration.scope,
+    scopeText: stateScopeText(declaration),
+    ...(declaration.label === undefined ? {} : { label: declaration.label }),
+    ...(declaration.description === undefined ? {} : { description: declaration.description }),
+    panel: declaration.panel,
+    ...(declaration.retentionDays === undefined
+      ? {}
+      : { retentionDays: declaration.retentionDays }),
+    simulated: simulated.value,
+    simulatedNote: simulated.note,
+  };
 }
 
 function listText(
@@ -329,6 +419,10 @@ export function previewPack(files: readonly PackFile[], facts: TurnFacts): Previ
   const byId = new Map(modules.map((module) => [module.id, module] as const));
   const texts = textByPath(files);
   const notes: string[] = [];
+  // 状态声明按模块顺序展开：同一份清单在壳与工坊得到同一个顺序。
+  const state = modules.flatMap((module) =>
+    (module.state ?? []).map((declaration) => statePreviewOf(module.id, declaration)),
+  );
 
   // 开包事实：always 恒真，没有当轮上下文（speaker_unknown），再叠加停用与授权。
   // 壳的静态前缀就是这样组装的，之后整段缓存，不随每轮触发词重算。
@@ -444,6 +538,7 @@ export function previewPack(files: readonly PackFile[], facts: TurnFacts): Previ
   return {
     ok: true,
     playbook: { id: playbook.id, version: playbook.version },
+    state,
     ...(alwaysPrompt === undefined ? {} : { alwaysPrompt }),
     staticPrefix: staticPreview.section,
     turn: turnPreview.section,

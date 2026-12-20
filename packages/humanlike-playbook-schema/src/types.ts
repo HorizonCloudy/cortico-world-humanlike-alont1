@@ -1,6 +1,7 @@
 /** 共享类型：清单、模块、面板、测试用例与校验结果。 */
 import type { ErrorCode, InjectionChannel, PanelFieldType } from './constants.ts'
 import type { PackMeta } from './meta.ts'
+import type { StateDeclaration } from './state.ts'
 
 /** hostApi 接受数字或范围字符串（'6'、'>=6'、'>=6 <7'），语法见 validate。 */
 export type HostApi = number | string
@@ -103,6 +104,11 @@ export interface ModuleManifest {
    * 它只以内联 <script nonce> 的形式进入 srcdoc，绝不 import 进世界进程。
    */
   uiScript?: string
+  /**
+   * 声明式状态变量（#52）：类型、默认值、范围、作用域与面板展示。
+   * 由壳的通用状态管理持久化；模型只能经声明式动作改变它（#53），本字段不开放任意写入。
+   */
+  state?: readonly StateDeclaration[]
   tools: readonly ToolBinding[]
 }
 
