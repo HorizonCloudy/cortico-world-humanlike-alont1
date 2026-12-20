@@ -14,7 +14,8 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import type { PackFile } from 'humanlike-playbook-schema';
+import type { PackFile, ScopeDescriptor } from 'humanlike-playbook-schema';
+import { validatePack } from 'humanlike-playbook-schema';
 import {
   TOOL_EXPORT,
   TOOL_IMPORT,
@@ -23,6 +24,7 @@ import {
   templateFiles,
   writePackMeta,
 } from '../src/index.ts';
+import { simulateEventChain } from '../src/events.ts';
 import { call, harness, isFailed, textOf } from './helpers/harness.ts';
 import { tempDir, writeDraft } from './helpers/draft.ts';
 import { exportsDir, sortFiles } from './helpers/bundle.ts';
@@ -274,4 +276,125 @@ test('多类坏包：工坊导入与壳 plan 给出同一组共享错误码', as
     const shellCodes = (plan.issues ?? []).map((issue) => issue.code).sort();
     assert.deepEqual(sharedCodes(workshopText), shellCodes, badCase.label);
   }
+});
+
+/* ── 跨包往返：带模块事件的包 ───────────────────────────────────── */
+
+/** 一个带 emit / on 的最小包：m1 发，m2 收。 */
+function eventPackFiles(): PackFile[] {
+  const module = (id: string, body: readonly string[]): PackFile => ({
+    path: `modules/${id}/module.yaml`,
+    text: [
+      `id: ${id}`,
+      'when: [always]',
+      'unless: []',
+      'inject: [tool_receipt]',
+      ...body,
+      `prompt: modules/${id}/prompt.md`,
+      '',
+    ].join('\n'),
+  });
+  return [
+    {
+      path: 'playbook.yaml',
+      text: [
+        'id: events-local',
+        "version: '0.1.0'",
+        'schemaVersion: 1',
+        'hostApi: 6',
+        'modules: [modules/m1/module.yaml, modules/m2/module.yaml]',
+        '',
+      ].join('\n'),
+    },
+    module('m1', [
+      'state:',
+      '  - name: mood',
+      '    type: string',
+      "    default: calm",
+      'events:',
+      '  emit:',
+      '    - name: m1.ping',
+      '      fields:',
+      '        note: { type: string, maxLength: 20, required: true }',
+      'tools:',
+      '  - id: send',
+      '    description: 发事件',
+      '    permissions: [event.emit.m1]',
+      '    actions:',
+      '      - { type: emit, event: m1.ping, payload: { note: { state: mood } } }',
+    ]),
+    module('m2', [
+      'state:',
+      '  - name: seen',
+      '    type: string',
+      "    default: ''",
+      'events:',
+      '  on:',
+      '    - event: m1.ping',
+      '      rules: [record]',
+      'rules:',
+      '  - id: record',
+      '    actions:',
+      "      - { type: set, state: seen, value: got }",
+      'tools:',
+      '  - id: read',
+      '    description: 载体',
+      '    permissions: [state.write.m2]',
+      '    actions:',
+      "      - { type: set, state: seen, value: carrier }",
+    ]),
+    { path: 'modules/m1/prompt.md', text: '发送方。\n' },
+    { path: 'modules/m2/prompt.md', text: '接收方。\n' },
+  ];
+}
+
+test('跨包往返：带模块事件的包经工坊导出、壳安装后仍能校验并跑通一条链', async (t) => {
+  const shellApi = await loadShell(t);
+  if (shellApi === undefined) return;
+  const shop = await harness(t);
+  const shell = shellHarness(t, shellApi);
+  writeDraft(shop.draftsRoot, 'events', eventPackFiles());
+
+  // 1. 工坊导出 → 2. 工坊导入草稿。
+  const exported = await call(shop.world, TOOL_EXPORT, { draft: 'events', out: 'events.bundle.json' });
+  assert.equal(isFailed(exported), false, textOf(exported));
+  const imported = await call(shop.world, TOOL_IMPORT, {
+    bundle: 'events.bundle.json',
+    name: 'events-handoff',
+  });
+  assert.equal(isFailed(imported), false, textOf(imported));
+
+  // 3. 壳 plan / apply：装进用户包目录。
+  const plan = shell.manager.plan(join(shop.draftsRoot, 'events-handoff'));
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  const applied = shell.manager.apply(plan.proposal, plan.proposal.confirmToken);
+  assert.equal(applied.ok, true, applied.ok ? '' : applied.reason);
+
+  // 4. 装好的包用共享校验器再校验：事件声明完整穿过往返。
+  const installed = shellApi.readPackDirectory(join(shell.userRoot, plan.proposal.incoming.id));
+  const validated = validatePack({ files: installed }, { implementations: WORKSHOP_IMPLEMENTATIONS });
+  assert.equal(validated.ok, true, validated.ok ? '' : JSON.stringify(validated.issues));
+  if (!validated.ok) return;
+  assert.equal(validated.playbook.id, 'events-local');
+  const m1 = validated.modules.find((module) => module.id === 'm1');
+  assert.equal(m1?.events?.emit[0]?.name, 'm1.ping');
+
+  // 5. 在装好的声明上跑一条事件链：发送方发，接收方处理器写自己的内存状态。
+  const request: ScopeDescriptor = {
+    pack: 'events-local',
+    location: { kind: 'private', id: 'u-a' },
+    session: 'sess-a',
+    subject: 'u-a',
+  };
+  const chain = simulateEventChain({
+    modules: validated.modules,
+    request,
+    speakers: ['u-a'],
+    seed: [{ moduleId: 'm1', event: 'm1.ping', payload: { note: 'hi' } }],
+    callPermissions: ['event.emit.m1', 'state.write.m2'],
+  });
+  assert.equal(chain.emitted, 1);
+  assert.equal(chain.handled, 1, chain.text);
+  assert.equal(chain.values['m2']?.['seen'], 'got');
 });

@@ -53,12 +53,14 @@ import {
   utf8Length,
   manifestEntriesOf,
   isToolBinding,
+  effectiveEventLimits,
   toolLimitsOf,
   truncateText,
   TOOL_HARD_LIMITS,
 } from 'humanlike-playbook-schema';
 import type {
   DeclarativeTool,
+  EventEmission,
   ModuleManifest,
   ModuleTool,
   PanelFieldSpec,
@@ -201,6 +203,7 @@ import { PACK_UI_PANEL, invokePackUi, packUiRulePlan, type PackUiRuleOutcome, ty
 import { STATE_PANEL, DeclarativeStateStore, invokeStatePanel } from './declarative-state.ts';
 import { executeRules } from './declarative-actions.ts';
 import { declarativeToolImplementation, declarativeToolLevel } from './declarative-tools.ts';
+import { ModuleEventBus, type ModuleEventDispatch } from './module-events.ts';
 import type {
   ProactiveAuthorizationCheck,
   ProactiveDeclaration,
@@ -470,6 +473,8 @@ export class HumanlikeRemakeWorld implements World {
   private readonly journal: OperationJournal;
   /** 主动联系调度：唯一持有 pushEvent 的地方（见 proactive/scheduler.ts）。 */
   private readonly proactive: ProactiveScheduler;
+  /** 模块事件总线（#57）：World 实例级，不跨部署共享。 */
+  private readonly eventBus = new ModuleEventBus();
   /** 只读期间前缀不更新；恢复可写后在下一次取值时补刷新。 */
   private prefixSuspended = false;
   /**
@@ -1834,6 +1839,8 @@ export class HumanlikeRemakeWorld implements World {
       level: decision.level,
       turn,
       scope: scopeFacts.scope,
+      scopeFacts,
+      mounted: new Set(plan.mounted.map((item) => item.id)),
       state: moduleState,
       dataPlane,
       signal: ctx.signal,
@@ -1932,6 +1939,8 @@ export class HumanlikeRemakeWorld implements World {
       readonly level: AuthLevel;
       readonly turn: TurnContext | undefined;
       readonly scope: ScopeDescriptor;
+      readonly scopeFacts: ScopeFacts;
+      readonly mounted: ReadonlySet<string>;
       readonly state: ModuleStateStore;
       readonly dataPlane: DataPlanePort;
       readonly signal: AbortSignal | undefined;
@@ -1954,6 +1963,10 @@ export class HumanlikeRemakeWorld implements World {
           ...(availability.module.ruleLimits === undefined
             ? {}
             : { limits: availability.module.ruleLimits }),
+          ...(availability.module.events === undefined
+            ? {}
+            : { events: availability.module.events }),
+          eventLimits: effectiveEventLimits([availability.module]),
           state: context.state,
           request: context.scope,
           dataPlane: context.dataPlane,
@@ -1972,13 +1985,26 @@ export class HumanlikeRemakeWorld implements World {
             return this.writerBlocked('implementation-write');
           },
         });
-        if (result.text === '') return outcome;
+        if (result.text === '' && result.emissions.length === 0) return outcome;
         if (result.kind === 'stopped' || result.kind === 'failed') {
           throw new PartialExecutionError(
             `${outcome.text}\n\n${result.text}\n（工具本身已执行；规则未完成，按结果未知收尾，不重试。）`,
           );
         }
-        return { text: `${outcome.text}\n\n${result.text}` };
+        const dispatched = this.dispatchModuleEvents(
+          availability.pack,
+          availability.module.id,
+          availability.binding.permissions,
+          context,
+          result.emissions,
+        );
+        const text = [result.text, dispatched?.text ?? ''].filter((part) => part !== '').join('\n\n');
+        if (dispatched?.incomplete === true && dispatched.acted) {
+          throw new PartialExecutionError(
+            `${outcome.text}\n\n${text}\n（事件处理器已有动作执行但链未完成，按结果未知收尾，不重试。）`,
+          );
+        }
+        return text === '' ? outcome : { text: `${outcome.text}\n\n${text}` };
       },
     };
   }
@@ -2000,6 +2026,8 @@ export class HumanlikeRemakeWorld implements World {
       readonly level: AuthLevel;
       readonly turn: TurnContext | undefined;
       readonly scope: ScopeDescriptor;
+      readonly scopeFacts: ScopeFacts;
+      readonly mounted: ReadonlySet<string>;
       readonly state: ModuleStateStore;
       readonly dataPlane: DataPlanePort;
       readonly signal: AbortSignal | undefined;
@@ -2012,6 +2040,18 @@ export class HumanlikeRemakeWorld implements World {
       tool: availability.tool,
       declarations: availability.module.state ?? [],
       limits: toolLimitsOf(availability.module.toolLimits),
+      ...(availability.module.events === undefined
+        ? {}
+        : { events: availability.module.events }),
+      eventLimits: effectiveEventLimits([availability.module]),
+      dispatchEvents: (emissions) =>
+        this.dispatchModuleEvents(
+          availability.pack,
+          availability.module.id,
+          availability.tool.permissions,
+          context,
+          emissions,
+        ),
       state: context.state,
       request: context.scope,
       dataPlane: context.dataPlane,
@@ -2028,6 +2068,56 @@ export class HumanlikeRemakeWorld implements World {
         if (disabled !== undefined) return disabled;
         return this.writerBlocked('implementation-write');
       },
+    });
+  }
+
+  /**
+   * 派发一批已由 #53 执行器核对、解析的事件（#57）。
+   *
+   * - 总线是 World 实例级；本次派发只在这次工具调用里，队列不落盘、重启即丢；
+   * - 接收方范围在本方法里恒为当轮范围（没有别的入口能放宽）；
+   * - 处理器动作仍走 #53：有效权限 = 本次调用权限 ∩ 处理器模块权限，级别不提升，
+   *   不登记新请求，包级状态只读；
+   * - 失败语义由调用方按 ModuleEventDispatch.incomplete 决定（有副作用未完成 = 结果未知）。
+   */
+  private dispatchModuleEvents(
+    pack: LoadedPack,
+    moduleId: string,
+    permissions: readonly string[],
+    context: {
+      readonly level: AuthLevel;
+      readonly turn: TurnContext | undefined;
+      readonly scopeFacts: ScopeFacts;
+      readonly mounted: ReadonlySet<string>;
+      readonly signal: AbortSignal | undefined;
+    },
+    emissions: readonly EventEmission[],
+  ): ModuleEventDispatch | undefined {
+    if (emissions.length === 0) return undefined;
+    const retention = this.panelDocumentOf(pack).defaults.get('retentionDays');
+    const facts = context.scopeFacts;
+    return this.eventBus.dispatch(moduleId, emissions, {
+      pack,
+      request: facts.scope,
+      speakers: facts.speakers,
+      work: facts.work,
+      scene: facts.scene,
+      level: context.level,
+      permissions,
+      stateRoot: this.stateRoot(),
+      dataPlane: this.dataPlaneFor(facts, facts.scope.subject ?? 'system'),
+      integrity: this.integrity,
+      now: this.clock.wallNow().getTime(),
+      ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+      ...(context.signal === undefined ? {} : { signal: context.signal }),
+      facts: context.turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
+      evaluable: context.turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
+      mounted: context.mounted,
+      moduleDisabled: (id) => {
+        const module = pack.modules.find((item) => item.id === id);
+        return module === undefined ? `模块不存在：${id}` : this.moduleDisabledReason(pack, module);
+      },
+      writerBlocked: () => this.writerBlocked('implementation-write'),
     });
   }
 

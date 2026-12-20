@@ -28,6 +28,9 @@ import {
   toolActionsAsRule,
   truncateText,
   type DeclarativeTool,
+  type EventEmission,
+  type EventLimits,
+  type ModuleEvents,
   type ScopeDescriptor,
   type StateDeclaration,
   type ToolLimits,
@@ -37,6 +40,7 @@ import { executeRules } from './declarative-actions.ts'
 import type { DataPlanePort } from './data-plane.ts'
 import type { RecordIntegrity } from './integrity.ts'
 import { ImplementationArgError } from './implementations/shared.ts'
+import type { ModuleEventDispatch } from './module-events.ts'
 import { IndeterminateExecutionError } from './operation-journal.ts'
 import type { RegisteredImplementation } from './registry.ts'
 import type { ImplementationState } from './state.ts'
@@ -54,6 +58,11 @@ export interface DeclarativeToolEnv {
   readonly integrity?: RecordIntegrity
   readonly now: number
   readonly retentionDays?: number
+  /** 本模块的事件声明与有效上限（#57）：动作里的 emit 用它们解析。 */
+  readonly events?: ModuleEvents
+  readonly eventLimits?: EventLimits
+  /** 事件派发入口：由 World 注入，信封、作用域与处理器执行都在壳的总线上。 */
+  readonly dispatchEvents?: (emissions: readonly EventEmission[]) => ModuleEventDispatch | undefined
   /** 本次调用已获得的授权级别（入口按工具权限判定）。 */
   readonly authorizedLevel: AuthLevel
   readonly facts: ReadonlySet<string>
@@ -95,6 +104,8 @@ export function declarativeToolImplementation(env: DeclarativeToolEnv): Register
         rules: [rule],
         // 一条序列只跑一轮：工具不是自动规则，不做传播。
         limits: { maxSteps: 1, maxActions: limits.maxActions, maxRounds: 1 },
+        ...(env.events === undefined ? {} : { events: env.events }),
+        ...(env.eventLimits === undefined ? {} : { eventLimits: env.eventLimits }),
         state: env.state,
         request: env.request,
         ...(env.dataPlane === undefined ? {} : { dataPlane: env.dataPlane }),
@@ -110,11 +121,17 @@ export function declarativeToolImplementation(env: DeclarativeToolEnv): Register
         heading: `工具 ${tool.id} 的动作（模块 ${env.moduleId}）`,
       })
 
+      // 动作里发出的事件在同一轮里派发；回执并入汇总，不被模板吞掉。
+      const dispatched =
+        result.emissions.length === 0 ? undefined : env.dispatchEvents?.(result.emissions)
       const template =
         tool.result === undefined
           ? ''
           : renderToolResult(tool.result, declarations, result.values, args)
-      const text = composeReceipt(template, result.text, limits)
+      const summary = [result.text, dispatched?.text ?? '']
+        .filter((part) => part !== '')
+        .join('\n\n')
+      const text = composeReceipt(template, summary, limits)
 
       const executed = result.steps.filter((step) => step.status === 'executed').length
       const incomplete = result.kind === 'failed' || result.kind === 'stopped'
@@ -123,6 +140,12 @@ export function declarativeToolImplementation(env: DeclarativeToolEnv): Register
         if (executed === 0) return { text, failed: true }
         // 已有副作用却没跑完：按结果未知收尾，不伪装成可重试的确定失败。
         throw new IndeterminateExecutionError(text)
+      }
+      // 事件处理器已有动作执行、链却没跑完：同样按结果未知收尾，不重试。
+      if (dispatched?.incomplete === true && dispatched.acted) {
+        throw new IndeterminateExecutionError(
+          `${text}\n（事件处理器已有动作执行但链未完成，按结果未知收尾，不重试。）`,
+        )
       }
       return { text }
     },

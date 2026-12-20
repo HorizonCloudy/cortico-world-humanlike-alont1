@@ -241,6 +241,39 @@ export function renderPreview(result: PreviewSuccess): string {
     lines.push('');
   }
 
+  if (result.events.length > 0) {
+    lines.push(`模块事件（${result.events.length} 个模块；只在壳内流转，不进宿主事件库）：`);
+    for (const item of result.events) {
+      for (const emit of item.emits) {
+        lines.push(
+          `- ${item.moduleId} 发出 ${emit.name}：字段 ${
+            emit.fields.length === 0
+              ? '无'
+              : emit.fields
+                  .map(
+                    (field) =>
+                      `${field.name}:${field.detail}${field.required ? '（必填）' : ''}`,
+                  )
+                  .join('、')
+          }`,
+        );
+      }
+      for (const handler of item.handlers) {
+        lines.push(
+          `- ${item.moduleId} 接收 ${handler.event}：规则 ${handler.rules.join('、') || '无'}；内联动作 ${handler.actions}`,
+        );
+      }
+      if (item.limits !== undefined) {
+        lines.push(
+          `- ${item.moduleId} 事件上限：${Object.entries(item.limits)
+            .map(([key, value]) => `${key}=${value}`)
+            .join('、')}`,
+        );
+      }
+    }
+    lines.push('');
+  }
+
   lines.push(
     '成本（字符按 Unicode 码点；近似 token = round(UTF-8 字节数 / 2.2)，沿用旧世界养成台的估算，不是壳的能力）：',
   );

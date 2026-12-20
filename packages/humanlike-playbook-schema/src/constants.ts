@@ -205,5 +205,14 @@ export const ERROR_CODES = {
   UI_PROP: 'E_UI_PROP',
   UI_BINDING: 'E_UI_BINDING',
   UI_LIMIT: 'E_UI_LIMIT',
+  // 模块事件（#57）：形状、事件名、重复、负载字段、处理器、上限与作用域。
+  EVENT_SHAPE: 'E_EVENT_SHAPE',
+  EVENT_NAME: 'E_EVENT_NAME',
+  DUP_EVENT_NAME: 'E_DUP_EVENT_NAME',
+  EVENT_FIELD: 'E_EVENT_FIELD',
+  EVENT_PAYLOAD: 'E_EVENT_PAYLOAD',
+  EVENT_HANDLER: 'E_EVENT_HANDLER',
+  EVENT_LIMIT: 'E_EVENT_LIMIT',
+  EVENT_SCOPE: 'E_EVENT_SCOPE',
 } as const
 export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES]

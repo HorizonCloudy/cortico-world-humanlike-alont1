@@ -25,18 +25,24 @@
  * - 部分成功如实列出已执行与未执行，不谎报整条成功。
  */
 import {
+  EVENT_HARD_LIMITS,
   EXPRESSION_TOTAL_MAX,
   applyRuleAction,
   evaluateRules,
   manualRuleEvaluation,
   permissionCovered,
+  resolveEmitPayload,
   ruleActionPermission,
   ruleTriggerTokens,
+  type EventEmission,
+  type EventLimits,
+  type ModuleEvents,
   type RuleAction,
   type RuleChange,
   type RuleDeclaration,
   type RuleEvaluation,
   type RuleLimits,
+  type RuleStop,
 } from 'humanlike-playbook-schema'
 import type { ScopeDescriptor, StateDeclaration } from 'humanlike-playbook-schema'
 import { LEVEL_POLICY, levelOfPermission, type AuthLevel } from './authorization/levels.ts'
@@ -69,8 +75,15 @@ export interface RuleExecutionResult {
   readonly hits: readonly string[]
   readonly steps: readonly RuleStepReceipt[]
   readonly expressions: readonly string[]
+  /**
+   * 动作里发出、已解析并通过权限核对的事件（#57）。
+   * 信封与投递不在这里：由壳的事件总线盖章、派发。
+   */
+  readonly emissions: readonly EventEmission[]
   /** 执行后的状态快照：已执行的动作生效，跳过的保持原值；结果模板与诊断用它。 */
   readonly values: Readonly<Record<string, unknown>>
+  /** 解释器停下时的原因（步数/动作/传播/循环/非法动作）；正常跑完没有。 */
+  readonly stopReason?: RuleStop['reason']
   /** 给人看的回执正文；没有命中时为空串。 */
   readonly text: string
 }
@@ -82,6 +95,12 @@ export interface RuleExecutionEnv {
   readonly declarations: readonly StateDeclaration[]
   readonly rules: readonly RuleDeclaration[]
   readonly limits?: RuleLimits
+  /** 本模块的事件声明（#57）：emit 动作只能发这里声明过的事件。 */
+  readonly events?: ModuleEvents
+  /** 本模块降低后的事件上限（负载/字符串上限在解析负载时生效）。 */
+  readonly eventLimits?: EventLimits
+  /** 事件处理器执行时的负载（#57）：expression 可用 `{{event.<字段>}}` 读取。 */
+  readonly event?: Readonly<Record<string, unknown>>
   readonly state: ImplementationState
   readonly request: ScopeDescriptor
   readonly dataPlane?: DataPlanePort
@@ -149,10 +168,11 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
   const hits: string[] = []
   const steps: RuleStepReceipt[] = []
   const expressions: string[] = []
+  const emissions: EventEmission[] = []
   const lines: string[] = []
 
   if (env.rules.length === 0) {
-    return { kind: 'clean', hits, steps, expressions, values: {}, text: '' }
+    return { kind: 'clean', hits, steps, expressions, emissions, values: {}, text: '' }
   }
   if (aborted(env.signal)) {
     return {
@@ -160,6 +180,7 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
       hits,
       steps,
       expressions,
+      emissions,
       values: {},
       text: '- 停止：调用已中止，规则未执行',
     }
@@ -209,6 +230,7 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
       hits,
       steps,
       expressions,
+      emissions,
       values: {},
       text: `规则未执行：状态存档不可用（${reason}）。坏档整份拒绝，不当作空值。`,
     }
@@ -227,6 +249,7 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
           facts: env.facts,
           values,
           ...(env.limits === undefined ? {} : { limits: env.limits }),
+          ...(env.event === undefined ? {} : { event: env.event }),
         })
   for (const hit of evaluation.hits) hits.push(hit.ruleId)
 
@@ -370,6 +393,100 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
     })
   }
 
+  // 事件动作（#57）：权限覆盖 + 级别与状态动作同一判据；负载只从本模块已存状态解析。
+  // 信封与投递由壳的总线负责，这里只产出「已核对、已解析」的待发事件。
+  for (const emission of evaluation.emissions) {
+    if (aborted(env.signal)) {
+      stoppedReason = '调用已中止：后续动作不再执行'
+      break
+    }
+    const permission = ruleActionPermission(emission.action, env.moduleId)
+    const verdict = stepPermissionVerdict(permission, env.permissions, env.authorizedLevel)
+    if (!verdict.ok) {
+      steps.push({
+        ruleId: emission.ruleId,
+        actionIndex: emission.actionIndex,
+        action: emission.action,
+        status: 'skipped',
+        reason: verdict.reason,
+      })
+      continue
+    }
+    const blocked = env.blocked()
+    if (blocked !== undefined) {
+      steps.push({
+        ruleId: emission.ruleId,
+        actionIndex: emission.actionIndex,
+        action: emission.action,
+        status: 'failed',
+        reason: blocked,
+      })
+      failedReason = blocked
+      break
+    }
+    const declaration = env.events?.emit.find((item) => item.name === emission.action.event)
+    if (declaration === undefined) {
+      steps.push({
+        ruleId: emission.ruleId,
+        actionIndex: emission.actionIndex,
+        action: emission.action,
+        status: 'skipped',
+        reason: `事件未在本模块声明（或没有事件上下文）：${emission.action.event}`,
+      })
+      continue
+    }
+    let resolved: ReturnType<typeof resolveEmitPayload>
+    try {
+      resolved = resolveEmitPayload({
+        declaration,
+        spec: emission.action.payload,
+        limits: env.eventLimits ?? EVENT_HARD_LIMITS,
+        readState: (name) => {
+          const stateDeclaration = declarations.get(name)
+          if (stateDeclaration === undefined) return undefined
+          const derived = store.derive(stateDeclaration)
+          if (derived.missing.length > 0) return undefined
+          const current = store.read(stateDeclaration)
+          if (!current.visible) return undefined
+          return { value: current.value, scope: derived.scope }
+        },
+      })
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      steps.push({
+        ruleId: emission.ruleId,
+        actionIndex: emission.actionIndex,
+        action: emission.action,
+        status: 'failed',
+        reason,
+      })
+      failedReason = reason
+      break
+    }
+    if (!resolved.ok) {
+      steps.push({
+        ruleId: emission.ruleId,
+        actionIndex: emission.actionIndex,
+        action: emission.action,
+        status: 'skipped',
+        reason: resolved.reason,
+      })
+      continue
+    }
+    emissions.push({
+      event: emission.action.event,
+      payload: resolved.payload,
+      ruleId: emission.ruleId,
+      actionIndex: emission.actionIndex,
+    })
+    steps.push({
+      ruleId: emission.ruleId,
+      actionIndex: emission.actionIndex,
+      action: emission.action,
+      status: 'executed',
+    })
+  }
+
   // 表达只产文本：不写状态、不发消息、不调模型；总长度另有上限。
   for (const item of evaluation.expressions) {
     if (expressionChars + item.text.length > EXPRESSION_TOTAL_MAX) {
@@ -394,6 +511,10 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
   }
   for (const step of steps) {
     if (step.status === 'executed') {
+      if (step.action.type === 'emit') {
+        lines.push(`- 已发出 ${step.action.event}（${step.ruleId}#${step.actionIndex}）`)
+        continue
+      }
       lines.push(`- 已执行 ${step.ruleId}#${step.actionIndex}：${describeChange({
         ruleId: step.ruleId,
         actionIndex: step.actionIndex,
@@ -422,7 +543,16 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
         : limitReason !== undefined || steps.some((step) => step.status === 'skipped')
           ? 'skipped'
           : 'clean'
-  return { kind, hits, steps, expressions, values: appliedValues, text: lines.join('\n') }
+  return {
+    kind,
+    hits,
+    steps,
+    expressions,
+    emissions,
+    values: appliedValues,
+    ...(evaluation.stopped === undefined ? {} : { stopReason: evaluation.stopped.reason }),
+    text: lines.join('\n'),
+  }
 }
 
 /** 规则条件里的触发词（when + unless），诊断与可评估性判定共用。 */

@@ -32,6 +32,13 @@ export { readPackMeta, writePackMeta } from './pack-meta.ts';
 export { readDraft } from './draft.ts';
 export { measureText, previewPack } from './preview.ts';
 export { renderPreview } from './preview-render.ts';
+export { renderEventChainSimulation, simulateEventChain } from './events.ts';
+export type {
+  SimulatedEventChain,
+  SimulatedEventSeed,
+  SimulatedEventStep,
+  SimulateEventOptions,
+} from './events.ts';
 export {
   BUNDLE_FORMAT,
   BUNDLE_FORMAT_VERSION,

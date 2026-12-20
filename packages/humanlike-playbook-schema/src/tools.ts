@@ -25,6 +25,7 @@ import {
   readRuleActions,
   ruleActionPermission,
   type RuleAction,
+  type RuleEmitContext,
 } from './rules.ts'
 import { resolveStateValue, type StateDeclaration } from './state.ts'
 import type {
@@ -634,6 +635,7 @@ export function readDeclarativeTool(
   moduleId: string,
   limits: ToolLimits,
   field: string,
+  emit?: RuleEmitContext,
 ): { tool?: DeclarativeTool; problems: ToolProblem[] } {
   const problems: ToolProblem[] = []
   for (const key of Object.keys(raw).sort()) {
@@ -698,7 +700,7 @@ export function readDeclarativeTool(
 
   const input = readToolInput(raw['input'], `${field}.input`, limits)
 
-  const actions = readRuleActions(raw['actions'], declarations, `${field}.actions`, limits.maxActions, '一个工具')
+  const actions = readRuleActions(raw['actions'], declarations, `${field}.actions`, limits.maxActions, '一个工具', emit)
   for (const action of actions.actions) {
     const needed = ruleActionPermission(action, moduleId)
     if (!permissionCovered(permissions, needed)) {

@@ -1,5 +1,6 @@
 /** 共享类型：清单、模块、面板、测试用例与校验结果。 */
 import type { ErrorCode, InjectionChannel, PanelFieldType } from './constants.ts'
+import type { EventLimits, ModuleEvents } from './events.ts'
 import type { PackMeta } from './meta.ts'
 import type { RuleAction, RuleDeclaration, RuleLimits } from './rules.ts'
 import type { StateDeclaration } from './state.ts'
@@ -155,6 +156,13 @@ export interface ModuleManifest {
   rules?: readonly RuleDeclaration[]
   /** 规则资源上限：只能低于壳的硬常量（校验器拒绝更大的值）。 */
   ruleLimits?: RuleLimits
+  /**
+   * 模块事件（#57）：本模块能发的事件（emit，带封闭负载字段集）与能收的事件
+   * （on，命中后执行本模块的规则或动作）。可选字段，旧包没有它就是没有事件。
+   */
+  events?: ModuleEvents
+  /** 事件资源上限：只能低于壳的硬常量（校验器拒绝更大的值）。 */
+  eventLimits?: EventLimits
   /** 工具资源上限（#54）：只能低于壳的硬常量（校验器拒绝更大的值）。 */
   toolLimits?: ToolLimits
   /**

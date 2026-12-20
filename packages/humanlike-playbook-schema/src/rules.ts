@@ -82,7 +82,7 @@ export const RULE_HARD_LIMITS: RuleLimits = {
 /* ── 动作 ───────────────────────────────────────────────────────── */
 
 /** 动作类型（封闭词表）。 */
-export const RULE_ACTION_TYPES = ['set', 'increase', 'decrease', 'append', 'tag', 'expression'] as const
+export const RULE_ACTION_TYPES = ['set', 'increase', 'decrease', 'append', 'tag', 'expression', 'emit'] as const
 export type RuleActionType = (typeof RULE_ACTION_TYPES)[number]
 
 /** 写状态的动作：目标必须是本模块声明的状态。 */
@@ -101,18 +101,43 @@ export interface RuleExpressionAction {
   readonly text: string
 }
 
-export type RuleAction = RuleStateAction | RuleExpressionAction
+/**
+ * 发出模块事件的动作（#57）：事件必须是本模块 events.emit 声明过的，
+ * 负载是按事件封闭字段集写的原始规格（字面量 / { state } / { template }），
+ * 由壳在运行时解析、校验并盖章。动作本身不写状态。
+ */
+export interface RuleEmitAction {
+  readonly type: 'emit'
+  readonly event: string
+  readonly payload: Readonly<Record<string, unknown>>
+}
 
-/** 动作需要的权限名：状态写按模块命名空间，表达投递按提示通道。 */
+export type RuleAction = RuleStateAction | RuleExpressionAction | RuleEmitAction
+
+/**
+ * 规则动作里的 emit 校验上下文：由 events.ts 提供实现，
+ * rules.ts 只认结构，不反向依赖事件模块。
+ */
+export interface RuleEmitContext {
+  /** 本模块声明过的事件名。 */
+  readonly eventNames: ReadonlySet<string>
+  /** 校验一个 emit 负载规格；返回问题列表（空 = 合法）。 */
+  readonly readPayload: (event: string, payload: unknown, field: string) => RuleProblem[]
+}
+
+/** 动作需要的权限名：状态写按模块命名空间，表达投递按提示通道，事件发出按事件通道。 */
 export const RULE_PERMISSION_STATE_WRITE = 'state.write'
 export const RULE_PERMISSION_PROMPT_INJECT = 'prompt.inject'
+export const RULE_PERMISSION_EVENT_EMIT = 'event.emit'
 
 /**
  * 一个动作需要的权限名。
  * 状态动作是 `state.write.<模块>`（与 #52 工具声明的 state.write.<模块> 同一形状）；
- * expression 是 `prompt.inject.<模块>`：它只写本模块的提示文本，不碰状态、不发消息。
+ * expression 是 `prompt.inject.<模块>`：它只写本模块的提示文本，不碰状态、不发消息；
+ * emit 是 `event.emit.<模块>`：事件会触发别的模块的动作，发出本身也要被声明覆盖。
  */
 export function ruleActionPermission(action: RuleAction, moduleId: string): string {
+  if (action.type === 'emit') return `${RULE_PERMISSION_EVENT_EMIT}.${moduleId}`
   return action.type === 'expression'
     ? `${RULE_PERMISSION_PROMPT_INJECT}.${moduleId}`
     : `${RULE_PERMISSION_STATE_WRITE}.${moduleId}`
@@ -204,6 +229,7 @@ function readAction(
   raw: unknown,
   declarations: ReadonlyMap<string, StateDeclaration>,
   field: string,
+  emit?: RuleEmitContext,
 ): { action?: RuleAction; problems: RuleProblem[] } {
   const problems: RuleProblem[] = []
   if (!isRecord(raw)) {
@@ -222,6 +248,44 @@ function readAction(
     }
   }
   const actionType = type as RuleActionType
+
+  if (actionType === 'emit') {
+    for (const key of Object.keys(raw).sort()) {
+      if (key !== 'type' && key !== 'event' && key !== 'payload') {
+        problems.push({ code: ERROR_CODES.RULE_ACTION, message: `emit 不支持字段 ${key}`, field })
+      }
+    }
+    const event = raw['event']
+    if (typeof event !== 'string' || event.trim() === '') {
+      problems.push({ code: ERROR_CODES.RULE_ACTION, message: 'event 必须是非空字符串', field })
+      return { problems }
+    }
+    const payload = raw['payload']
+    if (payload !== undefined && !isRecord(payload)) {
+      problems.push({ code: ERROR_CODES.EVENT_PAYLOAD, message: 'payload 必须是对象', field })
+      return { problems }
+    }
+    if (emit === undefined) {
+      problems.push({
+        code: ERROR_CODES.EVENT_NAME,
+        message: `本模块没有声明 events，不能发事件：${event}`,
+        field,
+      })
+      return { problems }
+    }
+    if (!emit.eventNames.has(event)) {
+      problems.push({
+        code: ERROR_CODES.EVENT_NAME,
+        message: `emit 只能发本模块声明的事件：${event}`,
+        field,
+      })
+      return { problems }
+    }
+    problems.push(...emit.readPayload(event, payload ?? {}, `${field}.payload`))
+    return problems.length === 0
+      ? { action: { type: 'emit', event, payload: (payload ?? {}) as Record<string, unknown> }, problems }
+      : { problems }
+  }
 
   if (actionType === 'expression') {    for (const key of Object.keys(raw).sort()) {
       if (key !== 'type' && key !== 'text') {
@@ -371,6 +435,13 @@ export function expressionStateRefs(text: string): string[] {
 
 /** expression 模板里的状态占位符：`{{state.<名字>}}`。 */
 export const EXPRESSION_STATE_REF = /\{\{state\.([a-z0-9][a-z0-9._-]{0,23})\}\}/g
+
+/**
+ * expression 模板里的事件负载占位符：`{{event.<字段>}}`。
+ * 只有事件处理器执行时才有负载可引用；普通规则里原样保留（校验器按无负载拒绝不了它，
+ * 但渲染时没有 event 上下文就不替换，避免把占位符当成值）。
+ */
+export const EXPRESSION_EVENT_REF = /\{\{event\.([a-z][a-z0-9_]{0,31})\}\}/g
 
 /** 条件里引用的状态名（去重，按出现顺序）。 */
 export function ruleStateRefs(operand: RuleOperand): string[] {
@@ -568,6 +639,7 @@ export function readRuleActions(
   field: string,
   max: number = RULE_MAX_ACTIONS,
   subject = '一条规则',
+  emit?: RuleEmitContext,
 ): { actions: RuleAction[]; problems: RuleProblem[] } {
   const problems: RuleProblem[] = []
   const actions: RuleAction[] = []
@@ -583,7 +655,7 @@ export function readRuleActions(
     })
   }
   raw.forEach((item, index) => {
-    const result = readAction(item, declarations, `${field}[${index}]`)
+    const result = readAction(item, declarations, `${field}[${index}]`, emit)
     problems.push(...result.problems)
     if (result.action !== undefined) actions.push(result.action)
   })
@@ -600,6 +672,7 @@ export function readRuleDeclaration(
   ids: Set<string>,
   declarations: ReadonlyMap<string, StateDeclaration>,
   field: string,
+  emit?: RuleEmitContext,
 ): { rule?: RuleDeclaration; problems: RuleProblem[] } {
   const problems: RuleProblem[] = []
   if (!isRecord(raw)) {
@@ -640,7 +713,7 @@ export function readRuleDeclaration(
     }
   }
 
-  const actionResult = readRuleActions(raw['actions'], declarations, `${field}.actions`)
+  const actionResult = readRuleActions(raw['actions'], declarations, `${field}.actions`, RULE_MAX_ACTIONS, '一条规则', emit)
   problems.push(...actionResult.problems)
   const actions = actionResult.actions
 
@@ -700,6 +773,11 @@ export interface RuleEvaluationInput {
   readonly facts: ReadonlySet<string>
   readonly values: Readonly<Record<string, unknown>>
   readonly limits?: RuleLimits
+  /**
+   * 事件处理器执行时的事件负载（#57）：expression 里的 `{{event.<字段>}}` 用它替换。
+   * 普通规则不传；负载字段已在投递前按封闭 schema 与来源范围校验过。
+   */
+  readonly event?: Readonly<Record<string, unknown>>
 }
 
 /** 命中的一条规则。 */
@@ -727,6 +805,13 @@ export interface RuleExpression {
   readonly text: string
 }
 
+/** 一次待发出的模块事件（#57）：只是计划，信封与投递由壳负责。 */
+export interface RuleEmission {
+  readonly ruleId: string
+  readonly actionIndex: number
+  readonly action: RuleEmitAction
+}
+
 /** 解释器停下的原因与位置。 */
 export interface RuleStop {
   readonly reason: 'step_limit' | 'action_limit' | 'propagation_limit' | 'cycle' | 'invalid_action'
@@ -734,11 +819,12 @@ export interface RuleStop {
   readonly message: string
 }
 
-/** 一次求值的计划：命中、状态变化、表达与最终快照。 */
+/** 一次求值的计划：命中、状态变化、表达、待发事件与最终快照。 */
 export interface RuleEvaluation {
   readonly hits: readonly RuleHit[]
   readonly changes: readonly RuleChange[]
   readonly expressions: readonly RuleExpression[]
+  readonly emissions: readonly RuleEmission[]
   readonly values: Readonly<Record<string, unknown>>
   readonly stopped?: RuleStop
 }
@@ -760,6 +846,8 @@ export function applyRuleAction(
   switch (action.type) {
     case 'expression':
       return { ok: false, reason: 'expression 不写状态' }
+    case 'emit':
+      return { ok: false, reason: 'emit 不写状态' }
     case 'set':
       return coerceStateValue(declaration, action.value)
     case 'increase':
@@ -898,17 +986,25 @@ function canonical(value: unknown): string {
     .join(',')}}`
 }
 
-/** 模板里的 `{{state.<名字>}}` 换成当前值；未知名字原样保留（校验器已拒绝这种包）。 */
+/**
+ * 模板里的 `{{state.<名字>}}` 换成当前值；未知名字原样保留（校验器已拒绝这种包）。
+ * 给了 event 负载时，`{{event.<字段>}}` 也替换；没有负载就原样保留，不猜。
+ */
 export function renderRuleExpression(
   text: string,
   declarations: ReadonlyMap<string, StateDeclaration>,
   values: Readonly<Record<string, unknown>>,
+  event?: Readonly<Record<string, unknown>>,
 ): string {
-  return text.replace(EXPRESSION_STATE_REF, (whole, name: string) => {
+  const rendered = text.replace(EXPRESSION_STATE_REF, (whole, name: string) => {
     const declaration = declarations.get(name)
     if (declaration === undefined) return whole
     return String(resolveStateValue(declaration, values[name]).value)
   })
+  if (event === undefined) return rendered
+  return rendered.replace(EXPRESSION_EVENT_REF, (whole, name: string) =>
+    Object.hasOwn(event, name) ? String(event[name]) : whole,
+  )
 }
 
 /**
@@ -928,6 +1024,7 @@ export function manualRuleEvaluation(input: {
   const values: Record<string, unknown> = { ...input.values }
   const changes: RuleChange[] = []
   const expressions: RuleExpression[] = []
+  const emissions: RuleEmission[] = []
   let stopped: RuleStop | undefined
   input.rule.actions.forEach((action, actionIndex) => {
     if (stopped !== undefined) return
@@ -937,6 +1034,10 @@ export function manualRuleEvaluation(input: {
         actionIndex,
         text: renderRuleExpression(action.text, declarations, values),
       })
+      return
+    }
+    if (action.type === 'emit') {
+      emissions.push({ ruleId: input.rule.id, actionIndex, action })
       return
     }
     const declaration = declarations.get(action.state)
@@ -972,6 +1073,7 @@ export function manualRuleEvaluation(input: {
     hits: [{ ruleId: input.rule.id, round: 0, actions: input.rule.actions.length }],
     changes,
     expressions,
+    emissions,
     values,
     ...(stopped === undefined ? {} : { stopped }),
   }
@@ -990,6 +1092,7 @@ export function evaluateRules(input: RuleEvaluationInput): RuleEvaluation {
   const hits: RuleHit[] = []
   const changes: RuleChange[] = []
   const expressions: RuleExpression[] = []
+  const emissions: RuleEmission[] = []
   const seen = new Set<string>()
   let stopped: RuleStop | undefined
 
@@ -1018,7 +1121,7 @@ export function evaluateRules(input: RuleEvaluationInput): RuleEvaluation {
       seen.add(signature)
       hits.push({ ruleId: rule.id, round, actions: rule.actions.length })
       for (const [actionIndex, action] of rule.actions.entries()) {
-        if (changes.length + expressions.length >= limits.maxActions) {
+        if (changes.length + expressions.length + emissions.length >= limits.maxActions) {
           stopped = {
             reason: 'action_limit',
             ruleId: rule.id,
@@ -1030,8 +1133,12 @@ export function evaluateRules(input: RuleEvaluationInput): RuleEvaluation {
           expressions.push({
             ruleId: rule.id,
             actionIndex,
-            text: renderRuleExpression(action.text, declarations, values),
+            text: renderRuleExpression(action.text, declarations, values, input.event),
           })
+          continue
+        }
+        if (action.type === 'emit') {
+          emissions.push({ ruleId: rule.id, actionIndex, action })
           continue
         }
         const declaration = declarations.get(action.state)
@@ -1083,6 +1190,7 @@ export function evaluateRules(input: RuleEvaluationInput): RuleEvaluation {
     hits,
     changes,
     expressions,
+    emissions,
     values,
     ...(stopped === undefined ? {} : { stopped }),
   }

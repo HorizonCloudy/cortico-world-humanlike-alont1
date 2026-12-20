@@ -40,6 +40,8 @@ import {
 } from 'humanlike-playbook-schema';
 import type {
   DeclarativeTool,
+  EventFieldDeclaration,
+  EventLimits,
   InjectionChannel,
   InjectionDelivery,
   ModuleManifest,
@@ -183,6 +185,56 @@ export interface ToolPreview {
   };
 }
 
+/**
+ * 模块事件（#57）的预览：只列声明，不执行任何链。
+ * 事件名、字段类型/范围与处理器引用都来自共享校验器的归一化结果。
+ */
+export interface EventFieldPreview {
+  readonly name: string;
+  readonly type: string;
+  readonly required: boolean;
+  /** 范围/取值/长度的结构化说明。 */
+  readonly detail: string;
+}
+
+export interface EventEmitPreview {
+  readonly name: string;
+  readonly fields: readonly EventFieldPreview[];
+}
+
+export interface EventHandlerPreview {
+  readonly event: string;
+  readonly rules: readonly string[];
+  readonly actions: number;
+}
+
+export interface EventPreview {
+  readonly moduleId: string;
+  readonly emits: readonly EventEmitPreview[];
+  readonly handlers: readonly EventHandlerPreview[];
+  readonly limits?: EventLimits;
+}
+
+/** 一个字段的范围说明：类型 + 该类型自己的约束，不编造没有的约束。 */
+function eventFieldDetail(field: EventFieldDeclaration): string {
+  switch (field.type) {
+    case 'boolean':
+      return 'boolean';
+    case 'string':
+      return field.maxLength === undefined ? 'string' : `string≤${field.maxLength}`;
+    case 'number': {
+      if (field.min !== undefined && field.max !== undefined) return `number[${field.min},${field.max}]`;
+      if (field.min !== undefined) return `number≥${field.min}`;
+      if (field.max !== undefined) return `number≤${field.max}`;
+      return 'number';
+    }
+    case 'enum':
+      return `enum(${(field.values ?? []).join('、')})`;
+    case 'array':
+      return `array<${field.itemType ?? '?'}>≤${field.maxItems ?? 0}`;
+  }
+}
+
 export interface PreviewSuccess {
   readonly ok: true;
   readonly playbook: { readonly id: string; readonly version: string };
@@ -192,6 +244,8 @@ export interface PreviewSuccess {
   readonly tools: readonly ToolPreview[];
   /** 声明式界面（#55）：与壳共用同一份校验器与渲染模型。 */
   readonly ui: readonly UiPreview[];
+  /** 模块事件（#57）：每模块的 emit / on 声明与降低后的上限。 */
+  readonly events: readonly EventPreview[];
   /** 包级 always 文件：不属于任何模块，但进静态前缀。 */
   readonly alwaysPrompt?: InjectionEntry;
   /** 开包时的静态前缀规划（always + speaker_unknown + 停用/未授权）。 */
@@ -446,7 +500,11 @@ function toolPreviewOf(moduleId: string, tool: DeclarativeTool): ToolPreview {
   }));
   const actions = tool.actions.map((action) => ({
     type: action.type,
-    ...(action.type === 'expression' ? { text: action.text } : { state: action.state }),
+    ...(action.type === 'expression'
+      ? { text: action.text }
+      : action.type === 'emit'
+        ? { text: `emit ${action.event}` }
+        : { state: action.state }),
     permission: ruleActionPermission(action, moduleId),
   }));
   const refs = tool.result === undefined ? { states: [], inputs: [] } : toolResultRefs(tool.result);
@@ -552,6 +610,33 @@ export function previewPack(files: readonly PackFile[], facts: TurnFacts): Previ
         actions: uiViewActions(view),
         model: buildUiRenderModel(view, { panel, state: stateValues }),
         limits: view.limits,
+      },
+    ];
+  });
+
+  // 模块事件（#57）：只列归一化后的声明；链回放是单独的入口（simulateEventChain）。
+  const events: EventPreview[] = modules.flatMap((module) => {
+    const emits = module.events?.emit ?? [];
+    const handlers = module.events?.on ?? [];
+    if (emits.length === 0 && handlers.length === 0 && module.eventLimits === undefined) return [];
+    return [
+      {
+        moduleId: module.id,
+        emits: emits.map((item) => ({
+          name: item.name,
+          fields: item.fields.map((field) => ({
+            name: field.name,
+            type: field.type,
+            required: field.required,
+            detail: eventFieldDetail(field),
+          })),
+        })),
+        handlers: handlers.map((handler) => ({
+          event: handler.event,
+          rules: [...handler.rules],
+          actions: handler.actions.length,
+        })),
+        ...(module.eventLimits === undefined ? {} : { limits: module.eventLimits }),
       },
     ];
   });
@@ -673,6 +758,7 @@ export function previewPack(files: readonly PackFile[], facts: TurnFacts): Previ
     state,
     tools,
     ui,
+    events,
     ...(alwaysPrompt === undefined ? {} : { alwaysPrompt }),
     staticPrefix: staticPreview.section,
     turn: turnPreview.section,

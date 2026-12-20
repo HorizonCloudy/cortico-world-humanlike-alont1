@@ -21,7 +21,18 @@ import {
 } from './meta.ts'
 import { panelEntries } from './panel.ts'
 import { RULE_MAX_PER_MODULE, readRuleDeclaration, readRuleLimits } from './rules.ts'
-import type { RuleDeclaration, RuleLimits } from './rules.ts'
+import type { RuleDeclaration, RuleEmitContext, RuleLimits } from './rules.ts'
+import {
+  EVENT_MAX_HANDLERS_PER_MODULE,
+  EVENT_MAX_PER_MODULE,
+  emitContextOf,
+  readEventEmit,
+  readEventHandler,
+  readEventLimits,
+  type EventEmitDeclaration,
+  type EventHandlerDeclaration,
+  type EventLimits,
+} from './events.ts'
 import { STATE_MAX_PER_MODULE, readStateDeclaration } from './state.ts'
 import type { StateDeclaration } from './state.ts'
 import { UI_HARD_LIMITS, readUiLimits, readUiView } from './ui.ts'
@@ -499,6 +510,7 @@ function validateTools(
   declarations: ReadonlyMap<string, StateDeclaration>,
   moduleId: string,
   limits: ToolLimits,
+  emit: RuleEmitContext,
   ctx: Ctx,
 ): ModuleTool[] {
   const tools: ModuleTool[] = []
@@ -584,7 +596,7 @@ function validateTools(
       continue
     }
 
-    const result = readDeclarativeTool(raw, toolIds, declarations, moduleId, limits, 'tools')
+    const result = readDeclarativeTool(raw, toolIds, declarations, moduleId, limits, 'tools', emit)
     for (const problem of result.problems) {
       ctx.add(problem.code, problem.message, file, problem.field ?? 'tools')
     }
@@ -605,6 +617,8 @@ function validateModules(
   const modules: ModuleManifest[] = []
   const moduleIds = new Set<string>()
   const toolIds = new Set<string>()
+  // 事件名跨模块唯一：同一包里任何一个模块声明过就不再允许重复。
+  const eventNames = new Set<string>()
   // uiView 在全部模块读完后统一校验：跨模块 / 歧义名需要全包的命名空间。
   const pendingUi: Array<{
     index: number
@@ -656,6 +670,12 @@ function validateModules(
 
     const state = validateState(doc.state, path, ctx)
     const declarations = new Map(state.map((item) => [item.name, item] as const))
+
+    // 模块事件（#57）：emit 先读（事件名跨模块唯一），规则与工具的动作才能引用它；
+    // on 要等规则读完（它引用规则 id），未知事件名在全部模块读完后统一核对。
+    const eventLimits = validateEventLimits(doc.eventLimits, path, ctx)
+    const emits = validateEventEmits(doc.events, moduleId, eventNames, path, ctx)
+    const eventContext = emitContextOf(emits, declarations, eventLimits)
 
     const requires = validateIdList(doc.requires, 'requires', path, ERROR_CODES.REQUIRES_SHAPE, ctx)
 
@@ -741,6 +761,7 @@ function validateModules(
       declarations,
       moduleId,
       limits,
+      eventContext,
       ctx,
     )
     // 声明式工具也是工具：只靠工具回执注入的判据与规则载体判据都认它。
@@ -748,8 +769,16 @@ function validateModules(
       ctx.add(ERROR_CODES.INJECT_SHAPE, '没有绑定工具，不能只靠工具回执注入', path, 'inject')
     }
     // 规则在模块的工具被调用时由壳解释执行：没有工具就没有授权载体，规则永远跑不到。
-    const rules = validateRules(doc.rules, path, declarations, tools.length > 0, ctx)
+    const rules = validateRules(doc.rules, path, declarations, tools.length > 0, eventContext, ctx)
     const ruleLimits = validateRuleLimits(doc.ruleLimits, path, ctx)
+    const handlers = validateEventHandlers(
+      doc.events,
+      new Set(rules.map((rule) => rule.id)),
+      declarations,
+      eventContext,
+      path,
+      ctx,
+    )
     const uiLimits = validateUiLimits(doc.uiLimits, path, ctx)
     if (doc.uiView !== undefined) {
       pendingUi.push({ index: modules.length, rawView: doc.uiView, limits: uiLimits, path })
@@ -772,10 +801,28 @@ function validateModules(
       ...(state.length === 0 ? {} : { state }),
       ...(rules.length === 0 ? {} : { rules }),
       ...(ruleLimits === undefined ? {} : { ruleLimits }),
+      ...(emits.length === 0 && handlers.length === 0
+        ? {}
+        : { events: { emit: emits, on: handlers } }),
+      ...(eventLimits === undefined ? {} : { eventLimits }),
       ...(toolLimits === undefined ? {} : { toolLimits }),
       ...(uiLimits === undefined ? {} : { uiLimits }),
       tools,
     })
+  }
+
+  // 事件处理器引用的事件必须由本包某个模块声明过：来源可核，不静默接一个永远不来的事件。
+  for (const module of modules) {
+    for (const handler of module.events?.on ?? []) {
+      if (!eventNames.has(handler.event)) {
+        ctx.add(
+          ERROR_CODES.EVENT_HANDLER,
+          `模块 ${module.id} 的处理器引用了本包没有声明的事件：${handler.event}`,
+          paths[0],
+          'events.on',
+        )
+      }
+    }
   }
 
   // 依赖图在所有模块读完后统一判定：缺失与成环都是包级错误，不留给运行期。
@@ -916,6 +963,7 @@ function validateRules(
   file: string,
   declarations: ReadonlyMap<string, StateDeclaration>,
   hasTools: boolean,
+  emit: RuleEmitContext,
   ctx: Ctx,
 ): RuleDeclaration[] {
   if (value === undefined) return []
@@ -943,7 +991,7 @@ function validateRules(
   const rules: RuleDeclaration[] = []
   value.forEach((raw, index) => {
     const field = `rules[${index}]`
-    const result = readRuleDeclaration(raw, ids, declarations, field)
+    const result = readRuleDeclaration(raw, ids, declarations, field, emit)
     for (const problem of result.problems) {
       ctx.add(problem.code, problem.message, file, problem.field ?? field)
     }
@@ -968,6 +1016,112 @@ function validateRuleLimits(value: unknown, file: string, ctx: Ctx): RuleLimits 
     ctx.add(problem.code, problem.message, file, problem.field ?? 'ruleLimits')
   }
   return result.limits
+}
+
+/** 事件上限（#57）：包只能降低硬上限；非法值报错并保留硬上限（fail-closed）。 */
+function validateEventLimits(value: unknown, file: string, ctx: Ctx): EventLimits | undefined {
+  const result = readEventLimits(value, 'eventLimits')
+  for (const problem of result.problems) {
+    ctx.add(problem.code, problem.message, file, problem.field ?? 'eventLimits')
+  }
+  return result.limits
+}
+
+/**
+ * events.emit（#57）：模块可以发出的事件与封闭字段集。
+ * 事件名以本模块 id 开头、跨模块唯一、禁用宿主保留名；非法声明整条丢弃并逐个报错。
+ */
+function validateEventEmits(
+  value: unknown,
+  moduleId: string,
+  names: Set<string>,
+  file: string,
+  ctx: Ctx,
+): EventEmitDeclaration[] {
+  if (value === undefined) return []
+  if (!isRecord(value)) {
+    ctx.add(ERROR_CODES.EVENT_SHAPE, 'events 必须是对象（没有事件就省略）', file, 'events')
+    return []
+  }
+  for (const key of Object.keys(value).sort()) {
+    if (key !== 'emit' && key !== 'on') {
+      ctx.add(ERROR_CODES.EVENT_SHAPE, `events 不支持字段 ${key}`, file, 'events')
+    }
+  }
+  const raw = value['emit']
+  if (raw === undefined) return []
+  if (!Array.isArray(raw)) {
+    ctx.add(ERROR_CODES.EVENT_SHAPE, 'events.emit 必须是数组', file, 'events.emit')
+    return []
+  }
+  if (raw.length > EVENT_MAX_PER_MODULE) {
+    ctx.add(
+      ERROR_CODES.EVENT_SHAPE,
+      `一个模块最多声明 ${EVENT_MAX_PER_MODULE} 个可发事件，现在有 ${raw.length} 个`,
+      file,
+      'events.emit',
+    )
+  }
+  const emits: EventEmitDeclaration[] = []
+  raw.forEach((item, index) => {
+    const field = `events.emit[${index}]`
+    const result = readEventEmit(item, moduleId, names, field)
+    for (const problem of result.problems) {
+      ctx.add(problem.code, problem.message, file, problem.field ?? field)
+    }
+    if (result.declaration !== undefined) emits.push(result.declaration)
+  })
+  return emits
+}
+
+/**
+ * events.on（#57）：事件处理器。必须在规则读完以后调用（它引用规则 id）；
+ * 事件名是否由本包声明由调用方在全部模块读完后统一核对。
+ */
+function validateEventHandlers(
+  value: unknown,
+  ruleIds: ReadonlySet<string>,
+  declarations: ReadonlyMap<string, StateDeclaration>,
+  emit: RuleEmitContext,
+  file: string,
+  ctx: Ctx,
+): EventHandlerDeclaration[] {
+  if (!isRecord(value) || value['on'] === undefined) return []
+  const raw = value['on']
+  if (!Array.isArray(raw)) {
+    ctx.add(ERROR_CODES.EVENT_HANDLER, 'events.on 必须是数组', file, 'events.on')
+    return []
+  }
+  if (raw.length > EVENT_MAX_HANDLERS_PER_MODULE) {
+    ctx.add(
+      ERROR_CODES.EVENT_HANDLER,
+      `一个模块最多声明 ${EVENT_MAX_HANDLERS_PER_MODULE} 个事件处理器，现在有 ${raw.length} 个`,
+      file,
+      'events.on',
+    )
+  }
+  const handlers: EventHandlerDeclaration[] = []
+  const seen = new Set<string>()
+  raw.forEach((item, index) => {
+    const field = `events.on[${index}]`
+    const result = readEventHandler(item, ruleIds, declarations, emit, field)
+    for (const problem of result.problems) {
+      ctx.add(problem.code, problem.message, file, problem.field ?? field)
+    }
+    if (result.handler === undefined) return
+    if (seen.has(result.handler.event)) {
+      ctx.add(
+        ERROR_CODES.EVENT_HANDLER,
+        `同一模块对同一事件只能有一个处理器：${result.handler.event}`,
+        file,
+        field,
+      )
+      return
+    }
+    seen.add(result.handler.event)
+    handlers.push(result.handler)
+  })
+  return handlers
 }
 
 /** uiLimits（#55）：包只能降低硬上限；非法值报错并保留硬上限（fail-closed）。 */

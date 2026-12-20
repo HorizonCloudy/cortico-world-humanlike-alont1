@@ -91,6 +91,14 @@ const ERROR_CODE_NOTES: Record<keyof typeof ERROR_CODES, string> = {
   UI_PROP: '组件属性不合法（未知属性、类型/长度/数量不对）',
   UI_BINDING: '绑定无法解析（面板键不存在或未在 reads 声明、跨模块/歧义名、跨包引用、动作未声明、target 不存在）',
   UI_LIMIT: '组件数/深度超限，或 uiLimits 不是正整数、高于壳的硬上限',
+  EVENT_SHAPE: 'events 不是对象、含未知字段，或 emit 条目数超限',
+  EVENT_NAME: '事件名不合命名规则、没有带模块命名空间，或占用宿主保留名',
+  DUP_EVENT_NAME: '同一包里的事件名重复',
+  EVENT_FIELD: '事件负载字段声明不合法（未知属性、类型/范围/长度/有界数组不对）',
+  EVENT_PAYLOAD: 'emit 的负载规格不合法（未知字段、缺必填、值越界，或不是字面量/state/template）',
+  EVENT_HANDLER: '事件处理器不合法（rules/actions 二选一、引用未声明规则、重复或超过上限）',
+  EVENT_LIMIT: 'eventLimits 不是正整数，或高于壳的硬上限',
+  EVENT_SCOPE: '事件作用域判定拒绝（跨包/跨会话/跨人，或负载来源范围不可见）',
 };
 
 export function schemaText(): string {

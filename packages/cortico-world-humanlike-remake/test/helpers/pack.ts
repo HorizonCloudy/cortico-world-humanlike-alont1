@@ -36,6 +36,9 @@ export interface ModuleFixture {
   readonly state?: readonly Record<string, unknown>[];
   readonly toolLimits?: Readonly<Record<string, number>>;
   readonly rules?: readonly Record<string, unknown>[];
+  /** 模块事件（#57）与事件上限：原样写进模块清单。 */
+  readonly events?: Readonly<Record<string, unknown>>;
+  readonly eventLimits?: Readonly<Record<string, number>>;
   /** 声明式界面（#55）与它的资源上限：原样写进模块清单。 */
   readonly uiView?: Readonly<Record<string, unknown>>;
   readonly uiLimits?: Readonly<Record<string, number>>;
@@ -116,6 +119,8 @@ function moduleYaml(module: ModuleFixture): string {
     ...(module.uiScript === undefined ? [] : [`uiScript: ${module.uiScript}`]),
     ...(module.state === undefined ? [] : [`state: ${JSON.stringify(module.state)}`]),
     ...(module.rules === undefined ? [] : [`rules: ${JSON.stringify(module.rules)}`]),
+    ...(module.events === undefined ? [] : [`events: ${JSON.stringify(module.events)}`]),
+    ...(module.eventLimits === undefined ? [] : [`eventLimits: ${JSON.stringify(module.eventLimits)}`]),
     ...(module.toolLimits === undefined ? [] : [`toolLimits: ${JSON.stringify(module.toolLimits)}`]),
     ...(module.uiView === undefined ? [] : [`uiView: ${JSON.stringify(module.uiView)}`]),
     ...(module.uiLimits === undefined ? [] : [`uiLimits: ${JSON.stringify(module.uiLimits)}`]),
