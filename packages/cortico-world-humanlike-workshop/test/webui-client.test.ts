@@ -10,12 +10,16 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { JSDOM } from 'jsdom';
 import {
+  SANDBOX_FORBIDDEN_ACTIONS,
   SANDBOX_FORBIDDEN_TOKENS,
   SANDBOX_IFRAME_SANDBOX,
+  checkSandboxAction,
   checkSandboxMessage,
   isSandboxMessage,
+  sandboxBridgeScript,
   sandboxCsp,
   sandboxDocument,
+  sandboxNonce,
 } from '../../humanlike-playbook-schema/src/sandbox.ts';
 import bundle from '../webui/client.js';
 import { HUMANLIKE_WORKSHOP_DEFAULTS } from '../src/config.ts';
@@ -199,6 +203,35 @@ test('UI 沙箱与共享 sandbox.ts 逐项一致（防两份实现漂移）', ()
       JSON.stringify(check),
     );
   }
+  // 动作桥：同一批样本，两端判定一致。
+  assert.deepEqual([...sandbox.forbiddenActions], [...SANDBOX_FORBIDDEN_ACTIONS]);
+  const actionSamples = [
+    { type: 'humanlike-sandbox', id: 'a', payload: { kind: 'action', action: 'panel.read', args: [] } },
+    { type: 'humanlike-sandbox', id: 'a', payload: { kind: 'action', action: 'confirm' } },
+    { type: 'humanlike-sandbox', id: 'a', payload: { kind: 'action', action: 'other' } },
+    { type: 'humanlike-sandbox', id: 'a', payload: { kind: 'action', action: 'panel.read', extra: 1 } },
+    { type: 'humanlike-sandbox', id: 'a', payload: { kind: 'ready' } },
+  ];
+  for (const sample of actionSamples) {
+    for (const check of [
+      { sourceMatches: true, allowedActions: ['panel.read'] },
+      { sourceMatches: false, allowedActions: ['panel.read'] },
+      { sourceMatches: true, allowedActions: ['confirm'] },
+    ]) {
+      assert.equal(
+        sandbox.acceptAction(sample, check).ok,
+        checkSandboxAction(sample, check).ok,
+        `${JSON.stringify(sample)} ${JSON.stringify(check)}`,
+      );
+    }
+  }
+  const bytes = Uint8Array.from({ length: 16 }, (_, index) => index);
+  assert.equal(sandbox.nonce(() => bytes), sandboxNonce(() => bytes));
+  assert.equal(sandbox.bridgeScript(), sandboxBridgeScript());
+  assert.equal(
+    sandbox.document({ html: '<p>x</p>', scripts: ['a()', 'b()'], nonce: 'n1' }),
+    sandboxDocument({ html: '<p>x</p>', scripts: ['a()', 'b()'], nonce: 'n1' }),
+  );
 });
 
 test('UI 沙箱：真 iframe 只用 allow-scripts + srcdoc，消息按 event.source 与 schema 过滤', (t) => {

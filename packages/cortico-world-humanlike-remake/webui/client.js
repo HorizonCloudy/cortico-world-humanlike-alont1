@@ -23,6 +23,7 @@
 const PANEL = 'authorization';
 const RECEIPTS = 'receipts';
 const PROACTIVE = 'proactive';
+const PACK_UI = 'pack-ui';
 
 function scopeText(scope) {
   if (!scope || typeof scope !== 'object') return '未知范围';
@@ -2464,6 +2465,146 @@ function mountFfaPairing(ctx) {
 
 
 /**
+ * 包界面面板：每个带 UI 的模块一个沙箱帧。
+ * 包文件正文只经 invoke 回传（不读文件、不拼进父页面板 DOM）；帧内动作由这里
+ * 补齐 pack id / 版本 / module id 再转发，壳在服务端用停用判据复核。
+ * 授权确认永远不经过这条桥：桥只暴露 action，帧拿不到 ctx.invoke 或 ui。
+ */
+function mountPackUi(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '包界面',
+    desc: '包提供的 HTML/SVG/JS 只在 sandbox="allow-scripts" 的 iframe 里运行；动作按白名单转发，停用或换包后旧按钮会被服务端拒绝。',
+  });
+  root.append(sheet.el);
+
+  const status = ui.msgline();
+  const actions = ui.rowbar();
+  const refresh = ui.button('刷新', { size: 'sm', onClick: () => void load() });
+  actions.append(refresh, status);
+  const list = ui.h('div');
+  sheet.body.append(actions, list);
+
+  const { showError, showOk, call } = panelKit(ctx, status);
+  /** key → { box, header, notice, frameBox, entry, handle, mounting } */
+  const items = new Map();
+
+  const frameKey = (entry) => `${entry.packId}@${entry.version}/${entry.moduleId}`;
+
+  function addItem(entry) {
+    const box = ui.h('div');
+    const header = ui.h('div');
+    const notice = ui.h('div');
+    const frameBox = ui.h('div');
+    box.append(header, notice, frameBox);
+    list.append(box);
+    const item = { box, header, notice, frameBox, entry, handle: null, mounting: false };
+    items.set(frameKey(entry), item);
+    return item;
+  }
+
+  function renderEntry(entry, item) {
+    item.entry = entry;
+    item.header.replaceChildren(
+      ui.h('strong', null, entry.title),
+      ui.pill(entry.enabled ? '启用' : '停用', entry.enabled ? 'on' : 'off'),
+    );
+    item.notice.replaceChildren();
+    if (!entry.enabled) {
+      // 帧故意保留：旧按钮还在页面上，正好验证服务端会拒绝它。
+      item.notice.append(ui.placeholder(entry.disabledReason ?? '模块已停用'));
+      return;
+    }
+    void mountEntry(item);
+  }
+
+  async function mountEntry(item) {
+    if (item.handle !== null || item.mounting) return;
+    const entry = item.entry;
+    item.mounting = true;
+    try {
+      const loaded = await call('load', [
+        { packId: entry.packId, version: entry.version, moduleId: entry.moduleId },
+      ]);
+      if (
+        loaded.packId !== entry.packId ||
+        loaded.version !== entry.version ||
+        loaded.moduleId !== entry.moduleId
+      ) {
+        throw new Error('包界面身份不匹配：拒绝挂载');
+      }
+      const allowedActions = (Array.isArray(loaded.actions) ? loaded.actions : []).map(
+        (action) => action.name,
+      );
+      const handle = sandbox.createActionFrame(ui, {
+        title: entry.title,
+        html: loaded.html,
+        svg: loaded.svg,
+        scripts: loaded.script === undefined || loaded.script === null ? [] : [loaded.script],
+        allowedActions,
+        onAction: async (request) => {
+          // 身份字段由父页补齐：帧自己不知道 pack/module，也不能伪造。
+          try {
+            return await call('action', [
+              {
+                packId: entry.packId,
+                version: entry.version,
+                moduleId: entry.moduleId,
+                action: request.action,
+                args: request.args,
+              },
+            ]);
+          } catch (error) {
+            item.notice.replaceChildren(ui.placeholder(String(error)));
+            throw error;
+          }
+        },
+      });
+      item.handle = handle;
+      item.frameBox.append(handle.frame);
+    } catch (error) {
+      item.notice.append(ui.placeholder(String(error)));
+    } finally {
+      item.mounting = false;
+    }
+  }
+
+  function render(state) {
+    const entries = Array.isArray(state?.entries) ? state.entries : [];
+    const seen = new Set();
+    for (const entry of entries) {
+      const key = frameKey(entry);
+      seen.add(key);
+      renderEntry(entry, items.get(key) ?? addItem(entry));
+    }
+    for (const [key, item] of [...items]) {
+      if (seen.has(key)) continue;
+      item.handle?.dispose();
+      items.delete(key);
+    }
+  }
+
+  async function load() {
+    try {
+      const state = await call('list');
+      render(state);
+      const entries = Array.isArray(state?.entries) ? state.entries : [];
+      const enabled = entries.filter((entry) => entry.enabled).length;
+      const pack =
+        state?.pack === null || state?.pack === undefined
+          ? '没有挂载包'
+          : `包 ${state.pack.id}@${state.pack.version}`;
+      showOk(`${pack} · 可挂载界面 ${enabled} 个`);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  void load();
+}
+
+
+/**
  * UI 沙箱规则（与共享 schema 的 sandbox.ts 同一语义，测试逐项对照，防漂移）：
  * 包提供的 HTML/SVG/JS 只进 sandbox="allow-scripts" + srcdoc 的 iframe，
  * 不加 allow-same-origin / allow-top-navigation / allow-popups 等任何放宽令牌；
@@ -2501,6 +2642,13 @@ export const sandbox = {
   ],
   messageType: 'humanlike-sandbox',
   messageIdPattern: /^[A-Za-z0-9._-]{1,64}$/,
+  /** 动作名：小写字母开头，只含小写字母、数字、点、下划线、连字符。 */
+  actionPattern: /^[a-z][a-z0-9._-]{0,63}$/,
+  /**
+   * 桥永不转发的动作：授权确认/拒绝/授予/撤销只能由壳绘制。
+   * 与共享 sandbox.ts 的 SANDBOX_FORBIDDEN_ACTIONS 同一份，测试逐项对照。
+   */
+  forbiddenActions: ['confirm', 'deny', 'grant', 'revoke', 'authorize', 'approve', 'reject'],
   /** 父页发往帧的单条消息上限：只发展示所需的最小数据。 */
   maxMessageBytes: 64 * 1024,
   csp(nonce) {
@@ -2527,8 +2675,10 @@ export const sandbox = {
     ].join('; ');
   },
   document(options = {}) {
-    const { html = '', svg = '', script = '', style = '', nonce, title = '沙箱内容' } = options;
+    const { html, svg, script, scripts = [], style, nonce, title = '沙箱内容' } = options;
     const nonceAttribute = nonce === undefined ? '' : ` nonce="${escapeSandboxHtml(nonce)}"`;
+    // 单段 script 与多段 scripts 共用同一条出口：每段都带同一个 nonce。
+    const allScripts = [...(script === undefined ? [] : [script]), ...scripts];
     return [
       '<!doctype html>',
       '<html>',
@@ -2536,12 +2686,12 @@ export const sandbox = {
       '<meta charset="utf-8">',
       `<meta http-equiv="Content-Security-Policy" content="${escapeSandboxAttribute(this.csp(nonce))}">`,
       `<title>${escapeSandboxHtml(title)}</title>`,
-      ...(style === '' ? [] : [`<style>${style}</style>`]),
+      ...(style === undefined ? [] : [`<style>${style}</style>`]),
       '</head>',
       '<body>',
-      html,
-      svg,
-      ...(script === '' ? [] : [`<script${nonceAttribute}>${script}</script>`]),
+      ...(html === undefined ? [] : [html]),
+      ...(svg === undefined ? [] : [svg]),
+      ...allScripts.map((text) => `<script${nonceAttribute}>${text}</script>`),
       '</body>',
       '</html>',
     ].join('\n');
@@ -2563,6 +2713,132 @@ export const sandbox = {
       return { ok: false, reason: '消息 id 不匹配，丢弃' };
     }
     return { ok: true, message: data };
+  },
+  /* ── 动作桥的负载协议：ready / action / reply ─────────────────── */
+  isReadyPayload(payload) {
+    return (
+      typeof payload === 'object' &&
+      payload !== null &&
+      !Array.isArray(payload) &&
+      Object.keys(payload).length === 1 &&
+      payload.kind === 'ready'
+    );
+  },
+  isActionPayload(payload) {
+    if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return false;
+    const extra = Object.keys(payload).filter((key) => !['kind', 'action', 'args'].includes(key));
+    if (extra.length > 0) return false;
+    if (payload.kind !== 'action' || typeof payload.action !== 'string') return false;
+    if (!this.actionPattern.test(payload.action)) return false;
+    return payload.args === undefined || Array.isArray(payload.args);
+  },
+  isReplyPayload(payload) {
+    if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return false;
+    const extra = Object.keys(payload).filter((key) => !['kind', 'ok', 'result', 'error'].includes(key));
+    if (extra.length > 0) return false;
+    if (payload.kind !== 'reply' || typeof payload.ok !== 'boolean') return false;
+    return payload.error === undefined || typeof payload.error === 'string';
+  },
+  /** 授权类动作硬拒：不依赖白名单是否写错。 */
+  isForbiddenAction(action) {
+    return this.forbiddenActions.includes(action);
+  },
+  /**
+   * 父页收帧内请求的唯一判据：来源窗口、信封 schema、负载 schema、动作白名单、
+   * 授权类动作硬拒。不看 origin。
+   */
+  acceptAction(data, check = {}) {
+    if (!check.sourceMatches) return { ok: false, reason: '消息不是来自本沙箱帧，丢弃' };
+    if (!this.isMessage(data)) return { ok: false, reason: '消息不符合沙箱协议，丢弃' };
+    if (!this.isActionPayload(data.payload)) {
+      return { ok: false, reason: '负载不是合法的动作请求，丢弃' };
+    }
+    if (this.isForbiddenAction(data.payload.action)) {
+      return { ok: false, reason: `动作 ${data.payload.action} 属于授权入口，桥不转发` };
+    }
+    if (!(check.allowedActions ?? []).includes(data.payload.action)) {
+      return { ok: false, reason: `动作 ${data.payload.action} 不在白名单，丢弃` };
+    }
+    return { ok: true, message: data };
+  },
+  /**
+   * 每次挂载一个帧用的 CSP nonce：16 字节安全随机数的十六进制。
+   * 没有安全随机源时抛错，不退回 Math.random。
+   */
+  nonce(randomBytes) {
+    const draw =
+      randomBytes ??
+      ((length) => {
+        const bytes = new Uint8Array(length);
+        globalThis.crypto.getRandomValues(bytes);
+        return bytes;
+      });
+    const bytes = draw(16);
+    if (bytes.length !== 16) throw new Error('nonce 需要 16 字节随机数');
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  },
+  /**
+   * 帧内桥引导脚本：只做 postMessage 收发，不暴露 ctx、invoke 或 ui。
+   * 与共享 sandbox.ts 的 sandboxBridgeScript 同一语义。
+   */
+  bridgeScript() {
+    return [
+      '(function () {',
+      "  'use strict';",
+      '  var parentWindow = window.parent;',
+      '  var pending = new Map();',
+      '  var seq = 0;',
+      '  function randomPart() {',
+      '    var bytes = new Uint8Array(8);',
+      "    if (window.crypto && typeof window.crypto.getRandomValues === 'function') {",
+      '      window.crypto.getRandomValues(bytes);',
+      '    } else {',
+      '      for (var i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);',
+      '    }',
+      "    var text = '';",
+      '    for (var j = 0; j < bytes.length; j += 1) text += bytes[j].toString(16).padStart(2, "0");',
+      '    return text;',
+      '  }',
+      '  function nextId() {',
+      '    seq += 1;',
+      "    return 'f' + seq.toString(36) + '-' + randomPart();",
+      '  }',
+      '  function send(payload) {',
+      "    parentWindow.postMessage({ type: 'humanlike-sandbox', id: nextId(), payload: payload }, '*');",
+      '  }',
+      '  function action(name, args) {',
+      '    return new Promise(function (resolve, reject) {',
+      "      if (typeof name !== 'string' || !/^[a-z][a-z0-9._-]{0,63}$/.test(name)) {",
+      "        reject(new Error('动作名不合法'));",
+      '        return;',
+      '      }',
+      '      var id = nextId();',
+      '      pending.set(id, { resolve: resolve, reject: reject });',
+      "      parentWindow.postMessage({ type: 'humanlike-sandbox', id: id, payload: { kind: 'action', action: name, args: Array.isArray(args) ? args : [] } }, '*');",
+      '    });',
+      '  }',
+      "  window.addEventListener('message', function (event) {",
+      '    if (event.source !== parentWindow) return;',
+      '    var data = event.data;',
+      '    if (!data || typeof data !== "object" || Array.isArray(data)) return;',
+      '    if (data.type !== "humanlike-sandbox" || typeof data.id !== "string") return;',
+      '    if (!/^[A-Za-z0-9._-]{1,64}$/.test(data.id)) return;',
+      '    var payload = data.payload;',
+      '    if (!payload || typeof payload !== "object" || payload.kind !== "reply") return;',
+      '    var entry = pending.get(data.id);',
+      '    if (!entry) return;',
+      '    pending.delete(data.id);',
+      '    if (payload.ok === true) entry.resolve(payload.result);',
+      '    else entry.reject(new Error(typeof payload.error === "string" ? payload.error : "请求失败"));',
+      '  });',
+      '  Object.defineProperty(window, "humanlike", {',
+      '    value: Object.freeze({ action: action }),',
+      '    writable: false,',
+      '    configurable: false,',
+      '  });',
+      "  send({ kind: 'ready' });",
+      '})();',
+    ].join('\n');
   },
   /**
    * 真 iframe 挂载：sandbox="allow-scripts"、srcdoc、消息监听。
@@ -2613,6 +2889,58 @@ export const sandbox = {
       },
     };
   },
+  /**
+   * 带动作桥的真 iframe：包 UI 文档 + 桥引导脚本 + 包声明的 .js UI 脚本，
+   * 全部内联进 srcdoc（每段都带 nonce），绝不 import 进世界进程。
+   * 帧只能发 ready / action；父页按白名单转发，并把回应按 id 回给帧。
+   * options: { title, html, svg, scripts, nonce, allowedActions, onAction, onReady }
+   */
+  createActionFrame(ui, options = {}) {
+    const rules = this;
+    const allowedActions = Array.isArray(options.allowedActions) ? [...options.allowedActions] : [];
+    const handle = rules.createFrame(ui, {
+      title: options.title,
+      html: options.html,
+      svg: options.svg,
+      nonce: options.nonce ?? rules.nonce(),
+      scripts: [rules.bridgeScript(), ...(options.scripts ?? [])],
+    });
+    const reply = (message, payload) => {
+      try {
+        handle.post({ id: message.id, payload });
+      } catch {
+        // 结果过大或不可序列化：只回一句错误，不把原始结果塞回去。
+        try {
+          handle.post({ id: message.id, payload: { kind: 'reply', ok: false, error: '回应超过上限或不可序列化' } });
+        } catch {
+          // 帧已经不在：没有可回的对象。
+        }
+      }
+    };
+    handle.onMessage((message) => {
+      if (rules.isReadyPayload(message.payload)) {
+        options.onReady?.();
+        return;
+      }
+      const check = rules.acceptAction(message, { sourceMatches: true, allowedActions });
+      if (!check.ok) {
+        reply(message, { kind: 'reply', ok: false, error: check.reason });
+        return;
+      }
+      const request = check.message.payload;
+      Promise.resolve()
+        .then(() =>
+          options.onAction === undefined
+            ? Promise.reject(new Error('这个界面没有可执行的动作'))
+            : options.onAction({ action: request.action, args: request.args ?? [] }),
+        )
+        .then(
+          (result) => reply(message, { kind: 'reply', ok: true, result: result === undefined ? null : result }),
+          (error) => reply(message, { kind: 'reply', ok: false, error: String(error?.message ?? error) }),
+        );
+    });
+    return handle;
+  },
 };
 
 export default {
@@ -2626,6 +2954,7 @@ export default {
     [CORPUS]: { mount: mountCorpus },
     [HUMANIZER]: { mount: mountHumanizer },
     [FFA_PAIRING]: { mount: mountFfaPairing },
+    [PACK_UI]: { mount: mountPackUi },
   },
   sandbox,
 };

@@ -11,6 +11,8 @@
  * 本文件只生成字符串与做纯校验，不碰 DOM：浏览器端与测试共用同一份规则。
  */
 
+import { utf8Length } from './measure.ts'
+
 /** iframe 的 sandbox 属性：只有 allow-scripts。 */
 export const SANDBOX_IFRAME_SANDBOX = 'allow-scripts'
 
@@ -88,6 +90,8 @@ export interface SandboxDocumentOptions {
   readonly svg?: string
   /** 包提供的脚本正文；只有给了 nonce 才会被 CSP 放行。 */
   readonly script?: string
+  /** 多段脚本（桥引导 + 包声明的 .js UI）；每段各一个带 nonce 的 script 标签。 */
+  readonly scripts?: readonly string[]
   readonly style?: string
   /** 脚本 nonce；与 sandboxCsp 的 nonce 是同一个值。 */
   readonly nonce?: string
@@ -103,6 +107,11 @@ export function sandboxDocument(options: SandboxDocumentOptions): string {
   const csp = sandboxCsp(options.nonce === undefined ? {} : { nonce: options.nonce })
   const nonceAttribute =
     options.nonce === undefined ? '' : ` nonce="${escapeHtml(options.nonce)}"`
+  // 单段 script 与多段 scripts 共用同一条出口：每段都带同一个 nonce。
+  const scripts = [
+    ...(options.script === undefined ? [] : [options.script]),
+    ...(options.scripts ?? []),
+  ]
   return [
     '<!doctype html>',
     '<html>',
@@ -115,7 +124,7 @@ export function sandboxDocument(options: SandboxDocumentOptions): string {
     '<body>',
     ...(options.html === undefined ? [] : [options.html]),
     ...(options.svg === undefined ? [] : [options.svg]),
-    ...(options.script === undefined ? [] : [`<script${nonceAttribute}>${options.script}</script>`]),
+    ...scripts.map((text) => `<script${nonceAttribute}>${text}</script>`),
     '</body>',
     '</html>',
   ].join('\n')
@@ -157,3 +166,234 @@ export function checkSandboxMessage(data: unknown, check: SandboxMessageCheck): 
   }
   return { ok: true, message: data }
 }
+
+/* ── 动作桥：帧只发请求，父页按白名单转发，壳在服务端复核 ───────────── */
+
+/**
+ * 负载协议（信封仍是 {type, id, payload}）：
+ * - ready：帧加载完成；
+ * - action：帧内按钮请求一个动作，args 只放显示/查询所需的最小参数；
+ * - reply：父页对某条 action 的回应（同 id），成功带 result，失败带 error。
+ */
+export const SANDBOX_PAYLOAD_KINDS = ['ready', 'action', 'reply'] as const
+
+/** 动作名：小写字母开头，只含小写字母、数字、点、下划线、连字符。 */
+export const SANDBOX_ACTION_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/
+
+/**
+ * 桥永远不转发的动作：授权确认、拒绝、授予、撤销只能由壳自己绘制并处理。
+ * 父页白名单与壳服务端各自硬拒一次，不依赖对方。
+ */
+export const SANDBOX_FORBIDDEN_ACTIONS = [
+  'confirm',
+  'deny',
+  'grant',
+  'revoke',
+  'authorize',
+  'approve',
+  'reject',
+] as const
+
+/** 单向消息上限：帧与父页两侧同一条口径。 */
+export const SANDBOX_MAX_MESSAGE_BYTES = 64 * 1024
+
+export interface SandboxReadyPayload {
+  readonly kind: 'ready'
+}
+
+export interface SandboxActionPayload {
+  readonly kind: 'action'
+  readonly action: string
+  readonly args: readonly unknown[]
+}
+
+export interface SandboxReplyPayload {
+  readonly kind: 'reply'
+  readonly ok: boolean
+  readonly result?: unknown
+  readonly error?: string
+}
+
+export type SandboxPayload = SandboxReadyPayload | SandboxActionPayload | SandboxReplyPayload
+
+const isRecordValue = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/** ready 只认 {kind}，不带别的字段。 */
+export function isSandboxReadyPayload(value: unknown): value is SandboxReadyPayload {
+  return isRecordValue(value) && Object.keys(value).length === 1 && value['kind'] === 'ready'
+}
+
+/** action 只认 {kind, action, args?}；args 缺省当作空数组。 */
+export function isSandboxActionPayload(value: unknown): value is SandboxActionPayload {
+  if (!isRecordValue(value)) return false
+  const extra = Object.keys(value).filter((key) => !['kind', 'action', 'args'].includes(key))
+  if (extra.length > 0) return false
+  if (value['kind'] !== 'action' || typeof value['action'] !== 'string') return false
+  if (!SANDBOX_ACTION_PATTERN.test(value['action'])) return false
+  return value['args'] === undefined || Array.isArray(value['args'])
+}
+
+/** reply 只认 {kind, ok, result? | error?}。 */
+export function isSandboxReplyPayload(value: unknown): value is SandboxReplyPayload {
+  if (!isRecordValue(value)) return false
+  const extra = Object.keys(value).filter(
+    (key) => !['kind', 'ok', 'result', 'error'].includes(key),
+  )
+  if (extra.length > 0) return false
+  if (value['kind'] !== 'reply' || typeof value['ok'] !== 'boolean') return false
+  return value['error'] === undefined || typeof value['error'] === 'string'
+}
+
+/** 授权类动作一律拒绝：帧不能借桥碰真实授权入口。 */
+export function isForbiddenSandboxAction(action: string): boolean {
+  return (SANDBOX_FORBIDDEN_ACTIONS as readonly string[]).includes(action)
+}
+
+export type SandboxActionMessage = SandboxMessage & { readonly payload: SandboxActionPayload }
+export type SandboxActionCheck =
+  | { readonly ok: true; readonly message: SandboxActionMessage }
+  | { readonly ok: false; readonly reason: string }
+
+/**
+ * 父页收帧内请求的唯一判据：来源窗口、信封 schema、负载 schema、动作白名单、
+ * 授权类动作硬拒、参数体积上限。不看 origin。
+ */
+export function checkSandboxAction(
+  data: unknown,
+  check: { readonly sourceMatches: boolean; readonly allowedActions: readonly string[] },
+): SandboxActionCheck {
+  if (!check.sourceMatches) return { ok: false, reason: '消息不是来自本沙箱帧，丢弃' }
+  if (!isSandboxMessage(data)) return { ok: false, reason: '消息不符合沙箱协议，丢弃' }
+  if (!isSandboxActionPayload(data.payload)) return { ok: false, reason: '负载不是合法的动作请求，丢弃' }
+  if (isForbiddenSandboxAction(data.payload.action)) {
+    return { ok: false, reason: `动作 ${data.payload.action} 属于授权入口，桥不转发` }
+  }
+  if (!check.allowedActions.includes(data.payload.action)) {
+    return { ok: false, reason: `动作 ${data.payload.action} 不在白名单，丢弃` }
+  }
+  if (utf8Length(JSON.stringify(data.payload)) > SANDBOX_MAX_MESSAGE_BYTES) {
+    return { ok: false, reason: '动作请求超过上限，丢弃' }
+  }
+  return { ok: true, message: data as SandboxActionMessage }
+}
+
+/**
+ * 帧内收父页回应的唯一判据：来源必须是父页窗口、信封 schema、reply 负载、
+ * id 必须是本帧发过且未完成的请求。不看 origin。
+ */
+export function checkSandboxReply(
+  data: unknown,
+  check: { readonly sourceMatches: boolean; readonly pendingIds?: ReadonlySet<string> },
+): SandboxMessageResult {
+  if (!check.sourceMatches) return { ok: false, reason: '消息不是来自父页，丢弃' }
+  if (!isSandboxMessage(data)) return { ok: false, reason: '消息不符合沙箱协议，丢弃' }
+  if (!isSandboxReplyPayload(data.payload)) return { ok: false, reason: '负载不是合法的回应，丢弃' }
+  if (check.pendingIds !== undefined && !check.pendingIds.has(data.id)) {
+    return { ok: false, reason: '回应没有对应的待处理请求，丢弃' }
+  }
+  return { ok: true, message: data }
+}
+
+/**
+ * 把值写成可安全内联进 <script> 的 JSON：
+ * 转义 <、>、& 与 U+2028/U+2029，防止包内容提前闭合脚本或断行。
+ */
+export function sandboxScriptJson(value: unknown): string {
+  const text = JSON.stringify(value)
+  if (text === undefined) throw new Error('值不能序列化为 JSON')
+  return text
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+}
+
+/**
+ * 每次挂载一个帧用的 CSP nonce：16 字节安全随机数的十六进制（32 字符）。
+ * 没有安全随机源时抛错，不退回 Math.random（nonce 可猜等于没有）。
+ */
+export function sandboxNonce(
+  randomBytes: (length: number) => Uint8Array = (length) => {
+    // 不依赖 DOM lib 的类型：只取需要的 getRandomValues。
+    const crypto = (
+      globalThis as {
+        crypto?: { getRandomValues?: (bytes: Uint8Array) => Uint8Array }
+      }
+    ).crypto
+    if (crypto?.getRandomValues === undefined) throw new Error('没有可用的安全随机源，拒绝生成 nonce')
+    const bytes = new Uint8Array(length)
+    crypto.getRandomValues(bytes)
+    return bytes
+  },
+): string {
+  const bytes = randomBytes(16)
+  if (bytes.length !== 16) throw new Error('nonce 需要 16 字节随机数')
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+/**
+ * 帧内桥引导脚本：只负责 postMessage 收发，不暴露 ctx、invoke 或 ui。
+ * 父页是唯一的转发者与白名单持有者；帧自己不做授权判断。
+ */
+export function sandboxBridgeScript(): string {
+  return [
+    '(function () {',
+    "  'use strict';",
+    '  var parentWindow = window.parent;',
+    '  var pending = new Map();',
+    '  var seq = 0;',
+    '  function randomPart() {',
+    '    var bytes = new Uint8Array(8);',
+    "    if (window.crypto && typeof window.crypto.getRandomValues === 'function') {",
+    '      window.crypto.getRandomValues(bytes);',
+    '    } else {',
+    '      for (var i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);',
+    '    }',
+    "    var text = '';",
+    '    for (var j = 0; j < bytes.length; j += 1) text += bytes[j].toString(16).padStart(2, "0");',
+    '    return text;',
+    '  }',
+    '  function nextId() {',
+    "    seq += 1;",
+    "    return 'f' + seq.toString(36) + '-' + randomPart();",
+    '  }',
+    '  function send(payload) {',
+    "    parentWindow.postMessage({ type: 'humanlike-sandbox', id: nextId(), payload: payload }, '*');",
+    '  }',
+    '  function action(name, args) {',
+    '    return new Promise(function (resolve, reject) {',
+    "      if (typeof name !== 'string' || !/^[a-z][a-z0-9._-]{0,63}$/.test(name)) {",
+    "        reject(new Error('动作名不合法'));",
+    '        return;',
+    '      }',
+    '      var id = nextId();',
+    '      pending.set(id, { resolve: resolve, reject: reject });',
+    "      parentWindow.postMessage({ type: 'humanlike-sandbox', id: id, payload: { kind: 'action', action: name, args: Array.isArray(args) ? args : [] } }, '*');",
+    '    });',
+    '  }',
+    "  window.addEventListener('message', function (event) {",
+    '    if (event.source !== parentWindow) return;',
+    '    var data = event.data;',
+    '    if (!data || typeof data !== "object" || Array.isArray(data)) return;',
+    '    if (data.type !== "humanlike-sandbox" || typeof data.id !== "string") return;',
+    '    if (!/^[A-Za-z0-9._-]{1,64}$/.test(data.id)) return;',
+    '    var payload = data.payload;',
+    '    if (!payload || typeof payload !== "object" || payload.kind !== "reply") return;',
+    '    var entry = pending.get(data.id);',
+    '    if (!entry) return;',
+    '    pending.delete(data.id);',
+    '    if (payload.ok === true) entry.resolve(payload.result);',
+    '    else entry.reject(new Error(typeof payload.error === "string" ? payload.error : "请求失败"));',
+    '  });',
+    '  Object.defineProperty(window, "humanlike", {',
+    '    value: Object.freeze({ action: action }),',
+    '    writable: false,',
+    '    configurable: false,',
+    '  });',
+    "  send({ kind: 'ready' });",
+    '})();',
+  ].join('\n')
+}
+

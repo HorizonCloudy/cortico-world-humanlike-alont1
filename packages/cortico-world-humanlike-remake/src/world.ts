@@ -183,6 +183,7 @@ import { ProactiveScheduler } from './proactive/scheduler.ts';
 import { FFA_PAIRING_PANEL } from './ffa-pairing/types.ts';
 import { FfaPairing } from './ffa-pairing/pairing.ts';
 import { invokeFfaPairing } from './ffa-pairing/panel.ts';
+import { PACK_UI_PANEL, invokePackUi } from './pack-ui.ts';
 import type {
   ProactiveAuthorizationCheck,
   ProactiveDeclaration,
@@ -1951,6 +1952,12 @@ export class HumanlikeRemakeWorld implements World {
           description:
             '连接配置的 FFA Hub 完成安装配对；每次联网都需显式同意，凭据只在确认后写入宿主密钥。只显示主体与到期时间，不显示令牌。',
         },
+        {
+          id: PACK_UI_PANEL,
+          title: '包界面',
+          description:
+            '在 sandbox="allow-scripts" 的 iframe 里显示包声明的 HTML/SVG/JS；帧内动作经白名单转发，停用或换包后旧按钮由服务端拒绝。',
+        },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
       config: [HUMANLIKE_REMAKE_CONFIG_GROUP],
@@ -2010,6 +2017,22 @@ export class HumanlikeRemakeWorld implements World {
           if (blocked !== undefined) throw new Error(`FFA 配对操作被拒：${blocked}`);
         },
       });
+    }
+    // 包 UI：只回传包文件的文本与只读动作结果。停用判据与挂载计划同一份
+    // （moduleDisabledReason），包 id+版本也在这里复核：旧帧的动作一律拒绝。
+    if (panel === PACK_UI_PANEL) {
+      const pack = this.packState.ok ? this.packState.pack : undefined;
+      return invokePackUi(
+        {
+          pack: () => pack,
+          moduleBlocked: (module) =>
+            pack === undefined ? '当前没有挂载包' : this.moduleDisabledReason(pack, module),
+          panelValue: (module, key) =>
+            pack === undefined ? undefined : this.modulePanelPort(pack, module)(key),
+        },
+        method,
+        args,
+      );
     }
     // 旧配置与旧档的一次性导入（#15）：预览只读；导入与回滚是写操作，
     // 由导入服务在每个写点前复读写权，失去写权时停止并保留现场。

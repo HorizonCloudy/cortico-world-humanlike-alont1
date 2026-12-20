@@ -8,14 +8,19 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
 import {
+  SANDBOX_FORBIDDEN_ACTIONS,
   SANDBOX_FORBIDDEN_TOKENS,
   SANDBOX_IFRAME_SANDBOX,
+  checkSandboxAction,
   checkSandboxMessage,
   isSandboxMessage,
+  sandboxBridgeScript,
   sandboxCsp,
   sandboxDocument,
+  sandboxNonce,
 } from '../../humanlike-playbook-schema/src/sandbox.ts';
 import { AUTHORIZATION_PANEL } from '../src/index.ts';
+import { PACK_UI_PANEL } from '../src/pack-ui.ts';
 import client from '../webui/client.js';
 import { PACKAGE_DIR } from './helpers/world.ts';
 
@@ -33,6 +38,11 @@ test('授权面板客户端与 manifest 成对：panels 声明、webUiClient 指
   const source = readFileSync(join(PACKAGE_DIR, 'webui', 'client.js'), 'utf8');
   assert.ok(source.length > 0);
   assert.doesNotMatch(source, /^\s*import\s/m, '预构建产物必须自包含');
+  // 面板 id 与壳的声明同源：两边各写一个字面量就会在这里对不上。
+  assert.ok(client.panels[PACK_UI_PANEL], '包界面面板必须由浏览器端产物提供');
+  // 帧是 opaque origin：父页不碰浏览器存储，也不自己发网络请求。
+  assert.doesNotMatch(source, /localStorage|sessionStorage|document\.cookie/);
+  assert.doesNotMatch(source, /\bfetch\s*\(|XMLHttpRequest|WebSocket|EventSource/);
 });
 
 test('面板 mount 第一件事就是读面板状态：调用落在 authorization 的 RPC 面上', async () => {
@@ -676,6 +686,35 @@ test('UI 沙箱与共享 sandbox.ts 逐项一致（防两份实现漂移）', ()
       JSON.stringify(check),
     );
   }
+  // 动作桥：同一批样本，两端判定一致。
+  assert.deepEqual([...sandbox.forbiddenActions], [...SANDBOX_FORBIDDEN_ACTIONS]);
+  const actionSamples = [
+    { type: 'humanlike-sandbox', id: 'a', payload: { kind: 'action', action: 'panel.read', args: [] } },
+    { type: 'humanlike-sandbox', id: 'a', payload: { kind: 'action', action: 'confirm' } },
+    { type: 'humanlike-sandbox', id: 'a', payload: { kind: 'action', action: 'other' } },
+    { type: 'humanlike-sandbox', id: 'a', payload: { kind: 'action', action: 'panel.read', extra: 1 } },
+    { type: 'humanlike-sandbox', id: 'a', payload: { kind: 'ready' } },
+  ];
+  for (const sample of actionSamples) {
+    for (const check of [
+      { sourceMatches: true, allowedActions: ['panel.read'] },
+      { sourceMatches: false, allowedActions: ['panel.read'] },
+      { sourceMatches: true, allowedActions: ['confirm'] },
+    ]) {
+      assert.equal(
+        sandbox.acceptAction(sample, check).ok,
+        checkSandboxAction(sample, check).ok,
+        `${JSON.stringify(sample)} ${JSON.stringify(check)}`,
+      );
+    }
+  }
+  const bytes = Uint8Array.from({ length: 16 }, (_, index) => index);
+  assert.equal(sandbox.nonce(() => bytes), sandboxNonce(() => bytes));
+  assert.equal(sandbox.bridgeScript(), sandboxBridgeScript());
+  assert.equal(
+    sandbox.document({ html: '<p>x</p>', scripts: ['a()', 'b()'], nonce: 'n1' }),
+    sandboxDocument({ html: '<p>x</p>', scripts: ['a()', 'b()'], nonce: 'n1' }),
+  );
 });
 
 test('授权面板：迁移报告逐行原样渲染壳下发的文案，不在浏览器端重拼条数', async () => {
@@ -761,4 +800,179 @@ test('UI 沙箱：真 iframe 只用 allow-scripts + srcdoc，消息按 event.sou
     false,
   );
   frame.dispose();
+});
+
+test('动作桥：srcdoc 只内联脚本；confirm 即使进了白名单也不转发；回应按 id 回给帧', async (t) => {
+  const dom = new JSDOM('<!doctype html><body></body>');
+  t.after(() => dom.window.close());
+  const doc = dom.window.document;
+  const requests: Array<{ action: string; args: readonly unknown[] }> = [];
+  const frame = client.sandbox.createActionFrame(
+    { h: (tag: string) => doc.createElement(tag) },
+    {
+      title: '卡片',
+      html: '<button id="go">go</button>',
+      scripts: ['window.humanlike.action("module.info")'],
+      nonce: 'n1',
+      // confirm 故意放进白名单：桥仍要硬拒。
+      allowedActions: ['module.info', 'confirm'],
+      onAction: (request) => {
+        requests.push(request);
+        return { echoed: request.action };
+      },
+    },
+  ) as unknown as {
+    frame: {
+      tagName: string;
+      getAttribute(name: string): string | null;
+      contentWindow: { postMessage(data: unknown, target: string): void };
+    };
+    handle(event: { source: unknown; data: unknown }): { ok: boolean };
+    dispose(): void;
+  };
+  doc.body.append(frame.frame as unknown as Node);
+
+  const srcdoc = frame.frame.getAttribute('srcdoc') ?? '';
+  assert.equal(frame.frame.tagName, 'IFRAME');
+  assert.equal(frame.frame.getAttribute('sandbox'), 'allow-scripts');
+  assert.equal(frame.frame.getAttribute('src'), null);
+  assert.ok(srcdoc.indexOf('Content-Security-Policy') < srcdoc.indexOf('<button id="go">'));
+  assert.match(srcdoc, /script-src 'nonce-n1'/);
+  assert.equal((srcdoc.match(/<script nonce="n1">/g) ?? []).length, 2, '桥 + 包脚本各一段');
+  assert.match(srcdoc, /Object\.defineProperty\(window, "humanlike"/);
+  assert.doesNotMatch(srcdoc, /localStorage|sessionStorage|document\.cookie/);
+
+  const posted: Array<{ id: string; payload: Record<string, unknown> }> = [];
+  frame.frame.contentWindow.postMessage = (data: unknown) => {
+    posted.push(data as { id: string; payload: Record<string, unknown> });
+  };
+  const source = frame.frame.contentWindow;
+
+  // 授权确认：硬拒，onAction 不被调用，帧只收到错误。
+  assert.equal(
+    frame.handle({
+      source,
+      data: { type: 'humanlike-sandbox', id: 'req-1', payload: { kind: 'action', action: 'confirm', args: [] } },
+    }).ok,
+    true,
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests.length, 0);
+  assert.equal(posted[0]?.id, 'req-1');
+  assert.equal(posted[0]?.payload['ok'], false);
+  assert.match(String(posted[0]?.payload['error']), /授权入口/);
+
+  // 白名单内的动作：转发给父页回调，结果按同一个 id 回给帧。
+  frame.handle({
+    source,
+    data: { type: 'humanlike-sandbox', id: 'req-2', payload: { kind: 'action', action: 'module.info', args: ['x'] } },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests, [{ action: 'module.info', args: ['x'] }]);
+  assert.equal(posted[1]?.id, 'req-2');
+  assert.deepEqual(posted[1]?.payload, { kind: 'reply', ok: true, result: { echoed: 'module.info' } });
+
+  // 来源窗口不对：连信封都不收，不产生回应。
+  const before = posted.length;
+  frame.handle({
+    source: dom.window,
+    data: { type: 'humanlike-sandbox', id: 'req-3', payload: { kind: 'action', action: 'module.info' } },
+  });
+  assert.equal(posted.length, before);
+  frame.dispose();
+});
+
+test('包界面面板：真的挂 iframe；帧内动作由父页补齐 pack id + 版本 + module id 再 invoke', async (t) => {
+  const dom = new JSDOM('<!doctype html><body></body>');
+  t.after(() => dom.window.close());
+  const doc = dom.window.document;
+  const invocations: Array<{ method: string; args: unknown[] }> = [];
+  const entry = {
+    packId: 'demo',
+    version: '1.0.0',
+    moduleId: 'card',
+    title: 'card',
+    enabled: true,
+    disabledReason: null,
+    actions: [{ name: 'module.info' }],
+  };
+  const ui = {
+    h: (tag: string) => doc.createElement(tag),
+    sheet: () => {
+      const el = doc.createElement('div');
+      const body = doc.createElement('div');
+      el.append(body);
+      return { el, body, note: doc.createElement('div'), desc: null };
+    },
+    msgline: () => doc.createElement('div'),
+    rowbar: () => doc.createElement('div'),
+    button: (label: string, opts: { onClick?: () => unknown } = {}) => {
+      const button = doc.createElement('button');
+      button.textContent = label;
+      if (opts.onClick !== undefined) button.addEventListener('click', opts.onClick);
+      return button;
+    },
+    placeholder: (text?: string) => {
+      const node = doc.createElement('div');
+      node.textContent = text ?? '';
+      return node;
+    },
+    pill: (text: string) => {
+      const node = doc.createElement('span');
+      node.textContent = text;
+      return node;
+    },
+    disable: () => ({ dispose: () => {} }),
+  };
+  const ctx = {
+    ui,
+    root: doc.createElement('div'),
+    invoke: async (method: string, args?: unknown[]) => {
+      invocations.push({ method, args: args ?? [] });
+      if (method === 'list') return { pack: { id: 'demo', version: '1.0.0' }, entries: [entry] };
+      if (method === 'load') {
+        return {
+          packId: 'demo',
+          version: '1.0.0',
+          moduleId: 'card',
+          title: 'card',
+          html: '<button>go</button>',
+          script: 'window.humanlike.action("module.info")',
+          actions: [{ name: 'module.info' }],
+        };
+      }
+      if (method === 'action') return { moduleId: 'card' };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+
+  await client.panels['pack-ui']?.mount(ctx);
+  for (let round = 0; round < 6; round += 1) await flush();
+
+  const frame = ctx.root.querySelector('iframe');
+  assert.ok(frame, '面板里真的创建了 iframe');
+  assert.equal(frame.getAttribute('sandbox'), 'allow-scripts');
+  const srcdoc = frame.getAttribute('srcdoc') ?? '';
+  assert.match(srcdoc, /Content-Security-Policy/);
+  assert.match(srcdoc, /<button>go<\/button>/);
+  assert.match(srcdoc, /script-src 'nonce-[0-9a-f]{32}'/);
+  assert.equal(invocations.some((item) => item.method === 'load'), true);
+
+  // 模拟帧内按钮：消息经父页监听进入，动作参数被补齐身份字段。
+  const message = new dom.window.MessageEvent('message', {
+    data: { type: 'humanlike-sandbox', id: 'req-9', payload: { kind: 'action', action: 'module.info', args: [] } },
+  });
+  Object.defineProperty(message, 'source', { value: frame.contentWindow });
+  dom.window.dispatchEvent(message);
+  for (let round = 0; round < 4; round += 1) await flush();
+
+  const action = invocations.find((item) => item.method === 'action');
+  assert.ok(action, '动作被转发到壳 invoke');
+  assert.deepEqual(action.args[0], {
+    packId: 'demo',
+    version: '1.0.0',
+    moduleId: 'card',
+    action: 'module.info',
+    args: [],
+  });
 });

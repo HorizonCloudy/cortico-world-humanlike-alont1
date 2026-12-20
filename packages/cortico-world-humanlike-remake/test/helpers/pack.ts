@@ -22,6 +22,10 @@ export interface ModuleFixture {
   readonly reads?: readonly string[];
   /** 模块的受审代码入口（相对包根）；对应文件写在 PackFixture.code 里。 */
   readonly code?: string;
+  /** 模块的沙箱 UI 文档（相对包根）；对应文件写在 PackFixture.ui 里。 */
+  readonly ui?: string;
+  /** 模块的 .js UI 脚本（相对包根）；对应文件写在 PackFixture.code 里。 */
+  readonly uiScript?: string;
   readonly tools?: readonly ToolFixture[];
 }
 
@@ -35,6 +39,8 @@ export interface PackFixture {
   readonly panelKeys?: readonly string[];
   /** 受审代码文件：路径 → 正文；每个路径都写进根清单 code。 */
   readonly code?: Readonly<Record<string, string>>;
+  /** 沙箱 UI 文件：路径 → 正文；每个路径都写进根清单 ui。 */
+  readonly ui?: Readonly<Record<string, string>>;
 }
 
 export function tempDir(prefix: string): string {
@@ -87,6 +93,8 @@ function moduleYaml(module: ModuleFixture): string {
     ...(module.enabledBy === undefined ? [] : [`enabledBy: ${module.enabledBy}`]),
     ...(module.reads === undefined ? [] : [`reads: [${module.reads.join(', ')}]`]),
     ...(module.code === undefined ? [] : [`code: ${module.code}`]),
+    ...(module.ui === undefined ? [] : [`ui: ${module.ui}`]),
+    ...(module.uiScript === undefined ? [] : [`uiScript: ${module.uiScript}`]),
     `prompt: modules/${module.id}/prompt.md`,
   ];
   if (tools.length === 0) {
@@ -126,6 +134,12 @@ export function writePack(root: string, fixture: PackFixture = {}): string {
     mkdirSync(dirname(full), { recursive: true });
     writeFileSync(full, text, 'utf8');
   }
+  const uiFiles = Object.keys(fixture.ui ?? {});
+  for (const [path, text] of Object.entries(fixture.ui ?? {})) {
+    const full = join(dir, path);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, text, 'utf8');
+  }
   if (fixture.always !== undefined) {
     writeFileSync(join(dir, 'always.md'), fixture.always, 'utf8');
   }
@@ -152,6 +166,7 @@ export function writePack(root: string, fixture: PackFixture = {}): string {
       'hostApi: 6',
       `modules: [${modulePaths.join(', ')}]`,
       ...(codeFiles.length === 0 ? [] : [`code: [${codeFiles.join(', ')}]`]),
+      ...(uiFiles.length === 0 ? [] : [`ui: [${uiFiles.join(', ')}]`]),
       ...(fixture.always === undefined ? [] : ['always: always.md']),
       ...(fixture.panelKeys === undefined ? [] : ['panel: panel/fields.yaml']),
       '',

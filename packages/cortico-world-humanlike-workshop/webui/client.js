@@ -383,6 +383,13 @@ export const sandbox = {
   ],
   messageType: 'humanlike-sandbox',
   messageIdPattern: /^[A-Za-z0-9._-]{1,64}$/,
+  /** 动作名：小写字母开头，只含小写字母、数字、点、下划线、连字符。 */
+  actionPattern: /^[a-z][a-z0-9._-]{0,63}$/,
+  /**
+   * 桥永不转发的动作：授权确认/拒绝/授予/撤销只能由壳绘制。
+   * 与共享 sandbox.ts 的 SANDBOX_FORBIDDEN_ACTIONS 同一份，测试逐项对照。
+   */
+  forbiddenActions: ['confirm', 'deny', 'grant', 'revoke', 'authorize', 'approve', 'reject'],
   /** 父页发往帧的单条消息上限：只发展示所需的最小数据。 */
   maxMessageBytes: 64 * 1024,
   csp(nonce) {
@@ -409,8 +416,10 @@ export const sandbox = {
     ].join('; ');
   },
   document(options = {}) {
-    const { html = '', svg = '', script = '', style = '', nonce, title = '沙箱内容' } = options;
+    const { html, svg, script, scripts = [], style, nonce, title = '沙箱内容' } = options;
     const nonceAttribute = nonce === undefined ? '' : ` nonce="${escapeSandboxHtml(nonce)}"`;
+    // 单段 script 与多段 scripts 共用同一条出口：每段都带同一个 nonce。
+    const allScripts = [...(script === undefined ? [] : [script]), ...scripts];
     return [
       '<!doctype html>',
       '<html>',
@@ -418,12 +427,12 @@ export const sandbox = {
       '<meta charset="utf-8">',
       `<meta http-equiv="Content-Security-Policy" content="${escapeSandboxAttribute(this.csp(nonce))}">`,
       `<title>${escapeSandboxHtml(title)}</title>`,
-      ...(style === '' ? [] : [`<style>${style}</style>`]),
+      ...(style === undefined ? [] : [`<style>${style}</style>`]),
       '</head>',
       '<body>',
-      html,
-      svg,
-      ...(script === '' ? [] : [`<script${nonceAttribute}>${script}</script>`]),
+      ...(html === undefined ? [] : [html]),
+      ...(svg === undefined ? [] : [svg]),
+      ...allScripts.map((text) => `<script${nonceAttribute}>${text}</script>`),
       '</body>',
       '</html>',
     ].join('\n');
@@ -445,6 +454,132 @@ export const sandbox = {
       return { ok: false, reason: '消息 id 不匹配，丢弃' };
     }
     return { ok: true, message: data };
+  },
+  /* ── 动作桥的负载协议：ready / action / reply ─────────────────── */
+  isReadyPayload(payload) {
+    return (
+      typeof payload === 'object' &&
+      payload !== null &&
+      !Array.isArray(payload) &&
+      Object.keys(payload).length === 1 &&
+      payload.kind === 'ready'
+    );
+  },
+  isActionPayload(payload) {
+    if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return false;
+    const extra = Object.keys(payload).filter((key) => !['kind', 'action', 'args'].includes(key));
+    if (extra.length > 0) return false;
+    if (payload.kind !== 'action' || typeof payload.action !== 'string') return false;
+    if (!this.actionPattern.test(payload.action)) return false;
+    return payload.args === undefined || Array.isArray(payload.args);
+  },
+  isReplyPayload(payload) {
+    if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return false;
+    const extra = Object.keys(payload).filter((key) => !['kind', 'ok', 'result', 'error'].includes(key));
+    if (extra.length > 0) return false;
+    if (payload.kind !== 'reply' || typeof payload.ok !== 'boolean') return false;
+    return payload.error === undefined || typeof payload.error === 'string';
+  },
+  /** 授权类动作硬拒：不依赖白名单是否写错。 */
+  isForbiddenAction(action) {
+    return this.forbiddenActions.includes(action);
+  },
+  /**
+   * 父页收帧内请求的唯一判据：来源窗口、信封 schema、负载 schema、动作白名单、
+   * 授权类动作硬拒。不看 origin。
+   */
+  acceptAction(data, check = {}) {
+    if (!check.sourceMatches) return { ok: false, reason: '消息不是来自本沙箱帧，丢弃' };
+    if (!this.isMessage(data)) return { ok: false, reason: '消息不符合沙箱协议，丢弃' };
+    if (!this.isActionPayload(data.payload)) {
+      return { ok: false, reason: '负载不是合法的动作请求，丢弃' };
+    }
+    if (this.isForbiddenAction(data.payload.action)) {
+      return { ok: false, reason: `动作 ${data.payload.action} 属于授权入口，桥不转发` };
+    }
+    if (!(check.allowedActions ?? []).includes(data.payload.action)) {
+      return { ok: false, reason: `动作 ${data.payload.action} 不在白名单，丢弃` };
+    }
+    return { ok: true, message: data };
+  },
+  /**
+   * 每次挂载一个帧用的 CSP nonce：16 字节安全随机数的十六进制。
+   * 没有安全随机源时抛错，不退回 Math.random。
+   */
+  nonce(randomBytes) {
+    const draw =
+      randomBytes ??
+      ((length) => {
+        const bytes = new Uint8Array(length);
+        globalThis.crypto.getRandomValues(bytes);
+        return bytes;
+      });
+    const bytes = draw(16);
+    if (bytes.length !== 16) throw new Error('nonce 需要 16 字节随机数');
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  },
+  /**
+   * 帧内桥引导脚本：只做 postMessage 收发，不暴露 ctx、invoke 或 ui。
+   * 与共享 sandbox.ts 的 sandboxBridgeScript 同一语义。
+   */
+  bridgeScript() {
+    return [
+      '(function () {',
+      "  'use strict';",
+      '  var parentWindow = window.parent;',
+      '  var pending = new Map();',
+      '  var seq = 0;',
+      '  function randomPart() {',
+      '    var bytes = new Uint8Array(8);',
+      "    if (window.crypto && typeof window.crypto.getRandomValues === 'function') {",
+      '      window.crypto.getRandomValues(bytes);',
+      '    } else {',
+      '      for (var i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);',
+      '    }',
+      "    var text = '';",
+      '    for (var j = 0; j < bytes.length; j += 1) text += bytes[j].toString(16).padStart(2, "0");',
+      '    return text;',
+      '  }',
+      '  function nextId() {',
+      '    seq += 1;',
+      "    return 'f' + seq.toString(36) + '-' + randomPart();",
+      '  }',
+      '  function send(payload) {',
+      "    parentWindow.postMessage({ type: 'humanlike-sandbox', id: nextId(), payload: payload }, '*');",
+      '  }',
+      '  function action(name, args) {',
+      '    return new Promise(function (resolve, reject) {',
+      "      if (typeof name !== 'string' || !/^[a-z][a-z0-9._-]{0,63}$/.test(name)) {",
+      "        reject(new Error('动作名不合法'));",
+      '        return;',
+      '      }',
+      '      var id = nextId();',
+      '      pending.set(id, { resolve: resolve, reject: reject });',
+      "      parentWindow.postMessage({ type: 'humanlike-sandbox', id: id, payload: { kind: 'action', action: name, args: Array.isArray(args) ? args : [] } }, '*');",
+      '    });',
+      '  }',
+      "  window.addEventListener('message', function (event) {",
+      '    if (event.source !== parentWindow) return;',
+      '    var data = event.data;',
+      '    if (!data || typeof data !== "object" || Array.isArray(data)) return;',
+      '    if (data.type !== "humanlike-sandbox" || typeof data.id !== "string") return;',
+      '    if (!/^[A-Za-z0-9._-]{1,64}$/.test(data.id)) return;',
+      '    var payload = data.payload;',
+      '    if (!payload || typeof payload !== "object" || payload.kind !== "reply") return;',
+      '    var entry = pending.get(data.id);',
+      '    if (!entry) return;',
+      '    pending.delete(data.id);',
+      '    if (payload.ok === true) entry.resolve(payload.result);',
+      '    else entry.reject(new Error(typeof payload.error === "string" ? payload.error : "请求失败"));',
+      '  });',
+      '  Object.defineProperty(window, "humanlike", {',
+      '    value: Object.freeze({ action: action }),',
+      '    writable: false,',
+      '    configurable: false,',
+      '  });',
+      "  send({ kind: 'ready' });",
+      '})();',
+    ].join('\n');
   },
   /**
    * 真 iframe 挂载：sandbox="allow-scripts"、srcdoc、消息监听。
@@ -494,6 +629,58 @@ export const sandbox = {
         view?.removeEventListener('message', handle);
       },
     };
+  },
+  /**
+   * 带动作桥的真 iframe：包 UI 文档 + 桥引导脚本 + 包声明的 .js UI 脚本，
+   * 全部内联进 srcdoc（每段都带 nonce），绝不 import 进世界进程。
+   * 帧只能发 ready / action；父页按白名单转发，并把回应按 id 回给帧。
+   * options: { title, html, svg, scripts, nonce, allowedActions, onAction, onReady }
+   */
+  createActionFrame(ui, options = {}) {
+    const rules = this;
+    const allowedActions = Array.isArray(options.allowedActions) ? [...options.allowedActions] : [];
+    const handle = rules.createFrame(ui, {
+      title: options.title,
+      html: options.html,
+      svg: options.svg,
+      nonce: options.nonce ?? rules.nonce(),
+      scripts: [rules.bridgeScript(), ...(options.scripts ?? [])],
+    });
+    const reply = (message, payload) => {
+      try {
+        handle.post({ id: message.id, payload });
+      } catch {
+        // 结果过大或不可序列化：只回一句错误，不把原始结果塞回去。
+        try {
+          handle.post({ id: message.id, payload: { kind: 'reply', ok: false, error: '回应超过上限或不可序列化' } });
+        } catch {
+          // 帧已经不在：没有可回的对象。
+        }
+      }
+    };
+    handle.onMessage((message) => {
+      if (rules.isReadyPayload(message.payload)) {
+        options.onReady?.();
+        return;
+      }
+      const check = rules.acceptAction(message, { sourceMatches: true, allowedActions });
+      if (!check.ok) {
+        reply(message, { kind: 'reply', ok: false, error: check.reason });
+        return;
+      }
+      const request = check.message.payload;
+      Promise.resolve()
+        .then(() =>
+          options.onAction === undefined
+            ? Promise.reject(new Error('这个界面没有可执行的动作'))
+            : options.onAction({ action: request.action, args: request.args ?? [] }),
+        )
+        .then(
+          (result) => reply(message, { kind: 'reply', ok: true, result: result === undefined ? null : result }),
+          (error) => reply(message, { kind: 'reply', ok: false, error: String(error?.message ?? error) }),
+        );
+    });
+    return handle;
   },
 };
 

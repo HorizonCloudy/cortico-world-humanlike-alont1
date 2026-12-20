@@ -93,6 +93,16 @@ export interface ModuleManifest {
   requires?: readonly string[]
   /** 模块的受审代码入口（包内 .js/.mjs，必须在根清单 code 里声明）。 */
   code?: string
+  /**
+   * 模块的沙箱 UI 文档（包内 .html/.svg，必须在根清单 ui 里声明）。
+   * 只在 iframe sandbox="allow-scripts" 的 srcdoc 里显示，不进入面板 DOM。
+   */
+  ui?: string
+  /**
+   * 模块的 .js UI 脚本（包内 .js/.mjs，必须在根清单 code 里声明）。
+   * 它只以内联 <script nonce> 的形式进入 srcdoc，绝不 import 进世界进程。
+   */
+  uiScript?: string
   tools: readonly ToolBinding[]
 }
 

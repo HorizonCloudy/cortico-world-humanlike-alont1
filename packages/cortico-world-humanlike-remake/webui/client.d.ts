@@ -6,11 +6,15 @@ export interface SandboxHelpers {
   readonly forbiddenTokens: readonly string[];
   readonly messageType: string;
   readonly messageIdPattern: RegExp;
+  readonly actionPattern: RegExp;
+  readonly forbiddenActions: readonly string[];
+  readonly maxMessageBytes: number;
   csp(nonce?: string): string;
   document(options?: {
     html?: string;
     svg?: string;
     script?: string;
+    scripts?: readonly string[];
     style?: string;
     nonce?: string;
     title?: string;
@@ -20,16 +24,50 @@ export interface SandboxHelpers {
     data: unknown,
     check?: { sourceMatches?: boolean; expectedId?: string },
   ): { ok: boolean; reason?: string; message?: unknown };
+  isReadyPayload(payload: unknown): boolean;
+  isActionPayload(payload: unknown): boolean;
+  isReplyPayload(payload: unknown): boolean;
+  isForbiddenAction(action: string): boolean;
+  acceptAction(
+    data: unknown,
+    check?: { sourceMatches?: boolean; allowedActions?: readonly string[] },
+  ): { ok: boolean; reason?: string; message?: unknown };
+  nonce(randomBytes?: (length: number) => Uint8Array): string;
+  bridgeScript(): string;
   createFrame(
     ui: { h(tag: string): unknown },
     options?: {
       html?: string;
       svg?: string;
       script?: string;
+      scripts?: readonly string[];
       style?: string;
       nonce?: string;
       title?: string;
       expectedId?: string;
+    },
+  ): {
+    frame: unknown;
+    handle(event: { source: unknown; data: unknown }): {
+      ok: boolean;
+      reason?: string;
+      message?: unknown;
+    };
+    onMessage(fn: (message: unknown) => void): void;
+    post(message: { id: string; payload?: unknown }): void;
+    dispose(): void;
+  };
+  createActionFrame(
+    ui: { h(tag: string): unknown },
+    options?: {
+      html?: string;
+      svg?: string;
+      scripts?: readonly string[];
+      nonce?: string;
+      title?: string;
+      allowedActions?: readonly string[];
+      onAction?(request: { action: string; args: readonly unknown[] }): unknown;
+      onReady?(): void;
     },
   ): {
     frame: unknown;

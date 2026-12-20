@@ -28,6 +28,7 @@ import { EMOTION_PANEL } from '../src/implementations/emotion.ts';
 import { CORPUS_PANEL } from '../src/implementations/corpus.ts';
 import { HUMANIZER_PANEL } from '../src/implementations/humanizer.ts';
 import { FFA_PAIRING_PANEL } from '../src/ffa-pairing/types.ts';
+import { PACK_UI_PANEL } from '../src/pack-ui.ts';
 import { IMPLEMENTATIONS, type RegisteredImplementation } from '../src/registry.ts';
 import { ImplementationArgError } from '../src/implementations/shared.ts';
 import { IsolationStore } from '../src/reviewed/isolation.ts';
@@ -64,6 +65,8 @@ interface HarnessOptions {
   readonly panelKeys?: readonly string[];
   /** 受审代码文件：路径 → 正文；每个路径都写进根清单 code。 */
   readonly code?: Readonly<Record<string, string>>;
+  /** 沙箱 UI 文件：路径 → 正文；每个路径都写进根清单 ui。 */
+  readonly ui?: Readonly<Record<string, string>>;
   /** 第一次 pushDeferred 抛错，用来验证附注队列失败后可恢复。 */
   readonly failDeferredOnce?: boolean;
   /**
@@ -131,6 +134,7 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
     always: options.always,
     panelKeys: options.panelKeys,
     ...(options.code === undefined ? {} : { code: options.code }),
+    ...(options.ui === undefined ? {} : { ui: options.ui }),
   });
   const settingsPath = join(dataDir, 'humanlike-remake', 'settings.json');
   if (options.grants !== undefined || options.moduleSwitches !== undefined) {
@@ -252,12 +256,81 @@ test('定义与工具：id、中文文案、exec 标 write、授权面板已声�
     CORPUS_PANEL,
     HUMANIZER_PANEL,
     FFA_PAIRING_PANEL,
+    PACK_UI_PANEL,
   ]);
   assert.equal(typeof decl.invoke, 'function', '授权与回执 RPC 经 webUi().invoke 提供');
   const envDoc = decl.promptDocs?.find((doc) => doc.role === 'envPrompt');
   assert.ok(envDoc);
   assert.equal(envDoc.key, 'worlds.humanlike-remake.envPrompt');
   assert.equal(readFileSync(envDoc.path, 'utf8'), readFileSync(join(PACKAGE_DIR, 'src', 'prompts', 'env.md'), 'utf8'));
+});
+
+test('包 UI 面板：文本经 invoke 回传；停用后旧按钮动作被服务端拒绝', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({
+        id: 'card',
+        enabledBy: 'card.enabled',
+        reads: ['card.enabled'],
+        inject: ['static_prefix'],
+        tools: [],
+        ui: 'ui/card.html',
+        uiScript: 'ui/card.js',
+      }),
+    ],
+    panelKeys: ['card.enabled'],
+    moduleSwitches: { 'card.enabled': true },
+    code: { 'ui/card.js': 'window.humanlike.action("module.info")' },
+    ui: { 'ui/card.html': '<button id="go">go</button>' },
+  });
+  const invoke = h.world.webUi().invoke;
+  assert.ok(invoke !== undefined);
+
+  const identity = { packId: 'test-pack', version: '0.1.0', moduleId: 'card' };
+  const list = (await invoke(PACK_UI_PANEL, 'list', [])) as {
+    entries: Array<{ enabled: boolean; actions: Array<{ name: string }> }>;
+  };
+  assert.equal(list.entries.length, 1);
+  assert.equal(list.entries[0]?.enabled, true);
+
+  const loaded = (await invoke(PACK_UI_PANEL, 'load', [identity])) as Record<string, unknown>;
+  assert.equal(loaded['html'], '<button id="go">go</button>');
+  assert.equal(loaded['script'], 'window.humanlike.action("module.info")');
+  assert.deepEqual(
+    (loaded['actions'] as Array<{ name: string }>).map((item) => item.name),
+    ['module.info', 'panel.read'],
+  );
+
+  // 当前包、当前模块：动作执行。
+  const info = (await invoke(PACK_UI_PANEL, 'action', [{ ...identity, action: 'module.info' }])) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(info['moduleId'], 'card');
+
+  // 旧包版本：拒绝（旧帧不能借新包执行）。
+  await assert.rejects(
+    invoke(PACK_UI_PANEL, 'action', [{ ...identity, version: '9.9.9', action: 'module.info' }]),
+    /包已切换或升级/,
+  );
+  // 旧模块 id：拒绝。
+  await assert.rejects(
+    invoke(PACK_UI_PANEL, 'action', [{ ...identity, moduleId: 'ghost', action: 'module.info' }]),
+    /不在当前包/,
+  );
+  // 授权确认不从桥走：即使包 UI 发来也拒绝。
+  await assert.rejects(
+    invoke(PACK_UI_PANEL, 'action', [{ ...identity, action: 'confirm' }]),
+    /授权入口/,
+  );
+
+  // 页面开着时停用模块：旧帧的同一个动作被 #50 的停用判据拒绝。
+  await invoke(AUTHORIZATION_PANEL, 'setModule', [{ key: 'card.enabled', enabled: false }]);
+  await assert.rejects(
+    invoke(PACK_UI_PANEL, 'action', [{ ...identity, action: 'module.info' }]),
+    /模块动作被拒绝：模块 card 已停用/,
+  );
+  await assert.rejects(invoke(PACK_UI_PANEL, 'load', [identity]), /模块动作被拒绝/);
 });
 
 test('list 只列当前可用能力；纯提示词模块也列出', async (t) => {

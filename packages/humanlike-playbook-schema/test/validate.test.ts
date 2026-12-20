@@ -439,3 +439,58 @@ test('代码与 UI 文件必须由根清单显式声明，二进制一律拒绝'
   assert.deepEqual(result.playbook.ui, ['modules/lookup/view.html'])
   assert.equal(result.modules[0]?.code, 'modules/lookup/run.mjs')
 })
+
+test('模块 UI 与 UI 脚本：必须引用根清单声明过的对应类别，且脚本不能同时是模块 code', () => {
+  const ui = { path: 'modules/lookup/view.html', text: '<p>hi</p>\n' }
+  const script = { path: 'modules/lookup/view.js', text: 'window.humanlike.action("module.info")\n' }
+  const code = { path: 'modules/lookup/run.mjs', text: 'export const run = () => 1\n' }
+
+  // 根清单没声明：UI 报 UI_DECL，脚本报 CODE_DECL。
+  const undeclared = codes(run([...base(), ui, script]))
+  assert.ok(undeclared.includes(ERROR_CODES.UI_DECL), JSON.stringify(undeclared))
+  assert.ok(undeclared.includes(ERROR_CODES.CODE_DECL), JSON.stringify(undeclared))
+
+  const withRoots = edit(
+    edit(
+      base(),
+      'playbook.yaml',
+      'tests: tests/cases.yaml',
+      'tests: tests/cases.yaml\ncode: [modules/lookup/run.mjs, modules/lookup/view.js]\nui: [modules/lookup/view.html]',
+    ),
+    'modules/lookup/module.yaml',
+    'enabledBy: lookup.enabled',
+    'enabledBy: lookup.enabled\nui: modules/lookup/view.html\nuiScript: modules/lookup/view.js',
+  )
+  const ok = run([...withRoots, ui, script, code])
+  assert.equal(ok.ok, true, ok.ok ? '' : JSON.stringify(ok.issues))
+  if (!ok.ok) return
+  assert.equal(ok.modules[0]?.ui, 'modules/lookup/view.html')
+  assert.equal(ok.modules[0]?.uiScript, 'modules/lookup/view.js')
+  // .js 仍是 code 类：分类表不改，UI 脚本只是「不 import 进世界进程」的声明。
+  assert.deepEqual(ok.playbook.code, ['modules/lookup/run.mjs', 'modules/lookup/view.js'])
+
+  // 同一个 .js 既当模块 code 又当 UI 脚本：拒绝（不能既进世界进程又进沙箱）。
+  const overlap = edit(
+    edit(
+      withRoots,
+      'modules/lookup/module.yaml',
+      'enabledBy: lookup.enabled\nui:',
+      'enabledBy: lookup.enabled\ncode: modules/lookup/run.mjs\nui:',
+    ),
+    'modules/lookup/module.yaml',
+    'uiScript: modules/lookup/view.js',
+    'uiScript: modules/lookup/run.mjs',
+  )
+  const overlapCodes = codes(run([...overlap, ui, script, code]))
+  assert.ok(overlapCodes.includes(ERROR_CODES.CODE_DECL), JSON.stringify(overlapCodes))
+
+  // 模块 UI 指向 code 类文件：不是根 ui 声明的 UI，拒绝。
+  const wrongKind = edit(
+    withRoots,
+    'modules/lookup/module.yaml',
+    'ui: modules/lookup/view.html',
+    'ui: modules/lookup/view.js',
+  )
+  const wrongCodes = codes(run([...wrongKind, ui, script, code]))
+  assert.ok(wrongCodes.includes(ERROR_CODES.UI_DECL), JSON.stringify(wrongCodes))
+})

@@ -100,10 +100,33 @@ child-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; naviga
 **不按 origin 白名单**（沙箱帧的 origin 是 opaque，按它放行等于自欺）。
 沙箱页因此拿不到父页 DOM、cookie 或 storage。
 
-当前状态：**本轮没有包 UI 的执行点**（没有任何面板把包内 HTML/SVG/JS 挂到页面上）。
-浏览器端已提供 `createFrame`：真 iframe、`sandbox="allow-scripts"`、`srcdoc`、
-消息监听与 `event.source` / schema 校验；将来接入 UI 时必须用它。两份 webui 的
-规则与共享 `sandbox.ts` 由测试逐项对照，防止各抄一份后漂移。
+当前状态：**包 UI 已有真实挂载入口**（#51）。「包界面」面板（`pack-ui`）按模块列出
+声明的 UI，经面板 invoke 取回文件正文，再用 `createFrame` 挂成
+`<iframe sandbox="allow-scripts" srcdoc="…">`。帧内脚本与包声明的 `.js` UI 脚本都
+逐段内联进 `srcdoc`，每段带本次挂载生成的 CSP nonce；**没有任何路径把包内代码
+import 进世界进程**。两个 webui 的规则与共享 `sandbox.ts` 由测试逐项对照，防止各抄
+一份后漂移。
+
+### 6.1 UI 文件与脚本的声明方式
+
+- `.html` / `.svg` 仍是 `ui` 类：根清单 `ui: [...]` 声明，模块用 `ui: <path>` 引用。
+- `.js` / `.mjs` 仍是 `code` 类（分类表不改）：根清单 `code: [...]` 声明，
+  模块用 `uiScript: <path>` 引用。它只进 `srcdoc` 的带 nonce 脚本，不进世界进程；
+  同一个文件不能既当模块 `code` 又当 `uiScript`（校验器拒绝）。
+- 帧拿到的只有 `window.humanlike.action(name, args)`；没有 `ctx.invoke`、没有 `ui`、
+  没有父页 DOM / storage / cookie。
+
+### 6.2 动作桥
+
+- 帧发 `{type:'humanlike-sandbox', id, payload:{kind:'action', action, args}}`；
+  父页校验 `event.source === iframe.contentWindow` 与消息 schema，按服务端下发的
+  白名单转发，并补齐 **pack id + 包版本 + module id**。
+- 壳在 `pack-ui` 的 invoke 分派处用与挂载计划同一份停用判据
+  （`moduleDisabledReason`）和当前挂载包复核：旧包版本、旧模块 id、停用模块的
+  请求一律拒绝。页面开着时停用模块，旧按钮的请求会在服务端失败。
+- 授权确认 / 拒绝 / 授予 / 撤销永远不经过桥：父页与壳各有一份独立的硬拒名单，
+  不依赖对方；真正的授权确认窗口只由壳的面板绘制。
+
 
 ## 7. 模块扩展
 
@@ -125,7 +148,13 @@ child-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; naviga
   文件分类与代码包 bundle 往返、签名通过/篡改/未签名/新键/变键、隔离级别保存与重问、
   block 不执行而 worker 执行、模块图越界/裸包名/图内文件被换、worker 读不到 env、
   installPreview 含 script 与 changed、iframe 属性与 `event.source` / schema 校验。
+- 包 UI 的测试：iframe 属性与 CSP 字符串、消息 schema 与 source 纯函数、服务端对
+  停用/旧包/旧模块 id 的拒绝、授权确认不可经桥转发、源码级断言包代码不被 import。
+  这些测试跑在 Node + jsdom 上：**jsdom 不是真沙箱**，它只能证明属性、字符串与
+  分派逻辑；浏览器里 opaque origin 的实际隔离没有端到端证明。
 - 模块代码的执行点：包启用（`start`）与用户确认隔离级别之后；未确认隔离级别时不执行。
   它不隔离文件、网络、密钥，只做故障隔离；子进程权限模型不挡网络。
-- iframe 挡不住父页自身已有的网络能力；当前没有包 UI 的执行点，接入时必须走 `createFrame`。
+- iframe 挡不住父页自身已有的网络能力；包 UI 帧的自我导航在浏览器上仍受 sandbox
+  令牌限制，但 `navigate-to` 目前不被主流浏览器支持，真正的边界是 sandbox 令牌与
+  CSP 的 connect-src / form-action / base-uri 全禁。
 - 动态构造的模块说明符、同进程内的恶意代码不在外层守卫的保证范围内。

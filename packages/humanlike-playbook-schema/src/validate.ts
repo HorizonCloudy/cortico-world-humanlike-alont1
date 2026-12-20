@@ -542,6 +542,7 @@ function validateModules(
   paths: readonly string[],
   panelKeys: ReadonlySet<string>,
   codeFiles: ReadonlySet<string>,
+  uiFiles: ReadonlySet<string>,
   implementations: ReadonlyMap<string, ImplementationInfo>,
   ctx: Ctx,
 ): ModuleManifest[] {
@@ -613,6 +614,57 @@ function validateModules(
       }
     }
 
+    // 沙箱 UI：HTML/SVG 必须由根清单 ui 声明；.js UI 仍属 code 类，
+    // 必须在根清单 code 里声明，但只内联进 srcdoc，不由世界进程 import。
+    let moduleUi: string | undefined
+    if (doc.ui !== undefined) {
+      if (typeof doc.ui !== 'string') {
+        ctx.add(ERROR_CODES.UI_DECL, 'ui 必须是包内 UI 文件路径（.html/.svg）', path, 'ui')
+      } else {
+        const normalized = normalizePath(doc.ui)
+        if (!normalized.ok) {
+          ctx.add(normalized.code, normalized.message, path, 'ui')
+        } else if (!uiFiles.has(normalized.path)) {
+          ctx.add(
+            ERROR_CODES.UI_DECL,
+            `模块 UI ${normalized.path} 没有在根清单 ui 里声明（或不是 .html/.svg）`,
+            path,
+            'ui',
+          )
+        } else {
+          moduleUi = normalized.path
+        }
+      }
+    }
+
+    let moduleUiScript: string | undefined
+    if (doc.uiScript !== undefined) {
+      if (typeof doc.uiScript !== 'string') {
+        ctx.add(ERROR_CODES.CODE_DECL, 'uiScript 必须是包内 .js/.mjs 路径', path, 'uiScript')
+      } else {
+        const normalized = normalizePath(doc.uiScript)
+        if (!normalized.ok) {
+          ctx.add(normalized.code, normalized.message, path, 'uiScript')
+        } else if (!codeFiles.has(normalized.path)) {
+          ctx.add(
+            ERROR_CODES.CODE_DECL,
+            `UI 脚本 ${normalized.path} 没有在根清单 code 里声明（或文件不存在）；它只进 srcdoc，不进世界进程`,
+            path,
+            'uiScript',
+          )
+        } else if (moduleCode !== undefined && moduleCode === normalized.path) {
+          ctx.add(
+            ERROR_CODES.CODE_DECL,
+            `uiScript 不能与模块 code 是同一个文件：${normalized.path} 不能既进世界进程又进沙箱`,
+            path,
+            'uiScript',
+          )
+        } else {
+          moduleUiScript = normalized.path
+        }
+      }
+    }
+
     const tools = validateTools(doc.tools, path, toolIds, implementations, ctx)
     if (tools.length === 0 && inject.length > 0 && inject.every((channel) => channel === 'tool_receipt')) {
       ctx.add(ERROR_CODES.INJECT_SHAPE, '没有绑定工具，不能只靠工具回执注入', path, 'inject')
@@ -630,6 +682,8 @@ function validateModules(
       ...(reads.length === 0 ? {} : { reads }),
       ...(requires.length === 0 ? {} : { requires }),
       ...(moduleCode === undefined ? {} : { code: moduleCode }),
+      ...(moduleUi === undefined ? {} : { ui: moduleUi }),
+      ...(moduleUiScript === undefined ? {} : { uiScript: moduleUiScript }),
       tools,
     })
   }
@@ -988,6 +1042,7 @@ export function validatePack(source: PackSource, options: ValidateOptions): Vali
     root.modulePaths,
     root.panelKeys,
     root.codeFiles,
+    root.uiFiles,
     options.implementations,
     ctx,
   )
