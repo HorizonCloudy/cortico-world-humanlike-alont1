@@ -24,6 +24,7 @@
  *   proactive/ 里判定，发送前还复核启用期与授权。
  */
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Language } from 'cortico/core/language.ts';
 import type {
@@ -4572,6 +4573,10 @@ export class HumanlikeRemakeWorld implements World {
     // preflight 与 start 各复读一次，不共用一次判断。
     const blocked = this.writerBlocked('start');
     if (blocked !== undefined) throw new Error(blocked);
+    // 诊断：宿主给的 packageDir 未必等于扩展包目录；内置包根是否存在一并记下。
+    host.log.info(
+      `人味·重制：packageDir=${this.opts.packageDir}（packs ${existsSync(join(this.opts.packageDir, 'packs')) ? '存在' : '不存在'}）`,
+    );
     // 启用期从 start 开始：B 级范围与 B/C 的单调过期锚点都绑它；stop 后失效。
     this.enablement.begin(this.clock.wallNow(), this.clock.monotonicMs());
     this.host = host;
