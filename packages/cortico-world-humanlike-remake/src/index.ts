@@ -3,6 +3,8 @@
  * id 与 npm 包名分开：包 cortico-world-humanlike-remake，World id humanlike-remake。
  */
 import type { WorldDefinition } from 'cortico/world.ts';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SCHEMA_VERSION } from 'humanlike-playbook-schema';
 import { HUMANLIKE_REMAKE_DEFAULTS, type HumanlikeRemakeSection } from './config.ts';
 import { FFA_PAIRING_DEFAULTS } from './ffa-pairing/types.ts';
@@ -15,6 +17,13 @@ import { DEBUG_SUMMARY, DEBUG_TOOL_DESCRIPTION, DEBUG_TOOL_PARAMETERS, TOOL_DEBU
 import { TURN_NOTE_TAGS, TURN_NOTE_TYPE } from './turn.ts';
 import { packageVersionOf, registerWorldVersion, versionConflict } from './version-registry.ts';
 import { HumanlikeRemakeWorld, TOOL_EXEC, TOOL_LIST } from './world.ts';
+
+/**
+ * 扩展自己的包根。宿主给 World 的 `ctx.packageDir` 是 bot 部署目录
+ * （实测为 resources/app/build/cortico/bots/<bot>），不是扩展包目录，
+ * 不能用来找随壳分发的 Playbook。入口在 src/ 或打包后的 dist/，上一级就是包根。
+ */
+const EXTENSION_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 /** 本包的版本登记：模块加载即写入；preflight 与同进程其它 World 的登记比对。 */
 const SELF_VERSION = registerWorldVersion({
@@ -45,7 +54,7 @@ export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
       cfg: ctx.cfg,
       botDir: ctx.botDir,
       dataDir: ctx.dataDir,
-      packageDir: ctx.packageDir,
+      packageDir: EXTENSION_ROOT,
       timezone: ctx.timezone,
       // 完整性签名密钥优先来自部署 .env；拿不到时壳退回 0600 本地密钥文件并告警。
       secret: (name) => ctx.secret(name),
