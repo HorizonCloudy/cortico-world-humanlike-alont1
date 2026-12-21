@@ -664,6 +664,17 @@ export function readLogs(records: readonly DeveloperLogEntry[], requestsArg: unk
           }
           continue
         }
+        // 解开链接之后再查一次名字：audit.log 指向同目录的 .env 也不能读。
+        const realName = basename(targetReal)
+        if (isEnvFile(realName) || realName.startsWith('.')) {
+          refusal = {
+            ok: false,
+            basename: name,
+            code: DEVELOPER_ERROR_CODES.LOG_FILE,
+            reason: '.env 与隐藏文件不当普通日志读（符号链接指向的也算）',
+          }
+          continue
+        }
         let stats
         try {
           stats = statSync(targetReal)

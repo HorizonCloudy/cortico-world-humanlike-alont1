@@ -23,9 +23,18 @@ export class FakeElement {
   onClick: (() => unknown) | undefined;
   onInput: ((value: string) => void) | undefined;
   onChange: ((value: string) => void) | undefined;
+  readonly attributes: Record<string, string> = {};
 
   constructor(tag: string) {
     this.tag = tag;
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attributes[name] = String(value);
+  }
+
+  getAttribute(name: string): string | null {
+    return Object.hasOwn(this.attributes, name) ? this.attributes[name]! : null;
   }
 
   get classList(): { add(name: string): void; remove(name: string): void } {
@@ -134,7 +143,8 @@ export function makePanelContext(options: PanelContextOptions = {}) {
       return { el, body, note: h('div'), desc: opts.desc === undefined ? null : h('div', null, opts.desc) };
     },
     rowbar: () => h('div', 'rowbar'),
-    msgline: () => h('div', 'msgline'),
+    // 与宿主 msgline(doc, text, bad) 一致：带文案时就要渲染出来。
+    msgline: (text?: string, bad?: boolean) => h('div', bad === true ? 'msgline bad' : 'msgline', text ?? ''),
     button,
     copyButton: (text: string | (() => string)) => {
       const element = h('button', null, '复制');

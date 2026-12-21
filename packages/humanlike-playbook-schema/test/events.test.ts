@@ -633,3 +633,24 @@ test('链：作用域哈希稳定且区分不同范围', () => {
   assert.notEqual(scopeHash(scopeOf()), scopeHash(scopeOf({ session: 's2' })))
   assert.match(scopeHash(scopeOf()), /^[0-9a-f]{8}$/)
 })
+
+test('字段叫 constructor：没写就是没写，不查原型上的函数', () => {
+  const optional = emitOf({ name: 'm1.probe', fields: { constructor: fieldOf('constructor', 'string') } })
+  const empty = validateEventPayload(optional, {})
+  assert.equal(empty.ok, true, JSON.stringify(empty))
+  const filled = validateEventPayload(optional, { constructor: 'x' })
+  assert.equal(filled.ok, true, JSON.stringify(filled))
+
+  const required = emitOf({
+    name: 'm1.probe',
+    fields: { constructor: fieldOf('constructor', 'string', { required: true }) },
+  })
+  const resolved = resolveEmitPayload({
+    declaration: required,
+    spec: {},
+    limits: EVENT_HARD_LIMITS,
+    readState: () => undefined,
+  })
+  assert.equal(resolved.ok, false)
+  if (!resolved.ok) assert.match(resolved.reason, /缺少必填字段/)
+})

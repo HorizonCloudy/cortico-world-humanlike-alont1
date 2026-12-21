@@ -45,6 +45,7 @@ import { executeRules } from './declarative-actions.ts'
 import type { CollectionActionPort } from './declarative-collections.ts'
 import { executeMachine } from './declarative-machine.ts'
 import type { DataPlanePort } from './data-plane.ts'
+import type { StateWriteObserver } from './declarative-state.ts'
 import type { RecordIntegrity } from './integrity.ts'
 import type { LoadedPack } from './loader.ts'
 import { ModuleStateStore, type ImplementationState } from './state.ts'
@@ -77,6 +78,8 @@ export interface ModuleEventEnv {
   readonly integrity?: RecordIntegrity
   readonly now: number
   readonly retentionDays?: number
+  /** 状态写入观察：after-state 的 armedAt 靠它记下/清掉。 */
+  readonly stateObserver?: StateWriteObserver
   readonly signal?: AbortSignal
   readonly facts: ReadonlySet<string>
   readonly evaluable: ReadonlySet<string>
@@ -244,6 +247,8 @@ export class ModuleEventBus {
     if (env.signal?.aborted === true) {
       return { kind: 'aborted', reason: '调用已中止：事件处理器不执行' }
     }
+    /** 信号可能在处理器执行期间才中止：现读一次，不用入口处的判定结果。 */
+    const abortedNow = (): boolean => env.signal?.aborted === true
     const resolved = handlerRules(module, step.handler)
     if (!resolved.ok) {
       return { kind: 'skipped', reason: resolved.reason, code: EVENT_REASONS.UNKNOWN }
@@ -281,6 +286,7 @@ export class ModuleEventBus {
         ...(env.integrity === undefined ? {} : { integrity: env.integrity }),
         now: env.now,
         ...(env.retentionDays === undefined ? {} : { retentionDays: env.retentionDays }),
+        ...(env.stateObserver === undefined ? {} : { stateObserver: env.stateObserver }),
         permissions: effectivePermissions,
         authorizedLevel: env.level,
         facts: env.facts,
@@ -321,6 +327,7 @@ export class ModuleEventBus {
               ...(env.integrity === undefined ? {} : { integrity: env.integrity }),
               now: env.now,
               ...(env.retentionDays === undefined ? {} : { retentionDays: env.retentionDays }),
+              ...(env.stateObserver === undefined ? {} : { stateObserver: env.stateObserver }),
               permissions: effectivePermissions,
               authorizedLevel: env.level,
               facts: env.facts,
@@ -337,7 +344,22 @@ export class ModuleEventBus {
       const emissions = [...result.emissions, ...(machineResult?.emissions ?? [])]
       const stopReason = result.stopReason ?? machineResult?.stopReason
       if (result.kind === 'stopped' || machineResult?.kind === 'stopped') {
-        return { kind: 'aborted', reason: text }
+        // 只有真的中止才停整条链：循环与上限只截断本处理器，别的接收方照常收。
+        if (abortedNow()) return { kind: 'aborted', reason: text }
+        if (stopReason === 'propagation_limit') {
+          return { kind: 'executed', text, emissions, acted: executed }
+        }
+        return {
+          kind: 'failed',
+          reason: text,
+          acted: executed,
+          code:
+            stopReason === 'cycle'
+              ? EVENT_REASONS.LOOP
+              : stopReason === 'invalid_action'
+                ? EVENT_REASONS.HANDLER
+                : EVENT_REASONS.LIMIT,
+        }
       }
       if (result.kind === 'failed' || machineResult?.kind === 'failed') {
         return {

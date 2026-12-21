@@ -233,6 +233,14 @@ const DERIVED_FIELD = field({
   covered: false,
 })
 
+const TEMPLATES_FIELD = field({
+  key: 'templates',
+  label: '模板版柜声明',
+  description: '这个包自带的起稿版，每块写 name、version 与 files；文件只能是 data，指纹由共享包算。登记在壳的「内容 › 模板版柜」。',
+  type: 'textarea',
+  covered: false,
+})
+
 /** 包根清单的表单声明。 */
 export const ROOT_FORM_SECTION: FormSectionSpec = {
   kind: 'root',
@@ -263,7 +271,7 @@ export const ROOT_FORM_SECTION: FormSectionSpec = {
     {
       id: 'advanced',
       label: '进阶字段',
-      fields: [TESTS_SYNTAX_FIELD, DERIVED_FIELD],
+      fields: [TESTS_SYNTAX_FIELD, DERIVED_FIELD, TEMPLATES_FIELD],
     },
   ],
 }
@@ -377,15 +385,47 @@ export const MODULE_FORM_SECTION: FormSectionSpec = {
 /** 模块清单的路径形状：modules 下任意深度的 module.yaml。 */
 export const MODULE_FILE_PATTERN = /^modules\/(?:.*\/)?module\.ya?ml$/
 
+/**
+ * 根清单 modules 声明的模块清单路径。校验器按声明认模块，文件名不一定叫
+ * module.yaml；编辑面必须跟着声明走，否则会出现「表单说能改、写回说不认识」。
+ */
+export function declaredModulePaths(files: readonly PackFile[]): string[] {
+  const root = files.find((file) => file.path === ROOT_FILE)
+  if (root === undefined) return []
+  const parsed = parseFormDocument(root.path, root.text)
+  if (!parsed.ok) return []
+  const read = documentRecord(parsed.doc, root.path)
+  if (!read.ok) return []
+  const modules = read.record['modules']
+  if (!Array.isArray(modules)) return []
+  const paths: string[] = []
+  for (const item of modules) {
+    if (typeof item === 'string' && !paths.includes(item)) paths.push(item)
+  }
+  return paths
+}
+
+/** 是不是模块清单：按文件名形状，或根清单确实声明了它。 */
+export function isModuleFile(file: string, declared: readonly string[] = []): boolean {
+  return MODULE_FILE_PATTERN.test(file) || declared.includes(file)
+}
+
 /** 一个文件适用的表单声明；不是包根或模块清单时返回 undefined。 */
-export function formSectionSpec(file: string): FormSectionSpec | undefined {
+export function formSectionSpec(
+  file: string,
+  declared: readonly string[] = [],
+): FormSectionSpec | undefined {
   if (file === ROOT_FILE) return ROOT_FORM_SECTION
-  return MODULE_FILE_PATTERN.test(file) ? MODULE_FORM_SECTION : undefined
+  return isModuleFile(file, declared) ? MODULE_FORM_SECTION : undefined
 }
 
 /** 字段表里的一项；文件或字段不认识时返回 undefined。 */
-export function formFieldSpec(file: string, key: string): FormFieldSpec | undefined {
-  const section = formSectionSpec(file)
+export function formFieldSpec(
+  file: string,
+  key: string,
+  declared: readonly string[] = [],
+): FormFieldSpec | undefined {
+  const section = formSectionSpec(file, declared)
   if (section === undefined) return undefined
   for (const group of section.groups) {
     const found = group.fields.find((item) => item.key === key)
@@ -826,23 +866,11 @@ function sectionState(file: PackFile, spec: FormSectionSpec): FormSectionState {
 export function buildFormModel(files: readonly PackFile[]): FormModel {
   const byPath = new Map(files.map((file) => [file.path, file] as const))
   const sections: FormSectionState[] = []
-  const modulePaths: string[] = []
+  const modulePaths = declaredModulePaths(files)
 
   const rootFile = byPath.get(ROOT_FILE)
   if (rootFile !== undefined) {
     sections.push(sectionState(rootFile, ROOT_FORM_SECTION))
-    const parsed = parseFormDocument(rootFile.path, rootFile.text)
-    if (parsed.ok) {
-      const read = documentRecord(parsed.doc, rootFile.path)
-      if (read.ok) {
-        const modules = read.record['modules']
-        if (Array.isArray(modules)) {
-          for (const item of modules) {
-            if (typeof item === 'string' && !modulePaths.includes(item)) modulePaths.push(item)
-          }
-        }
-      }
-    }
   }
 
   for (const file of files) {
@@ -958,6 +986,7 @@ export function applyFormEdits(
   }
 
   const output = [...files]
+  const declared = declaredModulePaths(files)
   const problems: FormProblem[] = []
 
   for (const [file, fileEdits] of byFile) {
@@ -970,7 +999,7 @@ export function applyFormEdits(
       })
       continue
     }
-    const spec = formSectionSpec(file)
+    const spec = formSectionSpec(file, declared)
     if (spec === undefined) {
       problems.push({
         code: FORM_ERROR_CODES.PATH,
@@ -996,7 +1025,7 @@ export function applyFormEdits(
     let fileFailed = false
 
     for (const edit of fileEdits) {
-      const fieldSpec = formFieldSpec(file, edit.key)
+      const fieldSpec = formFieldSpec(file, edit.key, declared)
       if (fieldSpec === undefined || !fieldSpec.covered) {
         problems.push({
           code: FORM_ERROR_CODES.UNKNOWN_FIELD,
@@ -1060,7 +1089,7 @@ export function applyFormEdits(
     }
     if (fidelityProblem === undefined) {
       for (const edit of fileEdits) {
-        const fieldSpec = formFieldSpec(file, edit.key)
+        const fieldSpec = formFieldSpec(file, edit.key, declared)
         if (fieldSpec === undefined) continue
         const expected = formValueOf(fieldSpec, edit.value).value
         const actual = formValueOf(fieldSpec, checkRead.record[edit.key]).value

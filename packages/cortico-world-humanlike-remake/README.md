@@ -1,6 +1,6 @@
 # cortico-world-humanlike-remake
 
-人味·重制的执行壳：一个通用 World，对模型只暴露 `humanlike_list` 与 `humanlike_exec`。
+人味·重制的执行壳：一个通用 World，对模型只暴露 `humanlike_list`、`humanlike_exec` 与只读的 `humanlike_debug`。
 
 - World id：`humanlike-remake`（npm 包名 `cortico-world-humanlike-remake`）
 - World API：6
@@ -87,7 +87,7 @@
 
 ## 声明式工具（#54）
 
-模块可以在清单的 `tools` 里声明两种条目：实现绑定（`implementation`，旧形状）或声明式工具（`id`、`description`、`permissions`、`input`、`actions`、`result`）。模型仍然只看到 `humanlike_list` 与 `humanlike_exec` 两个工具：声明式工具是 `humanlike_exec` 的内层数据，id 在 `humanlike_list` 里列出，不占模型工具名空间。
+模块可以在清单的 `tools` 里声明两种条目：实现绑定（`implementation`，旧形状）或声明式工具（`id`、`description`、`permissions`、`input`、`actions`、`result`）。模型仍然只看到 `humanlike_list`、`humanlike_exec` 与只读的 `humanlike_debug` 三个工具：声明式工具是 `humanlike_exec` 的内层数据，id 在 `humanlike_list` 里列出，不占模型工具名空间。
 
 - **判别与唯一性**：条目有 `implementation` 就是实现绑定；没有就是声明式工具。两种 id 共用 pack 级唯一集合，必须是 1–128 位字母、数字或 `. _ -`，不得占用 `humanlike_` 前缀，也不得与 `humanlike_list` / `humanlike_exec` 同名。
 - **输入子集**：`input` 只收宿主 `checkArgs` 真正执行的键（`type: object`、`properties`、`required`、`additionalProperties`；属性只收 `type` 与说明性的 `description`）。`enum` / `min` / `max` / `pattern` / `items` 等关键字和未知 type 名静态拒绝。校验函数只在共享包 `src/tools.ts` 一处，壳、加载器与工坊共用。

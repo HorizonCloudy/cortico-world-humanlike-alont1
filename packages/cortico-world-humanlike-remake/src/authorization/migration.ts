@@ -389,6 +389,16 @@ export class GrantMigrationTracker {
     return this.last;
   }
 
+  /**
+   * 安装管线已经按这份确认过的计划迁移完授权：把基线推到当前包并记下这份报告。
+   * 否则随后的刷新会拿「已经迁完的台账」再算一次，得到空计划把真报告盖掉。
+   */
+  acknowledge(current: PackObservation, preview: GrantMigrationPreview): void {
+    this.seen = current;
+    this.pendingFrom = undefined;
+    this.last = preview;
+  }
+
   /** 观察当前包状态；返回本次真正执行过的迁移（没有动作时 undefined）。 */
   observe(current: PackObservation): GrantMigrationRun | undefined {
     const previous = this.seen;

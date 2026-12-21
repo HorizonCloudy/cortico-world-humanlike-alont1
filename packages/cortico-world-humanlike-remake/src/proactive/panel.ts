@@ -72,6 +72,9 @@ const METHODS: Readonly<Record<string, ProactiveMethod>> = {
   },
 };
 
+/** 主动联系面板方法名；装订台的转发允许表与测试都从这里取。 */
+export const PROACTIVE_PANEL_METHODS: readonly string[] = Object.keys(METHODS);
+
 export function invokeProactive(
   scheduler: ProactiveScheduler,
   env: ProactivePanelEnvironment,

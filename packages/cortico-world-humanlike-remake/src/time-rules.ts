@@ -276,6 +276,8 @@ export class TimeRulesEngine {
   private active = false;
   private generation = 0;
   private inflight = false;
+  /** 模块轮转起点：每次 tick 前移，保证超过上限的模块也轮得到。 */
+  private moduleCursor = 0;
   private readonly caches = new Map<string, ModuleCache>();
 
   constructor(opts: TimeRulesEngineOptions) {
@@ -394,7 +396,8 @@ export class TimeRulesEngine {
   observeStateWrite(notice: StateWriteNotice): void {
     if (!this.active) return;
     try {
-      const pack = this.opts.pack();
+      // 与 tickOnce 同一份归属判定：扩展包的模块要认它自己的包，否则缓存键对不上。
+      const pack = this.opts.packOf?.(notice.moduleId) ?? this.opts.pack();
       if (pack === undefined) return;
       const module = this.opts.modules().find((item) => item.id === notice.moduleId);
       if (module === undefined) return;
@@ -531,10 +534,16 @@ export class TimeRulesEngine {
     if (primary === undefined && this.opts.packOf === undefined) {
       return { evaluated: 0, intents: 0, blocked, skipped: true };
     }
-    const modules = this.opts
+    const withRules = this.opts
       .modules()
-      .filter((module) => (module.timeRules ?? []).length > 0)
-      .slice(0, TIME_MAX_MODULES_PER_TICK);
+      .filter((module) => (module.timeRules ?? []).length > 0);
+    // 每次 tick 换起点轮转：固定取前 8 个会让第 9 个模块永远轮不到。
+    const start = withRules.length === 0 ? 0 : this.moduleCursor % withRules.length;
+    this.moduleCursor = (this.moduleCursor + TIME_MAX_MODULES_PER_TICK) % Math.max(1, withRules.length);
+    const modules = Array.from(
+      { length: Math.min(TIME_MAX_MODULES_PER_TICK, withRules.length) },
+      (_, index) => withRules[(start + index) % withRules.length]!,
+    );
     // 没有时间规则：一次比较都不做，也不读任何存档。
     if (modules.length === 0) return { evaluated: 0, intents: 0, blocked, skipped: true };
 
@@ -589,14 +598,27 @@ export class TimeRulesEngine {
         );
       }
 
+      // 全包上限已经用尽：判定都不做，否则 occurrence 前进而意图丢了（每天规则当天不再重试）。
+      if (intents >= TIME_MAX_INTENTS_PER_TICK) {
+        blocked.push(`${module.id}：本次 tick 意图数已达全包上限，整个模块留到下次`);
+        continue;
+      }
       this.reconcile(pack, module, cache, nowMs);
 
       const rules = module.timeRules ?? [];
+      const before = cache.occurrences;
       const result = evaluateTimeRules({
         rules,
         facts: { nowMs, local },
         occurrences: cache.occurrences,
-        ...(module.timeLimits === undefined ? {} : { limits: module.timeLimits }),
+        // 只给剩余预算：解释器据此截断，不会产出登记不下的意图（包声明的更小上限仍然优先）。
+        limits: {
+          ...(module.timeLimits ?? {}),
+          maxIntentsPerTick: Math.min(
+            module.timeLimits?.maxIntentsPerTick ?? TIME_MAX_INTENTS_PER_TICK,
+            TIME_MAX_INTENTS_PER_TICK - intents,
+          ),
+        },
         observations: this.observationsOf(rules, cache.occurrences),
         ...(cache.lastSeenAt === undefined ? {} : { lastSeenAt: cache.lastSeenAt }),
       });
@@ -630,6 +652,15 @@ export class TimeRulesEngine {
           intents += 1;
         } else {
           blocked.push(`${module.id}/${intent.ruleId}：${outcome.text}`);
+          // 登记失败且不是重复：把这条 occurrence 退回 tick 前，下次还能重试。
+          if (outcome.dedupe !== true) {
+            const previous = before[intent.occurrenceKey];
+            const restored = { ...cache.occurrences };
+            if (previous === undefined) delete restored[intent.occurrenceKey];
+            else restored[intent.occurrenceKey] = previous;
+            cache.occurrences = restored;
+            cache.dirty = true;
+          }
         }
       }
 
@@ -678,6 +709,11 @@ export class TimeRulesEngine {
         .filter((entry) => (entry.value as unknown) === (schedule.value as unknown))
         .sort((a, b) => b.at - a.at);
       const latest = matching[0];
+      // 清之前先记下这条规则原来的起算：重启不重新计时（下面的 stripping 会把它抹掉）。
+      const prevArmed =
+        latest === undefined
+          ? undefined
+          : cache.occurrences[timeOccurrenceKey(rule.id, latest.scopeKey)]?.armedAt;
       // 同一规则只保留一个 armedAt：先清掉其它作用域的旧起算。
       const prefix = `${rule.id}@`;
       const next: Record<string, TimeOccurrence> = {};
@@ -699,7 +735,7 @@ export class TimeRulesEngine {
         // 停机期间已过到期时刻：夹到当前时刻，不立即补发，也不无限等待；
         // 已经有 armedAt 的记录保持原值（重启不重新计时）。
         const due = latest.at + schedule.minutes * MINUTE_MS;
-        const armedAt = record.armedAt ?? (due <= nowMs ? nowMs : latest.at);
+        const armedAt = record.armedAt ?? prevArmed ?? (due <= nowMs ? nowMs : latest.at);
         cache.occurrences = {
           ...cache.occurrences,
           [key]: { ...record, armedAt, seenAt: nowMs, scope: latest.scopeText },
@@ -758,7 +794,8 @@ export class TimeRulesEngine {
     ).toISOString();
     return this.opts.enqueue(
       {
-        eventKey: intent.eventKey,
+        // 共享解释器不知道模块身份：同名规则在这里带上包/模块前缀才不会撞键。
+        eventKey: `${pack.id}/${module.id}:${intent.eventKey}`,
         content: intent.content,
         reason: intent.reason,
         expiresAt,

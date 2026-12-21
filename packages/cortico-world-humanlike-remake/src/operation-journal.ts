@@ -20,6 +20,7 @@ import type { Clock } from './clock.ts';
 import {
   receiptKey,
   replayText,
+  sameDedupe,
   type Receipt,
   type ReceiptBase,
   type ReceiptStore,
@@ -155,7 +156,7 @@ export class OperationJournal {
   join(base: ReceiptBase, signal: AbortSignal | undefined): Promise<ToolOutcome> | undefined {
     const entry = this.inflight.get(receiptKey(base.sessionId, base.operationId));
     if (entry === undefined) return undefined;
-    if (entry.dedupeKey !== base.dedupeKey) {
+    if (!sameDedupe(base, entry.dedupeKey)) {
       return Promise.resolve(
         execRejection(`operationId ${base.operationId} 已用于另一次调用（去重键不同），拒绝执行`),
       );
@@ -175,7 +176,7 @@ export class OperationJournal {
   unresolved(base: ReceiptBase): ToolOutcome | undefined {
     const known = this.unresolvedOperations.get(receiptKey(base.sessionId, base.operationId));
     if (known === undefined) return undefined;
-    if (known !== base.dedupeKey) {
+    if (!sameDedupe(base, known)) {
       return execRejection(`operationId ${base.operationId} 已用于另一次调用（去重键不同），拒绝执行`);
     }
     return execFailure(
@@ -186,11 +187,11 @@ export class OperationJournal {
   /** 已有回执（同一 operationId）：成功回结果，失败回原因，未完成/未知只回人工核对。 */
   replay(base: ReceiptBase): ToolOutcome | undefined {
     const receipt = this.deps.receipts.get(base.sessionId, base.operationId);
-    return receipt === undefined ? undefined : this.replayReceipt(receipt, base.dedupeKey);
+    return receipt === undefined ? undefined : this.replayReceipt(receipt, base);
   }
 
-  private replayReceipt(receipt: Receipt, dedupeKey: string): ToolOutcome {
-    if (receipt.dedupeKey !== dedupeKey) {
+  private replayReceipt(receipt: Receipt, base: ReceiptBase): ToolOutcome {
+    if (!sameDedupe(base, receipt.dedupeKey)) {
       return execRejection(
         `operationId ${receipt.operationId} 已用于另一次调用（去重键不同），拒绝执行`,
       );
@@ -204,7 +205,7 @@ export class OperationJournal {
    * 成功直接返回结果；未完成/未知拒绝并让人工核对；只有全是确定失败才放行重试。
    */
   duplicate(base: ReceiptBase): ToolOutcome | undefined {
-    const priors = this.deps.receipts.findByDedupeKey(base.dedupeKey);
+    const priors = this.deps.receipts.findByDedupeKey(base.dedupeKey, base.legacyDedupeKey);
     if (priors.length === 0) return undefined;
     const succeeded = priors.find((item) => item.status === 'succeeded');
     if (succeeded !== undefined) return { text: succeeded.text };

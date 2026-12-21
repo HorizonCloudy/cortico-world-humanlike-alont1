@@ -9,6 +9,7 @@
  */
 import { termCount, termCountInOtherGroups } from './store.ts';
 import { personScopeVisible } from './scope.ts';
+import { refreshGroupSummary } from './group.ts';
 import {
   SOCIAL_MAX_CANDIDATES_PER_SYNC,
   SOCIAL_MAX_EXAMPLES,
@@ -25,7 +26,7 @@ import {
   type SocialData,
   type SocialScopeLike,
 } from './types.ts';
-import { clamp01, pmi, weekKey } from './text.ts';
+import { clamp01, pmi, redactSocialText, weekKey } from './text.ts';
 import { contextOf, termView } from './analyze.ts';
 
 /**
@@ -44,7 +45,7 @@ export interface CandidateOptions {
 export function knownTerm(data: SocialData, term: string): boolean {
   return (
     data.lexicon.some((entry) => entry.term === term) ||
-    data.review.some((item) => item.term === term && item.status === 'pending')
+    data.review.some((item) => item.term === term)
   );
 }
 
@@ -267,11 +268,13 @@ export function approveReview(data: SocialData, id: string, meaning?: string, at
   if (existing !== undefined) {
     existing.status = 'approved';
     existing.updatedAt = at;
-    if (meaning !== undefined && meaning.trim() !== '') existing.meaning = meaning.trim().slice(0, SOCIAL_MEANING_MAX);
+    if (meaning !== undefined && meaning.trim() !== '') {
+      existing.meaning = redactSocialText(meaning).slice(0, SOCIAL_MEANING_MAX);
+    }
     return existing;
   }
   const view = item.scope === 'group' ? termView(data, `group:${item.scopeId}`, item.term) : undefined;
-  const cleanMeaning = (meaning ?? '').trim();
+  const cleanMeaning = redactSocialText(meaning ?? '');
   const suggestion = cleanMeaning !== '' ? cleanMeaning : item.suggestion.startsWith('（待补充') ? '' : item.suggestion;
   const weeks = view === undefined ? [] : Object.values(view.weeks);
   const avgWeek = weeks.reduce((sum, count) => sum + count, 0) / Math.max(1, weeks.length);
@@ -296,10 +299,9 @@ export function approveReview(data: SocialData, id: string, meaning?: string, at
     updatedAt: at,
   };
   data.lexicon.push(entry);
-  if (entry.scope === 'group') {
-    const group = data.groups[entry.scopeId];
-    if (group !== undefined && !group.inJokeIds.includes(entry.id)) group.inJokeIds.push(entry.id);
-  }
+  // 群条目批准后立刻重算派生字段：内部梗只认 in-joke 类型，摘要与口风也跟着更新。
+  // 工具与面板走同一条路径，不再各推一次 id。
+  if (entry.scope === 'group') refreshGroupSummary(data, entry.scopeId);
   return entry;
 }
 

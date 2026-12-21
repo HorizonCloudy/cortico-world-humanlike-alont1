@@ -178,11 +178,13 @@ function replayTimeRules(input: {
   readonly timezone: string;
   readonly values: Readonly<Record<string, unknown>>;
   readonly occurrences: TimeOccurrences;
+  readonly lastSeenAt?: number;
 }):
   | {
       readonly intents: SimulatedTimeIntent[];
       readonly blocked: SimulatedTimeBlock[];
       readonly occurrences: TimeOccurrences;
+      readonly rolledBack: boolean;
     }
   | undefined {
   const rules = input.module.timeRules ?? [];
@@ -204,6 +206,7 @@ function replayTimeRules(input: {
     occurrences: input.occurrences,
     ...(input.module.timeLimits === undefined ? {} : { limits: input.module.timeLimits }),
     observations,
+    ...(input.lastSeenAt === undefined ? {} : { lastSeenAt: input.lastSeenAt }),
   });
   return {
     intents: result.intents.map((intent) => ({ ...intent, moduleId: input.module.id })),
@@ -214,6 +217,7 @@ function replayTimeRules(input: {
       reason: block.reason,
     })),
     occurrences: result.occurrences,
+    rolledBack: result.rolledBack,
   };
 }
 
@@ -478,6 +482,8 @@ export function simulateConversation(options: SimulateOptions): SimulatedTurn[] 
   )
   // 时间规则的 occurrence 跨轮保留：这一轮触发后，下一轮看到的是同一份去重键与起算时刻。
   let timeOccurrences: Record<string, TimeOccurrences> = {}
+  // 每个模块上次看到的时刻：时钟回拨要判得出来，与壳的 tick 同一规则。
+  const timeLastSeenAt: Record<string, number> = {}
   const turns: SimulatedTurn[] = []
   options.turns.forEach((turn, index) => {
     const triggers = [...new Set(turn.triggers ?? [])]
@@ -500,12 +506,18 @@ export function simulateConversation(options: SimulateOptions): SimulatedTurn[] 
     const atMs = turn.at === undefined ? undefined : Date.parse(turn.at)
     const tickAt = atMs !== undefined && Number.isFinite(atMs) ? atMs : undefined
 
-    for (const mountedModule of plan.mounted) {
-      const module = byId.get(mountedModule.id)
-      if (module === undefined) continue
-      mounted.push(module.id)
-      // 时间回放先于本轮的规则：用的是这一轮开始时的状态值（与壳的 tick 独立于工具调用一致）。
-      if (tickAt !== undefined) {
+    // 时间回放先于本轮的规则，而且用**无上下文计划**：壳的时间 tick 独立于当轮触发词
+    // （always / speaker_unknown）。跟着当轮计划走会两头都错：at-only 轮漏掉壳会触发的模块，
+    // 带 direct_request 的轮又会触发壳根本不挂载的模块。
+    if (tickAt !== undefined) {
+      const timePlan = planTurn(options.modules, {
+        triggers: new Set(['speaker_unknown']),
+        disabledModules: new Set(turn.disabled ?? []),
+        unauthorizedModules: new Set(turn.unauthorized ?? []),
+      })
+      for (const entry of timePlan.mounted) {
+        const module = byId.get(entry.id)
+        if (module === undefined) continue
         // 与壳的读路径同一规则：显式值优先，其余按声明默认值解析。
         const valuesAtTick: Record<string, unknown> = {}
         for (const declaration of module.state ?? []) {
@@ -520,13 +532,24 @@ export function simulateConversation(options: SimulateOptions): SimulatedTurn[] 
           timezone,
           values: valuesAtTick,
           occurrences: timeOccurrences[module.id] ?? {},
+          ...(timeLastSeenAt[module.id] === undefined
+            ? {}
+            : { lastSeenAt: timeLastSeenAt[module.id] }),
         })
         if (replay !== undefined) {
           timeOccurrences = { ...timeOccurrences, [module.id]: replay.occurrences }
+          // 回拨这一 tick 不推进锚点：等时钟追平，与壳一致。
+          if (!replay.rolledBack) timeLastSeenAt[module.id] = tickAt
           timeIntents.push(...replay.intents)
           timeBlocked.push(...replay.blocked)
         }
       }
+    }
+
+    for (const mountedModule of plan.mounted) {
+      const module = byId.get(mountedModule.id)
+      if (module === undefined) continue
+      mounted.push(module.id)
       if ((module.rules ?? []).length === 0 && module.machine === undefined) continue
       const result = replayModule(
         module,

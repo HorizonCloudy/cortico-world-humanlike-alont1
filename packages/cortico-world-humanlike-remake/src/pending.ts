@@ -372,6 +372,18 @@ export class PendingStore {
    * 先落盘、后更新内存：写权守卫拒绝或写盘失败时，内存与文件都不变。
    * 落盘前清掉已过期的记录，并按上限保留最近的。
    */
+  /**
+   * 落盘已成功后的基线通知：它失败不能把已提交的事务报成失败。
+   * 基线没记上时守卫下次会看到指纹不符并转只读（fail-closed），不回滚已落盘的内容。
+   */
+  private notifyWrite(): void {
+    try {
+      this.onWrite?.();
+    } catch {
+      // 只影响「下次要重建基线」的判断，不影响这笔已经落盘的写入。
+    }
+  }
+
   private commit(next: Map<string, PendingRequest>, now: Date): void {
     const blocked = this.guard();
     if (blocked !== undefined) throw new Error(`写待确认队列被拒：${blocked}`);
@@ -391,10 +403,10 @@ export class PendingStore {
       ...(integrity === undefined ? {} : { integrity: { version: 1, algorithm: 'hmac-sha256' } }),
     };
     writeJsonFile(this.path, body);
-    this.onWrite?.();
     this.entries = pruned;
     this.legacyUnsigned = false;
     this.sawSigned = integrity !== undefined;
+    this.notifyWrite();
   }
 
   /**
@@ -419,7 +431,7 @@ export class PendingStore {
       integrity: { version: 1, algorithm: 'hmac-sha256' },
     };
     writeJsonFile(this.path, body);
-    this.onWrite?.();
+    this.notifyWrite();
     this.refresh();
     return true;
   }

@@ -16,15 +16,31 @@ const ACCOUNT = 'account';
 const EDITOR = 'editor';
 const DEVELOPER = 'developer';
 
+/** 状态行的读屏角色：常态 polite，报错按 alert 立刻播报。 */
+function announce(node, bad) {
+  node.setAttribute?.('role', bad === true ? 'alert' : 'status');
+  node.setAttribute?.('aria-live', bad === true ? 'assertive' : 'polite');
+}
+
+/** 内联报错行：同样要能被读屏软件听到。 */
+function badLine(ui, text) {
+  const node = ui.msgline(text, true);
+  announce(node, true);
+  return node;
+}
+
 /** 各面板共用的状态行与 RPC 包装：不各抄一段。 */
 function panelKit(ctx, status) {
+  announce(status, false);
   const showError = (error) => {
     status.textContent = String(error);
     status.classList.add('bad');
+    announce(status, true);
   };
   const showOk = (text) => {
     status.textContent = text;
     status.classList.remove('bad');
+    announce(status, false);
   };
   const call = (method, args) => ctx.invoke(method, args === undefined ? [] : args);
   return { showError, showOk, call };
@@ -172,7 +188,7 @@ function mountAccount(ctx) {
             resetAttempt();
             renderLogin();
             showOk('已登出；手填的 author 不受影响。');
-            await load();
+            await load({ quiet: true });
           }),
       });
       summary.append(logout);
@@ -217,7 +233,7 @@ function mountAccount(ctx) {
           resetAttempt();
           renderLogin();
           showOk(`已登录：${result.account}`);
-          await load();
+          await load({ quiet: true });
         }),
     });
     loginBody.append(
@@ -226,6 +242,19 @@ function mountAccount(ctx) {
       ui.field('回调地址', callbackInput),
       finish,
     );
+    // 没有取消口时，一次失败的回调就把「生成链接」永久禁用了。
+    const cancelFfa = ui.button('取消登录', {
+      variant: 'danger',
+      size: 'sm',
+      onClick: () =>
+        attemptAction(cancelFfa, async () => {
+          await call('cancel');
+          resetAttempt();
+          renderLogin();
+          showOk('已取消这次登录。');
+        }),
+    });
+    loginBody.append(cancelFfa);
   }
 
   function renderGithub() {
@@ -304,7 +333,7 @@ function mountAccount(ctx) {
         resetAttempt();
         renderLogin();
         showOk(`已登录：${result.account}`);
-        await load();
+        await load({ quiet: true });
         return;
       }
       if (result.status === 'pending') {
@@ -319,7 +348,7 @@ function mountAccount(ctx) {
       resetAttempt();
       renderLogin();
       showError(result.reason ?? result.status);
-      await load();
+      await load({ quiet: true });
     } catch (error) {
       resetAttempt();
       renderLogin();
@@ -329,13 +358,15 @@ function mountAccount(ctx) {
     }
   }
 
-  async function load() {
+  /** quiet：动作刚报过结果，这次刷新只更新数据，不覆盖状态行。 */
+  async function load(options) {
     try {
       const state = await call('state');
       // null 与 undefined 都当成「没有登录段」，渲染函数只判 null。
       login = state.login ?? null;
       renderSummary();
       renderLogin();
+      if (options?.quiet === true) return;
       if (login !== null && login.supported) showOk('账户面板已刷新。');
       else showOk(`未支持：${login?.unavailableReason ?? '未配置'}`);
     } catch (error) {
@@ -401,7 +432,17 @@ function mountEditor(ctx) {
   root.append(sheet.el);
 
   const status = ui.msgline();
-  const draftSelect = ui.select({ options: [], onChange: (value) => void open(value) });
+  const draftSelect = ui.select({
+    options: [],
+    onChange: (value) => {
+      if (!confirmDiscard()) {
+        draftSelect.value = current === null ? value : current.name;
+        return;
+      }
+      void open(value);
+    },
+  });
+  draftSelect.setAttribute('aria-label', '选择草稿');
   const refresh = ui.button('刷新草稿', { size: 'sm', onClick: () => void loadDrafts() });
   const toolbar = ui.rowbar();
   toolbar.append(draftSelect, refresh, status);
@@ -445,6 +486,13 @@ function mountEditor(ctx) {
 
   const pendingCount = () => edits.size + nodeEdits.length;
 
+  /** 切草稿与刷新都会丢掉未保存改动：先问一句（宿主没有 confirm 时不拦）。 */
+  function confirmDiscard() {
+    if (pendingCount() === 0) return true;
+    if (typeof confirm !== 'function') return true;
+    return confirm(`还有 ${pendingCount()} 处未保存改动，切换或刷新草稿会丢掉。确定继续？`);
+  }
+
   // 离开拦截：有未保存改动时先提示（宿主没有 guardLeave 时退化为仅提示）。
   ctx.guardLeave?.(() =>
     pendingCount() === 0
@@ -469,6 +517,7 @@ function mountEditor(ctx) {
   }
 
   async function loadDrafts() {
+    if (!confirmDiscard()) return;
     try {
       const result = await call('drafts');
       if (!result.ok) throw new Error(errorText(result));
@@ -483,14 +532,23 @@ function mountEditor(ctx) {
         }),
       );
       if (names.length === 0) {
+        // 目录空了就不能再留着上一份草稿的未保存改动与保存通道。
+        current = null;
+        edits = new Map();
+        nodeEdits = [];
+        nodeModel = { files: [] };
+        errors = new Map();
+        nodeErrors = new Map();
+        draftSelect.value = '';
         body.replaceChildren(ui.placeholder('草稿目录里还没有草稿：先用导入或模板建一个。'));
         previewBody.replaceChildren();
         showOk('草稿目录为空。');
         return;
       }
-      const first = names[0];
-      draftSelect.value = first;
-      await open(first);
+      // 刷新不跳草稿：当前草稿还在列表里就留在它上面。
+      const next = current !== null && names.includes(current.name) ? current.name : names[0];
+      draftSelect.value = next;
+      await open(next);
     } catch (error) {
       showError(error);
     }
@@ -499,11 +557,14 @@ function mountEditor(ctx) {
   async function open(name) {
     if (!name) return;
     const mine = ++loadSequence;
+    // 换草稿也作废在途的节点预览：旧草稿的回执不能画到新草稿上。
+    nodeSequence += 1;
     try {
       const result = await call('read', [{ name }]);
       if (mine !== loadSequence) return;
       if (!result.ok) throw new Error(errorText(result));
       current = result;
+      draftSelect.value = name;
       edits = new Map();
       nodeEdits = [];
       nodeModel = result.nodeModel ?? { files: [] };
@@ -519,6 +580,8 @@ function mountEditor(ctx) {
       const issues = Array.isArray(result.issues) ? result.issues.length : 0;
       showOk(`已读取 ${name}：${result.files?.length ?? 0} 个文件，${issues} 处校验问题。`);
     } catch (error) {
+      // 读失败时 current 还是旧草稿：下拉不能停在新名字上，否则保存会写错草稿。
+      draftSelect.value = current?.name ?? '';
       showError(error);
     }
   }
@@ -546,7 +609,7 @@ function mountEditor(ctx) {
     const card = ui.sheet({ title: section.label, desc: section.description });
     body.append(card.el);
     if (section.problem) {
-      card.body.append(ui.msgline(`${section.problem.code}：${section.problem.reason}`, true));
+      card.body.append(badLine(ui, `${section.problem.code}：${section.problem.reason}`));
       return;
     }
     card.body.append(ui.h('div', 'file-path mono', section.file));
@@ -612,15 +675,18 @@ function mountEditor(ctx) {
     }
 
     const errorLine = ui.h('div', 'field-error');
+    announce(errorLine, false);
     const showFieldError = (result) => {
       if (result === null) {
         errorLine.textContent = '';
         errorLine.classList.remove('bad');
+        announce(errorLine, false);
         errors.delete(key);
         return;
       }
       errorLine.textContent = `${result.code}：${result.reason}`;
       errorLine.classList.add('bad');
+      announce(errorLine, true);
       errors.set(key, result);
     };
     const known = errors.get(key);
@@ -697,6 +763,8 @@ function mountEditor(ctx) {
         onInput: (text) => update(text),
       });
     }
+    // 旁边那行 div 不是 label：控件自己要有可读名字，读屏才念得出来。
+    control.setAttribute('aria-label', field.label);
     wrap.append(control, errorLine);
     return wrap;
   }
@@ -706,6 +774,7 @@ function mountEditor(ctx) {
       showError('先选择一个草稿。');
       return;
     }
+    const mine = ++nodeSequence;
     previewBody.replaceChildren(ui.placeholder('预览中…'));
     try {
       const result = await call('preview', [
@@ -715,6 +784,12 @@ function mountEditor(ctx) {
           ...(nodeEdits.length === 0 ? {} : { nodeEdits }),
         },
       ]);
+      if (mine !== nodeSequence) return;
+      // 结构化失败既没有 problems 也没有 issues：不能落到「校验通过」那条分支。
+      if (result.ok !== true && !Array.isArray(result.problems) && !Array.isArray(result.issues)) {
+        previewBody.replaceChildren(badLine(ui, errorText(result)));
+        return;
+      }
       if (result.nodeModel) nodeModel = result.nodeModel;
       previewBody.replaceChildren();
       const problems = result.problems ?? [];
@@ -753,7 +828,7 @@ function mountEditor(ctx) {
         previewBody.append(ui.h('pre', 'mono', file.text));
       }
     } catch (error) {
-      previewBody.replaceChildren(ui.msgline(String(error), true));
+      previewBody.replaceChildren(badLine(ui, String(error)));
     }
   }
 
@@ -797,15 +872,20 @@ function mountEditor(ctx) {
   /* ── 节点画布：只渲染共享包给的节点树，动作就是一条现成的改动 ── */
 
   function pushNodeEdit(edit) {
-    if (edit.op === 'set') {
+    // set/remove 说的是「这个字段最后是什么」：先摘掉同一字段的旧 set/remove 再追加。
+    // 原地替换会留下尾部的 remove，把「输入→清空→再输入」刚打的字删掉。
+    if (edit.op === 'set' || edit.op === 'remove') {
       const pathText = JSON.stringify(edit.path);
-      const index = nodeEdits.findIndex(
-        (item) => item.op === 'set' && item.file === edit.file && JSON.stringify(item.path) === pathText,
+      nodeEdits = nodeEdits.filter(
+        (item) =>
+          !(
+            (item.op === 'set' || item.op === 'remove') &&
+            item.file === edit.file &&
+            JSON.stringify(item.path) === pathText
+          ),
       );
-      if (index >= 0) {
-        nodeEdits[index] = edit;
-        return;
-      }
+      nodeEdits.push(edit);
+      return;
     }
     const signature = nodeEditSignature(edit);
     if (nodeEdits.some((item) => nodeEditSignature(item) === signature)) return;
@@ -831,7 +911,7 @@ function mountEditor(ctx) {
       const card = ui.sheet({ title: file.file, desc: '条件树 · 状态机 · UI 布局（同一份数据，不另立格式）' });
       body.append(card.el);
       if (file.problem) {
-        card.body.append(ui.msgline(`${file.problem.code}：${file.problem.reason}`, true));
+        card.body.append(badLine(ui, `${file.problem.code}：${file.problem.reason}`));
         continue;
       }
       if ((file.structures ?? []).length === 0) {
@@ -839,7 +919,7 @@ function mountEditor(ctx) {
         continue;
       }
       for (const structure of file.structures) card.body.append(renderNode(structure, 0));
-      if (file.truncated) card.body.append(ui.msgline('节点太多，只展开了前一部分。', true));
+      if (file.truncated) card.body.append(badLine(ui, '节点太多，只展开了前一部分。'));
     }
   }
 
@@ -881,10 +961,12 @@ function mountEditor(ctx) {
   function renderNodeField(node, field) {
     const key = `${node.id}\u0000${field.key}`;
     const errorLine = ui.h('div', 'field-error');
+    announce(errorLine, false);
     const known = nodeErrors.get(key);
     if (known) {
       errorLine.textContent = `${known.code}：${known.reason}`;
       errorLine.classList.add('bad');
+      announce(errorLine, true);
     }
 
     const update = (next) => {
@@ -957,6 +1039,8 @@ function mountEditor(ctx) {
         onInput: (text) => update(text === '' ? undefined : text),
       });
     }
+    // 旁边那行 div 不是 label：控件自己要有可读名字，读屏才念得出来。
+    control.setAttribute('aria-label', field.label);
     wrap.append(control, errorLine);
     return wrap;
   }
@@ -986,16 +1070,19 @@ function mountEditor(ctx) {
         nodeErrors.delete(key);
         errorLine.textContent = '';
         errorLine.classList.remove('bad');
+        announce(errorLine, false);
         return;
       }
       const problem = { code: result.code ?? '错误', reason: result.reason ?? '未知原因' };
       nodeErrors.set(key, problem);
       errorLine.textContent = `${problem.code}：${problem.reason}`;
       errorLine.classList.add('bad');
+      announce(errorLine, true);
     } catch (error) {
       if ((nodeGenerations.get(key) ?? 0) !== generation) return;
       errorLine.textContent = String(error);
       errorLine.classList.add('bad');
+      announce(errorLine, true);
     }
   }
 
@@ -1017,12 +1104,16 @@ function mountEditor(ctx) {
         },
       ]);
       if (mine !== nodeSequence) return;
+      if (result.ok !== true && !Array.isArray(result.problems) && !Array.isArray(result.issues)) {
+        showError(errorText(result));
+        return;
+      }
       if ((result.problems ?? []).length > 0) {
         const first = result.problems[0];
         showError(`${first.code}：${first.reason}`);
         return;
       }
-      if (result.hash) current = { ...current, hash: result.hash };
+      // 不采纳 result.hash：那是当前磁盘哈希，采纳它就抹掉了乐观并发检查。
       if (result.nodeModel) nodeModel = result.nodeModel;
       render();
       const issues = result.issues ?? [];
@@ -1055,6 +1146,7 @@ function mountDeveloper(ctx) {
 
   const status = ui.msgline();
   const draftSelect = ui.select({ options: [], onChange: (value) => void openDraft(value) });
+  draftSelect.setAttribute('aria-label', '选择草稿');
   const refresh = ui.button('刷新草稿', { size: 'sm', onClick: () => void loadDrafts() });
   const toolbar = ui.rowbar();
   toolbar.append(draftSelect, refresh, status);
@@ -1082,6 +1174,8 @@ function mountDeveloper(ctx) {
   const { showError, showOk, call } = panelKit(ctx, status);
   let currentName = null;
   let source = null;
+  /** 渲染代数：换页签或换草稿后，在途回执一律丢弃，不画进新的 body。 */
+  let renderSeq = 0;
   let tab = memoGet(ctx, 'developer.tab', 'source');
   if (!TABS.some(([id]) => id === tab)) tab = 'source';
 
@@ -1117,6 +1211,7 @@ function mountDeveloper(ctx) {
       if (names.length === 0) {
         currentName = null;
         source = null;
+        renderSeq += 1;
         body.replaceChildren(ui.placeholder('草稿目录里还没有草稿：先用导入或模板建一个。'));
         showOk('草稿目录为空。');
         return;
@@ -1134,36 +1229,46 @@ function mountDeveloper(ctx) {
     render();
   }
 
+  /** 异步渲染统一收错：失败要上屏，不能变成未处理的 promise 拒绝。 */
+  function renderAsync(mine, run) {
+    void run().catch((error) => {
+      if (mine === renderSeq) body.append(badLine(ui, String(error)));
+    });
+  }
+
   function render() {
     for (const [id, button] of tabButtons) {
       if (id === tab) button.classList.add('active');
       else button.classList.remove('active');
     }
     body.replaceChildren();
+    const mine = ++renderSeq;
     if (currentName === null) {
       body.append(ui.placeholder('先选一个草稿。'));
       return;
     }
-    if (tab === 'source') void renderSource();
-    else if (tab === 'sdk') void renderSdk();
-    else if (tab === 'reviewed') void renderReviewed();
+    if (tab === 'source') renderAsync(mine, () => renderSource(mine));
+    else if (tab === 'sdk') renderAsync(mine, () => renderSdk(mine));
+    else if (tab === 'reviewed') renderAsync(mine, () => renderReviewed(mine));
     else if (tab === 'logs') renderLogs();
     else if (tab === 'tests') renderTests();
     else if (tab === 'signing') renderSigning();
-    else void renderReview();
+    else renderAsync(mine, () => renderReview(mine));
   }
 
-  async function renderSource() {
+  async function renderSource(mine) {
     const name = requireDraft();
     if (name === null) return;
     if (source === null || source.name !== name) {
       const result = await call('source', [{ name }]);
+      if (mine !== renderSeq) return;
       if (!result.ok) {
-        body.append(ui.msgline(errorText(result), true));
+        body.append(badLine(ui, errorText(result)));
         return;
       }
       source = result;
     }
+    if (mine !== renderSeq) return;
     for (const file of source.files ?? []) {
       const card = ui.sheet({ title: file.file, desc: `${file.bytes} 字节` });
       body.append(card.el);
@@ -1250,10 +1355,11 @@ function mountDeveloper(ctx) {
     }
   }
 
-  async function renderSdk() {
+  async function renderSdk(mine) {
     const result = await call('sdk');
+    if (mine !== renderSeq) return;
     if (!result.ok) {
-      body.append(ui.msgline(errorText(result), true));
+      body.append(badLine(ui, errorText(result)));
       return;
     }
     body.append(
@@ -1262,12 +1368,13 @@ function mountDeveloper(ctx) {
     );
   }
 
-  async function renderReviewed() {
+  async function renderReviewed(mine) {
     const name = requireDraft();
     if (name === null) return;
     const result = await call('reviewed', [{ name }]);
+    if (mine !== renderSeq) return;
     if (!result.ok) {
-      body.append(ui.msgline(errorText(result), true));
+      body.append(badLine(ui, errorText(result)));
       return;
     }
     body.append(ui.h('pre', 'mono', String(result.text ?? '')));
@@ -1316,7 +1423,7 @@ function mountDeveloper(ctx) {
       ];
       output.replaceChildren(ui.h('pre', 'mono', lines.join('\n')));
     } catch (error) {
-      output.replaceChildren(ui.msgline(String(error), true));
+      output.replaceChildren(badLine(ui, String(error)));
     }
   }
 
@@ -1345,7 +1452,7 @@ function mountDeveloper(ctx) {
         ui.h('pre', 'mono', String(result.text ?? '')),
       );
     } catch (error) {
-      output.replaceChildren(ui.msgline(String(error), true));
+      output.replaceChildren(badLine(ui, String(error)));
     }
   }
 
@@ -1376,12 +1483,16 @@ function mountDeveloper(ctx) {
   }
 
   async function loadSigning(output) {
-    const result = await call('signing');
-    if (!result.ok) {
-      output.replaceChildren(ui.msgline(errorText(result), true));
-      return;
+    try {
+      const result = await call('signing');
+      if (!result.ok) {
+        output.replaceChildren(badLine(ui, errorText(result)));
+        return;
+      }
+      output.replaceChildren(ui.h('pre', 'mono', String(result.text ?? '')));
+    } catch (error) {
+      output.replaceChildren(badLine(ui, String(error)));
     }
-    output.replaceChildren(ui.h('pre', 'mono', String(result.text ?? '')));
   }
 
   async function saveSigningKey(keyArea, output) {
@@ -1415,12 +1526,13 @@ function mountDeveloper(ctx) {
     }
   }
 
-  async function renderReview() {
+  async function renderReview(mine) {
     const name = requireDraft();
     if (name === null) return;
     const result = await call('review', [{ name }]);
+    if (mine !== renderSeq) return;
     if (!result.ok) {
-      body.append(ui.msgline(errorText(result), true));
+      body.append(badLine(ui, errorText(result)));
       return;
     }
     body.append(ui.h('pre', 'mono', String(result.text ?? '')));
@@ -1768,8 +1880,347 @@ export const sandbox = {
   },
 };
 
+/* ── 装订台（3.0）──────────────────────────────────────────────────
+ *
+ * 工坊自己一张台面：它是另一个 World，宿主另给一页。原件与把手名与壳同一套。
+ * 原 4 个面板的 mount 一个都没删：抽屉按去处把它们挂进自己的容器，
+ * invoke 经壳的 call 转发回原面板 id。
+ *
+ * 工坊没有授权台账，也没有后台队列：登录同意与未保存改动都是当轮的浏览器端状态，
+ * 所以后端给的「等你」队列是空的，台面不假造一个。
+ */
+
+
+/** 原 4 个面板各自的去处。一个都没丢。 */
+const DESK_HOME = {
+  [ACCOUNT]: 'waiting',
+  [DEVELOPER]: 'records',
+  [EDITOR]: 'content',
+  [STATUS]: 'settings',
+};
+
+/** 白话名。原面板名进 sheet 的 en 小注。 */
+const DESK_PLAIN = {
+  [STATUS]: '工坊能不能用',
+  [ACCOUNT]: '你是谁',
+  [EDITOR]: '改草稿',
+  [DEVELOPER]: '签名打包',
+};
+
+const DESK_MOUNT = {
+  [STATUS]: mountStatus,
+  [ACCOUNT]: mountAccount,
+  [EDITOR]: mountEditor,
+  [DEVELOPER]: mountDeveloper,
+};
+
+function deskPanelsOf(handle) {
+  return Object.keys(DESK_HOME).filter((panel) => DESK_HOME[panel] === handle);
+}
+
+/**
+ * 给原面板一个子上下文：root 换成抽屉容器，invoke 经 call 转发到它自己的 id。
+ * memo / interval / guardLeave 原样透传：生命周期归抽屉面板，卸载时一起收。
+ */
+function deskSubCtx(ctx, panel, root) {
+  const plain = DESK_PLAIN[panel] ?? panel;
+  const ui = {
+    ...ctx.ui,
+    sheet: (opts) => ctx.ui.sheet({ ...opts, title: plain, en: opts.title }),
+    button: (label, opts) => {
+      const el = ctx.ui.button(label, opts);
+      el.classList.add('bd-stamp');
+      if (opts?.variant === 'primary') el.classList.add('is-primary');
+      if (opts?.variant === 'danger') el.classList.add('is-danger');
+      return el;
+    },
+  };
+  return {
+    ...ctx,
+    root,
+    ui,
+    invoke: (method, args) => ctx.invoke('call', [panel, method, args === undefined ? [] : args]),
+  };
+}
+
+/** 五个把手的图标。与壳同一套描线图标，20px，跟着把手的文字色走。 */
+const DESK_ICON_PATHS = {
+  now: ['M3 13h4l2 3h6l2-3h4', 'M5 6h14l2 7v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5Z'],
+  waiting: ['M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8', 'M13.7 21a2 2 0 0 1-3.4 0'],
+  records: ['M6 3h12v18l-3-2-3 2-3-2-3 2Z', 'M9 8h6', 'M9 12h6'],
+  content: ['m12 2 9 5v10l-9 5-9-5V7Z', 'm3 7 9 5 9-5', 'M12 12v10'],
+  settings: ['M4 7h10', 'M18 7h2', 'M4 17h4', 'M12 17h8', 'M14 4v6', 'M8 14v6'],
+};
+
+function deskIcon(doc, handle) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = doc.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.classList.add('bd-handle-icon');
+  for (const d of DESK_ICON_PATHS[handle] ?? []) {
+    const path = doc.createElementNS(ns, 'path');
+    path.setAttribute('d', d);
+    svg.append(path);
+  }
+  return svg;
+}
+
+/** 右栏解说卡：白底一张、墨绿底一张。只解释，不放写操作。 */
+function deskRailCard(ui, title, lines, dark) {
+  const card = ui.h('div', dark === true ? 'bd-rail-card is-dark' : 'bd-rail-card');
+  card.append(ui.h('div', 'bd-rail-title', title));
+  for (const line of lines) card.append(ui.h('div', 'bd-rail-line', line));
+  return card;
+}
+
+/** 58 词白话词典：按抽屉分组，四列小卡，白话名在前，原词写在下面。 */
+function deskGlossary(ui, glossary, handles) {
+  const box = ui.h('details', 'bd-glossary');
+  box.append(ui.h('summary', null, `白话词典（${glossary.length} 个词，每个一句话）`));
+  const names = new Map(handles.map((item) => [item.id, item]));
+  const groups = new Map();
+  for (const item of glossary) {
+    if (!groups.has(item.handle)) groups.set(item.handle, []);
+    groups.get(item.handle).push(item);
+  }
+  for (const [handle, items] of groups) {
+    const spec = names.get(handle);
+    const group = ui.h('div', 'bd-term-group');
+    const head = ui.h('div', 'bd-term-group-head');
+    const lamp = ui.h('span', `bd-lamp is-${handle === 'waiting' ? 'wait' : handle === 'security' ? 'bad' : 'on'}`);
+    head.append(
+      lamp,
+      ui.h('span', 'bd-term-group-name', spec?.title ?? '安全'),
+      ui.h('span', 'bd-term-group-note', `${spec?.question ?? '只读告警'} · ${items.length} 个词`),
+    );
+    const grid = ui.h('div', 'bd-term-grid');
+    for (const item of items) {
+      const card = ui.h('div', 'bd-term');
+      card.append(
+        ui.h('span', 'bd-term-plain', item.plain),
+        ui.h('span', 'bd-term-note', item.note),
+        ui.h('span', 'bd-term-raw', item.term),
+      );
+      grid.append(card);
+    }
+    group.append(head, grid);
+    box.append(group);
+  }
+  return box;
+}
+
+/** 装订台本体。抽屉懒挂一次后留在 DOM 里，切回来时未保存改动还在原处。 */
+function mountDesk(ctx) {
+  // 宿主只有一个面板了，抽屉记在面板局部存储里：重挂后回到上次那格。
+  const remembered = ctx.memo?.get('desk-handle', 'now');
+  const initialHandle = ['now', 'waiting', 'records', 'content', 'settings'].includes(remembered)
+    ? remembered
+    : 'now';
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '装订台',
+    en: 'binding desk',
+    desc: '台面上永远只有一张亮着的卡。其余压暗，但仍然看得见，不藏起来。',
+  });
+  root.append(sheet.el);
+  const desk = ui.h('div', 'bd-desk');
+  sheet.body.append(desk);
+
+  const bar = ui.h('div', 'bd-handles');
+  bar.setAttribute('role', 'tablist');
+  const barNote = ui.h('div', 'bd-handles-note');
+  const moment = ui.h('div', 'bd-moment');
+  const status = ui.msgline();
+  status.classList.add('bd-status');
+  announce(status, false);
+  const footer = ui.h('div', 'bd-footer');
+  const footerLeft = ui.h('span', 'bd-footer-left');
+  footer.append(footerLeft, ui.h('span', 'bd-footer-right', '装包与跑起来在壳那边'));
+  const body = ui.h('div', 'bd-drawers');
+  const refresh = ui.button('刷新', { size: 'sm', onClick: () => void load() });
+  refresh.classList.add('bd-stamp');
+  desk.append(bar, moment, status, body, footer);
+
+  let copy = null;
+  let snapshot = null;
+  let active = initialHandle;
+  const built = new Map();
+  const buttons = new Map();
+
+  function show(handle) {
+    active = handle;
+    for (const [name, el] of built) el.hidden = name !== handle;
+    for (const [name, el] of buttons) {
+      el.classList.toggle('is-current', name === handle);
+      el.setAttribute('aria-selected', name === handle ? 'true' : 'false');
+    }
+    if (!built.has(handle)) build(handle);
+    desk.dataset.handle = handle;
+    ctx.memo?.set('desk-handle', handle);
+  }
+
+  function build(handle) {
+    const box = ui.h('div', `bd-drawer bd-drawer--${handle}`);
+    box.setAttribute('role', 'tabpanel');
+    built.set(handle, box);
+    body.append(box);
+    const spec = copy?.handles.find((item) => item.id === handle);
+    if (spec !== undefined && handle !== 'now') {
+      // 抽屉的问题与去处折成一行小注：台面上不摆第二块解说，抢亮卡的眼。
+      const note = ui.h('details', 'bd-note');
+      note.append(ui.h('summary', 'bd-note-q', `${spec.question} 白话：${spec.plain}`));
+      if (snapshot?.drawerContent?.[handle] !== undefined) {
+        note.append(ui.h('div', 'bd-note-map', snapshot.drawerContent[handle]));
+      }
+      box.append(note);
+    }
+    if (handle === 'now') {
+      const stage = ui.h('div', 'bd-stage');
+      stage.append(ui.h('div', 'bd-lit'), ui.h('div', 'bd-rail'));
+      box.append(stage);
+    }
+    for (const panel of deskPanelsOf(handle)) {
+      const holder = ui.h('div', 'bd-embedded bd-panel-card');
+      box.append(holder);
+      try {
+        DESK_MOUNT[panel](deskSubCtx(ctx, panel, holder));
+      } catch (error) {
+        holder.append(badLine(ui, String(error)));
+      }
+    }
+    if (handle === 'settings' && copy !== null) {
+      box.append(deskGlossary(ui, copy.glossary, copy.handles));
+      const rules = ui.h('details', 'bd-rules');
+      rules.append(ui.h('summary', null, '八条台面规则'));
+      for (const [index, rule] of copy.rules.entries()) {
+        rules.append(ui.h('div', 'bd-rule', `${String(index + 1).padStart(2, '0')} ${rule}`));
+      }
+      box.append(rules);
+    }
+    render();
+  }
+
+  /** 时刻自己的两个动作：都是去某个抽屉或重读，不在这里做写操作。 */
+  function momentAction(id, which) {
+    if (which === 'secondary') {
+      if (id === 'error') {
+        ui.drawer('出错原文', snapshot?.facts?.error ?? snapshot?.why ?? '没有原文');
+        return;
+      }
+      status.textContent = '先不。回来时它还在原处。';
+      status.classList.remove('bad');
+      announce(status, false);
+      return;
+    }
+    if (id === 'empty' || id === 'ok') return show('content');
+    if (id === 'done') return show('records');
+    if (id === 'waiting' || id === 'locked') return show('waiting');
+    void load();
+  }
+
+  /** 亮位摆当前时刻这张卡：工坊没有待确认队列，台面只说状态。 */
+  function momentSlip(spec) {
+    const slip = ui.h('div', 'bd-slip is-lit');
+    const head = ui.h('div', 'bd-slip-head');
+    head.append(ui.h('span', 'bd-family', '台面 · 当前时刻'), ui.h('span', 'bd-slip-at', `${spec.no} / 08`));
+    const titleLine = ui.h('div', 'bd-slip-head');
+    titleLine.append(ui.h('span', 'bd-slip-title', spec.title), ui.h('span', 'bd-slip-no', spec.no));
+    slip.append(head, titleLine, ui.h('div', 'bd-slip-plain', `白话：${spec.plain}`));
+    const actions = ui.rowbar();
+    actions.classList.add('bd-slip-actions');
+    const primary = ui.button(spec.primary, { variant: 'primary' });
+    primary.classList.add('bd-stamp', 'is-primary');
+    primary.addEventListener('click', () => momentAction(spec.id, 'primary'));
+    actions.append(primary);
+    if (spec.secondary !== undefined) {
+      const secondary = ui.button(spec.secondary);
+      secondary.classList.add('bd-stamp');
+      secondary.addEventListener('click', () => momentAction(spec.id, 'secondary'));
+      actions.append(secondary);
+    }
+    slip.append(actions);
+    return slip;
+  }
+
+  function render() {
+    moment.replaceChildren();
+    const nowBox = built.get('now');
+    const spec =
+      snapshot === null
+        ? copy?.moments.find((item) => item.id === 'starting')
+        : copy?.moments.find((item) => item.id === snapshot.moment);
+    if (spec !== undefined) {
+      const chip = ui.h('span', `bd-lamp-chip is-${spec.lamp}`);
+      const lamp = ui.h('i', 'bd-lamp');
+      lamp.setAttribute('role', 'img');
+      lamp.setAttribute('aria-label', spec.title);
+      chip.append(lamp, ui.h('span', null, spec.title));
+      const acts = ui.h('div', 'bd-moment-actions');
+      acts.append(refresh);
+      moment.append(chip, ui.h('span', 'bd-moment-line', spec.line), acts);
+    } else {
+      moment.append(ui.placeholder('正在读台面…'));
+    }
+    const lit = nowBox?.querySelector('.bd-lit');
+    const rail = nowBox?.querySelector('.bd-rail');
+    if (lit != null && rail != null) {
+      lit.replaceChildren();
+      rail.replaceChildren();
+      if (snapshot === null || spec === undefined) {
+        lit.append(ui.placeholder('正在读台面…'));
+      } else {
+        lit.append(momentSlip(spec));
+        rail.append(deskRailCard(ui, '为什么是这个状态', [snapshot.why], false));
+        rail.append(
+          deskRailCard(
+            ui,
+            '工坊是什么',
+            ['它只改草稿、只做静态校验与预览。', '装包与跑起来在壳那边，不在这里。'],
+            true,
+          ),
+        );
+      }
+    }
+    footerLeft.textContent = snapshot === null ? '正在读工坊状态…' : snapshot.footer;
+  }
+
+  async function load() {
+    try {
+      if (copy === null) copy = await ctx.invoke('copy');
+      snapshot = await ctx.invoke('snapshot');
+      if (buttons.size === 0) {
+        for (const spec of copy.handles) {
+          const button = ui.button('');
+          button.classList.add('bd-handle');
+          button.setAttribute('role', 'tab');
+          button.append(deskIcon(root.ownerDocument, spec.id), ui.h('span', 'bd-handle-label', spec.title));
+          const badge = ui.h('span', 'bd-badge');
+          button.append(badge);
+          button.addEventListener('click', () => show(spec.id));
+          buttons.set(spec.id, button);
+          bar.append(button);
+        }
+        bar.append(barNote);
+        // 工坊没有待确认队列，右端只报抽屉数，不编一个计数。
+        barNote.textContent = `${copy.handles.length} 个抽屉`;
+      }
+      show(active);
+      render();
+    } catch (error) {
+      status.textContent = String(error);
+      status.classList.add('bad');
+      announce(status, true);
+      render();
+    }
+  }
+
+  void load();
+}
 export default {
   panels: {
+    // 装订台：宿主只声明这五个。下面 4 个原 mount 保留，由抽屉的 call 转发进去。
+    desk: { mount: (ctx) => mountDesk(ctx) },
     [STATUS]: { mount: mountStatus },
     [ACCOUNT]: { mount: mountAccount },
     [EDITOR]: { mount: mountEditor },

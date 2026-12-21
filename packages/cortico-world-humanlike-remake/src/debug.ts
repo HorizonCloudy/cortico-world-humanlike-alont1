@@ -223,7 +223,8 @@ export function parseDebugArgs(
   const extra = Object.keys(raw).filter((key) => !(ARG_KEYS as readonly string[]).includes(key))
   if (extra.length > 0) return { ok: false, reason: `未知参数：${extra.join('、')}` }
 
-  const kindRaw = raw['kind'] ?? 'summary'
+  // 显式 null 不是「没给」：按类型不对拒绝，与其它字段同口径。
+  const kindRaw = raw['kind'] === undefined ? 'summary' : raw['kind']
   if (typeof kindRaw !== 'string' || !(DEBUG_KINDS as readonly string[]).includes(kindRaw)) {
     return { ok: false, reason: `kind 必须是 ${DEBUG_KINDS.join('、')} 之一` }
   }

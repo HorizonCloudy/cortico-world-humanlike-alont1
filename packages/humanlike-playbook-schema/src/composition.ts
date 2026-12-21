@@ -526,13 +526,19 @@ export function resolveComposition(
   const overrideVerdicts: CompositionOverrideVerdict[] = []
   const versionOf = new Map(mounted.map((pack) => [pack.id, pack.version] as const))
 
+  /** 同一条覆盖只记一次判定：冲突循环会对同一条覆盖问很多次。 */
+  const noteVerdict = (verdict: CompositionOverrideVerdict): void => {
+    if (overrideVerdicts.some((item) => item.override === verdict.override)) return
+    overrideVerdicts.push(verdict)
+  }
+
   /** 找一条覆盖；包不在或版本不符就是陈旧，不参与裁决。 */
   const overrideFor = (kind: CompositionConflictKind, key: string): CompositionOverride | undefined => {
     const found = overrides.find((item) => item.kind === kind && item.key === key)
     if (found === undefined) return undefined
     const version = versionOf.get(found.packId)
     if (version === undefined) {
-      overrideVerdicts.push({
+      noteVerdict({
         override: found,
         status: 'stale',
         note: `覆盖指向的包 ${found.packId} 不在本次挂载集合：已失效`,
@@ -540,7 +546,7 @@ export function resolveComposition(
       return undefined
     }
     if (version !== found.packVersion) {
-      overrideVerdicts.push({
+      noteVerdict({
         override: found,
         status: 'stale',
         note: `包 ${found.packId} 已从 ${found.packVersion} 变成 ${version}：旧覆盖失效，请重新预览并确认`,
@@ -551,7 +557,7 @@ export function resolveComposition(
   }
 
   const markApplied = (override: CompositionOverride, note: string): void => {
-    overrideVerdicts.push({ override, status: 'applied', note })
+    noteVerdict({ override, status: 'applied', note })
   }
 
   /* 1. 模块 id：先到先得，可被覆盖。 */

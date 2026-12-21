@@ -19,7 +19,7 @@
  */
 import { ERROR_CODES, type ErrorCode } from './constants.ts'
 import type { CollectionDeclaration } from './collections.ts'
-import { isRecord } from './guards.ts'
+import { isRecord, isUnsafePanelKey } from './guards.ts'
 import { utf8Length } from './measure.ts'
 import {
   permissionCovered,
@@ -197,25 +197,45 @@ export function readInputType(raw: unknown): { type?: string; problem?: string }
   return { type: names.join('|') }
 }
 
-/** 值的嵌套深度：标量 1，对象/数组每层加一。 */
-function depthOf(value: unknown): number {
-  if (Array.isArray(value)) {
-    return 1 + (value.length === 0 ? 0 : Math.max(...value.map((item) => depthOf(item))))
+/**
+ * 值的嵌套深度：标量 1，对象/数组每层加一。
+ * 显式栈遍历，不递归也不展开参数：敌意的宽数组会把调用栈打爆，校验器必须返回问题而不是崩。
+ * 超过 max 就停下并返回 max + 1——判定只看有没有超，不数到底超多少。
+ */
+function depthOf(value: unknown, max: number): number {
+  let deepest = 1
+  const stack: Array<{ readonly value: unknown; readonly depth: number }> = [{ value, depth: 1 }]
+  while (stack.length > 0) {
+    const item = stack.pop()
+    if (item === undefined) break
+    if (item.depth > deepest) deepest = item.depth
+    if (deepest > max) return max + 1
+    const children = Array.isArray(item.value)
+      ? item.value
+      : isRecord(item.value)
+        ? Object.values(item.value)
+        : []
+    for (const child of children) stack.push({ value: child, depth: item.depth + 1 })
   }
-  if (isRecord(value)) {
-    const keys = Object.keys(value)
-    return 1 + (keys.length === 0 ? 0 : Math.max(...keys.map((key) => depthOf(value[key]))))
-  }
-  return 1
+  return deepest
 }
 
-/** 值的键总数：对象的每个键算一个，数组元素递归。 */
-function countKeys(value: unknown): number {
-  if (Array.isArray(value)) return value.reduce<number>((sum, item) => sum + countKeys(item), 0)
-  if (!isRecord(value)) return 0
+/** 值的键总数：对象的每个键算一个，数组元素递归。同样用显式栈，超限即停。 */
+function countKeys(value: unknown, max: number): number {
   let total = 0
-  for (const [key, item] of Object.entries(value)) {
-    total += 1 + countKeys(item)
+  const stack: unknown[] = [value]
+  while (stack.length > 0) {
+    const item = stack.pop()
+    if (Array.isArray(item)) {
+      for (const child of item) stack.push(child)
+      continue
+    }
+    if (!isRecord(item)) continue
+    for (const child of Object.values(item)) {
+      total += 1
+      if (total > max) return max + 1
+      stack.push(child)
+    }
   }
   return total
 }
@@ -262,7 +282,7 @@ export function readToolInput(
       field,
     })
   }
-  const keys = countKeys(raw)
+  const keys = countKeys(raw, limits.maxSchemaKeys)
   if (keys > limits.maxSchemaKeys) {
     problems.push({
       code: ERROR_CODES.TOOL_INPUT,
@@ -270,7 +290,7 @@ export function readToolInput(
       field,
     })
   }
-  const depth = depthOf(raw)
+  const depth = depthOf(raw, limits.maxSchemaDepth)
   if (depth > limits.maxSchemaDepth) {
     problems.push({
       code: ERROR_CODES.TOOL_INPUT,
@@ -298,10 +318,11 @@ export function readToolInput(
       problems.push({ code: ERROR_CODES.TOOL_INPUT, message: 'input.properties 必须是对象', field })
     } else {
       for (const [name, property] of Object.entries(raw['properties'])) {
-        if (!TOOL_INPUT_KEY_PATTERN.test(name)) {
+        // __proto__ 当参数名会改原型而不是加属性：声明会凭空消失，先拒掉。
+        if (!TOOL_INPUT_KEY_PATTERN.test(name) || isUnsafePanelKey(name)) {
           problems.push({
             code: ERROR_CODES.TOOL_INPUT,
-            message: `参数名不合法：${JSON.stringify(name)}（1–64 位字母、数字或 . _ -，且以字母或下划线开头）`,
+            message: `参数名不合法：${JSON.stringify(name)}（1–64 位字母、数字或 . _ -，以字母或下划线开头，且不含 __proto__）`,
             field: `${field}.properties`,
           })
           continue
@@ -450,7 +471,7 @@ function matchesType(value: unknown, spec: string): boolean {
     .filter((name) => name !== '')
   if (names.length === 0) return true
   return names.some((name) => {
-    const check = TYPE_CHECKS[name]
+    const check = Object.hasOwn(TYPE_CHECKS, name) ? TYPE_CHECKS[name] : undefined
     return check === undefined ? true : check(value)
   })
 }

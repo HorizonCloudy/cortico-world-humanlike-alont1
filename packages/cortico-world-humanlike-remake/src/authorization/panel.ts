@@ -8,8 +8,40 @@ import type { PackIdentity } from '../identity.ts';
 /** 授权面板 id；测试与浏览器端产物都引用这一份。 */
 export const AUTHORIZATION_PANEL = 'authorization';
 
+/**
+ * 由壳自己处理的授权面板方法（预设、面板偏好、安全、隔离、组合）。
+ * 名单只此一份：world.ts 的分派集合与装订台的转发允许表都从这里取。
+ */
+export const PRESET_PANEL_METHOD_NAMES = [
+  'panel',
+  'previewPreset',
+  'applyPreset',
+  'undoPreset',
+  'setPanelValue',
+  'resetPanelValue',
+  // 安全区：只读查询与「人工确认后重建基线」。
+  'baseline',
+  'acceptBaseline',
+  // 脚本包隔离级别：只读查询 + 用户显式选择（按包 id + 内容哈希保存）。
+  'isolation',
+  'setIsolation',
+  // 组合（#61）：壳自有设置档的读取、保存与回退单包；写操作过写权闸。
+  'composition',
+  'saveComposition',
+  'resetComposition',
+] as const;
+
+/** 旧配置与旧档导入的三个方法名。分派表在 world.ts，键按这个联合类型穷尽。 */
+export const LEGACY_IMPORT_METHOD_NAMES = [
+  'previewLegacyImport',
+  'importLegacy',
+  'rollbackLegacy',
+] as const;
+
 /** 面板可见的一个已挂载工具。 */
 export interface PanelTool {
+  /** 这个工具属于哪个包：组合下两个包可以有同名工具，授权必须记到对的包上。 */
+  readonly pack?: PackIdentity;
   readonly moduleId: string;
   readonly toolId: string;
   readonly level: AuthLevel;
@@ -34,6 +66,8 @@ export interface PanelEnvironment {
    * 必填：面板显示的值必须与壳实际挂载判定同源，不能退回另一套简化规则。
    */
   readonly moduleEnabled: (key: string) => boolean;
+  /** 声明这个开关的包（组合下可能是扩展包）；省略时按当前主包写。 */
+  readonly moduleOwner?: (key: string) => PackIdentity | undefined;
   /**
    * 模块停用原因（启用时 undefined）：confirm 据此拒绝停用模块的待确认请求。
    * 台账读不了时也返回原因（fail-closed），不把「读不到」当启用。
@@ -46,6 +80,8 @@ export interface PanelEnvironment {
 /** A 级授予的参数：范围必须显式给会话，不默认全放行。 */
 export interface AGrantInput {
   readonly toolId: string;
+  /** 同名工具出现在多个包里时必填；只有一处时可省略。 */
+  readonly packId?: string;
   readonly sessionId: string;
   readonly ttlMs?: number;
 }

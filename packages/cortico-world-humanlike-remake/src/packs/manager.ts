@@ -59,6 +59,7 @@ import {
   builtinPacksRoot,
   isInsideRoot,
   locatePack,
+  packsRootProblem,
   readPackDirectory,
   realOrUndefined,
   realTargetInside,
@@ -249,8 +250,8 @@ export interface PackManagerOptions {
   /** 壳的安装目录：内置包在 <packageDir>/packs。 */
   readonly packageDir: string;
   readonly dataDir: string;
-  /** 用户包根；空 = <dataDir>/humanlike-remake/packs。 */
-  readonly packsRoot?: string;
+  /** 用户包根；空 = <dataDir>/humanlike-remake/packs。传函数就每次现读（配置段热改）。 */
+  readonly packsRoot?: string | (() => string);
   /**
    * 授权台账；升级/替换时按权限差异逐条迁移 A 级（见 authorization/migration.ts），
    * 安装/降级时旧授权整体作废。必填：漏传会静默跳过迁移与作废。
@@ -285,6 +286,11 @@ export interface PackManagerOptions {
   readonly trust?: TrustStore;
   /** 隔离级别选择；缺省用 <dataDir>/humanlike-remake/isolation.json。 */
   readonly isolation?: IsolationStore;
+  /**
+   * 安装成功后通知入口：包目录（以及替换台账）变了，启动基线要跟着记一笔。
+   * 不接这个端口，面板装完包重启就会被守卫判成异常并转只读。
+   */
+  readonly onInstalled?: (wroteOverrides: boolean) => void;
 }
 
 /* ── 动作语义表 ─────────────────────────────────────────────────── */
@@ -419,7 +425,7 @@ type PackSnapshot =
 export class PackManager {
   private readonly packageDir: string;
   private readonly dataDir: string;
-  private readonly packsRoot: string;
+  private readonly packsRoot: () => string;
   private readonly ledger: AuthorizationLedger;
   private readonly pending: PendingStore;
   private readonly clock: Clock;
@@ -429,6 +435,7 @@ export class PackManager {
   private readonly authorizeImport: PackImportAuthorizer | undefined;
   private readonly privateLeakCheck: ((text: string) => string | undefined) | undefined;
   private readonly resolveHost: ResolveHost | undefined;
+  private readonly onInstalled: ((wroteOverrides: boolean) => void) | undefined;
   private readonly trust: TrustStore;
   private readonly isolation: IsolationStore;
   /** 一次性确认令牌：plan 放、apply 取走；只在本进程内存里。 */
@@ -437,7 +444,12 @@ export class PackManager {
   constructor(options: PackManagerOptions) {
     this.packageDir = options.packageDir;
     this.dataDir = options.dataDir;
-    this.packsRoot = resolvePacksRoot(options.dataDir, options.packsRoot ?? '');
+    const configuredRoot = options.packsRoot ?? '';
+    this.packsRoot = () =>
+      resolvePacksRoot(
+        options.dataDir,
+        typeof configuredRoot === 'function' ? configuredRoot() : configuredRoot,
+      );
     this.ledger = options.ledger;
     this.pending = options.pending;
     this.clock = options.clock ?? SYSTEM_CLOCK;
@@ -447,6 +459,7 @@ export class PackManager {
     this.authorizeImport = options.authorizeImport;
     this.privateLeakCheck = options.privateLeakCheck;
     this.resolveHost = options.resolveHost;
+    this.onInstalled = options.onInstalled;
     this.trust = options.trust ?? new TrustStore(options.dataDir);
     this.isolation = options.isolation ?? new IsolationStore(options.dataDir);
   }
@@ -458,7 +471,7 @@ export class PackManager {
   private loadOptions(activePack: string) {
     return {
       dataDir: this.dataDir,
-      packsRoot: this.packsRoot,
+      packsRoot: this.packsRoot(),
       activePack,
       builtinPacksRoot: this.builtinRoot(),
     };
@@ -570,9 +583,10 @@ export class PackManager {
 
     const validation = validatePack({ files }, { implementations: this.implementations });
     if (!validation.ok) {
+      const first = validation.issues[0];
       return reject(
         'invalid-pack',
-        `来源包校验失败（${validation.issues.length} 处）`,
+        `来源包校验失败（${validation.issues.length} 处）${first === undefined ? '' : `：${first.message}`}`,
         validation.issues,
       );
     }
@@ -580,6 +594,14 @@ export class PackManager {
     const toolProblem = toolIdProblemIn(validation.modules);
     if (toolProblem !== undefined) {
       return reject('invalid-tool-id', `来源包的工具 id 不合法：${toolProblem}`);
+    }
+    // 未被清单引用的文件一律不装：目录来源与单文件包同一口径，不给目录开后门。
+    const undeclared = undeclaredPackFiles(files, validation.playbook, validation.modules);
+    if (undeclared.length > 0) {
+      return reject(
+        'invalid-pack',
+        `包里有 ${undeclared.length} 个未被清单引用的文件（运行时数据或杂项不该装进包）：${undeclared.join('、')}`,
+      );
     }
 
     const meta = bundle?.packMeta ?? metaOfPlaybook(validation.playbook);
@@ -614,14 +636,6 @@ export class PackManager {
           `包元信息不一致：bundle 声明 ${shown(bundle.packMeta)}，包根清单是 ${shown(rootMeta)}`,
         );
       }
-      const undeclared = undeclaredPackFiles(files, validation.playbook, validation.modules);
-      if (undeclared.length > 0) {
-        return reject(
-          'invalid-pack',
-          `包里有 ${undeclared.length} 个未被清单引用的文件（运行时数据或杂项不该装进包）：${undeclared.join('、')}`,
-        );
-      }
-
       const review = reviewBundle(bundleText(bundle), this.trust.anchors(), {
         implementations: this.implementations,
         ...(options.acceptNewKey === true ? { acceptNewKey: true } : {}),
@@ -885,27 +899,31 @@ export class PackManager {
     const dataDirReal = realOrUndefined(this.dataDir);
     if (dataDirReal === undefined) return reject(`数据目录不可读：${this.dataDir}`);
 
+    const packsRoot = this.packsRoot();
+    const rootProblem = packsRootProblem(this.dataDir, packsRoot);
+    if (rootProblem !== undefined) return reject(`${rootProblem}（未做任何改动）`);
+
     // 先守卫、再建目录：不能先 mkdir 再检查真实路径（那可能已经在根外建好了）。
-    const planned = realTargetInside(dataDirReal, this.packsRoot);
+    const planned = realTargetInside(dataDirReal, packsRoot);
     if (!planned.ok) {
-      return reject(`用户包目录不在数据目录内，拒绝写入：${this.packsRoot}`);
+      return reject(`用户包目录不在数据目录内，拒绝写入：${packsRoot}`);
     }
-    const rootExisted = realOrUndefined(this.packsRoot) !== undefined;
+    const rootExisted = realOrUndefined(packsRoot) !== undefined;
     try {
-      mkdirSync(this.packsRoot, { recursive: true });
+      mkdirSync(packsRoot, { recursive: true });
     } catch (error) {
       return reject(`用户包目录不可写：${messageOf(error)}（未做任何改动）`);
     }
-    const userRootReal = realOrUndefined(this.packsRoot);
+    const userRootReal = realOrUndefined(packsRoot);
     if (userRootReal === undefined || !isInsideRoot(dataDirReal, userRootReal)) {
       if (!rootExisted) {
         try {
-          rmdirSync(this.packsRoot);
+          rmdirSync(packsRoot);
         } catch {
           // 非空或删不掉就留着；下面的原因已经说明拒绝。
         }
       }
-      return reject(`用户包目录不在数据目录内，拒绝写入：${this.packsRoot}`);
+      return reject(`用户包目录不在数据目录内，拒绝写入：${packsRoot}`);
     }
 
     // staging：写完整副本并复核，之后才动任何既有状态。
@@ -914,7 +932,7 @@ export class PackManager {
     if (!staged.ok) {
       if (!rootExisted) {
         try {
-          rmdirSync(this.packsRoot);
+          rmdirSync(packsRoot);
         } catch {
           // staging 已清理；根目录非空说明有并发写入，留着。
         }
@@ -931,7 +949,7 @@ export class PackManager {
     });
     if (!result.ok && !rootExisted) {
       try {
-        rmdirSync(this.packsRoot);
+        rmdirSync(packsRoot);
       } catch {
         // 回滚后应为空；非空说明还留着东西（partial 会在 reason 里说明）。
       }
@@ -1229,6 +1247,9 @@ export class PackManager {
         }
       }
     }
+
+    // 包目录已经换好：立刻记进基线，别等下次启动把自家写入当异常。
+    this.onInstalled?.(shouldWriteOverride);
 
     return {
       ok: true,

@@ -42,6 +42,8 @@ interface HarnessOptions {
   /** 数据目录里的用户包。 */
   readonly packages?: readonly PackFixture[];
   readonly composition?: CompositionDocument;
+  /** 包根配置（相对数据目录）；缺省用默认根。 */
+  readonly packsRoot?: string;
   /** false = 旧世界启用，本世界只读。 */
   readonly writable?: boolean;
   readonly fetch?: FetchPort;
@@ -63,7 +65,7 @@ async function packsHarness(t: TestContext, options: HarnessOptions = {}): Promi
     cfg: {
       enabled: true,
       activePack: options.activePack ?? 'main-pack',
-      packsRoot: '',
+      packsRoot: options.packsRoot ?? '',
       compositionFile: '',
     },
     writeSettings: (path, now) => writeSettings(path, options.settings ?? {}, now),
@@ -706,4 +708,119 @@ test('旧令牌与旧包内容：一次性令牌不可重放；预览后包内�
   assert.equal(uninstallStale.ok, false);
   assert.match(uninstallStale.reason, /预览后已变化/);
   assert.equal(existsSync(join(h.packsRoot, 'alpha')), true);
+});
+
+
+test('包根配歪时卸载拒绝：不拿壳的台账与状态目录当包删（审查 H10）', async (t) => {
+  for (const packsRoot of ['.', 'humanlike-remake']) {
+    const h = await packsHarness(t, { activePack: 'main-pack', packsRoot, start: false });
+    const namespace = join(h.dataDir, 'humanlike-remake');
+    for (const packId of ['humanlike-remake', 'settings.json', 'state', 'packs']) {
+      const plan = (await h.panel('uninstallPlan', [{ packId }])) as {
+        ok: boolean;
+        reason?: string;
+      };
+      assert.equal(plan.ok, false, `包根 ${packsRoot} 下卸载 ${packId} 必须被拒`);
+      assert.ok((plan.reason ?? '').length > 0, '拒绝要给原因');
+    }
+    assert.equal(existsSync(namespace), true, '壳命名空间必须还在');
+  }
+});
+
+
+/* ── 主包与扩展不撞 id、包根热改（审查 M13 / M14） ────────────── */
+
+test('主包与扩展不撞同一个 id：升主包摘掉扩展项，反向加扩展给明话（审查 M13）', async (t) => {
+  const h = await packsHarness(t, {
+    activePack: 'alpha',
+    packages: [
+      { id: 'alpha', version: '0.1.0', modules: [defaultModule({ id: 'alpha' })] },
+      { id: 'beta', version: '0.2.0', modules: [defaultModule({ id: 'beta' })] },
+    ],
+  });
+  await h.panel('setExtension', [{ packId: 'beta', enabled: true }]);
+  const promoted = (await h.panel('select', [{ packId: 'beta', role: 'primary' }])) as {
+    document: CompositionDocument;
+  };
+  assert.equal(promoted.document.primary, 'beta');
+  assert.deepEqual(promoted.document.extensions, [], '升主包时要把它从扩展清单摘掉');
+  await assert.rejects(h.panel('setExtension', [{ packId: 'beta', enabled: true }]), /已经是主包/);
+  await assert.rejects(h.panel('select', [{ packId: 'beta', role: 'extension' }]), /已经是主包/);
+});
+
+test('包根热改后面板与 World 看同一个根：list 与卸载都按新根（审查 M14）', async (t) => {
+  const h = await packsHarness(t, {
+    activePack: 'alpha',
+    packages: [{ id: 'alpha', version: '0.1.0', modules: [defaultModule({ id: 'alpha' })] }],
+  });
+  const before = (await h.panel('list', [])) as { packs: Array<{ id: string; origin: string }> };
+  assert.ok(before.packs.some((entry) => entry.id === 'alpha'));
+
+  // 宿主热改配置段：同一个对象原地改，再刷新。
+  const altRoot = join(h.dataDir, 'humanlike-remake', 'alt-packs');
+  writePack(altRoot, { id: 'gamma', version: '0.3.0', modules: [defaultModule({ id: 'gamma' })] });
+  (h.cfg as { packsRoot: string }).packsRoot = 'humanlike-remake/alt-packs';
+  await h.world.refresh();
+  const after = (await h.panel('list', [])) as { packs: Array<{ id: string }> };
+  assert.ok(after.packs.some((entry) => entry.id === 'gamma'), '面板应列出新根里的包');
+  assert.equal(after.packs.some((entry) => entry.id === 'alpha'), false, '旧根的包不再算已安装');
+  const plan = (await h.panel('uninstallPlan', [{ packId: 'gamma' }])) as { ok?: boolean; dir?: string };
+  assert.ok(JSON.stringify(plan).includes('alt-packs'), `卸载计划应指向新根：${JSON.stringify(plan)}`);
+});
+
+test('升级装包后迁移报告不被刷新盖掉：保留的授权仍列在授权面板上（审查 L5）', async (t) => {
+  const modules = [defaultModule({ id: 'lookup', tools: [{ id: 'lookup_local' }] })];
+  const h = await packsHarness(t, {
+    activePack: 'main-pack',
+    packages: [{ id: 'main-pack', version: '0.1.0', modules }],
+    settings: {
+      grants: [{ packId: 'main-pack', packVersion: '0.1.0', toolId: 'lookup_local' }],
+    },
+  });
+  const invoke = h.world.webUi().invoke;
+  assert.ok(invoke !== undefined);
+  const authState = async (): Promise<{
+    grants: Array<{ tool: { pack: { version: string } } }>;
+    migration: { lines: string[] } | null;
+  }> => (await invoke('authorization', 'state', [])) as never;
+
+  // 升级前这条 A 级授权真的能用。
+  const before = await callExec(
+    h.world,
+    { operationId: 'op-l5-before', packVersion: '0.1.0', moduleId: 'lookup', toolId: 'lookup_local', args: { term: '蓝灯' } },
+    'sess-1',
+  );
+  assert.equal(isFailed(before), false, textOf(before));
+
+  const text = bundleOf(t, { id: 'main-pack', version: '0.2.0', modules });
+  const plan = (await h.panel('importPlan', [{ source: { kind: 'paste', text } }])) as {
+    ok: boolean;
+    reason?: string;
+    preview: { token: string };
+  };
+  assert.equal(plan.ok, true, plan.reason);
+  const applied = (await h.panel('importApply', [{ token: plan.preview.token }])) as {
+    ok: boolean;
+    reason?: string;
+  };
+  assert.equal(applied.ok, true, applied.reason);
+
+  // 装包管线自己迁过授权：报告要留着，随后的刷新拿已迁完的台账再算只会得到空计划。
+  const report = (await authState()).migration;
+  assert.ok(report, '升级后授权面板仍有迁移报告');
+  assert.match(report.lines.join('\n'), /授权迁移：保留 1 条；重问 0 条/);
+  assert.match(report.lines.join('\n'), /保留：lookup_local/);
+  await h.world.refresh();
+  const again = (await authState()).migration;
+  assert.ok(again, '再刷新一次也不能把报告刷没');
+  assert.match(again.lines.join('\n'), /保留：lookup_local/);
+
+  // 授权真的迁到了新版本键：新键下能直接执行。
+  const after = await callExec(
+    h.world,
+    { operationId: 'op-l5-after', packVersion: '0.2.0', moduleId: 'lookup', toolId: 'lookup_local', args: { term: '蓝灯' } },
+    'sess-1',
+  );
+  assert.equal(isFailed(after), false, textOf(after));
+  assert.deepEqual((await authState()).grants.map((grant) => grant.tool.pack.version), ['0.2.0']);
 });

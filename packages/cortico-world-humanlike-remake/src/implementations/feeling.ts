@@ -99,7 +99,7 @@ export const FEELING_NOW: RegisteredImplementation = {
           ? '此刻情绪：平稳，没有哪条明显起来。'
           : `此刻情绪：${active
               .slice(0, 4)
-              .map(({ label, value }) => `${label}${band(value)}`)
+              .map(({ label, value, excess }) => `${label}${band(value, value - excess)}`)
               .join('、')}。`,
         dominant === undefined ? '' : `最明显的是${dominant.label}：${dominant.up}。`,
         latest === undefined
@@ -141,7 +141,7 @@ export const FEELING_FEEL: RegisteredImplementation = {
       data.notes = [{ at: now.toISOString(), axis: axis.key, why }, ...data.notes].slice(0, NOTE_CAP);
     }
     saveState(ctx, STATE_NAME, data);
-    const level = band(next);
+    const level = band(next, axis.base);
     return {
       text:
         `拨了一下${axis.label}，现在是${level === '' ? '平稳' : level}` +

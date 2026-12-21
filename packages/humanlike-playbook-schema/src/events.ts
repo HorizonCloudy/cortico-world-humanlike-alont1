@@ -646,7 +646,8 @@ export function validateEventPayload(
   }
   const values: Record<string, EventFieldValue> = {}
   for (const field of declaration.fields) {
-    const value = record[field.name]
+    // 字段可以叫 constructor：只认自有键，否则没写的字段会查到原型上的函数。
+    const value = Object.hasOwn(record, field.name) ? record[field.name] : undefined
     if (value === undefined) {
       if (field.required) problems.push(`缺少必填字段 ${field.name}`)
       continue
@@ -677,7 +678,7 @@ export function validateEventPayloadFields(
   }
   const plain: Record<string, EventFieldValue> = {}
   for (const field of declaration.fields) {
-    const entry = payload[field.name]
+    const entry = Object.hasOwn(payload, field.name) ? payload[field.name] : undefined
     if (entry === undefined) {
       if (field.required) problems.push(`缺少必填字段 ${field.name}`)
       continue
@@ -817,7 +818,7 @@ export function resolveEmitPayload(input: ResolveEmitPayloadInput): ResolveEmitP
     }
   }
   for (const field of input.declaration.fields) {
-    if (field.required && payload[field.name] === undefined) {
+    if (field.required && !Object.hasOwn(payload, field.name)) {
       return { ok: false, reason: `缺少必填字段 ${field.name}`, field: field.name }
     }
   }

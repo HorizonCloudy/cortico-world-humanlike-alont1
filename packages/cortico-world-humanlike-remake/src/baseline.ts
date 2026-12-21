@@ -1,8 +1,9 @@
 /**
  * 启动基线：把「上次记住的世界」与「这次启动看到的世界」比一比。
  *
- * 记录五项哈希：worlds.<id> 配置段、settings.json、pending.json、overrides.json、
- * 已挂载包清单。本面板自己的写入会即时更新基线（noteWrite），所以剩下能造成差异的，
+ * 记录这些哈希：worlds.<id> 配置段、settings.json、pending.json、overrides.json、
+ * 回执/防护/隔离/信任锚/主动联系台账、抑制表与导出审计、已挂载包清单。
+ * 本面板自己的写入会即时更新基线（noteWrite），所以剩下能造成差异的，
  * 就是 shell / 编辑器 / 别的进程对这些文件的改动。
  *
  * 发现差异 → 本 World 转只读并报告差异；人在面板核对后可以确认并重建基线。
@@ -31,6 +32,8 @@ export const BASELINE_ITEMS = [
   'isolation',
   'trust',
   'proactive',
+  'suppression',
+  'audit',
   'packs',
 ] as const;
 export type BaselineItem = (typeof BASELINE_ITEMS)[number];
@@ -45,6 +48,8 @@ export const BASELINE_ITEM_TITLES: Readonly<Record<BaselineItem, string>> = {
   isolation: '隔离级别 isolation.json',
   trust: '作者公钥信任锚 reviewed-trust.json',
   proactive: '主动联系台账 proactive.json',
+  suppression: '删除抑制表 suppression.json',
+  audit: '导出审计 export-audit.json',
   packs: '已挂载包清单',
 };
 
@@ -58,6 +63,9 @@ export const BASELINE_ITEM_HINTS: Readonly<Record<BaselineItem, string>> = {
   isolation: '隔离级别只应由你在面板选择；不是你的选择就先停用包，再重建基线。',
   trust: '作者公钥信任锚变了：先核对指纹，不是你的确认就不要重建基线。',
   proactive: '主动联系台账只应由调度器写入；不是你的操作就先检查待发意图。',
+  suppression:
+    '抑制表被删或被换成旧副本：已删除的正文可能借旧备份复活。先恢复原来的抑制表，再重建基线。',
+  audit: '导出审计被删或被改：导出历史可能被人抹掉。先核对是谁导出过，再重建基线。',
   packs: '包目录被增删或当前包被换过；确认是你安装/升级的包后再重建基线。',
 };
 
@@ -297,6 +305,9 @@ export class StartupBaseline {
 
   private establish(note: string, now: Date): BaselineSnapshot {
     const items = this.computeAll();
+    // 算哈希期间写权可能已经交出去：落盘前再核一次，与 accept 同一规矩。
+    const blocked = this.canWrite();
+    if (blocked !== undefined) throw new Error(`建立启动基线被拒：${blocked}`);
     this.write(items, now, undefined);
     this.current = { state: 'ok', checkedAt: now.toISOString(), items, note };
     return this.current;

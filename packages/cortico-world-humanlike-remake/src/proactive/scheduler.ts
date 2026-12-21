@@ -118,13 +118,16 @@ const MINUTE_MS = 60_000;
 const pushBounded = <T>(list: readonly T[], item: T, limit: number): T[] =>
   [...list, item].slice(-limit);
 
-/** 待发意图的正文匹配：内容与理由都算正文。 */
+/** 待发意图的正文匹配：内容、理由与事件键都算（旧键可能写着原话）。 */
 const matchesIntent = (intent: ProactiveIntent, match: (text: string) => boolean): boolean =>
-  match(intent.content) || match(intent.reason);
+  match(intent.content) || match(intent.reason) || match(intent.eventKey);
 
-/** 发送历史的正文匹配：内容、理由与备注。 */
+/** 发送历史的正文匹配：内容、理由、备注与事件键。 */
 const matchesRecord = (record: ProactiveRecord, match: (text: string) => boolean): boolean =>
-  match(record.content) || match(record.reason) || (record.note !== undefined && match(record.note));
+  match(record.content) ||
+  match(record.reason) ||
+  (record.note !== undefined && match(record.note)) ||
+  match(record.eventKey);
 
 /** 记下事件键；已存在时原样返回，不重复追加。 */
 const withKey = (keys: readonly string[], key: string): readonly string[] =>
@@ -223,6 +226,7 @@ export class ProactiveScheduler {
     if (state.sentKeys.includes(declaration.eventKey)) {
       return {
         ok: false,
+        dedupe: true,
         text: `未登记：同一事件（${declaration.eventKey}）已经提醒或婉拒过，不重复发送。`,
       };
     }
@@ -230,6 +234,7 @@ export class ProactiveScheduler {
     if (queued !== undefined) {
       return {
         ok: false,
+        dedupe: true,
         text: `未登记：同一事件（${declaration.eventKey}）已在待发队列（${queued.id}）。`,
       };
     }
@@ -397,6 +402,8 @@ export class ProactiveScheduler {
             moduleId: intent.moduleId,
             toolId: intent.toolId,
             ...(intent.sessionId === undefined ? {} : { sessionId: intent.sessionId }),
+            // 谈话键进 meta.conv：口风校准按它归档，不按宿主会话键。
+            ...(intent.conversationKey === undefined ? {} : { conv: intent.conversationKey }),
             scheduledAt: now.toISOString(),
           },
         },
@@ -404,7 +411,7 @@ export class ProactiveScheduler {
       );
       const sent: ProactiveRecord = { ...record, outcome: 'sent', cursor: envelope.cursor };
       // 推送是 await 点：写权可能已转走。写不了就保留 unknown，绝不重发。
-      if (this.opts.canWrite() === undefined) this.updateRecord(sent);
+      if (this.opts.canWrite() === undefined) this.updateRecord(sent, record);
       outcomes.push({ kind: 'sent', intent, cursor: envelope.cursor });
       return outcomes;
     } catch (error) {
@@ -413,7 +420,7 @@ export class ProactiveScheduler {
         outcome: 'unknown',
         note: `推送失败，结果未知：${messageOf(error)}`,
       };
-      if (this.opts.canWrite() === undefined) this.updateRecord(unknown);
+      if (this.opts.canWrite() === undefined) this.updateRecord(unknown, record);
       outcomes.push({ kind: 'unknown', intent, error: messageOf(error) });
       return outcomes;
     }
@@ -423,7 +430,7 @@ export class ProactiveScheduler {
    * 重新读台账后只替换那一条历史记录。
    * 推送失败或台账写不进去时保留预留记录：sentKeys 已占位，绝不重发。
    */
-  private updateRecord(record: ProactiveRecord): void {
+  private updateRecord(record: ProactiveRecord, base: ProactiveRecord): void {
     // 回执落盘也是写点：写权不在本世界就不写（unknown 预留记录已防重发）。
     if (this.opts.canWrite() !== undefined) return;
     const load = this.ledger.load();
@@ -431,7 +438,7 @@ export class ProactiveScheduler {
     try {
       this.ledger.save({
         ...load.state,
-        history: this.replaceRecord(load.state.history, record),
+        history: this.replaceRecord(load.state.history, record, base),
       });
     } catch {
       // 已发送但回执没更新：保留 unknown 预留记录，不重试。
@@ -629,15 +636,28 @@ export class ProactiveScheduler {
     };
   }
 
-  /** 用最终记录替换同一意图的预留记录（最后一条同 id 的）。 */
+  /**
+   * 用最终记录替换同一意图的预留记录（最后一条同 id 的）。
+   * base 是推送前那份预留记录：推送是 await 点，期间可能跑过删除级联把盘上正文换成占位符。
+   * 那种情况下只接结局/游标/时间，正文、理由与备注保留盘上那份，绝不把明文写回去。
+   */
   private replaceRecord(
     history: readonly ProactiveRecord[],
     record: ProactiveRecord,
+    base: ProactiveRecord,
   ): ProactiveRecord[] {
     const next = [...history];
     for (let index = next.length - 1; index >= 0; index -= 1) {
-      if (next[index]?.id === record.id) {
-        next[index] = record;
+      const existing = next[index];
+      if (existing?.id === record.id) {
+        const { note: _pushed, ...rest } = record;
+        const note = existing.note === base.note ? _pushed : existing.note;
+        next[index] = {
+          ...rest,
+          content: existing.content === base.content ? record.content : existing.content,
+          reason: existing.reason === base.reason ? record.reason : existing.reason,
+          ...(note === undefined ? {} : { note }),
+        };
         return next;
       }
     }
@@ -765,7 +785,8 @@ export class ProactiveScheduler {
 
   /**
    * 删除级联：命中正文的待发意图**作废**（留在队列里可能被发出去），
-   * 发送历史的 content/reason/note 换成占位符；id、事件键、结局与时间保留。
+   * 发送历史的 content/reason/note 换成占位符；id、结局与时间保留。
+   * 命中正文的事件键一并换掉，并从已发键里摘掉（否则键本身就是原话的验证器）。
    * 写点前复读写权；台账不可读或不可写时抛错（调用方如实报告，不假装脱敏成功）。
    */
   redactDeletion(
@@ -779,18 +800,28 @@ export class ProactiveScheduler {
     const queue = load.state.queue.filter((intent) => matchesIntent(intent, match));
     const keep = load.state.queue.filter((intent) => !matchesIntent(intent, match));
     let changed = queue.length;
+    const droppedKeys = new Set<string>();
+    for (const intent of queue) if (match(intent.eventKey)) droppedKeys.add(intent.eventKey);
     const history = load.state.history.map((record) => {
       if (!matchesRecord(record, match)) return record;
       changed += 1;
+      const keyHit = match(record.eventKey);
+      if (keyHit) droppedKeys.add(record.eventKey);
       return {
         ...record,
         content: marker,
         reason: marker,
         ...(record.note === undefined ? {} : { note: marker }),
+        ...(keyHit ? { eventKey: marker } : {}),
       };
     });
     if (changed === 0) return { queue: 0, history: 0 };
-    this.ledger.save({ ...load.state, queue: keep, history });
+    this.ledger.save({
+      ...load.state,
+      queue: keep,
+      history,
+      sentKeys: load.state.sentKeys.filter((key) => !droppedKeys.has(key)),
+    });
     return { queue: queue.length, history: changed - queue.length };
   }
 

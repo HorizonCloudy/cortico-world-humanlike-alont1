@@ -607,3 +607,16 @@ test('maxDebugChars：硬上限不超过 maxReceiptChars，包只能降低', () 
   assert.equal(over.limits, undefined)
   assert.equal(over.problems.length, 1)
 })
+
+test('explainTime：昨天触发过不代表今天已触发', () => {
+  const input = timeCase('2026-12-21T08:00:00Z', [daily('morning', '09:00')], {
+    morning: {
+      ruleId: 'morning',
+      seenAt: Date.parse('2026-12-20T09:00:00Z'),
+      lastKey: 'd:2026-12-20',
+    },
+  })
+  const hint = explainTime(input).rules[0]?.hint ?? ''
+  assert.equal(hint.includes('已触发过'), false, hint)
+  assert.match(hint, /还没到 09:00/)
+})

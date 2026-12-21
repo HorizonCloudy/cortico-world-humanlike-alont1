@@ -132,7 +132,7 @@ export function trustDecision(
   packId: string,
   publicKey: string,
 ): TrustDecision {
-  const previous = anchors[packId]
+  const previous = Object.hasOwn(anchors, packId) ? anchors[packId] : undefined
   if (previous === undefined) return { kind: 'new' }
   if (previous === publicKey) return { kind: 'trusted' }
   return { kind: 'changed', previous }

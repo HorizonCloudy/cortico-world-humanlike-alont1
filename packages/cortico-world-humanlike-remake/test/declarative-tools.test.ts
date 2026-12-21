@@ -19,6 +19,7 @@ import {
   decideScope,
   readStateDeclaration,
   type DeclarativeTool,
+  type ModuleEvents,
   type ScopeAction,
   type ScopeDecision,
   type ScopeDescriptor,
@@ -283,6 +284,9 @@ const runtimeOf = (
     level?: 'A' | 'B' | 'C'
     state?: MapState
     limits?: { [K in keyof typeof TOOL_HARD_LIMITS]?: number }
+    declarations?: readonly StateDeclaration[]
+    events?: ModuleEvents
+    dispatchEvents?: () => undefined
   } = {},
 ) => {
   const state = over.state ?? new MapState()
@@ -290,7 +294,7 @@ const runtimeOf = (
     packId: PACK,
     moduleId: MODULE,
     tool: over.tool ?? tool(),
-    declarations: [declaration()],
+    declarations: over.declarations ?? [declaration()],
     limits: { ...TOOL_HARD_LIMITS, ...(over.limits ?? {}) },
     state,
     request: REQUEST,
@@ -299,6 +303,8 @@ const runtimeOf = (
     authorizedLevel: over.level ?? 'B',
     facts: new Set(['always']),
     evaluable: new Set(['always']),
+    ...(over.events === undefined ? {} : { events: over.events }),
+    ...(over.dispatchEvents === undefined ? {} : { dispatchEvents: over.dispatchEvents }),
     blocked: () => undefined,
   })
   return { implementation, state }
@@ -311,6 +317,36 @@ test('每步核对：级别不足的动作跳过，已授权的动作照常执�
   assert.ok(result.text.includes('授权级别不足'))
   assert.equal(state.writes.length, 0)
   assert.equal(result.failed, undefined)
+})
+
+test('序列没跑完就不派发事件：失败之后不再产生新的副作用', async () => {
+  const logResult = readStateDeclaration(
+    { name: 'log', type: 'string', default: '' },
+    new Set(),
+    'state[1]',
+  )
+  assert.equal(logResult.problems.length, 0)
+  let dispatched = 0
+  const { implementation } = runtimeOf({
+    declarations: [declaration(), logResult.declaration!],
+    tool: tool({
+      permissions: ['state.write.m1', 'event.emit.m1'],
+      actions: [
+        { type: 'emit', event: 'm1.ping', payload: {} },
+        { type: 'append', state: 'log', value: 'x'.repeat(5000) },
+      ],
+    }),
+    events: { emit: [{ name: 'm1.ping', fields: [] }], on: [] },
+    dispatchEvents: () => {
+      dispatched += 1
+      return undefined
+    },
+  })
+  await assert.rejects(
+    implementation.run({ amount: 1 }, {} as ImplementationContext),
+    /失败原因：动作无法执行/,
+  )
+  assert.equal(dispatched, 0, '动作序列失败之后不许再派发事件')
 })
 
 test('每步核对：权限没有覆盖的动作同样整步跳过', async () => {
@@ -354,4 +390,126 @@ test('回执上限：模板被截断，逐步汇总仍保留', async () => {
   const result = await implementation.run({ amount: 1 }, {} as ImplementationContext)
   assert.ok([...result.text].length <= 200)
   assert.ok(result.text.includes('已执行 pet#0'), result.text)
+})
+
+/** 集合工具的真世界：工具写一行，集合面板必须读得到同一行。 */
+async function collectionHarness(t: TestContext) {
+  const h = await packHarness(t, {
+    dataDirPrefix: 'declarative-collections-tool-',
+    botDirPrefix: 'declarative-collections-tool-bot-',
+    cfg: { enabled: true, activePack: PACK, packsRoot: '' },
+    writeSettings: () => {},
+  })
+  writePack(join(h.dataDir, 'humanlike-remake', 'packs'), {
+    id: PACK,
+    modules: [
+      {
+        id: MODULE,
+        when: ['always'],
+        inject: ['tool_receipt'],
+        collections: [
+          {
+            name: 'notes',
+            panel: true,
+            operations: ['add', 'list', 'get'],
+            fields: [{ name: 'text', type: 'string', required: true, maxLength: 200 }],
+          },
+        ],
+        tools: [
+          {
+            id: 'jot',
+            description: '记一条',
+            permissions: ['collection.write'],
+            actions: [{ type: 'collection', collection: 'notes', op: 'add', value: { text: '买牛奶' } }],
+            result: '记下了',
+          },
+        ],
+      },
+    ],
+  })
+  h.world.refresh()
+  await askPrivate(h, '记一条？')
+  return h
+}
+
+test('工具写进集合的行，集合面板读得到（同一份 collections 目录）', async (t) => {
+  const h = await collectionHarness(t)
+  const { after } = await authorizeAndExec(h, MODULE, 'jot', {})
+  assert.ok(after.includes('记下了'), after)
+  const invoke = h.world.webUi().invoke
+  assert.ok(invoke !== undefined)
+  const catalog = (await invoke('collections', 'list', [{ module: MODULE }])) as {
+    collections: { name: string; rows: number }[]
+  }
+  assert.equal(catalog.collections[0]?.name, 'notes')
+  assert.equal(catalog.collections[0]?.rows, 1, '工具写的行必须被面板数到')
+  const page = (await invoke('collections', 'list', [
+    { module: MODULE, collection: 'notes', scope: REQUEST },
+  ])) as { rows: { fields: { text: string } }[] }
+  assert.equal(page.rows.length, 1)
+  assert.equal(page.rows[0]?.fields.text, '买牛奶')
+})
+
+
+test('声明式工具的状态机迁移也能写集合：迁移不再被跳过（审查 M33）', async (t) => {
+  const h = await packHarness(t, {
+    dataDirPrefix: 'declarative-machine-collection-',
+    botDirPrefix: 'declarative-machine-collection-bot-',
+    cfg: { enabled: true, activePack: PACK, packsRoot: '' },
+    writeSettings: () => {},
+  })
+  writePack(join(h.dataDir, 'humanlike-remake', 'packs'), {
+    id: PACK,
+    modules: [
+      {
+        id: MODULE,
+        when: ['always'],
+        inject: ['tool_receipt'],
+        collections: [
+          {
+            name: 'notes',
+            panel: true,
+            operations: ['add', 'list', 'get'],
+            fields: [{ name: 'text', type: 'string', required: true, maxLength: 200 }],
+          },
+        ],
+        machine: {
+          id: 'bond',
+          initial: 'a',
+          states: ['a', 'b'],
+          transitions: [
+            {
+              id: 'ab',
+              from: 'a',
+              to: 'b',
+              actions: [
+                { type: 'collection', collection: 'notes', op: 'add', value: { text: '机器记的' } },
+              ],
+            },
+          ],
+        },
+        tools: [
+          {
+            id: 'jot',
+            description: '推一下状态机',
+            // 机器状态也要写：不声明 state.write 时整条迁移不跑（审查 L17）。
+            permissions: ['collection.write', 'prompt.inject.m1', 'state.write.m1'],
+            actions: [{ type: 'expression', text: '推了一下' }],
+            result: '推了',
+          },
+        ],
+      },
+    ],
+  })
+  h.world.refresh()
+  await askPrivate(h, '推一下？')
+  const { after } = await authorizeAndExec(h, MODULE, 'jot', {})
+  assert.ok(after.includes('推了'), after)
+  const invoke = h.world.webUi().invoke
+  assert.ok(invoke !== undefined)
+  const page = (await invoke('collections', 'list', [
+    { module: MODULE, collection: 'notes', scope: REQUEST },
+  ])) as { rows: { fields: { text: string } }[] }
+  assert.equal(page.rows.length, 1, `迁移动作要真的写进集合：${after}`)
+  assert.equal(page.rows[0]?.fields.text, '机器记的')
 })

@@ -23,7 +23,7 @@
  * - 主动联系由壳统一调度：包只登记意图，发送、静默、间隔、额度、退避与去重都在
  *   proactive/ 里判定，发送前还复核启用期与授权。
  */
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Language } from 'cortico/core/language.ts';
@@ -119,12 +119,30 @@ import { AuthorizationService, type AuthorizationTarget } from './authorization/
 import { GrantMigrationTracker, type GrantMigrationPreview } from './authorization/migration.ts';
 import { summarizePack } from './packs/diff.ts';
 import { IsolationStore } from './reviewed/isolation.ts';
+import { TrustStore } from './reviewed/trust.ts';
 import { runReviewed } from './reviewed/isolation.ts';
 import { resolveReviewedEntry, reviewedContext } from './reviewed/entry.ts';
 import { contentHashOf } from './reviewed/manifest.ts';
 import { LEVEL_POLICY, levelOfPermission, levelPurpose, requiredLevelOf, type AuthLevel } from './authorization/levels.ts';
 import { enablementScope, sameScope, sessionScope } from './authorization/scope.ts';
-import { AUTHORIZATION_PANEL, type PanelTool } from './authorization/panel.ts';
+import {
+  AUTHORIZATION_PANEL,
+  LEGACY_IMPORT_METHOD_NAMES,
+  PRESET_PANEL_METHOD_NAMES,
+  type PanelTool,
+} from './authorization/panel.ts';
+import {
+  DESK_DRAWER_CONTENT,
+  DESK_OWN_METHODS,
+  DESK_PANEL_ID,
+  deskCopyForBrowser,
+  deskForward,
+  deskSnapshot,
+  isDeskPanel,
+  type DeskFacts,
+  type DeskQueues,
+} from './desk.ts';
+import { DESK_HANDLE_SPECS } from 'humanlike-playbook-schema';
 import { PendingStore, type PendingRequest } from './pending.ts';
 import { EnablementState } from './enablement.ts';
 import { SYSTEM_CLOCK, type Clock } from './clock.ts';
@@ -154,17 +172,18 @@ import { TurnNotePump } from './note-pump.ts';
 import { PackPrefixCache } from './prefix.ts';
 import { resolveComposition, writeComposition, type ResolvedComposition } from './packs/composition.ts';
 import { loadCompositionMounts, type MountedPacks } from './packs/mounts.ts';
-import { PackManager } from './packs/manager.ts';
+import { PackManager, type PackProposal } from './packs/manager.ts';
 import { PACKS_PANEL, PacksPanel, type UrlImportAuthorization } from './packs/panel.ts';
 import type {
   PackImportAuthorization,
   PackImportAuthorizationRequest,
 } from './packs/import.ts';
-import { privateLeakOf } from './implementations/shared.ts';
+import { conversationKeyOf, privateLeakOf } from './implementations/shared.ts';
 import type { ResolveHost } from './implementations/corpus/url.ts';
 import {
   RECEIPTS_PANEL,
   ReceiptStore,
+  deriveReceiptDedupeKey,
   invokeReceipts,
   type ReceiptBase,
 } from './receipts.ts';
@@ -193,7 +212,7 @@ import {
   maintainHumanizerProfile,
   retentionDaysOf as humanizerRetentionDaysOf,
 } from './implementations/humanizer.ts';
-import { ModuleStateStore, type ImplementationState } from './state.ts';
+import { ModuleStateStore, type ImplementationState, type StateWriteGuard } from './state.ts';
 import { conversationScopeFacts, type ScopeFacts } from './scope.ts';
 import { SUPPRESSION_FILE, TombstoneLedger, deriveTombstoneKey } from './tombstones.ts';
 import { DeletionCascade } from './deletion.ts';
@@ -254,7 +273,14 @@ import type {
   ProactiveOutcome,
 } from './proactive/types.ts';
 import { proactiveView } from './proactive/view.ts';
-import { EXEC_TOOL_PARAMETERS, LIST_TOOL_PARAMETERS, TEXT, TOOL_EXEC, TOOL_LIST } from './text.ts';
+import {
+  EXEC_ARG_KEYS,
+  EXEC_TOOL_PARAMETERS,
+  LIST_TOOL_PARAMETERS,
+  TEXT,
+  TOOL_EXEC,
+  TOOL_LIST,
+} from './text.ts';
 import { RefreshTicker } from './ticker.ts';
 import {
   CONTEXT_FREE_TRIGGERS,
@@ -275,6 +301,16 @@ import { readJsonFile } from './io.ts';
 export { TOOL_EXEC, TOOL_LIST };
 
 const OPERATION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/**
+ * 逐条签名的受管文件：顶层只有 integrity 标记，mac 在每条记录上。
+ * 基线缺失时靠它认「这个数据目录被用过」，不能只看顶层 mac。
+ */
+const PRIOR_STATE_RECORD_ARRAYS: Readonly<Record<string, string>> = {
+  'settings.json': 'authorizedTools',
+  'pending.json': 'pending',
+  'receipts.json': 'receipts',
+};
 const PACK_REFRESH_MS = 5000;
 /** envPrompt 模板里的静态前缀变量名；度量脚本取值也用它，不再手抄字符串。 */
 export const STATIC_PREFIX_VAR = 'humanlike_static_prefix';
@@ -408,25 +444,8 @@ type Availability =
 /** 预设预览令牌的有效期：确认前可改主意，过期必须重新预览。 */
 const PREVIEW_TTL_MS = 5 * 60_000;
 
-/** 由壳自己处理的面板方法（授权面板里的预设与偏好段）。 */
-const PRESET_PANEL_METHODS: ReadonlySet<string> = new Set([
-  'panel',
-  'previewPreset',
-  'applyPreset',
-  'undoPreset',
-  'setPanelValue',
-  'resetPanelValue',
-  // 安全区：只读查询与「人工确认后重建基线」。
-  'baseline',
-  'acceptBaseline',
-  // 脚本包隔离级别：只读查询 + 用户显式选择（按包 id + 内容哈希保存）。
-  'isolation',
-  'setIsolation',
-  // 组合（#61）：壳自有设置档的读取、保存与回退单包；写操作过写权闸。
-  'composition',
-  'saveComposition',
-  'resetComposition',
-]);
+/** 由壳自己处理的面板方法（授权面板里的预设与偏好段）。名单在 authorization/panel.ts。 */
+const PRESET_PANEL_METHODS: ReadonlySet<string> = new Set(PRESET_PANEL_METHOD_NAMES);
 
 /**
  * 旧配置与旧档的一次性导入（#15）：预览只读，导入/回滚都过写权闸。
@@ -434,7 +453,7 @@ const PRESET_PANEL_METHODS: ReadonlySet<string> = new Set([
  */
 const LEGACY_IMPORT_METHODS: Readonly<
   Record<
-    string,
+    (typeof LEGACY_IMPORT_METHOD_NAMES)[number],
     {
       readonly refreshAfter: boolean;
       readonly run: (legacy: LegacyImporter, args: unknown[]) => unknown;
@@ -480,6 +499,8 @@ export class HumanlikeRemakeWorld implements World {
   /** 旧配置与旧档的一次性导入：只读旧命名空间，只写壳自己的设置与导入目录。 */
   private readonly legacy: LegacyImporter;
   private readonly receipts: ReceiptStore;
+  /** 去重键子密钥（与完整性同一主密钥域分离）；缺主密钥时 undefined，退回裸散列。 */
+  private readonly receiptDedupeKey: Buffer | undefined;
   /** 删除抑制表：墓碑只存分包 HMAC，不存明文范围或正文。 */
   private readonly tombstones: TombstoneLedger;
   /** 导出审计：谁、何时、按什么范围导出了什么（不含正文）。 */
@@ -541,12 +562,20 @@ export class HumanlikeRemakeWorld implements World {
   private readonly eventBus = new ModuleEventBus();
   /** 只读期间前缀不更新；恢复可写后在下一次取值时补刷新。 */
   private prefixSuspended = false;
+  /** start/stop 的代数：await 期间被 stop 打断的 start 不再补挂定时器。 */
+  private startGeneration = 0;
   /**
    * 上一次预设切换前的值：面板「撤销」只回退这一层。
    * 内存里保留到下一次切换或进程结束；不写设置文件，撤销后与切换前逐字段相同。
    */
   private presetUndo:
-    | { readonly packId: string; readonly preset: PresetName; readonly at: string }
+    | {
+        readonly packId: string;
+        readonly preset: PresetName;
+        /** 这次切换写下去的值：当前预设已经不是它时，撤销不再有效。 */
+        readonly to: PresetName;
+        readonly at: string;
+      }
     | undefined;
   /** 最近一次预览发出的一次性令牌：applyPreset 必须带上同一个包版本与预设的令牌。 */
   private presetPreview:
@@ -554,6 +583,9 @@ export class HumanlikeRemakeWorld implements World {
         readonly packId: string;
         readonly packVersion: string;
         readonly preset: PresetName;
+        /** 预览时的当前预设与包内容指纹：任一变了，这份差异与撤销目标就不再成立。 */
+        readonly from: PresetName;
+        readonly hash: string;
         readonly token: string;
         readonly expiresAt: number;
       }
@@ -584,6 +616,7 @@ export class HumanlikeRemakeWorld implements World {
     });
     const integrity = new RecordIntegrity(resolvedKey);
     this.integrity = integrity;
+    this.receiptDedupeKey = deriveReceiptDedupeKey(resolvedKey.key);
     this.integrityWarning = resolvedKey.warning;
     this.guard = new GuardCanary(join(dir, 'guard.json'), {
       integrity,
@@ -619,7 +652,8 @@ export class HumanlikeRemakeWorld implements World {
     this.packManager = new PackManager({
       packageDir: opts.packageDir,
       dataDir: opts.dataDir,
-      packsRoot: opts.cfg.packsRoot,
+      // 包根是热配置：现读，避免面板与 World 各看一个根。
+      packsRoot: () => opts.cfg.packsRoot,
       ledger: this.ledger,
       pending: this.pending,
       clock: this.clock,
@@ -627,12 +661,20 @@ export class HumanlikeRemakeWorld implements World {
       fetch: this.fetchPort,
       authorizeImport: (request) => this.authorizePackImport(request),
       privateLeakCheck: (text) => this.privateLeakCheckForPanel(text),
+      // 信任锚与隔离表也带基线钩子：包管理自己写的每一笔都当场记进基线。
+      trust: new TrustStore(opts.dataDir, {
+        integrity,
+        onWrite: () => this.baseline.noteWrite(['trust']),
+      }),
+      isolation: this.isolationStore(),
+      onInstalled: (wroteOverrides) =>
+        this.baseline.noteWrite(wroteOverrides ? ['packs', 'overrides'] : ['packs']),
       ...(opts.resolveHost === undefined ? {} : { resolveHost: opts.resolveHost }),
     });
     this.packsPanel = new PacksPanel({
       dataDir: opts.dataDir,
       packageDir: opts.packageDir,
-      packsRoot: resolvePacksRoot(opts.dataDir, opts.cfg.packsRoot),
+      packsRoot: () => resolvePacksRoot(opts.dataDir, opts.cfg.packsRoot),
       manager: this.packManager,
       clock: this.clock,
       composition: () => this.composition,
@@ -640,6 +682,8 @@ export class HumanlikeRemakeWorld implements World {
       saveComposition: (document) => this.writeCompositionDocument(document),
       resetComposition: () => this.writeCompositionLegacySingle(),
       refresh: () => this.refresh(),
+      onApplied: (proposal) => this.acknowledgePackMigration(proposal),
+      onUninstalled: () => this.baseline.noteWrite(['packs']),
       writeBlocked: () => this.writerBlocked('panel'),
       authorizeUrlImport: (url) => this.authorizeUrlImport(url),
       privateLeakCheck: (text) => this.privateLeakCheckForPanel(text),
@@ -663,6 +707,7 @@ export class HumanlikeRemakeWorld implements World {
       // 零工具的豁免模块不占预设名额：旧档导入预览与壳的有效选择同一判据。
       exemptModuleIds: () =>
         this.packState.ok ? [...zeroToolModuleIdsOf(this.packState.pack.modules)] : [],
+      onSettingsRemoved: () => this.baseline.noteWrite(['settings']),
     });
     this.receipts = new ReceiptStore(join(dir, 'receipts.json'), {
       now: () => this.clock.wallNow(),
@@ -727,11 +772,13 @@ export class HumanlikeRemakeWorld implements World {
       path: join(dir, SUPPRESSION_FILE),
       key: deriveTombstoneKey(resolvedKey.key, resolvedKey.source),
       integrity,
+      onWrite: () => this.baseline.noteWrite(['suppression']),
     });
     this.exportAudit = new ExportAuditStore({
       path: join(dir, 'export-audit.json'),
       integrity,
       now: () => this.clock.wallNow(),
+      onWrite: () => this.baseline.noteWrite(['audit']),
     });
     this.deletionCascade = new DeletionCascade({
       tombstones: this.tombstones,
@@ -792,6 +839,10 @@ export class HumanlikeRemakeWorld implements World {
         return fileDigest(join(dir, 'reviewed-trust.json'));
       case 'proactive':
         return fileDigest(join(dir, 'proactive.json'));
+      case 'suppression':
+        return fileDigest(join(dir, SUPPRESSION_FILE));
+      case 'audit':
+        return fileDigest(join(dir, 'export-audit.json'));
       case 'packs':
         return this.packsFingerprint();
     }
@@ -844,13 +895,14 @@ export class HumanlikeRemakeWorld implements World {
       const read = readJsonFile(join(dir, name));
       if (!read.ok || !isRecord(read.value)) continue;
       const value = read.value;
-      // 回执文件是「每条回执自带 mac + 顶层 integrity 标记」，不是顶层 mac。
+      // 台账、待确认与回执都是「每条记录自带 mac + 顶层 integrity 标记」，不是顶层 mac。
+      const arrayKey = PRIOR_STATE_RECORD_ARRAYS[name];
       const signed =
-        name === 'receipts.json'
-          ? value['integrity'] !== undefined ||
-            (Array.isArray(value['receipts']) &&
-              value['receipts'].some((item) => isRecord(item) && item['mac'] !== undefined))
-          : this.integrity.verify(value) === 'ok';
+        arrayKey === undefined
+          ? this.integrity.verify(value) === 'ok'
+          : value['integrity'] !== undefined ||
+            (Array.isArray(value[arrayKey]) &&
+              value[arrayKey].some((item) => isRecord(item) && item['mac'] !== undefined));
       if (signed) return `${name}（已签名）`;
     }
     // 包目录在首次启动前就可能有（用户先导入包再启用），不算可疑内容；
@@ -974,6 +1026,8 @@ export class HumanlikeRemakeWorld implements World {
     }
     // 每次刷新都让调度器看一眼：有意图、且静默/间隔/额度都允许时才发送。
     this.pumpProactiveInBackground();
+    // 附注入队失败或被宿主静默丢弃时，只靠 start 补挂会一直哑到下次重挂：这里补一次。
+    if (this.host !== undefined) this.notePump.arm(this.host);
   }
 
   /**
@@ -989,7 +1043,11 @@ export class HumanlikeRemakeWorld implements World {
   private observePackMigration(): void {
     const mounted = new Set(this.mounts.ids());
     for (const packId of [...this.grantMigrations.keys()]) {
-      if (!mounted.has(packId)) this.grantMigrations.delete(packId);
+      if (!mounted.has(packId)) {
+        this.grantMigrations.delete(packId);
+        // 包不在挂载集合里了：上一次的迁移报告也不再代表现状。
+        this.lastMigration = undefined;
+      }
     }
     for (const pack of this.mounts.mounted) {
       let tracker = this.grantMigrations.get(pack.playbook.id);
@@ -1004,6 +1062,8 @@ export class HumanlikeRemakeWorld implements World {
       });
       if (run === undefined) continue;
       if (run.error !== undefined) {
+        // 这次没兑现：上一次成功的报告也不能继续挂着，否则面板显示的是别处的授权。
+        this.lastMigration = undefined;
         this.host?.log.warn(
           `人味·重制：包 ${pack.playbook.id} 变化后的授权迁移失败：${run.error}（下次刷新重试）`,
         );
@@ -1012,12 +1072,38 @@ export class HumanlikeRemakeWorld implements World {
       const preview = run.preview;
       if (preview === undefined) continue;
       this.lastMigration = preview;
+      // 同版本换来源也算换包：旧待确认请求一律作废，按新包重新问一次（与安装路径同口径）。
+      // shortcut: 重启时才发生的同版本换来源仍看不见（请求里没有来源指纹），下次刷新会作废。
+      this.pending.tryVoidWhere((request) => request.tool.pack.id === pack.playbook.id);
       this.host?.log.info(
         `人味·重制：包 ${preview.from?.id ?? pack.playbook.id} ` +
           `${preview.from?.version ?? '?'} → ${preview.to.version}，` +
           `授权迁移保留 ${preview.kept.length} 条、重问 ${preview.reask.length} 条`,
       );
     }
+  }
+
+  /**
+   * 安装/升级管线自己已经迁移过授权：把确认过的计划记成当前报告。
+   * 刷新时台账已经迁完，再算一次只会得到空计划，不能拿它盖掉真报告。
+   */
+  private acknowledgePackMigration(proposal: PackProposal): void {
+    const pack = this.mounts.mounted.find((item) => item.playbook.id === proposal.id);
+    if (pack === undefined) return;
+    let tracker = this.grantMigrations.get(pack.playbook.id);
+    if (tracker === undefined) {
+      tracker = new GrantMigrationTracker(this.ledger, () => this.clock.wallNow());
+      this.grantMigrations.set(pack.playbook.id, tracker);
+    }
+    tracker.acknowledge(
+      {
+        identity: { id: pack.playbook.id, version: pack.playbook.version },
+        origin: pack.origin ?? 'user',
+        summary: summarizePack(pack.modules, this.implementations),
+      },
+      proposal.grantMigration,
+    );
+    this.lastMigration = proposal.grantMigration;
   }
 
   /**
@@ -1188,6 +1274,10 @@ export class HumanlikeRemakeWorld implements World {
         disposition: 'drop',
       };
     }
+    // 台账读不出来先拦住（block，可恢复）：不能借「读不到就按严格预设」把意图丢掉。
+    this.ledger.refresh();
+    const ledgerError = this.ledger.error();
+    if (ledgerError !== undefined) return { ok: false, reason: ledgerError, disposition: 'block' };
     // 预设也管后台行为：安静场景下即使有旧意图和旧授权，也不再发送。
     const preset = this.presetOf(pack);
     if (!presetPolicy(preset).proactive) {
@@ -1197,21 +1287,23 @@ export class HumanlikeRemakeWorld implements World {
         disposition: 'drop',
       };
     }
-    this.ledger.refresh();
-    const error = this.ledger.error();
-    if (error !== undefined) return { ok: false, reason: error, disposition: 'block' };
-    // 模块停用（或台账读不了）：发送路径也要核。意图登记时模块是启用的，
-    // 之后被停用就不再发送；恢复启用后要重新登记（旧意图已按失效丢弃）。
+    // 模块停用（或组合冲突把它挤出有效包）：发送路径也要核。
+    // 包 id@版本没变也可能少了这个模块：那时旧授权还在，但模块已经不参与本轮。
     const module = pack.modules.find((item) => item.id === intent.moduleId);
-    if (module !== undefined) {
-      const disabled = this.moduleDisabledReason(pack, module);
-      if (disabled !== undefined) {
-        return {
-          ok: false,
-          reason: `${disabled}：这条主动联系不再发送`,
-          disposition: 'drop',
-        };
-      }
+    if (module === undefined) {
+      return {
+        ok: false,
+        reason: `模块 ${intent.moduleId} 已不在有效包里（组合冲突或已移除）：这条主动联系不再发送`,
+        disposition: 'drop',
+      };
+    }
+    const disabled = this.moduleDisabledReason(pack, module);
+    if (disabled !== undefined) {
+      return {
+        ok: false,
+        reason: `${disabled}：这条主动联系不再发送`,
+        disposition: 'drop',
+      };
     }
     const tool = makeToolRef(intent.pack, intent.toolId, intent.moduleId);
     if (!this.authorization.hasUsableGrant(tool, intent.authorization.level, intent.authorization.sessionId)) {
@@ -1475,11 +1567,15 @@ export class HumanlikeRemakeWorld implements World {
   /**
    * 集合动作端口（#60）：一个模块、一次请求范围、一份模块命名空间。
    * 没有声明集合就返回 undefined（执行器据此跳过并说明）；上限、作用域与墓碑都在存储里。
+   *
+   * 集合行落在 collectionsRoot()，与集合面板同一份目录：早先这里复用调用方的
+   * stateRoot 状态存储，工具写进去的行面板看不见，面板写的行工具也读不到。
+   * 守卫仍由调用方给，与它自己的模块状态写入同一份判据。
    */
   private collectionPortFor(
     pack: LoadedPack,
     module: ModuleManifest,
-    state: ImplementationState,
+    guard: StateWriteGuard,
     request: ScopeDescriptor,
     dataPlane: DataPlanePort,
   ): CollectionActionPort | undefined {
@@ -1489,7 +1585,7 @@ export class HumanlikeRemakeWorld implements World {
       packId: pack.playbook.id,
       moduleId: module.id,
       declarations: module.collections ?? [],
-      state,
+      state: new ModuleStateStore(this.collectionsRoot(), pack.playbook.id, module.id, guard),
       request,
       dataPlane,
       integrity: this.integrity,
@@ -1498,6 +1594,14 @@ export class HumanlikeRemakeWorld implements World {
       usage: () => scanCollectionUsage(this.collectionsRoot(), pack.playbook.id),
     });
     return collectionActionPortOf(store);
+  }
+
+  /** 引擎侧写集合的守卫：与模块状态同一份（调用中止 + 写权）。 */
+  private engineWriteGuard(signal?: AbortSignal): StateWriteGuard {
+    return () => {
+      if (signal?.aborted === true) return '调用已中止，不再写模块状态';
+      return this.writerBlocked('implementation-write');
+    };
   }
 
   /**
@@ -1537,9 +1641,7 @@ export class HumanlikeRemakeWorld implements World {
       },
       suppression,
       deletion: {
-        onDelete: (request) => {
-          this.deletionCascade.commit(request);
-        },
+        onDelete: (request) => this.deletionCascade.commit(request),
         preview: (request) => this.deletionCascade.preview(request),
       },
       audit: {
@@ -1596,13 +1698,12 @@ export class HumanlikeRemakeWorld implements World {
 
   private renderStaticPrefix(pack: LoadedPack): string {
     const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
-    const mounted = new Set(plan.mounted.map((module) => module.id));
     // 语感、always 与 static_prefix 模块正文的拼接只有 style.ts 一处；
-    // 成本预览用同一个函数按有效选择估算。
+    // 通道与顺序都按计划走，成本预览用同一个函数按有效选择估算。
     return staticPrefixText(
       pack,
       this.panelSettings(pack),
-      mounted,
+      mountedModulesOfChannel(pack.modules, plan, 'static_prefix'),
       this.ledger.panelValues(pack.playbook.id),
     );
   }
@@ -1876,7 +1977,13 @@ export class HumanlikeRemakeWorld implements World {
         description: TEXT.listDesc,
         parameters: LIST_TOOL_PARAMETERS,
         tags: ['read'],
-        handler: async (_args, ctx) => this.observeGuard(await this.list(ctx), 'tool:humanlike_list'),
+        handler: async (args, ctx) =>
+          this.observeGuard(
+            Object.keys(args ?? {}).length > 0
+              ? execRejection('humanlike_list 不接受参数：直接调用即可')
+              : await this.list(ctx),
+            'tool:humanlike_list',
+          ),
       },
       {
         name: TOOL_EXEC,
@@ -2087,6 +2194,13 @@ export class HumanlikeRemakeWorld implements World {
     const session = sessionOf(ctx);
     if (!session.ok) return execRejection(session.reason);
 
+    // 宿主不按 schema 校验参数：拼错的键（arg 而不是 args）会被静默忽略，这里先拒。
+    const unknown = Object.keys(rawArgs).filter(
+      (key) => !(EXEC_ARG_KEYS as readonly string[]).includes(key),
+    );
+    if (unknown.length > 0) {
+      return execRejection(`未知参数：${unknown.join('、')}（可用：${EXEC_ARG_KEYS.join('、')}）`);
+    }
     const operationId = rawArgs['operationId'];
     if (typeof operationId !== 'string' || !OPERATION_ID_PATTERN.test(operationId)) {
       return execRejection('operationId 必须是 1–128 位字母、数字或 . _ : -');
@@ -2155,18 +2269,20 @@ export class HumanlikeRemakeWorld implements World {
     );
     // 去重键含会话、不含展示用文案：同一内容在任何时候都得到同一个键，
     // 面板文案改动也不会让旧回执失配。
-    const dedupeKey = createHash('sha256')
-      .update(
-        stableJson([
-          pack.playbook.id,
-          pack.playbook.version,
-          moduleId,
-          toolId,
-          session.id,
-          innerArgs,
-        ]),
-      )
-      .digest('hex');
+    const dedupeBody = stableJson([
+      pack.playbook.id,
+      pack.playbook.version,
+      moduleId,
+      toolId,
+      session.id,
+      innerArgs,
+    ]);
+    // 裸散列会被离线穷举确认原话：有主密钥就用域分离后的 HMAC 子密钥。
+    const legacyDedupeKey = createHash('sha256').update(dedupeBody).digest('hex');
+    const dedupeKey =
+      this.receiptDedupeKey === undefined
+        ? legacyDedupeKey
+        : createHmac('sha256', this.receiptDedupeKey).update(dedupeBody).digest('hex');
 
     // 回执读不了就无法确认是否重复：拒绝执行，宁可这次不做，也不重复副作用。
     const receiptError = this.receipts.error();
@@ -2178,6 +2294,8 @@ export class HumanlikeRemakeWorld implements World {
       sessionId: session.id,
       operationId,
       dedupeKey,
+      // 升级前落的回执存的是裸散列：只拿它比对，不写进新回执。
+      ...(dedupeKey === legacyDedupeKey ? {} : { legacyDedupeKey }),
       tool: makeToolRef({ id: pack.playbook.id, version: pack.playbook.version }, toolId, moduleId),
     };
 
@@ -2316,6 +2434,7 @@ export class HumanlikeRemakeWorld implements World {
             toolBinding,
             session.id,
             decision.level,
+            conversationKeyOf(turn?.senderKeys ?? new Set<string>(), session.id),
           )
       : undefined;
 
@@ -2430,6 +2549,7 @@ export class HumanlikeRemakeWorld implements World {
           integrity: this.integrity,
           now: this.clock.wallNow().getTime(),
           ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+          stateObserver: (notice) => this.timeRules.observeStateWrite(notice),
           permissions: availability.binding.permissions,
           authorizedLevel: context.level,
           facts: context.turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
@@ -2437,7 +2557,7 @@ export class HumanlikeRemakeWorld implements World {
           collections: this.collectionPortFor(
             availability.pack,
             availability.module,
-            context.state,
+            this.engineWriteGuard(context.signal),
             context.scope,
             context.dataPlane,
           ),
@@ -2527,7 +2647,7 @@ export class HumanlikeRemakeWorld implements World {
       authorizedLevel: context.level,
       facts: context.turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
       evaluable: context.turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
-      collections: this.collectionPortFor(pack, module, context.state, context.scope, context.dataPlane),
+      collections: this.collectionPortFor(pack, module, this.engineWriteGuard(context.signal), context.scope, context.dataPlane),
       ...(context.signal === undefined ? {} : { signal: context.signal }),
       stateObserver: (notice) => this.timeRules.observeStateWrite(notice),
       blocked: context.blocked,
@@ -2586,7 +2706,7 @@ export class HumanlikeRemakeWorld implements World {
       collections: this.collectionPortFor(
         availability.pack,
         availability.module,
-        context.state,
+        this.engineWriteGuard(context.signal),
         context.scope,
         context.dataPlane,
       ),
@@ -2649,6 +2769,7 @@ export class HumanlikeRemakeWorld implements World {
       integrity: this.integrity,
       now: this.clock.wallNow().getTime(),
       ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+      stateObserver: (notice) => this.timeRules.observeStateWrite(notice),
       ...(context.signal === undefined ? {} : { signal: context.signal }),
       facts: context.turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
       evaluable: context.turn?.evaluable ?? CONTEXT_FREE_TRIGGER_TOKENS,
@@ -2657,7 +2778,7 @@ export class HumanlikeRemakeWorld implements World {
         const target = pack.modules.find((item) => item.id === targetModuleId);
         return target === undefined
           ? undefined
-          : this.collectionPortFor(pack, target, moduleState, facts.scope, eventDataPlane);
+          : this.collectionPortFor(pack, target, this.engineWriteGuard(context.signal), facts.scope, eventDataPlane);
       },
       moduleDisabled: (id) => {
         const module = pack.modules.find((item) => item.id === id);
@@ -2678,6 +2799,7 @@ export class HumanlikeRemakeWorld implements World {
     binding: ToolBinding,
     sessionId: string,
     level: AuthLevel,
+    conversationKey: string,
   ): ProactiveEnqueue {
     const enablementId = this.enablement.id();
     if (enablementId === undefined) {
@@ -2690,6 +2812,7 @@ export class HumanlikeRemakeWorld implements World {
         moduleId: module.id,
         toolId: binding.id,
         sessionId,
+        conversationKey,
       },
       { level, sessionId, enablementId },
     );
@@ -2747,7 +2870,17 @@ export class HumanlikeRemakeWorld implements World {
           sessionId,
         ).unevaluable;
       },
-      states: (view, moduleId, request) => this.debugStates(view.id, moduleId, request),
+      states: (view, moduleId, request) => {
+        const turn = turnOf(view.id);
+        const facts = conversationScopeFacts({
+          pack: view.id,
+          sessionId,
+          senderKeys: turn?.senderKeys ?? new Set<string>(),
+          speakerIds: turn?.speakerIds ?? new Set<string>(),
+          triggers: turn?.triggers ?? new Set<string>(),
+        });
+        return this.debugStates(view.id, moduleId, request, facts);
+      },
       scope: (view) => {
         const turn = turnOf(view.id);
         const facts = conversationScopeFacts({
@@ -2801,6 +2934,7 @@ export class HumanlikeRemakeWorld implements World {
     packId: string,
     moduleId: string,
     request: ScopeDescriptor,
+    facts: ScopeFacts,
   ): DebugStateReadResult {
     const pack = this.mounts.byModule(moduleId) ?? this.mounts.mounted.find((item) => item.playbook.id === packId);
     if (pack === undefined) return { states: [], error: `模块 ${moduleId} 不属于任何已挂载包` };
@@ -2816,17 +2950,8 @@ export class HumanlikeRemakeWorld implements World {
         this.writerBlocked('panel'),
       ),
       request,
-      dataPlane: this.dataPlaneFor(
-        {
-          scope: request,
-          speakers: new Set<string>(),
-          work: false,
-          scene: 'default',
-          plane: 'management',
-          notes: [],
-        },
-        request.subject ?? 'debug',
-      ),
+      // 与 explainScope 同一套规则：按当轮会话事实判，不用管理面放宽读权。
+      dataPlane: this.dataPlaneFor({ ...facts, scope: request }, request.subject ?? 'debug'),
       integrity: this.integrity,
       now: this.clock.wallNow().getTime(),
       ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
@@ -2960,81 +3085,16 @@ export class HumanlikeRemakeWorld implements World {
         { label: '部署风险', value: risks.risks.length, tone: risks.risks.length > 0 ? 'off' : 'plain' },
       ],
       // 面板与浏览器端产物（webui/client.js）成对声明：没有客户端时平台会警告。
+      // 装订台：只声明一个面板。五个抽屉由台面自己的把手条切换，
+      // 宿主再声明五个就会多出一排页签，两排导航还会各自高亮。
+      // 原 13 个面板的 RPC 与 mount 都保留，由抽屉的 call 转发进去。
       panels: [
         {
-          id: AUTHORIZATION_PANEL,
-          title: '授权',
-          description: '查看待确认请求与授权，确认、拒绝、撤销，或授予 A 级会话授权。',
-        },
-        {
-          id: RECEIPTS_PANEL,
-          title: '回执',
-          description: '按 operationId 查回执（状态、时间、摘要），并列出最近若干条；结果未知的操作不会重发。',
-        },
-        {
-          id: PROACTIVE_PANEL,
-          title: '主动联系',
-          description: '查看静默时段、间隔、额度与待发意图；接受或婉拒一次联系，婉拒会拉长下一次间隔。',
-        },
-        {
-          id: MEMORY_PANEL_ID,
-          title: '记忆维护',
-          description:
-            '查看记忆后端状态，搜索与过滤，固定/编辑/合并/删除/看邻域；人物向量、关系边与审核队列；重建、压缩、导出、导入与清空。',
-        },
-        {
-          id: SOCIAL_PANEL,
-          title: '社交画像',
-          description:
-            '查看人物与群画像、梗/黑话审核队列与词典；切换场景预设，设置黑名单、保留期与注入预算；按人导出或删除，或清空全部。',
-        },
-        {
-          id: EMOTION_PANEL,
-          title: '情绪',
-          description:
-            '查看八轴状态、按人感受与情绪记忆；切换场景预设，设置保留期与注入预算；按人导出或删除，或清空全部。',
-        },
-        {
-          id: CORPUS_PANEL,
-          title: '语料库',
-          description:
-            '查看已导入的来源与容量；切换场景预设，设置保留期与注入预算；按保留期维护。工具侧的导出与删除只作用于自己导入的部分。',
-        },
-        {
-          id: HUMANIZER_PANEL,
-          title: '口风校准',
-          description:
-            '查看按谈话与模型家族统计的口风档案；切换场景预设，设置保留期、最少样本、一行条数与提示预算；按谈话/家族删除或按保留期清理。',
-        },
-        {
-          id: FFA_PAIRING_PANEL,
-          title: 'FFA 配对',
-          description:
-            '连接配置的 FFA Hub 完成安装配对；每次联网都需显式同意，凭据只在确认后写入宿主密钥。只显示主体与到期时间，不显示令牌。',
-        },
-        {
-          id: PACK_UI_PANEL,
-          title: '包界面',
-          description:
-            '在 sandbox="allow-scripts" 的 iframe 里显示包声明的 HTML/SVG/JS；帧内动作经白名单转发，停用或换包后旧按钮由服务端拒绝。',
-        },
-        {
-          id: STATE_PANEL,
-          title: '状态变量',
-          description:
-            '查看模块声明的状态变量（当前作用域的值与已存条目），按作用域调整、重置、导出或删除；写操作过写权与模块停用判据，包级范围需显式确认。',
-        },
-        {
-          id: COLLECTIONS_PANEL,
-          title: '数据集合',
-          description:
-            '浏览模块声明的数据集合：搜索、分页、单条查看、按作用域增改、导出与清除；删除先记墓碑，写操作过写权与模块停用判据，包级范围需显式确认。',
-        },
-        {
-          id: PACKS_PANEL,
-          title: '包管理',
-          description:
-            '列出内置与用户包、当前组合槽位、版本、来源、挂载状态与最近错误；设置主包、编辑组合并预览受影响的模块与权限；四源导入（本地、网址、粘贴、FFA 信封）先预览包身份/版本/权限差异/代码文件/签名与信任/隔离级别，再一次令牌确认安装、替换或卸载。卸载只撤出组合并回收运行态，不删包数据。',
+          id: DESK_PANEL_ID,
+          title: '装订台',
+          description: DESK_HANDLE_SPECS.map(
+            (handle) => `${handle.title}：${handle.question}${handle.plain}${DESK_DRAWER_CONTENT[handle.id]}`,
+          ).join(' '),
         },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
@@ -3067,6 +3127,9 @@ export class HumanlikeRemakeWorld implements World {
     // 面板入口先重读台账：模块开关、confirm 的停用判定都看当前文件，不看上次快照。
     // refresh 只读不写；台账坏了也不在这里抛错（回执查询仍要可用）。
     this.ledger.refresh();
+    // 装订台抽屉：只读文案与快照，加一个转发。转发原样交回本方法，
+    // 所以 ledger.refresh 与下面每一道闸都照跑，没有旁路。
+    if (isDeskPanel(panel)) return this.invokeDesk(method, args);
     if (panel === RECEIPTS_PANEL) return invokeReceipts(this.receipts, method, args);
     if (panel === PROACTIVE_PANEL) {
       return invokeProactive(
@@ -3134,8 +3197,9 @@ export class HumanlikeRemakeWorld implements World {
     }
     // 旧配置与旧档的一次性导入（#15）：预览只读；导入与回滚是写操作，
     // 由导入服务在每个写点前复读写权，失去写权时停止并保留现场。
-    if (panel === AUTHORIZATION_PANEL && Object.hasOwn(LEGACY_IMPORT_METHODS, method)) {
-      const entry = LEGACY_IMPORT_METHODS[method];
+    const legacyMethod = LEGACY_IMPORT_METHOD_NAMES.find((name) => name === method);
+    if (panel === AUTHORIZATION_PANEL && legacyMethod !== undefined) {
+      const entry = LEGACY_IMPORT_METHODS[legacyMethod];
       const result = entry.run(this.legacy, args);
       if (entry.refreshAfter) this.refresh();
       return result;
@@ -3171,6 +3235,13 @@ export class HumanlikeRemakeWorld implements World {
           const pack = moduleId === undefined ? undefined : this.mounts.byModule(moduleId);
           return pack === undefined ? false : this.moduleEnabled(pack, key);
         },
+        moduleOwner: (key) => {
+          const moduleId = moduleIdOf(key);
+          const pack = moduleId === undefined ? undefined : this.mounts.byModule(moduleId);
+          return pack === undefined
+            ? undefined
+            : { id: pack.playbook.id, version: pack.playbook.version };
+        },
         moduleBlocked: (moduleId) => {
           const pack = this.mounts.byModule(moduleId);
           if (pack === undefined) return `模块 ${moduleId} 不在已挂载的包里`;
@@ -3187,6 +3258,72 @@ export class HumanlikeRemakeWorld implements World {
       method,
       args,
     );
+  }
+
+  /**
+   * 抽屉面板自己的三个方法。call 只做参数校验后原样交回 invoke，
+   * 不缓存、不改写结果，也不绕过任何闸。
+   */
+  private async invokeDesk(method: string, args: unknown[]): Promise<unknown> {
+    if (method === 'copy') return deskCopyForBrowser();
+    if (method === 'snapshot') return deskSnapshot(this.deskFacts(), this.deskQueues());
+    if (method === 'call') {
+      const forward = deskForward(args);
+      return this.invoke(forward.target, forward.method, forward.args);
+    }
+    throw new Error(`未知的装订台方法：${method}（只支持 ${DESK_OWN_METHODS.join(' / ')}）`);
+  }
+
+  /**
+   * 台面判时刻要的事实，全部来自已有查询，不新增判据。
+   * mounting 与 busy 恒为 false：壳同步装载包，没有后台维护任务标志。
+   * 「正在启动」「正在忙」由浏览器在首次快照与长动作在途时本地显示。
+   */
+  private deskFacts(): DeskFacts {
+    const identities = this.mountedIdentities();
+    const primary = this.packState.ok ? this.packState.pack.playbook : undefined;
+    const blocked = this.writerBlocked('panel');
+    const baseline = this.baseline.snapshot();
+    const ledgerError = this.ledger.error();
+    const recent = this.receipts.recent(1);
+    const last = recent[0];
+    const failed = last !== undefined && last.status === 'failed';
+    const error = ledgerError ?? (failed ? (last.error ?? last.summary) : undefined);
+    return {
+      ...(primary === undefined ? {} : { pack: { id: primary.id, version: primary.version } }),
+      extensions: Math.max(0, identities.length - (primary === undefined ? 0 : 1)),
+      ...(this.enablement.id() === undefined ? {} : { enablementId: this.enablement.id() }),
+      mounting: false,
+      busy: false,
+      locked: blocked !== undefined,
+      ...(blocked === undefined ? {} : { lockReason: blocked }),
+      ...(error === undefined || error === '' ? {} : { error }),
+      lastReceiptSucceeded: last !== undefined && last.status === 'succeeded',
+      baselineState: baseline.state,
+      writable: blocked === undefined,
+    };
+  }
+
+  /**
+   * 「等你」的四个来源：授权待确认、记忆与社交审核候选、主动联系待发意图。
+   * 模块没挂载时它本来就没有队列，读不到按空队列处理，不当错误上报。
+   */
+  private deskQueues(): DeskQueues {
+    const reviewOf = (run: () => unknown): readonly unknown[] => {
+      if (!this.packState.ok) return [];
+      try {
+        const list = run();
+        return Array.isArray(list) ? list : [];
+      } catch {
+        return [];
+      }
+    };
+    return {
+      authorization: this.authorization.activePending(this.mountedIdentities()),
+      proactive: this.proactive.pending(),
+      memoryReview: reviewOf(() => this.invokeMemoryPanel('review', ['pending'])),
+      socialReview: reviewOf(() => this.invokeSocialPanel('review', ['pending'])),
+    };
   }
 
   /**
@@ -3482,7 +3619,7 @@ export class HumanlikeRemakeWorld implements World {
       integrity: this.integrity,
       now: this.clock.wallNow().getTime(),
       ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
-      collections: this.collectionPortFor(pack, module, panelState, request, panelDataPlane),
+      collections: this.collectionPortFor(pack, module, () => this.writerBlocked('panel'), request, panelDataPlane),
       permissions: carrier.permissions,
       authorizedLevel: level as AuthLevel,
       facts: new Set(['always']),
@@ -3584,6 +3721,19 @@ export class HumanlikeRemakeWorld implements World {
     return invokeSocialPanel(
       {
         ...this.familyPanelEnv(pack, module, plan, '社交'),
+        // 面板没有会话上下文：管理面的范围只来自显式参数（与记忆面板同一套）。
+        dataPlane: (request) =>
+          this.dataPlaneFor(
+            {
+              scope: request,
+              speakers: new Set<string>(),
+              work: false,
+              scene: 'default',
+              plane: 'management',
+              notes: [],
+            },
+            request.subject ?? 'panel',
+          ),
         setPanel: (key, value) => {
           // 模块开关属于 modules 段：写进 panel 段会被静默忽略，所以在这里明确拒绝。
           if ((key as string) === SOCIAL_MODULE_SWITCH_KEY) {
@@ -4078,11 +4228,12 @@ export class HumanlikeRemakeWorld implements World {
     const selected = new Set(
       pack.modules.filter((module) => selection[module.id] === true).map((module) => module.id),
     );
-    // 与 renderStaticPrefix 同一个拼接函数：语感 + always + static_prefix 模块。
+    // 与 renderStaticPrefix 同一个拼接函数与同一份计划：语感 + always + static_prefix 模块。
+    const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, CONTEXT_FREE_TRIGGERS);
     const prefix = staticPrefixParts(
       pack,
       settings,
-      selected,
+      mountedModulesOfChannel(pack.modules, plan, 'static_prefix'),
       this.ledger.panelValues(pack.playbook.id),
     );
     const rows: Array<Record<string, unknown>> = [];
@@ -4166,7 +4317,7 @@ export class HumanlikeRemakeWorld implements World {
       this.moduleExplicitOf(pack),
       this.moduleDefaultOf(defaults),
     );
-    const token = this.issuePreviewToken(pack, requested);
+    const token = this.issuePreviewToken(pack, requested, from);
     const settings = this.panelSettings(pack);
     return {
       ...preview,
@@ -4178,7 +4329,7 @@ export class HumanlikeRemakeWorld implements World {
     };
   }
 
-  private issuePreviewToken(pack: LoadedPack, preset: PresetName): string {
+  private issuePreviewToken(pack: LoadedPack, preset: PresetName, from: PresetName): string {
     this.panelSeq += 1;
     const token = createHash('sha256')
       .update(JSON.stringify([pack.playbook.id, pack.playbook.version, preset, this.panelSeq, this.clock.wallNow().toISOString()]))
@@ -4188,6 +4339,8 @@ export class HumanlikeRemakeWorld implements World {
       packId: pack.playbook.id,
       packVersion: pack.playbook.version,
       preset,
+      from,
+      hash: this.packContentHash(pack),
       token,
       expiresAt: this.clock.wallNow().getTime() + PREVIEW_TTL_MS,
     };
@@ -4214,6 +4367,11 @@ export class HumanlikeRemakeWorld implements World {
       ) {
         throw new Error('预览令牌不匹配（或已用过、包已升级）：请重新预览这个预设');
       }
+      // 预览算的是「从 from 切到 requested」的差异：当前预设或包内容变了就得重算。
+      if (this.presetOf(pack) !== preview.from || this.packContentHash(pack) !== preview.hash) {
+        this.presetPreview = undefined;
+        throw new Error('预览之后预设或包内容已经变了：请重新预览这个预设');
+      }
       if (this.clock.wallNow().getTime() > preview.expiresAt) {
         this.presetPreview = undefined;
         throw new Error('预览已过期：请重新预览');
@@ -4221,7 +4379,12 @@ export class HumanlikeRemakeWorld implements World {
       this.presetPreview = undefined;
       const before = this.presetOf(pack);
       this.ledger.setPanelValues(pack.playbook.id, { preset: requested }, this.clock.wallNow());
-      this.presetUndo = { packId: pack.playbook.id, preset: before, at: this.clock.wallNow().toISOString() };
+      this.presetUndo = {
+        packId: pack.playbook.id,
+        preset: before,
+        to: requested,
+        at: this.clock.wallNow().toISOString(),
+      };
       return {
         preset: requested,
         previous: before,
@@ -4239,6 +4402,11 @@ export class HumanlikeRemakeWorld implements World {
       const undo = this.presetUndo;
       if (undo === undefined || undo.packId !== pack.playbook.id) {
         throw new Error('没有可撤销的预设切换（撤销只在本次启用期内有效）');
+      }
+      // 别的写入（旧档导入、恢复默认）改过预设：这次撤销已经不是「回到上一步」。
+      if (this.presetOf(pack) !== undo.to) {
+        this.presetUndo = undefined;
+        throw new Error('预设在这之后被别的操作改过：撤销已失效，请直接在面板选预设');
       }
       this.ledger.setPanelValues(pack.playbook.id, { preset: undo.preset }, this.clock.wallNow());
       this.presetUndo = undefined;
@@ -4283,9 +4451,12 @@ export class HumanlikeRemakeWorld implements World {
         this.presetUndo = {
           packId: pack.playbook.id,
           preset: before,
+          to: PANEL_SETTINGS_DEFAULTS.preset,
           at: this.clock.wallNow().toISOString(),
         };
       }
+      // 恢复默认也是一次预设变化：旧预览的差异与令牌立即作废。
+      if (key === 'preset') this.presetPreview = undefined;
       return {
         key,
         value: PANEL_SETTINGS_DEFAULTS[key],
@@ -4625,6 +4796,7 @@ export class HumanlikeRemakeWorld implements World {
           // 预设不提供的工具不在授权面板出现：授权了也用不了，不能让人白确认。
           if (this.presetBlockReason(pack, binding) !== undefined) continue;
           tools.push({
+            pack: { id: pack.playbook.id, version: pack.playbook.version },
             moduleId: module.id,
             toolId: binding.id,
             level: this.levelOf(binding),
@@ -4734,6 +4906,8 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   async start(host: WorldHost): Promise<void> {
+    // 启动代数：await 期间 stop 跑过就不再补挂定时器（否则停了还在每 5 秒刷新）。
+    const generation = ++this.startGeneration;
     // 重复调用先清掉旧定时器与旧附注；即使本次被写权拒绝，也不留悬挂的项。
     this.ticker.stop();
     this.detachHost();
@@ -4744,30 +4918,38 @@ export class HumanlikeRemakeWorld implements World {
     host.log.info(
       `人味·重制：packageDir=${this.opts.packageDir}（packs ${existsSync(join(this.opts.packageDir, 'packs')) ? '存在' : '不存在'}）`,
     );
-    // 启用期从 start 开始：B 级范围与 B/C 的单调过期锚点都绑它；stop 后失效。
-    this.enablement.begin(this.clock.wallNow(), this.clock.monotonicMs());
-    this.host = host;
-    if (this.integrityWarning !== undefined) host.log.warn(this.integrityWarning);
-    // 先比对基线，再迁移旧档：异常期间不把可疑内容签成合法。
-    this.checkStartupBaseline(host);
-    // 新的启用期允许调度器发送；stop 时立刻收回。
-    this.proactive.attach();
-    // 时间规则与调度器同一代次：stop 后旧代次不再登记意图。
-    this.timeRules.attach();
-    // FFA 配对的生命周期跟随启用期：stop 时中止在途请求并作废内存态。
-    this.pairing.start();
-    // 新的启用期重新计持有者变化，不在第一轮 refresh 里误报「写权回到本世界」。
-    this.lastHolder = undefined;
-    // 首次挂载或游标回退只记基线：不追挂载前的历史，也不因回退长期不投递。
-    this.establishBaseline(host);
-    this.refresh();
-    // 受审代码在包启用后运行：隔离级别决定执行方式，block 不加载。
-    await this.runPackModuleCode();
-    this.notePump.arm(host);
-    this.ticker.start(() => this.refresh(), PACK_REFRESH_MS);
+    // 宿主在 start 抛错时只作废租约、移出挂载表，不调用 stop：这里自己拆干净再抛。
+    try {
+      // 启用期从 start 开始：B 级范围与 B/C 的单调过期锚点都绑它；stop 后失效。
+      this.enablement.begin(this.clock.wallNow(), this.clock.monotonicMs());
+      this.host = host;
+      if (this.integrityWarning !== undefined) host.log.warn(this.integrityWarning);
+      // 先比对基线，再迁移旧档：异常期间不把可疑内容签成合法。
+      this.checkStartupBaseline(host);
+      // 新的启用期允许调度器发送；stop 时立刻收回。
+      this.proactive.attach();
+      // 时间规则与调度器同一代次：stop 后旧代次不再登记意图。
+      this.timeRules.attach();
+      // FFA 配对的生命周期跟随启用期：stop 时中止在途请求并作废内存态。
+      this.pairing.start();
+      // 新的启用期重新计持有者变化，不在第一轮 refresh 里误报「写权回到本世界」。
+      this.lastHolder = undefined;
+      // 首次挂载或游标回退只记基线：不追挂载前的历史，也不因回退长期不投递。
+      this.establishBaseline(host);
+      this.refresh();
+      // 受审代码在包启用后运行：隔离级别决定执行方式，block 不加载。
+      await this.runPackModuleCode();
+      if (generation !== this.startGeneration || this.host !== host) return;
+      // 附注由 refresh 统一补挂（入队失败或被静默丢弃时下一轮还能重试），这里不再单独挂一次。
+      this.ticker.start(() => this.refresh(), PACK_REFRESH_MS);
+    } catch (error) {
+      await this.stop();
+      throw error;
+    }
   }
 
   async stop(): Promise<void> {
+    this.startGeneration += 1;
     this.ticker.stop();
     // 配对的中止与内存清理不依赖宿主：先做，避免在途请求带着凭据继续。
     this.pairing.stop();

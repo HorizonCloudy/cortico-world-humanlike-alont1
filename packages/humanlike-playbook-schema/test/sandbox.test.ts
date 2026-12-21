@@ -202,3 +202,20 @@ test('bridgeScript：只暴露 action，不暴露 ctx / invoke / ui / 存储', (
   assert.doesNotMatch(script, /<\/script>/i)
 })
 
+test('checkSandboxAction：JSON 序列化不了的负载拒绝而不抛错；args 缺省补空数组', () => {
+  const cyclic: unknown[] = []
+  cyclic.push(cyclic)
+  const base = { type: SANDBOX_MESSAGE_TYPE, id: 'req-1' }
+  const check = { sourceMatches: true, allowedActions: ['panel.read'] }
+  assert.equal(
+    checkSandboxAction({ ...base, payload: { kind: 'action', action: 'panel.read', args: cyclic } }, check).ok,
+    false,
+  )
+  assert.equal(
+    checkSandboxAction({ ...base, payload: { kind: 'action', action: 'panel.read', args: [1n] } }, check).ok,
+    false,
+  )
+  const filled = checkSandboxAction({ ...base, payload: { kind: 'action', action: 'panel.read' } }, check)
+  assert.equal(filled.ok, true)
+  if (filled.ok) assert.deepEqual(filled.message.payload.args, [])
+})

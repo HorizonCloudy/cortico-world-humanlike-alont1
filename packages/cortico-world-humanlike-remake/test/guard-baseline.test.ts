@@ -10,6 +10,8 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import {
   HumanlikeRemakeWorld,
+  PACKS_PANEL,
+  readLegacyEnableGate,
   countGuardMarkers,
   readDeploymentRisks,
   type HumanlikeRemakeSection,
@@ -321,4 +323,119 @@ test('部署风险：只读三个启用位，启用时给出风险与关闭方�
   assert.match(lamp?.hint ?? '', /workspace/);
   assert.match(lamp?.hint ?? '', /关闭|设 worlds/);
   assert.equal(readFileSync(configPath, 'utf8'), before, 'World 也不改配置');
+});
+
+test('基线：只有已签名的 settings.json（没有 guard.json）时删基线 → 仍然异常', async (t) => {
+  const s = space(t);
+  const first = await mount(t, s);
+  await invoke(first, 'grant', [{ toolId: 'clock_now', sessionId: 'sess-1', ttlMs: 3_600_000 }]);
+  await first.stop();
+
+  const dir = join(s.dataDir, 'humanlike-remake');
+  const settings = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as Record<string, unknown>;
+  assert.ok(settings['integrity'] !== undefined, '台账应当已逐条签名');
+  assert.equal(existsSync(join(dir, 'guard.json')), false, '这个用例只留台账，不留 guard.json');
+  rmSync(join(dir, 'baseline.json'));
+
+  const second = await mount(t, s);
+  const snapshot = (await invoke(second, 'baseline')) as Record<string, any>;
+  assert.equal(snapshot.snapshot.state, 'anomaly');
+  assert.match(String(snapshot.snapshot.reason), /基线缺失/);
+  assert.match(String(snapshot.snapshot.reason), /settings\.json/);
+});
+
+
+test('面板装包后重启不算异常：包目录的写入当场记进基线（审查 H9）', async (t) => {
+  const s = space(t);
+  const first = await mount(t, s);
+  const rpc = first.webUi().invoke;
+  assert.ok(rpc);
+  const before = (await invoke(first, 'baseline')) as Record<string, any>;
+  assert.equal(before.snapshot.state, 'ok', JSON.stringify(before.snapshot));
+
+  // 经包管理面板装一个全新包（只写数据目录，不动安装目录）。
+  const sourceRoot = tempDir('humanlike-baseline-src-');
+  t.after(() => rmSync(sourceRoot, { recursive: true, force: true }));
+  const localDir = writePack(sourceRoot, { id: 'installed-by-panel', version: '1.0.0' });
+  const plan = (await rpc(PACKS_PANEL, 'importPlan', [
+    { source: { kind: 'local', path: localDir } },
+  ])) as { ok: boolean; reason?: string; preview: { token: string } };
+  assert.equal(plan.ok, true, plan.reason);
+  const applied = (await rpc(PACKS_PANEL, 'importApply', [{ token: plan.preview.token }])) as {
+    ok: boolean;
+    reason?: string;
+  };
+  assert.equal(applied.ok, true, applied.reason);
+  await first.stop();
+
+  const second = await mount(t, s);
+  const after = (await invoke(second, 'baseline')) as Record<string, any>;
+  assert.equal(after.snapshot.state, 'ok', `自家装包不该被判异常：${JSON.stringify(after.snapshot)}`);
+});
+
+test('基线：抑制表被删 → 下次启动异常（已删除的正文不能借旧备份复活）（审查 M41）', async (t) => {
+  const s = space(t);
+  const dir = join(s.dataDir, 'humanlike-remake');
+  const first = await mount(t, s);
+  await first.stop();
+
+  // 先造一份抑制表并按正常流程重建基线：之后删掉它就必须被发现。
+  const path = join(dir, 'suppression.json');
+  writeFileSync(path, JSON.stringify({ version: 1, entries: [], truncated: false }));
+  const second = await mount(t, s);
+  const accepted = (await invoke(second, 'acceptBaseline')) as Record<string, any>;
+  assert.equal(accepted.state, 'ok');
+  await second.stop();
+
+  rmSync(path);
+  const third = await mount(t, s);
+  const snapshot = (await invoke(third, 'baseline')) as Record<string, any>;
+  assert.equal(snapshot.snapshot.state, 'anomaly');
+  assert.ok(
+    snapshot.snapshot.differences.some((diff: { item: string }) => diff.item === 'suppression'),
+    JSON.stringify(snapshot.snapshot.differences),
+  );
+});
+
+test('基线：导出审计被改 → 下次启动异常（审查 M41）', async (t) => {
+  const s = space(t);
+  const dir = join(s.dataDir, 'humanlike-remake');
+  const first = await mount(t, s);
+  await first.stop();
+
+  const path = join(dir, 'export-audit.json');
+  writeFileSync(path, JSON.stringify({ version: 1, entries: [] }));
+  const second = await mount(t, s);
+  await invoke(second, 'acceptBaseline');
+  await second.stop();
+
+  writeFileSync(path, JSON.stringify({ version: 1, entries: [], noteFromElsewhere: '手改' }));
+  const third = await mount(t, s);
+  const snapshot = (await invoke(third, 'baseline')) as Record<string, any>;
+  assert.equal(snapshot.snapshot.state, 'anomaly');
+  assert.ok(
+    snapshot.snapshot.differences.some((diff: { item: string }) => diff.item === 'audit'),
+    JSON.stringify(snapshot.snapshot.differences),
+  );
+});
+
+test('建立基线也过写权闸：start 之后写权翻转就不落 baseline.json（审查 L10）', async (t) => {
+  const s = space(t);
+  const world = new HumanlikeRemakeWorld({
+    cfg: s.cfg,
+    botDir: s.botDir,
+    dataDir: s.dataDir,
+    packageDir: PACKAGE_DIR,
+    timezone: 'UTC',
+    // 基线落盘那一次复读才翻转：模拟启动中途旧世界被启用。
+    readLegacyGate: (botDir, phase) => {
+      if (phase === 'panel') writeFileSync(join(botDir, 'config.json'), JSON.stringify({ worlds: { humanlike: { enabled: true } } }));
+      return readLegacyEnableGate(botDir);
+    },
+  });
+  t.after(async () => {
+    await world.stop();
+  });
+  await assert.rejects(world.start(s.host), /建立启动基线被拒/);
+  assert.equal(existsSync(join(s.dataDir, 'humanlike-remake', 'baseline.json')), false, '写权不在本世界时不落基线');
 });

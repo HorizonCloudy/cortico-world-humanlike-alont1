@@ -11,7 +11,7 @@
  */
 import type { ImplementationState } from '../../state.ts';
 import { isRecord } from '../../util.ts';
-import type { DataPlanePort } from '../../data-plane.ts';
+import { deletionRefusals, type DataPlanePort } from '../../data-plane.ts';
 import { managementScopeOf } from '../../scope.ts';
 import { boolArg, intArg, noArgs, numberArg, textArg } from '../panel-args.ts';
 import {
@@ -555,10 +555,11 @@ const METHODS: Readonly<Record<string, Method>> = {
       const request = managementScopeOf(pack, undefined);
       let cascadeError: string | undefined;
       try {
-        requirePlane(env, request).deletion?.onDelete({
+        const report = requirePlane(env, request).deletion?.onDelete({
           records: [{ id: record.id, text: record.text, scope: recordScopeOf(record, pack) }],
           scope: request,
         });
+        cascadeError = deletionRefusals(report);
       } catch (error) {
         cascadeError = error instanceof Error ? error.message : String(error);
       }
@@ -577,7 +578,21 @@ const METHODS: Readonly<Record<string, Method>> = {
       const source = findRecord(data, fromId);
       const target = findRecord(data, intoId);
       if (!target.text.includes(source.text)) {
-        target.text = clipText(`${target.text} ${source.text}`, MEMORY_TEXT_MAX);
+        const combined = `${target.text} ${source.text}`;
+        // 合并会删掉来源：装不下就先拒，两条都留在原处，不静默截掉来源正文。
+        if (combined.length > MEMORY_TEXT_MAX) {
+          throw new Error(
+            `合并后正文 ${combined.length} 字符，超过上限 ${MEMORY_TEXT_MAX}：两条记忆都保留，请先精简其中一条`,
+          );
+        }
+        target.text = combined;
+      }
+      if (source.pinned === true) target.pinned = true;
+      if (target.kind === 'image' && source.media !== undefined && target.media !== undefined) {
+        target.media = {
+          ...target.media,
+          tags: [...new Set([...target.media.tags, ...source.media.tags])].slice(0, 16),
+        };
       }
       target.summary = clipText(target.text, MEMORY_SUMMARY_MAX);
       target.repeatCount += source.repeatCount + 1;
@@ -595,7 +610,25 @@ const METHODS: Readonly<Record<string, Method>> = {
       deleteMemory(data, fromId, env.now());
       rebuildDerived(data, env.now());
       save(env, data);
-      return { into: intoId, mergedFrom: fromId, summary: target.summary };
+      // 合并删掉了来源：与 remove 同一条级联，记墓碑并脱敏回执/主动联系里的副本。
+      const pack = packIdOf(env);
+      const request = managementScopeOf(pack, undefined);
+      let cascadeError: string | undefined;
+      try {
+        const report = requirePlane(env, request).deletion?.onDelete({
+          records: [{ id: source.id, text: source.text, scope: recordScopeOf(source, pack) }],
+          scope: request,
+        });
+        cascadeError = deletionRefusals(report);
+      } catch (error) {
+        cascadeError = error instanceof Error ? error.message : String(error);
+      }
+      return {
+        into: intoId,
+        mergedFrom: fromId,
+        summary: target.summary,
+        ...(cascadeError === undefined ? {} : { cascadeError }),
+      };
     },
   },
 
@@ -757,7 +790,6 @@ const METHODS: Readonly<Record<string, Method>> = {
         scope: request,
         ...(selector.person === undefined ? {} : { person: selector.person }),
         ...(selector.group === undefined ? {} : { group: selector.group }),
-        ...(selector.all === true ? { all: true } : {}),
       }) ?? {
         tombstones: records.length,
         receipts: 0,
@@ -868,15 +900,15 @@ const METHODS: Readonly<Record<string, Method>> = {
       let cascadeError: string | undefined;
       if (doomed.length > 0) {
         try {
-          requirePlane(env, request).deletion?.onDelete({
+          const report = requirePlane(env, request).deletion?.onDelete({
             records: doomed.map((record) => ({
               id: record.id,
               text: record.text,
               scope: recordScopeOf(record, pack),
             })),
             scope: request,
-            all: target === 'all',
           });
+          cascadeError = deletionRefusals(report);
         } catch (error) {
           cascadeError = error instanceof Error ? error.message : String(error);
         }
@@ -885,6 +917,11 @@ const METHODS: Readonly<Record<string, Method>> = {
     },
   },
 };
+
+/** 面板方法表：测试与装订台转发允许表用它断言每个方法都存在，不另抄一份名单。 */
+export function memoryPanelMethods(): string[] {
+  return Object.keys(METHODS).sort();
+}
 
 export function invokeMemoryPanel(
   env: MemoryPanelEnvironment,

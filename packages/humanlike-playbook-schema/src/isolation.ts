@@ -97,7 +97,8 @@ export interface IsolationLookup {
  * - 哈希不同：默认 worker，重新询问（旧的确认不能代表新内容）。
  */
 export function isolationFor(book: IsolationBook, packId: string, hash: string): IsolationLookup {
-  const record = book[packId]
+  // 包 id 可以叫 constructor：只看自有键，否则空表会查到原型上的函数。
+  const record = Object.hasOwn(book, packId) ? book[packId] : undefined
   if (record === undefined) return { level: DEFAULT_ISOLATION_LEVEL, needsPrompt: true, changed: false }
   if (record.hash === hash) return { level: record.level, needsPrompt: false, changed: false }
   return { level: DEFAULT_ISOLATION_LEVEL, needsPrompt: true, changed: true }

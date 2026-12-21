@@ -20,7 +20,7 @@ import type { TestContext } from 'node:test';
 import { validatePack } from 'humanlike-playbook-schema';
 import { readPackDirectory } from '../src/loader.ts';
 import { IMPLEMENTATION_INFOS } from '../src/registry.ts';
-import { activeAxes, snapshotAxes } from '../src/implementations/axes.ts';
+import { activeAxes, band, snapshotAxes } from '../src/implementations/axes.ts';
 import { sceneAllows } from '../src/implementations/shared.ts';
 import {
   budgetOf,
@@ -549,6 +549,17 @@ test('八轴齐全、每轴有基线与半衰期；明显偏离才进活性列�
   assert.ok(active[0]!.excess > 0.5);
 });
 
+test('档位与活性列表同一条线：基线附近两边说法一致（审查 L12）', () => {
+  // 没动过的轴不给档位：八轴都按自己的基线判，不按 0 判。
+  for (const axis of EMOTION_AXES) assert.equal(band(axis.base, axis.base), '', axis.key);
+  // 愤怒基线 0.03：0.11 超出 0.08，活性列表里有它，档位也要说话。
+  assert.ok(activeAxes(new Map([['anger', 0.11]])).some((axis) => axis.key === 'anger'));
+  assert.equal(band(0.11, 0.03), '低');
+  // 喜悦基线 0.12：0.16 只超出 0.04，两边都不算它动了。
+  assert.ok(!activeAxes(new Map([['joy', 0.16]])).some((axis) => axis.key === 'joy'));
+  assert.equal(band(0.16, 0.12), '');
+});
+
 test('情绪面板：每个已声明面板都有 mount；snapshot / setScene / 导出 / 删除走 RPC', async (t) => {
   const h = await emotionHarness(t);
   const declared = h.world.webUi().panels ?? [];
@@ -567,10 +578,16 @@ test('情绪面板：每个已声明面板都有 mount；snapshot / setScene / �
     scene: string;
     scenes: string[];
     counts: { people: number; memories: number };
+    people: Array<{ id: string; summary: string }>;
   };
   assert.equal(snapshot.scene, 'default');
   assert.deepEqual(snapshot.scenes, ['default', 'group', 'private', 'quiet']);
   assert.ok(snapshot.counts.memories >= 1);
+  // 人物摘要只列明显起来的轴，并且用中文轴名（审查 L14）。
+  assert.equal(snapshot.people[0]?.id, 'u-a');
+  assert.match(snapshot.people[0]?.summary ?? '', /喜悦/);
+  assert.doesNotMatch(snapshot.people[0]?.summary ?? '', /trust|信任/, '没动过的基线不进摘要');
+  assert.doesNotMatch(snapshot.people[0]?.summary ?? '', /[a-z]/, '摘要不打印原键名');
 
   const stateBefore = readState(h);
   const saved = (await emotionPanel(h, 'setScene', ['quiet'])) as { scene: string };
@@ -891,5 +908,100 @@ test('实现不 import memory 或 feeling：家族包各走各的档案', () => 
     assert.doesNotMatch(source, /from\s+['"][^'"]*\bmemory[^'"]*['"]/, `${file} 不应 import memory`);
     assert.doesNotMatch(source, /from\s+['"][^'"]*\bfeeling[^'"]*['"]/, `${file} 不应 import feeling`);
     assert.doesNotMatch(source, /from\s+['"][^'"]*\bsocial[^'"]*['"]/, `${file} 不应 import social`);
+  }
+});
+
+
+test('面板清空后新记忆不复用旧 id：emotion_now 与召回仍看得见（审查 H18）', async (t) => {
+  const h = await emotionHarness(t);
+  await emotionAskPrivate(h, '在吗', RECENT);
+  await emotionAuthorizeAndExec(
+    h,
+    'emotion_feel',
+    { axis: 'joy', delta: 0.4, person: 'u-a', why: '清空前的' },
+    { operationId: 'op-reuse-1' },
+  );
+  const before = stored(h);
+  assert.deepEqual(before.memories.map((memory) => memory.id), ['e1']);
+  const cleared = (await emotionPanel(h, 'deleteAll', [true])) as { text: string };
+  assert.match(cleared.text, /已清空/);
+  assert.ok(stored(h).nextId > 1, '清空后 id 计数器不回退');
+
+  await emotionAuthorizeAndExec(
+    h,
+    'emotion_feel',
+    { axis: 'joy', delta: 0.5, person: 'u-a', why: '清空后的新记忆' },
+    { operationId: 'op-reuse-2' },
+  );
+  const after = stored(h);
+  assert.deepEqual(after.memories.map((memory) => memory.id), ['e2']);
+  const now = textOf(await emotionExec(h, 'emotion_now', {}));
+  assert.match(now, /清空后的新记忆/);
+  const recall = textOf(await emotionExec(h, 'emotion_recall', { query: '清空后' }));
+  assert.match(recall, /清空后的新记忆/);
+});
+
+
+/* ── 墓碑只按 id 比、面板保留期与空查询（审查 M24 / M27 / M78） ── */
+
+test('删掉一条记忆后，同一句理由的新记忆照常可见（审查 M24）', async (t) => {
+  const h = await emotionHarness(t);
+  await emotionAskPrivate(h, '在吗', RECENT);
+  await emotionAuthorizeAndExec(
+    h,
+    'emotion_feel',
+    { axis: 'joy', delta: 0.4, person: 'u-a', why: '同一句理由' },
+    { operationId: 'op-same-1' },
+  );
+  const deleted = (await emotionPanel(h, 'deletePerson', ['u-a'])) as { text: string };
+  assert.match(deleted.text, /已删除/);
+  await emotionAuthorizeAndExec(
+    h,
+    'emotion_feel',
+    { axis: 'joy', delta: 0.5, person: 'u-a', why: '同一句理由' },
+    { operationId: 'op-same-2' },
+  );
+  const now = textOf(await emotionExec(h, 'emotion_now', {}));
+  assert.match(now, /同一句理由/, '同正文的新记忆不该被旧墓碑按正文压掉');
+  const listed = (await emotionPanel(h, 'memories', ['同一句理由'])) as unknown[];
+  assert.equal(listed.length, 1);
+});
+
+test('面板只读路径也按保留期过滤：超期的人与记忆不再显示（审查 M27）', async (t) => {
+  const clock = new ManualClock(new Date('2026-12-18T00:00:00Z'));
+  const h = await emotionHarness(t, { clock });
+  await emotionAskPrivate(h, '在吗', RECENT);
+  await emotionAuthorizeAndExec(
+    h,
+    'emotion_feel',
+    { axis: 'joy', delta: 0.4, person: 'u-a', why: '很久以前的事' },
+    { operationId: 'op-stale' },
+  );
+  const raw = JSON.parse(readState(h)) as EmotionData;
+  const old = clock.wallNow().getTime() - 200 * 86_400_000;
+  raw.memories[0]!.at = old;
+  raw.people['u-a']!.at = old;
+  writeFileSync(statePath(h), JSON.stringify(raw));
+  assert.deepEqual(await emotionPanel(h, 'people', []), []);
+  assert.deepEqual(await emotionPanel(h, 'memories', []), []);
+  const snapshot = (await emotionPanel(h, 'snapshot', [])) as {
+    counts: { people: number; memories: number };
+  };
+  assert.equal(snapshot.counts.people, 0);
+  assert.equal(snapshot.counts.memories, 0);
+});
+
+test('记忆搜索框清空就是不过滤：空串不报参数错（审查 M78）', async (t) => {
+  const h = await emotionHarness(t);
+  await emotionAskPrivate(h, '在吗', RECENT);
+  await emotionAuthorizeAndExec(
+    h,
+    'emotion_feel',
+    { axis: 'joy', delta: 0.4, person: 'u-a', why: '清空搜索框' },
+    { operationId: 'op-empty-query' },
+  );
+  for (const query of ['', '   ']) {
+    const listed = (await emotionPanel(h, 'memories', [query])) as { why: string }[];
+    assert.equal(listed.length, 1, `查询 ${JSON.stringify(query)} 应返回全部`);
   }
 });

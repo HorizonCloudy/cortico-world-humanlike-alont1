@@ -53,8 +53,6 @@ export interface DeletionRequest {
   readonly scope?: ScopeDescriptor;
   readonly person?: string;
   readonly group?: string;
-  /** 当前范围全部删除：回执与主动联系历史按范围一并脱敏。 */
-  readonly all?: boolean;
 }
 
 /** 删除预览：不写任何东西，只报会在各处命中多少条。 */
@@ -80,9 +78,18 @@ export interface DeletionReport {
   readonly refusals: readonly string[];
 }
 
+/**
+ * 级联里没做完的部分：没有拒绝时返回 undefined。
+ * commit 把各段失败折进 refusals 而不抛，调用方必须把它拼进回执，不能当成功。
+ */
+export function deletionRefusals(report: DeletionReport | void): string | undefined {
+  const refusals = report?.refusals ?? [];
+  return refusals.length === 0 ? undefined : refusals.join('；');
+}
+
 /** 删除端口：记墓碑并级联到回执与主动联系历史（正文脱敏、id/状态保留）。 */
 export interface DeletionPort {
-  onDelete(request: DeletionRequest): void;
+  onDelete(request: DeletionRequest): DeletionReport | void;
   /** 预览（可选）：面板「删除预览」用它，不写任何东西。 */
   preview?(request: DeletionRequest): DeletionPreview;
 }

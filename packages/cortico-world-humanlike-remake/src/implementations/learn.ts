@@ -201,8 +201,9 @@ function classificationOf(scope: ModuleScope): ScopeAxes {
     };
   }
   if (location?.kind === 'private') return { location };
-  if (scope.request.subject !== undefined) return { subject: scope.request.subject };
-  return scope.request.session === undefined ? {} : { session: scope.request.session };
+  // 认不出位置时先按会话：只记主体会让请求带会话的这一次再也读不到、删不掉。
+  if (scope.request.session !== undefined) return { session: scope.request.session };
+  return scope.request.subject === undefined ? {} : { subject: scope.request.subject };
 }
 
 /** 这条笔记在本次作用域里能不能读/删。 */
@@ -399,7 +400,10 @@ export const LEARN_RECALL: RegisteredImplementation = {
     const module = scopeOf(ctx);
     const unclassified = data.notes.filter((note) => note.unclassified === true).length;
     // 只召回已分类且当前作用域可读的笔记：未分类不参与全包召回。
-    let list = data.notes.filter((note) => noteAllowed(module, note, 'read')).reverse();
+    const readableNotes = data.notes.filter((note) => noteAllowed(module, note, 'read'));
+    // 总数只算本作用域读得到的：别人会话里有几条，不该从这个回执里看出来。
+    const readable = readableNotes.length;
+    let list = readableNotes.reverse();
     if (kind !== undefined) list = list.filter((note) => note.kind === kind);
     if (query !== '') {
       list = list.filter(
@@ -415,16 +419,16 @@ export const LEARN_RECALL: RegisteredImplementation = {
         ? ''
         : `\n（另有 ${unclassified} 条未分类旧笔记：用 learn_note kind=<...> key=<...> classify=true 归类后才参与召回。）`;
     if (list.length === 0) {
-      if (data.notes.length === 0) return { text: `${head}：还什么都没记过。` };
+      if (readable === 0 && unclassified === 0) return { text: `${head}：还什么都没记过。` };
       const scope = kind === undefined ? '' : `${KIND_LABEL[kind]}类`;
       const what = query === '' ? '记录' : `「${String(args['query'])}」`;
       return {
-        text: `${head}：${scope}里没查到${what}（共 ${data.notes.length} 条，别的类别可能有）。这只说明本地没有记录，不代表它不存在；需要外部资料时再走联网查询（要单独授权）。${unclassifiedHint}`,
+        text: `${head}：${scope}里没查到${what}（共 ${readable} 条，别的类别可能有）。这只说明本地没有记录，不代表它不存在；需要外部资料时再走联网查询（要单独授权）。${unclassifiedHint}`,
       };
     }
     return {
       text: [
-        `${head}（${data.notes.length} 条里匹配 ${list.length} 条）：`,
+        `${head}（${readable} 条里匹配 ${list.length} 条）：`,
         ...list.slice(0, DISPLAY_LIMIT).map((note) => {
           const lines = [
             `- [${KIND_LABEL[note.kind]}] ${labelOf(note.kind, note.key)}：${note.meaning}`,
@@ -463,7 +467,14 @@ export const LEARN_NOTE: RegisteredImplementation = {
 
     const data = load(ctx);
     const module = scopeOf(ctx);
-    const oldIndex = data.notes.findIndex((item) => item.kind === kind && item.key === key);
+    // 「同 kind 同 key 覆盖旧的」只在本作用域内成立：别人的私聊笔记不是你的旧条目，
+    // 认它就会把别人的正文顶掉。未分类旧笔记没有作用域，留给 classify 认领。
+    const oldIndex = data.notes.findIndex(
+      (item) =>
+        item.kind === kind &&
+        item.key === key &&
+        (item.unclassified === true || noteAllowed(module, item, 'delete')),
+    );
     const old = oldIndex >= 0 ? data.notes[oldIndex] : undefined;
 
     // 分类：只给旧笔记补当前作用域，不改正文/用法/来源，也不改别的笔记。
@@ -478,7 +489,12 @@ export const LEARN_NOTE: RegisteredImplementation = {
       if (saveError !== undefined) return { text: saveError, failed: true };
       return { text: `已归类：[${KIND_LABEL[kind]}] ${labelOf(kind, key)}（范围已写入，之后按作用域召回）。` };
     }
-    const { exact, near } = similarNotesOf(data.notes, key, kind);
+    // 相近提示也只列本作用域读得到的 key，不把别人的笔记名漏出去。
+    const { exact, near } = similarNotesOf(
+      data.notes.filter((note) => noteAllowed(module, note, 'read')),
+      key,
+      kind,
+    );
     // exact 排最前：force 越过 exact 时，相近条目仍要包含最相似的那条。
     const similar = [...exact, ...near];
 
@@ -582,9 +598,9 @@ export const LEARN_FORGET: RegisteredImplementation = {
       };
     }
     const before = data.notes.length;
-    const nextNotes = data.notes.filter(
-      (note) => !(normalizeNoteKey(note.key) === target && (kind === undefined || note.kind === kind)),
-    );
+    // 只删 allowed 的那几个对象：同 key 在别的作用域还有一份，按 key 重筛会连它一起删。
+    const doomed = new Set(hits.filter((note) => kind === undefined || note.kind === kind));
+    const nextNotes = data.notes.filter((note) => !doomed.has(note));
     // 删除同样先落盘：写失败时档案与内存都不变，不能回「删掉了」。
     const saveError = saveNotes(ctx, data, nextNotes, '删除');
     if (saveError !== undefined) return { text: saveError, failed: true };

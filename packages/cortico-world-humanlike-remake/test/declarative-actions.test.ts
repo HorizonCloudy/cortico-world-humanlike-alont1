@@ -6,7 +6,7 @@
  * （授权核对与持久化），不重复解释器的用例。
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import {
@@ -18,6 +18,8 @@ import {
   formatScope,
   readRuleDeclaration,
   readStateDeclaration,
+  type CollectionDeclaration,
+  type RuleActionContext,
   type RuleDeclaration,
   type RuleLimits,
   type ScopeAction,
@@ -27,6 +29,8 @@ import {
 } from 'humanlike-playbook-schema'
 import { levelOfPermission } from '../src/authorization/levels.ts'
 import { executeRules, stepPermissionVerdict, type RuleExecutionEnv } from '../src/declarative-actions.ts'
+import type { CollectionActionPort } from '../src/declarative-collections.ts'
+import { PROACTIVE_INTENT } from '../src/implementations/proactive-intent.ts'
 import { stateScopeKey } from '../src/declarative-state.ts'
 import type { DataPlanePort } from '../src/data-plane.ts'
 import type { RegisteredImplementation } from '../src/registry.ts'
@@ -61,12 +65,18 @@ const declaration = (over: Record<string, unknown> = {}): StateDeclaration => {
   return result.declaration!
 }
 
-const rule = (raw: Record<string, unknown>, declarations: readonly StateDeclaration[]): RuleDeclaration => {
+const rule = (
+  raw: Record<string, unknown>,
+  declarations: readonly StateDeclaration[],
+  context: RuleActionContext = {},
+): RuleDeclaration => {
   const result = readRuleDeclaration(
     { id: 'r1', ...raw },
     new Set(),
     new Map(declarations.map((item) => [item.name, item] as const)),
     'rules[0]',
+    undefined,
+    context,
   )
   assert.equal(result.problems.length, 0, JSON.stringify(result.problems))
   return result.rule!
@@ -128,6 +138,9 @@ interface EnvOptions {
   readonly blocked?: () => string | undefined
   readonly request?: ScopeDescriptor
   readonly state?: MapState
+  readonly collections?: CollectionActionPort
+  readonly manual?: boolean
+  readonly limits?: RuleLimits
 }
 
 function envOf(options: EnvOptions = {}): { env: RuleExecutionEnv; state: MapState } {
@@ -149,6 +162,9 @@ function envOf(options: EnvOptions = {}): { env: RuleExecutionEnv; state: MapSta
       facts: new Set(options.facts ?? ['direct_request']),
       evaluable: new Set(['always', 'direct_request', 'quoted_only', 'speaker_known', 'speaker_unknown']),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(options.collections === undefined ? {} : { collections: options.collections }),
+      ...(options.manual === undefined ? {} : { manual: options.manual }),
+      ...(options.limits === undefined ? {} : { limits: options.limits }),
       blocked: options.blocked ?? (() => undefined),
     },
   }
@@ -182,7 +198,12 @@ test('执行：写状态并标动作来源；expression 只进回执', () => {
       declarations,
     ),
   ]
-  const { env, state } = envOf({ declarations, rules })
+  const { env, state } = envOf({
+    declarations,
+    rules,
+    // 表达也要权限：prompt.inject.<模块>，与状态写权限分开。
+    permissions: ['state.write.m1', 'prompt.inject.m1'],
+  })
   const result = executeRules(env)
   assert.equal(result.kind, 'clean')
   assert.deepEqual(result.hits, ['r1'])
@@ -195,6 +216,97 @@ test('执行：写状态并标动作来源；expression 只进回执', () => {
   assert.ok(valueName !== undefined)
   // sources 去重后排序保存（ScopedState），顺序不是声明顺序。
   assert.deepEqual([...state.sourcesOf(valueName)].sort(), ['action:decrease', 'rule:r1'])
+})
+
+/** 只有一个字符串字段的集合声明：顺序用例只需要它合法。 */
+const NOTES: CollectionDeclaration = {
+  name: 'notes',
+  operations: ['add'],
+  panel: true,
+  fields: [{ name: 'title', type: 'string', required: true, maxLength: 40 }],
+}
+const NOTES_CONTEXT: RuleActionContext = { collections: new Map([['notes', NOTES]]) }
+const moodDeclaration = (): StateDeclaration =>
+  declaration({ name: 'mood', type: 'enum', default: 'calm', values: ['calm', 'tired'] })
+
+test('动作跨类型也按声明顺序：集合动作看到的是它前面那一步之前的状态', () => {
+  const declarations = [moodDeclaration()]
+  const rules = [
+    rule(
+      {
+        when: { state: 'mood', op: 'eq', value: 'calm' },
+        actions: [
+          {
+            type: 'collection',
+            collection: 'notes',
+            op: 'add',
+            value: { title: { template: '{{state.mood}}' } },
+          },
+          { type: 'set', state: 'mood', value: 'tired' },
+        ],
+      },
+      declarations,
+      NOTES_CONTEXT,
+    ),
+  ]
+  const seen: unknown[] = []
+  const { env } = envOf({
+    declarations,
+    rules,
+    permissions: ['state.write.m1', 'collection.write.m1'],
+    collections: {
+      run: (_action, context) => {
+        seen.push(context.states['mood'])
+        return { ok: true, text: '记下了' }
+      },
+    },
+  })
+  const result = executeRules(env)
+  assert.equal(result.kind, 'clean', result.text)
+  assert.deepEqual(seen, ['calm'], '集合动作排在 set 之前，只能看到旧值')
+  assert.deepEqual(result.steps.map((step) => step.action.type), ['collection', 'set'])
+  assert.equal(result.values['mood'], 'tired')
+  // 集合回执由集合分支自己写：汇总不再按状态变化格式重复一遍。
+  assert.equal(result.text.includes('collection undefined'), false, result.text)
+  assert.equal(result.text.split('记下了').length - 1, 1, result.text)
+})
+
+test('一步失败即停：后面的集合与表达动作不再执行', () => {
+  const declarations = [declaration(), moodDeclaration()]
+  const rules = [
+    rule(
+      {
+        when: 'always',
+        actions: [
+          { type: 'set', state: 'energy', value: 20 },
+          { type: 'collection', collection: 'notes', op: 'add', value: { title: '不该记' } },
+          { type: 'expression', text: '不该说' },
+        ],
+      },
+      declarations,
+      NOTES_CONTEXT,
+    ),
+  ]
+  let calls = 0
+  const state = new MapState()
+  state.failOnWrite = 1
+  const { env } = envOf({
+    declarations,
+    rules,
+    state,
+    permissions: ['state.write.m1', 'collection.write.m1', 'prompt.inject.m1'],
+    collections: {
+      run: () => {
+        calls += 1
+        return { ok: true, text: '记下了' }
+      },
+    },
+  })
+  const result = executeRules(env)
+  assert.equal(result.kind, 'failed')
+  assert.equal(calls, 0, '前面的写失败之后不许再动集合')
+  assert.deepEqual(result.expressions, [])
+  assert.deepEqual(result.steps.map((step) => step.action.type), ['set'])
 })
 
 test('未授权与级别不足：整步跳过并给确定原因，不抛错', () => {
@@ -496,4 +608,145 @@ test('工坊与壳同结果：同一输入下执行器与共享解释器一致',
     simulated.changes.map((change) => [change.ruleId, change.actionIndex, change.after]),
   )
   assert.deepEqual(executed.expressions, simulated.expressions.map((item) => item.text))
+})
+
+test('表达没有 prompt.inject 权限：跳过并说明，不静默产文本', () => {
+  const declarations = [declaration()]
+  const rules = [
+    rule({ when: 'always', actions: [{ type: 'expression', text: '精力 {{state.energy}}' }] }, declarations),
+  ]
+  const denied = executeRules(envOf({ declarations, rules, permissions: ['state.write.m1'] }).env)
+  assert.equal(denied.kind, 'skipped')
+  assert.deepEqual(denied.expressions, [])
+  assert.equal(denied.steps[0]?.status, 'skipped')
+  assert.match(denied.steps[0]?.reason ?? '', /未授权/)
+  assert.equal(denied.text.includes('表达：'), false)
+
+  const lowLevel = executeRules(
+    envOf({ declarations, rules, permissions: ['prompt.inject.m1'], level: 'A' }).env,
+  )
+  assert.equal(lowLevel.kind, 'skipped')
+  assert.deepEqual(lowLevel.expressions, [])
+})
+
+test('触发词本轮无法评估：表达、事件与集合动作一起跳过，不只挡状态写', () => {
+  const declarations = [declaration()]
+  const rules = [
+    rule(
+      {
+        when: 'always',
+        unless: ['quoted_only'],
+        actions: [{ type: 'expression', text: '一句话' }],
+      },
+      declarations,
+    ),
+  ]
+  const { env } = envOf({ declarations, rules, permissions: ['prompt.inject.m1'] })
+  // 本轮评估不了 quoted_only：unless 不能当成「没命中」。
+  const narrowed = { ...env, evaluable: new Set(['always']) }
+  const result = executeRules(narrowed)
+  assert.equal(result.kind, 'skipped')
+  assert.deepEqual(result.expressions, [])
+  assert.match(result.steps[0]?.reason ?? '', /无法评估/)
+})
+
+test('被跳过的状态写不进模拟快照：后续规则不按没落盘的值命中', () => {
+  const declarations = [declaration(), declaration({ name: 'flag', type: 'number', default: 0 })]
+  const rules = [
+    // r1 想把 flag 写成 1，但没有 state.write 权限。
+    rule({ id: 'r1', when: 'always', actions: [{ type: 'set', state: 'flag', value: 1 }] }, declarations),
+    // r2 只在 flag === 1 时产文本。r1 没写成，r2 就不该命中。
+    rule(
+      {
+        id: 'r2',
+        when: { state: 'flag', op: 'eq', value: 1 },
+        actions: [{ type: 'expression', text: '不该出现' }],
+      },
+      declarations,
+    ),
+  ]
+  const { env } = envOf({ declarations, rules, permissions: ['prompt.inject.m1'] })
+  const result = executeRules(env)
+  assert.deepEqual(result.expressions, [])
+  assert.equal(result.hits.includes('r2'), false)
+  assert.equal(result.values['flag'], 0)
+})
+
+
+test('绑定工具的规则写入也起算 after-state：armedAt 落进时间规则存档（审查 M31）', async (t) => {
+  const touch: RegisteredImplementation = {
+    id: 'test.touch',
+    description: '测试工具：返回固定文本',
+    permissions: ['state.write.m1'],
+    run: async () => ({ text: '摸了一下' }),
+  }
+  const h = await packHarness(t, {
+    dataDirPrefix: 'rules-after-',
+    botDirPrefix: 'rules-after-bot-',
+    cfg: { enabled: true, activePack: RULES_PACK, packsRoot: '' },
+    writeSettings: () => {},
+    implementations: new Map([
+      ['test.touch', touch],
+      [PROACTIVE_INTENT.id, PROACTIVE_INTENT],
+    ]),
+  })
+  writeRulesPack(h.dataDir)
+  const modulePath = join(h.dataDir, 'humanlike-remake', 'packs', RULES_PACK, 'modules', 'm1', 'module.yaml')
+  writeFileSync(
+    modulePath,
+    readFileSync(modulePath, 'utf8') +
+      [
+        '  - id: intent',
+        '    implementation: builtin.proactive_intent',
+        '    permissions: [proactive.contact]',
+        'timeRules:',
+        '  - id: bond',
+        '    every: after-state',
+        '    minutes: 10',
+        '    state: mood',
+        '    value: tired',
+        '    text: bond 到点了',
+        '    action: celebrate',
+        '',
+      ].join('\n'),
+    'utf8',
+  )
+  h.world.refresh()
+  await askPrivate(h, '你好吗？')
+  const { after } = await authorizeAndExec(h, 'm1', 'touch', {})
+  assert.ok(after.includes('摸了一下'), after)
+  const archive = join(h.stateRoot, RULES_PACK, 'm1', 'time-occurrences.json')
+  assert.ok(existsSync(archive), '规则写入应让 after-state 起算并落存档')
+  assert.match(readFileSync(archive, 'utf8'), /armedAt/, '存档里要有起算时刻')
+})
+
+test('手动触发也守动作数上限：按钮不绕过模块声明（审查 L20）', () => {
+  const declarations = [
+    declaration(),
+    declaration({ name: 'mood', type: 'enum', default: 'calm', values: ['calm', 'tired'] }),
+  ]
+  const rules = [
+    rule(
+      {
+        when: 'always',
+        actions: [
+          { type: 'set', state: 'energy', value: 40 },
+          { type: 'set', state: 'mood', value: 'tired' },
+        ],
+      },
+      declarations,
+    ),
+  ]
+  const { env } = envOf({
+    declarations,
+    rules,
+    manual: true,
+    limits: { ...RULE_HARD_LIMITS, maxActions: 1 },
+  })
+  const result = executeRules(env)
+  assert.equal(result.steps.length, 1, '只执行第一步')
+  assert.notEqual(result.kind, 'clean', '没跑完要如实收尾')
+  // 不给上限时按硬上限走：两步都执行。
+  const full = executeRules({ ...envOf({ declarations, rules, manual: true }).env })
+  assert.equal(full.steps.length, 2)
 })

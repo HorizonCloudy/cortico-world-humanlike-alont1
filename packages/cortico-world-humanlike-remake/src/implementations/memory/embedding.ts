@@ -164,7 +164,8 @@ export function normalizeMime(value: string | undefined): string | undefined {
  * 图片描述、读档与导入共用；换行与尖括号这类能伪造结构的字符不会进档案。
  */
 export function memoryTagOf(value: string, max = 32): string | undefined {
-  const tag = singleLine(value)
+  // 标签与正文同一套脱敏：字符白名单留着 @ . : / + - #，光靠它挡不住邮箱、密钥与网址。
+  const tag = singleLine(redactMemoryText(value))
     .replace(/[^\p{L}\p{N}\p{M}\p{Emoji}\p{Emoji_Component}\p{Emoji_Modifier}_\-.:+/#@ \u200d]/gu, '')
     .trim()
     .slice(0, max)

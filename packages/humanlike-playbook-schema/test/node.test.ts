@@ -398,3 +398,29 @@ test('预览只在内存：合法改动通过，非法改动带共享校验问�
 
   assert.equal(JSON.stringify(source), snapshot)
 })
+
+test('条件同时写 all 与 any：两组都露出来，不再只认第一个', () => {
+  const text = moduleText().replace(
+    'when: [always, direct_request] # 行内注释',
+    'when: { all: [always], any: [scene_group] }',
+  )
+  const model = buildNodeModel([{ path: MODULE_FILE, text }])
+  const nodes = model.files[0]!.structures.flatMap((root) => allNodes(root))
+  const when = nodes.find((node) => node.kind === 'condition' && node.path.join('.') === 'when')
+  assert.ok(when, '模块级 when 应有节点')
+  assert.deepEqual(when.children.map((child) => child.role).sort(), ['all', 'any'])
+})
+
+test('「添加绑定」只给允许绑定的组件：divider 与静态 text 不给', () => {
+  const text = moduleText().replace(
+    '      - { type: text, text: 你好 }',
+    '      - { type: divider }\n      - { type: text, text: 你好 }',
+  )
+  const model = buildNodeModel([{ path: MODULE_FILE, text }])
+  const nodes = model.files[0]!.structures.flatMap((root) => allNodes(root))
+  for (const role of ['divider', 'text']) {
+    const node = nodes.find((item) => item.kind === 'ui' && item.role === role)
+    assert.ok(node, `${role} 应有节点`)
+    assert.equal(node.actions.some((item) => item.label === '添加绑定'), false, role)
+  }
+})

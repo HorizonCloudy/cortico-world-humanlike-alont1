@@ -21,7 +21,8 @@ export interface MinedTerm {
 }
 
 const CJK_RUN = /[\u3400-\u9fff]+/g;
-const LATIN_WORD = /[a-z]{2,8}/g;
+// 整词匹配：截成 8 字一段会把长词切成碎片当候选。
+const LATIN_WORD = /[a-z]{2,}/g;
 /** 挖掘的文本与候选表都有上限：语料再大也不让一次调用爆内存。 */
 const MAX_MINE_TEXT = 2_000_000;
 const MAX_GRAM_MAP = 300_000;

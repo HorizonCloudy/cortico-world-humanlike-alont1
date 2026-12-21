@@ -437,6 +437,8 @@ export function explainRuleCondition(
 export interface PlannedAction {
   readonly ruleId: string
   readonly actionIndex: number
+  /** 全局执行序号：四类动作按它统一排序，跨类型也保持声明顺序。 */
+  readonly order: number
   readonly kind: 'change' | 'expression' | 'emission' | 'collection'
   readonly type: string
   readonly detail: string
@@ -509,6 +511,7 @@ export function explainRules(
     ...evaluation.changes.map((change) => ({
       ruleId: change.ruleId,
       actionIndex: change.actionIndex,
+      order: change.order,
       kind: 'change' as const,
       type: change.action.type,
       detail: `${change.action.type} ${change.action.state}`,
@@ -519,6 +522,7 @@ export function explainRules(
     ...evaluation.expressions.map((item) => ({
       ruleId: item.ruleId,
       actionIndex: item.actionIndex,
+      order: item.order,
       kind: 'expression' as const,
       type: 'expression',
       detail: `expression（${item.text.length} 字符）`,
@@ -526,6 +530,7 @@ export function explainRules(
     ...evaluation.emissions.map((item) => ({
       ruleId: item.ruleId,
       actionIndex: item.actionIndex,
+      order: item.order,
       kind: 'emission' as const,
       type: 'emit',
       detail: `emit ${item.action.event}`,
@@ -533,11 +538,12 @@ export function explainRules(
     ...evaluation.collectionOps.map((item) => ({
       ruleId: item.ruleId,
       actionIndex: item.actionIndex,
+      order: item.order,
       kind: 'collection' as const,
       type: 'collection',
       detail: `collection ${item.action.collection}.${item.action.op}`,
     })),
-  ]
+  ].sort((left, right) => left.order - right.order)
   const rules: RuleDebugExplanation[] = []
   let aborted = false
   for (const rule of input.rules) {
@@ -634,7 +640,8 @@ function timeHint(
     case 'daily': {
       const target = minutesOfClock(schedule.at) ?? 0
       const current = `${String(Math.floor(local.minutes / 60)).padStart(2, '0')}:${String(local.minutes % 60).padStart(2, '0')}`
-      if (occurrence?.lastKey?.startsWith('d:') === true) {
+      // 去重键要整键比对：昨天那次触发不代表今天已经触发过。
+      if (occurrence?.lastKey === `d:${local.dayKey}`) {
         return `今天 ${local.dayKey} 已触发过（去重键 ${occurrence.lastKey}）；下次在明天 ${schedule.at} 之后`
       }
       return local.minutes < target
@@ -645,8 +652,8 @@ function timeHint(
       const target = minutesOfClock(schedule.at) ?? 0
       const today = schedule.days.some((day) => weekdayNumber(day) === local.weekday)
       if (!today) return `今天不是声明里的星期（本地星期 ${local.weekday}）`
-      return occurrence?.lastKey?.startsWith('w:') === true
-        ? `本周已触发过（去重键 ${occurrence.lastKey}）`
+      return occurrence?.lastKey === `w:${local.dayKey}`
+        ? `今天已触发过（去重键 ${occurrence.lastKey}）`
         : `今天命中星期，${local.minutes < target ? '还没到时刻' : '已到时刻，等待下一次求值'}`
     }
     case 'interval': {

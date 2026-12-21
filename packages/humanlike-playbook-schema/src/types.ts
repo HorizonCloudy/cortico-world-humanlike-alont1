@@ -7,6 +7,7 @@ import type { MachineDeclaration } from './machine.ts'
 import type { PackMeta } from './meta.ts'
 import type { RuleAction, RuleDeclaration, RuleLimits } from './rules.ts'
 import type { StateDeclaration } from './state.ts'
+import type { TemplateDeclaration } from './templates.ts'
 import type { TimeLimits, TimeRule } from './time.ts'
 import type { ToolLimits } from './tools.ts'
 import type { UiLimits, UiView } from './ui.ts'
@@ -73,6 +74,11 @@ export interface Playbook extends PackMeta {
    * 记录只说明来源，不代表运行时依赖父包，也不代表获得再分发授权。
    */
   derived?: DerivationRecord
+  /**
+   * 模板版柜的声明：这个包自带的起稿版。可选；只读登记，不执行包内任何内容。
+   * 每条带整份文件集合的指纹——认版靠指纹，版号只给人看。
+   */
+  templates?: readonly TemplateDeclaration[]
 }
 
 export interface ToolBinding {

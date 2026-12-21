@@ -29,6 +29,7 @@ import { conversationScopeFacts, legacyScopeOf, scopeKeyOf } from '../../scope.t
 import { MEMORY_DIM, compareId, l2Normalize } from './embedding.ts';
 import {
   MEMORY_RETENTION_DAYS,
+  edgeTouches,
   recordTime,
   type MemoryData,
   type MemoryRecord,
@@ -271,10 +272,23 @@ export function bundleSectionsInScope(
     .filter((personId) => person === undefined || personId === person)
     .sort(compareId)
     .flatMap((personId) => personMetaInScope(data, personId, accept) ?? []);
+  // person 是上界：给了它就只导出与这个人有关的边、候选与墓碑，
+  // 不能只靠 allow()——管理面的 allow 不看位置，群级候选会整段漏出去。
+  // 端点是合成 id，拿它当数据范围会一律判否：边的可见性跟着证据记录走。
+  const inScopeIds = new Set(
+    data.records.filter((record) => accept(record)).map((record) => record.id),
+  );
   const edges = Object.values(data.edges)
-    .filter((edge) => allow({ pack, subject: edge.a }) && allow({ pack, subject: edge.b }))
+    .filter((edge) => person === undefined || edgeTouches(edge.id, person))
+    .filter((edge) => edge.evidence.some((id) => inScopeIds.has(id)))
     .sort((a, b) => compareId(a.id, b.id));
   const review = data.review
+    .filter(
+      (candidate) =>
+        person === undefined ||
+        candidate.personId === person ||
+        (candidate.edgeId !== undefined && edgeTouches(candidate.edgeId, person)),
+    )
     .filter((candidate) =>
       allow(
         legacyScopeOf({
@@ -287,6 +301,7 @@ export function bundleSectionsInScope(
     )
     .sort((a, b) => compareId(a.id, b.id));
   const tombstones = data.tombstones
+    .filter((tombstone) => person === undefined || tombstone.personId === person)
     .filter((tombstone) => allow(tombstoneScopeOf(tombstone, pack)))
     .sort((a, b) => b.at - a.at || compareId(a.id, b.id));
   return { people, edges, review, tombstones };

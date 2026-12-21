@@ -538,7 +538,8 @@ export function checkCollectionRow(
   }
   const value: Record<string, CollectionValue> = {}
   for (const field of declaration.fields) {
-    const item = raw[field.name]
+    // 字段可以叫 constructor：只认自有键，否则没写的字段会查到原型上的函数。
+    const item = Object.hasOwn(raw, field.name) ? raw[field.name] : undefined
     if (item === undefined) {
       if (field.required) problems.push(`缺少必填字段：${field.name}`)
       continue

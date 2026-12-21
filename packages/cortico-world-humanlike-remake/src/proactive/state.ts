@@ -148,7 +148,10 @@ function parseIntent(value: unknown): ProactiveIntent | undefined {
   const notBefore = optionalTimestamp(value['notBefore']);
   const expiresAt = optionalTimestamp(value['expiresAt']);
   const sessionId = strictOptionalString(value['sessionId']);
-  if (notBefore === null || expiresAt === null || sessionId === null) return undefined;
+  const conversationKey = strictOptionalString(value['conversationKey']);
+  if (notBefore === null || expiresAt === null || sessionId === null || conversationKey === null) {
+    return undefined;
+  }
   if (notBefore !== undefined && expiresAt !== undefined && Date.parse(expiresAt) <= Date.parse(notBefore)) {
     return undefined;
   }
@@ -165,6 +168,7 @@ function parseIntent(value: unknown): ProactiveIntent | undefined {
     ...(notBefore === undefined ? {} : { notBefore }),
     ...(expiresAt === undefined ? {} : { expiresAt }),
     ...(sessionId === undefined ? {} : { sessionId }),
+    ...(conversationKey === undefined ? {} : { conversationKey }),
   };
 }
 

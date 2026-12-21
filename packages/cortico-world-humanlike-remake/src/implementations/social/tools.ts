@@ -18,6 +18,7 @@ import type {
   TurnNoteContext,
 } from '../../registry.ts';
 import { messageOf } from '../../util.ts';
+import { deletionRefusals } from '../../data-plane.ts';
 import {
   ImplementationArgError,
   argText,
@@ -352,12 +353,20 @@ export const SOCIAL_FORGET: RegisteredImplementation = {
       ];
       clearAll(data);
       saveSocial(ctx, data);
+      let refusals: string | undefined;
       try {
-        ctx.dataPlane?.deletion?.onDelete({ records, scope: scope.module.request, all: true });
-      } catch {
-        // 删除已经生效；级联失败由墓碑台账的回执路径说明，不回滚删除。
+        refusals = deletionRefusals(
+          ctx.dataPlane?.deletion?.onDelete({ records, scope: scope.module.request }),
+        );
+      } catch (error) {
+        // 删除已经生效，不回滚；但级联没做完要说清楚。
+        refusals = messageOf(error);
       }
-      return { text: '已清空社交档案（文件保留为空档；不可恢复）。' };
+      return {
+        text:
+          '已清空社交档案（文件保留为空档；不可恢复）。' +
+          (refusals === undefined ? '' : `（级联没做完：${refusals}）`),
+      };
     }
     const requested = argText(args['person']);
     const person = requested !== '' ? currentPersonOf(ctx.speakerIds, requested, 'person') : scope.person;
@@ -370,25 +379,30 @@ export const SOCIAL_FORGET: RegisteredImplementation = {
     const profile = data.people[person];
     const report = deletePerson(data, person, nowOf(ctx.now).getTime());
     saveSocial(ctx, data);
+    let refusals: string | undefined;
     try {
-      ctx.dataPlane?.deletion?.onDelete({
-        records: [
-          {
-            id: `person:${person}`,
-            text: profile?.summary ?? '',
-            scope: personDataScopeOf(person, scope.module.pack),
-          },
-        ],
-        scope: scope.module.request,
-        person,
-      });
-    } catch {
+      refusals = deletionRefusals(
+        ctx.dataPlane?.deletion?.onDelete({
+          records: [
+            {
+              id: `person:${person}`,
+              text: profile?.summary ?? '',
+              scope: personDataScopeOf(person, scope.module.pack),
+            },
+          ],
+          scope: scope.module.request,
+          person,
+        }),
+      );
+    } catch (error) {
       // 同上：删除已生效，不回滚。
+      refusals = messageOf(error);
     }
     return {
       text:
         `已删除 ${person} 的社交数据：画像 ${report.person ? 1 : 0}、风格卡 ${report.styleCard ? 1 : 0}、` +
-        `词条 ${report.lexicon}、审核 ${report.review}、群成员 ${report.groups}、词统计 ${report.terms}、话题 ${report.topics}。`,
+        `词条 ${report.lexicon}、审核 ${report.review}、群成员 ${report.groups}、词统计 ${report.terms}、话题 ${report.topics}。` +
+        (refusals === undefined ? '' : `（级联没做完：${refusals}）`),
     };
   },
 };

@@ -203,3 +203,22 @@ test('路径守卫：pack-a 内的 junction 指向 pack-b 时拒绝', (t) => {
   assert.equal(result.ok, false);
   if (!result.ok) assert.match(result.reason, /包外/);
 });
+
+
+test('包根压到壳家目录上时拒绝：数据目录本身、命名空间、命名空间里的别名都不放行', (t) => {
+  const dataDir = tempDir('humanlike-rootoverlap-');
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  // 三个危险根都摆成一个「看起来像包」的目录，确认闸在读目录之前就拦住。
+  writePack(dataDir);
+  writePack(join(dataDir, 'humanlike-remake'));
+  for (const packsRoot of ['.', 'humanlike-remake']) {
+    const result = loadPack({ dataDir, packsRoot, activePack: 'test-pack' });
+    assert.equal(result.ok, false, `包根 ${packsRoot} 必须被拒`);
+    if (!result.ok) assert.match(result.reason, /压到了壳自己的数据目录上/);
+  }
+  // 默认根与数据目录内的其它子目录仍然可用。
+  writePack(join(dataDir, 'humanlike-remake', 'packs'));
+  assert.equal(loadPack({ dataDir, packsRoot: '', activePack: 'test-pack' }).ok, true);
+  writePack(join(dataDir, 'custom', 'packs'));
+  assert.equal(loadPack({ dataDir, packsRoot: 'custom/packs', activePack: 'test-pack' }).ok, true);
+});

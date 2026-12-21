@@ -30,6 +30,7 @@ tools:
     input:
       type: object
       properties:
+        # 事件键是标识符（字母、数字与 . _ : / -），不是原话；原话写进 content。
         eventKey: {type: string}
         content: {type: string}
         reason: {type: string}

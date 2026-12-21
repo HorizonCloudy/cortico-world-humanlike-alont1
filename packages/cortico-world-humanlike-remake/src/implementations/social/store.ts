@@ -55,7 +55,7 @@ import {
   type TermStat,
   type TopicThread,
 } from './types.ts';
-import { freshStyle } from './text.ts';
+import { freshStyle, redactSocialText } from './text.ts';
 import { rebuildGroupAggregates, refreshGroupSummary } from './group.ts';
 
 /* ── 空档与清洗 ───────────────────────────────────────────────── */
@@ -87,6 +87,10 @@ const text = (value: unknown): string | undefined =>
 
 const stringList = (value: unknown, max: number): string[] =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string').slice(0, max) : [];
+
+// 昵称与摘要直接拼进附注：旧档里可能存着换行或链接，读档时一并压平脱敏。
+const nameList = (value: unknown, max: number): string[] =>
+  stringList(value, max).map((item) => redactSocialText(item)).filter((item) => item !== '');
 
 const numberRecord = (value: unknown, max: number): Record<string, number> => {
   if (!isRecord(value)) return {};
@@ -148,7 +152,7 @@ function stanceOf(value: unknown): PersonProfile['stance'] {
   const ratio = (key: string, fallback: number): number =>
     Math.max(0, Math.min(1, finite(record[key]) ?? fallback));
   return {
-    role: text(record['role']) ?? '朋友',
+    role: redactSocialText(text(record['role']) ?? '') || '朋友',
     intimacy: ratio('intimacy', 0.1),
     trust: ratio('trust', 0.5),
     reciprocity: ratio('reciprocity', 0.5),
@@ -165,7 +169,7 @@ function personOf(id: string, value: unknown): PersonProfile | undefined {
     id,
     ...(scope === undefined ? {} : { scope }),
     aliases: stringList(value['aliases'], SOCIAL_MAX_ALIASES),
-    displayNames: stringList(value['displayNames'], SOCIAL_MAX_DISPLAY_NAMES),
+    displayNames: nameList(value['displayNames'], SOCIAL_MAX_DISPLAY_NAMES),
     firstSeen,
     lastSeen: finite(value['lastSeen']) ?? firstSeen,
     msgCount: Math.max(0, Math.floor(finite(value['msgCount']) ?? 0)),
@@ -176,8 +180,8 @@ function personOf(id: string, value: unknown): PersonProfile | undefined {
     stickerCount: Math.max(0, Math.floor(finite(value['stickerCount']) ?? 0)),
     topics: topicsOf(value['topics']),
     stance: stanceOf(value['stance']),
-    taboo: stringList(value['taboo'], SOCIAL_MAX_TABOO),
-    summary: text(value['summary']) ?? '',
+    taboo: nameList(value['taboo'], SOCIAL_MAX_TABOO),
+    summary: redactSocialText(text(value['summary']) ?? ''),
     confidence: Math.max(0, Math.min(1, finite(value['confidence']) ?? 0)),
     evidenceIds: stringList(value['evidenceIds'], SOCIAL_MAX_EVIDENCE),
   };
@@ -224,7 +228,7 @@ function groupOf(id: string, value: unknown): GroupProfile | undefined {
     inJokeIds: stringList(value['inJokeIds'], 40),
     taboo: stringList(value['taboo'], 6),
     botStance: text(value['botStance']) ?? '',
-    summary: text(value['summary']) ?? '',
+    summary: redactSocialText(text(value['summary']) ?? ''),
     confidence: Math.max(0, Math.min(1, finite(value['confidence']) ?? 0)),
     evidenceIds: stringList(value['evidenceIds'], 12),
   };
@@ -243,7 +247,7 @@ function lexOf(value: unknown): LexEntry | undefined {
     type: LEX_TYPES.find((item) => item === value['type']) ?? 'slang',
     scope: value['scope'] === 'global' || value['scope'] === 'person' ? value['scope'] : 'group',
     scopeId: text(value['scopeId']) ?? '',
-    meaning: text(value['meaning']) ?? '',
+    meaning: redactSocialText(text(value['meaning']) ?? ''),
     usage: text(value['usage']) ?? '',
     origin: text(value['origin']) ?? '',
     examples: stringList(value['examples'], 3),
@@ -298,7 +302,7 @@ function topicOf(value: unknown): TopicThread | undefined {
     status,
     ...(parentId === undefined ? {} : { parentId }),
     participants: stringList(value['participants'], SOCIAL_MAX_TOPIC_PARTICIPANTS),
-    summary: text(value['summary']) ?? '',
+    summary: redactSocialText(text(value['summary']) ?? ''),
     count: Math.max(0, Math.floor(finite(value['count']) ?? 0)),
   };
 }
@@ -582,6 +586,17 @@ export function clearAll(data: SocialData): void {
   data.cursors = cursors;
 }
 
+/** 词典条目的活跃度跟着群词频正本走：还在天天用的词不该被保留期或上限清掉。 */
+function refreshLexiconActivity(data: SocialData): void {
+  for (const entry of data.lexicon) {
+    if (entry.scope !== 'group') continue;
+    const stat = data.terms[`group:${entry.scopeId}`]?.[entry.term];
+    if (stat === undefined) continue;
+    entry.lastSeen = Math.max(entry.lastSeen, termLast(stat));
+    entry.count = Math.max(entry.count, termCount(stat));
+  }
+}
+
 /**
  * 保留期清理：超期的人/群/词条/审核/话题/风格卡/词统计/墓碑在这个时间点之前一律删掉。
  * 返回清理计数；不写墓碑（超期不是用户删除）。
@@ -592,6 +607,7 @@ export function sweepRetention(
   retentionDays: number = SOCIAL_RETENTION_DAYS,
 ): Record<string, number> {
   const cutoff = now - Math.max(1, retentionDays) * DAY_MS;
+  refreshLexiconActivity(data);
   const removed = {
     people: 0,
     groups: 0,
@@ -616,7 +632,8 @@ export function sweepRetention(
   data.lexicon = data.lexicon.filter((entry) => entry.lastSeen >= cutoff);
   removed.lexicon = beforeLex - data.lexicon.length;
   const beforeReview = data.review.length;
-  data.review = data.review.filter((item) => item.createdAt >= cutoff);
+  // 刚裁决过的老候选也要留满保留期：按创建时间算会把昨天的裁决今天就清掉。
+  data.review = data.review.filter((item) => Math.max(item.createdAt, item.decidedAt ?? 0) >= cutoff);
   removed.review = beforeReview - data.review.length;
   const beforeTopics = data.topics.length;
   data.topics = data.topics.filter((topic) => topic.lastAt >= cutoff);
@@ -670,6 +687,7 @@ export function sweepRetention(
  * 淘汰与用户删除走同一条删除路径：画像被淘汰时，关联的词条/审核/成员贡献也一起清。
  */
 export function pruneCaps(data: SocialData): void {
+  refreshLexiconActivity(data);
   const capMap = <T extends { lastSeen: number }>(map: Record<string, T>, max: number): string[] => {
     const entries = Object.entries(map).sort((a, b) => b[1].lastSeen - a[1].lastSeen);
     return entries.slice(max).map(([key]) => key);

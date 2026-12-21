@@ -32,6 +32,7 @@ import {
   type HumanlikeWorkshopLoginSection,
   type LoginFetch,
 } from '../src/login/index.ts';
+import { DESK_PANEL_ID } from '../src/desk.ts';
 import { matchesRedirect } from '../src/login/ffa.ts';
 import { checkLoginUrl, fetchJson } from '../src/login-net.ts';
 import { call, harness, isFailed, textOf } from './helpers/harness.ts';
@@ -720,7 +721,7 @@ test('author：登录名只作默认值，不覆盖手填；登出不消手填�
   assert.deepEqual(effectiveAuthor('hand', {}), { author: 'hand', source: 'config' });
 });
 
-test('World：create/start/webUi/state 零请求，account 面板存在', async (t) => {
+test('World：create/start/webUi/state 零请求，account 经抽屉可达', async (t) => {
   const { fetch: fetchImpl, calls } = recorder(() => {
     throw new Error('不该请求');
   });
@@ -744,7 +745,8 @@ test('World：create/start/webUi/state 零请求，account 面板存在', async 
   });
 
   const decl = world.webUi();
-  assert.ok(decl.panels?.some((panel) => panel.id === 'account'));
+  assert.ok(decl.panels?.some((panel) => panel.id === DESK_PANEL_ID));
+  assert.ok(!decl.panels?.some((panel) => panel.id === 'account'), 'account 不再对宿主声明');
   const state = (await decl.invoke?.('status', 'state', [])) as {
     author: string;
     authorSource: string;
@@ -755,7 +757,7 @@ test('World：create/start/webUi/state 零请求，account 面板存在', async 
   assert.equal(state.login.supported, false);
   assert.match(state.login.unavailableReason ?? '', /未启用/);
 
-  const accountState = (await decl.invoke?.('account', 'state', [])) as {
+  const accountState = (await decl.invoke?.(DESK_PANEL_ID, 'call', ['account', 'state', []])) as {
     login: { supported: boolean };
   };
   assert.equal(accountState.login.supported, false);

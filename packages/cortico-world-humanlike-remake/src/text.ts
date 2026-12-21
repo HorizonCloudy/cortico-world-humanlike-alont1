@@ -26,6 +26,16 @@ export const LIST_TOOL_PARAMETERS: Record<string, unknown> = {
   additionalProperties: false,
 };
 
+/** exec 认得的参数名：与下面声明同一份，运行期按它拒未知键。 */
+export const EXEC_ARG_KEYS = [
+  'operationId',
+  'packId',
+  'packVersion',
+  'moduleId',
+  'toolId',
+  'args',
+] as const;
+
 export const EXEC_TOOL_PARAMETERS: Record<string, unknown> = {
   type: 'object',
   properties: {

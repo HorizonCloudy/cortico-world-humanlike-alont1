@@ -4,6 +4,8 @@
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { JSDOM } from 'jsdom';
+import { createWebUi } from 'cortico/web/client/ui/index.ts';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
@@ -21,7 +23,10 @@ import {
   memoryPanel,
   type MemoryHarness,
 } from './helpers/memory-pack.ts';
-import { emptyMemoryData } from '../src/implementations/memory/store.ts';
+import { edgeIdOf, emptyMemoryData, newMemoryRecord } from '../src/implementations/memory/store.ts';
+import { bundleSectionsInScope } from '../src/implementations/memory/scope.ts';
+import type { DataPlanePort } from '../src/data-plane.ts';
+import client from '../webui/client.js';
 import { invokeMemoryPanel } from '../src/implementations/memory/panel.ts';
 import type { ImplementationState } from '../src/state.ts';
 import { ManualClock } from './helpers/clock.ts';
@@ -463,4 +468,244 @@ test('家族面板：模块停用时维护动作被拒，只读查询仍可用�
   await memoryInvokePanel(h, 'setModule', [{ key: 'memory.enabled', enabled: true }]);
   const cleared = (await memoryPanel(h, 'clear', ['all'])) as { cleared: string };
   assert.equal(cleared.cleared, 'all');
+});
+
+
+/* ── 图片标签脱敏、导入保状态、合并上限、按人导出上界（审查 H4/H5/H6/H7） ── */
+
+test('图片标签也脱敏：邮箱与链接不进档案', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(
+    h,
+    'memory',
+    'memory_remember',
+    {
+      text: '一张图',
+      image: true,
+      tags: ['person@example.com', 'http://x.co/secret', '正常标签'],
+    },
+    { operationId: 'op-img-tags' },
+  );
+  const raw = readFileSync(statePath(h), 'utf8');
+  assert.ok(!raw.includes('example.com'), `标签里的邮箱不该落盘：${raw.slice(0, 400)}`);
+  assert.ok(!raw.includes('x.co/secret'), '标签里的链接不该落盘');
+  assert.ok(raw.includes('正常标签'), '正常标签仍要留下');
+});
+
+test('导入保住固定标记：归并分支与新建分支都不丢 pinned', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '要固定的一条' }, { operationId: 'op-pin-src' });
+  await memoryPanel(h, 'pin', ['m1', true]);
+  const bundle = await memoryPanel(h, 'export', [{ confirmPack: true }]);
+
+  // 同一份再导一次：走归并分支。
+  await memoryPanel(h, 'import', [bundle, 'merge']);
+  assert.equal(readState(h).records.find((record) => record.id === 'm1')!.pinned, true);
+
+  // 换一个干净的世界：走新建分支。
+  const fresh = await memoryHarness(t);
+  await memoryAskPrivate(fresh, '在吗');
+  const imported = (await memoryPanel(fresh, 'import', [bundle, 'merge'])) as { imported: number };
+  assert.ok(imported.imported >= 1, '干净世界应能导入');
+  const record = readState(fresh).records.find((item) => item.text.includes('要固定的一条'));
+  assert.ok(record, '导入的记录应在档');
+  assert.equal(record.pinned, true);
+});
+
+test('合并装不下就先拒：两条都留着，不静默截掉来源正文', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '甲'.repeat(380) }, { operationId: 'op-long-a' });
+  await memoryExec(h, 'memory', 'memory_remember', { text: '乙'.repeat(60) }, { operationId: 'op-long-b' });
+  await assert.rejects(memoryPanel(h, 'merge', ['m1', 'm2']), /超过上限/);
+  const records = readState(h).records;
+  assert.equal(records.length, 2);
+  assert.ok(records.some((record) => record.text.includes('乙'.repeat(60))), '来源正文必须还在');
+});
+
+test('合并把来源的固定标记并进目标', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '固定的来源' }, { operationId: 'op-pin-a' });
+  await memoryExec(h, 'memory', 'memory_remember', { text: '普通的目标' }, { operationId: 'op-pin-b' });
+  await memoryPanel(h, 'pin', ['m1', true]);
+  await memoryPanel(h, 'merge', ['m1', 'm2']);
+  const records = readState(h).records;
+  assert.equal(records.length, 1);
+  assert.equal(records[0].id, 'm2');
+  assert.equal(records[0].pinned, true);
+});
+
+test('按人导出是上界：群级候选与墓碑不跟着某个人的导出漏出去', () => {
+  const data = emptyMemoryData();
+  const pack = MEMORY_PACK_ID;
+  const ab = edgeIdOf('u-a', 'u-b');
+  const cd = edgeIdOf('u-c', 'u-d');
+  assert.ok(ab);
+  assert.ok(cd);
+  // 边的可见性跟着证据记录走：两条边各给一条证据。
+  data.records = [
+    newMemoryRecord({ id: 'm1', text: '甲乙同群', at: 1, sessionKey: 'group:g1' }),
+    newMemoryRecord({ id: 'm2', text: '丙丁同群', at: 1, sessionKey: 'group:g2' }),
+  ];
+  data.review = [
+    {
+      id: 'r-person',
+      kind: 'profile',
+      key: 'profile:u-a',
+      text: '这个人的印象',
+      confidence: 0.5,
+      status: 'pending',
+      at: 1,
+      personId: 'u-a',
+      evidenceIds: [],
+      context: '',
+    },
+    {
+      id: 'r-group',
+      kind: 'idiom',
+      key: 'idiom:g2',
+      text: '群里的梗',
+      confidence: 0.5,
+      status: 'pending',
+      at: 1,
+      groupId: 'group:g2',
+      evidenceIds: [],
+      context: '',
+    },
+  ];
+  data.tombstones = [
+    { id: 'm9', at: 1, personId: 'u-a' },
+    { id: 'm8', at: 1, groupId: 'group:g2' },
+  ];
+  data.edges = {
+    [ab]: {
+      id: ab,
+      a: 'u-a',
+      b: 'u-b',
+      kinds: ['@'],
+      weight: 1,
+      evidence: ['m1'],
+      firstAt: 1,
+      lastAt: 1,
+      weekly: {},
+      drift: 0,
+    },
+    [cd]: {
+      id: cd,
+      a: 'u-c',
+      b: 'u-d',
+      kinds: ['@'],
+      weight: 1,
+      evidence: ['m2'],
+      firstAt: 1,
+      lastAt: 1,
+      weekly: {},
+      drift: 0,
+    },
+  };
+  // 管理面的 allow 不看位置：这里全放行，只靠 person 上界收口。
+  const sections = bundleSectionsInScope(data, pack, () => true, () => true, 'u-a');
+  assert.deepEqual(sections.review.map((item) => item.id), ['r-person']);
+  assert.deepEqual(sections.tombstones.map((item) => item.id), ['m9']);
+  assert.deepEqual(sections.edges.map((item) => item.id), [ab]);
+  // 不给人时是包级导出：三段都全给。
+  const all = bundleSectionsInScope(data, pack, () => true, () => true);
+  assert.equal(all.review.length, 2);
+  assert.equal(all.tombstones.length, 2);
+  assert.equal(all.edges.length, 2);
+});
+
+
+test('级联拒绝要进结果：删除生效但墓碑没记下时不谎报完成（审查 H27/H39）', () => {
+  const data = emptyMemoryData();
+  data.records = [
+    newMemoryRecord({ id: 'm1', text: '一条记忆', at: 0, sessionKey: 'private:u-a' }),
+  ];
+  const state: ImplementationState = { read: () => data, write: () => {} };
+  const plane = {
+    packId: 'humanlike-memory',
+    operator: 'panel',
+    deletion: {
+      onDelete: () => ({
+        tombstones: 0,
+        receipts: 0,
+        proactiveQueue: 0,
+        proactiveHistory: 0,
+        refusals: ['墓碑：抑制表不可写'],
+      }),
+    },
+  } as unknown as DataPlanePort;
+  const env = {
+    state,
+    now: () => 0,
+    assertWritable: () => {},
+    settings: () => ({}),
+    pack: () => null,
+    dataPlane: () => plane,
+  };
+  const out = invokeMemoryPanel(env, 'remove', ['m1']) as { removed: string; cascadeError?: string };
+  assert.equal(out.removed, 'm1');
+  assert.match(out.cascadeError ?? '', /抑制表不可写/);
+});
+
+
+test('浏览器端编辑先取全文：按确定不会把正文剪成 160 字（审查 H36）', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  const full = '甲'.repeat(300);
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: full }, { operationId: 'op-edit-full' });
+  assert.equal(readState(h).records[0].text.length, 300);
+
+  const dom = new JSDOM('<!doctype html><body><div id="root"></div><div id="overlay"></div></body>');
+  t.after(() => dom.window.close());
+  const doc = dom.window.document;
+  const controller = new dom.window.AbortController();
+  t.after(() => controller.abort());
+  const store = new Map<string, unknown>();
+  const ui = createWebUi({
+    memo: {
+      get: (key, fallback) => (store.has(key) ? store.get(key) : fallback) as never,
+      set: (key, value) => void store.set(key, value),
+    },
+    overlayHost: doc.getElementById('overlay') as HTMLElement,
+    signal: controller.signal,
+    doc,
+  });
+  const ctx = {
+    ui,
+    root: doc.getElementById('root') as HTMLElement,
+    signal: controller.signal,
+    memo: { get: (_k: string, f: unknown) => f, set: () => {} },
+    invoke: (method: string, args?: unknown[]) => memoryPanel(h, method, args ?? []),
+  };
+  const tick = async (): Promise<void> => {
+    for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const buttonNamed = (label: string): HTMLButtonElement | undefined =>
+    [...ctx.root.querySelectorAll('button')].find((item) => item.textContent?.trim() === label);
+
+  const globals = globalThis as unknown as { prompt?: (message: string, value: string) => string | null };
+  const original = globals.prompt;
+  const seen: string[] = [];
+  globals.prompt = (_message, value) => {
+    seen.push(value);
+    return value;
+  };
+  try {
+    await client.panels['memory']?.mount(ctx as never);
+    await tick();
+    buttonNamed('搜索')?.click();
+    await tick();
+    const edit = buttonNamed('编辑');
+    assert.ok(edit, '搜索结果里应有编辑按钮');
+    edit.click();
+    await tick();
+  } finally {
+    globals.prompt = original;
+  }
+  assert.deepEqual(seen, [full], '提示框的默认值必须是全文，不是截断片段');
+  assert.equal(readState(h).records[0].text, full, '按确定后正文逐字不变');
 });

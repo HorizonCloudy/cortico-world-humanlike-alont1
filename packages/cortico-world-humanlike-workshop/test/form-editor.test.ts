@@ -331,3 +331,20 @@ test('未知面板方法：显式抛错（不是静默返回）', async (t) => {
   const h = await harness(t)
   await assert.rejects(() => rpc(h.world)('nope'), /未知方法：nope/)
 })
+
+
+test('草稿名不接受绝对路径与 UNC：面板读不到草稿根之外的目录（审查 H33）', async (t) => {
+  const h = await harness(t)
+  const call = rpc(h.world)
+  const outside = join(h.dataDir, '..', 'outside-draft')
+  for (const name of [outside, '\\\\host\\share\\pack', '/etc/passwd']) {
+    const read = (await call('read', [{ name }])) as RpcFailure
+    assert.equal(read.ok, false, `绝对/UNC 草稿名必须被拒：${name}`)
+    assert.equal(read.code, 'E_EDITOR_NAME')
+    assert.match(read.reason, /相对路径/)
+  }
+  // 相对名仍然可用（这里只验闸门没把正常名字一起挡掉）。
+  writeDraft(h.draftsRoot, 'ok-name', templateFiles('minimal'))
+  const ok = (await call('read', [{ name: 'ok-name' }])) as { ok: true }
+  assert.equal(ok.ok, true)
+})

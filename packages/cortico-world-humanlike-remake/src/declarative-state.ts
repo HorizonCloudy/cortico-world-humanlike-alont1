@@ -39,7 +39,7 @@ import {
   type ScopeDescriptor,
   type StateDeclaration,
 } from 'humanlike-playbook-schema'
-import type { DataPlanePort } from './data-plane.ts'
+import { deletionRefusals, type DataPlanePort } from './data-plane.ts'
 import { integrityError, type RecordIntegrity } from './integrity.ts'
 import { ScopedState, SCOPED_STATE_VERSION } from './scoped-state.ts'
 import type { ImplementationState } from './state.ts'
@@ -110,6 +110,8 @@ export interface StateStoredEntry {
   readonly scopeLabel: string
   readonly value: unknown
   readonly at: number
+  /** 写入依据（rule:<id> / action:<type>）：导出时要说得清这条值从哪来。 */
+  readonly sources?: readonly string[]
 }
 
 /** 读一条状态的结果：值、是否用默认值、是否可见与原因。 */
@@ -154,6 +156,8 @@ export interface DeclarativeStateOptions {
   readonly sources?: readonly string[]
   /** 写入/删除后的通知（时间规则维护 after-state）；不得影响写入本身。 */
   readonly observer?: StateWriteObserver
+  /** 允许动包级条目。只有面板显式 confirmPack 时才给 true。 */
+  readonly allowPackLevel?: boolean
 }
 
 interface StateIndexFile {
@@ -414,7 +418,10 @@ export class DeclarativeStateStore {
     const envelope = this.envelopeOf(declaration, key, derived.scope)
     if (envelope === undefined) {
       // 值文件不在了，但墓碑可能还在：删除过的数据不能被当成「从没存过」而重新开始。
-      const decision = this.decide(declaration, derived.scope, 'read', { tombstone: true })
+      const decision = this.decide(declaration, derived.scope, 'read', {
+        tombstone: true,
+        packLevel: derived.packLevel,
+      })
       return decision.allowed
         ? { kind: 'missing', scope: derived.scope }
         : { kind: 'missing', scope: derived.scope, reason: decision.reason }
@@ -590,7 +597,7 @@ export class DeclarativeStateStore {
     }
     const deletion = this.options.dataPlane?.deletion
     if (deletion !== undefined) {
-      deletion.onDelete({
+      const report = deletion.onDelete({
         records: [
           {
             id: stateTombstoneId(
@@ -605,8 +612,14 @@ export class DeclarativeStateStore {
         ],
         scope: entry.scope,
       })
+      // commit 把写失败折进 refusals 而不抛：墓碑没记下就停手，别把值删了却压不住它。
+      if (report !== undefined && report.tombstones < 1) {
+        return { removed: false, reason: `墓碑没记下，先不删：${deletionRefusals(report) ?? '未知原因'}` }
+      }
     }
     const name = stateValueName(declaration.name, entry.key)
+    // 先摘索引再删值：反过来时索引写失败就留下指向不存在文件的条目，读与导出全抛。
+    this.dropIndexEntry(declaration, entry.key)
     this.scopedFor(
       declaration,
       entry.scope,
@@ -615,7 +628,6 @@ export class DeclarativeStateStore {
       envelope.payload.value,
       false,
     ).remove(name)
-    this.dropIndexEntry(declaration, entry.key)
     this.notify(declaration, entry.scope, envelope.payload.value, true)
     return { removed: true }
   }
@@ -653,6 +665,7 @@ export class DeclarativeStateStore {
         scopeLabel: scopeLabel(entry.scope),
         value: resolved.value,
         at: envelope.payload.at,
+        sources: [...envelope.sources],
       })
     }
     return out.sort((a, b) => b.at - a.at || a.scopeLabel.localeCompare(b.scopeLabel))
@@ -684,13 +697,18 @@ export class DeclarativeStateStore {
           scopeLabel: scopeLabel(entry.scope),
           value: resolved.value,
           at: envelope.payload.at,
+          sources: [...envelope.sources],
         })
       }
     }
     return out.sort((a, b) => a.name.localeCompare(b.name) || b.at - a.at)
   }
 
-  /** 保留期清理：只删已过期的条目；返回删掉的条数。过期判定不依赖用户是否再看它。 */
+  /**
+   * 保留期清理：只删已过期、且本次请求范围能删的条目；返回删掉的条数。
+   * 范围外与未确认的包级条目留在索引里，不清（早先直接调 remove 会抛错，
+   * 半途而废还让前面的删除留下悬空索引）。坏条目抛出时没处理到的原样留着。
+   */
   sweep(): number {
     let removed = 0
     for (const declaration of this.options.declarations) {
@@ -699,7 +717,13 @@ export class DeclarativeStateStore {
       const cutoff = this.options.now - retentionDays * DAY_MS
       const entries = this.readIndex(declaration)
       const kept: StateIndexEntry[] = []
+      const doomed: {
+        entry: StateIndexEntry
+        envelope: { readonly payload: StatePayload }
+        packLevel: boolean
+      }[] = []
       let changed = false
+      // 先分类、再写索引、最后删值：任何一步抛错都不留指向不存在文件的索引条目。
       for (const entry of entries) {
         const envelope = this.envelopeOf(declaration, entry.key, entry.scope)
         // 以值里的时刻为准：索引与值不同步时（写索引失败）不提前清掉新值。
@@ -708,23 +732,38 @@ export class DeclarativeStateStore {
           kept.push(entry)
           continue
         }
-        if (envelope !== undefined) {
-          // 清理是保留期机制本身：不再让保留期挡住自己的清理，但作用域/主体仍照判。
-          this.scopedFor(
-            declaration,
-            entry.scope,
-            isPackLevelScope(entry.scope),
-            envelope.payload.at,
-            envelope.payload.value,
-            false,
-            false,
-          ).remove(stateValueName(declaration.name, entry.key))
-          this.notify(declaration, entry.scope, envelope.payload.value, true)
-          removed += 1
+        const packLevel = isPackLevelScope(entry.scope)
+        if (packLevel && this.options.allowPackLevel !== true) {
+          kept.push(entry)
+          continue
+        }
+        // 清理是保留期机制本身：不再让保留期挡住自己的清理，但作用域/主体仍照判。
+        const decision = this.decide(declaration, entry.scope, 'delete', {
+          ...(envelope === undefined ? {} : { value: envelope.payload.value }),
+          packLevel,
+          tombstone: false,
+        })
+        if (!decision.allowed) {
+          kept.push(entry)
+          continue
         }
         changed = true
+        if (envelope !== undefined) doomed.push({ entry, envelope, packLevel })
       }
       if (changed) this.writeIndex(declaration, kept)
+      for (const item of doomed) {
+        this.scopedFor(
+          declaration,
+          item.entry.scope,
+          item.packLevel,
+          item.envelope.payload.at,
+          item.envelope.payload.value,
+          false,
+          false,
+        ).remove(stateValueName(declaration.name, item.entry.key))
+        this.notify(declaration, item.entry.scope, item.envelope.payload.value, true)
+        removed += 1
+      }
     }
     return removed
   }
@@ -827,6 +866,7 @@ function storeOf(
   env: StatePanelEnvironment,
   moduleId: string,
   request: ScopeDescriptor,
+  allowPackLevel = false,
 ): DeclarativeStateStore {
   return new DeclarativeStateStore({
     packId: env.packId,
@@ -842,6 +882,7 @@ function storeOf(
     ...(env.retentionDays === undefined ? {} : { retentionDays: env.retentionDays }),
     ...(env.observer === undefined ? {} : { observer: env.observer }),
     sources: ['declarative-state'],
+    allowPackLevel,
   })
 }
 
@@ -905,6 +946,9 @@ function groupByModule(bindings: readonly StateBinding[]): Map<string, StateBind
  * - sweep({ scope?, confirmPack? })
  * 写方法先过写权与模块停用判据；包级范围默认只读，必须 confirmPack。
  */
+/** 状态变量面板的六个方法。分派就在下面，名单与它一一对应。 */
+export const STATE_PANEL_METHODS = ['list', 'set', 'reset', 'delete', 'export', 'sweep'] as const;
+
 export function invokeStatePanel(
   env: StatePanelEnvironment,
   method: string,
@@ -1126,11 +1170,12 @@ export function invokeStatePanel(
       states.push(...storeOf(env, moduleId, request).exportAll())
     }
     // 段的 range 用本次请求上限：每条数据都已单独过 export 判定，段不会比它更宽。
-    const sections = [...new Set(states.map((item) => `${item.module}.${item.name}`))].map(
+    // 分隔符用冒号：id 本身可以带点，用点会把两个不同的段合成一个。
+    const sections = [...new Set(states.map((item) => `${item.module}:${item.name}`))].map(
       (name) => ({
         name,
         scope: request,
-        count: states.filter((item) => `${item.module}.${item.name}` === name).length,
+        count: states.filter((item) => `${item.module}:${item.name}` === name).length,
       }),
     )
     const manifest = buildScopeExportManifest({
@@ -1156,7 +1201,7 @@ export function invokeStatePanel(
     let machineRemoved = 0
     for (const [moduleId, moduleBindings] of groupByModule(env.bindings)) {
       requireWritable(env, moduleId)
-      const store = storeOf(env, moduleId, request)
+      const store = storeOf(env, moduleId, request, record['confirmPack'] === true)
       // 机器状态也受保留期约束：记下清理前的条数，回执里如实分开报。
       const machineBefore = moduleBindings
         .filter((binding) => binding.machine !== undefined)

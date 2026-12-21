@@ -108,10 +108,11 @@ export function singleLine(value: string): string {
   return value.replace(/\s+/g, ' ').trim()
 }
 
-/** 值转提示词文本：单行、限长、超长加省略号。 */
+/** 值转提示词文本：单行、限长、超长加省略号。按码点算，不切出半个 emoji。 */
 export function panelValueText(value: unknown, max: number = PANEL_TEMPLATE_VALUE_MAX): string {
   const text = singleLine(value === undefined ? '' : String(value))
-  return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`
+  const points = [...text]
+  return points.length <= max ? text : `${points.slice(0, Math.max(0, max - 1)).join('')}…`
 }
 
 /**

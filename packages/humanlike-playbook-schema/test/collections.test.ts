@@ -367,3 +367,14 @@ test('包级：集合动作的错误引用被拒绝（未声明集合 / 未声�
   )
   assert.ok(codes(unknownField).includes(ERROR_CODES.COLLECTION_ACTION))
 })
+
+test('字段叫 constructor：没写就是没写，不查原型上的函数', () => {
+  const declaration: CollectionDeclaration = {
+    name: 'notes',
+    operations: ['add'],
+    panel: true,
+    fields: [field({ name: 'constructor' })],
+  }
+  const ok = checkCollectionRow(declaration, {})
+  assert.equal(ok.ok, true, JSON.stringify(ok))
+})

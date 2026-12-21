@@ -24,6 +24,7 @@
     "displayName": "人味工坊",
     "describe": "describe.json",
     "webUiClient": "webui/client.js",
+    "webUiStyle": "webui/desk.css",
     "tags": [
       "sensitive-data",
       "injection-risk"
@@ -50,6 +51,7 @@
     "@types/node": "^22.10.0",
     "cortico": "^0.2.16",
     "cortico-world-humanlike-remake": "workspace:*",
+    "esbuild": "^0.28.2",
     "humanlike-playbook-schema": "workspace:*",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",

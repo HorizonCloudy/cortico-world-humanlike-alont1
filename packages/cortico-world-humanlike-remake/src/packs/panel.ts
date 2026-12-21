@@ -18,21 +18,25 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
+  BUILTIN_TEMPLATE_KINDS,
   PACK_ID_PATTERN,
   isIsolationLevel,
   parseComposition,
+  parseTemplateRef,
   validatePack,
   type CompositionDocument,
   type CompositionIssue,
   type ImplementationInfo,
   type IsolationLevel,
   type ModuleManifest,
+  type TemplateDeclaration,
 } from 'humanlike-playbook-schema';
 import type { Clock } from '../clock.ts';
 import { SYSTEM_CLOCK } from '../clock.ts';
 import { grantMigrationLines } from '../authorization/migration.ts';
 import { MODULE_REGISTRY, IMPLEMENTATION_INFOS } from '../registry.ts';
 import { byCodePoints, isRecord, messageOf } from '../util.ts';
+import { DATA_NAMESPACE } from '../identity.ts';
 import {
   builtinPacksRoot,
   isInsideRoot,
@@ -46,6 +50,18 @@ import type { PackManager, PackProposal } from './manager.ts';
 import { diffPacks, summarizePack } from './diff.ts';
 import { fingerprintFiles } from './fingerprint.ts';
 import { readOverrides } from './overrides.ts';
+import {
+  activeVersion,
+  readTemplateRegistry,
+  templateCandidates,
+  withTemplatePin,
+  withTemplateVersion,
+  withoutTemplatePin,
+  withoutTemplateVersion,
+  writeTemplateRegistry,
+  type TemplateCandidate,
+  type TemplateRegistry,
+} from './templates.ts';
 import {
   loadCompositionMounts,
   packStorageBytes,
@@ -76,8 +92,8 @@ export type UrlImportAuthorization =
 export interface PacksPanelPorts {
   readonly dataDir: string;
   readonly packageDir: string;
-  /** 用户包根（已按数据目录解析）。 */
-  readonly packsRoot: string;
+  /** 用户包根（已按数据目录解析）；传函数就每次现读（配置段热改）。 */
+  readonly packsRoot: string | (() => string);
   readonly manager: PackManager;
   readonly composition: () => ResolvedComposition;
   readonly mounts: () => MountedPacks;
@@ -87,6 +103,10 @@ export interface PacksPanelPorts {
   readonly resetComposition: () => void;
   /** 重读组合与挂载集合（只读），用于保存/安装/卸载之后。 */
   readonly refresh: () => void;
+  /** 安装/升级已落盘并刷新完：把确认过的授权迁移计划交给入口，报告不被空计划盖掉。 */
+  readonly onApplied?: (proposal: PackProposal) => void;
+  /** 卸载删掉包目录后通知入口：包根哈希变了，启动基线要跟着记一笔。 */
+  readonly onUninstalled?: () => void;
   /** 写权闸：返回原因即拒绝写。 */
   readonly writeBlocked: () => string | undefined;
   /** 网址导入的 B 级授权：由入口用授权服务与台账判定/登记。 */
@@ -407,6 +427,27 @@ interface UninstallEntry {
   readonly keeps: readonly string[];
 }
 
+/** 包管理面板的方法。分派在 PacksPanel.invoke，名单与它一一对应。 */
+export const PACKS_PANEL_METHODS = [
+  'list',
+  'select',
+  'setExtension',
+  'composition',
+  'previewComposition',
+  'saveComposition',
+  'resetComposition',
+  'importPlan',
+  'importApply',
+  'importCancel',
+  'uninstallPlan',
+  'uninstallApply',
+  // 模板版柜：只读认版 + 登记 / 撤销 / 钉版。既有方法名与参数形状一个都没改。
+  'templates',
+  'templateRegister',
+  'templateRevoke',
+  'templatePin',
+] as const;
+
 export class PacksPanel {
   private readonly ports: PacksPanelPorts;
   private readonly clock: Clock;
@@ -428,6 +469,12 @@ export class PacksPanel {
 
   private implementations(): ReadonlyMap<string, ImplementationInfo> {
     return this.ports.implementations ?? IMPLEMENTATION_INFOS;
+  }
+
+  /** 用户包根现读：热改 packsRoot 后面板与 World 必须看同一个根。 */
+  private userRoot(): string {
+    const root = this.ports.packsRoot;
+    return typeof root === 'function' ? root() : root;
   }
 
   private builtinRoot(): string {
@@ -475,6 +522,14 @@ export class PacksPanel {
         return this.uninstallPlan(args);
       case 'uninstallApply':
         return this.uninstallApply(args);
+      case 'templates':
+        return this.templates(args);
+      case 'templateRegister':
+        return this.templateRegister(args);
+      case 'templateRevoke':
+        return this.templateRevoke(args);
+      case 'templatePin':
+        return this.templatePin(args);
       default:
         throw new Error(`未知的包管理面板方法：${method}`);
     }
@@ -497,9 +552,28 @@ export class PacksPanel {
     };
   }
 
+  /**
+   * 卸载只能删包根下的一个子目录：根自己、壳命名空间或它的祖先都不是包。
+   * 包根被配歪时（'.' 或 'humanlike-remake'）这道闸兜底，不让 rmSync 碰到台账与状态。
+   */
+  private uninstallDirProblem(dir: string): string | undefined {
+    const rootReal = realOrUndefined(this.userRoot());
+    const dirReal = realOrUndefined(dir);
+    if (rootReal === undefined || dirReal === undefined) return `包目录不可读：${dir}`;
+    if (!isInsideRoot(rootReal, dirReal)) return `包目录不在包根内，拒绝删除：${dir}`;
+    if (isInsideRoot(dirReal, rootReal) && isInsideRoot(rootReal, dirReal)) {
+      return `包目录就是包根本身，拒绝删除：${dir}`;
+    }
+    const namespace = resolve(this.ports.dataDir, DATA_NAMESPACE);
+    if (isInsideRoot(dirReal, namespace)) {
+      return `包目录压到了壳自己的数据目录上，拒绝删除：${dir}`;
+    }
+    return undefined;
+  }
+
   private installedIds(): string[] {
     const ids = new Set<string>();
-    for (const root of [this.builtinRoot(), this.ports.packsRoot]) {
+    for (const root of [this.builtinRoot(), this.userRoot()]) {
       for (const name of directoryNames(root)) {
         if (PACK_ID_PATTERN.test(name)) ids.add(name);
       }
@@ -545,7 +619,7 @@ export class PacksPanel {
 
   private describePack(id: string): PackListEntry {
     const builtin = this.inspectSide(join(this.builtinRoot(), id), id);
-    const user = this.inspectSide(join(this.ports.packsRoot, id), id);
+    const user = this.inspectSide(join(this.userRoot(), id), id);
 
     let effectiveOrigin: PackOrigin | 'none' = 'none';
     let shadowed: { dir: string; reason: string } | null = null;
@@ -553,7 +627,7 @@ export class PacksPanel {
     try {
       const located = locatePack({
         dataDir: this.ports.dataDir,
-        packsRoot: this.ports.packsRoot,
+        packsRoot: this.userRoot(),
         activePack: id,
         builtinPacksRoot: this.builtinRoot(),
         implementations: this.implementations(),
@@ -682,7 +756,7 @@ export class PacksPanel {
   private requireInstalled(packId: string): void {
     const located = locatePack({
       dataDir: this.ports.dataDir,
-      packsRoot: this.ports.packsRoot,
+      packsRoot: this.userRoot(),
       activePack: packId,
       builtinPacksRoot: this.builtinRoot(),
       implementations: this.implementations(),
@@ -706,9 +780,17 @@ export class PacksPanel {
     this.requireWritable('选择包');
     this.requireInstalled(packId);
     const document = this.ports.composition().document;
+    if (role === 'extension' && document.primary === packId) {
+      throw new Error(`${packId} 已经是主包：先选别的主包，再把它加入扩展。`);
+    }
     const next: CompositionDocument =
       role === 'primary'
-        ? { ...document, primary: packId }
+        ? {
+            ...document,
+            primary: packId,
+            // 同一个包不能既是主包又是扩展：升主包时把它从扩展清单里摘掉。
+            extensions: document.extensions.filter((item) => item.id !== packId),
+          }
         : {
             ...document,
             extensions: upsertExtension(document.extensions, packId, true),
@@ -725,6 +807,9 @@ export class PacksPanel {
     this.requireWritable(remove ? '移除扩展' : '编辑扩展');
     if (!remove) this.requireInstalled(packId);
     const document = this.ports.composition().document;
+    if (!remove && document.primary === packId) {
+      throw new Error(`${packId} 已经是主包：不能同时当扩展。先选别的主包。`);
+    }
     const next: CompositionDocument = {
       ...document,
       extensions: remove
@@ -741,7 +826,7 @@ export class PacksPanel {
     const before = this.ports.mounts();
     const after = loadCompositionMounts({
       dataDir: this.ports.dataDir,
-      packsRoot: this.ports.packsRoot,
+      packsRoot: this.userRoot(),
       builtinPacksRoot: this.builtinRoot(),
       implementations: this.implementations(),
       composition: document,
@@ -903,7 +988,10 @@ export class PacksPanel {
       token,
       isolation === undefined ? {} : { isolation: isolation as IsolationLevel },
     );
-    if (result.ok) this.ports.refresh();
+    if (result.ok) {
+      this.ports.refresh();
+      this.ports.onApplied?.(entry.proposal);
+    }
     return result;
   }
 
@@ -913,6 +1001,193 @@ export class PacksPanel {
     return { cancelled: this.proposals.delete(token) };
   }
 
+  /* ── 模板版柜 ─────────────────────────────────────────────────── */
+
+  /**
+   * 读一个包的模板声明。只读目录 + 静态校验，不 import 也不执行包内任何内容。
+   * 包读不到或校验不过就带回原因，不猜它有哪些版。
+   */
+  private declarationsOf(packId: string): {
+    readonly packId: string;
+    readonly declarations: readonly TemplateDeclaration[];
+    readonly error: string | null;
+  } {
+    const located = locatePack({
+      dataDir: this.ports.dataDir,
+      packsRoot: this.userRoot(),
+      activePack: packId,
+      builtinPacksRoot: this.builtinRoot(),
+      implementations: this.implementations(),
+    });
+    if (!located.ok) {
+      return { packId, declarations: [], error: `包不可用：${packId}（${located.reason}）` };
+    }
+    try {
+      const validation = validatePack(
+        { files: readPackDirectory(located.location.dir) },
+        { implementations: this.implementations() },
+      );
+      if (!validation.ok) {
+        return {
+          packId,
+          declarations: [],
+          error: `包 ${packId} 校验失败（${validation.issues.length} 处）：${validation.issues
+            .map((issue) => issue.code)
+            .join('、')}`,
+        };
+      }
+      return { packId, declarations: validation.playbook.templates ?? [], error: null };
+    } catch (error) {
+      return { packId, declarations: [], error: `包不可读：${messageOf(error)}` };
+    }
+  }
+
+  /** 版柜读不懂时一律拒绝写：不拿一份看不懂的记录去覆盖别人的登记。 */
+  private registryForWrite(what: string): TemplateRegistry {
+    const snapshot = readTemplateRegistry(this.ports.dataDir);
+    if (snapshot.error !== undefined) throw new Error(`${what}被拒：${snapshot.error}`);
+    this.requireWritable(what);
+    return snapshot.registry;
+  }
+
+  private templatesView(
+    registry: TemplateRegistry,
+    candidates: readonly TemplateCandidate[],
+    packs: readonly { packId: string; error: string | null }[],
+    error?: string,
+  ): Record<string, unknown> {
+    const blocked = this.ports.writeBlocked();
+    const refs = [...new Set(registry.versions.map((item) => item.ref))].sort(byCodePoints);
+    return {
+      builtin: [...BUILTIN_TEMPLATE_KINDS],
+      versions: registry.versions,
+      pins: registry.pins,
+      active: refs.map((ref) => ({ ref, version: activeVersion(registry, ref) ?? null })),
+      candidates,
+      packs,
+      error: error ?? null,
+      writable: blocked === undefined,
+      blockedReason: blocked ?? null,
+    };
+  }
+
+  private templates(args: readonly unknown[]): unknown {
+    const input = args.length === 0 ? {} : singleObject(args, ['packId'], 'templates');
+    const only = input['packId'] === undefined ? undefined : requireString(input, 'packId');
+    const snapshot = readTemplateRegistry(this.ports.dataDir);
+    const ids = only === undefined ? this.installedIds() : [only];
+    const scanned = ids.map((id) => this.declarationsOf(id));
+    const candidates = scanned.flatMap((item) =>
+      templateCandidates(item.packId, item.declarations, snapshot.registry),
+    );
+    return this.templatesView(
+      snapshot.registry,
+      candidates,
+      scanned.map((item) => ({ packId: item.packId, error: item.error })),
+      snapshot.error,
+    );
+  }
+
+  /** 找一块待登记的版；找不到就把原因说清楚，不静默登记别的东西。 */
+  private candidateOf(packId: string, name: string, registry: TemplateRegistry): TemplateCandidate {
+    const scanned = this.declarationsOf(packId);
+    if (scanned.error !== null) throw new Error(scanned.error);
+    const candidate = templateCandidates(packId, scanned.declarations, registry).find(
+      (item) => item.name === name,
+    );
+    if (candidate === undefined) {
+      throw new Error(`包 ${packId} 没有声明模板 ${name}：先在包根清单的 templates 里写它`);
+    }
+    return candidate;
+  }
+
+  private templateRegister(args: readonly unknown[]): unknown {
+    const input = singleObject(args, ['packId', 'name', 'resolve'], 'templateRegister');
+    const packId = requireString(input, 'packId');
+    const name = requireString(input, 'name');
+    const resolve = input['resolve'];
+    if (resolve !== undefined && resolve !== 'replace' && resolve !== 'keep') {
+      throw new Error('resolve 只能是 replace 或 keep');
+    }
+    const registry = this.registryForWrite('登记模板');
+    const candidate = this.candidateOf(packId, name, registry);
+    if (candidate.match === 'same') {
+      return { ok: true, registered: false, ref: candidate.ref, lines: candidate.lines };
+    }
+    // 同名不同版：先把两块版摆出来，用户没明确选就不写。
+    if (candidate.match === 'conflict' && resolve === undefined) {
+      return {
+        ok: false,
+        code: 'conflict',
+        ref: candidate.ref,
+        incoming: { version: candidate.version, fingerprint: candidate.fingerprint, files: candidate.files },
+        existing: candidate.existing,
+        lines: candidate.lines,
+      };
+    }
+    if (resolve === 'keep') {
+      return { ok: true, registered: false, ref: candidate.ref, lines: ['留旧的。版柜没有改动。'] };
+    }
+    const next = withTemplateVersion(registry, candidate, isoOf(this.now()));
+    writeTemplateRegistry(this.ports.dataDir, next);
+    return {
+      ok: true,
+      registered: true,
+      ref: candidate.ref,
+      fingerprint: candidate.fingerprint,
+      lines: [...candidate.lines, '已登记。撤销登记只删版柜条目，不删包文件。'],
+    };
+  }
+
+  private templateRevoke(args: readonly unknown[]): unknown {
+    const input = singleObject(args, ['ref', 'fingerprint'], 'templateRevoke');
+    const ref = requireString(input, 'ref');
+    const parsed = parseTemplateRef(ref);
+    if (parsed === undefined || parsed.packId === null) {
+      throw new Error(`版号不合法或属于内置版：${ref}（内置版不可覆盖也不可撤销）`);
+    }
+    const fingerprint = input['fingerprint'] === undefined ? undefined : requireString(input, 'fingerprint');
+    const registry = this.registryForWrite('撤销登记');
+    const before = registry.versions.filter(
+      (item) => item.ref === ref && (fingerprint === undefined || item.fingerprint === fingerprint),
+    );
+    if (before.length === 0) throw new Error(`版柜里没有这块版：${ref}`);
+    const next = withoutTemplateVersion(registry, ref, fingerprint);
+    writeTemplateRegistry(this.ports.dataDir, next);
+    return {
+      ok: true,
+      ref,
+      revoked: before.length,
+      lines: [`撤销 ${before.length} 块版的登记。包文件一个都没删。`],
+    };
+  }
+
+  private templatePin(args: readonly unknown[]): unknown {
+    const input = singleObject(args, ['ref', 'fingerprint'], 'templatePin');
+    const ref = requireString(input, 'ref');
+    const parsed = parseTemplateRef(ref);
+    if (parsed === undefined || parsed.packId === null) {
+      throw new Error(`版号不合法或属于内置版：${ref}`);
+    }
+    const fingerprint = input['fingerprint'] === undefined ? undefined : requireString(input, 'fingerprint');
+    const registry = this.registryForWrite(fingerprint === undefined ? '解除钉版' : '钉住模板版');
+    if (fingerprint === undefined) {
+      writeTemplateRegistry(this.ports.dataDir, withoutTemplatePin(registry, ref));
+      return { ok: true, ref, pinned: null, lines: ['已解除钉版：回到最新登记的那块。'] };
+    }
+    const next = withTemplatePin(registry, ref, fingerprint);
+    if (next === registry) {
+      throw new Error(`版柜里没有这块版：${ref}（指纹 ${fingerprint.slice(0, 8)}）`);
+    }
+    writeTemplateRegistry(this.ports.dataDir, next);
+    return {
+      ok: true,
+      ref,
+      pinned: fingerprint,
+      lines: [`已钉住指纹 ${fingerprint.slice(0, 8)}。换版不会静默换掉它。`],
+    };
+  }
+
   /* ── 卸载 ─────────────────────────────────────────────────────── */
 
   private uninstallPlan(args: readonly unknown[]): unknown {
@@ -920,7 +1195,7 @@ export class PacksPanel {
     const packId = requireString(input, 'packId');
     const located = locatePack({
       dataDir: this.ports.dataDir,
-      packsRoot: this.ports.packsRoot,
+      packsRoot: this.userRoot(),
       activePack: packId,
       builtinPacksRoot: this.builtinRoot(),
       implementations: this.implementations(),
@@ -941,6 +1216,8 @@ export class PacksPanel {
     }
 
     const dir = located.location.dir;
+    const dirProblem = this.uninstallDirProblem(dir);
+    if (dirProblem !== undefined) return { ok: false, code: 'unreadable', reason: dirProblem };
     let fingerprint: string | null = null;
     let version: string | null = null;
     let readError: string | null = null;
@@ -1046,7 +1323,7 @@ export class PacksPanel {
 
     const located = locatePack({
       dataDir: this.ports.dataDir,
-      packsRoot: this.ports.packsRoot,
+      packsRoot: this.userRoot(),
       activePack: entry.packId,
       builtinPacksRoot: this.builtinRoot(),
       implementations: this.implementations(),
@@ -1094,13 +1371,13 @@ export class PacksPanel {
           `包目录仍在 ${entry.dir}，重新获得写权后再试。`,
       };
     }
-    const rootReal = realOrUndefined(this.ports.packsRoot);
+    const dirProblem = this.uninstallDirProblem(entry.dir);
     const dirReal = realOrUndefined(entry.dir);
-    if (rootReal === undefined || dirReal === undefined || !isInsideRoot(rootReal, dirReal)) {
+    if (dirProblem !== undefined || dirReal === undefined) {
       return {
         ok: false,
         partial: true,
-        reason: `已移出组合并回收运行态，但包目录不在包根内，拒绝删除：${entry.dir}`,
+        reason: `已移出组合并回收运行态，但${dirProblem ?? `包目录不可读：${entry.dir}`}`,
       };
     }
     try {
@@ -1112,6 +1389,7 @@ export class PacksPanel {
         reason: `已移出组合并回收运行态，但删除包目录失败：${messageOf(error)}；可手动删除 ${entry.dir}`,
       };
     }
+    this.ports.onUninstalled?.();
     return {
       ok: true,
       id: entry.packId,

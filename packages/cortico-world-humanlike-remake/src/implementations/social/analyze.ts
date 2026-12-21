@@ -35,6 +35,7 @@ import {
   freshStyle,
   jaccard,
   neighborsOf,
+  redactSocialText,
   sentimentScore,
   stickerTokens,
   styleHintOf,
@@ -48,6 +49,9 @@ import {
   refreshGroup,
 } from './group.ts';
 import { termCount, termFirst, termLast, termNeighbors, termWeeks } from './store.ts';
+
+// 脱敏函数搬到 text.ts（档案读档也要用），这里的导出路径不变。
+export { redactSocialText } from './text.ts';
 
 /** 群聊消息的种类（meta.target.kind / meta.message_type）。 */
 const GROUP_MESSAGE_KINDS: ReadonlySet<string> = new Set([
@@ -77,16 +81,6 @@ const STANCE = {
   conflictGain: 0.02,
   conflictBelow: -0.3,
 } as const;
-
-/** 脱敏：链接、邮箱与长号码不进档案；其余原文保留（画像需要词，不需要标识）。 */
-export function redactSocialText(value: string): string {
-  return String(value ?? '')
-    .replace(/https?:\/\/\S+/gi, '[链接]')
-    .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[邮箱]')
-    .replace(/\b\d{11,}\b/g, '[号码]')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 export interface Inbound {
   at: number;
@@ -124,6 +118,8 @@ export function inboundOf(event: EventEnvelope): Inbound | null {
       : GROUP_MESSAGE_KINDS.has(kind)
         ? String(target['id'] ?? meta['group_id'] ?? '').slice(0, 80)
         : '';
+  // 群类事件却没有群 id：不猜成私聊，整条跳过（位置认不出就不写）。
+  if (groupId === '' && (rawKey.startsWith('group:') || GROUP_MESSAGE_KINDS.has(kind))) return null;
   const channel = groupId !== '' ? `group:${groupId}` : rawKey.startsWith('private:') ? rawKey : `private:${personId}`;
   const body = ownBodyOf(event).text;
   const text = redactSocialText(body);
@@ -136,7 +132,7 @@ export function inboundOf(event: EventEnvelope): Inbound | null {
     at,
     cursor: event.cursor,
     personId,
-    personName: (name ?? '').slice(0, 24),
+    personName: redactSocialText(name ?? '').slice(0, 24),
     groupId,
     channel,
     text,
@@ -427,7 +423,6 @@ export function applyInbound(data: SocialData, input: Inbound, timezone = 'UTC')
   const channel = input.channel;
   const last = data.lastSpeakerByChannel[channel];
   const gapSec = last === undefined ? 0 : Math.max(0, (input.at - last.at) / 1000);
-  const alternated = last !== undefined && last.id !== input.personId;
   data.lastSpeakerByChannel[channel] = { id: input.personId, at: input.at };
   const hour = localHour(new Date(input.at), timezone);
 
@@ -462,9 +457,8 @@ export function applyInbound(data: SocialData, input: Inbound, timezone = 'UTC')
         STANCE.intimacyGain * (sentiment > 0 ? 1 : STANCE.positivityFloor),
     );
     stance.trust = clamp01(stance.trust + sentiment * STANCE.trustGain);
-    stance.reciprocity = clamp01(
-      stance.reciprocity * STANCE.reciprocityDecay + (alternated ? STANCE.reciprocityGain : 0),
-    );
+    // 私聊只看得到对方来信，「轮流发言」无从观察：互惠保持原值，不每条消息衰减一次。
+    // 群里的轮流由成员统计负责，不在这里改人的互惠。
     stance.initiativeRatio = clamp01(
       stance.initiativeRatio * STANCE.initiativeDecay +
         (gapSec > STANCE.initiativeGapSec ? STANCE.initiativeGain : 0),

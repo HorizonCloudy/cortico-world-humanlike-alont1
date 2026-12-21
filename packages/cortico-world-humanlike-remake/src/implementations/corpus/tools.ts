@@ -17,6 +17,7 @@ import type {
   RegisteredImplementation,
 } from '../../registry.ts';
 import { messageOf } from '../../util.ts';
+import { deletionRefusals } from '../../data-plane.ts';
 import {
   ImplementationArgError,
   argText,
@@ -578,43 +579,56 @@ export const CORPUS_FORGET: RegisteredImplementation = {
     const opened = openForWrite(ctx);
     if (!opened.ok) return failed(opened.text);
     const { data, now, scope } = opened;
+    /** 删除前先抓证据：段落删掉就找不回来了，级联的针只能靠这份快照。 */
+    const recordsOf = (
+      sources: readonly (typeof data.sources)[number][],
+    ): { id: string; text: string; scope: ReturnType<typeof sourceDataScopeOf> }[] =>
+      sources.flatMap((source) => {
+        const dataScope = sourceDataScopeOf(source, scope.pack);
+        return [
+          { id: source.id, text: source.label, scope: dataScope },
+          ...data.paragraphs
+            .filter((item) => item.sourceId === source.id)
+            .map((paragraph) => ({ id: paragraph.id, text: paragraph.text, scope: dataScope })),
+        ];
+      });
     /** 删除后的级联：墓碑 + 回执/主动联系历史脱敏；失败只说明，不回滚删除。 */
-    const cascade = (sources: readonly (typeof data.sources)[number][], all: boolean): void => {
-      if (sources.length === 0) return;
+    const cascade = (
+      records: readonly { id: string; text: string; scope: ReturnType<typeof sourceDataScopeOf> }[],
+    ): string | undefined => {
+      if (records.length === 0) return undefined;
       try {
-        ctx.dataPlane?.deletion?.onDelete({
-          records: sources.map((source) => {
-            const paragraph = data.paragraphs.find((item) => item.sourceId === source.id);
-            return {
-              id: source.id,
-              text: paragraph?.text ?? source.label,
-              scope: sourceDataScopeOf(source, scope.pack),
-            };
-          }),
+        return deletionRefusals(ctx.dataPlane?.deletion?.onDelete({
+          records,
           scope: scope.request,
-          ...(all ? { all: true } : {}),
-        });
-      } catch {
-        // 删除已经生效；级联失败不改变这一事实。
+        }));
+      } catch (error) {
+        // 删除已经生效；级联失败不改变这一事实，但要说清楚。
+        return error instanceof Error ? error.message : String(error);
       }
     };
+    const cascadeNote = (refusals: string | undefined): string =>
+      refusals === undefined ? '' : `（级联没做完：${refusals}）`;
     if (all) {
       const owned = data.sources.filter(
         (source) =>
           ownsSource(source, owner) &&
           decideEntry(scope, sourceDataScopeOf(source, scope.pack), 'delete').allowed,
       );
-      const report = deleteAll(data, now, owner);
+      const records = recordsOf(owned);
+      const report = deleteAll(data, now, owner, (source) =>
+        decideEntry(scope, sourceDataScopeOf(source, scope.pack), 'delete').allowed,
+      );
       if (report.sources === 0) {
         return failed('你没有导入过语料：没有删除任何东西。别人导入的部分不归你删。');
       }
-      cascade(owned, true);
+      const refusals = cascade(records);
       const swept = sweepRetention(data, windowOf(ctx));
       saveCorpus(ctx, data);
       return {
         text:
           `已清空自己导入的语料（${report.sources} 个来源、${report.paragraphs} 段${report.whole ? '，全库' : '，别人导入的保留'}；墓碑保留）。不可恢复。` +
-          `${sweepText(swept)}`,
+          `${sweepText(swept)}${cascadeNote(refusals)}`,
       };
     }
     const target = sourceById(data, sourceId);
@@ -625,6 +639,7 @@ export const CORPUS_FORGET: RegisteredImplementation = {
     ) {
       return failed(`来源 [${sourceId}] 不在当前作用域的删除范围：不删别人的语料。`);
     }
+    const records = recordsOf(target === undefined ? [] : [target]);
     const outcome = deleteSource(data, sourceId, now, owner);
     if (outcome.kind === 'missing') {
       return failed(`没有来源 [${sourceId}]（现有：${sourceLine(data)}）。没有删除任何东西。`);
@@ -632,11 +647,11 @@ export const CORPUS_FORGET: RegisteredImplementation = {
     if (outcome.kind === 'denied') {
       return failed(`来源 [${sourceId}] 不是你导入的：只能删除自己导入的部分。`);
     }
-    cascade(target === undefined ? [] : [target], false);
+    const refusals = cascade(records);
     const swept = sweepRetention(data, windowOf(ctx));
     saveCorpus(ctx, data);
     return {
-      text: `已删除来源 [${sourceId}]（${outcome.paragraphs} 段）：正文已删除，墓碑保留，不可再检索。${sweepText(swept)}`,
+      text: `已删除来源 [${sourceId}]（${outcome.paragraphs} 段）：正文已删除，墓碑保留，不可再检索。${sweepText(swept)}${cascadeNote(refusals)}`,
     };
   },
 };

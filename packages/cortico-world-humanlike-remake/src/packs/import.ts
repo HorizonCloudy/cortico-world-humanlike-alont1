@@ -118,6 +118,18 @@ function readBundleText(text: string, what: string): PackImportRead {
       reason: `${what}：${normalized.code} ${normalized.reason}`,
     }
   }
+  // 签名清单盖的是原始路径：非规范路径（./、重复斜杠）会让预览与安装复核对不上，
+  // 这里直接拒绝，请作者重新导出，不在两条路径口径之间猜。
+  const nonCanonical = parsed.bundle.files.find(
+    (file, index) => file.path !== normalized.files[index]?.path,
+  )
+  if (nonCanonical !== undefined) {
+    return {
+      ok: false,
+      code: 'invalid-bundle',
+      reason: `${what}：包内路径不是规范形式（${nonCanonical.path}），请让作者重新导出`,
+    }
+  }
   return { ok: true, files: normalized.files, bundle: parsed.bundle }
 }
 

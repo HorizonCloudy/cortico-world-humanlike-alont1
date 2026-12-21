@@ -59,6 +59,7 @@ import {
   isDeclarativeTool,
   readDeclarativeTool,
   readToolLimits,
+  toolIdProblem,
   type ToolLimits,
 } from './tools.ts'
 import {
@@ -84,6 +85,13 @@ import {
   isTriggerToken,
 } from './constants.ts'
 import { classifyFile, isPackFileKind } from './files.ts'
+import {
+  MAX_TEMPLATES,
+  isBuiltinTemplateName,
+  isTemplateVersion,
+  templateFingerprint,
+  type TemplateDeclaration,
+} from './templates.ts'
 import type { ErrorCode, FileKind, InjectionChannel } from './constants.ts'
 import { utf8Length } from './measure.ts'
 import { requiresIssues } from './requires.ts'
@@ -436,9 +444,11 @@ function validatePanelField(field: JsonObject, file: string, key: string, ctx: C
     ctx.add(ERROR_CODES.PANEL_FIELD, 'string 的 default 必须是字符串', file, key)
   }
   if (type === 'number') {
-    if (typeof field.default !== 'number') ctx.add(ERROR_CODES.PANEL_FIELD, 'number 的 default 必须是数字', file, key)
-    if (field.min !== undefined && typeof field.min !== 'number') ctx.add(ERROR_CODES.PANEL_FIELD, 'min 必须是数字', file, key)
-    if (field.max !== undefined && typeof field.max !== 'number') ctx.add(ERROR_CODES.PANEL_FIELD, 'max 必须是数字', file, key)
+    // YAML 的 .nan / .inf 也是 typeof number：夹取时会把合法存量算成 NaN，必须挡在静态闸。
+    const finite = (value: unknown): boolean => typeof value === 'number' && Number.isFinite(value)
+    if (!finite(field.default)) ctx.add(ERROR_CODES.PANEL_FIELD, 'number 的 default 必须是有限数字', file, key)
+    if (field.min !== undefined && !finite(field.min)) ctx.add(ERROR_CODES.PANEL_FIELD, 'min 必须是有限数字', file, key)
+    if (field.max !== undefined && !finite(field.max)) ctx.add(ERROR_CODES.PANEL_FIELD, 'max 必须是有限数字', file, key)
     if (typeof field.min === 'number' && typeof field.max === 'number' && field.min > field.max) {
       ctx.add(ERROR_CODES.PANEL_FIELD, 'min 不能大于 max', file, key)
     }
@@ -574,8 +584,11 @@ function validateTools(
       }
 
       let id = ''
+      const bindingIdProblem = isNonEmptyString(raw.id) ? toolIdProblem(raw.id) : undefined
       if (!isNonEmptyString(raw.id)) {
         ctx.add(ERROR_CODES.TOOL_SHAPE, '工具 id 必须是非空字符串', file, 'tools')
+      } else if (bindingIdProblem !== undefined) {
+        ctx.add(ERROR_CODES.TOOL_SHAPE, bindingIdProblem, file, 'tools')
       } else if (toolIds.has(raw.id)) {
         ctx.add(ERROR_CODES.DUP_TOOL_ID, `工具 id 重复：${raw.id}`, file, 'tools')
       } else {
@@ -1485,6 +1498,106 @@ function resolveDeclaredFiles(
 }
 
 /**
+ * 包根的模板声明（版柜）。可选：读不到就当没有，不猜。
+ *
+ * 静态闸五条：名字合包 id 规则且不占内置名；version 是 semver；files 是非空路径数组、
+ * 全部落在包内、去重、在上限内；每份文件的 classifyFile 必须是 data——带代码 / 脚本 /
+ * 界面 / 二进制 / 未知扩展名的就不是模板，是包，走既有受审代码路径。
+ * 指纹算声明的整份文件集合，不算声明本身。全程只读，不执行包内任何内容。
+ */
+function readRootTemplates(
+  raw: unknown,
+  files: Map<string, string>,
+  ctx: Ctx,
+): TemplateDeclaration[] {
+  if (raw === undefined || raw === null) return []
+  if (!Array.isArray(raw)) {
+    ctx.add(ERROR_CODES.ROOT_FIELD, 'templates 必须是声明数组', ROOT_FILE, 'templates')
+    return []
+  }
+  if (raw.length > MAX_TEMPLATES) {
+    ctx.add(ERROR_CODES.ROOT_FIELD, `templates 最多 ${MAX_TEMPLATES} 块版`, ROOT_FILE, 'templates')
+    return []
+  }
+  const out: TemplateDeclaration[] = []
+  const names = new Set<string>()
+  for (const [index, item] of raw.entries()) {
+    const field = `templates[${index}]`
+    if (!isRecord(item)) {
+      ctx.add(ERROR_CODES.ROOT_FIELD, `${field} 必须是对象`, ROOT_FILE, field)
+      continue
+    }
+    const extra = Object.keys(item).filter((key) => !['name', 'version', 'files'].includes(key))
+    if (extra.length > 0) {
+      ctx.add(ERROR_CODES.ROOT_FIELD, `${field} 不接受字段：${extra.join('、')}`, ROOT_FILE, field)
+      continue
+    }
+    const name = item['name']
+    if (typeof name !== 'string' || !PACK_ID_PATTERN.test(name)) {
+      ctx.add(ERROR_CODES.ROOT_FIELD, `${field}.name 必须是 1–64 位小写字母、数字、点、下划线或连字符`, ROOT_FILE, `${field}.name`)
+      continue
+    }
+    if (isBuiltinTemplateName(name)) {
+      ctx.add(ERROR_CODES.ROOT_FIELD, `${field}.name 不能用内置版名：${name} 随工坊分发，不可覆盖`, ROOT_FILE, `${field}.name`)
+      continue
+    }
+    if (names.has(name)) {
+      ctx.add(ERROR_CODES.ROOT_FIELD, `${field}.name 重复：${name}`, ROOT_FILE, `${field}.name`)
+      continue
+    }
+    if (!isTemplateVersion(item['version'])) {
+      ctx.add(ERROR_CODES.ROOT_FIELD, `${field}.version 必须是 semver（如 0.1.0）`, ROOT_FILE, `${field}.version`)
+      continue
+    }
+    const declared = item['files']
+    if (!isStringArray(declared) || declared.length === 0) {
+      ctx.add(ERROR_CODES.ROOT_FIELD, `${field}.files 必须是非空的路径数组`, ROOT_FILE, `${field}.files`)
+      continue
+    }
+    if (declared.length > MAX_FILES) {
+      ctx.add(ERROR_CODES.ROOT_FIELD, `${field}.files 最多 ${MAX_FILES} 个文件`, ROOT_FILE, `${field}.files`)
+      continue
+    }
+    const paths = new Set<string>()
+    let bad = false
+    for (const ref of declared) {
+      const path = resolveRef(ref, files, ctx, ROOT_FILE, `${field}.files`, ERROR_CODES.ROOT_FIELD)
+      if (path === undefined) {
+        bad = true
+        continue
+      }
+      if (paths.has(path)) {
+        ctx.add(ERROR_CODES.ROOT_FIELD, `${field}.files 里有重复路径：${path}`, ROOT_FILE, `${field}.files`)
+        bad = true
+        continue
+      }
+      const kind = classifyFile(path, files.get(path))
+      if (kind !== 'data') {
+        ctx.add(
+          ERROR_CODES.ROOT_FIELD,
+          `${field}.files 里的 ${path} 是 ${kind} 文件；模板只能带 data 文件，带代码的走包的受审路径`,
+          ROOT_FILE,
+          `${field}.files`,
+        )
+        bad = true
+        continue
+      }
+      paths.add(path)
+    }
+    if (bad || paths.size === 0) continue
+    const ordered = [...paths].sort()
+    names.add(name)
+    out.push({
+      name,
+      version: item['version'] as string,
+      files: ordered,
+      fingerprint: templateFingerprint(ordered.map((path) => ({ path, text: files.get(path) ?? '' }))),
+    })
+  }
+  return out
+}
+
+/**
  * 包根元信息（author / credits / license / homepage）。
  * 与 bundle 的 packMeta 用同一张字段表：author / credits 认字符串或非空字符串数组，
  * license / homepage 只认字符串；每项不超过上限、数组有项数上限。
@@ -1673,6 +1786,9 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
   // 包元信息：author / credits 可以是字符串或字符串数组（去重），license / homepage 只认字符串。
   const meta = readRootMeta(root, ctx)
 
+  // 模板版柜的声明：可选根键，只读校验，指纹算整份文件集合。
+  const templates = readRootTemplates(root.templates, files, ctx)
+
   // 派生记录（#62）：只作为根清单的可选字段，不塞进 packMeta，也不改 bundle 形状。
   const derived = readRootDerivation(root, ctx)
   if (derived !== undefined && typeof root.id === 'string' && derived.parent.id === root.id) {
@@ -1699,6 +1815,7 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     ...(uiFiles.size === 0 ? {} : { ui: [...uiFiles] }),
     ...meta,
     ...(derived === undefined ? {} : { derived }),
+    ...(templates.length === 0 ? {} : { templates }),
     testsSyntax,
   }
   return { playbook, modulePaths, panelKeys, codeFiles, scriptFiles, uiFiles }

@@ -33,8 +33,8 @@ import type {
 } from '../registry.ts';
 import { messageOf } from '../util.ts';
 import { decideEntry, moduleScopeOf, parsedScopeAxes, type ModuleScope } from './scope-bridge.ts';
-import type { ScopeAxes, ScopeDescriptor } from 'humanlike-playbook-schema';
-import { formatScope, intersectScopes } from 'humanlike-playbook-schema';
+import type { ScopeAxes, ScopeDescriptor, ScopeLocation } from 'humanlike-playbook-schema';
+import { formatScope, intersectScopes, isScopeLocation } from 'humanlike-playbook-schema';
 import {
   ImplementationArgError,
   argText,
@@ -105,6 +105,11 @@ interface ScopeRecord {
   pauses: TopicPause[];
   /** 数据作用域的轴：新档写 session + subject；旧档没有时按档案键 [会话, 发言人] 映射。 */
   scope?: ScopeAxes;
+  /**
+   * 谈话位置单独记：单条判定只按会话+发言人（位置进 scope 会让会话数据永远匹配不上），
+   * 跨会话聚合靠它把私聊与别的群挡在外面。旧档没有这一项。
+   */
+  location?: ScopeLocation;
 }
 
 interface TogetherData {
@@ -173,6 +178,7 @@ function scopeRecordOf(value: unknown): ScopeRecord | undefined {
     // 版本 2 没有 pauses：迁移时补空数组，不是丢数据。
     pauses: arrayField(item, 'pauses').flatMap((pause) => pauseOf(pause) ?? []),
     ...(parsedScopeAxes(item['scope']) === undefined ? {} : { scope: parsedScopeAxes(item['scope']) }),
+    ...(isScopeLocation(item['location']) ? { location: item['location'] } : {}),
   };
 }
 
@@ -470,8 +476,16 @@ export const TOGETHER_RECALL: RegisteredImplementation = {
       }
       const entries = Object.entries(data.byScope)
         .map(([key, value]) => ({ key, record: value, scope: recordScopeOf(value, key, module.pack) }))
-        // 显式跨会话开关：session 轴由开关本身放弃；主体与包仍必须一致。
-        .filter((item) => item.scope.pack === module.pack && item.scope.subject === speaker);
+        // 显式跨会话开关：session 轴由开关本身放弃；主体、包与位置仍必须一致。
+        // 群里聚合只收本群的档案：私聊与别的群不能借这个开关流进来。
+        // 旧档没有位置：认不出归属就不参与群级聚合（fail-closed）。
+        .filter(
+          (item) =>
+            item.scope.pack === module.pack &&
+            item.scope.subject === speaker &&
+            (group === undefined ||
+              (item.record.location?.kind === 'group' && item.record.location.id === group.id)),
+        );
       if (entries.length === 0) {
         return { text: '没有可聚合的共同经历：不跨会话拼凑，也不猜。', failed: true };
       }
@@ -625,6 +639,10 @@ export const TOGETHER_NOTE: RegisteredImplementation = {
       ...(ctx.sessionId === '' ? {} : { session: ctx.sessionId }),
       ...(module.request.subject === undefined ? {} : { subject: module.request.subject }),
     });
+    // 位置只落档，不进判定轴：跨会话聚合要用它认出私聊与别的群。
+    if (record.location === undefined && module.request.location !== undefined) {
+      record.location = module.request.location;
+    }
     if (!decideTogether(module, recordScopeOf(record, scope, module.pack), 'write')) {
       return { text: '当前作用域不能写这段共同经历：不写别人的档案。', failed: true };
     }

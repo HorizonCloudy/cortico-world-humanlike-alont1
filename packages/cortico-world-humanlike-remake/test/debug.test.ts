@@ -323,10 +323,34 @@ test('调试参数：未知键与非法值都拒绝', async (t) => {
   assert.match(await callDebug(h, { kind: 'scope', scope: 'not-a-scope' }), /scope 不合法/);
   assert.match(await callDebug(h, { kind: 'time', at: 'yesterday' }), /at 必须是 ISO 8601/);
   assert.match(await callDebug(h, { kind: 'plan', maxChars: 0 }), /maxChars 必须是正整数/);
+  // 显式 null 不是「没给」：不能落回 summary（审查 L27）。
+  assert.match(await callDebug(h, { kind: null }), /kind 必须是/);
 });
 
 test('调试：没有会话 id 时拒绝，不猜授权范围', async (t) => {
   const h = await harness(t);
   const text = await callDebug(h, { kind: 'plan' }, '');
   assert.match(text, /无法调试：没有当前会话 id/);
+});
+
+
+test('调试读状态按当轮会话判：别人的主体不回显值（审查 M44）', async (t) => {
+  const h = await harness(t);
+  await privateTurn(h);
+  const invoke = h.world.webUi().invoke;
+  assert.ok(invoke);
+  const otherScope: ScopeDescriptor = {
+    pack: PACK,
+    location: { kind: 'private', id: 'u-b' },
+    session: SESSION,
+    subject: 'u-b',
+  };
+  await invoke('state', 'set', [{ module: 'worker', name: 'energy', value: 77, scope: otherScope }]);
+  const shown = await callDebug(h, {
+    kind: 'scope',
+    moduleId: 'worker',
+    scope: `pack:${PACK}/private:u-b/session:${SESSION}/subject:u-b`,
+  });
+  assert.match(shown, /可见 false/, `别人的主体不该显示成可见：${shown}`);
+  assert.equal(shown.includes('77'), false, '别人的值不回显');
 });

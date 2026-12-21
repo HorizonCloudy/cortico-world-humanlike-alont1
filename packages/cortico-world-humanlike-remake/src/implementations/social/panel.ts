@@ -10,9 +10,15 @@
  */
 import type { PanelPort } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
+import { deletionRefusals, type DataPlanePort } from '../../data-plane.ts';
+import { buildScopeExportManifest, type ScopeDescriptor } from 'humanlike-playbook-schema';
+import { isRecord } from '../../util.ts';
+import { managementScopeOf } from '../../scope.ts';
+import { groupDataScopeOf, personDataScopeOf } from './scope.ts';
 import { enumArg, intArg, noArgs, textArg } from '../panel-args.ts';
 import { refreshGroupSummary } from './group.ts';
 import { summarizePerson } from './analyze.ts';
+import { redactSocialText } from './text.ts';
 import { clampBudget, budgetOf } from './note.ts';
 import { clampRetentionDays } from './limits.ts';
 import { approveReview, byCountThenConfidence, byReviewPriority, rejectReview, reviewCounts } from './review.ts';
@@ -77,7 +83,30 @@ export interface SocialPanelEnvironment {
   readonly setPanel: (key: SocialPanelKey, value: unknown) => void;
   /** 当前包/模块信息，只用于状态显示；没有挂载时返回 null。 */
   readonly pack: () => { id: string; version: string; moduleId: string; mounted: boolean } | null;
+  /** 数据面端口（管理面）：删除要记墓碑并级联脱敏，缺省时只做档案删除。 */
+  readonly dataPlane?: (request: ScopeDescriptor) => DataPlanePort;
 }
+
+/**
+ * 面板删除后的级联：档案已落盘，再记墓碑并脱敏回执/主动联系历史。
+ * 与 social_forget 同一条路：没有端口时不假装做过，失败与拒绝都交回回执。
+ */
+function cascadePanel(
+  env: SocialPanelEnvironment,
+  records: readonly { id: string; text: string; scope: ScopeDescriptor }[],
+  extra: { readonly person?: string },
+): string | undefined {
+  if (env.dataPlane === undefined || records.length === 0) return undefined;
+  const request = managementScopeOf(env.pack()?.id ?? 'social', undefined);
+  try {
+    return deletionRefusals(env.dataPlane(request).deletion?.onDelete({ records, scope: request, ...extra }));
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+const cascadeNote = (refusals: string | undefined): string =>
+  refusals === undefined ? '' : `（级联没做完：${refusals}）`;
 
 interface Method {
   readonly write: boolean;
@@ -246,7 +275,29 @@ const METHODS: Readonly<Record<string, Method>> = {
     write: false,
     run: (env, args) => {
       const person = textArg(args[0], 'person');
-      return exportPerson(readData(env), person);
+      const bundle = exportPerson(readData(env), person);
+      const pack = env.pack()?.id ?? 'social';
+      const scope: ScopeDescriptor = { pack, subject: person };
+      const sections = Object.entries(bundle).map(([name, value]) => ({
+        name,
+        count: Array.isArray(value)
+          ? value.length
+          : isRecord(value)
+            ? Object.keys(value).length
+            : value === null
+              ? 0
+              : 1,
+      }));
+      const manifest = buildScopeExportManifest({
+        now: env.now(),
+        operator: 'panel',
+        operatorPack: pack,
+        scope,
+        sections: sections.map((section) => ({ ...section, scope })),
+      });
+      if (!manifest.ok) throw new Error(`导出被拒：${manifest.reason}`);
+      env.dataPlane?.(scope).audit?.record({ scope, sections, confirmedPack: false });
+      return { ...bundle, scope, manifest: manifest.manifest };
     },
   },
   stats: {
@@ -308,7 +359,7 @@ const METHODS: Readonly<Record<string, Method>> = {
     write: true,
     run: (env, args) => {
       const id = textArg(args[0], 'id');
-      const meaning = args[1] === undefined ? '' : textArg(args[1], 'meaning');
+      const meaning = args[1] === undefined ? '' : redactSocialText(textArg(args[1], 'meaning'));
       const data = readData(env);
       const entry = approveReview(data, id, meaning, env.now());
       if (entry === null) throw new Error(`没有找到待审候选 ${id}`);
@@ -335,7 +386,7 @@ const METHODS: Readonly<Record<string, Method>> = {
       const data = readData(env);
       const entry = data.lexicon.find((item) => item.id === id);
       if (entry === undefined) throw new Error(`没有找到词条 ${id}`);
-      entry.meaning = meaning.slice(0, SOCIAL_MEANING_MAX);
+      entry.meaning = redactSocialText(meaning).slice(0, SOCIAL_MEANING_MAX);
       entry.updatedAt = env.now();
       if (entry.scope === 'group') refreshGroupSummary(data, entry.scopeId);
       writeData(env, data);
@@ -346,7 +397,7 @@ const METHODS: Readonly<Record<string, Method>> = {
     write: true,
     run: (env, args) => {
       const person = textArg(args[0], 'person');
-      const role = textArg(args[1], 'role').slice(0, SOCIAL_MAX_ROLE);
+      const role = redactSocialText(textArg(args[1], 'role')).slice(0, SOCIAL_MAX_ROLE);
       const data = readData(env);
       const profile = data.people[person];
       if (profile === undefined) throw new Error(`没有这个人的画像：${person}`);
@@ -365,7 +416,7 @@ const METHODS: Readonly<Record<string, Method>> = {
       if (profile === undefined) throw new Error(`没有这个人的画像：${person}`);
       profile.taboo = raw
         .split(/[|,，、]/)
-        .map((item) => item.trim())
+        .map((item) => redactSocialText(item))
         .filter(Boolean)
         .slice(0, SOCIAL_MAX_TABOO);
       profile.summary = summarizePerson(profile);
@@ -378,9 +429,23 @@ const METHODS: Readonly<Record<string, Method>> = {
     run: (env, args) => {
       const person = textArg(args[0], 'person');
       const data = readData(env);
+      const pack = env.pack()?.id ?? 'social';
+      const records = [
+        {
+          id: `person:${person}`,
+          text: data.people[person]?.summary ?? '',
+          scope: personDataScopeOf(person, pack),
+        },
+      ];
       const report = deletePerson(data, person, env.now());
       writeData(env, data);
-      return { person, report, text: `已删除 ${person} 的社交数据。` };
+      const refusals = cascadePanel(env, records, { person });
+      return {
+        person,
+        report,
+        text: `已删除 ${person} 的社交数据。${cascadeNote(refusals)}`,
+        ...(refusals === undefined ? {} : { cascadeError: refusals }),
+      };
     },
   },
   deleteAll: {
@@ -388,9 +453,27 @@ const METHODS: Readonly<Record<string, Method>> = {
     run: (env, args) => {
       if (args[0] !== true) throw new Error('deleteAll 需要显式传 true');
       const data = readData(env);
+      const pack = env.pack()?.id ?? 'social';
+      const records = [
+        ...Object.values(data.people).map((profile) => ({
+          id: `person:${profile.id}`,
+          text: profile.summary,
+          scope: personDataScopeOf(profile.id, pack),
+        })),
+        ...Object.values(data.groups).map((profile) => ({
+          id: `group:${profile.id}`,
+          text: profile.summary,
+          scope: groupDataScopeOf(profile.id, pack),
+        })),
+      ];
       clearAll(data);
       writeData(env, data);
-      return { cleared: true, text: '社交档案已清空（文件保留为空档）。' };
+      const refusals = cascadePanel(env, records, {});
+      return {
+        cleared: true,
+        text: `社交档案已清空（文件保留为空档）。${cascadeNote(refusals)}`,
+        ...(refusals === undefined ? {} : { cascadeError: refusals }),
+      };
     },
   },
   maintain: {

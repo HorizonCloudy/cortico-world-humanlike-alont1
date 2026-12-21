@@ -220,6 +220,12 @@ export function importMemoryBundle(
   }
 
   const seen = new Map<string, MemoryRecord>();
+  // 原 id 能留就留：证据引用与墓碑都按 id 认人，重编号会让它们指错记录。
+  const takenIds = new Set([
+    ...data.records.map((item) => item.id),
+    ...data.tombstones.map((item) => item.id),
+  ]);
+  const renamed = new Map<string, string>();
   for (const record of data.records) seen.set(dedupeKeyOf(record), record);
   let imported = 0;
   let skipped = 0;
@@ -266,13 +272,28 @@ export function importMemoryBundle(
     const key = dedupeKeyOf(fields);
     const existing = seen.get(key);
     if (existing !== undefined) {
-      existing.repeatCount += 1;
+      // 同一份正文再导入一次：次数取两边更大的那个再加一，钉住一旦有过就保住。
+      existing.repeatCount = Math.max(existing.repeatCount, fields.repeatCount) + 1;
       existing.lastRepeatAt = Math.max(existing.lastRepeatAt, fields.lastRepeatAt);
+      if (fields.pinned === true) existing.pinned = true;
+      if (fields.editedAt !== undefined) {
+        existing.editedAt = Math.max(existing.editedAt ?? 0, fields.editedAt);
+      }
+      if (existing.id !== originalId) renamed.set(originalId, existing.id);
       skipped += 1;
       continue;
     }
+    const keepId = /^m\d+$/.test(originalId) && !takenIds.has(originalId);
+    const id = keepId ? originalId : `m${data.nextId}`;
+    if (keepId) {
+      data.nextId = Math.max(data.nextId, Number.parseInt(originalId.slice(1), 10) + 1);
+    } else {
+      data.nextId += 1;
+      renamed.set(originalId, id);
+    }
+    takenIds.add(id);
     const record = newMemoryRecord({
-      id: `m${data.nextId}`,
+      id,
       text: fields.text,
       at: fields.at,
       sessionKey: fields.sessionKey,
@@ -284,8 +305,11 @@ export function importMemoryBundle(
       ...(fields.groupId === undefined ? {} : { groupId: fields.groupId }),
       ...(fields.mentions === undefined ? {} : { mentions: fields.mentions }),
       ...(fields.replyTo === undefined ? {} : { replyTo: fields.replyTo }),
+      repeatCount: fields.repeatCount,
+      lastRepeatAt: fields.lastRepeatAt,
+      ...(fields.pinned === true ? { pinned: true } : {}),
+      ...(fields.editedAt === undefined ? {} : { editedAt: fields.editedAt }),
     });
-    data.nextId += 1;
     const outcome = rememberRecord(data, record, MEMORY_MAX_RECORDS, now);
     evicted += outcome.evicted.length;
     if (!outcome.kept) {
@@ -311,7 +335,11 @@ export function importMemoryBundle(
         data.review.splice(drop, 1);
       }
       reviewKeys.add(candidate.key);
-      data.review.push({ ...candidate, id: `r${data.nextReviewId}` });
+      data.review.push({
+        ...candidate,
+        id: `r${data.nextReviewId}`,
+        evidenceIds: candidate.evidenceIds.map((id) => renamed.get(id) ?? id),
+      });
       data.nextReviewId += 1;
     }
     const tombstoneKeys = new Set(data.tombstones.map((item) => `${item.id}\u0000${item.at}`));
@@ -321,7 +349,8 @@ export function importMemoryBundle(
       const key = `${tombstone.id}\u0000${tombstone.at}`;
       if (tombstoneKeys.has(key)) continue;
       tombstoneKeys.add(key);
-      data.tombstones.push(tombstone);
+      // 改过号的记录：它的墓碑也要跟着改，否则压制的是别人的 id。
+      data.tombstones.push({ ...tombstone, id: renamed.get(tombstone.id) ?? tombstone.id });
     }
     if (data.tombstones.length > MEMORY_TOMBSTONE_CAP) {
       data.tombstones = data.tombstones.slice(-MEMORY_TOMBSTONE_CAP);

@@ -322,7 +322,12 @@ export class AuthorizationLedger {
     const panel = isRecord(parsed) ? parsed['panel'] : undefined;
     if (isRecord(panel)) {
       for (const [packId, values] of Object.entries(panel)) {
-        if (!isRecord(values)) continue;
+        if (!isRecord(values)) {
+          return integrityError(
+            `包 ${packId} 的面板值不是键值表`,
+            '恢复备份；或在面板重新保存一次',
+          );
+        }
         const problem = this.checkMap(
           values,
           marker?.panel?.[packId],
@@ -356,7 +361,14 @@ export class AuthorizationLedger {
   ): string | undefined {
     const integrity = this.integrity;
     if (integrity === undefined) return undefined;
-    if (!isRecord(values) || Object.keys(values).length === 0) return undefined;
+    // 签名表非空时空值表也要核：把整段清空成 {} 是删条目，不是「没什么可核」。
+    const signed = macs === undefined ? 0 : Object.keys(macs).length;
+    if (!isRecord(values)) {
+      return signed === 0
+        ? undefined
+        : integrityError(`${what}的签名还在但整段不见了`, '恢复备份；或在面板重新保存一次');
+    }
+    if (Object.keys(values).length === 0 && signed === 0) return undefined;
     if (macs === undefined) {
       return integrityError(`${what}缺少完整性签名`, '恢复备份；或在面板重新保存一次');
     }
@@ -501,7 +513,7 @@ export class AuthorizationLedger {
     const body: Record<string, unknown> = { version: 1, authorizedTools: [] };
     this.sealBody(body);
     writeJsonFile(this.path, body);
-    this.onWrite?.();
+    this.notifyWrite();
     this.refresh(now);
     return true;
   }
@@ -521,7 +533,7 @@ export class AuthorizationLedger {
     const body: Record<string, unknown> = { ...raw.value };
     this.sealBody(body);
     writeJsonFile(this.path, body);
-    this.onWrite?.();
+    this.notifyWrite();
     this.refresh(now);
     return true;
   }
@@ -579,9 +591,9 @@ export class AuthorizationLedger {
     }
     this.sealBody(body);
     writeJsonFile(this.path, body);
-    this.onWrite?.();
     if (change.modules !== undefined) this.modules = change.modules;
     if (change.panel !== undefined) this.panel = change.panel;
+    this.notifyWrite();
     return change.result;
   }
 
@@ -914,6 +926,18 @@ export class AuthorizationLedger {
     if (blocked !== undefined) throw new Error(`写授权台账被拒：${blocked}`);
   }
 
+  /**
+   * 落盘已成功后的基线通知：它失败不能把已提交的事务报成失败。
+   * 基线没记上时守卫下次会看到指纹不符并转只读（fail-closed），不回滚已落盘的内容。
+   */
+  private notifyWrite(): void {
+    try {
+      this.onWrite?.();
+    } catch {
+      // 只影响「下次要重建基线」的判断，不影响这笔已经落盘的写入。
+    }
+  }
+
   /** 先落盘、后更新内存：守卫拒绝或写盘失败时内存不变。 */
   private commit(next: Map<string, AuthorizationGrant>, modules: Record<string, boolean> = this.modules): void {
     this.assertWritable();
@@ -930,9 +954,9 @@ export class AuthorizationLedger {
     };
     this.sealBody(body);
     writeJsonFile(this.path, body);
-    this.onWrite?.();
     this.entries = next;
     this.modules = modules;
+    this.notifyWrite();
   }
 
   /**

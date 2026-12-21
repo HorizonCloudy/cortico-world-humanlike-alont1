@@ -169,7 +169,13 @@ export class TombstoneLedger {
       .digest('hex');
   }
 
-  private idMacOf(id: string): string {
+  // id 按作用域绑定：各包的模块状态各自从 m1/e1/s1 起编号，不带作用域会互相压制。
+  private idMacOf(id: string, scope: ScopeDescriptor): string {
+    return this.hmac('id/v2', `${formatScope(scope)}\u0000${id}`);
+  }
+
+  /** 旧档（v1）的 idMac 不带作用域，也无法重算：只用于比对已有条目。 */
+  private legacyIdMacOf(id: string): string {
     return this.hmac('id/v1', id);
   }
 
@@ -319,7 +325,7 @@ export class TombstoneLedger {
     }
     const body: Omit<TombstoneEntry, 'mac'> = {
       v: TOMBSTONE_VERSION,
-      idMac: this.idMacOf(target.id),
+      idMac: this.idMacOf(target.id, target.scope),
       ...(target.text === undefined ? {} : { contentMac: this.contentMacOf(target.text, target.scope) }),
       scopeMac: this.scopeMacOf(target.scope),
       at: this.now().getTime(),
@@ -363,10 +369,15 @@ export class TombstoneLedger {
     if (file.problem !== undefined) {
       return { suppressed: false, reason: file.problem };
     }
-    const idMac = this.idMacOf(target.id);
+    const idMac = this.idMacOf(target.id, target.scope);
+    const legacyIdMac = this.legacyIdMacOf(target.id);
     const contentMac = target.text === undefined ? undefined : this.contentMacOf(target.text, target.scope);
     for (const entry of file.entries) {
       if (sameMac(entry.idMac, idMac)) return { suppressed: true, reason: '同一 id 已被删除' };
+      // 旧版墓碑认不出作用域：宁可多挡一条，也不让已删内容复活。
+      if (sameMac(entry.idMac, legacyIdMac)) {
+        return { suppressed: true, reason: '同一 id 已被删除（旧版墓碑，未分作用域）' };
+      }
       if (contentMac !== undefined && entry.contentMac !== undefined && sameMac(entry.contentMac, contentMac)) {
         return { suppressed: true, reason: '同一正文在同一范围里已被删除' };
       }

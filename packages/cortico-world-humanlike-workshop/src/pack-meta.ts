@@ -180,21 +180,33 @@ interface FieldSpan {
  */
 function fieldSpans(lines: readonly TextLine[]): Map<string, FieldSpan> {
   const keys: Array<{ key: string; index: number }> = [];
+  // 硬边界：第一份文档到此为止，引号写法的顶层键也是下一个字段，不能被上一个吞掉。
+  let limit = lines.length;
   for (const [index, line] of lines.entries()) {
     const trimmed = line.text.trim();
     const indent = line.text.length - line.text.trimStart().length;
     if (indent === 0 && (trimmed === '---' || trimmed === '...')) {
-      if (keys.length > 0) break;
+      if (keys.length > 0) {
+        limit = index;
+        break;
+      }
       continue;
     }
     if (indent !== 0) continue;
     const match = TOP_KEY.exec(line.text);
-    if (match !== null) keys.push({ key: match[1] ?? '', index });
+    if (match !== null) {
+      keys.push({ key: match[1] ?? '', index });
+      continue;
+    }
+    if (keys.length > 0 && /^['"][^'"]+['"][ \t]*:(?:[ \t]|$)/.test(line.text)) {
+      limit = index;
+      break;
+    }
   }
 
   const spans = new Map<string, FieldSpan>();
   for (const [position, entry] of keys.entries()) {
-    let end = keys[position + 1]?.index ?? lines.length;
+    let end = Math.min(keys[position + 1]?.index ?? limit, limit);
     while (end > entry.index + 1) {
       const line = lines[end - 1];
       const trimmed = line.text.trim();

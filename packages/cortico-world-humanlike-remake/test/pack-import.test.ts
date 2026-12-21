@@ -501,3 +501,30 @@ test('代码包：未签名拒绝；新键默认拒绝；显式确认后安装�
   assert.equal(again.ok, false);
   if (!again.ok) assert.equal(again.code, 'unchanged');
 });
+
+test('本地目录也查未被清单引用的文件：多一个 settings.json 就拒（审查 L8）', (t) => {
+  const h = harness(t);
+  const dir = sourceDir(t, 'extra-file');
+  writeFileSync(join(dir, 'settings.json'), '{}');
+  const plan = h.manager.plan(dir);
+  assert.equal(plan.ok, false, '目录来源不能给未引用文件开后门');
+  if (!plan.ok) {
+    assert.equal(plan.code, 'invalid-pack');
+    assert.match(plan.reason, /未被清单引用的文件/);
+  }
+  assert.equal(existsSync(join(h.userRoot, 'extra-file')), false, '拒绝路径零改动');
+});
+
+test('bundle 里的非规范路径在预览就拒：不等到安装复核才对不上（审查 L7）', async (t) => {
+  const h = harness(t);
+  const files = sourceFiles(t, 'dot-path').map((file) =>
+    file.path.startsWith('modules/') ? { path: `./${file.path}`, text: file.text } : file,
+  );
+  const text = bundleTextOf(files);
+  const plan = await h.manager.planImport({ kind: 'paste', text });
+  assert.equal(plan.ok, false, '非规范路径应当预览就拒');
+  if (!plan.ok) {
+    assert.equal(plan.code, 'invalid-bundle');
+    assert.match(plan.reason, /不是规范形式/);
+  }
+});

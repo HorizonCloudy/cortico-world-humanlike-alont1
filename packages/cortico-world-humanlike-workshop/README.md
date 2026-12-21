@@ -1,7 +1,7 @@
 # cortico-world-humanlike-workshop
 
-人味工坊：独立的 Cortico World，给包作者提供 schema 说明、包骨架、静态校验、一轮预览与
-单文件导出 / 导入。它与壳（`cortico-world-humanlike-remake`）引用同一份
+人味工坊：独立的 Cortico World，给包作者提供 schema 说明、包骨架、静态校验、一轮预览、
+行为调试、派生与三方合并，以及单文件导出 / 导入（共 14 个工具）。它与壳（`cortico-world-humanlike-remake`）引用同一份
 `humanlike-playbook-schema`、同一个 `validatePack` 入口与同一个 `planTurn` 规划器；
 跳过原因文案、路径归一化与字节口径也从共享包取。在两边使用同一张实现表时，同一份包得到同一结果。
 单文件 bundle 的格式、固定形状摘要与解析（`buildBundle` / `parseBundle` / `verifyBundle`）
@@ -39,6 +39,11 @@
 | `workshop_pack` | 先校验，再打成固定命名的分发文件 `<id>-<version>.humanlike.json`（`out` 是目录，默认导出目录），返回清单 sha256、字节数与未绑定能力清单。已存在时必须 `overwrite: true`。 |
 | `workshop_export` | 对 `files` 或 `draft` 重跑共享校验器，通过后打成一个单文件 bundle；`out` 是目标路径，已存在时必须 `overwrite: true`。 |
 | `workshop_import` | 读一个单文件包，核格式版本、清单哈希、包内容与包元信息，再写进草稿目录。来源四选一：`bundle`（本地文件）、`text`（粘贴）、`ffa`（FFA 信封）、`url`（网址，尚未支持，明确拒绝）。`name` 省略时用包 id，目标已存在时必须 `overwrite: true`。 |
+| `workshop_debug` | 行为调试器：用同一份共享解释器解释一次判定为什么触发或没触发。给挂载/跳过原因、依赖缺失、冲突组与逐原子触发树；选定模块时再解释作用域判定、规则会命中哪些动作、时间规则是否到期。只做内存回放，用注入时钟，同一输入同一输出。 |
+| `workshop_derive` | 从父包生成派生草稿：拷全部文件，换独立包 id 与版本，写派生记录（父包 id、版本、内容摘要与元信息快照），credits 以 HorizonCloudy、ALonT1 开头并追加去重父包作者。父包只从显式来源查找；同 id 多候选必须用 `parentVersion` 或 `parentPath` 选定。许可只记录事实并警告，不代表已获授权。 |
+| `workshop_diff` | 把派生包与父包当前版本逐文件对比：新增、删除、改动、相同，并标出两边都相对基线改过且结果不同的冲突文件。基线版本可达时做三方判定，不可达时只做两方判定并说明。只读。 |
+| `workshop_update` | 对比上游更新并三方合并：派生包没改的文件采用父包更新，父包没改的文件保留派生包改动；同文件冲突必须显式报告，绝不自动覆盖。`apply=false`（默认）只给合并计划，`apply=true` 且无冲突时写回草稿，并刷新派生记录与 credits。 |
+| `workshop_expand` | 把派生包展开成独立可安装的成品单文件包：删派生记录、确认包 id 与父包不同、重新校验后按导出管线落盘。成品运行时不读父包，出处留在 credits。工坊没有签名密钥来源，含 `code` / `scripts` / `ui` 的派生包明确拒绝。 |
 
 ## 单文件包与跨包往返
 

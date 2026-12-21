@@ -40,7 +40,7 @@ import { assertSafeTarget, fetchCorpusUrl } from '../src/implementations/corpus/
 import { mineTerms } from '../src/implementations/corpus/terms.ts';
 import { parseFfaBundle } from '../src/implementations/corpus/ffa.ts';
 import { readLocalText } from '../src/implementations/corpus/local.ts';
-import { corpusInScope } from '../src/implementations/corpus/store.ts';
+import { corpusInScope, deleteAll, ownsSource } from '../src/implementations/corpus/store.ts';
 import type { ModuleScope } from '../src/implementations/scope-bridge.ts';
 import { splitParagraphs } from '../src/implementations/corpus/text.ts';
 import { styleStatsOf } from '../src/implementations/corpus/style.ts';
@@ -790,6 +790,14 @@ async function seeded(t: TestContext, panel?: Record<string, unknown>): Promise<
   });
   await corpusAskPrivate(h, '在吗');
   await corpusAuthorizeAndExec(h, 'corpus_import_paste', { text: '雨天喝茶让人安静。' });
+  // 群里的召回要群里自己导入的来源：私聊导入的按人隔离，不进群。
+  await corpusAskGroup(h, '群里在吗');
+  await corpusAuthorizeAndExec(
+    h,
+    'corpus_import_paste',
+    { text: '雨天喝茶在群里也安静。' },
+    { session: CORPUS_GROUP_SESSION },
+  );
   return h;
 }
 
@@ -897,4 +905,182 @@ test('切段：按空行与句末断开，不重叠，超长段硬切不切开�
   for (const piece of splitParagraphs(emoji, 50)) {
     assert.equal(piece.includes('\uFFFD'), false, '不切开代理对');
   }
+});
+
+
+/* ── 归属与清空的作用域闸（审查 H16 / H17） ──────────────────── */
+
+/** 一条最小来源：只给归属，范围由 owner.conversation 派生。 */
+function sourceFixture(id: string, conversation: string, person?: string) {
+  return {
+    id,
+    kind: 'paste' as const,
+    label: `来源 ${id}`,
+    origin: '粘贴',
+    format: 'text',
+    importedAt: 1,
+    bytes: 1,
+    chars: 1,
+    paragraphs: 1,
+    owner: { conversation, ...(person === undefined ? {} : { person }) },
+  };
+}
+
+function dataOf(sources: ReturnType<typeof sourceFixture>[]): CorpusData {
+  return {
+    version: 2 as const,
+    nextSource: sources.length + 1,
+    nextParagraph: sources.length + 1,
+    sources,
+    paragraphs: sources.map((source, index) => ({
+      id: `d${index + 1}`,
+      sourceId: source.id,
+      title: source.label,
+      text: `${source.label} 的正文。`,
+      at: 1,
+      chars: 10,
+    })),
+    tombstones: [],
+  };
+}
+
+function groupScopeOf(person: string): ModuleScope {
+  return {
+    pack: CORPUS_PACK_ID,
+    request: {
+      pack: CORPUS_PACK_ID,
+      location: { kind: 'group', id: 'g1' },
+      session: 'sess-g',
+      subject: person,
+    },
+    speakers: new Set([person]),
+    work: false,
+    scene: 'default',
+    plane: 'conversation',
+    now: 2,
+    notes: [],
+  };
+}
+
+test('定不下导入者的群级语料不认归属：同群别人读不到也删不了', () => {
+  const source = sourceFixture('s1', 'group:g1');
+  const data = dataOf([source]);
+  assert.equal(corpusInScope(data, groupScopeOf('u-c'), false).sources.length, 0);
+  assert.equal(ownsSource(source, { conversation: 'group:g1', person: 'u-c' }), false);
+  assert.equal(ownsSource(source, { conversation: 'group:g1' }), false);
+  // 显式共享打开时才按群共享（不带主体的群级语料）。
+  assert.equal(corpusInScope(data, groupScopeOf('u-c'), true).sources.length, 1);
+  // 两边都能确定发言人时才认归属。
+  const owned = sourceFixture('s2', 'group:g1', 'u-a');
+  assert.equal(ownsSource(owned, { conversation: 'group:g1', person: 'u-a' }), true);
+  assert.equal(ownsSource(owned, { conversation: 'group:g1', person: 'u-c' }), false);
+});
+
+test('清空只删作用域允许的来源：不在范围的自有语料原样保留', () => {
+  const owner = { conversation: 'group:g1', person: 'u-a' };
+  const data = dataOf([sourceFixture('s1', 'group:g1', 'u-a'), sourceFixture('s2', 'group:g2', 'u-a')]);
+  const report = deleteAll(data, 2, owner, (source) => source.id === 's1');
+  assert.equal(report.sources, 1);
+  assert.equal(report.whole, false, '还有别人的/别处的来源时不算整库清空');
+  assert.deepEqual(data.sources.map((source) => source.id), ['s2']);
+  assert.deepEqual(data.paragraphs.map((paragraph) => paragraph.sourceId), ['s2']);
+  // 全部允许时才整库清空并只写一条 all 墓碑。
+  const rest = dataOf([sourceFixture('s3', 'group:g1', 'u-a')]);
+  const whole = deleteAll(rest, 3, owner, () => true);
+  assert.equal(whole.whole, true);
+  assert.equal(rest.sources.length, 0);
+  assert.deepEqual(rest.tombstones.map((item) => item.kind), ['all']);
+  // 一条都不允许时什么都不删。
+  const none = dataOf([sourceFixture('s4', 'group:g1', 'u-a')]);
+  assert.deepEqual(deleteAll(none, 4, owner, () => false), { sources: 0, paragraphs: 0, whole: false });
+  assert.equal(none.sources.length, 1);
+});
+
+
+test('私人原话闸压平空白：换行、URL 编码的换行与重复空格都不绕过（审查 M23）', async (t) => {
+  const fake = makeCorpusFetch(async () => okResponse('无害语料。'));
+  const h = await corpusHarness(t, { respond: fake.port });
+  const privateText = '我的私密内容\n第二行秘密也要保住';
+  await corpusAskPrivate(h, privateText);
+  await corpusAskPrivate(h, '在吗');
+  await corpusAuthorizeAndExec(h, 'corpus_import_url', { url: 'https://93.184.216.34/ok.txt' });
+  const callsAfterOk = fake.calls.length;
+  const queries = [
+    privateText,
+    encodeURIComponent(privateText),
+    privateText.replace('\n', '   '),
+    encodeURIComponent(privateText.replace('\n', '  ')),
+  ];
+  for (const query of queries) {
+    const out = await corpusExec(h, 'corpus_import_url', {
+      url: `https://93.184.216.34/x?q=${query}`,
+    });
+    assert.match(textOf(out), /不把它发出去/, query);
+  }
+  assert.equal(fake.calls.length, callsAfterOk, '私人原话不触发请求');
+});
+
+test('句尾语气词先剥标点：带句号的「好吧。」也算（审查 M28）', () => {
+  const derived = styleStatsOf(['好吧。', '真的啊！', '这一句没有语气词。']);
+  assert.ok(derived.tails.length > 0, `应统计到句尾语气词：${JSON.stringify(derived.tails)}`);
+  const words = derived.tails.map((item) => item.word);
+  assert.ok(words.includes('吧'), JSON.stringify(derived.tails));
+  assert.ok(words.includes('啊'), JSON.stringify(derived.tails));
+});
+
+
+test('corpus_forget 的针覆盖每一段：不是只删来源标签（审查 M42）', async (t) => {
+  const h = await corpusHarness(t);
+  await corpusAskPrivate(h, '在吗');
+  await corpusAuthorizeAndExec(h, 'corpus_import_paste', {
+    text: '第一段说的是别的事情。\n\n第二段提到周五晚上一起去吃火锅。',
+  });
+  const recalled = textOf(await corpusExec(h, 'corpus_recall', { query: '火锅' }));
+  assert.match(recalled, /火锅/, `先召回第二段，留下回执：${recalled}`);
+  const id = stored(h).sources[0]?.id;
+  assert.ok(id, '导入后要有来源 id');
+  const forgot = await corpusAuthorizeAndExec(h, 'corpus_forget', { source: id });
+  assert.match(forgot.after, /已删除来源/);
+  const receipts = join(h.dataDir, 'humanlike-remake', 'receipts.json');
+  assert.ok(existsSync(receipts), '回执文件应在');
+  const text = readFileSync(receipts, 'utf8');
+  assert.equal(text.includes('火锅'), false, '被删段落的正文不该留在回执里');
+});
+
+/* ── 低级审查补测（L11 / L13 / L16） ─────────────────────────── */
+
+test('省略号与波浪号按句子计数：一句三个波浪号是 100%，不是 300%（审查 L11）', () => {
+  const both = styleStatsOf(['好的～～', '嗯……']);
+  assert.equal(both.sentences, 2);
+  assert.equal(both.waveRatio, 0.5, '两句里一句带波浪号');
+  assert.equal(both.ellipsisRatio, 0.5, '两句里一句带省略号');
+  const one = styleStatsOf(['好的～～～']);
+  assert.equal(one.waveRatio, 1);
+  assert.ok(one.waveRatio <= 1 && one.ellipsisRatio <= 1, '比例不能超过 1');
+});
+
+test('拉丁梗词按整词挖：长词不切成 8 字碎片（审查 L16）', () => {
+  const mined = mineTerms(['internationalization internationalization']);
+  assert.deepEqual(mined.map((item) => item.term), ['internationalization']);
+  assert.equal(mined[0]?.count, 2);
+});
+
+test('网址超时是整次预算：重定向不给每跳一份新的超时（审查 L13）', async () => {
+  let calls = 0;
+  const port: FetchPort = async () => {
+    calls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    return redirect(302, '/next');
+  };
+  // 判据是错因，不是跳数：整次预算会报超时，每跳一份预算会一直跳到上限、报「跳转超过」。
+  // 一跳 40ms、预算 100ms，单跳有 2.5 倍余量；跳数与墙钟在全量并发下都会假红。
+  await assert.rejects(
+    fetchCorpusUrl('https://93.184.216.34/start.txt', {
+      port,
+      resolve: async () => ['93.184.216.34'],
+      timeoutMs: 100,
+    }),
+    /请求超时/,
+  );
+  assert.ok(calls >= 1 && calls <= 4, '跳数不超过重定向上限');
 });

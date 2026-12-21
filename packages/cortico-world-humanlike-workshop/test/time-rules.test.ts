@@ -175,3 +175,42 @@ test('localPartsOf：合法时区给部件，非法时区 undefined', () => {
   assert.deepEqual(parts, { dayKey: '2026-01-05', minutes: 9 * 60, weekday: 1 })
   assert.equal(localPartsOf(Date.parse('2026-01-05T01:00:00Z'), 'Not/AZone'), undefined)
 })
+
+test('时间回放用无上下文计划：at-only 轮也触发，direct_request 模块不被时间触发（审查 M52）', () => {
+  // 壳的时间 tick 按 always / speaker_unknown 挂载，与当轮触发词无关。
+  const unknownModules = modulesOf(DAILY).map((module) => ({ ...module, when: ['speaker_unknown'] }))
+  const atOnly = simulateConversation({
+    modules: unknownModules,
+    timezone: 'UTC',
+    turns: [{ triggers: [], at: '2026-01-05T09:00:00Z' }],
+  })
+  assert.equal(atOnly[0]?.time?.intents.length, 1, '壳会触发它，模拟也要触发')
+
+  const requestModules = modulesOf(DAILY).map((module) => ({ ...module, when: ['direct_request'] }))
+  const requested = simulateConversation({
+    modules: requestModules,
+    timezone: 'UTC',
+    turns: [{ triggers: ['direct_request'], at: '2026-01-05T09:00:00Z' }],
+  })
+  assert.deepEqual(requested[0]?.mounted, ['m1'], '当轮规则仍按当轮计划挂载')
+  assert.equal(requested[0]?.time?.intents.length, 0, '壳的时间 tick 不挂载它，模拟也不能触发')
+})
+
+test('时钟回拨：这一轮不触发、状态不变，锚点不跟着退', () => {
+  const turns = simulateConversation({
+    modules: modulesOf(DAILY),
+    timezone: 'UTC',
+    turns: [
+      { triggers: ['always'], at: '2026-01-06T09:00:00Z' },
+      { triggers: ['always'], at: '2026-01-05T09:30:00Z' },
+      { triggers: ['always'], at: '2026-01-06T09:30:00Z' },
+    ],
+  })
+  assert.equal(turns[0]?.time?.intents.length, 1)
+  assert.equal(turns[1]?.time?.intents.length, 0)
+  assert.equal(turns[1]?.time?.blocked.some((block) => block.code === 'rollback'), true)
+  // 回拨那一轮不改 occurrence：去重键仍是 01-06。
+  assert.equal(turns[1]?.time?.occurrences['m1']?.['morning']?.lastKey, 'd:2026-01-06')
+  // 时钟追平后也不重复触发同一天。
+  assert.equal(turns[2]?.time?.intents.length, 0)
+})

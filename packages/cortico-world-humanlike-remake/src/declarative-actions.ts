@@ -162,7 +162,7 @@ export function stepPermissionVerdict(
 const valueText = (value: unknown): string =>
   typeof value === 'string' ? JSON.stringify(value) : String(value)
 
-function describeChange(change: RuleChange): string {
+function describeChange(change: Omit<RuleChange, 'order'>): string {
   const note = change.note === undefined ? '' : `（${change.note}）`
   return `${change.action.type} ${change.action.state}：${valueText(change.before)} → ${valueText(change.after)}${note}`
 }
@@ -247,15 +247,53 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
   // 实际执行后的快照：模板只能看到真正落盘的值，不拿解释器的模拟值冒充。
   const appliedValues: Record<string, unknown> = { ...values }
 
+  // 逐步可执行性交给解释器：不可执行的一步不进模拟快照。
+  // 否则后续规则会按「本来要写但没写成」的值命中，做出真实的副作用。
+  // 四类动作同一份判据：触发词本轮能不能评估 + 权限覆盖与级别 + 状态的作用域可见性。
+  const ruleById = new Map(env.rules.map((rule) => [rule.id, rule] as const))
+  const admissible = (ruleId: string, action: RuleAction): string | undefined => {
+    const rule = ruleById.get(ruleId)
+    if (rule !== undefined) {
+      const missing = ruleTokens(rule).filter(
+        (token) => token !== 'always' && !env.evaluable.has(token),
+      )
+      if (missing.length > 0) return `触发词本轮无法评估：${missing.join('、')}`
+    }
+    if (action.type !== 'expression' && action.type !== 'emit' && action.type !== 'collection') {
+      const declaration = declarations.get(action.state)
+      // 未声明的状态交给解释器按非法动作处理，这里不抢它的判定。
+      if (declaration !== undefined) {
+        const hidden = unavailable.get(declaration.name)
+        if (hidden !== undefined) return hidden
+        if (store.derive(declaration).packLevel) {
+          return '包级范围只读：自动规则不写包级数据；需要时在面板显式确认'
+        }
+      }
+    }
+    const verdict = stepPermissionVerdict(
+      ruleActionPermission(action, env.moduleId),
+      env.permissions,
+      env.authorizedLevel,
+    )
+    return verdict.ok ? undefined : verdict.reason
+  }
+
   const manualRule = env.rules[0]
   const evaluation: RuleEvaluation =
     env.manual === true && manualRule !== undefined
-      ? manualRuleEvaluation({ rule: manualRule, declarations: env.declarations, values })
+      ? manualRuleEvaluation({
+          rule: manualRule,
+          declarations: env.declarations,
+          values,
+          admissible,
+          ...(env.limits === undefined ? {} : { limits: env.limits }),
+        })
       : evaluateRules({
           rules: env.rules,
           declarations: env.declarations,
           facts: env.facts,
           values,
+          admissible,
           ...(env.limits === undefined ? {} : { limits: env.limits }),
           ...(env.event === undefined ? {} : { event: env.event }),
         })
@@ -266,312 +304,282 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
   let failedReason: string | undefined
   let expressionChars = 0
 
-  for (const change of evaluation.changes) {
+  // 四类动作按解释器给的全局序号统一执行：跨类型也保持声明顺序，一步失败即停。
+  const ordered = [
+    ...evaluation.changes.map((item) => ({ kind: 'change' as const, item })),
+    ...evaluation.collectionOps.map((item) => ({ kind: 'collection' as const, item })),
+    ...evaluation.emissions.map((item) => ({ kind: 'emission' as const, item })),
+    ...evaluation.expressions.map((item) => ({ kind: 'expression' as const, item })),
+  ].sort((left, right) => left.item.order - right.item.order)
+
+  for (const entry of ordered) {
     // 每步之前查中止信号：中止后不再产生任何写。
     if (aborted(env.signal)) {
       stoppedReason = '调用已中止：后续动作不再执行'
       break
     }
-    const declaration = declarations.get(change.action.state)
-    const rule = env.rules.find((item) => item.id === change.ruleId)
-    if (declaration === undefined || rule === undefined) {
+    if (entry.kind === 'change') {
+      const change = entry.item
+      const declaration = declarations.get(change.action.state)
+      const rule = env.rules.find((item) => item.id === change.ruleId)
+      if (declaration === undefined || rule === undefined) {
+        steps.push({
+          ruleId: change.ruleId,
+          actionIndex: change.actionIndex,
+          action: change.action,
+          status: 'failed',
+          reason: `动作指向未声明的状态：${change.action.state}`,
+        })
+        failedReason = '动作指向未声明的状态'
+        break
+      }
+      // 解释器已按同一份判据判过：触发词、作用域可见性、包级只读、权限与级别。
+      if (change.skipReason !== undefined) {
+        steps.push({
+          ruleId: change.ruleId,
+          actionIndex: change.actionIndex,
+          action: change.action,
+          status: 'skipped',
+          reason: change.skipReason,
+        })
+        continue
+      }
+      const blocked = env.blocked()
+      if (blocked !== undefined) {
+        steps.push({
+          ruleId: change.ruleId,
+          actionIndex: change.actionIndex,
+          action: change.action,
+          status: 'failed',
+          reason: blocked,
+        })
+        failedReason = blocked
+        break
+      }
+      // 以存档里的当前值为准（前面的步骤可能被跳过）：不拿解释器的模拟值硬写。
+      let current: unknown
+      try {
+        current = store.read(declaration).value
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        steps.push({
+          ruleId: change.ruleId,
+          actionIndex: change.actionIndex,
+          action: change.action,
+          status: 'failed',
+          reason,
+        })
+        failedReason = reason
+        break
+      }
+      const applied = applyRuleAction(change.action, declaration, current)
+      if (!applied.ok) {
+        steps.push({
+          ruleId: change.ruleId,
+          actionIndex: change.actionIndex,
+          action: change.action,
+          status: 'failed',
+          reason: applied.reason,
+        })
+        failedReason = applied.reason
+        break
+      }
+      try {
+        store.write(declaration, applied.value, undefined, [
+          `rule:${change.ruleId}`,
+          `action:${change.action.type}`,
+        ])
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        steps.push({
+          ruleId: change.ruleId,
+          actionIndex: change.actionIndex,
+          action: change.action,
+          status: 'failed',
+          reason,
+        })
+        failedReason = reason
+        break
+      }
+      appliedValues[declaration.name] = applied.value
       steps.push({
         ruleId: change.ruleId,
         actionIndex: change.actionIndex,
         action: change.action,
-        status: 'failed',
-        reason: `动作指向未声明的状态：${change.action.state}`,
+        status: 'executed',
+        before: current,
+        after: applied.value,
+        ...(applied.note === undefined ? {} : { note: applied.note }),
       })
-      failedReason = '动作指向未声明的状态'
-      break
-    }
-    // 规则引用了本轮无法评估的触发词：不执行（unless 里无法评估的词不能当成「没命中」）。
-    const tokens = ruleTokens(rule)
-    const missing = tokens.filter((token) => token !== 'always' && !env.evaluable.has(token))
-    if (missing.length > 0) {
-      steps.push({
-        ruleId: change.ruleId,
-        actionIndex: change.actionIndex,
-        action: change.action,
-        status: 'skipped',
-        reason: `触发词本轮无法评估：${missing.join('、')}`,
+    } else if (entry.kind === 'collection') {
+      const op = entry.item
+      // 集合动作（#60）：权限覆盖 + 级别与状态动作同一判据；执行交给壳的集合端口
+      // （存储、作用域、上限、分页、墓碑都在那里）。这里只汇总回执与失败语义。
+      if (op.skipReason !== undefined) {
+        steps.push({
+          ruleId: op.ruleId,
+          actionIndex: op.actionIndex,
+          action: op.action,
+          status: 'skipped',
+          reason: op.skipReason,
+        })
+        lines.push(`- 未执行 ${op.ruleId}#${op.actionIndex}（集合）：${op.skipReason}`)
+        continue
+      }
+      const blocked = env.blocked()
+      if (blocked !== undefined) {
+        steps.push({
+          ruleId: op.ruleId,
+          actionIndex: op.actionIndex,
+          action: op.action,
+          status: 'failed',
+          reason: blocked,
+        })
+        failedReason = blocked
+        break
+      }
+      if (env.collections === undefined) {
+        steps.push({
+          ruleId: op.ruleId,
+          actionIndex: op.actionIndex,
+          action: op.action,
+          status: 'skipped',
+          reason: '这个执行环境没有集合端口：集合动作不执行',
+        })
+        lines.push(`- 未执行 ${op.ruleId}#${op.actionIndex}（集合）：没有集合端口`)
+        continue
+      }
+      const outcome = env.collections.run(op.action, {
+        ...(env.args === undefined ? {} : { args: env.args }),
+        states: appliedValues,
+        stateDeclarations: declarations,
       })
-      continue
-    }
-    const hidden = unavailable.get(declaration.name)
-    if (hidden !== undefined) {
-      steps.push({
-        ruleId: change.ruleId,
-        actionIndex: change.actionIndex,
-        action: change.action,
-        status: 'skipped',
-        reason: hidden,
-      })
-      continue
-    }
-    const derived = store.derive(declaration)
-    if (derived.packLevel) {
-      steps.push({
-        ruleId: change.ruleId,
-        actionIndex: change.actionIndex,
-        action: change.action,
-        status: 'skipped',
-        reason: '包级范围只读：自动规则不写包级数据；需要时在面板显式确认',
-      })
-      continue
-    }
-    const permission = ruleActionPermission(change.action, env.moduleId)
-    const verdict = stepPermissionVerdict(permission, env.permissions, env.authorizedLevel)
-    if (!verdict.ok) {
-      steps.push({
-        ruleId: change.ruleId,
-        actionIndex: change.actionIndex,
-        action: change.action,
-        status: 'skipped',
-        reason: verdict.reason,
-      })
-      continue
-    }
-    const blocked = env.blocked()
-    if (blocked !== undefined) {
-      steps.push({
-        ruleId: change.ruleId,
-        actionIndex: change.actionIndex,
-        action: change.action,
-        status: 'failed',
-        reason: blocked,
-      })
-      failedReason = blocked
-      break
-    }
-    // 以存档里的当前值为准（前面的步骤可能被跳过）：不拿解释器的模拟值硬写。
-    let current: unknown
-    try {
-      current = store.read(declaration).value
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error)
-      steps.push({
-        ruleId: change.ruleId,
-        actionIndex: change.actionIndex,
-        action: change.action,
-        status: 'failed',
-        reason,
-      })
-      failedReason = reason
-      break
-    }
-    const applied = applyRuleAction(change.action, declaration, current)
-    if (!applied.ok) {
-      steps.push({
-        ruleId: change.ruleId,
-        actionIndex: change.actionIndex,
-        action: change.action,
-        status: 'failed',
-        reason: applied.reason,
-      })
-      failedReason = applied.reason
-      break
-    }
-    try {
-      store.write(declaration, applied.value, undefined, [
-        `rule:${change.ruleId}`,
-        `action:${change.action.type}`,
-      ])
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error)
-      steps.push({
-        ruleId: change.ruleId,
-        actionIndex: change.actionIndex,
-        action: change.action,
-        status: 'failed',
-        reason,
-      })
-      failedReason = reason
-      break
-    }
-    appliedValues[declaration.name] = applied.value
-    steps.push({
-      ruleId: change.ruleId,
-      actionIndex: change.actionIndex,
-      action: change.action,
-      status: 'executed',
-      before: current,
-      after: applied.value,
-      ...(applied.note === undefined ? {} : { note: applied.note }),
-    })
-  }
-
-  // 集合动作（#60）：权限覆盖 + 级别与状态动作同一判据；执行交给壳的集合端口
-  // （存储、作用域、上限、分页、墓碑都在那里）。这里只汇总回执与失败语义。
-  for (const op of evaluation.collectionOps) {
-    if (aborted(env.signal)) {
-      stoppedReason = '调用已中止：后续动作不再执行'
-      break
-    }
-    const permission = ruleActionPermission(op.action, env.moduleId)
-    const verdict = stepPermissionVerdict(permission, env.permissions, env.authorizedLevel)
-    if (!verdict.ok) {
+      if (!outcome.ok) {
+        steps.push({
+          ruleId: op.ruleId,
+          actionIndex: op.actionIndex,
+          action: op.action,
+          status: 'failed',
+          reason: outcome.reason,
+        })
+        failedReason = outcome.reason
+        lines.push(`- 失败 ${op.ruleId}#${op.actionIndex}（集合）：${outcome.reason}`)
+        break
+      }
       steps.push({
         ruleId: op.ruleId,
         actionIndex: op.actionIndex,
         action: op.action,
-        status: 'skipped',
-        reason: verdict.reason,
+        status: 'executed',
       })
-      lines.push(`- 未执行 ${op.ruleId}#${op.actionIndex}（集合）：${verdict.reason}`)
-      continue
-    }
-    const blocked = env.blocked()
-    if (blocked !== undefined) {
-      steps.push({
-        ruleId: op.ruleId,
-        actionIndex: op.actionIndex,
-        action: op.action,
-        status: 'failed',
-        reason: blocked,
+      lines.push(`- ${outcome.text}`)
+    } else if (entry.kind === 'emission') {
+      const emission = entry.item
+      // 事件动作（#57）：权限覆盖 + 级别与状态动作同一判据；负载只从本模块已存状态解析。
+      // 信封与投递由壳的总线负责，这里只产出「已核对、已解析」的待发事件。
+      if (emission.skipReason !== undefined) {
+        steps.push({
+          ruleId: emission.ruleId,
+          actionIndex: emission.actionIndex,
+          action: emission.action,
+          status: 'skipped',
+          reason: emission.skipReason,
+        })
+        continue
+      }
+      const blocked = env.blocked()
+      if (blocked !== undefined) {
+        steps.push({
+          ruleId: emission.ruleId,
+          actionIndex: emission.actionIndex,
+          action: emission.action,
+          status: 'failed',
+          reason: blocked,
+        })
+        failedReason = blocked
+        break
+      }
+      const declaration = env.events?.emit.find((item) => item.name === emission.action.event)
+      if (declaration === undefined) {
+        steps.push({
+          ruleId: emission.ruleId,
+          actionIndex: emission.actionIndex,
+          action: emission.action,
+          status: 'skipped',
+          reason: `事件未在本模块声明（或没有事件上下文）：${emission.action.event}`,
+        })
+        continue
+      }
+      let resolved: ReturnType<typeof resolveEmitPayload>
+      try {
+        resolved = resolveEmitPayload({
+          declaration,
+          spec: emission.action.payload,
+          limits: env.eventLimits ?? EVENT_HARD_LIMITS,
+          readState: (name) => {
+            const stateDeclaration = declarations.get(name)
+            if (stateDeclaration === undefined) return undefined
+            const derived = store.derive(stateDeclaration)
+            if (derived.missing.length > 0) return undefined
+            const current = store.read(stateDeclaration)
+            if (!current.visible) return undefined
+            return { value: current.value, scope: derived.scope }
+          },
+        })
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        steps.push({
+          ruleId: emission.ruleId,
+          actionIndex: emission.actionIndex,
+          action: emission.action,
+          status: 'failed',
+          reason,
+        })
+        failedReason = reason
+        break
+      }
+      if (!resolved.ok) {
+        steps.push({
+          ruleId: emission.ruleId,
+          actionIndex: emission.actionIndex,
+          action: emission.action,
+          status: 'skipped',
+          reason: resolved.reason,
+        })
+        continue
+      }
+      emissions.push({
+        event: emission.action.event,
+        payload: resolved.payload,
+        ruleId: emission.ruleId,
+        actionIndex: emission.actionIndex,
       })
-      failedReason = blocked
-      break
-    }
-    if (env.collections === undefined) {
-      steps.push({
-        ruleId: op.ruleId,
-        actionIndex: op.actionIndex,
-        action: op.action,
-        status: 'skipped',
-        reason: '这个执行环境没有集合端口：集合动作不执行',
-      })
-      lines.push(`- 未执行 ${op.ruleId}#${op.actionIndex}（集合）：没有集合端口`)
-      continue
-    }
-    const outcome = env.collections.run(op.action, {
-      ...(env.args === undefined ? {} : { args: env.args }),
-      states: appliedValues,
-      stateDeclarations: declarations,
-    })
-    if (!outcome.ok) {
-      steps.push({
-        ruleId: op.ruleId,
-        actionIndex: op.actionIndex,
-        action: op.action,
-        status: 'failed',
-        reason: outcome.reason,
-      })
-      failedReason = outcome.reason
-      lines.push(`- 失败 ${op.ruleId}#${op.actionIndex}（集合）：${outcome.reason}`)
-      break
-    }
-    steps.push({
-      ruleId: op.ruleId,
-      actionIndex: op.actionIndex,
-      action: op.action,
-      status: 'executed',
-    })
-    lines.push(`- ${outcome.text}`)
-  }
-
-  // 事件动作（#57）：权限覆盖 + 级别与状态动作同一判据；负载只从本模块已存状态解析。
-  // 信封与投递由壳的总线负责，这里只产出「已核对、已解析」的待发事件。
-  for (const emission of evaluation.emissions) {
-    if (aborted(env.signal)) {
-      stoppedReason = '调用已中止：后续动作不再执行'
-      break
-    }
-    const permission = ruleActionPermission(emission.action, env.moduleId)
-    const verdict = stepPermissionVerdict(permission, env.permissions, env.authorizedLevel)
-    if (!verdict.ok) {
       steps.push({
         ruleId: emission.ruleId,
         actionIndex: emission.actionIndex,
         action: emission.action,
-        status: 'skipped',
-        reason: verdict.reason,
+        status: 'executed',
       })
-      continue
+    } else {
+      const item = entry.item
+      // 表达只产文本：不写状态、不发消息、不调模型；但仍要过权限、级别与触发词判定。
+      if (item.skipReason !== undefined) {
+        steps.push({
+          ruleId: item.ruleId,
+          actionIndex: item.actionIndex,
+          action: { type: 'expression', text: item.text },
+          status: 'skipped',
+          reason: item.skipReason,
+        })
+        continue
+      }
+      if (expressionChars + item.text.length > EXPRESSION_TOTAL_MAX) {
+        lines.push(`- 表达（${item.ruleId}）已省略：合计超过 ${EXPRESSION_TOTAL_MAX} 字符上限`)
+        continue
+      }
+      expressionChars += item.text.length
+      expressions.push(item.text)
     }
-    const blocked = env.blocked()
-    if (blocked !== undefined) {
-      steps.push({
-        ruleId: emission.ruleId,
-        actionIndex: emission.actionIndex,
-        action: emission.action,
-        status: 'failed',
-        reason: blocked,
-      })
-      failedReason = blocked
-      break
-    }
-    const declaration = env.events?.emit.find((item) => item.name === emission.action.event)
-    if (declaration === undefined) {
-      steps.push({
-        ruleId: emission.ruleId,
-        actionIndex: emission.actionIndex,
-        action: emission.action,
-        status: 'skipped',
-        reason: `事件未在本模块声明（或没有事件上下文）：${emission.action.event}`,
-      })
-      continue
-    }
-    let resolved: ReturnType<typeof resolveEmitPayload>
-    try {
-      resolved = resolveEmitPayload({
-        declaration,
-        spec: emission.action.payload,
-        limits: env.eventLimits ?? EVENT_HARD_LIMITS,
-        readState: (name) => {
-          const stateDeclaration = declarations.get(name)
-          if (stateDeclaration === undefined) return undefined
-          const derived = store.derive(stateDeclaration)
-          if (derived.missing.length > 0) return undefined
-          const current = store.read(stateDeclaration)
-          if (!current.visible) return undefined
-          return { value: current.value, scope: derived.scope }
-        },
-      })
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error)
-      steps.push({
-        ruleId: emission.ruleId,
-        actionIndex: emission.actionIndex,
-        action: emission.action,
-        status: 'failed',
-        reason,
-      })
-      failedReason = reason
-      break
-    }
-    if (!resolved.ok) {
-      steps.push({
-        ruleId: emission.ruleId,
-        actionIndex: emission.actionIndex,
-        action: emission.action,
-        status: 'skipped',
-        reason: resolved.reason,
-      })
-      continue
-    }
-    emissions.push({
-      event: emission.action.event,
-      payload: resolved.payload,
-      ruleId: emission.ruleId,
-      actionIndex: emission.actionIndex,
-    })
-    steps.push({
-      ruleId: emission.ruleId,
-      actionIndex: emission.actionIndex,
-      action: emission.action,
-      status: 'executed',
-    })
-  }
-
-  // 表达只产文本：不写状态、不发消息、不调模型；总长度另有上限。
-  for (const item of evaluation.expressions) {
-    if (expressionChars + item.text.length > EXPRESSION_TOTAL_MAX) {
-      lines.push(`- 表达（${item.ruleId}）已省略：合计超过 ${EXPRESSION_TOTAL_MAX} 字符上限`)
-      continue
-    }
-    expressionChars += item.text.length
-    expressions.push(item.text)
   }
 
   if (evaluation.stopped !== undefined) {
@@ -587,6 +595,8 @@ export function executeRules(env: RuleExecutionEnv): RuleExecutionResult {
     )
   }
   for (const step of steps) {
+    // 集合动作的回执在执行时就逐条写好了（成功、失败、跳过、没有端口），这里不重复。
+    if (step.action.type === 'collection') continue
     if (step.status === 'executed') {
       if (step.action.type === 'emit') {
         lines.push(`- 已发出 ${step.action.event}（${step.ruleId}#${step.actionIndex}）`)

@@ -340,6 +340,26 @@ export function executeMachine(env: MachineExecutionEnv): MachineExecutionResult
       break
     }
 
+    // 先核机器状态的写权限：核不过就整条迁移不跑，绝不先删了集合再说没权限。
+    // 判定与 #53 动作同一份权限覆盖 + 级别表（不另建权限表）。
+    const writePermission = ruleActionPermission(
+      { type: 'set', state: stateName, value: step.to },
+      env.moduleId,
+    )
+    const verdict = stepPermissionVerdict(writePermission, env.permissions, env.authorizedLevel)
+    if (!verdict.ok) {
+      kind = 'skipped'
+      reason = verdict.reason
+      transitions.push({
+        transitionId: step.transitionId,
+        from: step.from,
+        to: step.to,
+        status: 'skipped',
+        reason,
+      })
+      break
+    }
+
     // 一条迁移 = 一条无条件规则：迁移动作走 #53 的同一执行路径；
     // 机器状态由本解释器在动作之后单独写（来源标签 machine:<id>，提交点最后）。
     const rule: RuleDeclaration = {
@@ -366,6 +386,7 @@ export function executeMachine(env: MachineExecutionEnv): MachineExecutionResult
       facts: env.facts,
       evaluable: env.evaluable,
       ...(env.collections === undefined ? {} : { collections: env.collections }),
+      ...(env.stateObserver === undefined ? {} : { stateObserver: env.stateObserver }),
       ...(env.signal === undefined ? {} : { signal: env.signal }),
       blocked: env.blocked,
       manual: true,
@@ -402,24 +423,6 @@ export function executeMachine(env: MachineExecutionEnv): MachineExecutionResult
       break
     }
 
-    // 机器状态写入需要与 #53 动作同一份权限覆盖 + 级别判定（不另建权限表）。
-    const writePermission = ruleActionPermission(
-      { type: 'set', state: stateName, value: step.to },
-      env.moduleId,
-    )
-    const verdict = stepPermissionVerdict(writePermission, env.permissions, env.authorizedLevel)
-    if (!verdict.ok) {
-      kind = 'skipped'
-      reason = verdict.reason
-      transitions.push({
-        transitionId: step.transitionId,
-        from: step.from,
-        to: step.to,
-        status: 'skipped',
-        reason,
-      })
-      break
-    }
     try {
       store.write(declaration, step.to, undefined, [
         `machine:${machine.id}`,

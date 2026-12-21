@@ -10,17 +10,19 @@
  * 包内声明用真实 pack 文件走完整的加载与校验；组合经面板 RPC 保存（签名落盘）。
  */
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import type { ToolOutcome } from 'cortico/core/types.ts';
 import type { CompositionDocument } from 'humanlike-playbook-schema';
 import { sessionScope } from '../src/index.ts';
+import { RecordIntegrity } from '../src/integrity.ts';
+import { resolveComposition, writeComposition } from '../src/packs/composition.ts';
 import type { HumanlikeRemakeSection } from '../src/config.ts';
 import { packHarness, type PackHarness } from './helpers/pack-harness.ts';
 import { writeSettings, type GrantSeed } from './helpers/grants.ts';
-import { writePack, type ModuleFixture, type PackFixture } from './helpers/pack.ts';
+import { tempDir, writePack, type ModuleFixture, type PackFixture } from './helpers/pack.ts';
 import { callExec, callList, isFailed, textOf, tool, ask } from './helpers/world.ts';
 
 const A = 'pack-alpha';
@@ -134,6 +136,15 @@ const grant = (packId: string, packVersion: string, toolId: string): GrantSeed =
   toolId,
   scope: sessionScope(SESSION),
   level: 'A',
+});
+
+/** 模块 id 各包不同、工具 id 相同：组合下两个包会列出同一个 toolId。 */
+const sharedToolModule = (id: string, prompt: string): ModuleFixture => ({
+  id,
+  when: ['always'],
+  inject: ['static_prefix', 'tool_receipt'],
+  tools: [{ id: 'read_shared' }],
+  prompt,
 });
 
 const execArgs = (
@@ -460,4 +471,101 @@ test('单包故障隔离：B 缺失时 A 照常挂载；B 修好后无需重启�
   assert.equal(after?.status, 'mounted');
   assert.match(prefixOf(h), /B 的前缀正文/);
   assert.match(prefixOf(h), /A 的前缀正文/);
+});
+
+
+/* ── A 级授予记到工具自己的包上（审查 H13） ──────────────────── */
+
+test('两个包同名工具：不给 packId 时拒绝，给了就记到那个包上', async (t) => {
+  const h = await compositionHarness(t, {
+    composition: documentOf(A, [{ id: B, enabled: true }]),
+    // 模块 id 必须不同（同 id 先到先得），工具 id 故意相同：这正是同名工具的场景。
+    packA: packFixture(A, '0.1.0', [sharedToolModule('alpha-shared', 'A 的前缀正文。\n')]),
+    packB: packFixture(B, '0.2.0', [sharedToolModule('beta-shared', 'B 的前缀正文。\n')]),
+  });
+  await ask(h.host, '在吗', { senderKey: 'private:u-a', sessionKey: SESSION, meta: { sender: { openid: 'u-a' } } });
+
+  // 同名工具在两个包里都有：不指明包就不能猜。
+  await assert.rejects(
+    () => h.panel('grant', [{ toolId: 'read_shared', sessionId: SESSION }]),
+    /多个包/,
+  );
+
+  const granted = (await h.panel('grant', [
+    { toolId: 'read_shared', packId: B, sessionId: SESSION },
+  ])) as { granted: string; level: string };
+  assert.equal(granted.level, 'A');
+  assert.ok(granted.granted.includes(B), `授权键要记在 ${B} 上：${granted.granted}`);
+  assert.ok(!granted.granted.includes(A), `不能记到主包 ${A} 上：${granted.granted}`);
+
+  // B 的这个工具真的能用了；A 的同名工具仍未授权。
+  const beta = await callExec(
+    h.world,
+    execArgs(B, '0.2.0', 'beta-shared', 'read_shared', 'op-h13-b', { term: '蓝灯' }),
+    SESSION,
+  );
+  assert.equal(isFailed(beta), false, textOf(beta));
+  const alpha = await callExec(
+    h.world,
+    execArgs(A, '0.1.0', 'alpha-shared', 'read_shared', 'op-h13-a', { term: '蓝灯' }),
+    SESSION,
+  );
+  assert.equal(isFailed(alpha), true, 'A 的同名工具不该被 B 的授权带上');
+
+  // 指定一个没有这个工具的包：明确拒绝，不退回主包。
+  await assert.rejects(
+    () => h.panel('grant', [{ toolId: 'read_shared', packId: 'pack-none', sessionId: SESSION }]),
+    /没有工具/,
+  );
+});
+
+
+/* ── 组合档路径守卫：父目录 junction 不能把写入带出数据目录（审查 M15） ── */
+
+test('组合档路径逐级探真实路径：父目录 junction 指向外部时读写都拒（审查 M15）', (t) => {
+  const dataDir = tempDir('composition-junction-');
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const outside = tempDir('composition-outside-');
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const link = join(dataDir, 'linked');
+  try {
+    symlinkSync(outside, link, 'junction');
+  } catch {
+    t.skip('本机不允许建 junction');
+    return;
+  }
+  const integrity = new RecordIntegrity({ key: Buffer.alloc(32, 7), source: 'host-secret' });
+  const document: CompositionDocument = { formatVersion: 1, primary: 'pack-alpha', extensions: [], overrides: [] };
+  const resolved = resolveComposition({ dataDir, activePack: 'pack-alpha', compositionFile: 'linked/composition.json', integrity });
+  assert.notEqual(resolved.source, 'file', '外部路径不能当成合法组合档读入');
+  assert.match(resolved.error ?? '', /数据目录内/);
+  assert.throws(
+    () => writeComposition(dataDir, document, integrity, 'linked/composition.json'),
+    /数据目录内/,
+  );
+  assert.equal(existsSync(join(outside, 'composition.json')), false, '外部目录里不该被写出文件');
+});
+
+
+test('模块开关写声明它的那个包：扩展的开关不落到主包（审查 M21）', async (t) => {
+  const h = await compositionHarness(t, {
+    composition: documentOf(A, [{ id: B, enabled: true }]),
+    packA: {
+      ...packFixture(A, '0.1.0', [{ ...readModule('alpha', 'A 的前缀正文。\n'), enabledBy: 'alpha.on' }]),
+      panelKeys: ['alpha.on'],
+    },
+    packB: {
+      ...packFixture(B, '0.2.0', [{ ...readModule('beta', 'B 的前缀正文。\n'), enabledBy: 'beta.on' }]),
+      panelKeys: ['beta.on'],
+    },
+  });
+  const listed = (await h.panel('modules')) as Array<{ key: string; enabled: boolean }>;
+  assert.ok(listed.some((item) => item.key === 'beta.on'), '扩展的开关也要列出来');
+  const done = (await h.panel('setModule', [{ key: 'beta.on', enabled: false }])) as { packId: string };
+  assert.equal(done.packId, B);
+  const settings = JSON.parse(
+    readFileSync(join(h.dataDir, 'humanlike-remake', 'settings.json'), 'utf8'),
+  ) as { modules?: Record<string, boolean> };
+  assert.equal(settings.modules?.[`${B}/beta.on`], false, '写扩展包自己的键');
+  assert.equal(settings.modules?.[`${A}/beta.on`], undefined, '不该写进主包');
 });

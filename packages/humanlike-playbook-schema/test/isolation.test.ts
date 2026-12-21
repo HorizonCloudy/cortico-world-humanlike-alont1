@@ -74,3 +74,11 @@ test('落盘选择表的读取：坏条目丢弃，读不懂就重新问', () =>
     { d: { hash: 'h', level: 'worker' } },
   )
 })
+
+test('包 id 叫 constructor：空表仍算首次安装，不报「包内容变了」', () => {
+  assert.deepEqual(isolationFor({}, 'constructor', 'hash-1'), {
+    level: DEFAULT_ISOLATION_LEVEL,
+    needsPrompt: true,
+    changed: false,
+  })
+})

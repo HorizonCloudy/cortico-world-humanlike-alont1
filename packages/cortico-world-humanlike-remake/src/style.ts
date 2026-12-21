@@ -65,7 +65,21 @@ export function rpBoostEffect(
 ): RpBoostEffect {
   const custom = customPrompt.trim() !== '';
   const usesCustomPrompt = rpBoostUsesCustomPrompt(mode, customPrompt);
+  // 内置语感这一轮到底注不注入：与 renderRpBoost 同一条判据，先算再措辞。
+  const builtin = mode !== 'off' && preset !== 'strong_model';
   let text: string;
+  if (!builtin && preset === 'strong_model' && mode !== 'off') {
+    return {
+      mode,
+      usesCustomPrompt,
+      text:
+        mode === 'use'
+          ? 'strong_model 预设强制关闭内置语感；当前模式又只用内置语感：这一轮不注入语感。'
+          : custom
+            ? 'strong_model 预设强制关闭内置语感：这一轮只注入自定义提示词。'
+            : 'strong_model 预设强制关闭内置语感，也没有自定义提示词：这一轮不注入语感。',
+    };
+  }
   switch (mode) {
     case 'use':
       text = custom
@@ -86,7 +100,6 @@ export function rpBoostEffect(
         : '当前模式关闭内置语感，也没有自定义提示词：不注入语感。';
       break;
   }
-  if (preset === 'strong_model' && mode !== 'off') text += ' strong_model 预设强制关闭内置语感。';
   return { mode, usesCustomPrompt, text };
 }
 
@@ -103,7 +116,11 @@ export interface StaticPrefixParts {
 
 /**
  * 组装静态前缀的固定部分。renderStaticPrefix（真实挂载）与成本预览（按有效选择）
- * 共用它，两处不再各写一遍拼接；模块正文按 inject 通道筛选，不把所有正文都算进来。
+ * 共用它，两处不再各写一遍拼接。
+ *
+ * mounted 由 mountedModulesOfChannel(pack.modules, plan, 'static_prefix') 给出：
+ * 通道按计划合并后的 channels 判，顺序也按计划的挂载顺序——不看清单自己的 inject，
+ * 也不按声明顺序（重复提示词的零工具模块会被计划合并到高优先级那一个上）。
  *
  * storedPanel 是该包已保存的面板值：模块的 reads 按字段声明解析后渲染
  * {{panel.key}}；不传时按空表解析（全部用默认值）。
@@ -111,7 +128,7 @@ export interface StaticPrefixParts {
 export function staticPrefixParts(
   pack: LoadedPack,
   settings: PackPanelSettings,
-  moduleIds: ReadonlySet<string>,
+  mounted: readonly ModuleManifest[],
   storedPanel: Readonly<Record<string, unknown>> = {},
 ): StaticPrefixParts {
   const specs = panelSpecs(pack.files, pack.playbook.panel);
@@ -128,8 +145,7 @@ export function staticPrefixParts(
   const always =
     pack.playbook.always === undefined ? '' : (pack.files.get(pack.playbook.always) ?? '').trim();
   const modules: Array<{ id: string; text: string }> = [];
-  for (const module of pack.modules) {
-    if (!moduleIds.has(module.id) || !module.inject.includes('static_prefix')) continue;
+  for (const module of mounted) {
     const text = modulePromptText(module, pack.files, panelOf);
     if (text !== undefined) modules.push({ id: module.id, text });
   }
@@ -143,8 +159,8 @@ export function staticPrefixParts(
 export function staticPrefixText(
   pack: LoadedPack,
   settings: PackPanelSettings,
-  moduleIds: ReadonlySet<string>,
+  mounted: readonly ModuleManifest[],
   storedPanel: Readonly<Record<string, unknown>> = {},
 ): string {
-  return staticPrefixParts(pack, settings, moduleIds, storedPanel).text;
+  return staticPrefixParts(pack, settings, mounted, storedPanel).text;
 }

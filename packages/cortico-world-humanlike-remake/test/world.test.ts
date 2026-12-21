@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { exportDescribe } from 'cortico/extensions/describe-export.ts';
@@ -23,6 +24,7 @@ import {
   sessionScope,
 } from '../src/index.ts';
 import type { LegacyGate } from '../src/index.ts';
+import { DESK_HANDLE_SPECS } from 'humanlike-playbook-schema';
 import { MEMORY_PANEL } from '../src/implementations/memory.ts';
 import { SOCIAL_PANEL } from '../src/implementations/social.ts';
 import { EMOTION_PANEL } from '../src/implementations/emotion.ts';
@@ -33,6 +35,8 @@ import { PACK_UI_PANEL } from '../src/pack-ui.ts';
 import { STATE_PANEL } from '../src/declarative-state.ts';
 import { COLLECTIONS_PANEL } from '../src/declarative-collections.ts';
 import { PACKS_PANEL } from '../src/packs/panel.ts';
+import { stableJson } from '../src/util.ts';
+import { DESK_FORWARD_TABLE, DESK_PANEL_ID, DESK_PANEL_IDS } from '../src/desk.ts';
 import { IMPLEMENTATIONS, type RegisteredImplementation } from '../src/registry.ts';
 import { ImplementationArgError } from '../src/implementations/shared.ts';
 import { IsolationStore } from '../src/reviewed/isolation.ts';
@@ -45,11 +49,13 @@ import { defaultModule, purePromptPack, tempDir, writePack } from './helpers/pac
 import { event, makeFakeHost, type FakeHost } from './helpers/fake-host.ts';
 import {
   PACKAGE_DIR,
+  callContext,
   callExec,
   callList,
   isFailed,
   pushIncoming,
   textOf,
+  tool,
 } from './helpers/world.ts';
 
 type GrantFixture = GrantSeed;
@@ -73,6 +79,8 @@ interface HarnessOptions {
   readonly ui?: Readonly<Record<string, string>>;
   /** 第一次 pushDeferred 抛错，用来验证附注队列失败后可恢复。 */
   readonly failDeferredOnce?: boolean;
+  /** 第一次 pushDeferred 静默丢弃（隐藏 World 的行为），用来验证 pending 不会永久卡住。 */
+  readonly dropDeferredOnce?: boolean;
   /**
    * 测试缝：注入旧世界启用位读取器，按复读阶段翻转启用位，
    * 不数「第几次调用」（那会把测试钉在实现细节上）。
@@ -172,6 +180,20 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
         },
       }
     : baseHost;
+  let dropDeferred = options.dropDeferredOnce === true;
+  if (dropDeferred) {
+    const inner = host;
+    host = {
+      ...inner,
+      pushDeferred: (input, opts) => {
+        if (dropDeferred) {
+          dropDeferred = false;
+          return;
+        }
+        inner.pushDeferred(input, opts);
+      },
+    };
+  }
   if (options.start !== false) await world.start(host);
   return {
     world,
@@ -232,7 +254,13 @@ test('describe.json 与 exportDescribe 的结果整文件一致', async (t) => {
     packageDir: PACKAGE_DIR,
   });
   const onDisk: unknown = JSON.parse(readFileSync(join(PACKAGE_DIR, 'describe.json'), 'utf8'));
-  assert.deepEqual(onDisk, generated);
+  // 与生成脚本同一套行尾归一化：CRLF 检出的提示词原文不该判成漂移。
+  const normalized: unknown = JSON.parse(
+    JSON.stringify(generated, (_key, value) =>
+      typeof value === 'string' ? value.replace(/\r\n/g, '\n') : value,
+    ),
+  );
+  assert.deepEqual(onDisk, normalized);
 });
 
 test('定义与工具：id、中文文案、exec 标 write、调试只读、授权面板已声明', async (t) => {
@@ -252,7 +280,14 @@ test('定义与工具：id、中文文案、exec 标 write、调试只读、授�
   assert.equal(tools.find((item) => item.name === TOOL_DEBUG)?.description, HUMANLIKE_REMAKE.describe?.tools[2]?.description);
 
   const decl = h.world.webUi();
-  assert.deepEqual(decl.panels?.map((panel) => panel.id), [
+  // 装订台：只声明一个面板。五个抽屉由台面把手条切换，宿主不再多出一排页签。
+  // 原 13 个内部 id 也不对宿主声明，但 RPC 仍经 call 转发可达。
+  assert.deepEqual(decl.panels?.map((panel) => panel.id), [DESK_PANEL_ID]);
+  assert.equal(decl.panels?.[0]?.title, '装订台');
+  for (const handle of DESK_HANDLE_SPECS) {
+    assert.ok(decl.panels?.[0]?.description?.includes(handle.title), `${handle.title} 的去处写进说明`);
+  }
+  for (const internal of [
     AUTHORIZATION_PANEL,
     RECEIPTS_PANEL,
     PROACTIVE_PANEL,
@@ -266,12 +301,31 @@ test('定义与工具：id、中文文案、exec 标 write、调试只读、授�
     STATE_PANEL,
     COLLECTIONS_PANEL,
     PACKS_PANEL,
-  ]);
+  ]) {
+    assert.ok(DESK_FORWARD_TABLE[internal] !== undefined, `${internal} 在转发允许表内`);
+    assert.ok(!DESK_PANEL_IDS.includes(internal), `${internal} 不再声明给宿主`);
+  }
+  assert.deepEqual(
+    await decl.invoke?.(DESK_PANEL_ID, 'call', [RECEIPTS_PANEL, 'state', []]),
+    await decl.invoke?.(RECEIPTS_PANEL, 'state', []),
+    '转发结果与直调逐字相同',
+  );
   assert.equal(typeof decl.invoke, 'function', '授权与回执 RPC 经 webUi().invoke 提供');
   const envDoc = decl.promptDocs?.find((doc) => doc.role === 'envPrompt');
   assert.ok(envDoc);
   assert.equal(envDoc.key, 'worlds.humanlike-remake.envPrompt');
   assert.equal(readFileSync(envDoc.path, 'utf8'), readFileSync(join(PACKAGE_DIR, 'src', 'prompts', 'env.md'), 'utf8'));
+
+  // 清单与 README 的工具面跟着真实工具面走，不留在两个工具的旧说法上（审查 L32）。
+  const manifest = JSON.parse(readFileSync(join(PACKAGE_DIR, 'package.json'), 'utf8')) as {
+    description: string;
+  };
+  const readme = readFileSync(join(PACKAGE_DIR, 'README.md'), 'utf8');
+  for (const tool of tools) {
+    assert.ok(manifest.description.includes(tool.name), `package.json description 要提到 ${tool.name}`);
+    assert.ok(readme.includes(tool.name), `README 要提到 ${tool.name}`);
+  }
+  assert.ok(!readme.includes('两个工具'), 'README 不能再说模型只有两个工具');
 });
 
 test('包 UI 面板：文本经 invoke 回传；停用后旧按钮动作被服务端拒绝', async (t) => {
@@ -475,6 +529,81 @@ test('静态前缀：只收 static_prefix 模块，含 playbook.always', async (
   assert.match(prefix, /静态正文/);
   assert.doesNotMatch(prefix, /当轮正文/);
   assert.ok(prefix.indexOf('常驻导航正文') < prefix.indexOf('静态正文'), 'always 在前，模块按计划顺序在后');
+});
+
+test('重复提示词合并后仍进静态前缀：通道按计划判，不看清单 inject（审查 M60）', async (t) => {
+  const shared = '共用正文：先听人说完。\n';
+  const h = await harness(t, {
+    modules: [
+      // 高优先级的 A 只声明 turn_event；低优先级的 B 声明 static_prefix。
+      // 计划把 B 的通道并进 A 并跳过 B：前缀不能因此丢掉共用正文。
+      defaultModule({
+        id: 'a',
+        inject: ['turn_event'],
+        priority: 20,
+        tools: [],
+        promptPath: 'modules/shared.md',
+        prompt: shared,
+      }),
+      defaultModule({
+        id: 'b',
+        inject: ['static_prefix'],
+        priority: 10,
+        tools: [],
+        promptPath: 'modules/shared.md',
+        prompt: shared,
+      }),
+    ],
+  });
+  const prefix = h.world.envPromptVars()?.['humanlike_static_prefix'] ?? '';
+  assert.match(prefix, /共用正文：先听人说完。/, prefix);
+});
+
+test('回执去重键不是原话的裸散列：拿 receipts.json 猜不出正文（审查 M46）', async (t) => {
+  const h = await harness(t, { grants: [{ toolId: 'lookup_local' }] });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+  const outcome = await callExec(h.world, { ...baseExec, operationId: 'op-keyed' });
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+
+  const raw = readFileSync(h.receiptsPath, 'utf8');
+  assert.equal(raw.includes('legacyDedupeKey'), false, '裸散列只能比对，不能落盘');
+  const file = JSON.parse(raw) as {
+    receipts: {
+      sessionId: string;
+      operationId: string;
+      dedupeKey: string;
+      tool: { pack: { id: string; version: string }; moduleId: string; toolId: string };
+    }[];
+  };
+  const receipt = file.receipts.find((item) => item.operationId === 'op-keyed');
+  assert.ok(receipt);
+  // 攻击者手里有 receipts.json 的身份字段，只差正文：按同一套拼法算裸散列。
+  const body = stableJson([
+    receipt.tool.pack.id,
+    receipt.tool.pack.version,
+    receipt.tool.moduleId,
+    receipt.tool.toolId,
+    receipt.sessionId,
+    baseExec.args,
+  ]);
+  const bare = createHash('sha256').update(body).digest('hex');
+  assert.notEqual(receipt.dedupeKey, bare, '去重键不能是正文的裸散列');
+  assert.equal(raw.includes(bare), false, '文件里任何位置都不该出现裸散列');
+  assert.match(receipt.dedupeKey, /^[0-9a-f]{64}$/);
+});
+
+test('静态前缀按计划顺序排模块，不按清单声明顺序（审查 M60）', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'z', inject: ['static_prefix'], priority: 5, tools: [], prompt: 'ZZZ 低优先级\n' }),
+      defaultModule({ id: 'a', inject: ['static_prefix'], priority: 50, tools: [], prompt: 'AAA 高优先级\n' }),
+    ],
+  });
+  const prefix = h.world.envPromptVars()?.['humanlike_static_prefix'] ?? '';
+  assert.ok(prefix.includes('AAA 高优先级'), prefix);
+  assert.ok(prefix.includes('ZZZ 低优先级'), prefix);
+  assert.ok(prefix.indexOf('AAA 高优先级') < prefix.indexOf('ZZZ 低优先级'), `按计划顺序：${prefix}`);
 });
 
 test('unless 里的 speaker 事实不 fail-open：speaker_unknown 时不挂载、exec 无数据', async (t) => {
@@ -1709,6 +1838,93 @@ test('重挂防重：stop→start 后旧队列项渲染成 null，不重复投�
   assert.match((await h.host.renderNext()) ?? '', /口风提示/);
 });
 
+test('start 期间 stop：不留 5 秒刷新定时器（审查 L25）', async (t) => {
+  const markerDir = tempDir('start-race-');
+  t.after(() => rmSync(markerDir, { recursive: true, force: true }));
+  const began = join(markerDir, 'began.txt');
+  const release = join(markerDir, 'release.txt');
+  const source = [
+    "import { existsSync, writeFileSync } from 'node:fs';",
+    "import { setTimeout as sleep } from 'node:timers/promises';",
+    'export async function run() {',
+    `  writeFileSync(${JSON.stringify(began)}, 'began');`,
+    `  while (!existsSync(${JSON.stringify(release)})) await sleep(20);`,
+    '  return {};',
+    '}',
+    '',
+  ].join('\n');
+
+  // 壳里只有刷新定时器用 setInterval：直接数真实计时器，不给壳另开测试缝。
+  const live = new Set<object>();
+  const realSet = globalThis.setInterval;
+  const realClear = globalThis.clearInterval;
+  globalThis.setInterval = ((_handler: () => void, ms: number) => {
+    const handle = { ms };
+    live.add(handle);
+    return handle;
+  }) as unknown as typeof globalThis.setInterval;
+  globalThis.clearInterval = ((handle: unknown) => {
+    live.delete(handle as object);
+  }) as unknown as typeof globalThis.clearInterval;
+  t.after(() => {
+    globalThis.setInterval = realSet;
+    globalThis.clearInterval = realClear;
+  });
+
+  const h = await harness(t, {
+    modules: [
+      defaultModule({
+        id: 'codey',
+        when: ['always'],
+        inject: ['turn_event'],
+        tools: [],
+        reads: ['probe.value'],
+        code: 'modules/codey/hook.mjs',
+      }),
+    ],
+    panelKeys: ['probe.value'],
+    code: { 'modules/codey/hook.mjs': source },
+    start: false,
+  });
+  const packDir = join(h.dataDir, 'humanlike-remake', 'packs', 'test-pack');
+  new IsolationStore(h.dataDir).choose('test-pack', contentHashOf(readPackDirectory(packDir)), 'worker');
+
+  const starting = h.world.start(h.host);
+  for (let round = 0; round < 200 && !existsSync(began); round += 1) await sleep(20);
+  assert.equal(existsSync(began), true, '包代码没有开始运行，用例前提不成立');
+  // start 停在 await 上时停用：这一代的 start 已经作废。
+  await h.world.stop();
+  writeFileSync(release, 'go');
+  await starting;
+  assert.equal(live.size, 0, 'stop 之后这一代 start 不能再补挂刷新定时器');
+
+  // 探针本身有效：正常启动确实建了一个定时器。
+  await h.world.start(h.host);
+  assert.equal(live.size, 1, '正常启动应当挂上一个刷新定时器');
+});
+
+test('start 抛错后自己拆干净：宿主不再被补挂附注（审查 L25）', async (t) => {
+  let armed = false;
+  let failed = false;
+  const h = await harness(t, {
+    modules: purePromptPack(),
+    start: false,
+    // 挂载之后才失败：宿主只作废租约、移出挂载表，不会调用 stop。
+    readLegacyGate: (botDir, phase) => {
+      if (armed && !failed && phase === 'refresh') {
+        failed = true;
+        throw new Error('启用位读不到');
+      }
+      return readLegacyEnableGate(botDir);
+    },
+  });
+  armed = true;
+  await assert.rejects(h.world.start(h.host), /启用位读不到/);
+  assert.equal(h.host.deferred.length, 0);
+  h.world.refresh();
+  assert.equal(h.host.deferred.length, 0, 'start 抛错后宿主已断开：刷新不再补挂附注');
+});
+
 test('附注入队失败不卡死：pushDeferred 抛错后下一次 start 仍能挂上', async (t) => {
   const h = await harness(t, { modules: purePromptPack(), failDeferredOnce: true });
   assert.equal(h.host.deferred.length, 0, '第一次入队失败，队列里没有悬挂项');
@@ -1716,6 +1932,24 @@ test('附注入队失败不卡死：pushDeferred 抛错后下一次 start 仍能
   await h.world.start(h.host);
   assert.equal(h.host.deferred.length, 1, '失败只清在途标记，下一次还能重新排队');
 
+  await pushIncoming(h.host, '在吗');
+  assert.match((await h.host.renderNext()) ?? '', /口风提示/);
+});
+
+test('附注入队失败后刷新就补挂，不必等下一次 start（审查 M61）', async (t) => {
+  const h = await harness(t, { modules: purePromptPack(), failDeferredOnce: true });
+  assert.equal(h.host.deferred.length, 0, '第一次入队失败，队列里没有悬挂项');
+  h.world.refresh();
+  assert.equal(h.host.deferred.length, 1, '刷新就补挂，不用重挂 World');
+  await pushIncoming(h.host, '在吗');
+  assert.match((await h.host.renderNext()) ?? '', /口风提示/);
+});
+
+test('宿主静默丢弃延迟项时 pending 不永久卡住（审查 M61）', async (t) => {
+  const h = await harness(t, { modules: purePromptPack(), dropDeferredOnce: true });
+  assert.equal(h.host.deferred.length, 0, '隐藏 World 会静默丢弃，队列里什么都没有');
+  for (let round = 0; round < 3; round += 1) h.world.refresh();
+  assert.equal(h.host.deferred.length, 1, '连续几轮没渲染就当成丢了，重新排一条');
   await pushIncoming(h.host, '在吗');
   assert.match((await h.host.renderNext()) ?? '', /口风提示/);
 });
@@ -2116,3 +2350,21 @@ test('台账损坏 fail-closed：exec、附注与静态前缀都按停用处理'
   assert.equal(isFailed(outcome), true);
   assert.match(textOf(outcome), /授权台账不可读/);
 });
+
+test('list 与 exec 都不忽略未知参数：拼错的键当场拒绝（审查 L26）', async (t) => {
+  const h = await harness(t, { grants: [{ toolId: 'lookup_local' }] })
+  // list 声明 additionalProperties:false：给参数就拒，不静默忽略。
+  const listed = await tool(h.world, TOOL_LIST).handler({ scope: 'all' }, callContext())
+  assert.ok(isFailed(listed))
+  assert.match(textOf(listed), /不接受参数/)
+  // exec 把 args 拼成 arg：不能当成「没给参数」而按默认值执行。
+  const misspelled = await callExec(h.world, {
+    operationId: 'op-typo',
+    packVersion: '0.1.0',
+    moduleId: 'lookup',
+    toolId: 'lookup_local',
+    arg: { term: '蓝灯' },
+  })
+  assert.ok(isFailed(misspelled))
+  assert.match(textOf(misspelled), /未知参数：arg/)
+})

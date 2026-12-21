@@ -227,3 +227,19 @@ test('unboundCapabilities：面板键按读取方判定（enabledBy 与 dependsO
     ['panel_key:b.enabled', 'panel_key:c.enabled'],
   )
 })
+
+test('面板键只被 module.reads 读：不算没有读取方', () => {
+  const files = [{ path: 'panel/fields.yaml', text: ORPHAN_PANEL.replace(/orphan/g, 'lookup') }]
+  const module: ModuleManifest = {
+    id: 'lookup',
+    when: ['always'],
+    unless: [],
+    inject: ['turn_event'],
+    prompt: 'modules/lookup/prompt.md',
+    tools: [],
+    reads: ['lookup.enabled'],
+  }
+  const book: Playbook = { ...playbook(), panel: 'panel/fields.yaml' }
+  const items = unboundCapabilities(book, [module], files)
+  assert.deepEqual(items.filter((item) => item.kind === 'panel_key'), [], JSON.stringify(items))
+})

@@ -763,7 +763,7 @@ test('工具 id 不合法：plan 就拒绝，不生成可确认的提案', (t) =
   const plan = h.manager.plan(source);
   assert.equal(plan.ok, false);
   if (!plan.ok) {
-    assert.equal(plan.code, 'invalid-tool-id');
+    // 共享校验器现在也认同一条 id 规则，先在静态闸拦下；原因仍要说清是 id 不合法。
     assert.match(plan.reason, /工具 id 不合法/);
   }
 });

@@ -244,6 +244,14 @@ const COMPONENT_PROPS: Readonly<Record<UiComponentType, readonly string[]>> = {
 /** 数据组件：search / filter 的 target 只能指向它们。 */
 const TARGETABLE_TYPES: readonly UiComponentType[] = ['table', 'timeline', 'list']
 
+/** 这个组件能不能挂 binding：节点编辑器的「添加绑定」按同一张封闭表出，不另抄一份。 */
+export function componentAllowsBinding(type: string): boolean {
+  return (
+    Object.hasOwn(COMPONENT_PROPS, type) &&
+    COMPONENT_PROPS[type as UiComponentType].includes('binding')
+  )
+}
+
 interface ParseContext {
   readonly view: UiViewContext
   readonly limits: UiLimits
@@ -540,6 +548,16 @@ function readFormFields(raw: unknown, ctx: ParseContext, field: string): UiFormF
       for (const option of item['options']) {
         if (!isNonEmptyString(option)) {
           problem(ctx, ERROR_CODES.UI_PROP, 'options 的每一项必须是非空字符串', itemField)
+          continue
+        }
+        // 选项既是显示文本也是提交值：超长直接拒绝，不靠渲染截断改掉它的值。
+        if ([...option].length > ctx.limits.maxLabelChars) {
+          problem(
+            ctx,
+            ERROR_CODES.UI_PROP,
+            `options 的每一项最多 ${ctx.limits.maxLabelChars} 字符`,
+            itemField,
+          )
           continue
         }
         if (options.includes(option)) {
@@ -1229,9 +1247,12 @@ function renderNode(node: UiNode, ctx: RenderContext): UiRenderNode {
         ...(node.text === undefined
           ? {}
           : { text: takeText(node.text, ctx.limits.maxTextChars, ctx.budget) }),
-        ...(value === undefined
-          ? { note: '值不可用' }
-          : { valueText: takeText(uiValueText(value), ctx.limits.maxTextChars, ctx.budget) }),
+        // 静态正文没有绑定：没有值可取，也就没有「值不可用」这回事。
+        ...(node.binding === undefined
+          ? {}
+          : value === undefined
+            ? { note: '值不可用' }
+            : { valueText: takeText(uiValueText(value), ctx.limits.maxTextChars, ctx.budget) }),
         ...(node.tone === undefined ? {} : { tone: node.tone }),
       }
     }

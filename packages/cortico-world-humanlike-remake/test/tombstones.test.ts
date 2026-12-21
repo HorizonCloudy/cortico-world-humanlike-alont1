@@ -5,10 +5,13 @@
  * - 换机/丢密钥/被篡改/截断时恢复闸 fail-closed（拒绝导入，而不是放行）。
  */
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { formatScope } from 'humanlike-playbook-schema';
 import { RecordIntegrity } from '../src/integrity.ts';
+import { stableJson } from '../src/util.ts';
 import {
   TombstoneLedger,
   deriveTombstoneKey,
@@ -115,4 +118,48 @@ test('文件级完整性：签名被改过时整份拒绝（不跳过坏条目�
   const reopened = new TombstoneLedger({ path, key: keyOf(7), integrity });
   assert.notEqual(reopened.status().problem, null);
   assert.equal(reopened.restoreGate().ok, false);
+});
+
+
+/* ── id 墓碑按作用域绑定（审查 H28） ─────────────────────────── */
+
+test('id 墓碑按作用域绑定：别的包/别的群同号数据不受影响', (t) => {
+  const path = inDir(t);
+  const ledger = new TombstoneLedger({ path, key: keyOf(11) });
+  ledger.record({ id: 'm1', text: SECRET_TEXT, scope: SCOPE });
+  assert.equal(ledger.isSuppressed({ id: 'm1', scope: SCOPE }).suppressed, true);
+  const otherPack = { pack: 'humanlike-other', location: { kind: 'group' as const, id: 'g1' } };
+  const otherGroup = { pack: PACK, location: { kind: 'group' as const, id: 'g2' } };
+  assert.equal(ledger.isSuppressed({ id: 'm1', scope: otherPack }).suppressed, false);
+  assert.equal(ledger.isSuppressed({ id: 'm1', scope: otherGroup }).suppressed, false);
+  // 正文比对本来就带范围：换包同正文也不压制。
+  assert.equal(
+    ledger.isSuppressed({ id: 'm9', text: SECRET_TEXT, scope: otherPack }).suppressed,
+    false,
+  );
+});
+
+test('旧版墓碑（idMac 不带作用域）仍压制：宁可多挡一条也不复活', (t) => {
+  const path = inDir(t);
+  const key = keyOf(12);
+  const secret = key.key;
+  assert.ok(secret);
+  const mac = (label: string, value: string): string =>
+    createHmac('sha256', secret).update(label + String.fromCharCode(0) + value).digest('hex');
+  const body = {
+    v: 1,
+    idMac: mac('id/v1', 'm1'),
+    scopeMac: mac('scope/v1', formatScope(SCOPE)),
+    at: 1,
+  };
+  const entry = { ...body, mac: mac('entry/v1', stableJson(body)) };
+  writeFileSync(path, JSON.stringify({ version: 1, entries: [entry] }));
+  const ledger = new TombstoneLedger({ path, key });
+  const verdict = ledger.isSuppressed({
+    id: 'm1',
+    scope: { pack: 'humanlike-other', location: { kind: 'group', id: 'zz' } },
+  });
+  assert.equal(verdict.suppressed, true);
+  assert.match(verdict.reason ?? '', /旧版墓碑/);
+  assert.deepEqual(ledger.restoreGate(), { ok: true });
 });

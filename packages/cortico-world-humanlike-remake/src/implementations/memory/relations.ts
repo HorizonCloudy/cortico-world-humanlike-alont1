@@ -394,11 +394,13 @@ export function driftHints(
   const hints: Array<{ magnitude: number; id: string; text: string }> = [];
 
   for (const edge of Object.values(data.edges)) {
-    if (only !== undefined && !only.has(edge.a) && !only.has(edge.b)) continue;
-    const delta = edge.drift;
-    if (Math.abs(delta) < 2) continue;
+    // 两端都要在场：只认一端会把不在场的人名带进提示。
+    if (only !== undefined && (!only.has(edge.a) || !only.has(edge.b))) continue;
     const nowCount = edge.weekly[current] ?? 0;
     const beforeCount = edge.weekly[previous] ?? 0;
+    // edge.drift 是上次重建那一周存的：跨周后按当前两周重算，不拿旧差值配新次数。
+    const delta = nowCount - beforeCount;
+    if (Math.abs(delta) < 2) continue;
     hints.push({
       magnitude: Math.abs(delta),
       id: edge.id,
@@ -417,7 +419,9 @@ export function driftHints(
         text: `最近互动${delta > 0 ? '变多' : '变少'}：${vector.personId}（本周 ${nowCount} 条，上周 ${beforeCount} 条）`,
       });
     }
-    if (vector.drift >= 0.25) {
+    // 质心只在重建时存在：drift 不是本周算的就不报，免得拿上周的漂移当本周的。
+    const driftWeek = data.derivedAt === undefined ? undefined : isoWeekKey(data.derivedAt);
+    if (driftWeek === current && vector.drift >= 0.25) {
       hints.push({
         magnitude: vector.drift * 10,
         id: `drift:${vector.personId}`,
@@ -432,10 +436,17 @@ export function driftHints(
 }
 
 /** 一个人最常出现的词：从本人记录分词统计，给面板与审核候选解释用。 */
-export function topTermsOf(data: MemoryData, personId: string, limit = 5): string[] {
+export function topTermsOf(
+  data: MemoryData,
+  personId: string,
+  limit = 5,
+  accept?: (record: MemoryRecord) => boolean,
+): string[] {
   const counts = new Map<string, number>();
   for (const record of data.records) {
     if (record.personId !== personId) continue;
+    // 调用方可以限定作用域：派生印象不能把别的群或私聊的原话带过来。
+    if (accept !== undefined && !accept(record)) continue;
     for (const term of record.text.toLowerCase().split(/[^0-9a-z\u3400-\u9fff]+/u)) {
       if (term.length < 2 || term.length > 12) continue;
       counts.set(term, (counts.get(term) ?? 0) + 1);

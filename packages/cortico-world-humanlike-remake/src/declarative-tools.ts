@@ -159,6 +159,7 @@ export function declarativeToolImplementation(env: DeclarativeToolEnv): Register
               authorizedLevel: env.authorizedLevel,
               facts: env.facts,
               evaluable: env.evaluable,
+              ...(env.collections === undefined ? {} : { collections: env.collections }),
               ...(env.signal === undefined ? {} : { signal: env.signal }),
               ...(env.stateObserver === undefined ? {} : { stateObserver: env.stateObserver }),
               blocked: env.blocked,
@@ -169,18 +170,11 @@ export function declarativeToolImplementation(env: DeclarativeToolEnv): Register
         ...result.emissions,
         ...(machineResult?.emissions ?? []),
       ]
-      const dispatched =
-        emissions.length === 0 ? undefined : env.dispatchEvents?.(emissions)
       const finalValues = { ...result.values, ...(machineResult?.values ?? {}) }
       const template =
         tool.result === undefined
           ? ''
           : renderToolResult(tool.result, declarations, finalValues, args)
-      const summary = [result.text, machineResult?.text ?? '', dispatched?.text ?? '']
-        .filter((part) => part !== '')
-        .join('\n\n')
-      const text = composeReceipt(template, summary, limits)
-
       const executed =
         result.steps.filter((step) => step.status === 'executed').length +
         (machineResult?.steps.filter((step) => step.status === 'executed').length ?? 0)
@@ -189,6 +183,13 @@ export function declarativeToolImplementation(env: DeclarativeToolEnv): Register
         result.kind === 'stopped' ||
         machineResult?.kind === 'failed' ||
         machineResult?.kind === 'stopped'
+      // 序列没跑完就不再派发事件：失败之后不能再产生新的副作用。
+      const dispatched =
+        incomplete || emissions.length === 0 ? undefined : env.dispatchEvents?.(emissions)
+      const summary = [result.text, machineResult?.text ?? '', dispatched?.text ?? '']
+        .filter((part) => part !== '')
+        .join('\n\n')
+      const text = composeReceipt(template, summary, limits)
       if (incomplete) {
         // 一个动作都没执行：确定失败、没有副作用，允许换新 operationId。
         if (executed === 0) return { text, failed: true }

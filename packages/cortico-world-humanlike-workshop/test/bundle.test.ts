@@ -33,6 +33,7 @@ import {
   templateFiles,
 } from '../src/index.ts';
 import { bundleDigest, type BundleContent } from '../src/bundle.ts';
+import { resolveBundleReadPath } from '../src/bundle-files.ts';
 import { call, callContext, harness, isFailed, textOf } from './helpers/harness.ts';
 import { tempDir, writeDraft } from './helpers/draft.ts';
 import {
@@ -782,4 +783,22 @@ test('读取 bundle 的路径经符号链接越界：拒绝', async (t) => {
   assert.ok(isFailed(outcome));
   assert.match(textOf(outcome), /\[E_BUNDLE_PATH\]/);
   assert.match(textOf(outcome), /允许目录之外/);
+});
+
+
+test('导出根自己是 junction 时相对 bundle 路径也拒读（审查 M49）', (t) => {
+  const dataDir = tempDir('workshop-bundle-link-');
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const outside = tempDir('workshop-bundle-outside-');
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  writeFileSync(join(outside, 'pkg.json'), '{}', 'utf8');
+  mkdirSync(join(dataDir, 'humanlike-workshop'), { recursive: true });
+  try {
+    symlinkSync(outside, exportsDir(dataDir), 'junction');
+  } catch {
+    t.skip('本机不允许建 junction');
+    return;
+  }
+  const guarded = resolveBundleReadPath(dataDir, 'pkg.json');
+  assert.equal(guarded.ok, false, '导出根指到数据目录外时不能读');
 });

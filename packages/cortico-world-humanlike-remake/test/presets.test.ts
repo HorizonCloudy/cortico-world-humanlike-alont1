@@ -5,7 +5,7 @@
  * 矩阵与策略的纯函数来自壳的 presets.ts；面板与挂载行为走假宿主上的真实壳。
  */
 import assert from 'node:assert/strict';
-import { cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { panelDefaults } from 'humanlike-playbook-schema';
@@ -311,6 +311,50 @@ test('切换前预览工具、留存、网络与后台行为；确认后保存�
   assert.equal(undone.preset, 'custom');
   assert.equal(settingsJson(h).panel[DEFAULT_PACK_ID].preset, 'custom');
   await assert.rejects(() => invokePanel(h, 'undoPreset'), /没有可撤销/);
+});
+
+/** 旧档导入：唯一一条「改预设但不登记撤销快照」的写入路径。 */
+async function importLegacyPreset(h: DefaultHarness, preset: PresetName): Promise<void> {
+  writeFileSync(
+    join(h.botDir, 'config.json'),
+    JSON.stringify({ worlds: { humanlike: { enabled: false, preset } } }),
+  );
+  mkdirSync(join(h.dataDir, 'humanlike'), { recursive: true });
+  writeFileSync(join(h.dataDir, 'humanlike', 'affinity.json'), JSON.stringify({ people: { u1: {} } }));
+  const preview = (await invokePanel(h, 'previewLegacyImport')) as Record<string, any>;
+  assert.equal(preview.ok, true, JSON.stringify(preview));
+  const imported = (await invokePanel(h, 'importLegacy', [preview.token])) as Record<string, any>;
+  assert.equal(imported.ok, true, JSON.stringify(imported));
+  assert.equal(settingsJson(h).panel[DEFAULT_PACK_ID].preset, preset);
+}
+
+test('预览之后预设被别的操作改过：旧令牌算不出这次的差异，必须重新预览', async (t) => {
+  const h = await harness(t, { readTools: ALL_READ_TOOLS });
+  const daily = (await invokePanel(h, 'previewPreset', ['daily'])) as Record<string, any>;
+  await invokePanel(h, 'applyPreset', ['daily', daily.token]);
+
+  const preview = (await invokePanel(h, 'previewPreset', ['companion'])) as Record<string, any>;
+  assert.equal(preview.from, 'daily');
+  await importLegacyPreset(h, 'roleplay');
+
+  await assert.rejects(
+    () => invokePanel(h, 'applyPreset', ['companion', preview.token]),
+    /预设或包内容已经变了/,
+  );
+  assert.equal(settingsJson(h).panel[DEFAULT_PACK_ID].preset, 'roleplay', '被拒的确认不许写盘');
+});
+
+test('撤销之前预设被别的操作改过：撤销已不是回到上一步，直接失效', async (t) => {
+  const h = await harness(t, { readTools: ALL_READ_TOOLS });
+  const daily = (await invokePanel(h, 'previewPreset', ['daily'])) as Record<string, any>;
+  await invokePanel(h, 'applyPreset', ['daily', daily.token]);
+  await importLegacyPreset(h, 'companion');
+
+  await assert.rejects(() => invokePanel(h, 'undoPreset'), /被别的操作改过/);
+  assert.equal(settingsJson(h).panel[DEFAULT_PACK_ID].preset, 'companion', '失效的撤销不许写盘');
+  // 快照同时清掉：再点一次只说「没有可撤销」，不会把 companion 顶回 daily。
+  await assert.rejects(() => invokePanel(h, 'undoPreset'), /没有可撤销/);
+  assert.equal(settingsJson(h).panel[DEFAULT_PACK_ID].preset, 'companion');
 });
 
 /* ── rpBoost ────────────────────────────────────────────────── */

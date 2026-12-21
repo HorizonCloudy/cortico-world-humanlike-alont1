@@ -55,7 +55,7 @@ import {
   type ScopeDescriptor,
   type StateDeclaration,
 } from 'humanlike-playbook-schema'
-import type { DataPlanePort } from './data-plane.ts'
+import { deletionRefusals, type DataPlanePort } from './data-plane.ts'
 import { integrityError, type RecordIntegrity } from './integrity.ts'
 import type { ImplementationState } from './state.ts'
 import { isRecord, stableJson } from './util.ts'
@@ -155,6 +155,11 @@ export interface DeclarativeCollectionOptions {
   readonly sources?: readonly string[]
   /** 行 id 生成器；缺省随机 8 字节。测试可以注入确定性序列。 */
   readonly newId?: () => string
+  /**
+   * 允许动包级行。只有面板显式 confirmPack 时才给 true。
+   * 判据按「这一行的范围」算，所以窄请求不能顺手改包级数据。
+   */
+  readonly allowPackLevel?: boolean
 }
 
 interface CollectionIndexFile {
@@ -579,6 +584,8 @@ export class DeclarativeCollectionStore {
     const key = collectionRowKey(name, id)
     const scope = { ...this.options.request }
     const packLevel = isPackLevelScope(scope)
+    const confirmed = this.packLevelBlocked(scope)
+    if (confirmed !== undefined) throw new Error(`写集合被拒：${confirmed}`)
     const decision = this.decide(declaration, scope, 'write', {
       id,
       fields,
@@ -648,6 +655,8 @@ export class DeclarativeCollectionStore {
       throw new Error(`本包集合总量将超过上限 ${limits.maxTotalBytes} 字节`)
     }
     const packLevel = isPackLevelScope(row.scope)
+    const confirmed = this.packLevelBlocked(row.scope)
+    if (confirmed !== undefined) throw new Error(`改集合被拒：${confirmed}`)
     const decision = this.decide(declaration, row.scope, 'write', {
       id,
       at: row.at,
@@ -687,6 +696,8 @@ export class DeclarativeCollectionStore {
       return { removed: false, reason: '这一行已经不在存档里（索引已清理）' }
     }
     const packLevel = isPackLevelScope(row.scope)
+    const confirmed = this.packLevelBlocked(row.scope)
+    if (confirmed !== undefined) return { removed: false, reason: confirmed }
     const decision = this.decide(declaration, row.scope, 'delete', {
       id,
       at: row.at,
@@ -701,7 +712,7 @@ export class DeclarativeCollectionStore {
     }
     const deletion = this.options.dataPlane?.deletion
     if (deletion !== undefined) {
-      deletion.onDelete({
+      const report = deletion.onDelete({
         records: [
           {
             id: collectionTombstoneId(this.options.packId, this.options.moduleId, name, key),
@@ -711,6 +722,10 @@ export class DeclarativeCollectionStore {
         ],
         scope: row.scope,
       })
+      // 同上：墓碑没记下就不删行，留着可再试。
+      if (report !== undefined && report.tombstones < 1) {
+        return { removed: false, reason: `墓碑没记下，先不删：${deletionRefusals(report) ?? '未知原因'}` }
+      }
     }
     // 先删索引再删值：中途失败最坏留下孤儿值（墓碑已压着它），不会留下悬空索引。
     this.dropIndexEntry(declaration, key)
@@ -830,7 +845,18 @@ export class DeclarativeCollectionStore {
     }
   }
 
-  /** 保留期清理：只删已过期的行；返回删掉的条数。过期判定不依赖用户是否再看它。 */
+  /** 包级行只在调用方显式确认后才动；返回原因即拒绝。 */
+  private packLevelBlocked(scope: ScopeDescriptor): string | undefined {
+    return isPackLevelScope(scope) && this.options.allowPackLevel !== true
+      ? '包级数据要显式确认（confirmPack）后才改'
+      : undefined
+  }
+
+  /**
+   * 保留期清理：只删已过期、且本次请求范围能删的行；返回删掉的条数。
+   * 范围外与未确认的包级行留在索引里，不清。坏行抛出时没处理到的条目原样留着：
+   * 宁可留孤儿值，也不留悬空索引（悬空索引会让整页读与导出直接抛错）。
+   */
   sweep(): number {
     let removed = 0
     for (const declaration of this.options.declarations) {
@@ -840,23 +866,44 @@ export class DeclarativeCollectionStore {
       const entries = this.readIndex(declaration)
       const kept: CollectionIndexEntry[] = []
       let changed = false
-      for (const entry of entries) {
-        const row = this.rowFileOf(declaration, entry.key, { id: entry.id, scope: entry.scope })
-        // 以行里的时刻为准：索引与值不同步时（写索引失败）不提前清掉新值。
-        const at = row?.at ?? entry.at
-        if (at >= cutoff) {
-          kept.push(entry)
-          continue
+      let cursor = 0
+      try {
+        for (; cursor < entries.length; cursor += 1) {
+          const entry = entries[cursor]!
+          const row = this.rowFileOf(declaration, entry.key, { id: entry.id, scope: entry.scope })
+          // 以行里的时刻为准：索引与值不同步时（写索引失败）不提前清掉新值。
+          const at = row?.at ?? entry.at
+          if (at >= cutoff) {
+            kept.push(entry)
+            continue
+          }
+          const scope = row?.scope ?? entry.scope
+          if (this.packLevelBlocked(scope) !== undefined) {
+            kept.push(entry)
+            continue
+          }
+          // 清理是保留期机制本身：不传 at，免得保留期挡住自己的清理；作用域/主体仍照判。
+          const decision = this.decide(declaration, scope, 'delete', {
+            id: entry.id,
+            ...(row === undefined ? {} : { fields: row.fields }),
+            packLevel: isPackLevelScope(scope),
+          })
+          if (!decision.allowed) {
+            kept.push(entry)
+            continue
+          }
+          changed = true
+          if (row !== undefined) {
+            const remove = this.options.state.remove
+            if (remove === undefined) throw new Error('当前集合存储不支持删除')
+            remove.call(this.options.state, collectionValueName(declaration.name, entry.key))
+            removed += 1
+          }
         }
-        if (row !== undefined) {
-          const remove = this.options.state.remove
-          if (remove === undefined) throw new Error('当前集合存储不支持删除')
-          remove.call(this.options.state, collectionValueName(declaration.name, entry.key))
-          removed += 1
-        }
-        changed = true
+      } finally {
+        for (; cursor < entries.length; cursor += 1) kept.push(entries[cursor]!)
+        if (changed) this.writeIndex(declaration, kept)
       }
-      if (changed) this.writeIndex(declaration, kept)
     }
     return removed
   }
@@ -1090,6 +1137,7 @@ function storeOf(
   env: CollectionsPanelEnvironment,
   binding: CollectionBinding,
   request: ScopeDescriptor,
+  allowPackLevel = false,
 ): DeclarativeCollectionStore {
   return new DeclarativeCollectionStore({
     packId: env.packId,
@@ -1103,6 +1151,7 @@ function storeOf(
     ...(env.retentionDays === undefined ? {} : { retentionDays: env.retentionDays }),
     usage: env.usage,
     sources: ['collections-panel'],
+    allowPackLevel,
   })
 }
 
@@ -1154,6 +1203,18 @@ function catalogRow(binding: CollectionBinding, env: CollectionsPanelEnvironment
  * - sweep({ scope?, confirmPack? })
  * 写方法先过写权与模块停用判据；包级范围默认只读，必须 confirmPack。
  */
+/** 数据集合面板的八个方法。分派就在下面，名单与它一一对应。 */
+export const COLLECTIONS_PANEL_METHODS = [
+  'list',
+  'get',
+  'add',
+  'update',
+  'remove',
+  'clear',
+  'export',
+  'sweep',
+] as const;
+
 export function invokeCollectionsPanel(
   env: CollectionsPanelEnvironment,
   method: string,
@@ -1228,7 +1289,7 @@ export function invokeCollectionsPanel(
     if (isPackLevelScope(request) && record['confirmPack'] !== true) {
       throw new Error('包级范围只读：请给出更窄的 scope（位置/会话/主体），或显式 confirmPack')
     }
-    const store = storeOf(env, binding, request)
+    const store = storeOf(env, binding, request, record['confirmPack'] === true)
     const row = store.add(binding.declaration.name, record['value'])
     return { ok: true, row }
   }
@@ -1242,7 +1303,7 @@ export function invokeCollectionsPanel(
     if (isPackLevelScope(request) && record['confirmPack'] !== true) {
       throw new Error('包级范围只读：请给出更窄的 scope（位置/会话/主体），或显式 confirmPack')
     }
-    const store = storeOf(env, binding, request)
+    const store = storeOf(env, binding, request, record['confirmPack'] === true)
     const row = store.update(binding.declaration.name, requiredText(record, 'id'), record['value'])
     return { ok: true, row }
   }
@@ -1256,7 +1317,7 @@ export function invokeCollectionsPanel(
     if (isPackLevelScope(request) && record['confirmPack'] !== true) {
       throw new Error('包级范围只读：请给出更窄的 scope（位置/会话/主体），或显式 confirmPack')
     }
-    const store = storeOf(env, binding, request)
+    const store = storeOf(env, binding, request, record['confirmPack'] === true)
     const result = store.remove(binding.declaration.name, requiredText(record, 'id'))
     return { ok: true, ...result }
   }
@@ -1280,7 +1341,7 @@ export function invokeCollectionsPanel(
     const refused: string[] = []
     for (const binding of bindings) {
       requireWritable(env, binding.moduleId)
-      const store = storeOf(env, binding, request)
+      const store = storeOf(env, binding, request, record['confirmPack'] === true)
       for (const entry of store.readIndex(binding.declaration)) {
         if (exactScope !== undefined && !sameScope(entry.scope, exactScope)) continue
         const result = store.remove(binding.declaration.name, entry.id)
@@ -1310,15 +1371,23 @@ export function invokeCollectionsPanel(
       ...bindings.map((binding) => collectionLimitsOf(binding.declaration).maxExportBytes),
       Number.POSITIVE_INFINITY,
     )
+    let remaining = maxBytes
     for (const binding of bindings) {
-      const store = storeOf(env, binding, request)
-      const result = store.exportAll(maxBytes)
+      if (remaining <= 0) {
+        truncated = true
+        reasons.push('导出总量已到上限，剩下的集合这次没导')
+        break
+      }
+      const store = storeOf(env, binding, request, record['confirmPack'] === true)
+      const result = store.exportAll(remaining)
+      remaining -= result.bytes
       if (result.truncated) {
         truncated = true
         if (result.reason !== undefined) reasons.push(result.reason)
       }
       for (const section of result.sections) {
-        sections.push({ name: `${section.module}.${section.collection}`, scope: request, count: section.rows.length })
+        // 分隔符用冒号：id 本身可以带点，用点会让 m1 + x.y 与 m1.x + y 撞成同一段。
+        sections.push({ name: `${section.module}:${section.collection}`, scope: request, count: section.rows.length })
         collections.push({ module: section.module, collection: section.collection, rows: section.rows })
       }
     }
@@ -1346,9 +1415,10 @@ export function invokeCollectionsPanel(
       throw new Error('包级范围只读：请给出更窄的 scope（位置/会话/主体），或显式 confirmPack')
     }
     let removed = 0
-    for (const binding of env.bindings.filter((item) => item.declaration.panel)) {
+    // 清理不看 panel：面板隐藏的集合也有保留期，否则旧行永远占着条数与字节上限。
+    for (const binding of env.bindings) {
       requireWritable(env, binding.moduleId)
-      const store = storeOf(env, binding, request)
+      const store = storeOf(env, binding, request, record['confirmPack'] === true)
       removed += store.sweep()
     }
     return {

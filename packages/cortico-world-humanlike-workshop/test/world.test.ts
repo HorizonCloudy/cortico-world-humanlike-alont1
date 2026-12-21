@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -33,8 +33,10 @@ import {
   resolveDraftsRoot,
   templateFiles,
 } from '../src/index.ts';
+import { DESK_PANEL_ID } from '../src/desk.ts';
 import { call, callContext, harness, isFailed, textOf } from './helpers/harness.ts';
 import { tempDir, writeDraft } from './helpers/draft.ts';
+import { exportsDir } from './helpers/bundle.ts';
 
 const PACKAGE_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -117,6 +119,13 @@ test('定义与 describe.json 一致：十四个工具的声明顺序与标签',
     'write',
     'write',
   ]);
+
+  // README 的工具表跟着真实工具面走：十四个都要有一行，开头的数量也要对（审查 L34）。
+  const readme = readFileSync(join(PACKAGE_DIR, 'README.md'), 'utf8');
+  for (const name of names) {
+    assert.ok(readme.includes(`| \`${name}\` |`), `README 工具表要有 ${name} 这一行`);
+  }
+  assert.ok(readme.includes(`共 ${names.length} 个工具`), 'README 开头的工具数量与声明一致');
 });
 
 test('十四个工具都能在假宿主上跑', async (t) => {
@@ -562,7 +571,7 @@ test('validate 参数：files 与 draft 只能给一个，三者至少给一个'
   assert.match(textOf(neither), /必须给 files、draft 或 composition/);
 });
 
-test('webUi：配置组用 worlds.humanlike-workshop.* 路径，状态与账户面板可读', async (t) => {
+test('webUi：配置组用 worlds.humanlike-workshop.* 路径，五个抽屉与转发的状态账户可读', async (t) => {
   const h = await harness(t);
   const decl = h.world.webUi();
   assert.equal(decl.config?.[0]?.id, 'world:humanlike-workshop');
@@ -576,10 +585,11 @@ test('webUi：配置组用 worlds.humanlike-workshop.* 路径，状态与账户�
     'worlds.humanlike-workshop.login.redirectUri',
     'worlds.humanlike-workshop.login.githubClientId',
   ]);
-  const panel = decl.panels?.find((item) => item.id === 'status');
-  assert.match(panel?.description ?? '', /author/);
-  assert.match(panel?.description ?? '', /authorSource/);
-  assert.ok(decl.panels?.some((item) => item.id === 'account'), '账户面板应声明');
+  assert.deepEqual((decl.panels ?? []).map((item) => item.id), [DESK_PANEL_ID]);
+  const panel = decl.panels?.find((item) => item.id === DESK_PANEL_ID);
+  assert.match(panel?.description ?? '', /状态/);
+  assert.match(panel?.description ?? '', /制作者身份/);
+  assert.ok(!decl.panels?.some((item) => item.id === 'account'), 'account 不再对宿主声明');
   const identityLamp = decl.lamps?.find((lamp) => lamp.label === '身份');
   assert.match(identityLamp?.hint ?? '', /手填/);
   const state = (await decl.invoke?.('status', 'state', [])) as {
@@ -598,8 +608,43 @@ test('webUi：配置组用 worlds.humanlike-workshop.* 路径，状态与账户�
   assert.equal(state.login.enabled, false);
   assert.equal(state.login.supported, false);
 
-  const accountState = (await decl.invoke?.('account', 'state', [])) as {
+  const accountState = (await decl.invoke?.(DESK_PANEL_ID, 'call', ['account', 'state', []])) as {
     login: { supported: boolean };
   };
   assert.equal(accountState.login.supported, false);
+});
+
+
+test('白名单目录里的 junction 不算白名单：按真实路径判定（审查 H32）', async (t) => {
+  const allowed = tempDir('workshop-allowed-');
+  const secret = tempDir('workshop-secret-');
+  t.after(() => {
+    rmSync(allowed, { recursive: true, force: true });
+    rmSync(secret, { recursive: true, force: true });
+  });
+  writeDraft(secret, 'leaked', minimalPackFiles());
+  const link = join(allowed, 'leak');
+  try {
+    symlinkSync(secret, link, 'junction');
+  } catch {
+    t.skip('当前平台/权限不支持创建 junction');
+    return;
+  }
+  const h = await harness(t, { allowedRoots: [allowed] });
+  const out = await call(h.world, TOOL_VALIDATE, { draft: link });
+  assert.equal(isFailed(out), true, 'junction 指到白名单之外必须被拒');
+  assert.match(textOf(out), /不在允许目录内/);
+})
+
+
+test('未启用时连数据目录内的绝对 out 也不写（审查 M50）', async (t) => {
+  const h = await harness(t, { enabled: false });
+  const inside = join(exportsDir(h.dataDir), 'x.humanlike.json');
+  const outcome = await call(h.world, TOOL_EXPORT, {
+    files: minimalPackFiles(),
+    out: inside,
+  });
+  assert.ok(isFailed(outcome), textOf(outcome));
+  assert.match(textOf(outcome), /未启用/);
+  assert.equal(existsSync(inside), false, '未启用时不在数据目录里写文件');
 });

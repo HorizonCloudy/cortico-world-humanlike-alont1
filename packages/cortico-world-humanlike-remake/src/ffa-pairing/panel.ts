@@ -23,6 +23,15 @@ function requireConsent(method: string, args: readonly unknown[]): void {
   }
 }
 
+/** FFA 配对面板的五个方法。分派就在下面，名单与它一一对应。 */
+export const FFA_PAIRING_PANEL_METHODS = [
+  'status',
+  'begin',
+  'poll',
+  'confirm',
+  'release',
+] as const;
+
 export async function invokeFfaPairing(
   pairing: FfaPairing,
   method: string,

@@ -464,6 +464,8 @@ export function applySourceEdits(
 
   const output = [...files]
   const problems: SourceProblem[] = []
+  // 上限是「一次改动里所有值」的总量：按文件各算一份等于放宽上百倍。
+  let bytes = 0
 
   for (const [file, fileEdits] of byFile) {
     const index = output.findIndex((item) => item.path === file)
@@ -494,7 +496,6 @@ export function applySourceEdits(
     }
 
     let failed = false
-    let bytes = 0
     for (const [editIndex, edit] of fileEdits.entries()) {
       const label = `edits[${editIndex}]`
       const pathProblem = sourcePathProblem(edit.path)

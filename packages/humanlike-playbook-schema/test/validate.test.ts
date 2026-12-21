@@ -494,3 +494,53 @@ test('模块 UI 与 UI 脚本：必须引用根清单声明过的对应类别，
   const wrongCodes = codes(run([...wrongKind, ui, script, code]))
   assert.ok(wrongCodes.includes(ERROR_CODES.UI_DECL), JSON.stringify(wrongCodes))
 })
+
+
+/* ── 绑定工具 id 与 number 面板值（审查 M85 / M86） ───────────── */
+
+test('绑定工具 id 与声明式工具同一套规则：保留名与带空格的 id 都被拒', () => {
+  for (const id of ['humanlike_exec', 'has space']) {
+    const files = edit(base(), 'modules/lookup/module.yaml', 'id: lookup_local', `id: ${id}`)
+    const result = run(files)
+    assert.equal(result.ok, false, `绑定 id ${id} 应被拒`)
+    assert.ok(codes(result).includes(ERROR_CODES.TOOL_SHAPE), JSON.stringify(codes(result)))
+  }
+})
+
+test('number 面板字段拒绝 .nan / .inf：夹取不会把合法存量算成 NaN', () => {
+  const numberField = (extra) => [
+    'lookup.budget:',
+    '  type: number',
+    '  default: 400',
+    ...extra,
+    '  label: 预算',
+    '  description: 附注预算',
+    '  storage: 壳的设置命名空间',
+    '  privacy: 不读取聊天以外的数据',
+    '  recover: 面板里改回来',
+    '',
+  ].join('\n')
+  for (const extra of [[], ['  min: .nan'], ['  max: .inf'], ['  min: .inf', '  max: .nan']]) {
+    const files = base().map((file) =>
+      file.path === 'panel/fields.yaml' ? { ...file, text: file.text + numberField(extra) } : file,
+    )
+    const withDefault = extra.length === 0
+      ? files.map((file) =>
+          file.path === 'panel/fields.yaml'
+            ? { ...file, text: file.text.replace('  default: 400', '  default: .nan') }
+            : file,
+        )
+      : files
+    const result = run(withDefault)
+    assert.equal(result.ok, false, `非有限数字应被拒：${extra.join(' ')}`)
+    assert.ok(codes(result).includes(ERROR_CODES.PANEL_FIELD), JSON.stringify(codes(result)))
+  }
+  // 有限数字仍然通过。
+  const ok = base().map((file) =>
+    file.path === 'panel/fields.yaml'
+      ? { ...file, text: file.text + numberField(['  min: 80', '  max: 1200']) }
+      : file,
+  )
+  const result = run(ok)
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
+})

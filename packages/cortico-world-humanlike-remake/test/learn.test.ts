@@ -444,3 +444,77 @@ test('learn 经壳读同包 affinity 档案：private: 前缀归一化，force �
   assert.match(textOf(fresh), /记住了/);
   assert.doesNotMatch(textOf(fresh), /（人物档案正本：/);
 });
+
+
+/* ── 跨作用域覆盖与删除（审查 H14 / H29） ────────────────────── */
+
+/** 三个说话面共用一份档案：A 私聊、B 私聊、A 在群 g1。 */
+function sharedScopes(): {
+  readonly a: ImplementationContext;
+  readonly b: ImplementationContext;
+  readonly group: ImplementationContext;
+  readonly notes: () => Array<{ key: string; meaning: string; scope?: unknown }>;
+} {
+  const base = fixture();
+  const as = (senderKeys: string[], speakerIds: string[]): ImplementationContext => ({
+    ...base.ctx,
+    senderKeys: new Set(senderKeys),
+    speakerIds: new Set(speakerIds),
+  });
+  return {
+    a: as(['private:u-a'], ['u-a']),
+    b: as(['private:u-b'], ['u-b']),
+    group: as(['group:g1'], ['u-a']),
+    notes: () => {
+      const raw = base.files.get('learn') as { notes?: Array<{ key: string; meaning: string }> };
+      return raw?.notes ?? [];
+    },
+  };
+}
+
+test('同 kind 同 key 不覆盖别人的私聊笔记：各作用域各一条', async () => {
+  const s = sharedScopes();
+  await run('builtin.learn_note', { kind: 'term', key: '暗号', meaning: 'A的暗号' }, s.a);
+  await run('builtin.learn_note', { kind: 'term', key: '暗号', meaning: 'B的暗号' }, s.b);
+  assert.equal(s.notes().length, 2);
+  assert.deepEqual(s.notes().map((note) => note.meaning), ['A的暗号', 'B的暗号']);
+  // A 自己仍能更新，B 的那条不受影响。
+  await run('builtin.learn_note', { kind: 'term', key: '暗号', meaning: 'A改的' }, s.a);
+  assert.equal(s.notes().length, 2);
+  assert.deepEqual(s.notes().map((note) => note.meaning), ['A改的', 'B的暗号']);
+});
+
+test('相近提示不列别人作用域里的 key', async () => {
+  const s = sharedScopes();
+  await run('builtin.learn_note', { kind: 'term', key: '紫罗兰暗号', meaning: 'A的' }, s.a);
+  const text = await run('builtin.learn_note', { kind: 'term', key: '紫罗兰', meaning: 'B的' }, s.b);
+  assert.ok(!text.includes('紫罗兰暗号'), `不该列出别人的笔记名：${text}`);
+});
+
+test('forget 只删本作用域命中的那条：同 key 在别处还留着', async () => {
+  const s = sharedScopes();
+  await run('builtin.learn_note', { kind: 'term', key: '暗号', meaning: '私聊的' }, s.a);
+  await run('builtin.learn_note', { kind: 'term', key: '暗号', meaning: '群里的' }, s.group);
+  assert.equal(s.notes().length, 2);
+  const text = await run('builtin.learn_forget', { key: '暗号' }, s.group);
+  assert.match(text, /删掉了1条/);
+  assert.equal(s.notes().length, 1);
+  assert.equal(s.notes()[0].meaning, '私聊的');
+});
+
+
+test('认不出位置时按会话存：本会话仍能召回与删除（审查 M45）', async () => {
+  const { ctx } = fixture();
+  // 未知的发送者键前缀 + 唯一发言人：作用域只剩会话与主体。
+  const unknownCtx = { ...ctx, senderKeys: new Set(['weird:xyz']) };
+  const noted = await run(
+    'builtin.learn_note',
+    { kind: 'term', key: '暗号', meaning: '桂花' },
+    unknownCtx,
+  );
+  assert.doesNotMatch(noted, /失败|拒/);
+  const recalled = await run('builtin.learn_recall', {}, unknownCtx);
+  assert.match(recalled, /暗号/, `本会话要能召回：${recalled}`);
+  const forgot = await run('builtin.learn_forget', { key: '暗号' }, unknownCtx);
+  assert.match(forgot, /删掉了/, `本会话要能删除：${forgot}`);
+});

@@ -14,8 +14,9 @@ import { isAlias, isMap, isScalar, isSeq } from 'yaml'
 import { MAX_FILE_BYTES, TRIGGER_VOCABULARY } from './constants.ts'
 import {
   MAX_ALIAS_COUNT,
-  MODULE_FILE_PATTERN,
+  declaredModulePaths,
   documentRecord,
+  isModuleFile,
   parseFormDocument,
   sameValue,
 } from './form.ts'
@@ -31,6 +32,7 @@ import {
   UI_COMPONENT_TYPES,
   UI_CONTAINER_TYPES,
   UI_FORM_FIELD_TYPES,
+  componentAllowsBinding,
 } from './ui.ts'
 import type { PackFile, ValidateOptions, ValidationIssue } from './types.ts'
 import { validatePack } from './validate.ts'
@@ -467,39 +469,60 @@ function readCondition(
       }
     }
 
-    const key = CONDITION_GROUP_KEYS.find((item) => Object.hasOwn(raw, item))
-    if (key !== undefined) {
-      const operand = raw[key]
-      const children: EditorNode[] = []
-      if (Array.isArray(operand)) {
-        operand.forEach((item, index) =>
-          children.push(
-            readCondition(item, [...path, key, index], `${GROUP_LABELS[key]} ${index + 1}`, ctx, depth + 1),
+    // all / any / none 可以同时写（求值器按 AND 全算）：每一组都要露出来，不能只认第一个。
+    const keys = CONDITION_GROUP_KEYS.filter((item) => Object.hasOwn(raw, item))
+    if (keys.length > 0) {
+      const groupNode = (
+        nodeId: string,
+        key: (typeof CONDITION_GROUP_KEYS)[number],
+        nodePath: NodePath,
+      ): EditorNode => {
+        const operand = raw[key]
+        const operandPath = [...path, key]
+        const children: EditorNode[] = []
+        if (Array.isArray(operand)) {
+          operand.forEach((item, index) =>
+            children.push(
+              readCondition(item, [...operandPath, index], `${GROUP_LABELS[key]} ${index + 1}`, ctx, depth + 1),
+            ),
+          )
+        } else if (operand !== undefined) {
+          children.push(readCondition(operand, operandPath, GROUP_LABELS[key], ctx, depth + 1))
+        }
+        const actions = conditionInsertOptions().map((option) =>
+          appendAction(
+            ctx.file,
+            operandPath,
+            operand,
+            `添加${option.label}`,
+            option.value,
+            `${nodeId}:add:${option.id}`,
           ),
         )
-      } else if (operand !== undefined) {
-        children.push(readCondition(operand, [...path, key], GROUP_LABELS[key], ctx, depth + 1))
+        return {
+          id: nodeId,
+          file: ctx.file,
+          kind: 'condition',
+          role: key,
+          label: `${GROUP_LABELS[key]}（${key}）`,
+          path: nodePath,
+          fields: [],
+          children,
+          actions: [...actions, ...removeActions(ctx.file, nodePath)],
+        }
       }
-      const actions = conditionInsertOptions().map((option) =>
-        appendAction(
-          ctx.file,
-          [...path, key],
-          operand,
-          `添加${option.label}`,
-          option.value,
-          `${id}:add:${option.id}`,
-        ),
-      )
+      const only = keys[0]!
+      if (keys.length === 1) return groupNode(id, only, path)
       return {
         id,
         file: ctx.file,
         kind: 'condition',
-        role: key,
-        label: `${GROUP_LABELS[key]}（${key}）`,
+        role: 'all',
+        label: `同时满足：${keys.map((key) => GROUP_LABELS[key]).join(' + ')}`,
         path,
         fields: [],
-        children,
-        actions: [...actions, ...removeActions(ctx.file, path)],
+        children: keys.map((key) => groupNode(`${id}:${key}`, key, [...path, key])),
+        actions: removeActions(ctx.file, path),
       }
     }
   }
@@ -808,7 +831,12 @@ function readUi(raw: unknown, path: NodePath, label: string, ctx: BuildContext, 
       appendAction(ctx.file, [...path, 'columns'], raw['columns'], '添加列', '新列', `${id}:add-column`),
     )
   }
-  if (raw['binding'] === undefined) {
+  // 只有封闭表允许 binding 的组件才给这个动作；静态 text 与 binding 二选一，也不给。
+  if (
+    raw['binding'] === undefined &&
+    componentAllowsBinding(type) &&
+    !(type === 'text' && raw['text'] !== undefined)
+  ) {
     actions.push({
       id: `${id}:add-binding`,
       label: '添加绑定',
@@ -978,13 +1006,14 @@ function readUiView(raw: unknown, path: NodePath, ctx: BuildContext, depth: numb
 /* ── 模型入口 ──────────────────────────────────────────────────── */
 
 /**
- * 一份草稿的节点模型：只读模块清单（module.yaml / module.yml）里的
- * when / unless / rules 条件、machine 与 uiView；别的文件不产生节点。
+ * 一份草稿的节点模型：只读模块清单（module.yaml / module.yml，或根清单 modules
+ * 声明的路径）里的 when / unless / rules 条件、machine 与 uiView；别的文件不产生节点。
  */
 export function buildNodeModel(files: readonly PackFile[]): NodeModel {
   const out: NodeFileModel[] = []
+  const declared = declaredModulePaths(files)
   for (const file of files) {
-    if (!MODULE_FILE_PATTERN.test(file.path)) continue
+    if (!isModuleFile(file.path, declared)) continue
     const parsed = parseFormDocument(file.path, file.text)
     if (!parsed.ok) {
       out.push({ file: file.path, structures: [], problem: parsed.problem })
@@ -1348,6 +1377,7 @@ export function applyNodeEdits(files: readonly PackFile[], edits: readonly NodeE
   }
 
   const output = [...files]
+  const declared = declaredModulePaths(files)
   const problems: NodeProblem[] = []
 
   for (const [file, fileEdits] of byFile) {
@@ -1356,10 +1386,10 @@ export function applyNodeEdits(files: readonly PackFile[], edits: readonly NodeE
       problems.push({ code: NODE_ERROR_CODES.PATH, reason: `草稿里没有这个文件：${file}`, file })
       continue
     }
-    if (!MODULE_FILE_PATTERN.test(file)) {
+    if (!isModuleFile(file, declared)) {
       problems.push({
         code: NODE_ERROR_CODES.PATH,
-        reason: `节点编辑器只编辑模块清单（modules/**/module.yaml）：${file}`,
+        reason: `节点编辑器只编辑模块清单（modules/**/module.yaml 或根清单 modules 声明的路径）：${file}`,
         file,
       })
       continue

@@ -137,3 +137,12 @@ test('TOFU：新键、已信任、键变了三种判定；变键文案写明新�
   assert.match(text, /k2/)
   assert.match(text, /不要继续/)
 })
+
+
+test('信任锚不认原型链上的名字：packId 为 constructor 时仍算首次信任', () => {
+  const decision = trustDecision({}, 'constructor', '-----BEGIN PUBLIC KEY-----x-----END PUBLIC KEY-----')
+  assert.equal(decision.kind, 'new')
+  assert.equal(trustDecision({}, 'toString', 'k').kind, 'new')
+  assert.equal(trustDecision({ constructor: 'k' }, 'constructor', 'k').kind, 'trusted')
+  assert.equal(trustDecision({ constructor: 'old' }, 'constructor', 'new').kind, 'changed')
+})

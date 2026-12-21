@@ -29,6 +29,7 @@ import {
   stateValueName,
   type StateBinding,
   type StatePanelEnvironment,
+  type StateWriteObserver,
 } from '../src/declarative-state.ts'
 import type { DataPlanePort } from '../src/data-plane.ts'
 import { RecordIntegrity } from '../src/integrity.ts'
@@ -205,6 +206,7 @@ interface EnvOptions {
   readonly retentionDays?: number
   /** 关掉完整性校验：用例手工改存档值时用（正常路径永远开着）。 */
   readonly noIntegrity?: boolean
+  readonly stateObserver?: StateWriteObserver
 }
 
 function envOf(options: EnvOptions = {}): { env: MachineExecutionEnv; state: MapState } {
@@ -236,6 +238,7 @@ function envOf(options: EnvOptions = {}): { env: MachineExecutionEnv; state: Map
       facts: new Set(options.facts ?? ['always']),
       evaluable: new Set(['always', 'direct_request']),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(options.stateObserver === undefined ? {} : { stateObserver: options.stateObserver }),
       blocked: options.blocked ?? (() => undefined),
     },
   }
@@ -541,7 +544,7 @@ test('数据面：机器状态进导出段、审计、保留期与清理；包�
   }
   assert.deepEqual(
     exported.manifest.sections.map((item) => item.name),
-    ['m.machine.bond'],
+    ['m:machine.bond'],
   )
   assert.equal(exported.states[0]?.value, 'b')
   assert.equal(audits.length, 1)
@@ -601,4 +604,37 @@ function panelEnv(over: {
 
 test('面板 id 稳定：状态机状态仍走同一个 state 面板', () => {
   assert.equal(STATE_PANEL, 'state')
+})
+
+
+test('状态机迁移里的动作也通知 after-state 观察口（审查 M29）', () => {
+  const notices: Parameters<StateWriteObserver>[0][] = []
+  const machine = machineOf({
+    transitions: [
+      { id: 'ab', from: 'a', to: 'b', actions: [{ type: 'set', state: 'mood', value: 'tired' }] },
+    ],
+  })
+  const { env } = envOf({ machine, stateObserver: (notice) => notices.push(notice) })
+  const result = executeMachine(env)
+  assert.equal(result.kind, 'clean', result.text)
+  assert.ok(
+    notices.some((notice) => notice.declaration.name === 'mood' && notice.value === 'tired'),
+    `迁移里的状态写入要通知观察口：${JSON.stringify(notices.map((item) => item.declaration.name))}`,
+  )
+})
+
+test('机器状态没写权：整条迁移不跑，迁移动作也不先执行（审查 L17）', () => {
+  const machine = machineOf({
+    transitions: [
+      { id: 'ab', from: 'a', to: 'b', actions: [{ type: 'expression', text: '不该说' }] },
+    ],
+  })
+  // 只给表达权限：动作本身能跑，但机器状态的写权限不在。
+  const { env, state } = envOf({ machine, permissions: ['prompt.inject.m'] })
+  const result = executeMachine(env)
+  assert.equal(result.kind, 'skipped')
+  assert.deepEqual(result.expressions, [], '没写权就整条不跑，不先执行动作')
+  assert.deepEqual(result.steps, [])
+  assert.equal(result.state, 'a')
+  assert.equal(machineFile(state), undefined, '机器状态不写')
 })

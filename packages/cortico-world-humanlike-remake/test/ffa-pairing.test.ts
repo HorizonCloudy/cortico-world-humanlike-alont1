@@ -30,6 +30,7 @@ import {
 import type { FetchPort } from '../src/registry.ts';
 import { HUMANLIKE_REMAKE } from '../src/index.ts';
 import type { HumanlikeRemakeSection } from '../src/index.ts';
+import { DESK_PANEL_ID } from '../src/desk.ts';
 import client from '../webui/client.js';
 import { PACKAGE_DIR } from './helpers/world.ts';
 
@@ -786,7 +787,13 @@ test('World 接入：ffa-pairing 面板经 webUi().invoke 分派，配置组带 
     restart: async () => {},
   });
   const decl = world.webUi?.();
-  assert.ok(decl?.panels?.some((panel) => panel.id === FFA_PAIRING_PANEL), '面板必须成对声明');
+  // 装订台只声明一个面板；FFA 的 RPC 经抽屉 call 转发，内部 id 直调仍可用。
+  assert.ok(decl?.panels?.some((panel) => panel.id === DESK_PANEL_ID), '装订台必须成对声明');
+  assert.deepEqual(
+    await decl?.invoke?.(DESK_PANEL_ID, 'call', [FFA_PAIRING_PANEL, 'status', []]),
+    { paired: false, expired: false },
+    '经抽屉转发与直调结果相同',
+  );
   const schema = decl?.config?.[0]?.schema as { properties?: Record<string, unknown> } | undefined;
   for (const key of ['enabled', 'hubBaseUrl', 'serviceId', 'label', 'serviceBaseUrl']) {
     assert.ok(

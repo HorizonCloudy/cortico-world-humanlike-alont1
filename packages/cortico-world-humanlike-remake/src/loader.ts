@@ -110,6 +110,26 @@ export function resolvePacksRoot(dataDir: string, packsRoot: string): string {
   return isAbsolute(trimmed) ? resolve(trimmed) : resolve(dataDir, trimmed);
 }
 
+/**
+ * 包根不能压到壳自己的家目录上：已安装列表按目录名扫，
+ * 根等于数据目录或壳命名空间时，settings.json / state / collections 会被当成「包」卸载掉。
+ * 只放行默认的 <命名空间>/packs（及其子目录），或数据目录内、命名空间之外的子目录。
+ */
+export function packsRootProblem(dataDir: string, packsRoot: string): string | undefined {
+  const root = resolve(resolvePacksRoot(dataDir, packsRoot));
+  const dataAbs = resolve(dataDir);
+  const namespace = join(dataAbs, DATA_NAMESPACE);
+  const defaultRoot = join(namespace, 'packs');
+  if (isInsideRoot(defaultRoot, root)) return undefined;
+  if (isInsideRoot(namespace, root) || isInsideRoot(root, namespace)) {
+    return `包目录压到了壳自己的数据目录上，拒绝使用：${root}；请用默认的 ${defaultRoot}`;
+  }
+  if (!isInsideRoot(dataAbs, root) || isInsideRoot(root, dataAbs)) {
+    return `包目录不在数据目录内，或就是数据目录本身，拒绝使用：${root}`;
+  }
+  return undefined;
+}
+
 export function realOrUndefined(path: string): string | undefined {
   try {
     return realpathSync(path);
@@ -272,6 +292,8 @@ export function locatePack(opts: LoadPackOptions): PackLocationResult {
 
   // 用户包根：相对路径按数据目录解析；根必须落在数据目录内。
   const packsRoot = resolvePacksRoot(opts.dataDir, opts.packsRoot);
+  const rootProblem = packsRootProblem(opts.dataDir, opts.packsRoot);
+  if (rootProblem !== undefined) return { ok: false, code: 'invalid', reason: rootProblem };
   const userRootReal = realOrUndefined(packsRoot);
   if (userRootReal !== undefined && !isInsideRoot(dataDirReal, userRootReal)) {
     return { ok: false, code: 'invalid', reason: `包目录不在数据目录内，拒绝读取：${packsRoot}` };
@@ -378,7 +400,10 @@ export function loadPack(opts: LoadPackOptions): PackLoadResult {
     const hint = approvedReplacement
       ? `（当前是同 id 用户包替换内置包；要回到内置包，请删除替换台账里的 ${activePack} 记录）`
       : '';
-    return fail(`包 ${activePack} 校验失败（${result.issues.length} 处）${hint}`, result.issues);
+    // 第一条问题直接写进原因：灯上只说「N 处」的话，操作者看不出到底哪儿不对。
+    const first = result.issues[0];
+    const detail = first === undefined ? '' : `：${first.message}`;
+    return fail(`包 ${activePack} 校验失败（${result.issues.length} 处）${detail}${hint}`, result.issues);
   }
   if (result.playbook.id !== activePack) {
     return fail(

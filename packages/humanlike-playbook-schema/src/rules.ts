@@ -738,6 +738,7 @@ export function readRuleCondition(
   field: string,
   declarations: ReadonlyMap<string, StateDeclaration>,
   problems: RuleProblem[],
+  allowEmpty = false,
 ): RuleOperand | undefined {
   if (typeof raw === 'string') {
     if (raw.trim() === '') {
@@ -747,7 +748,8 @@ export function readRuleCondition(
     return raw
   }
   if (Array.isArray(raw)) {
-    if (raw.length === 0) {
+    // 空数组只在布尔子句里有意义：{ all: [] } 恒真、{ any: [] } 恒假。顶层仍拒。
+    if (raw.length === 0 && !allowEmpty) {
       problems.push({
         code: ERROR_CODES.RULE_CONDITION,
         message: '条件数组不能为空；恒真写 { all: [] }，恒假写 { any: [] }',
@@ -870,7 +872,7 @@ export function readRuleCondition(
   const node: { all?: RuleOperand; any?: RuleOperand; none?: RuleOperand } = {}
   for (const key of ['all', 'any', 'none'] as const) {
     if (!Object.hasOwn(raw, key)) continue
-    const child = readRuleCondition(raw[key], field, declarations, problems)
+    const child = readRuleCondition(raw[key], field, declarations, problems, true)
     if (child !== undefined) node[key] = child
   }
   return node
@@ -1031,6 +1033,11 @@ export interface RuleEvaluationInput {
    * 普通规则不传；负载字段已在投递前按封闭 schema 与来源范围校验过。
    */
   readonly event?: Readonly<Record<string, unknown>>
+  /**
+   * 逐步可执行性判定：返回原因即这一步不执行。
+   * 给了原因的状态动作不改模拟快照，后续规则看到的是真实值，不是没落盘的假设值。
+   */
+  readonly admissible?: (ruleId: string, action: RuleAction) => string | undefined
 }
 
 /** 命中的一条规则。 */
@@ -1044,32 +1051,45 @@ export interface RuleHit {
 export interface RuleChange {
   readonly ruleId: string
   readonly actionIndex: number
+  /** 全局执行序号：四类动作按它统一排序，跨类型也保持声明顺序。 */
+  readonly order: number
   readonly action: RuleStateAction
   readonly before: unknown
   readonly after: unknown
   /** 运行期调整说明（number 夹取等）。 */
   readonly note?: string
+  /** 调用方判定这一步不可执行的原因；给了就不改模拟快照，由调用方出跳过回执。 */
+  readonly skipReason?: string
 }
 
 /** 一段生成出来的表达。 */
 export interface RuleExpression {
   readonly ruleId: string
   readonly actionIndex: number
+  /** 全局执行序号：四类动作按它统一排序，跨类型也保持声明顺序。 */
+  readonly order: number
   readonly text: string
+  readonly skipReason?: string
 }
 
 /** 一次待发出的模块事件（#57）：只是计划，信封与投递由壳负责。 */
 export interface RuleEmission {
   readonly ruleId: string
   readonly actionIndex: number
+  /** 全局执行序号：四类动作按它统一排序，跨类型也保持声明顺序。 */
+  readonly order: number
   readonly action: RuleEmitAction
+  readonly skipReason?: string
 }
 
 /** 一次待执行的集合动作（#60）：只是计划，存储、作用域与上限由壳负责。 */
 export interface RuleCollectionOp {
   readonly ruleId: string
   readonly actionIndex: number
+  /** 全局执行序号：四类动作按它统一排序，跨类型也保持声明顺序。 */
+  readonly order: number
   readonly action: RuleCollectionAction
+  readonly skipReason?: string
 }
 
 /** 解释器停下的原因与位置。 */
@@ -1363,7 +1383,11 @@ export function manualRuleEvaluation(input: {
   readonly rule: RuleDeclaration
   readonly declarations: readonly StateDeclaration[]
   readonly values: Readonly<Record<string, unknown>>
+  readonly admissible?: (ruleId: string, action: RuleAction) => string | undefined
+  /** 动作数上限：手动触发与自动求值同一条线，按钮不能绕过模块声明。 */
+  readonly limits?: RuleLimits
 }): RuleEvaluation {
+  const limits = input.limits ?? RULE_HARD_LIMITS
   const declarations = new Map(input.declarations.map((item) => [item.name, item] as const))
   const values: Record<string, unknown> = { ...input.values }
   const changes: RuleChange[] = []
@@ -1373,20 +1397,34 @@ export function manualRuleEvaluation(input: {
   let stopped: RuleStop | undefined
   input.rule.actions.forEach((action, actionIndex) => {
     if (stopped !== undefined) return
+    if (
+      changes.length + expressions.length + emissions.length + collectionOps.length >=
+      limits.maxActions
+    ) {
+      stopped = {
+        reason: 'action_limit',
+        ruleId: input.rule.id,
+        message: `动作总数超过 ${limits.maxActions} 个上限，停止传播`,
+      }
+      return
+    }
+    const skipReason = input.admissible?.(input.rule.id, action)
     if (action.type === 'expression') {
       expressions.push({
         ruleId: input.rule.id,
         actionIndex,
+        order: actionIndex,
         text: renderRuleExpression(action.text, declarations, values),
+        ...(skipReason === undefined ? {} : { skipReason }),
       })
       return
     }
     if (action.type === 'emit') {
-      emissions.push({ ruleId: input.rule.id, actionIndex, action })
+      emissions.push({ ruleId: input.rule.id, actionIndex, order: actionIndex, action, ...(skipReason === undefined ? {} : { skipReason }) })
       return
     }
     if (action.type === 'collection') {
-      collectionOps.push({ ruleId: input.rule.id, actionIndex, action })
+      collectionOps.push({ ruleId: input.rule.id, actionIndex, order: actionIndex, action, ...(skipReason === undefined ? {} : { skipReason }) })
       return
     }
     const declaration = declarations.get(action.state)
@@ -1399,6 +1437,11 @@ export function manualRuleEvaluation(input: {
       return
     }
     const before = resolveStateValue(declaration, values[action.state]).value
+    // 不可执行的一步不改模拟快照：after 就是 before，调用方出跳过回执。
+    if (skipReason !== undefined) {
+      changes.push({ ruleId: input.rule.id, actionIndex, order: actionIndex, action, before, after: before, skipReason })
+      return
+    }
     const applied = applyRuleAction(action, declaration, before)
     if (!applied.ok) {
       stopped = {
@@ -1411,6 +1454,7 @@ export function manualRuleEvaluation(input: {
     changes.push({
       ruleId: input.rule.id,
       actionIndex,
+      order: actionIndex,
       action,
       before,
       after: applied.value,
@@ -1444,6 +1488,7 @@ export function evaluateRules(input: RuleEvaluationInput): RuleEvaluation {
   const expressions: RuleExpression[] = []
   const emissions: RuleEmission[] = []
   const collectionOps: RuleCollectionOp[] = []
+  let order = 0
   const seen = new Set<string>()
   let stopped: RuleStop | undefined
 
@@ -1483,20 +1528,23 @@ export function evaluateRules(input: RuleEvaluationInput): RuleEvaluation {
           }
           break
         }
+        const skipReason = input.admissible?.(rule.id, action)
         if (action.type === 'expression') {
           expressions.push({
             ruleId: rule.id,
             actionIndex,
+            order: order++,
             text: renderRuleExpression(action.text, declarations, values, input.event),
+            ...(skipReason === undefined ? {} : { skipReason }),
           })
           continue
         }
         if (action.type === 'emit') {
-          emissions.push({ ruleId: rule.id, actionIndex, action })
+          emissions.push({ ruleId: rule.id, actionIndex, order: order++, action, ...(skipReason === undefined ? {} : { skipReason }) })
           continue
         }
         if (action.type === 'collection') {
-          collectionOps.push({ ruleId: rule.id, actionIndex, action })
+          collectionOps.push({ ruleId: rule.id, actionIndex, order: order++, action, ...(skipReason === undefined ? {} : { skipReason }) })
           continue
         }
         const declaration = declarations.get(action.state)
@@ -1510,6 +1558,11 @@ export function evaluateRules(input: RuleEvaluationInput): RuleEvaluation {
         }
         // 快照里没有这个状态时按声明默认值算（与读路径同一规则），不把 undefined 当当前值。
         const before = resolveStateValue(declaration, values[action.state]).value
+        // 不可执行的一步不改模拟快照：后续规则看到的是真实值，不是没落盘的假设值。
+        if (skipReason !== undefined) {
+          changes.push({ ruleId: rule.id, actionIndex, order: order++, action, before, after: before, skipReason })
+          continue
+        }
         const applied = applyRuleAction(action, declaration, before)
         if (!applied.ok) {
           stopped = {
@@ -1522,6 +1575,7 @@ export function evaluateRules(input: RuleEvaluationInput): RuleEvaluation {
         changes.push({
           ruleId: rule.id,
           actionIndex,
+          order: order++,
           action,
           before,
           after: applied.value,

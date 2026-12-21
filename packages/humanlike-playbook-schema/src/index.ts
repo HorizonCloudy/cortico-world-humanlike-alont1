@@ -212,6 +212,34 @@ export type {
   ResolveEmitPayloadResult,
 } from './events.ts'
 export { panelDefaults, panelDependencies, panelEntries, panelSpecs } from './panel.ts'
+export {
+  DESK_CARDS,
+  DESK_CARD_TIERS,
+  DESK_CARD_TIER_SPECS,
+  DESK_GLOSSARY,
+  DESK_HANDLES,
+  DESK_HANDLE_SPECS,
+  DESK_MOMENTS,
+  DESK_MOMENT_SPECS,
+  DESK_RULES,
+  deskCardSpec,
+  deskCopy,
+  deskMomentFor,
+  deskMomentSpec,
+  deskTermOf,
+} from './desk.ts'
+export type {
+  DeskCardSpec,
+  DeskCardTier,
+  DeskCardTierSpec,
+  DeskCopy,
+  DeskHandle,
+  DeskHandleSpec,
+  DeskMomentId,
+  DeskMomentInput,
+  DeskMomentSpec,
+  DeskTerm,
+} from './desk.ts'
 export { normalizePath, validatePack } from './validate.ts'
 export {
   FORM_EDIT_LIMIT,
@@ -224,9 +252,11 @@ export {
   ROOT_FORM_SECTION,
   applyFormEdits,
   buildFormModel,
+  declaredModulePaths,
   documentRecord,
   formFieldSpec,
   formSectionSpec,
+  isModuleFile,
   packContentHash,
   previewFormEdits,
   validateFormValue,
@@ -336,6 +366,18 @@ export {
   stateFieldSpec,
   stateScopeText,
 } from './state.ts'
+export {
+  BUILTIN_TEMPLATE_KINDS,
+  MAX_TEMPLATES,
+  TEMPLATE_REF_SEPARATOR,
+  isBuiltinTemplateName,
+  isTemplateRef,
+  isTemplateVersion,
+  parseTemplateRef,
+  templateFingerprint,
+  templateRefText,
+} from './templates.ts'
+export type { BuiltinTemplateKind, TemplateDeclaration, TemplateRef } from './templates.ts'
 export type {
   DerivedStateScope,
   ResolvedStateValue,

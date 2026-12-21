@@ -165,3 +165,21 @@ test('路径形状：段数与段类型都有上限', () => {
   assert.match(sourcePathProblem(['a', -1]) ?? '', /非负整数/)
   assert.match(sourcePathProblem(new Array(65).fill('a')) ?? '', /最多/)
 })
+
+
+test('值字节上限按整批算：两个文件各半份也超限', () => {
+  const half = 'x'.repeat(200 * 1024)
+  const files = [
+    { path: 'a.yaml', text: 'value: 1\n' },
+    { path: 'b.yaml', text: 'value: 1\n' },
+  ]
+  const result = applySourceEdits(files, [
+    { file: 'a.yaml', op: 'set', path: ['value'], value: half },
+    { file: 'b.yaml', op: 'set', path: ['value'], value: half },
+  ])
+  assert.equal(result.ok, false, '总量超过上限必须整批拒绝')
+  assert.ok(result.problems.some((item) => item.code === SOURCE_ERROR_CODES.LIMIT))
+  // 单份半量仍然通过。
+  const single = applySourceEdits(files, [{ file: 'a.yaml', op: 'set', path: ['value'], value: half }])
+  assert.equal(single.ok, true, JSON.stringify(single.problems))
+})

@@ -24,6 +24,7 @@ import {
 } from 'humanlike-playbook-schema'
 import type { Bundle, PackFile } from 'humanlike-playbook-schema'
 import { reviewedContext } from '../../cortico-world-humanlike-remake/src/reviewed/entry.ts'
+import { DESK_PANEL_ID } from '../src/desk.ts'
 import { prepareBundle } from '../src/bundle-pipeline.ts'
 import { SIGNING_SECRET_NAME, templateFiles } from '../src/index.ts'
 import type { DeveloperSecrets, HumanlikeWorkshopWorld } from '../src/index.ts'
@@ -93,11 +94,19 @@ test('工坊未启用：开发者模式的所有入口一律拒绝并提示', as
   }
 })
 
-test('开发者面板已声明，id 只用 [a-z0-9-]', async (t) => {
+test('装订台已声明，developer 经抽屉转发，id 只用 [a-z0-9-]', async (t) => {
   const h = await harness(t)
-  const panels = (h.world.webUi().panels ?? []).map((panel) => panel.id)
-  assert.ok(panels.includes('developer'))
+  const decl = h.world.webUi()
+  const panels = (decl.panels ?? []).map((panel) => panel.id)
+  assert.deepEqual(panels, [DESK_PANEL_ID])
+  assert.ok(!panels.includes('developer'), 'developer 不再对宿主声明')
   for (const id of panels) assert.match(id, /^[a-z0-9-]+$/)
+  const invoke = decl.invoke
+  assert.ok(invoke)
+  assert.deepEqual(
+    await invoke.call(decl, DESK_PANEL_ID, 'call', ['developer', 'sdk', []]),
+    await rpc(h.world)('sdk', []),
+  )
 })
 
 /* ── 1. YAML 源码编辑器 ───────────────────────────────────────── */
@@ -550,4 +559,24 @@ test('审核准备：隔离文案取共享原文，明确不批准，不写信�
 
   assert.equal(existsSync(join(h.dataDir, 'humanlike-remake', 'reviewed-trust.json')), false)
   assert.equal(existsSync(join(h.dataDir, 'humanlike-remake', 'isolation.json')), false)
+})
+
+test('日志：allowedRoot 内指向 .env 的符号链接也拒绝', async (t) => {
+  const h = await seeded(t)
+  const call = rpc(h.world)
+  writeFileSync(join(h.dataDir, '.env'), 'HUMANLIKE_SECRET=top-secret-value\n', 'utf8')
+  const link = join(h.dataDir, 'audit.log')
+  const { symlinkSync } = await import('node:fs')
+  try {
+    symlinkSync(join(h.dataDir, '.env'), link)
+  } catch {
+    t.skip('本机不允许创建符号链接')
+    return
+  }
+  const result = (await call('logs', [
+    { external: [{ path: link, allowedRoots: [h.dataDir] }] },
+  ])) as { ok: true; external: Array<{ ok: boolean; code?: string }> }
+  assert.equal(result.external[0]?.ok, false)
+  assert.equal(result.external[0]?.code, 'E_DEV_LOG_FILE')
+  assert.equal(JSON.stringify(result).includes('top-secret-value'), false)
 })

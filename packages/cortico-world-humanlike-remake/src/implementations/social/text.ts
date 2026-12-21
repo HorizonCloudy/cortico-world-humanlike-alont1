@@ -13,6 +13,16 @@ import { SOCIAL_MAX_NEIGHBORS, SOCIAL_TOPIC_LABEL_MAX } from './types.ts';
 // 香农熵与 corpus 共用 shared.ts 的一份实现；这里保留导出，旧的导入路径不变。
 export { entropy };
 
+/** 脱敏：链接、邮箱与长号码不进档案；其余原文保留（画像需要词，不需要标识）。 */
+export function redactSocialText(value: string): string {
+  return String(value ?? '')
+    .replace(/https?:\/\/\S+/gi, '[链接]')
+    .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[邮箱]')
+    .replace(/\b\d{11,}\b/g, '[号码]')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 const SEGMENTER: Intl.Segmenter | null =
   typeof Intl !== 'undefined' && 'Segmenter' in Intl
     ? new Intl.Segmenter('zh', { granularity: 'word' })

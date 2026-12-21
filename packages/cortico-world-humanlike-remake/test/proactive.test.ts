@@ -10,7 +10,7 @@
  * 时间用手动双时钟（helpers/clock.ts），不依赖真实定时器。
  */
 import assert from 'node:assert/strict';
-import { rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
@@ -51,7 +51,8 @@ import type { GrantSeed } from './helpers/grants.ts';
 import { writeSettings } from './helpers/grants.ts';
 import { defaultModule, tempDir, writePack } from './helpers/pack.ts';
 import type { ModuleFixture } from './helpers/pack.ts';
-import { PACKAGE_DIR, callExec, isFailed, textOf } from './helpers/world.ts';
+import { PACKAGE_DIR, callExec, isFailed, pushIncoming, textOf } from './helpers/world.ts';
+import { conversationOfEvent } from '../src/implementations/humanizer.ts';
 
 /* ── 调度器单元夹具 ─────────────────────────────────────────────── */
 
@@ -514,6 +515,8 @@ test('声明解析：每一类错误都拒绝，成功时规范化时间', () =>
     [{ content: 'c', reason: 'r' }, /eventKey/],
     [{ ...valid, eventKey: 'a\u0000b' }, /eventKey/],
     [{ ...valid, eventKey: 'k'.repeat(129) }, /eventKey/],
+    [{ ...valid, eventKey: '周五晚上一起去吃火锅' }, /eventKey/],
+    [{ ...valid, eventKey: 'has space' }, /eventKey/],
     [{ ...valid, content: '' }, /content/],
     [{ ...valid, content: 'x'.repeat(2001) }, /content/],
     [{ ...valid, reason: '' }, /reason/],
@@ -586,6 +589,31 @@ test('推送等待期间登记的新意图不被旧快照覆盖', async (t) => {
     h.scheduler.pending().map((intent) => intent.eventKey),
     ['ev-2'],
   );
+});
+
+test('推送等待期间跑过删除级联：回执不把明文写回去（审查 H35）', async (t) => {
+  const h = schedulerHarness(t, { minIntervalMinutes: 1 });
+  const marker = '[已删除：正文已脱敏]';
+  let redacted = false;
+  const host: FakeHost = {
+    ...h.host,
+    pushEvent: async (input, opts) => {
+      if (!redacted) {
+        redacted = true;
+        // 推送在途时删除级联把预留记录的正文换成占位符。
+        h.scheduler.redactDeletion(() => true, marker);
+      }
+      return h.host.pushEvent(input, opts);
+    },
+  };
+  enqueue(h.scheduler, declare('ev-1'));
+  await h.scheduler.pump(host);
+  assert.equal(h.host.pushed.length, 1);
+  const record = h.scheduler.history(10).find((item) => item.eventKey === 'ev-1');
+  assert.ok(record);
+  assert.equal(record.outcome, 'sent', '结局仍要落账');
+  assert.equal(record.content, marker, '正文必须保持脱敏');
+  assert.equal(record.reason, marker, '理由必须保持脱敏');
 });
 
 /* ── 启用期、授权与代次 ─────────────────────────────────────────── */
@@ -1017,4 +1045,93 @@ test('模块停用后不发送：发送路径核对停用，重新启用后新�
   assert.equal(isFailed(second), false, textOf(second));
   await h.world.pumpProactive();
   assert.equal(h.host.pushed.length, 1, '重新启用后新意图可发');
+});
+
+
+/* ── 发送前复核：台账坏了要拦、模块没了要丢（审查 M58 / M59） ──── */
+
+test('台账读不出来时意图被拦住而不是丢掉：修好后还能发（审查 M58）', async (t) => {
+  const h = await worldHarness(t);
+  const outcome = await execProactive(h, reminder('ev-blocked'));
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+  const settingsPath = join(h.dataDir, 'humanlike-remake', 'settings.json');
+  const good = readFileSync(settingsPath, 'utf8');
+  writeFileSync(settingsPath, '{ 坏档', 'utf8');
+  h.cfg.proactive = { ...h.cfg.proactive, enabled: true };
+  h.world.refresh();
+  await h.world.pumpProactive();
+  assert.equal(h.host.pushed.length, 0, '台账坏了不发');
+  const queueOf = (): unknown[] =>
+    (JSON.parse(readFileSync(h.proactivePath, 'utf8')) as { queue: unknown[] }).queue;
+  assert.equal(queueOf().length, 1, '读不出台账要拦住（可恢复），不是丢掉');
+  writeFileSync(settingsPath, good, 'utf8');
+  h.world.refresh();
+  await h.world.pumpProactive();
+  assert.equal(h.host.pushed.length, 1, '台账修好后照发');
+});
+
+test('模块已不在有效包里：旧意图与旧授权也不再发（审查 M59）', async (t) => {
+  const h = await worldHarness(t);
+  const outcome = await execProactive(h, reminder('ev-gone'));
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+  // 同 id 同版本重写出一个没有 life 模块的包：授权键还在，模块没了。
+  writePack(join(h.dataDir, 'humanlike-remake', 'packs'), {
+    modules: [defaultModule({ id: 'other', tools: [{ id: 'read' }] })],
+  });
+  h.cfg.proactive = { ...h.cfg.proactive, enabled: true };
+  h.world.refresh();
+  await h.world.pumpProactive();
+  assert.equal(h.host.pushed.length, 0, '模块不在有效包里就不发');
+  const queue = (JSON.parse(readFileSync(h.proactivePath, 'utf8')) as { queue: unknown[] }).queue;
+  assert.equal(queue.length, 0, '这条意图按失效丢弃');
+});
+
+/* ── 事件键里的原话也要脱敏（审查 M43）─────────────────────────── */
+
+test('历史里写在事件键上的原话一并脱敏，已发键不再留着它', async (t) => {
+  const h = schedulerHarness(t, { minIntervalMinutes: 1 });
+  const marker = '[已删除：正文已脱敏]';
+  const prose = '周五晚上一起去吃火锅';
+  // 旧包可能把原话写进 eventKey：正文干净，只有键里有。
+  enqueue(h.scheduler, declare(prose, { content: '提醒：见约定', reason: '到点了' }));
+  await h.scheduler.pump(h.host);
+  const sent = h.scheduler.history(10).find((record) => record.eventKey === prose);
+  assert.ok(sent, '先确认真的发出去了');
+  const report = h.scheduler.redactDeletion((text) => text.includes('火锅'), marker);
+  assert.equal(report.history, 1);
+  const after = h.scheduler.history(10)[0];
+  assert.ok(after);
+  assert.equal(after.eventKey, marker, '事件键本身就是原话的验证器');
+  assert.equal(after.content, marker);
+  // 已发键里摘掉了原话：同一个键不再被当成「已提醒过」。
+  assert.equal(
+    enqueue(h.scheduler, declare(prose, { content: '提醒：见约定', reason: '到点了' })).ok,
+    true,
+    '原话键要从 sentKeys 里摘掉',
+  );
+});
+
+test('待发队列里只有事件键命中原话时也要作废', async (t) => {
+  const h = schedulerHarness(t, { quietStart: '00:00', quietEnd: '23:59' });
+  const prose = '周五晚上一起去吃火锅';
+  enqueue(h.scheduler, declare(prose, { content: '提醒：见约定', reason: '到点了' }));
+  assert.equal(h.scheduler.pending().length, 1);
+  const report = h.scheduler.redactDeletion((text) => text.includes('火锅'), '[已删除]');
+  assert.equal(report.queue, 1);
+  assert.deepEqual(h.scheduler.pending(), [], '命中事件键的意图不能留在队列里');
+});
+
+test('主动联系事件带谈话键：口风校准按私聊归档，不落孤儿会话（审查 M26）', async (t) => {
+  const h = await worldHarness(t);
+  // 先让这个人的私聊来信产生当轮事实：谈话键是 private:u-a，宿主会话键是 sess-1。
+  await pushIncoming(h.host, '在吗', { senderKey: 'private:u-a', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+  const outcome = await execProactive(h, reminder('ev-conv'));
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+  h.cfg.proactive = { ...h.cfg.proactive, enabled: true };
+  await h.world.pumpProactive();
+  const sent = h.host.pushed.at(-1);
+  assert.ok(sent);
+  assert.equal(sent.meta?.['conv'], 'private:u-a', JSON.stringify(sent.meta));
+  assert.equal(conversationOfEvent(sent), 'private:u-a', '口风校准要归到这个私聊，不是宿主会话');
 });

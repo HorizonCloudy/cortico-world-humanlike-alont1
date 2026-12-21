@@ -278,7 +278,7 @@ export function compareId(a: string, b: string): number {
 export function describeAxes(active: readonly ActiveAxis[], max = 4): string {
   return active
     .slice(0, max)
-    .map((axis) => `${axis.label}${band(axis.value)}`)
+    .map((axis) => `${axis.label}${band(axis.value, axis.value - axis.excess)}`)
     .join('、');
 }
 
@@ -348,7 +348,8 @@ export function memoryInScope(
   return decideEntry(scope.module, data, 'read', {
     dataAt: memory.at,
     retentionDays,
-    tombstone: { id: memory.id, text: `${memory.why} ${memory.evidence ?? ''}`.trim(), scope: data },
+    // 只按 id 比：情绪 id 单调递增，按正文比会把「同一句理由的新记忆」也压掉。
+    tombstone: { id: memory.id, scope: data },
   }).allowed;
 }
 
@@ -583,11 +584,7 @@ export function exportBundle(
     (memory) => ({
       dataAt: memory.at,
       retentionDays,
-      tombstone: {
-        id: memory.id,
-        text: `${memory.why} ${memory.evidence ?? ''}`.trim(),
-        scope: memoryDataScopeOf(memory, scope.module.pack),
-      },
+      tombstone: { id: memory.id, scope: memoryDataScopeOf(memory, scope.module.pack) },
     }),
   );
   const visible = [...exported.allowed].sort((a, b) => b.at - a.at || compareId(a.id, b.id));

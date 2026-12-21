@@ -71,15 +71,19 @@ export async function fetchCorpusUrl(
   const resolve = options.resolve ?? defaultResolve;
   if (options.signal?.aborted) throw new CorpusImportError('已中止：没有发出请求。');
   let current = raw;
+  // 一次调用一个总预算：每跳只分到剩下的时间，重定向不能把 8 秒变成 32 秒。
+  const deadline = Date.now() + timeoutMs;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     if (options.signal?.aborted) throw new CorpusImportError('已中止：没有发出请求。');
+    const left = deadline - Date.now();
+    if (left <= 0) throw timeoutError(timeoutMs);
     const reply = await guardedText({
       fetch: options.port,
       url: current,
       resolve,
       protocols: ['http:', 'https:'],
       ...(options.signal === undefined ? {} : { signal: options.signal }),
-      timeoutMs,
+      timeoutMs: left,
       maxBytes,
       redirect: 'manual',
       failures: {

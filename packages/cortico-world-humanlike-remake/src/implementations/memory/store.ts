@@ -383,6 +383,10 @@ export interface NewMemoryInput {
   readonly replyTo?: string;
   readonly repeatCount?: number;
   readonly lastRepeatAt?: number;
+  /** 钉住的记录不参与容量淘汰；导入必须原样带过来。 */
+  readonly pinned?: boolean;
+  /** 最近一次人工编辑时刻；导入必须原样带过来。 */
+  readonly editedAt?: number;
 }
 
 /**
@@ -419,6 +423,8 @@ export function newMemoryRecord(input: NewMemoryInput): MemoryRecord {
     ...(input.scope === undefined ? {} : { scope: input.scope }),
     repeatCount: Math.max(0, Math.floor(input.repeatCount ?? 0)),
     lastRepeatAt: input.lastRepeatAt ?? input.at,
+    ...(input.pinned === true ? { pinned: true } : {}),
+    ...(input.editedAt === undefined ? {} : { editedAt: input.editedAt }),
     vector: hashEmbed(text),
     ...(mentions.length === 0 ? {} : { mentions }),
     ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }),
@@ -523,7 +529,8 @@ function snapshotOf(value: unknown): WeekSnapshot | undefined {
 export function reviewOf(value: unknown): ReviewCandidate | undefined {
   if (!isRecord(value)) return undefined;
   const id = shortOf(value['id']);
-  const key = clipText(shortOf(value['key']) ?? '', 80);
+  // 键不截断：写入时是全长，读档剪一刀会让去重认不出同一条，重排已拒绝的候选。
+  const key = shortOf(value['key']) ?? '';
   const text = clipText(shortOf(value['text']) ?? '', 160);
   const kind = REVIEW_KINDS.find((item) => item === value['kind']);
   const status = REVIEW_STATUSES.find((item) => item === value['status']);
@@ -735,7 +742,14 @@ export function deleteMemory(data: MemoryData, id: string, now: number): boolean
   const [record] = data.records.splice(index, 1);
   tombstone(data, record!, now);
   // 隐私：指向这条记录的审核候选一并丢弃，面板里不能再看到它的正文或依据。
-  data.review = data.review.filter((candidate) => !candidate.evidenceIds.includes(id));
+  // evidenceIds 只留最新几条：派生自同一个人/同一条边的候选也要跟着走，否则旧正文还在队列里。
+  const person = record!.personId;
+  data.review = data.review.filter((candidate) => {
+    if (candidate.evidenceIds.includes(id)) return false;
+    if (person === undefined) return true;
+    if (candidate.personId === person) return false;
+    return candidate.edgeId === undefined || !edgeTouches(candidate.edgeId, person);
+  });
   return true;
 }
 

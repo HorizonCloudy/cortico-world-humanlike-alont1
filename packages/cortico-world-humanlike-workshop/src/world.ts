@@ -114,7 +114,8 @@ import {
 import { failureText, issueLine } from './issues.ts';
 import { packBundle, unboundLabel } from './pack.ts';
 import { formatPackMeta } from './pack-meta.ts';
-import { DRAFT_ERROR_CODES, isInsideRoot } from './paths.ts';
+import { DRAFT_ERROR_CODES, isInsideRoot, isUncOrDevicePath, realOrUndefined } from './paths.ts';
+import { realTargetInside } from './bundle-files.ts';
 import {
   EXPORT_TOOL_PARAMETERS,
   DEBUG_TOOL_PARAMETERS,
@@ -152,6 +153,16 @@ import { schemaText } from './schema.ts';
 import { renderTestRun, runPackTests } from './test-runner.ts';
 import { TEMPLATE_KINDS, isTemplateKind, templateText } from './templates.ts';
 import { packageVersionOf, registerWorldVersion, versionConflict } from './version-registry.ts';
+import {
+  DESK_DRAWER_CONTENT,
+  DESK_OWN_METHODS,
+  DESK_PANEL_ID,
+  deskCopyForBrowser,
+  deskForward,
+  deskSnapshot,
+  isDeskPanel,
+} from './desk.ts';
+import { DESK_HANDLE_SPECS } from 'humanlike-playbook-schema';
 
 export const TOOL_SCHEMA = 'workshop_schema';
 export const TOOL_TEMPLATE = 'workshop_template';
@@ -608,6 +619,17 @@ export class HumanlikeWorkshopWorld implements World {
    * （worlds.humanlike-workshop.allowedRoots）。相对路径不受影响：它们已经按
    * 数据目录 / 草稿根解析，并由 realpath 前缀守卫逐段核对。
    */
+  /** 未启用时不碰数据目录：相对路径与落在数据目录内的绝对路径都拒。 */
+  private disabledOutProblem(out: string, message: string): string | undefined {
+    if (this.opts.cfg.enabled) return undefined;
+    const trimmed = out.trim();
+    if (trimmed === '' || !isAbsolute(trimmed)) return message;
+    const dataReal = realOrUndefined(resolve(this.opts.dataDir));
+    return dataReal !== undefined && realTargetInside(dataReal, resolve(trimmed)).ok
+      ? message
+      : undefined;
+  }
+
   private absolutePathProblem(raw: string, label: string): string | undefined {
     const trimmed = raw.trim();
     if (trimmed === '' || !isAbsolute(trimmed)) return undefined;
@@ -615,7 +637,12 @@ export class HumanlikeWorkshopWorld implements World {
     if (trimmed.replace(/\//g, '\\').startsWith('\\\\')) return undefined;
     const target = resolve(trimmed);
     const roots = [resolve(this.opts.dataDir), ...this.allowedRootList().map((item) => resolve(item))];
-    if (roots.some((root) => isInsideRoot(root, target))) return undefined;
+    // 词法比较挡不住 junction：白名单目录自己可能就是指向别处的链接，按真实路径比。
+    const inside = roots.some((root) => {
+      const rootReal = realOrUndefined(root);
+      return rootReal !== undefined && realTargetInside(rootReal, target).ok;
+    });
+    if (inside) return undefined;
     return (
       `${label} 的绝对路径不在允许目录内：${target}；` +
       '只允许数据目录或 worlds.humanlike-workshop.allowedRoots 里显式配置的目录，或改用相对路径'
@@ -874,6 +901,12 @@ export class HumanlikeWorkshopWorld implements World {
     if (parentBundle !== undefined && typeof parentBundle === 'object') return { ok: false, reason: parentBundle.reason };
     const parentDraft = text('parentDraft');
     if (parentDraft !== undefined && typeof parentDraft === 'object') return { ok: false, reason: parentDraft.reason };
+    if (parentDraft !== undefined && (isAbsolute(parentDraft) || isUncOrDevicePath(parentDraft))) {
+      return {
+        ok: false,
+        reason: `parentDraft 只能是草稿根下的相对路径，不接受绝对路径或 UNC 路径：${parentDraft}`,
+      };
+    }
 
     for (const [value, label] of [
       [parentPath, 'parentPath'],
@@ -1065,12 +1098,11 @@ export class HumanlikeWorkshopWorld implements World {
       const problem = this.absolutePathProblem(out, 'out');
       if (problem !== undefined) return failed(problem);
     }
-    const trimmedOut = out.trim();
-    if ((trimmedOut === '' || !isAbsolute(trimmedOut)) && !this.opts.cfg.enabled) {
-      return failed(
-        '工坊未启用（worlds.humanlike-workshop.enabled=false），不写工坊数据目录；请先启用，或把 out 写成绝对路径',
-      );
-    }
+    const disabledOut = this.disabledOutProblem(
+      out,
+      '工坊未启用（worlds.humanlike-workshop.enabled=false），不写工坊数据目录；请先启用，或把 out 写成数据目录之外的绝对路径',
+    );
+    if (disabledOut !== undefined) return failed(disabledOut);
     const input = this.readPackFiles(args['files'], args['draft'], ctx);
     if (!input.ok) return failed(input.reason);
     const context = this.derivationContext(ctx);
@@ -1180,17 +1212,13 @@ export class HumanlikeWorkshopWorld implements World {
     if (!overwrite.ok) return { ok: false, outcome: failed(overwrite.reason) };
     const outProblem = this.absolutePathProblem(out, 'out');
     if (outProblem !== undefined) return { ok: false, outcome: failed(outProblem) };
-    const trimmed = out.trim();
-    if ((trimmed === '' || !isAbsolute(trimmed)) && !this.opts.cfg.enabled) {
-      return {
-        ok: false,
-        outcome: failed(
-          options.outRequired
-            ? '工坊未启用（worlds.humanlike-workshop.enabled=false），不写工坊数据目录；请先启用，或把 out 写成绝对路径'
-            : '工坊未启用（worlds.humanlike-workshop.enabled=false），不写工坊数据目录；请先启用，或把 out 写成已存在的绝对目录',
-        ),
-      };
-    }
+    const disabledOut = this.disabledOutProblem(
+      out,
+      options.outRequired
+        ? '工坊未启用（worlds.humanlike-workshop.enabled=false），不写工坊数据目录；请先启用，或把 out 写成数据目录之外的绝对路径'
+        : '工坊未启用（worlds.humanlike-workshop.enabled=false），不写工坊数据目录；请先启用，或把 out 写成数据目录之外已存在的绝对目录',
+    );
+    if (disabledOut !== undefined) return { ok: false, outcome: failed(disabledOut) };
 
     const input = this.readPackFiles(args['files'], args['draft'], ctx);
     if (!input.ok) return { ok: false, outcome: failed(input.reason) };
@@ -1378,29 +1406,15 @@ export class HumanlikeWorkshopWorld implements World {
                 : `未支持：${login.unavailableReason ?? '未配置'}`,
         },
       ],
+      // 装订台：只声明一个面板，与壳同一套原件。五个抽屉由台面自己的把手条切换。
+      // 原 4 个面板的 RPC 与 mount 都保留，由抽屉的 call 转发进去。
       panels: [
         {
-          id: 'status',
-          title: '状态',
-          description: '启用状态、草稿目录、制作者身份（author）与来源（authorSource）。',
-        },
-        {
-          id: 'account',
-          title: '账户',
-          description:
-            'GitHub device flow / FFA OIDC 登录：默认关闭，每次登录都要显式同意；登录名只作 author 的可改默认值，token 不进面板、URL 或本地存储。',
-        },
-        {
-          id: 'editor',
-          title: '表单与节点编辑',
-          description:
-            '用表单或节点画布编辑草稿里的 Playbook：条件树、状态机与 UI 布局共用同一份草稿与保存通道；分组字段、即时校验、保存前预览；未覆盖字段只读标明。保存走 staging→复核→备份→rename→回滚，并以读时内容哈希做乐观并发。',
-        },
-        {
-          id: 'developer',
-          title: '开发者模式',
-          description:
-            'YAML 源码（Document API 保真写回，问题带行/字段）、受审代码 SDK、代码清单、日志、静态测试、签名与审核准备。不执行包内代码，不批准审核，不写壳的信任锚或隔离选择；密钥只经宿主 secret 读写，面板只显示公钥与指纹。',
+          id: DESK_PANEL_ID,
+          title: '装订台',
+          description: DESK_HANDLE_SPECS.map(
+            (handle) => `${handle.title}：${handle.question}${handle.plain}${DESK_DRAWER_CONTENT[handle.id]}`,
+          ).join(' '),
         },
       ],
       config: [HUMANLIKE_WORKSHOP_CONFIG_GROUP],
@@ -1408,8 +1422,32 @@ export class HumanlikeWorkshopWorld implements World {
     };
   }
 
+  /** 抽屉自己的三个方法。call 校验参数后原样交回 invoke，不缓存、不改写结果。 */
+  private async invokeDesk(method: string, args: unknown[]): Promise<unknown> {
+    if (method === 'copy') return deskCopyForBrowser();
+    if (method === 'snapshot') {
+      const state = this.state();
+      const rootError = state['draftsRootError'] as { reason?: string } | undefined;
+      return deskSnapshot({
+        enabled: state['enabled'] === true,
+        draftsRoot: typeof state['draftsRoot'] === 'string' ? state['draftsRoot'] : null,
+        author: typeof state['author'] === 'string' ? state['author'] : '',
+        authorSourceLabel:
+          typeof state['authorSourceLabel'] === 'string' ? state['authorSourceLabel'] : '',
+        ...(rootError?.reason === undefined ? {} : { error: rootError.reason }),
+      });
+    }
+    if (method === 'call') {
+      const forward = deskForward(args);
+      return this.invoke(forward.target, forward.method, forward.args);
+    }
+    throw new Error(`未知的装订台方法：${method}（只支持 ${DESK_OWN_METHODS.join(' / ')}）`);
+  }
+
   /** 面板 RPC：status 只有 state；account 管登录与登出；editor 管草稿表单（全部 POST）。 */
   private async invoke(panel: string, method: string, args: unknown[]): Promise<unknown> {
+    // 装订台抽屉：文案、快照与一个转发。转发原样交回本方法，判据都在原处。
+    if (isDeskPanel(panel)) return this.invokeDesk(method, args);
     if (panel === 'status') {
       if (method !== 'state') throw new Error(`未知方法：${method}`);
       return this.state();

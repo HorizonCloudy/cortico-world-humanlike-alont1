@@ -95,8 +95,8 @@ export function panelSpecs(
     specs[key] = {
       ...(typeof record['type'] === 'string' ? { type: record['type'] } : {}),
       ...(Object.hasOwn(record, 'default') ? { default: record['default'] } : {}),
-      ...(typeof record['min'] === 'number' ? { min: record['min'] } : {}),
-      ...(typeof record['max'] === 'number' ? { max: record['max'] } : {}),
+      ...(typeof record['min'] === 'number' && Number.isFinite(record['min']) ? { min: record['min'] } : {}),
+      ...(typeof record['max'] === 'number' && Number.isFinite(record['max']) ? { max: record['max'] } : {}),
       ...(Array.isArray(record['values'])
         ? { values: record['values'].filter((value): value is string => typeof value === 'string') }
         : {}),

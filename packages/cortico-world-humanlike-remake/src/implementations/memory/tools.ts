@@ -16,6 +16,7 @@ import type {
   RegisteredImplementation,
 } from '../../registry.ts';
 import { messageOf } from '../../util.ts';
+import { deletionRefusals } from '../../data-plane.ts';
 import {
   DAY_MS,
   ImplementationArgError,
@@ -119,21 +120,23 @@ function cascadeDelete(
   ctx: ImplementationContext,
   scope: MemoryScope,
   records: readonly MemoryRecord[],
-  extra: { readonly person?: string; readonly group?: string; readonly all?: boolean },
+  extra: { readonly person?: string; readonly group?: string },
 ): string {
   const deletion = ctx.dataPlane?.deletion;
   if (deletion === undefined || records.length === 0) return '';
   try {
-    deletion.onDelete({
-      records: records.map((record) => ({
-        id: record.id,
-        text: record.text,
-        scope: recordScopeOf(record, scope.pack),
-      })),
-      scope: scope.request,
-      ...extra,
-    });
-    return '';
+    const refusals = deletionRefusals(
+      deletion.onDelete({
+        records: records.map((record) => ({
+          id: record.id,
+          text: record.text,
+          scope: recordScopeOf(record, scope.pack),
+        })),
+        scope: scope.request,
+        ...extra,
+      }),
+    );
+    return refusals === undefined ? '' : `（删除已生效，但级联没做完：${refusals}）`;
   } catch (error) {
     return `（删除已生效，但墓碑/级联脱敏失败：${messageOf(error)}）`;
   }
@@ -553,11 +556,14 @@ export const MEMORY_STATS: RegisteredImplementation = {
     const vectors = scope.work
       ? 0
       : Object.keys(data.people).filter((personId) => scope.speakers.has(personId)).length;
-    const edges = Object.values(data.edges).filter(
-      (edge) => scope.speakers.has(edge.a) || scope.speakers.has(edge.b),
-    ).length;
+    // 关系边两端都要在场；工作场景没有私人关系。
+    const edges = scope.work
+      ? 0
+      : Object.values(data.edges).filter(
+          (edge) => scope.speakers.has(edge.a) && scope.speakers.has(edge.b),
+        ).length;
     const review = reviewCountsInScope(data, scope);
-    const hints = driftHints(data, now, 5, scope.speakers);
+    const hints = scope.work ? [] : driftHints(data, now, 5, scope.speakers);
     const suppression = scope.dataPlane?.suppression?.status?.();
     return {
       text: [
@@ -658,7 +664,7 @@ export const MEMORY_FORGET: RegisteredImplementation = {
       return commit(
         `已删掉当前作用域可见的 ${doomed.length} 条记忆（私聊按人跨会话；群聊是本群群级 + 当前发言人；工作场景只有群级）：不可再检索，墓碑保留。`,
         doomed,
-        { all: true },
+        {},
       );
     }
 

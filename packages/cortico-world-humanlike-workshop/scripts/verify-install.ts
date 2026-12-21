@@ -153,9 +153,13 @@ try {
     console.error('干装载 failures：');
     for (const line of report.failures) console.error('  - ' + line);
     process.exitCode = 1;
+  } else if (report.warnings.length > 0) {
+    // 警告也按不合格处理：漏掉 envPrompt 文件只报警告，运行期提示词却是空的。
+    console.error('干装载 warnings（按不合格处理）：');
+    for (const line of report.warnings) console.error('  ⚠ ' + line);
+    process.exitCode = 1;
   } else {
-    console.log('干装载通过：' + def.id + '（ok ' + report.ok.length + ' 条，warning ' + report.warnings.length + ' 条）');
-    for (const line of report.warnings) console.log('  ⚠ ' + line);
+    console.log('干装载通过：' + def.id + '（ok ' + report.ok.length + ' 条，warning 0 条）');
   }
 } finally {
   rmSync(scratch, { recursive: true, force: true });

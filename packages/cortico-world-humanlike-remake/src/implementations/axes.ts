@@ -109,12 +109,16 @@ export function snapshotAxes(axes: AxisMap, nowMs: number): Map<AxisKey, number>
   return new Map(AXIS_SPECS.map((axis) => [axis.key, decayedValue(axis, axes[axis.key], nowMs)]));
 }
 
-/** 值的档位：只说高低，不给数字。 */
-export function band(value: number): string {
+/**
+ * 值的档位：只说高低，不给数字。
+ * 低档按「比基线高出多少」判，与 activeAxes 的 0.05 同一条线：
+ * 没动过的轴（值就是基线）不给档位，动过一点的轴两边说法一致。
+ */
+export function band(value: number, base = 0): string {
+  if (value - base < 0.05) return '';
   if (value >= 0.6) return '高';
   if (value >= 0.35) return '中';
-  if (value >= 0.15) return '低';
-  return '';
+  return '低';
 }
 
 export interface ActiveAxis {

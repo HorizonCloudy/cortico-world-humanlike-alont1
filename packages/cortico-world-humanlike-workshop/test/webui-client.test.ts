@@ -23,6 +23,7 @@ import {
 } from '../../humanlike-playbook-schema/src/sandbox.ts';
 import bundle from '../webui/client.js';
 import { HUMANLIKE_WORKSHOP_DEFAULTS } from '../src/config.ts';
+import { DESK_PANEL_ID, WORKSHOP_PANEL_IDS } from '../src/desk.ts';
 import { HumanlikeWorkshopWorld } from '../src/index.ts';
 import { HUMANLIKE_WORKSHOP_LOGIN_DEFAULTS } from '../src/login/index.ts';
 import { flush, makePanelContext } from './helpers/panel-ctx.ts';
@@ -49,7 +50,8 @@ test('浏览器 bundle：无 import、无请求、无本地存储、无自带 YA
   // YAML 的解析 / 序列化只在共享包里；浏览器产物不自己实现一套。
   assert.doesNotMatch(text, /parseDocument|parseAllDocuments|YAML\.parse/);
   // 源码里不出现任何网址：授权链接与验证页都由运行时数据给出。
-  assert.doesNotMatch(text, /https?:\/\//);
+  // SVG 命名空间是 XML 标识符，不是可访问地址，先摘掉再查。
+  assert.doesNotMatch(text.replaceAll('http://www.w3.org/2000/svg', ''), /https?:\/\//);
 });
 
 test('清单与 files 成对：webUiClient 存在且被 files 覆盖', () => {
@@ -70,7 +72,7 @@ test('清单与 files 成对：webUiClient 存在且被 files 覆盖', () => {
   }
 });
 
-test('panels 与 bundle 键一致', () => {
+test('bundle 键覆盖装订台声明，原 4 个 mount 仍在', () => {
   const world = new HumanlikeWorkshopWorld({
     cfg: {
       ...HUMANLIKE_WORKSHOP_DEFAULTS,
@@ -80,9 +82,14 @@ test('panels 与 bundle 键一致', () => {
     identity: { homeDir: PACKAGE_DIR, cwd: PACKAGE_DIR, env: {} },
   });
   const declared = (world.webUi().panels ?? []).map((panel) => panel.id).sort();
-  assert.deepEqual(Object.keys(bundle.panels).sort(), declared);
+  assert.deepEqual(declared, [DESK_PANEL_ID]);
+  // 抽屉靠转发复用原 mount，所以 bundle 是「1 个装订台 + 4 个原分区」的并集。
+  assert.deepEqual(
+    Object.keys(bundle.panels).sort(),
+    [DESK_PANEL_ID, ...WORKSHOP_PANEL_IDS].sort(),
+  );
   // 面板 id 只用 [a-z0-9-]：路由按 id 拼，不接受其它字符。
-  for (const id of declared) assert.match(id, /^[a-z0-9-]+$/);
+  for (const id of Object.keys(bundle.panels)) assert.match(id, /^[a-z0-9-]+$/);
 });
 
 const FFA_STATE = {
@@ -282,6 +289,9 @@ test('表单面板：分组字段、未覆盖字段、即时错误、预览与�
   await flush();
   assert.match(ctx.root.text, /E_FORM_ENUM：模块清单第 1 项格式不对/);
   assert.equal(ctx.invocations.some((item) => item.method === 'validateField'), true);
+  const fieldError = ctx.root.find((element) => element.className === 'field-error bad');
+  assert.ok(fieldError !== undefined, '字段错误行要有 bad 样式');
+  assert.equal(fieldError.getAttribute('role'), 'alert', '字段错误也要能被读屏软件听到（审查 L30）');
 
   // 预览：显示改动后的 YAML，不发保存。
   const preview = ctx.root.find((element) => element.label === '预览（不落盘）');
@@ -491,4 +501,199 @@ test('UI 沙箱：真 iframe 只用 allow-scripts + srcdoc，消息按 event.sou
     false,
   );
   frame.dispose();
+});
+
+/* ── 动作结果与异步渲染（审查 M68 / M72 / M80）─────────────────── */
+
+test('GitHub 登录终态的失败原因不被随后的刷新覆盖（审查 M68）', async () => {
+  let pollResult: Record<string, unknown> = { status: 'pending' };
+  const ctx = makePanelContext({
+    invoke: (method) => {
+      if (method === 'state') return GITHUB_STATE;
+      if (method === 'githubStart') {
+        return {
+          ok: true,
+          userCode: 'ABCD-1234',
+          verificationUri: 'https://github.com/login/device',
+          expiresIn: 900,
+          interval: 5,
+        };
+      }
+      if (method === 'githubPoll') return pollResult;
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  await bundle.panels['account']?.mount(ctx);
+  await flush();
+  ctx.checkboxes[0]?.setChecked(true);
+  const start = ctx.root.find((element) => element.label === '开始 GitHub 设备登录');
+  assert.ok(start);
+  await start.onClick?.();
+  await flush();
+  pollResult = { status: 'expired_token', reason: '设备码已过期，请重新开始' };
+  ctx.intervals[0]?.fn();
+  await flush();
+  assert.match(ctx.root.text, /设备码已过期，请重新开始/);
+  assert.equal(ctx.root.text.includes('账户面板已刷新。'), false, '刷新不能盖掉失败原因');
+});
+
+test('FFA 登录失败后还能取消并重新生成链接（审查 M80）', async () => {
+  const ctx = makePanelContext({
+    invoke: (method) => {
+      if (method === 'state') return FFA_STATE;
+      if (method === 'ffaStart') return { ok: true, url: 'https://ffahub.net/authorize?client_id=c1' };
+      if (method === 'ffaComplete') return { ok: false, code: 'E_LOGIN_STATE', reason: 'state 对不上' };
+      if (method === 'cancel') return { ok: true };
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  await bundle.panels['account']?.mount(ctx);
+  await flush();
+  ctx.checkboxes[0]?.setChecked(true);
+  const start = ctx.root.find((element) => element.label === '生成 FFA 授权链接');
+  assert.ok(start);
+  await start.onClick?.();
+  await flush();
+  const finish = ctx.root.find((element) => element.label === '完成 FFA 登录');
+  assert.ok(finish);
+  await finish.onClick?.();
+  await flush();
+  assert.match(ctx.root.text, /state 对不上/);
+  const cancel = ctx.root.find((element) => element.label === '取消登录');
+  assert.ok(cancel, 'FFA 也要有取消口，否则失败的尝试锁住按钮');
+  await cancel.onClick?.();
+  await flush();
+  const again = ctx.root.find((element) => element.label === '生成 FFA 授权链接');
+  assert.ok(again);
+  assert.equal(again.disabled, false, '取消后能重新生成链接');
+});
+
+test('开发者面板换页签后旧页签的回执不画进新 body（审查 M72）', async () => {
+  let releaseSource: ((value: unknown) => void) | undefined;
+  const ctx = makePanelContext({
+    invoke: (method) => {
+      if (method === 'drafts') return { ok: true, drafts: [{ name: 'alpha' }], skipped: [] };
+      if (method === 'source') {
+        return new Promise((resolve) => {
+          releaseSource = resolve;
+        });
+      }
+      if (method === 'sdk') return { ok: true, contextKeys: ['panel'], text: 'SDK 文本：只有 panel' };
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  await bundle.panels['developer']?.mount(ctx);
+  await flush();
+  assert.ok(releaseSource, '源码回执应还在途中');
+  const sdkTab = ctx.root.find((element) => element.label === 'SDK');
+  assert.ok(sdkTab);
+  await sdkTab.onClick?.();
+  await flush();
+  assert.match(ctx.root.text, /SDK 文本/);
+  releaseSource({
+    ok: true,
+    name: 'alpha',
+    hash: HASH,
+    files: [{ file: 'playbook.yaml', bytes: 9, text: 'id: demo\n', outline: { file: 'playbook.yaml', nodes: [], truncated: false } }],
+    note: 'source note',
+  });
+  await flush();
+  const text = ctx.root.text;
+  assert.match(text, /SDK 文本/);
+  assert.equal(text.includes('playbook.yaml'), false, '旧页签的 YAML 卡片不能追加到 SDK 页');
+});
+
+test('开发者面板异步渲染失败要上屏，不是未处理的 promise 拒绝（审查 M72）', async () => {
+  const ctx = makePanelContext({
+    invoke: (method) => {
+      if (method === 'drafts') return { ok: true, drafts: [{ name: 'alpha' }], skipped: [] };
+      if (method === 'source') {
+        return { ok: true, name: 'alpha', hash: HASH, files: [], note: '' };
+      }
+      if (method === 'review') throw new Error('宿主中止了这次调用');
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  await bundle.panels['developer']?.mount(ctx);
+  await flush();
+  const reviewTab = ctx.root.find((element) => element.label === '审核准备');
+  assert.ok(reviewTab);
+  await reviewTab.onClick?.();
+  await flush();
+  assert.match(ctx.root.text, /宿主中止了这次调用/);
+});
+
+test('控件有可读名字：草稿下拉与字段控件都带 aria-label', async () => {
+  const ctx = makePanelContext({
+    invoke: (method) => {
+      if (method === 'drafts') return { ok: true, drafts: [{ name: 'alpha' }], skipped: [] };
+      if (method === 'read') {
+        return { ok: true, name: 'alpha', hash: HASH, files: [], issues: [], model: EDITOR_MODEL };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  await bundle.panels['editor']?.mount(ctx);
+  await flush();
+  const draft = ctx.root.find(
+    (element) => element.tag === 'select' && element.getAttribute('aria-label') === '选择草稿',
+  );
+  assert.ok(draft !== undefined, '草稿下拉要有可读名字');
+  const field = ctx.root.find(
+    (element) => element.tag === 'textarea' && (element.getAttribute('aria-label') ?? '') !== '',
+  );
+  assert.ok(field !== undefined, '字段控件要有可读名字');
+});
+
+test('状态行给读屏软件播报：成功 polite，报错 alert（审查 L30）', async () => {
+  let broken = false;
+  const ctx = makePanelContext({
+    invoke: (method) => {
+      if (method !== 'state') throw new Error(`unexpected ${method}`);
+      if (broken) throw new Error('状态读不到');
+      return {
+        world: 'humanlike-workshop',
+        enabled: true,
+        draftsRoot: 'drafts',
+        author: '',
+        authorSource: 'config',
+        implementations: [],
+      };
+    },
+  });
+  await bundle.panels['status']?.mount(ctx);
+  await flush();
+  const status = ctx.root.find((element) => element.className === 'msgline');
+  assert.ok(status !== undefined, '状态行要渲染出来');
+  assert.equal(status.getAttribute('role'), 'status');
+  assert.equal(status.getAttribute('aria-live'), 'polite');
+
+  broken = true;
+  const refresh = ctx.root.find((element) => element.label === '刷新');
+  assert.ok(refresh !== undefined);
+  await refresh.onClick?.();
+  await flush();
+  assert.match(status.textContent, /状态读不到/);
+  assert.equal(status.getAttribute('role'), 'alert', '报错要立刻播报，不能只换个颜色');
+  assert.equal(status.getAttribute('aria-live'), 'assertive');
+});
+
+/** 脚本里的命令 → 提供它的包：只列本仓脚本真的用到的三个。 */
+const BIN_OWNER: Record<string, string> = { esbuild: 'esbuild', tsx: 'tsx', tsc: 'typescript' };
+
+test('脚本调用的构建器都在本包 devDependencies 里：过滤安装也能 prepack（审查 L31）', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const declared = new Set([
+    ...Object.keys(pkg.dependencies ?? {}),
+    ...Object.keys(pkg.devDependencies ?? {}),
+  ]);
+  const missing = [];
+  for (const [name, script] of Object.entries(pkg.scripts ?? {})) {
+    for (const segment of String(script).split('&&')) {
+      const bin = segment.trim().split(/\s+/)[0];
+      const owner = BIN_OWNER[bin];
+      if (owner !== undefined && !declared.has(owner)) missing.push(`${name} → ${bin}`);
+    }
+  }
+  assert.deepEqual(missing, [], '根目录的 .bin 不算：单包安装与 --filter 安装都要能跑');
 });

@@ -89,3 +89,13 @@ test('renderPanelTemplate：单行化、限长、未知键原样保留', () => {
   const body = '正文'.repeat(3000)
   assert.equal(renderPanelTemplate(`${body}{{panel.name.text}}`, { 'name.text': 'v' }), `${body}v`)
 })
+
+test('panelValueText 按码点截断：不切出半个 emoji', () => {
+  const cut = panelValueText(`${'a'.repeat(198)}😀xyz`, 200)
+  assert.equal([...cut].length, 200)
+  assert.equal(cut.endsWith('…'), true)
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(cut), false, '不留孤立高位代理')
+  const emoji = panelValueText('😀'.repeat(201), 200)
+  assert.equal([...emoji].filter((ch) => ch === '😀').length, 199)
+  assert.equal(panelValueText('😀'.repeat(200), 200), '😀'.repeat(200), '刚好到上限不截')
+})

@@ -6,7 +6,7 @@
  * 全部走假宿主上的真实 World 工具，不执行任何包内代码。
  */
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
@@ -24,6 +24,7 @@ import {
   writePackMeta,
 } from '../src/index.ts';
 import { readDerivationRecord } from '../src/derivation.ts';
+import { lookupParent } from '../src/parents.ts';
 import { call, harness, isFailed, textOf, type Harness } from './helpers/harness.ts';
 import { tempDir, writeDraft } from './helpers/draft.ts';
 import { exportsDir } from './helpers/bundle.ts';
@@ -478,4 +479,70 @@ test('许可：父包未声明时明确说「未声明」，不编造一个许�
   const outcome = await call(h.world, TOOL_DERIVE, { parent: 'idiom-local' });
   assert.equal(isFailed(outcome), false, textOf(outcome));
   assert.match(textOf(outcome), /父包未声明许可/);
+});
+
+
+test('parentDraft 只接草稿根下的相对路径：绝对路径与 UNC 一律拒绝（审查 H31）', async (t) => {
+  const h = await harness(t);
+  const outside = tempDir('workshop-outside-parent-');
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const abs = writeParent(outside, parentFiles());
+  for (const parentDraft of [abs, '\\\\host\\share\\pack']) {
+    const out = await call(h.world, TOOL_DERIVE, {
+      parent: 'idiom-local',
+      parentDraft,
+      name: 'escape-attempt',
+    });
+    assert.equal(isFailed(out), true, `绝对/UNC parentDraft 必须被拒：${parentDraft}`);
+    assert.match(textOf(out), /相对路径/);
+  }
+  assert.equal(existsSync(join(h.draftsRoot, 'escape-attempt')), false, '不该派生出任何草稿');
+})
+
+
+/* ── 父包查找的路径守卫与同版本重发布（审查 M47 / M48 / M51） ──── */
+
+test('父包 id 必须是合法包 id：../ 与绝对路径直接拒（审查 M48）', () => {
+  const dataDir = tempDir('workshop-parent-id-');
+  for (const parentId of ['../evil', '..\\evil', 'C:/Windows', 'a/b']) {
+    const found = lookupParent({ dataDir, allowedRoots: [], parentId });
+    assert.equal(found.ok, false, parentId);
+    if (!found.ok) assert.match(found.reason, /id 不合法/, parentId);
+  }
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
+test('白名单根下的 junction 子目录不算父包候选（审查 M47）', (t) => {
+  const root = tempDir('workshop-parent-root-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const outside = tempDir('workshop-parent-outside-');
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  writeParent(outside, parentFiles());
+  const link = join(root, 'idiom-local');
+  try {
+    symlinkSync(join(outside, 'idiom-local'), link, 'junction');
+  } catch {
+    t.skip('本机不允许建 junction');
+    return;
+  }
+  const dataDir = tempDir('workshop-parent-data-');
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const found = lookupParent({ dataDir, allowedRoots: [root], parentId: 'idiom-local' });
+  assert.equal(found.ok, false, 'junction 指到白名单外的包不能当候选');
+});
+
+test('同版本重发布：基线 digest 对不上时 update 明说（审查 M51）', async (t) => {
+  const { h, roots } = await harnessWithParents(
+    t,
+    parentFiles({ version: '0.1.0', prompt: 'base prompt\n' }),
+  );
+  await derive(h, { parent: 'idiom-local', parentVersion: '0.1.0' });
+  // 父包同版本重发布：内容变了，版本号没变。
+  writeParent(roots[0]!, parentFiles({ version: '0.1.0', prompt: 'republished prompt\n' }));
+  const outcome = await call(h.world, TOOL_UPDATE, {
+    draft: 'idiom-local-derived',
+    parentVersion: '0.1.0',
+  });
+  assert.equal(isFailed(outcome), true, textOf(outcome));
+  assert.match(textOf(outcome), /基线内容对不上/);
 });

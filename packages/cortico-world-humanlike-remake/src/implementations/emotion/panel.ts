@@ -10,11 +10,11 @@
  */
 import type { PanelPort } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
-import type { DataPlanePort } from '../../data-plane.ts';
+import { deletionRefusals, type DataPlanePort } from '../../data-plane.ts';
 import type { ScopeDescriptor } from 'humanlike-playbook-schema';
 import { intArg, noArgs, textArg } from '../panel-args.ts';
-import { band, snapshotAxes } from '../axes.ts';
-import { sceneOf, SCENE_NAMES, type SceneName } from '../shared.ts';
+import { activeAxes, band, snapshotAxes } from '../axes.ts';
+import { DAY_MS, sceneOf, SCENE_NAMES, type SceneName } from '../shared.ts';
 import { DEFAULT_MODULE_PACK, type ModuleScope } from '../scope-bridge.ts';
 import {
   EMOTION_MAX_BUDGET,
@@ -94,6 +94,17 @@ function budgetOfPanel(env: EmotionPanelEnvironment): number {
   return Math.max(EMOTION_MIN_BUDGET, Math.min(EMOTION_MAX_BUDGET, Math.floor(value)));
 }
 
+/** 读路径只给保留期内的内容：超期的等维护清理，但面板不再显示它的正文。 */
+function readFresh(env: EmotionPanelEnvironment): EmotionData {
+  const data = readData(env);
+  const cutoff = env.now() - retentionOfPanel(env) * DAY_MS;
+  return {
+    ...data,
+    people: Object.fromEntries(Object.entries(data.people).filter(([, person]) => person.at >= cutoff)),
+    memories: data.memories.filter((memory) => memory.at >= cutoff),
+  };
+}
+
 function retentionOfPanel(env: EmotionPanelEnvironment): number {
   return retentionDaysOf(env.panel('emotion.retentionDays'));
 }
@@ -144,12 +155,12 @@ function cascadePanel(
   env: EmotionPanelEnvironment,
   scope: EmotionScope,
   memories: readonly import('./types.ts').EmotionMemory[],
-  extra: { readonly person?: string; readonly group?: string; readonly all?: boolean },
-): void {
+  extra: { readonly person?: string; readonly group?: string },
+): string | undefined {
   const deletion = scope.module.dataPlane?.deletion;
-  if (deletion === undefined || memories.length === 0) return;
+  if (deletion === undefined || memories.length === 0) return undefined;
   try {
-    deletion.onDelete({
+    return deletionRefusals(deletion.onDelete({
       records: memories.map((memory) => ({
         id: memory.id,
         text: `${memory.why} ${memory.evidence ?? ''}`.trim() || memory.label,
@@ -167,9 +178,10 @@ function cascadePanel(
       })),
       scope: scope.module.request,
       ...extra,
-    });
-  } catch {
-    // 级联失败不改变「档案已删除」这一事实；原因由墓碑台账自己的回执路径说明。
+    }));
+  } catch (error) {
+    // 级联失败不改变「档案已删除」这一事实，但要在回执里说清楚。
+    return error instanceof Error ? error.message : String(error);
   }
 }
 
@@ -178,7 +190,7 @@ const METHODS: Readonly<Record<string, Method>> = {
     write: false,
     run: (env, args) => {
       noArgs(args, 'snapshot');
-      const data = readData(env);
+      const data = readFresh(env);
       return {
         pack: env.pack(),
         scene: sceneOf(env.panel('emotion.scene')),
@@ -199,9 +211,9 @@ const METHODS: Readonly<Record<string, Method>> = {
             id: person.id,
             samples: person.samples,
             at: person.at,
-            summary: [...snapshotAxes(person.axes, env.now())]
-              .filter(([, value]) => band(value) !== '')
-              .map(([key, value]) => `${key}${band(value)}`)
+            // 只列明显起来的轴，并且用中文轴名：没动过的基线不该显示成「trust低」。
+            summary: activeAxes(snapshotAxes(person.axes, env.now()))
+              .map((axis) => `${axis.label}${band(axis.value, axis.value - axis.excess)}`)
               .join('、'),
           })),
         memories: [...data.memories]
@@ -222,7 +234,7 @@ const METHODS: Readonly<Record<string, Method>> = {
     write: false,
     run: (env, args) => {
       noArgs(args, 'people');
-      return Object.values(readData(env).people)
+      return Object.values(readFresh(env).people)
         .sort((a, b) => b.at - a.at)
         .slice(0, 50)
         .map((person) => ({ id: person.id, at: person.at, samples: person.samples }));
@@ -231,8 +243,10 @@ const METHODS: Readonly<Record<string, Method>> = {
   memories: {
     write: false,
     run: (env, args) => {
-      const query = args[0] === undefined ? '' : textArg(args[0], 'query').toLowerCase();
-      return [...readData(env).memories]
+      // 清空输入框就是「不过滤」：空串不是参数错误。
+      const raw = args[0] === undefined ? '' : typeof args[0] === 'string' ? args[0] : textArg(args[0], 'query');
+      const query = raw.trim().toLowerCase();
+      return [...readFresh(env).memories]
         .filter((memory) => query === '' || `${memory.why} ${memory.evidence ?? ''} ${memory.label}`.toLowerCase().includes(query))
         .sort((a, b) => b.at - a.at)
         .slice(0, 50)
@@ -291,8 +305,15 @@ const METHODS: Readonly<Record<string, Method>> = {
       const doomed = data.memories.filter((memory) => memory.personId === person);
       const count = deletePersonEmotion(data, person, env.now());
       writeData(env, data);
-      cascadePanel(env, scope, doomed, { person });
-      return { person, memories: count, text: `已删除 ${person} 的情绪档案（${count} 条记忆）。` };
+      const refusals = cascadePanel(env, scope, doomed, { person });
+      return {
+        person,
+        memories: count,
+        text:
+          `已删除 ${person} 的情绪档案（${count} 条记忆）。` +
+          (refusals === undefined ? '' : `（级联没做完：${refusals}）`),
+        ...(refusals === undefined ? {} : { cascadeError: refusals }),
+      };
     },
   },
   deleteAll: {
@@ -302,10 +323,22 @@ const METHODS: Readonly<Record<string, Method>> = {
       const data = readData(env);
       const doomed = [...data.memories];
       const scope = panelScope(undefined, undefined, env);
+      // id 只增不复用：清空后重发 e1 会撞上壳层墓碑（按 id 压制），新记忆会整段隐身。
+      const nextId = Math.max(
+        data.nextId,
+        ...data.tombstones.map((item) => (Number.parseInt(item.id.replace(/^e/, ''), 10) || 0) + 1),
+      );
       Object.assign(data, emptyEmotionData());
+      data.nextId = nextId;
       writeData(env, data);
-      cascadePanel(env, scope, doomed, { all: true });
-      return { cleared: true, text: '情绪档案已清空（文件保留为空档）。' };
+      const refusals = cascadePanel(env, scope, doomed, {});
+      return {
+        cleared: true,
+        text:
+          '情绪档案已清空（文件保留为空档）。' +
+          (refusals === undefined ? '' : `（级联没做完：${refusals}）`),
+        ...(refusals === undefined ? {} : { cascadeError: refusals }),
+      };
     },
   },
   maintain: {

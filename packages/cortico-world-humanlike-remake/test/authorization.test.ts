@@ -1050,3 +1050,121 @@ test('包界面：声明式 view 与 uiAction 走同一套身份、停用与授�
     /不在模块/,
   );
 });
+
+
+/* ── 确认事务、启用期与基线通知（审查 M17 / M19 / M20 / M18） ──── */
+
+test('确认时写权在 pending 阶段被切走：盘上不留没人确认过的活授权（审查 M17）', async (t) => {
+  let armed = false;
+  const h = await harness(t, {
+    modules: [guardedModule(['lookup_local'])],
+    readLegacyGate: (botDir, phase) => {
+      if (armed && phase === 'pending') {
+        armed = false;
+        setLegacy(botDir, true);
+      }
+      return JSON.parse(readFileSync(join(botDir, 'config.json'), 'utf8')).worlds?.humanlike?.enabled === true
+        ? { state: 'enabled' }
+        : { state: 'disabled' };
+    },
+  });
+  await turn(h.host);
+  const ask = await callExec(h.world, execArgs('lookup_local', 'op-pending-1'));
+  const id = requestIdOf(textOf(ask));
+  armed = true;
+  await assert.rejects(() => h.invoke('confirm', id));
+
+  setLegacy(h.botDir, false);
+  h.world.refresh();
+  assert.deepEqual(await grantsOf(h), [], '确认失败不该在盘上留下活授权');
+  const again = await callExec(h.world, execArgs('lookup_local', 'op-pending-2'));
+  assert.ok(isFailed(again), '写权恢复后仍要重新授权');
+});
+
+test('基线通知抛错不把已落盘的授权报成失败（审查 M19）', () => {
+  const dir = tempDir('humanlike-ledger-notify-');
+  const ledger = new AuthorizationLedger(join(dir, 'settings.json'), () => undefined, {
+    onWrite: () => {
+      throw new Error('基线写不进去');
+    },
+  });
+  const now = new Date('2026-12-18T00:00:00Z');
+  const grant = ledger.grant(
+    {
+      tool: { pack: { id: PACK_ID, version: PACK_VERSION }, moduleId: MODULE_ID, toolId: 'lookup_local' },
+      scope: sessionScope('sess-1'),
+      level: 'A',
+    },
+    now,
+  );
+  assert.equal(ledger.list().length, 1, '内存与盘一致：授权已提交');
+  const onDisk = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as {
+    authorizedTools: { key: string }[];
+  };
+  assert.equal(onDisk.authorizedTools[0]?.key, grant.key);
+  assert.equal(ledger.setModule(PACK_ID, 'x.enabled', false, now), false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('世界停止后 C 级工具不建待确认请求：没有启用期就没有范围（审查 M20）', async (t) => {
+  const h = await harness(t, {
+    modules: [guardedModule(['local_peek'])],
+    levels: { local_peek: 'C' },
+  });
+  await turn(h.host);
+  await h.world.stop();
+  const outcome = await callExec(h.world, execArgs('local_peek', 'op-stopped'));
+  assert.ok(isFailed(outcome), textOf(outcome));
+  assert.deepEqual(await pendingOf(h), [], '没有启用期时不登记 C 级请求');
+  assert.deepEqual(await grantsOf(h), []);
+});
+
+test('同版本换来源：旧待确认请求一并作废，不拿旧请求给新包发授权（审查 M18）', async (t) => {
+  const packageDir = tempDir('humanlike-auth-pending-pkg-');
+  t.after(() => rmSync(packageDir, { recursive: true, force: true }));
+  const h = await harness(t, {
+    packageDir,
+    modules: [defaultModule({ id: MODULE_ID, tools: [{ id: 'lookup_local' }] })],
+  });
+  await turn(h.host);
+  const ask = await callExec(h.world, execArgs('lookup_local', 'op-origin-pending'));
+  const id = requestIdOf(textOf(ask));
+  assert.equal((await pendingOf(h)).length, 1);
+
+  writePack(builtinPacksRoot(packageDir), {
+    id: PACK_ID,
+    version: PACK_VERSION,
+    modules: [defaultModule({ id: MODULE_ID, tools: [{ id: 'lookup_local' }] })],
+  });
+  h.world.refresh();
+  assert.deepEqual(await pendingOf(h), [], '换来源后旧请求作废');
+  await assert.rejects(() => h.invoke('confirm', id));
+  assert.deepEqual(await grantsOf(h), []);
+});
+
+test('迁移报告不留在过去：后一次失败或包卸载就撤下（审查 L9）', async (t) => {
+  const modules = [defaultModule({ id: MODULE_ID, tools: [{ id: 'lookup_local' }] })];
+  const h = await harness(t, {
+    modules,
+    grants: [{ toolId: 'lookup_local', scope: sessionScope('sess-1'), packVersion: '0.1.0' }],
+  });
+  await turn(h.host);
+  writePack(h.packsRoot, { modules, version: '0.2.0' });
+  h.world.refresh();
+  assert.ok((await stateOf(h)).migration, '第一次迁移成功有报告');
+
+  // 再升一版，但旧世界在跑：迁移写盘被拒，上一次的报告不能继续挂着。
+  writePack(h.packsRoot, { modules, version: '0.3.0' });
+  setLegacy(h.botDir, true);
+  h.world.refresh();
+  assert.equal((await stateOf(h)).migration, null, '失败后撤下上一次的报告');
+
+  setLegacy(h.botDir, false);
+  h.world.refresh();
+  assert.ok((await stateOf(h)).migration, '重试成功又有了报告');
+
+  // 包不再挂载：跟踪删掉，报告也跟着撤。
+  h.cfg.activePack = '';
+  h.world.refresh();
+  assert.equal((await stateOf(h)).migration, null, '包卸载后不留旧报告');
+});

@@ -140,7 +140,7 @@ issue #27 的 blocked-by 列出 #17、#18、#19、#20、#21、#26。上表这六
 | 未实现工具 | FFA Hub 的票据/列表/下载/用量 | corpus 包（#20） | 未移植 | 只解析 FFA 内容包 JSON；安装配对与自有服务内容导入见 #33 |
 | 未实现来源 | 工坊导入的 `url` 来源 | 工坊（#29，不在本表范围） | 返回 `E_BUNDLE_UNSUPPORTED`，不发请求 | 等共享网址守卫落地 |
 | 未绑定打包类型 | `tool_implementation` / `turn_note_provider` | 工坊打包路径（#25） | 不可达；有单测 | 打包回执不覆盖这两类 |
-| 工具面限制 | 没有 `update` / `switch` | 壳（spec 首版决定） | 只有 `humanlike_list` / `humanlike_exec` | 模型不能改包或切包 |
+| 工具面限制 | 没有 `update` / `switch` | 壳（spec 首版决定） | 只有 `humanlike_list` / `humanlike_exec`（#56 起另有只读 `humanlike_debug`） | 模型不能改包或切包 |
 | 范围外 | 形象包、桌宠 | 契约 #13–#21 | 不在本批 | 无 |
 
 ## 4. 已知差异

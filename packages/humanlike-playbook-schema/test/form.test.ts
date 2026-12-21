@@ -327,3 +327,19 @@ test('内容哈希：与文件顺序无关，对任何字节变化敏感', () =>
   assert.notEqual(packContentHash(files), packContentHash(changed))
   assert.match(packContentHash(files), /^[0-9a-f]{64}$/)
 })
+
+test('根清单声明的模块清单不叫 module.yaml：表单说能改，写回也认', () => {
+  const files = minimalPackFiles().map((file) => {
+    if (file.path === 'playbook.yaml') {
+      return { ...file, text: file.text.replace('modules/lookup/module.yaml', 'modules/lookup/config.yaml') }
+    }
+    if (file.path === 'modules/lookup/module.yaml') return { ...file, path: 'modules/lookup/config.yaml' }
+    return file
+  })
+  const model = buildFormModel(files)
+  assert.ok(model.sections.some((section) => section.file === 'modules/lookup/config.yaml'))
+  const applied = applyFormEdits(files, [
+    { file: 'modules/lookup/config.yaml', key: 'id', value: 'lookup2' },
+  ])
+  assert.equal(applied.ok, true, JSON.stringify(applied))
+})

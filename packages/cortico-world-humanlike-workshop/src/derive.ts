@@ -578,6 +578,13 @@ export function updatePack(options: UpdateOptions): UpdateResult {
     }
     base = found.candidate
   }
+  // 同版本重发布过：版本号一样但内容不是派生时那份，合并结论会全错。
+  if (child.record.parent.digest !== undefined && base.digest !== child.record.parent.digest) {
+    return bundleFailure(
+      BUNDLE_ERROR_CODES.SHAPE,
+      `父包基线内容对不上：${child.record.parent.id}@${child.record.parent.version} 已被同版本重发布（digest 不同）。请先导入原来那份基线，或显式 parentVersion 指到它。`,
+    )
+  }
 
   const childMap = fileMap(options.files)
   const parentMap = fileMap(parent.files)

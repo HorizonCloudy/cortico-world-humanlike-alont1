@@ -272,10 +272,19 @@ export function checkSandboxAction(
   if (!check.allowedActions.includes(data.payload.action)) {
     return { ok: false, reason: `动作 ${data.payload.action} 不在白名单，丢弃` }
   }
-  if (utf8Length(JSON.stringify(data.payload)) > SANDBOX_MAX_MESSAGE_BYTES) {
+  // args 缺省补成空数组：类型说它必填，桥这边就先补齐再量体积。
+  const payload = { ...data.payload, args: data.payload.args ?? [] }
+  let encoded: string
+  try {
+    encoded = JSON.stringify(payload)
+  } catch {
+    // BigInt、循环引用这类结构化克隆能过、JSON 不能过的负载：拒绝，不抛到宿主。
+    return { ok: false, reason: '动作请求不能序列化成 JSON，丢弃' }
+  }
+  if (utf8Length(encoded) > SANDBOX_MAX_MESSAGE_BYTES) {
     return { ok: false, reason: '动作请求超过上限，丢弃' }
   }
-  return { ok: true, message: data as SandboxActionMessage }
+  return { ok: true, message: { ...data, payload } as SandboxActionMessage }
 }
 
 /**

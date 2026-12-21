@@ -41,6 +41,9 @@ importers:
       cortico:
         specifier: ^0.2.16
         version: 0.2.21(bare-buffer@3.7.4)
+      esbuild:
+        specifier: ^0.28.2
+        version: 0.28.2
       humanlike-playbook-schema:
         specifier: workspace:*
         version: link:../humanlike-playbook-schema
@@ -62,6 +65,9 @@ importers:
       cortico-world-humanlike-remake:
         specifier: workspace:*
         version: link:../cortico-world-humanlike-remake
+      esbuild:
+        specifier: ^0.28.2
+        version: 0.28.2
       humanlike-playbook-schema:
         specifier: workspace:*
         version: link:../humanlike-playbook-schema

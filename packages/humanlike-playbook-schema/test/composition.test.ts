@@ -258,3 +258,23 @@ test('回执逐条说明挂载、冲突与覆盖状态', () => {
   assert.match(text, /覆盖 module-id shared.*stale/)
   assert.match(text, /覆盖 module-id none.*unused/)
 })
+
+test('三个包撞同一个模块：同一条陈旧覆盖只记一次判定', () => {
+  const override: CompositionOverride = {
+    kind: 'module-id',
+    key: 'shared',
+    packId: 'pack-a',
+    packVersion: '9.0.0',
+    action: 'keep',
+  }
+  const resolution = resolveComposition(
+    [
+      claims('pack-a', '1.0.0', [{ id: 'shared' }]),
+      claims('pack-b', '1.0.0', [{ id: 'shared' }]),
+      claims('pack-c', '1.0.0', [{ id: 'shared' }]),
+    ],
+    [override],
+  )
+  assert.equal(resolution.overrides.length, 1, JSON.stringify(resolution.overrides))
+  assert.equal(resolution.overrides[0]?.status, 'stale')
+})

@@ -13,6 +13,9 @@
  *
  * 匹配是「这些针出现在这段文字里」：记录 id、正文前缀、被删的人/群。
  * 宁可多脱敏几条，也不让被删的正文留在回执里。
+ *
+ * 没有「按范围全脱敏」这一档：回执与主动联系只带会话 id，没有主体/位置，
+ * 把改写过的副本归到某个人身上做不到。清空整个范围时也是逐条按针匹配。
  */
 import type {
   DeletedRecord,
@@ -165,10 +168,14 @@ export function needlesOf(request: DeletionRequest): ReadonlySet<string> {
   return needles;
 }
 
-/** 任一针出现在任一段文字里就算命中。 */
+/**
+ * 任一针出现在任一段文字里就算命中。
+ * 针是压过空白的，所以草堆也要逐段压：主动联系的正文原样保留换行，
+ * 不压就会漏掉「同一段话换了个折行」的副本。逐段压再用换行拼，针不会跨段误命中。
+ */
 export function matches(needles: ReadonlySet<string>, ...texts: readonly string[]): boolean {
   if (needles.size === 0) return false;
-  const haystack = texts.join('\n');
+  const haystack = texts.map((text) => normalize(text)).join('\n');
   for (const needle of needles) {
     if (haystack.includes(needle)) return true;
   }

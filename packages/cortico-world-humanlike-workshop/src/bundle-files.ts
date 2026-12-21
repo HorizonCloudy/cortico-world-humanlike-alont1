@@ -235,7 +235,8 @@ export function resolveBundleReadPath(dataDir: string, raw: string): Guarded {
   if (!isInsideRoot(resolve(exportsRoot), target)) {
     return pathFailure(`bundle 路径越出导出目录，拒绝读取：${trimmed}`);
   }
-  return guardReadFile(target, exportsRoot, 'bundle 文件');
+  // 边界用数据目录：导出根自己可能是指向外部的 junction（写入侧已经这样拒）。
+  return guardReadFile(target, dataDir, 'bundle 文件');
 }
 
 /**

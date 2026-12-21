@@ -84,7 +84,9 @@ export function styleStatsOf(texts: readonly string[]): CorpusStyleStats {
 
   const tailCounts = new Map<string, number>();
   for (const sentence of sentences) {
-    const last = [...sentence.text].at(-1) ?? '';
+    // 句子留着句末标点：先剥掉标点与收尾引号，否则「好吧。」永远算不出语气词。
+    const body = sentence.text.replace(/[。！？!?…~～"'”’」』）).]+$/u, '');
+    const last = [...body].at(-1) ?? '';
     if ((TAIL_WORDS as readonly string[]).includes(last)) {
       tailCounts.set(last, (tailCounts.get(last) ?? 0) + 1);
     }
@@ -116,8 +118,15 @@ export function styleStatsOf(texts: readonly string[]): CorpusStyleStats {
     noEndRatio: ratio(sentences.filter((sentence) => !sentence.ended).length, sentences.length),
     questionRatio: ratio(sentences.filter((sentence) => /[？?]/.test(sentence.text)).length, sentences.length),
     exclaimRatio: ratio(sentences.filter((sentence) => /[！!]/.test(sentence.text)).length, sentences.length),
-    ellipsisRatio: ratio(countOf(/…|\.\.\./g), sentences.length),
-    waveRatio: ratio(countOf(/[～~]/g), sentences.length),
+    // 与其它比例同口径：数「含这个记号的句子」，不数字符，免得出现 200%。
+    ellipsisRatio: ratio(
+      sentences.filter((sentence) => /…|\.\.\./.test(sentence.text)).length,
+      sentences.length,
+    ),
+    waveRatio: ratio(
+      sentences.filter((sentence) => /[～~]/.test(sentence.text)).length,
+      sentences.length,
+    ),
     commaPerSentence: sentences.length === 0 ? 0 : round2(countOf(/[，,]/g) / sentences.length),
     emojiPer100: chars === 0 ? 0 : round1((countOf(/\p{Extended_Pictographic}/gu) / chars) * 100),
     uniqueCharRatio: ratio(unique, Math.max(1, chars)),

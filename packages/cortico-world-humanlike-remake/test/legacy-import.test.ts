@@ -831,3 +831,56 @@ test('面板 RPC：previewLegacyImport / importLegacy / rollbackLegacy 走真实
   assert.equal(rolled.ok, true);
   assert.equal(existsSync(join(dataDir, 'humanlike-remake', 'settings.json')), false);
 });
+
+test('strong_model 的语感说明不自相矛盾：关了内置就别说还在用（审查 L28）', () => {
+  for (const mode of ['use', 'append', 'replace'] as const) {
+    for (const custom of ['', '提示词']) {
+      const effect = rpBoostEffect(mode, 'strong_model', custom);
+      assert.match(effect.text, /强制关闭内置语感/, `${mode}/${custom}`);
+      assert.doesNotMatch(effect.text, /仍用内置语感|只注入内置语感/, `${mode}/${custom}`);
+    }
+  }
+  assert.match(rpBoostEffect('replace', 'strong_model', '').text, /不注入语感/);
+  assert.match(rpBoostEffect('replace', 'strong_model', '提示词').text, /只注入自定义提示词/);
+  // off 模式说的是自己关的，不套 strong_model 那句。
+  assert.match(rpBoostEffect('off', 'strong_model', '提示词').text, /当前模式关闭内置语感/);
+});
+
+test('半途停住的导入回滚只撤销写过的：没碰过的开关与文件留住别人的改动（审查 L6）', (t) => {
+  let moduleWrites = 0;
+  let block = false;
+  const f = fixture(t, {
+    guard: (what) => {
+      if (what !== '写模块开关') return undefined;
+      moduleWrites += 1;
+      return block && moduleWrites === 2 ? '测试注入：写权不在本世界' : undefined;
+    },
+  });
+  const preview = previewOf(f.importer);
+  block = true;
+  const stopped = f.importer.import(preview.token);
+  assert.equal(stopped.ok, false, '第二个模块开关应当被拒');
+  const snapshot = JSON.parse(readFileSync(snapshotOf(f.dataDir), 'utf8')) as {
+    modules: Array<{ key: string }>;
+    files: Array<{ rel: string }>;
+    written: Array<{ kind: string; key?: string; rel?: string }>;
+  };
+  const unwrittenModule = snapshot.modules.find(
+    (entry) => !snapshot.written.some((have) => have.kind === 'module' && have.key === entry.key),
+  );
+  assert.ok(unwrittenModule, '应当有一个没写过的模块开关');
+  const unwrittenFile = snapshot.files.find(
+    (entry) => !snapshot.written.some((have) => have.kind === 'file' && have.rel === entry.rel),
+  );
+  assert.ok(unwrittenFile, '应当有一个没写过的旧档副本路径');
+  // 导入停住之后，别人改了那个没写过的开关，也在那个路径上放了自己的文件。
+  f.ledger.setModule(PACK_ID, unwrittenModule.key, true, f.clock.wallNow());
+  const filePath = join(f.dataDir, unwrittenFile.rel);
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, '{"别人的":"内容"}');
+  block = false;
+  const rolled = f.importer.rollback();
+  assert.ok(rolled.ok, rolled.ok ? '' : rolled.reason);
+  assert.equal(f.ledger.moduleSetting(PACK_ID, unwrittenModule.key), true, '没写过的开关不回滚');
+  assert.equal(readFileSync(filePath, 'utf8'), '{"别人的":"内容"}', '没写过的文件不删');
+});

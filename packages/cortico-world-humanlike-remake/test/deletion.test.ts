@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { DeletionCascade, REDACTED_MARKER } from '../src/deletion.ts';
+import { DeletionCascade, REDACTED_MARKER, matches } from '../src/deletion.ts';
 import { ReceiptStore } from '../src/receipts.ts';
 import { ProactiveScheduler } from '../src/proactive/scheduler.ts';
 import { ProactiveLedger } from '../src/proactive/ledger.ts';
@@ -178,4 +178,15 @@ test('没有密钥：级联如实拒绝墓碑，但其它脱敏照做', (t) => {
   assert.equal(report.tombstones, 0);
   assert.ok(report.refusals.some((reason) => reason.includes('没有主密钥')));
   assert.equal(receipts.get('sess-a', 'op-1')!.text, REDACTED_MARKER);
+});
+
+
+test('命中判定逐段压空白再用换行拼：针不跨段误命中，折行副本仍命中（审查 H26）', () => {
+  // 同一段话换了折行：仍要命中。
+  assert.equal(matches(new Set(['暗号是 紫罗兰']), '暗号是\n紫罗兰'), true);
+  // 两段各自的尾巴与开头拼起来才像针：不能算命中。
+  assert.equal(matches(new Set(['紫罗兰 暗号']), '开头是紫罗兰', '暗号在结尾'), false);
+  // 针完整地落在某一段里：命中。
+  assert.equal(matches(new Set(['紫罗兰暗号']), '别的话', '紫罗兰暗号在这里'), true);
+  assert.equal(matches(new Set<string>(), '紫罗兰'), false);
 });

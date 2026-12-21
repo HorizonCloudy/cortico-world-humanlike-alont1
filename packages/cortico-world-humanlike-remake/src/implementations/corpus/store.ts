@@ -249,9 +249,18 @@ export function sourceReadScopeOf(source: CorpusSource, pack: string, shared = f
 
 /** 读视图：只留当前作用域可读的来源与它们的段落；shared 关时按导入者隔离。 */
 export function corpusInScope(data: CorpusData, scope: ModuleScope, shared: boolean): CorpusData {
-  const sources = data.sources.filter(
-    (source) => decideEntry(scope, sourceReadScopeOf(source, scope.pack, shared), 'read').allowed,
-  );
+  const sources = data.sources.filter((source) => {
+    // 多发言人群批次定不下导入者：这种群级来源不认归属，shared 关时谁也不给读。
+    if (
+      !shared &&
+      source.owner !== undefined &&
+      source.owner.person === undefined &&
+      sourceDataScopeOf(source, scope.pack).location?.kind !== 'private'
+    ) {
+      return false;
+    }
+    return decideEntry(scope, sourceReadScopeOf(source, scope.pack, shared), 'read').allowed;
+  });
   const ids = new Set(sources.map((source) => source.id));
   return {
     ...data,
@@ -412,13 +421,14 @@ function pushTombstone(data: CorpusData, tombstone: CorpusTombstone): void {
 
 /**
  * 这条来源是不是当前调用者导入的：
- * 谈话键必须一致；两边都能确定发言人时还要求是同一人。
+ * 谈话键必须一致，而且两边都要能确定发言人、并且是同一人。
+ * 定不下发言人的来源不认归属（宁可谁也删不了，也不让同群别人删）。
  * 旧档没有 owner 的来源对工具不可见（面板仍能维护）。
  */
 export function ownsSource(source: CorpusSource, owner: CorpusOwner): boolean {
   if (source.owner === undefined) return false;
   if (source.owner.conversation !== owner.conversation) return false;
-  if (source.owner.person === undefined || owner.person === undefined) return true;
+  if (source.owner.person === undefined || owner.person === undefined) return false;
   return source.owner.person === owner.person;
 }
 
@@ -457,8 +467,14 @@ export interface DeleteAllReport {
  * 清空「自己导入的」语料。只有当全库都是自己导入的才整库清空并写一条 all 墓碑；
  * 否则逐个来源删除，别人导入的部分原样保留。序号不回退。
  */
-export function deleteAll(data: CorpusData, now: number, owner: CorpusOwner): DeleteAllReport {
-  const owned = data.sources.filter((source) => ownsSource(source, owner));
+export function deleteAll(
+  data: CorpusData,
+  now: number,
+  owner: CorpusOwner,
+  canDelete: (source: CorpusSource) => boolean = () => true,
+): DeleteAllReport {
+  // 作用域说了算：不在当前场景可删范围里的来源，就算是自己导入的也不动。
+  const owned = data.sources.filter((source) => ownsSource(source, owner) && canDelete(source));
   if (owned.length === 0) return { sources: 0, paragraphs: 0, whole: false };
   if (owned.length === data.sources.length) {
     const paragraphs = data.paragraphs.length;

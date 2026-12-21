@@ -23,7 +23,7 @@ import {
 } from '../src/index.ts';
 import { makeFakeHost, type FakeHost } from './helpers/fake-host.ts';
 import { defaultModule, tempDir, writePack } from './helpers/pack.ts';
-import { writeSettings } from './helpers/grants.ts';
+import { writeSettings, type SettingsSeed } from './helpers/grants.ts';
 import { PACKAGE_DIR, callExec, isFailed, textOf } from './helpers/world.ts';
 
 interface IntegrityHarness {
@@ -51,7 +51,7 @@ const CLOCK_MODULE = defaultModule({
 
 async function harness(
   t: TestContext,
-  options: { readonly secret?: string; readonly level?: AuthLevel } = {},
+  options: { readonly secret?: string; readonly level?: AuthLevel; readonly seed?: SettingsSeed } = {},
 ): Promise<IntegrityHarness> {
   const dataDir = tempDir('humanlike-integrity-');
   const botDir = tempDir('humanlike-integrity-bot-');
@@ -70,6 +70,7 @@ async function harness(
   const settingsPath = join(dataDir, 'humanlike-remake', 'settings.json');
   writeSettings(settingsPath, {
     grants: [{ toolId: 'clock_now' }],
+    ...options.seed,
   });
 
   const cfg: HumanlikeRemakeSection = {
@@ -293,4 +294,43 @@ test('密钥不进导出、不进设置文件：导出里也没有 mac', async (
 test('会话范围夹具与生产同一形状', () => {
   assert.deepEqual(sessionScope('sess-1'), { kind: 'session', sessionId: 'sess-1' });
   assert.equal(HUMANLIKE_REMAKE.id, 'humanlike-remake');
+});
+
+test('签名的 modules 被清空成 {}：拒绝，不当作「没什么可核」', async (t) => {
+  const h = await harness(t, { seed: { modules: { 'test-pack/clock.enabled': false } } });
+  const before = JSON.parse(readFileSync(h.settingsPath, 'utf8')) as Record<string, unknown>;
+  assert.ok(before['integrity'] !== undefined, '夹具应当已签名');
+  writeFileSync(h.settingsPath, JSON.stringify({ ...before, modules: {} }));
+  const outcome = await callExec(h.world, execArgs('op-emptied-modules'));
+  assert.ok(isFailed(outcome));
+  assert.match(textOf(outcome), /台账完整性异常/);
+});
+
+test('签名的 panel 被清空成 {} 或写成字符串：都拒绝', async (t) => {
+  for (const emptied of [{}, 'x'] as const) {
+    const h = await harness(t, { seed: { panel: { 'test-pack': { preset: 'light_chat' } } } });
+    const before = JSON.parse(readFileSync(h.settingsPath, 'utf8')) as Record<string, unknown>;
+    writeFileSync(h.settingsPath, JSON.stringify({ ...before, panel: { 'test-pack': emptied } }));
+    const outcome = await callExec(h.world, execArgs('op-emptied-panel'));
+    assert.ok(isFailed(outcome), JSON.stringify(emptied));
+    assert.match(textOf(outcome), /台账完整性异常/);
+  }
+});
+
+
+test('台账或队列读不出来时拒绝导出：不给一份空壳备份（审查 M22）', async (t) => {
+  const h = await harness(t);
+  const invoke = h.world.webUi().invoke;
+  assert.ok(invoke !== undefined);
+  const pendingPath = join(h.dataDir, 'humanlike-remake', 'pending.json');
+  const settingsText = readFileSync(h.settingsPath, 'utf8');
+  const pendingText = existsSync(pendingPath) ? readFileSync(pendingPath, 'utf8') : undefined;
+
+  writeFileSync(h.settingsPath, '{ 坏档', 'utf8');
+  await assert.rejects(() => invoke('authorization', 'export', []), /导不出授权台账/);
+  writeFileSync(h.settingsPath, settingsText, 'utf8');
+
+  writeFileSync(pendingPath, '{ 坏档', 'utf8');
+  await assert.rejects(() => invoke('authorization', 'export', []), /导不出待确认队列/);
+  if (pendingText !== undefined) writeFileSync(pendingPath, pendingText, 'utf8');
 });

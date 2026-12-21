@@ -456,3 +456,62 @@ test('总线：处理器部分成功后有失败，按未完成收尾（调用�
   assert.equal(result.acted, true, result.text)
   assert.ok(result.text.includes('超过上限') || result.text.includes('失败'), result.text)
 })
+
+
+test('事件处理器的状态写入也通知 after-state 观察口（审查 M30）', (t) => {
+  const notices: Array<{ name: string; value: unknown }> = []
+  const modules = [
+    moduleOf('m1', { events: { emit: [{ name: 'm1.ping', fields: [] }], on: [] } }),
+    moduleOf('m2', {
+      state: [stateOf({ name: 'mood', type: 'string', default: 'calm' })],
+      events: {
+        emit: [],
+        on: [{ event: 'm1.ping', rules: [], actions: [{ type: 'set', state: 'mood', value: 'close' }] }],
+      },
+      tools: [carrierOf('m2', ['state.write.m2'])],
+    }),
+  ]
+  const { bus, env } = busHarness(t, { modules, permissions: ['state.write.m2'] })
+  const result = bus.dispatch('m1', [{ event: 'm1.ping', payload: {} }], {
+    ...env,
+    stateObserver: (notice) => notices.push({ name: notice.declaration.name, value: notice.value }),
+  })
+  assert.equal(result.chain.handled, 1, result.text)
+  assert.ok(
+    notices.some((notice) => notice.name === 'mood' && notice.value === 'close'),
+    `处理器写入要通知观察口：${JSON.stringify(notices)}`,
+  )
+})
+
+
+test('处理器的状态机撞循环上限：只截断它自己，别的接收方照常收（审查 M37）', (t) => {
+  const machine = {
+    id: 'loop',
+    initial: 'a',
+    states: ['a', 'b'],
+    transitions: [
+      { id: 'ab', from: 'a', to: 'b', when: 'always', actions: [] },
+      { id: 'ba', from: 'b', to: 'a', when: 'always', actions: [] },
+    ],
+  }
+  const modules = [
+    moduleOf('m1', { events: { emit: [{ name: 'm1.ping', fields: [] }], on: [] } }),
+    moduleOf('m2', {
+      machine: machine as unknown as ModuleManifest['machine'],
+      events: { emit: [], on: [{ event: 'm1.ping', rules: [], actions: [] }] },
+      tools: [carrierOf('m2', ['state.write.m2'])],
+    }),
+    moduleOf('m3', {
+      state: [stateOf({ name: 'seen', type: 'string', default: '' })],
+      events: {
+        emit: [],
+        on: [{ event: 'm1.ping', rules: [], actions: [{ type: 'set', state: 'seen', value: 'yes' }] }],
+      },
+      tools: [carrierOf('m3', ['state.write.m3'])],
+    }),
+  ]
+  const { bus, env } = busHarness(t, { modules, permissions: ['state.write.m2', 'state.write.m3'] })
+  const result = bus.dispatch('m1', [{ event: 'm1.ping', payload: {} }], env)
+  assert.notEqual(result.chain.truncated?.reason, 'aborted', '循环上限不是中止')
+  assert.ok(result.chain.handled >= 1, `另一个接收方要照常处理：${JSON.stringify(result.chain.receipts)}`)
+})

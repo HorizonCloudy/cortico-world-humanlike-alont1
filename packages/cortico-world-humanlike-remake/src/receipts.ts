@@ -12,6 +12,7 @@
  * 文件读不了或有损坏记录时拒绝执行（无法确认是否重复），而不是当作空账本；
  * 读失败不缓存：文件修好后下一次调用会重新读。
  */
+import { createHmac } from 'node:crypto';
 import type { ToolRef } from './identity.ts';
 import { readJsonFile, writeJsonFile } from './io.ts';
 import {
@@ -21,6 +22,10 @@ import {
   type RecordIntegrity,
 } from './integrity.ts';
 import { isRecord, optionalString } from './util.ts';
+
+/** 去重键比对：升级前的回执存的是裸散列，仍认它，避免升级后重复执行副作用。 */
+export const sameDedupe = (base: ReceiptBase, key: string): boolean =>
+  key === base.dedupeKey || (base.legacyDedupeKey !== undefined && key === base.legacyDedupeKey);
 
 /** 终态回执的保留上限；running/unknown 永不淘汰。 */
 export const RECEIPT_LIMIT = 500;
@@ -81,12 +86,25 @@ export const RECEIPT_STATUS_POLICY: Readonly<Record<ReceiptStatus, ReceiptStatus
   },
 };
 
+/**
+ * 去重键子密钥：与完整性签名同一主密钥做域分离。
+ * 裸 sha256 可以对着候选正文离线穷举（聊天短句熵很低），确认某人说过某句话——
+ * 与墓碑同一理由（见 tombstones.ts 文件头）。拿不到主密钥时退回裸散列并保留旧行为。
+ */
+export function deriveReceiptDedupeKey(master: Buffer | undefined): Buffer | undefined {
+  return master === undefined
+    ? undefined
+    : createHmac('sha256', master).update('humanlike-remake/receipt-dedupe/v1').digest();
+}
+
 /** 回执里不随状态变化的身份字段：一次操作从开始到结束都用同一份。 */
 export interface ReceiptBase {
   readonly sessionId: string;
   readonly operationId: string;
   /** 包 id + 版本 + 模块 + 工具 + 范围 + 参数的稳定摘要；同一 operationId 换了调用就冲突。 */
   readonly dedupeKey: string;
+  /** 换 keyed 摘要之前存下的裸散列：只用于比对，绝不落盘（否则原话验证器又回来了）。 */
+  readonly legacyDedupeKey?: string;
   /** 包与工具身份；面板、去重与诊断共用同一组字段。 */
   readonly tool: ToolRef;
 }
@@ -212,9 +230,13 @@ export class ReceiptStore {
    * 按去重键查（同一内容的另一次投递，operationId 可能不同）。
    * 新的在前：先看到的是最近一次。
    */
-  findByDedupeKey(dedupeKey: string): Receipt[] {
+  findByDedupeKey(dedupeKey: string, legacyDedupeKey?: string): Receipt[] {
     return this.all()
-      .filter((receipt) => receipt.dedupeKey === dedupeKey)
+      .filter(
+        (receipt) =>
+          receipt.dedupeKey === dedupeKey ||
+          (legacyDedupeKey !== undefined && receipt.dedupeKey === legacyDedupeKey),
+      )
       .reverse();
   }
 
@@ -227,12 +249,14 @@ export class ReceiptStore {
     if (this.loadError !== undefined) throw new Error(this.loadError);
     const key = receiptKey(base.sessionId, base.operationId);
     const prior = this.entries.get(key);
-    if (prior !== undefined && prior.dedupeKey !== base.dedupeKey) {
+    if (prior !== undefined && !sameDedupe(base, prior.dedupeKey)) {
       throw new Error(`operationId ${base.operationId} 已用于另一次调用（去重键不同），拒绝覆盖回执`);
     }
     const at = this.now().toISOString();
+    // legacyDedupeKey 只用于比对：落盘会把裸散列（原话验证器）写回文件。
+    const { legacyDedupeKey: _legacyDedupeKey, ...identity } = base;
     const receipt: Receipt = {
-      ...base,
+      ...identity,
       status: patch.status,
       createdAt: prior?.createdAt ?? at,
       updatedAt: at,
@@ -550,6 +574,9 @@ const requireNonEmptyString = (value: unknown, name: string): string => {
  *
  * 只读：不经过写权闸。账本读不了时查询直接抛错，不返回空列表冒充「没有记录」。
  */
+/** 回执面板的三个只读方法。分派就在下面，名单与它一一对应，测试钉住两个方向。 */
+export const RECEIPTS_PANEL_METHODS = ['state', 'recent', 'get'] as const;
+
 export function invokeReceipts(store: ReceiptStore, method: string, args: unknown[]): unknown {
   if (method === 'state') {
     if (args.length !== 0) throw new Error('state 不接受参数');

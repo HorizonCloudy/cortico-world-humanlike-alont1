@@ -148,6 +148,7 @@ interface StoreOptions {
   readonly integrity?: RecordIntegrity
   readonly usage?: () => CollectionUsage
   readonly newId?: () => string
+  readonly allowPackLevel?: boolean
 }
 
 function store(options: StoreOptions = {}): DeclarativeCollectionStore {
@@ -163,6 +164,7 @@ function store(options: StoreOptions = {}): DeclarativeCollectionStore {
     ...(options.plane === undefined ? {} : { dataPlane: options.plane }),
     ...(options.integrity === undefined ? {} : { integrity: options.integrity }),
     ...(options.newId === undefined ? {} : { newId: options.newId }),
+    ...(options.allowPackLevel === undefined ? {} : { allowPackLevel: options.allowPackLevel }),
   })
 }
 
@@ -471,13 +473,14 @@ interface PanelOptions {
   readonly moduleBlocked?: (moduleId: string) => string | undefined
   readonly now?: () => number
   readonly retentionDays?: number
+  readonly bindings?: { moduleId: string; declaration: CollectionDeclaration }[]
 }
 
 function panelEnv(options: PanelOptions = {}) {
   const state = options.state ?? new MemoryState()
   return {
     packId: PACK,
-    bindings: [{ moduleId: 'lookup', declaration: declaration() }],
+    bindings: options.bindings ?? [{ moduleId: 'lookup', declaration: declaration() }],
     now: options.now ?? (() => NOW),
     ...(options.retentionDays === undefined ? {} : { retentionDays: options.retentionDays }),
     writeBlocked: options.writeBlocked ?? (() => undefined),
@@ -624,4 +627,113 @@ test('用量扫描：只数本包目录，行文件与字节都可核对', () =>
 
 test('面板 id 是稳定的契约串', () => {
   assert.equal(COLLECTIONS_PANEL, 'collections')
+})
+
+test('包级行：窄请求不能改也不能删，显式确认后才动', () => {
+  const state = new MemoryState()
+  const packScope: ScopeDescriptor = { pack: PACK }
+  const wide = store({ state, request: packScope, allowPackLevel: true, newId: idSequence() })
+  const row = wide.add('notes', { title: '包级' })
+  const narrow = store({ state, request: scope(), newId: idSequence() })
+  assert.throws(() => narrow.update('notes', row.id, { title: '改' }), /包级数据要显式确认/)
+  assert.deepEqual(narrow.remove('notes', row.id), {
+    removed: false,
+    reason: '包级数据要显式确认（confirmPack）后才改',
+  })
+  // 未确认的包级请求自己也写不了。
+  const unconfirmed = store({ state, request: packScope, newId: idSequence() })
+  assert.throws(() => unconfirmed.add('notes', { title: 'x' }), /包级数据要显式确认/)
+  assert.equal(wide.update('notes', row.id, { title: '改了' }).fields.title, '改了')
+})
+
+test('sweep 按作用域：别的会话与未确认的包级行不清，索引不悬空', () => {
+  const state = new MemoryState()
+  const generator = idSequence()
+  const mine = store({ state, request: scope(), retentionDays: 30, newId: generator })
+  const mineRow = mine.add('notes', { title: 'mine' })
+  const other = store({ state, request: scope({ session: 's2' }), retentionDays: 30, newId: generator })
+  const otherRow = other.add('notes', { title: 'other' })
+  const wide = store({ state, request: { pack: PACK }, retentionDays: 30, allowPackLevel: true, newId: generator })
+  const packRow = wide.add('notes', { title: 'pack' })
+
+  const later = store({ state, request: scope(), retentionDays: 30, now: NOW + 31 * 86_400_000 })
+  assert.equal(later.sweep(), 1, '只清本会话那一行')
+  const valueOf = (id: string) => collectionValueName('notes', collectionRowKey('notes', id))
+  assert.equal(state.raw(valueOf(mineRow.id)), undefined)
+  assert.notEqual(state.raw(valueOf(otherRow.id)), undefined, '别的会话的行留着')
+  assert.notEqual(state.raw(valueOf(packRow.id)), undefined, '未确认的包级行留着')
+  // 索引仍指向存在的值：整页读不抛错（过期行按保留期隐藏，但索引没被清掉）。
+  const after = store({ state, request: scope({ session: 's2' }), retentionDays: 30, now: NOW + 31 * 86_400_000 })
+  assert.equal(after.page('notes').rows.length, 0)
+  const confirmed = store({
+    state,
+    request: { pack: PACK },
+    retentionDays: 30,
+    allowPackLevel: true,
+    now: NOW + 31 * 86_400_000,
+  })
+  assert.equal(confirmed.sweep(), 1, '显式确认后才清包级行')
+  assert.equal(state.raw(valueOf(packRow.id)), undefined)
+})
+
+
+test('隐藏集合也按保留期清理：panel:false 的旧行不再永远占位（审查 M34）', () => {
+  const state = new MemoryState()
+  const hidden = declaration({ name: 'hidden', panel: false })
+  const old = store({ state, declarations: [hidden], retentionDays: 30, newId: idSequence() })
+  old.add('hidden', { title: 'old' })
+  const env = panelEnv({
+    state,
+    now: () => NOW + 31 * 86_400_000,
+    retentionDays: 30,
+    bindings: [{ moduleId: 'lookup', declaration: hidden }],
+  })
+  const swept = invokeCollectionsPanel(env, 'sweep', [{ confirmPack: true }]) as { removed: number }
+  assert.equal(swept.removed, 1, '面板隐藏不等于不清理')
+})
+
+test('面板导出总量是整份的预算：两个集合加起来不超过最小上限（审查 M35）', () => {
+  const state = new MemoryState()
+  const first = declaration({ name: 'first', limits: { maxExportBytes: 80 } })
+  const second = declaration({ name: 'second', limits: { maxExportBytes: 80 } })
+  const seeded = store({ state, declarations: [first, second], newId: idSequence() })
+  // 每个集合各一行：单独导得下，两个加起来超预算。
+  seeded.add('first', { title: 'a'.repeat(40) })
+  seeded.add('second', { title: 'b'.repeat(40) })
+  const env = panelEnv({
+    state,
+    bindings: [
+      { moduleId: 'lookup', declaration: first },
+      { moduleId: 'lookup', declaration: second },
+    ],
+  })
+  const exported = invokeCollectionsPanel(env, 'export', [{ confirmPack: true }]) as {
+    collections: { collection: string; rows: unknown[] }[]
+    truncated?: boolean
+  }
+  assert.equal(exported.truncated, true, '预算用完要如实说截断')
+  const rows = exported.collections.reduce((sum, item) => sum + item.rows.length, 0)
+  assert.equal(rows, 1, `预算只够一行，第二个集合这次不该导：${rows}`)
+})
+
+test('带点的 id 不撞段名：m1 + x.y 与 m1.x + y 是两段（审查 L19）', () => {
+  const fake = fakePlane()
+  const env = panelEnv({
+    plane: fake.plane,
+    bindings: [
+      { moduleId: 'm1', declaration: declaration({ name: 'x.y' }) },
+      { moduleId: 'm1.x', declaration: declaration({ name: 'y' }) },
+    ],
+  })
+  invokeCollectionsPanel(env, 'add', [
+    { module: 'm1', collection: 'x.y', value: { title: 'a' }, confirmPack: true },
+  ])
+  invokeCollectionsPanel(env, 'add', [
+    { module: 'm1.x', collection: 'y', value: { title: 'b' }, confirmPack: true },
+  ])
+  const exported = invokeCollectionsPanel(env, 'export', [{ confirmPack: true }]) as {
+    manifest: { sections: { name: string; count: number }[] }
+  }
+  assert.deepEqual(exported.manifest.sections.map((item) => item.name).sort(), ['m1.x:y', 'm1:x.y'])
+  assert.deepEqual(exported.manifest.sections.map((item) => item.count).sort(), [1, 1])
 })

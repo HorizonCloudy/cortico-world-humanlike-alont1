@@ -263,6 +263,23 @@ test('together：保持会话+发言人；跨会话聚合是显式只读开关�
   assert.match(isolated.text, /还没有记下/);
 });
 
+test('together 跨会话聚合不串位置：私聊与别的群的时刻不进本群（审查 M39）', async () => {
+  const f = togetherFixture();
+  await runTool('builtin.together_note', { text: '本群第一次的事' }, f.ctx('s1', 'group:g1', 'u-a'));
+  await runTool('builtin.together_note', { text: '本群第二次的事' }, f.ctx('s2', 'group:g1', 'u-a'));
+  await runTool('builtin.together_note', { text: '私聊里的私事' }, f.ctx('sp', 'private:u-a', 'u-a'));
+  await runTool('builtin.together_note', { text: '另一个群的事' }, f.ctx('sx', 'group:g2', 'u-a'));
+  const aggregated = await runTool(
+    'builtin.together_recall',
+    { crossSession: true },
+    f.ctx('sg', 'group:g1', 'u-a'),
+  );
+  assert.match(aggregated.text, /本群第一次的事/);
+  assert.match(aggregated.text, /本群第二次的事/);
+  assert.equal(aggregated.text.includes('私聊里的私事'), false, aggregated.text);
+  assert.equal(aggregated.text.includes('另一个群的事'), false, aggregated.text);
+});
+
 /* ── affinity ───────────────────────────────────────────────── */
 
 test('affinity：按人档案只在本人私聊；群级工作场景放行；person 单独只在管理面', () => {

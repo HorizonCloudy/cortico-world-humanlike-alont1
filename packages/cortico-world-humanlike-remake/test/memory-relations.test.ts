@@ -228,3 +228,33 @@ test('按人删除后重建不复活：他人记录里的 @/回复引用一并�
   assert.equal(survivor.replyTo, undefined);
   assert.equal(survivor.mentions, undefined);
 });
+
+test('跨周后 drift 按当前两周重算：不拿上周的差值配本周的次数（审查 L1）', () => {
+  const week1 = Date.parse('2026-12-01T10:00:00Z');
+  const week2 = Date.parse('2026-12-10T10:00:00Z');
+  const data = emptyMemoryData();
+  data.records = [
+    record('u-a', 'A 周一', week1, { groupId: 'group:g1' }),
+    record('u-b', 'B 周一', week1, { groupId: 'group:g1' }),
+    record('u-a', 'A 周三', week2, { groupId: 'group:g1' }),
+    record('u-b', 'B 周三', week2, { groupId: 'group:g1' }),
+    record('u-a', 'A 周四', week2, { groupId: 'group:g1' }),
+    record('u-b', 'B 周四', week2, { groupId: 'group:g1' }),
+    record('u-a', 'A 周五', week2, { groupId: 'group:g1' }),
+    record('u-b', 'B 周五', week2, { groupId: 'group:g1' }),
+  ];
+  const now = week2 + 86_400_000;
+  rebuildDerived(data, now);
+  assert.equal(data.edges['u-a|u-b']!.drift, 2, '重建那一周存的差值');
+  // 第三周没有新记录：本周 0、上周 3，方向是变冷，不是照抄旧差值说变热。
+  const week3 = now + 7 * 86_400_000;
+  const hints = driftHints(data, week3, 5);
+  const edgeHint = hints.find((hint) => hint.includes('u-a 与 u-b'));
+  assert.ok(edgeHint, JSON.stringify(hints));
+  assert.match(edgeHint, /变冷/);
+  assert.match(edgeHint, /本周 0 次，上周 3 次/);
+  // 质心漂移只在重建那一周报：跨周后不拿旧漂移当本周的。
+  data.people['u-a']!.drift = 0.9;
+  assert.ok(driftHints(data, now, 5).some((hint) => hint.includes('话题漂移')));
+  assert.ok(!driftHints(data, week3, 5).some((hint) => hint.includes('话题漂移')));
+});

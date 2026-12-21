@@ -343,7 +343,7 @@ test('voice：采集默认关（B 级单独确认），回执只报真正新增�
   assert.match(textOf(summary), /不照搬任何一句/);
 });
 
-test('voice/learn 状态是跨会话长期资料：一个会话写，另一个会话读得到', async (t) => {
+test('口风跨会话共用；学习笔记按作用域分区，回执不报别人的条数', async (t) => {
   const h = await harness(t, {
     readTools: [...LATER_READ_TOOLS],
     scopes: [SESSION_A, GROUP_SESSION],
@@ -363,9 +363,14 @@ test('voice/learn 状态是跨会话长期资料：一个会话写，另一个�
   const voice = await exec(h, 'voice', 'voice_summary', {}, { session: GROUP_SESSION, operationId: 'op-cross-voice-read' });
   assert.equal(isFailed(voice), false, textOf(voice));
   assert.match(textOf(voice), /跨会话共用/, '口风明确说明是跨会话资料');
-  const learn = await exec(h, 'learn', 'learn_recall', { query: '破防' }, { session: GROUP_SESSION, operationId: 'op-cross-learn-read' });
+  // 学习笔记按作用域分区：在写下它的那个会话里读得到正文，别的会话看不到。
+  const learn = await exec(h, 'learn', 'learn_recall', { query: '破防' }, { operationId: 'op-cross-learn-read' });
   assert.equal(isFailed(learn), false, textOf(learn));
-  assert.match(textOf(learn), /破防/, '别的会话写下的笔记读得到（长期资料，不按会话分区）');
+  assert.match(textOf(learn), /防线被击穿/, '写下笔记的会话读得到正文');
+  const elsewhere = await exec(h, 'learn', 'learn_recall', { query: '破防' }, { session: GROUP_SESSION, operationId: 'op-cross-learn-other' });
+  assert.equal(isFailed(elsewhere), false, textOf(elsewhere));
+  assert.equal(textOf(elsewhere).includes('防线被击穿'), false, '别的会话读不到这条笔记的正文');
+  assert.equal(/共 [1-9]/.test(textOf(elsewhere)), false, '回执不泄露别的会话有几条笔记');
 });
 
 /* ── feeling：闲置判定与参数 ──────────────────────────────────── */

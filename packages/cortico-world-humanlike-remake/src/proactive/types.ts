@@ -58,6 +58,8 @@ export interface ProactiveOrigin {
   readonly moduleId: string;
   readonly toolId: string;
   readonly sessionId?: string;
+  /** 登记时的谈话键（群键/私聊键）：事件 meta.conv 用它，口风校准才认得出是哪个谈话。 */
+  readonly conversationKey?: string;
 }
 
 /**
@@ -81,7 +83,8 @@ export interface ProactiveIntent extends ProactiveDeclaration, ProactiveOrigin {
 /** 登记意图的结果：成功带意图 id，失败只有给人看的原因。 */
 export type ProactiveEnqueue =
   | { readonly ok: true; readonly id: string; readonly text: string }
-  | { readonly ok: false; readonly text: string };
+  /** dedupe：同一事件已提醒或已在队列——调用方不必回退 occurrence。 */
+  | { readonly ok: false; readonly text: string; readonly dedupe?: boolean };
 
 /** 面板写方法的统一结果：成功与失败都返回给人看的一句话，不抛业务错误。 */
 export type ProactiveActionResult =

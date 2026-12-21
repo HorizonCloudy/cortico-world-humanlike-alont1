@@ -8,6 +8,7 @@
 import {
   SOCIAL_MAX_EMOJI,
   SOCIAL_MAX_IN_JOKES,
+  SOCIAL_MAX_MEMBER_WORDS,
   SOCIAL_MAX_MEMBERS,
   SOCIAL_MAX_NORMS,
   SOCIAL_MAX_TABOO,
@@ -18,6 +19,15 @@ import {
   type StyleFingerprint,
 } from './types.ts';
 import { foldStyle, freshStyle, registerOf, styleHintOf } from './text.ts';
+
+/** 计数表按次数取前 N（同次数按字面排，保证重算稳定）。 */
+function topCounts(counts: Record<string, number>, max: number): Record<string, number> {
+  const entries = Object.entries(counts);
+  if (entries.length <= max) return counts;
+  return Object.fromEntries(
+    entries.sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).slice(0, max),
+  );
+}
 
 /** 风格指纹里按权重平均的数值字段（activeHours 单独累加，messages 单独求和）。 */
 const STYLE_WEIGHTED_KEYS = [
@@ -69,6 +79,9 @@ export function foldMember(
   for (const token of tokens) words[token] = (words[token] ?? 0) + 1;
   const emoji = member.emoji ?? (member.emoji = {});
   for (const item of emojis) emoji[item] = (emoji[item] ?? 0) + 1;
+  // 写入就封顶：只靠读档裁剪的话，长群里每条消息都在把整张表越写越大。
+  member.words = topCounts(words, SOCIAL_MAX_MEMBER_WORDS);
+  member.emoji = topCounts(emoji, SOCIAL_MAX_EMOJI);
   if (hasSticker) member.stickers = (member.stickers ?? 0) + 1;
   const style = member.style ?? (member.style = freshStyle());
   foldStyle(style, styleInput);

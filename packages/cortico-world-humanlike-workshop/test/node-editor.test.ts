@@ -561,3 +561,355 @@ test('节点画布：没有节点结构时给说明，不报错', async () => {
   await flush();
   assert.match(ctx.root.text, /没有节点结构/);
 });
+
+
+/* ── 改动顺序与切草稿拦截（审查 H37 / H38） ──────────────────── */
+
+const settle = async (): Promise<void> => {
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  await flush();
+};
+
+function editorCtx(invocations: Array<{ method: string; args: unknown[] | undefined }>, drafts: string[]) {
+  return makePanelContext({
+    invoke: (method, args) => {
+      invocations.push({ method, args });
+      if (method === 'drafts') {
+        return { ok: true, drafts: drafts.map((name) => ({ name })), skipped: [] };
+      }
+      if (method === 'read') {
+        const name = (args?.[0] as { name: string }).name;
+        return {
+          ok: true,
+          name,
+          hash: HASH,
+          files: [{ path: 'playbook.yaml', bytes: 12 }],
+          issues: [],
+          model: FORM_MODEL,
+          nodeModel: NODE_MODEL,
+        };
+      }
+      if (method === 'validateNode') return { ok: true };
+      if (method === 'preview') {
+        return {
+          ok: true,
+          name: 'alpha',
+          hash: HASH,
+          problems: [],
+          issues: [],
+          changed: [],
+          nodeModel: NODE_MODEL,
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+}
+
+test('节点字段输入→清空→再输入：同一字段只留最后一条 set（审查 H37）', async () => {
+  const invocations: Array<{ method: string; args: unknown[] | undefined }> = [];
+  const ctx = editorCtx(invocations, ['alpha']);
+  await bundle.panels['editor']?.mount(ctx);
+  await flush();
+  const nodeTab = ctx.root.find((element) => element.label === '节点视图');
+  assert.ok(nodeTab);
+  await nodeTab.onClick?.();
+  await flush();
+  const input = ctx.root.find((element) => element.tag === 'input');
+  assert.ok(input);
+  input.onInput?.('quoted_only');
+  await settle();
+  input.onInput?.('');
+  await settle();
+  input.onInput?.('direct_request');
+  await settle();
+
+  const preview = ctx.root.find((element) => element.label === '预览（不落盘）');
+  assert.ok(preview);
+  await preview.onClick?.();
+  await flush();
+  const call = [...invocations].reverse().find((item) => item.method === 'preview');
+  assert.ok(call);
+  const edits = (call.args?.[0] as { nodeEdits?: Array<{ op: string; file: string; path: unknown; value?: unknown }> })
+    .nodeEdits ?? [];
+  assert.ok(edits.length > 0, '应当有节点改动');
+  const last = edits[edits.length - 1];
+  assert.equal(last.op, 'set');
+  assert.equal(last.value, 'direct_request');
+  const samePath = edits.filter(
+    (edit) => edit.file === last.file && JSON.stringify(edit.path) === JSON.stringify(last.path),
+  );
+  assert.equal(samePath.length, 1, `同一字段只该留一条改动：${JSON.stringify(edits)}`);
+});
+
+test('切草稿与刷新先问一句：取消不丢未保存改动（审查 H38）', async () => {
+  const invocations: Array<{ method: string; args: unknown[] | undefined }> = [];
+  const ctx = editorCtx(invocations, ['alpha', 'beta']);
+  await bundle.panels['editor']?.mount(ctx);
+  await flush();
+  const textarea = ctx.root.find((element) => element.tag === 'textarea');
+  assert.ok(textarea);
+  textarea.onInput?.('modules/b/module.yaml');
+  const select = ctx.root.find((element) => element.tag === 'select');
+  assert.ok(select);
+  assert.equal(select.value, 'alpha');
+
+  const globals = globalThis as unknown as { confirm?: (message: string) => boolean };
+  const original = globals.confirm;
+  try {
+    globals.confirm = () => false;
+    // 浏览器先改 value 再触发 change：桩也照这个顺序来。
+    select.value = 'beta';
+    select.onChange?.('beta');
+    await flush();
+    assert.equal(select.value, 'alpha', '取消后下拉框拨回当前草稿');
+    assert.match(ctx.guards[0]?.() ?? '', /未保存改动/, '取消后改动还在');
+    const refresh = ctx.root.find((element) => element.label === '刷新草稿');
+    assert.ok(refresh);
+    await refresh.onClick?.();
+    await flush();
+    assert.equal(select.value, 'alpha', '刷新取消后仍留在当前草稿');
+    assert.match(ctx.guards[0]?.() ?? '', /未保存改动/, '刷新取消后改动还在');
+
+    globals.confirm = () => true;
+    select.value = 'beta';
+    select.onChange?.('beta');
+    await flush();
+    assert.equal(select.value, 'beta');
+    assert.equal(ctx.guards[0]?.() ?? null, null, '同意后才清改动');
+  } finally {
+    globals.confirm = original;
+  }
+});
+
+test('刷新草稿不跳回第一个：当前草稿还在列表里就留在它上面', async () => {
+  const invocations: Array<{ method: string; args: unknown[] | undefined }> = [];
+  const ctx = editorCtx(invocations, ['alpha', 'beta']);
+  await bundle.panels['editor']?.mount(ctx);
+  await flush();
+  const select = ctx.root.find((element) => element.tag === 'select');
+  assert.ok(select);
+  select.value = 'beta';
+  select.onChange?.('beta');
+  await flush();
+  const refresh = ctx.root.find((element) => element.label === '刷新草稿');
+  assert.ok(refresh);
+  await refresh.onClick?.();
+  await flush();
+  assert.equal(select.value, 'beta', '刷新后仍在 beta');
+});
+
+/* ── 乐观并发与跨草稿回执（审查 M69 / M70 / M79）───────────────── */
+
+test('节点结构动作不采纳预览回的磁盘哈希：保存仍带读时哈希（审查 M69）', async () => {
+  const invocations: Array<{ method: string; args: unknown[] | undefined }> = [];
+  const diskHash = 'b'.repeat(64);
+  const ctx = makePanelContext({
+    invoke: (method, args) => {
+      invocations.push({ method, args });
+      if (method === 'drafts') return { ok: true, drafts: [{ name: 'alpha' }], skipped: [] };
+      if (method === 'read') {
+        return {
+          ok: true,
+          name: 'alpha',
+          hash: HASH,
+          files: [{ path: 'playbook.yaml', bytes: 12 }],
+          issues: [],
+          model: FORM_MODEL,
+          nodeModel: NODE_MODEL,
+        };
+      }
+      if (method === 'validateNode') return { ok: true };
+      if (method === 'preview') {
+        // 另一个进程已经改过草稿：预览回的是当前磁盘哈希，不是读时哈希。
+        return {
+          ok: true,
+          name: 'alpha',
+          hash: diskHash,
+          problems: [],
+          issues: [],
+          changed: [],
+          nodeModel: NODE_MODEL,
+        };
+      }
+      if (method === 'save') {
+        return { ok: false, code: 'E_EDITOR_CONFLICT', reason: '草稿在读取之后被修改', currentHash: diskHash };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  await bundle.panels['editor']?.mount(ctx);
+  await flush();
+  const nodeTab = ctx.root.find((element) => element.label === '节点视图');
+  assert.ok(nodeTab);
+  await nodeTab.onClick?.();
+  await flush();
+  const addToken = ctx.root.find((element) => element.label === '添加触发词');
+  assert.ok(addToken);
+  await addToken.onClick?.();
+  await flush();
+  const save = ctx.root.find((element) => element.label === '保存');
+  assert.ok(save);
+  await save.onClick?.();
+  await flush();
+  const saveCall = invocations.find((item) => item.method === 'save');
+  assert.ok(saveCall);
+  assert.equal(
+    (saveCall.args?.[0] as { expectedHash: string }).expectedHash,
+    HASH,
+    'expectedHash 必须是读时哈希，否则并发冲突检查被抹掉',
+  );
+});
+
+test('换草稿后旧草稿的预览回执不画到新草稿上（审查 M70）', async () => {
+  let releaseAlpha: ((value: unknown) => void) | undefined;
+  const ctx = makePanelContext({
+    invoke: (method, args) => {
+      if (method === 'drafts') {
+        return { ok: true, drafts: [{ name: 'alpha' }, { name: 'beta' }], skipped: [] };
+      }
+      if (method === 'read') {
+        const name = (args?.[0] as { name: string }).name;
+        return {
+          ok: true,
+          name,
+          hash: HASH,
+          files: [{ path: 'playbook.yaml', bytes: 12 }],
+          issues: [],
+          model: FORM_MODEL,
+          nodeModel: NODE_MODEL,
+        };
+      }
+      if (method === 'validateNode') return { ok: true };
+      if (method === 'preview') {
+        const name = (args?.[0] as { name: string }).name;
+        if (name === 'alpha') {
+          return new Promise((resolve) => {
+            releaseAlpha = resolve;
+          });
+        }
+        return { ok: true, name, hash: HASH, problems: [], issues: [], changed: [], nodeModel: NODE_MODEL };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  await bundle.panels['editor']?.mount(ctx);
+  await flush();
+  const previewButton = ctx.root.find((element) => element.label === '预览（不落盘）');
+  assert.ok(previewButton);
+  await previewButton.onClick?.();
+  await flush();
+  assert.ok(releaseAlpha, 'alpha 的预览应还在途中');
+  const select = ctx.root.find((element) => element.tag === 'select');
+  assert.ok(select);
+  select.value = 'beta';
+  select.onChange?.('beta');
+  await flush();
+  assert.equal(select.value, 'beta');
+  releaseAlpha({
+    ok: true,
+    name: 'alpha',
+    hash: HASH,
+    problems: [],
+    issues: [],
+    changed: [{ path: 'playbook.yaml', text: 'ALPHA-PREVIEW' }],
+    nodeModel: NODE_MODEL,
+  });
+  await flush();
+  assert.equal(ctx.root.text.includes('ALPHA-PREVIEW'), false, '旧草稿的预览不能画到新草稿上');
+});
+
+test('打开草稿失败时下拉拨回当前草稿；目录空了清掉旧改动（审查 M79）', async () => {
+  let drafts = ['alpha', 'beta'];
+  const invocations: Array<{ method: string; args: unknown[] | undefined }> = [];
+  const ctx = makePanelContext({
+    invoke: (method, args) => {
+      invocations.push({ method, args });
+      if (method === 'drafts') {
+        return { ok: true, drafts: drafts.map((name) => ({ name })), skipped: [] };
+      }
+      if (method === 'read') {
+        const name = (args?.[0] as { name: string }).name;
+        if (name === 'beta') return { ok: false, code: 'E_DRAFT_READ', reason: 'beta 读不出来' };
+        return {
+          ok: true,
+          name,
+          hash: HASH,
+          files: [{ path: 'playbook.yaml', bytes: 12 }],
+          issues: [],
+          model: FORM_MODEL,
+          nodeModel: NODE_MODEL,
+        };
+      }
+      if (method === 'validateNode') return { ok: true };
+      if (method === 'save') return { ok: true, hash: HASH };
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  await bundle.panels['editor']?.mount(ctx);
+  await flush();
+  const textarea = ctx.root.find((element) => element.tag === 'textarea');
+  assert.ok(textarea);
+  textarea.onInput?.('modules/b/module.yaml');
+  const select = ctx.root.find((element) => element.tag === 'select');
+  assert.ok(select);
+  select.value = 'beta';
+  select.onChange?.('beta');
+  await flush();
+  assert.equal(select.value, 'alpha', '读失败后下拉要拨回当前草稿');
+
+  drafts = [];
+  const refresh = ctx.root.find((element) => element.label === '刷新草稿');
+  assert.ok(refresh);
+  await refresh.onClick?.();
+  await flush();
+  assert.equal(select.value, '', '目录空了就不留旧草稿名');
+  const before = invocations.filter((item) => item.method === 'save').length;
+  const save = ctx.root.find((element) => element.label === '保存');
+  assert.ok(save);
+  await save.onClick?.();
+  await flush();
+  assert.equal(invocations.filter((item) => item.method === 'save').length, before, '没有草稿就不该发保存');
+  assert.match(ctx.root.text, /先选择一个草稿/);
+});
+
+test('预览与节点同步遇到结构化失败要报错，不能说「可保存」（审查 M63 / M64）', async () => {
+  const failure = { ok: false, code: 'E_EDITOR_DISABLED', reason: '工坊当前未启用' };
+  const ctx = makePanelContext({
+    invoke: (method) => {
+      if (method === 'drafts') return { ok: true, drafts: [{ name: 'alpha' }], skipped: [] };
+      if (method === 'read') {
+        return {
+          ok: true,
+          name: 'alpha',
+          hash: HASH,
+          files: [{ path: 'playbook.yaml', bytes: 12 }],
+          issues: [],
+          model: FORM_MODEL,
+          nodeModel: NODE_MODEL,
+        };
+      }
+      if (method === 'validateNode') return { ok: true };
+      if (method === 'preview') return failure;
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  await bundle.panels['editor']?.mount(ctx);
+  await flush();
+  const previewButton = ctx.root.find((element) => element.label === '预览（不落盘）');
+  assert.ok(previewButton);
+  await previewButton.onClick?.();
+  await flush();
+  assert.match(ctx.root.text, /工坊当前未启用/);
+  assert.equal(ctx.root.text.includes('校验通过，可保存'), false, '结构化失败不能报成可保存');
+
+  const nodeTab = ctx.root.find((element) => element.label === '节点视图');
+  assert.ok(nodeTab);
+  await nodeTab.onClick?.();
+  await flush();
+  const addToken = ctx.root.find((element) => element.label === '添加触发词');
+  assert.ok(addToken);
+  await addToken.onClick?.();
+  await flush();
+  assert.equal(ctx.root.text.includes('节点改动已预览'), false, '节点同步失败不能报成已预览');
+});

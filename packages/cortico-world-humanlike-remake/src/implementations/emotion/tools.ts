@@ -20,6 +20,7 @@ import type {
 } from '../../registry.ts';
 import { activeAxes, axisSpecOf, band, decayedValue, snapshotAxes } from '../axes.ts';
 import { messageOf } from '../../util.ts';
+import { deletionRefusals } from '../../data-plane.ts';
 import { axesOfScope } from '../scope-bridge.ts';
 import type { ScopeDescriptor } from 'humanlike-playbook-schema';
 import {
@@ -101,21 +102,23 @@ function cascadeDelete(
   ctx: ImplementationContext,
   scope: EmotionScope,
   memories: readonly EmotionMemory[],
-  extra: { readonly person?: string; readonly group?: string; readonly all?: boolean },
+  extra: { readonly person?: string; readonly group?: string },
 ): string {
   const deletion = ctx.dataPlane?.deletion;
   if (deletion === undefined || memories.length === 0) return '';
   try {
-    deletion.onDelete({
-      records: memories.map((memory) => ({
-        id: memory.id,
-        text: `${memory.why} ${memory.evidence ?? ''}`.trim() || memory.label,
-        scope: memoryDataScopeOf(memory, scope.module.pack),
-      })),
-      scope: scope.module.request,
-      ...extra,
-    });
-    return '';
+    const refusals = deletionRefusals(
+      deletion.onDelete({
+        records: memories.map((memory) => ({
+          id: memory.id,
+          text: `${memory.why} ${memory.evidence ?? ''}`.trim() || memory.label,
+          scope: memoryDataScopeOf(memory, scope.module.pack),
+        })),
+        scope: scope.module.request,
+        ...extra,
+      }),
+    );
+    return refusals === undefined ? '' : `（删除已生效，但级联没做完：${refusals}）`;
   } catch (error) {
     return `（删除已生效，但墓碑/级联脱敏失败：${messageOf(error)}）`;
   }
@@ -320,7 +323,7 @@ export const EMOTION_FEEL: RegisteredImplementation = {
     const evicted = trimMemories(data);
     saveEmotion(ctx, data);
 
-    const level = band(decayedValue(axis, data.self[axis.key], now));
+    const level = band(decayedValue(axis, data.self[axis.key], now), axis.base);
     const notes = [
       swept.memories > 0 ? `（顺带清理了 ${swept.memories} 条超期情绪记忆）` : '',
       evicted > 0 ? `（超过上限，淘汰了 ${evicted} 条最老的）` : '',
@@ -410,7 +413,7 @@ export const EMOTION_FORGET: RegisteredImplementation = {
             : `当前会话 ${scope.conversationKey}`;
       return commit(
         `已删除${where}的 ${visible.length} 条情绪记忆${personDropped ? '与该人的相处感受' : ''}：不可再检索，墓碑保留。`,
-        cascadeDelete(ctx, scope, visible, { all: true }),
+        cascadeDelete(ctx, scope, visible, {}),
       );
     }
 

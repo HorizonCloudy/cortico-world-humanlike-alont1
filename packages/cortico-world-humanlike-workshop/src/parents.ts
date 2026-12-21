@@ -12,8 +12,8 @@
  * 解析不到就报「父包来源不可达」并给导入办法，绝不猜。
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
-import { SEMVER_PATTERN, validatePack } from 'humanlike-playbook-schema'
+import { isAbsolute, join, resolve } from 'node:path'
+import { PACK_ID_PATTERN, SEMVER_PATTERN, validatePack } from 'humanlike-playbook-schema'
 import type { PackFile, Playbook } from 'humanlike-playbook-schema'
 import {
   BUNDLE_ERROR_CODES,
@@ -29,7 +29,7 @@ import { readDraft } from './draft.ts'
 import { messageOf } from './errors.ts'
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts'
 import { readPackMeta, type PackMeta } from './pack-meta.ts'
-import { isInsideRoot, realOrUndefined } from './paths.ts'
+import { isInsideRoot, isUncOrDevicePath, realOrUndefined } from './paths.ts'
 
 /** 父包候选从哪来：回执里原样显示，选择时也按它区分。 */
 export type ParentSource = 'allowed-root' | 'data-default' | 'bundle' | 'draft'
@@ -210,8 +210,12 @@ function scanRoot(
 
   // 根本身就是一个包目录（只认包根有 playbook.yaml 的目录：不把任意目录当包递归读）。
   if (existsSync(join(real, 'playbook.yaml'))) add(candidateFromDir(real, source))
-  // <root>/<id>/
-  add(candidateFromDir(join(real, parentId), source))
+  // <root>/<id>/：子目录的真实路径必须还在这个根里，junction 指出去的一律不收。
+  const child = join(real, parentId)
+  const childReal = realOrUndefined(child)
+  if (childReal !== undefined && isInsideRoot(real, childReal)) {
+    add(candidateFromDir(child, source))
+  }
 
   let entries: string[]
   try {
@@ -281,6 +285,14 @@ export function lookupParent(options: ParentLookupOptions): ParentLookup {
   } = { searched: [], candidates: [], rejected: [] }
   const seen = new Set<string>()
 
+  // parentId 直接拼进路径：先按包 id 白名单挡掉 ../ 与绝对路径，再扫任何目录。
+  if (!PACK_ID_PATTERN.test(options.parentId)) {
+    return {
+      ok: false,
+      reason: `父包 id 不合法（只接受字母数字与 - _ .）：${options.parentId}`,
+      report,
+    }
+  }
   if (options.parentVersion !== undefined && !SEMVER_PATTERN.test(options.parentVersion)) {
     return {
       ok: false,
@@ -322,7 +334,14 @@ export function lookupParent(options: ParentLookupOptions): ParentLookup {
   }
 
   if (options.parentDraft !== undefined) {
-    if (options.draftsRoot === undefined) {
+    // parentDraft 说的是草稿根下的相对路径：绝对路径会让 readDraft 拿它自己当边界，读到根外。
+    if (isAbsolute(options.parentDraft) || isUncOrDevicePath(options.parentDraft)) {
+      report.rejected.push({
+        source: 'draft',
+        path: options.parentDraft,
+        reason: 'parentDraft 只能是草稿根下的相对路径，不接受绝对路径或 UNC 路径',
+      })
+    } else if (options.draftsRoot === undefined) {
       report.rejected.push({
         source: 'draft',
         path: options.parentDraft,

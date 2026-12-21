@@ -7,6 +7,8 @@
 import type { ProactiveDeclaration, ProactiveParseResult } from './types.ts';
 
 const EVENT_KEY_LIMIT = 128;
+/** 事件键是标识符，不是正文：原话只能进 content，否则删除级联无从脱敏。 */
+const EVENT_KEY_PATTERN = /^[A-Za-z0-9._:/-]+$/;
 const CONTENT_LIMIT = 2000;
 const REASON_LIMIT = 500;
 
@@ -33,6 +35,12 @@ export function parseProactiveDeclaration(
   const eventKey = rawKey.trim();
   if (eventKey.length > EVENT_KEY_LIMIT || /[\u0000-\u001f]/.test(eventKey)) {
     return { ok: false, reason: `eventKey 必须是 1–${EVENT_KEY_LIMIT} 个字符且不含控制字符` };
+  }
+  if (!EVENT_KEY_PATTERN.test(eventKey)) {
+    return {
+      ok: false,
+      reason: 'eventKey 只能是标识符（字母、数字与 . _ : / -）：要说的原话请写进 content',
+    };
   }
 
   const rawContent = args['content'];

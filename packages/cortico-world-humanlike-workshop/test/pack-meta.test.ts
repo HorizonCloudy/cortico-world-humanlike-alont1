@@ -145,3 +145,22 @@ test('samePackMeta：credits 按集合比较，author 仍按顺序', () => {
   assert.equal(samePackMeta({ author: ['A', 'B'] }, { author: ['B', 'A'] }), false);
   assert.equal(samePackMeta({ license: 'MIT ' }, { license: 'MIT' }), true);
 });
+
+
+test('writePackMeta：字段区间不越文档、不吞引号键（审查 M54）', () => {
+  const multi = 'id: x\nauthor: A\ncredits: []\n...\nlicense: MIT\nhomepage: https://e.x\n';
+  const first = writePackMeta(onlyRoot(multi), { author: 'B', credits: [] });
+  assert.equal(first.ok, true);
+  if (!first.ok) return;
+  const written = rootText(first.files);
+  assert.match(written, /license: MIT/, '第二份文档的字段不能被吞掉');
+  assert.match(written, /homepage: https:\/\/e\.x/);
+  assert.match(written, /\.\.\./, '文档分隔标记要留着');
+
+  const quoted = "id: x\nauthor: A\n'license': MIT\n";
+  const second = writePackMeta(onlyRoot(quoted), { author: 'B', credits: [] });
+  assert.equal(second.ok, true);
+  if (!second.ok) return;
+  const kept = rootText(second.files);
+  assert.match(kept, /'license': MIT/, '引号写法的顶层键不能被上一个字段吞掉');
+});

@@ -30,7 +30,7 @@ import type { RecordIntegrity } from '../integrity.ts'
 import { integrityError } from '../integrity.ts'
 import { readJsonFile, writeJsonFile } from '../io.ts'
 import { isRecord, messageOf } from '../util.ts'
-import { isInsideRoot, realOrUndefined } from '../loader.ts'
+import { realOrUndefined, realTargetInside } from '../loader.ts'
 
 /** 组合档的默认文件名（在壳的数据命名空间里）。 */
 export const COMPOSITION_FILE_NAME = 'composition.json'
@@ -70,8 +70,9 @@ export function compositionPath(dataDir: string, configured = ''): string {
 function pathProblem(dataDir: string, path: string): string | undefined {
   const dataDirReal = realOrUndefined(dataDir)
   if (dataDirReal === undefined) return `数据目录不可读：${dataDir}`
-  const targetReal = realOrUndefined(path) ?? resolve(path)
-  if (!isInsideRoot(dataDirReal, targetReal)) {
+  // 目标还不存在时也要逐级探真实路径：父目录上的 junction 会把写入带出数据目录。
+  const target = realTargetInside(dataDirReal, path)
+  if (!target.ok) {
     return `组合档不在数据目录内，拒绝读取：${path}`
   }
   return undefined

@@ -7,7 +7,7 @@
  * - 只有 approved 会被 reviewLines 渲染进当轮附注；pending / rejected 一律不进。
  * - 队列是用户决定，rebuildDerived 不覆盖它；删除一个人时由 store.deletePerson 连带清掉。
  */
-import { clamp } from '../shared.ts';
+import { DAY_MS, clamp } from '../shared.ts';
 import { clipText, compareId } from './embedding.ts';
 import { topTermsOf } from './relations.ts';
 import type { MemoryScope } from './scope.ts';
@@ -88,6 +88,11 @@ export function generateCandidates(data: MemoryData, record: MemoryRecord, now: 
     if (candidate !== undefined) created.push(candidate);
   };
   const personId = record.personId;
+  // 派生只看来源记录所在的那一段谈话：同群同会话。别的群与私聊的原话不进候选。
+  const sameScope = (item: MemoryRecord): boolean =>
+    (item.groupId ?? '') === (record.groupId ?? '') && item.sessionKey === record.sessionKey;
+  const scopeTag = record.groupId ?? (record.sessionKey === '' ? 'nosession' : record.sessionKey);
+  const scopedIds = new Set(data.records.filter(sameScope).map((item) => item.id));
 
   if (personId !== undefined) {
     const vector = data.people[personId];
@@ -97,14 +102,14 @@ export function generateCandidates(data: MemoryData, record: MemoryRecord, now: 
       .sort((a, b) => b[1].count - a[1].count || compareId(a[0], b[0]))
       .slice(0, 3)
       .map(([facet, item]) => `${facet} ${item.count}`);
-    const terms = topTermsOf(data, personId, 5);
+    const terms = topTermsOf(data, personId, 5, sameScope);
     enqueue({
       kind: 'profile',
-      key: `profile:${personId}`,
+      key: `profile:${scopeTag}:${personId}`,
       text: `印象：${personId} 偏好 ${terms.length === 0 ? '（暂无明显偏好）' : terms.join('、')}`,
       confidence: clamp(0.3 + sample * 0.04, 0.3, 0.9),
       evidenceIds: data.records
-        .filter((item) => item.personId === personId)
+        .filter((item) => item.personId === personId && sameScope(item))
         .sort((a, b) => b.at - a.at || compareId(a.id, b.id))
         .slice(0, 10)
         .map((item) => item.id),
@@ -131,9 +136,11 @@ export function generateCandidates(data: MemoryData, record: MemoryRecord, now: 
     for (const edge of Object.values(data.edges)) {
       if (edge.a !== personId && edge.b !== personId) continue;
       if (edge.weight < 2) continue;
+      // 边的证据必须落在同一段谈话里：跨群攒出来的关系不进这个群的候选。
+      if (!edge.evidence.some((id) => scopedIds.has(id))) continue;
       enqueue({
         kind: 'relation',
-        key: `relation:${edge.id}`,
+        key: `relation:${scopeTag}:${edge.id}`,
         text: `关系：${edge.a} 与 ${edge.b} 常一起出现（${edge.kinds.join('、') || '互动'}，${edge.weight} 次）`,
         confidence: clamp(0.3 + edge.weight * 0.05, 0.3, 0.9),
         evidenceIds: edge.evidence.slice(0, 10),
@@ -161,7 +168,11 @@ export function reviewCounts(data: MemoryData): Record<'pending' | 'approved' | 
  */
 export function reviewInScope(candidate: ReviewCandidate, scope: MemoryScope): boolean {
   if (scope.work) return false;
-  if (candidate.groupId !== undefined && candidate.groupId === scope.group) return true;
+  // 与 sweepRetention 同一截止时间：没到写点也要按保留期收口，不注入过期印象。
+  const activity = Math.max(candidate.at, candidate.decidedAt ?? 0);
+  if (scope.now > 0 && activity < scope.now - scope.retentionDays * DAY_MS) return false;
+  // 群属候选只属于那个群：别的群与私聊一律不注入（先失败关闭，再看发言人）。
+  if (candidate.groupId !== undefined && candidate.groupId !== scope.group) return false;
   const sameConversation =
     scope.group === undefined ||
     candidate.sessionKey === undefined ||
@@ -171,7 +182,8 @@ export function reviewInScope(candidate: ReviewCandidate, scope: MemoryScope): b
   if (candidate.edgeId !== undefined) {
     return [...scope.speakers].some((speaker) => edgeTouches(candidate.edgeId!, speaker));
   }
-  return false;
+  // 只有群归属、没有人物也没有边的候选：群对上就可见。
+  return candidate.groupId !== undefined;
 }
 
 /** 当前作用域内的审核计数：统计不报全局数。 */

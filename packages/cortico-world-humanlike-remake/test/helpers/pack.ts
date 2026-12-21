@@ -22,6 +22,8 @@ export interface ModuleFixture {
   readonly inject?: readonly string[];
   readonly priority?: number;
   readonly prompt?: string;
+  /** 提示词文件路径（相对包根）：两个模块共用一份正文时用它。 */
+  readonly promptPath?: string;
   readonly enabledBy?: string;
   /** 模块读取的面板键：工具 ctx.panel 与 {{panel.key}} 都只认这些。 */
   readonly reads?: readonly string[];
@@ -36,6 +38,8 @@ export interface ModuleFixture {
   readonly tools?: readonly ToolFixture[];
   /** 声明式状态（#52）与工具上限（#54）：原样写进模块清单。 */
   readonly state?: readonly Record<string, unknown>[];
+  /** 数据集合（#60）：原样写进模块清单。 */
+  readonly collections?: readonly Record<string, unknown>[];
   readonly toolLimits?: Readonly<Record<string, number>>;
   readonly rules?: readonly Record<string, unknown>[];
   /** 模块事件（#57）与事件上限：原样写进模块清单。 */
@@ -44,6 +48,9 @@ export interface ModuleFixture {
   /** 声明式界面（#55）与它的资源上限：原样写进模块清单。 */
   readonly uiView?: Readonly<Record<string, unknown>>;
   readonly uiLimits?: Readonly<Record<string, number>>;
+  /** 状态机（#58）与它的资源上限：原样写进模块清单。 */
+  readonly machine?: Readonly<Record<string, unknown>>;
+  readonly machineLimits?: Readonly<Record<string, number>>;
   /** 时间规则（#59）与它的资源上限：原样写进模块清单。 */
   readonly timeRules?: readonly Record<string, unknown>[];
   readonly timeLimits?: Readonly<Record<string, number>>;
@@ -124,15 +131,18 @@ function moduleYaml(module: ModuleFixture): string {
     ...(module.ui === undefined ? [] : [`ui: ${module.ui}`]),
     ...(module.uiScript === undefined ? [] : [`uiScript: ${module.uiScript}`]),
     ...(module.state === undefined ? [] : [`state: ${JSON.stringify(module.state)}`]),
+    ...(module.collections === undefined ? [] : [`collections: ${JSON.stringify(module.collections)}`]),
     ...(module.rules === undefined ? [] : [`rules: ${JSON.stringify(module.rules)}`]),
     ...(module.events === undefined ? [] : [`events: ${JSON.stringify(module.events)}`]),
     ...(module.eventLimits === undefined ? [] : [`eventLimits: ${JSON.stringify(module.eventLimits)}`]),
     ...(module.toolLimits === undefined ? [] : [`toolLimits: ${JSON.stringify(module.toolLimits)}`]),
     ...(module.uiView === undefined ? [] : [`uiView: ${JSON.stringify(module.uiView)}`]),
     ...(module.uiLimits === undefined ? [] : [`uiLimits: ${JSON.stringify(module.uiLimits)}`]),
+    ...(module.machine === undefined ? [] : [`machine: ${JSON.stringify(module.machine)}`]),
+    ...(module.machineLimits === undefined ? [] : [`machineLimits: ${JSON.stringify(module.machineLimits)}`]),
     ...(module.timeRules === undefined ? [] : [`timeRules: ${JSON.stringify(module.timeRules)}`]),
     ...(module.timeLimits === undefined ? [] : [`timeLimits: ${JSON.stringify(module.timeLimits)}`]),
-    `prompt: modules/${module.id}/prompt.md`,
+    `prompt: ${module.promptPath ?? `modules/${module.id}/prompt.md`}`,
   ];
   if (tools.length === 0) {
     lines.push('tools: []');
@@ -157,11 +167,9 @@ export function writePack(root: string, fixture: PackFixture = {}): string {
     const file = join(dir, modulePath);
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, moduleYaml(module), 'utf8');
-    writeFileSync(
-      join(dir, `modules/${module.id}/prompt.md`),
-      module.prompt ?? `模块 ${module.id} 的固定提示词。\n`,
-      'utf8',
-    );
+    const promptFile = join(dir, module.promptPath ?? `modules/${module.id}/prompt.md`);
+    mkdirSync(dirname(promptFile), { recursive: true });
+    writeFileSync(promptFile, module.prompt ?? `模块 ${module.id} 的固定提示词。\n`, 'utf8');
   }
 
   mkdirSync(dir, { recursive: true });

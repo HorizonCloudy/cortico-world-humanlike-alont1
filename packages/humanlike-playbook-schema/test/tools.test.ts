@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  checkToolArgs,
   ERROR_CODES,
   TOOL_HARD_LIMITS,
   argsBytesProblem,
@@ -379,4 +380,39 @@ test('包校验：toolLimits 高于硬上限被拒绝', () => {
   assert.equal(result.ok, false)
   if (result.ok) return
   assert.ok(result.issues.some((issue) => issue.code === ERROR_CODES.TOOL_LIMIT), JSON.stringify(result.issues))
+})
+
+test('宽数组与深嵌套的 input：返回上限问题，不把调用栈打爆', () => {
+  // 15 万项的 required 数组：旧写法用参数展开算深度，会抛 RangeError。
+  const wide = { type: 'object', required: Array.from({ length: 150_000 }, () => 'a') }
+  const wideResult = readToolInput(wide, 'input')
+  assert.ok(wideResult.problems.length > 0, '宽 schema 应当被上限拒绝')
+
+  let deep: Record<string, unknown> = { type: 'string' }
+  for (let index = 0; index < 20_000; index += 1) deep = { nested: deep }
+  const deepResult = readToolInput(deep, 'input')
+  assert.ok(deepResult.problems.length > 0, '深 schema 应当被上限拒绝')
+  assert.ok(
+    deepResult.problems.some((problem) => problem.code === ERROR_CODES.TOOL_INPUT),
+    JSON.stringify(deepResult.problems).slice(0, 200),
+  )
+})
+
+
+test('类型名不认原型链上的名字：hasOwnProperty / valueOf / constructor 都当未知类型', () => {
+  const input = { type: 'object', properties: { term: { type: 'string' } }, required: ['term'] }
+  // 正常类型仍然判。
+  assert.equal(checkToolArgs(input, { term: 'x' }), undefined)
+  assert.notEqual(checkToolArgs(input, { term: 1 }), undefined)
+  // 原型名既不崩也不放行一切：按未知类型处理（交给实现）。
+  for (const name of ['hasOwnProperty', 'valueOf', '__proto__', 'constructor', 'toString']) {
+    const spec = { type: 'object', properties: { term: { type: name } }, required: ['term'] }
+    assert.equal(checkToolArgs(spec, { term: 'x' }), undefined, `未知类型名 ${name} 不该抛错`)
+  }
+})
+
+test('参数名 __proto__：直接拒绝，不让声明凭空消失', () => {
+  const raw = JSON.parse('{"type":"object","properties":{"__proto__":{"type":"string"}}}')
+  const result = readToolInput(raw, 'input')
+  assert.ok(codesOf(result.problems).includes(ERROR_CODES.TOOL_INPUT), JSON.stringify(result.problems))
 })

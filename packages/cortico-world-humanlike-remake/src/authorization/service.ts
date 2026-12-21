@@ -46,6 +46,7 @@ import {
   type AGrantInput,
   type AuthorizationExport,
   type PanelEnvironment,
+  type PanelTool,
 } from './panel.ts';
 import { isRecord, messageOf } from '../util.ts';
 import { oneStringArg } from '../args.ts';
@@ -117,9 +118,14 @@ const grantInput = (args: unknown[]): AGrantInput => {
   if (ttlMs !== undefined && (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs <= 0)) {
     throw new Error('grant.ttlMs 必须是正数（毫秒）');
   }
+  const packId = input['packId'];
+  if (packId !== undefined && (typeof packId !== 'string' || packId.trim() === '')) {
+    throw new Error('grant.packId 必须是非空字符串');
+  }
   return {
     toolId: toolId.trim(),
     sessionId: sessionId.trim(),
+    ...(packId === undefined ? {} : { packId: (packId as string).trim() }),
     ...(ttlMs === undefined ? {} : { ttlMs }),
   };
 };
@@ -158,9 +164,12 @@ const PANEL_METHODS: Readonly<Record<string, PanelMethod>> = {
   },
   setModule: {
     write: true,
-    run: (service, env, args) => service.setModule(args, env.pack(), env.moduleKeys()),
+    run: (service, env, args) => service.setModule(args, env.pack(), env.moduleKeys(), env.moduleOwner),
   },
 };
+
+/** 授权服务自己处理的方法名；装订台的转发允许表与测试都从这里取，不另抄一份。 */
+export const AUTHORIZATION_PANEL_METHODS: readonly string[] = Object.keys(PANEL_METHODS);
 
 /* ── 服务 ───────────────────────────────────────────────────────── */
 
@@ -183,8 +192,11 @@ export class AuthorizationService {
 
   /** 级别策略决定范围种类；B 在没有启用期时没有范围（fail-closed）。 */
   private scopeFor(level: AuthLevel, sessionId: string): AuthorizationScope | undefined {
-    if (LEVEL_POLICY[level].scopeKind === 'session') return sessionScope(sessionId);
+    const policy = LEVEL_POLICY[level];
     const enablement = this.enablement();
+    // 不跨重启的级别（C）没有启用期就没有范围：世界没启动/已停止时不建待确认请求。
+    if (!policy.survivesRestart && enablement === undefined) return undefined;
+    if (policy.scopeKind === 'session') return sessionScope(sessionId);
     return enablement === undefined ? undefined : enablementScope(enablement.id);
   }
 
@@ -375,7 +387,10 @@ export class AuthorizationService {
       if (LEVEL_POLICY[request.level].scopeKind === 'enablement') {
         if (enablement === undefined || scopeId(request.scope) !== enablement.id) return false;
       }
-      if (!LEVEL_POLICY[request.level].survivesRestart && request.enablementId !== enablement?.id) {
+      if (
+        !LEVEL_POLICY[request.level].survivesRestart &&
+        (enablement === undefined || request.enablementId !== enablement.id)
+      ) {
         return false;
       }
       return true;
@@ -416,7 +431,10 @@ export class AuthorizationService {
       throw new Error(`不能确认请求 ${id}：${blocked}。请求保留到过期；重新启用模块后再确认。`);
     }
     const enablement = this.enablement();
-    if (!LEVEL_POLICY[request.level].survivesRestart && request.enablementId !== enablement?.id) {
+    if (
+      !LEVEL_POLICY[request.level].survivesRestart &&
+      (enablement === undefined || request.enablementId !== enablement.id)
+    ) {
       this.pending.tryVoidWhere((item) => item.id === id, now);
       throw new Error(`请求 ${id} 属于上一次启用期（宿主已重启），${request.level} 级授权不跨重启，请重新发起`);
     }
@@ -432,21 +450,11 @@ export class AuthorizationService {
     const ttlMs = policy.standing
       ? policy.ttlMs
       : Math.min(policy.ttlMs, Math.max(1, Date.parse(request.expiresAt) - now.getTime()));
-    const grant = this.ledger.grant(
-      { tool: request.tool, scope: request.scope, level: request.level },
-      now,
-      ttlMs,
-    );
-    try {
-      this.pending.markConfirmed(id, grant.key, now);
-    } catch (error) {
-      try {
-        this.ledger.revoke(grant.key);
-      } catch {
-        // 回滚失败也不掩盖原始错误。
-      }
-      throw error;
-    }
+    const parts = { tool: request.tool, scope: request.scope, level: request.level };
+    // 先记「已确认」再写授权：反过来时若 pending 写失败、回滚又被写权挡住，
+    // 盘上就留下一条没人确认过的活授权（deny 只改请求，撤不掉它）。
+    this.pending.markConfirmed(id, authorizationKey(parts), now);
+    const grant = this.ledger.grant(parts, now, ttlMs);
     return {
       confirmed: id,
       key: grant.key,
@@ -490,10 +498,27 @@ export class AuthorizationService {
    * 只接受当前已挂载、且确实判为 A 级的工具；B/C 必须走各自的确认真实路径。
    */
   grantSessionLevel(input: AGrantInput, env: PanelEnvironment, now: Date = this.clock.wallNow()): Record<string, unknown> {
-    const pack = env.pack();
+    // 工具面列的是整个挂载集合：授权要记到工具自己的包上，不是一律记主包。
+    const primary = env.pack();
+    const candidates = env.tools().filter((item) => item.toolId === input.toolId);
+    if (candidates.length === 0) {
+      throw new Error(
+        primary === undefined ? '当前没有挂载包，无法授予 A 级授权' : `当前包没有工具：${input.toolId}`,
+      );
+    }
+    const packOf = (item: PanelTool): string | undefined => item.pack?.id ?? primary?.id;
+    const matching =
+      input.packId === undefined ? candidates : candidates.filter((item) => packOf(item) === input.packId);
+    if (matching.length === 0) throw new Error(`包 ${input.packId} 没有工具：${input.toolId}`);
+    const owners = [...new Set(matching.map(packOf))];
+    if (owners.length > 1) {
+      throw new Error(
+        `工具 ${input.toolId} 在多个包里都有：请指明 packId（${owners.join('、')}）`,
+      );
+    }
+    const tool = matching[0]!;
+    const pack = tool.pack ?? primary;
     if (pack === undefined) throw new Error('当前没有挂载包，无法授予 A 级授权');
-    const tool = env.tools().find((item) => item.toolId === input.toolId);
-    if (tool === undefined) throw new Error(`当前包没有工具：${input.toolId}`);
     if (!LEVEL_POLICY[tool.level].panelGrant) {
       throw new Error(`工具 ${input.toolId} 是 ${tool.level} 级：只有 A 级可在这里直接授予，B/C 级请在待确认列表里确认`);
     }
@@ -528,7 +553,8 @@ export class AuthorizationService {
       (request) =>
         this.pending.isExpired(request, now) ||
         !packs.some((pack) => samePack(request.tool.pack, pack)) ||
-        (!LEVEL_POLICY[request.level].survivesRestart && request.enablementId !== enablement?.id) ||
+        (!LEVEL_POLICY[request.level].survivesRestart &&
+          (enablement === undefined || request.enablementId !== enablement.id)) ||
         (LEVEL_POLICY[request.level].scopeKind === 'enablement' &&
           (enablement === undefined || scopeId(request.scope) !== enablement.id)),
       now,
@@ -545,7 +571,8 @@ export class AuthorizationService {
     keys: readonly string[],
     enabledOf: (key: string) => boolean,
   ): Array<{ key: string; enabled: boolean; moduleId: string | undefined }> {
-    if (pack === undefined) return [];
+    // 主包挂载失败但扩展仍在时也要列出开关：键属于哪个包由 moduleOwner 决定。
+    if (pack === undefined && keys.length === 0) return [];
     this.ledger.refresh();
     const error = this.ledger.error();
     if (error !== undefined) throw new Error(error);
@@ -562,6 +589,7 @@ export class AuthorizationService {
     args: unknown[],
     pack: PackIdentity | undefined,
     keys: readonly string[],
+    ownerOf?: (key: string) => PackIdentity | undefined,
   ): Record<string, unknown> {
     if (pack === undefined) throw new Error('当前没有挂载包，无法切换模块');
     if (args.length !== 1 || !isRecord(args[0])) throw new Error('setModule 只接受一个对象参数');
@@ -571,14 +599,20 @@ export class AuthorizationService {
     if (typeof key !== 'string' || key.trim() === '') throw new Error('setModule.key 必须是非空字符串');
     if (typeof enabled !== 'boolean') throw new Error('setModule.enabled 必须是布尔值');
     if (!keys.includes(key)) throw new Error(`当前包没有这个模块开关：${key}`);
-    this.ledger.setModule(pack.id, key, enabled);
-    return { key, enabled };
+    // 组合下键可能属于扩展包：写它自己的包，不然开关看着成功、实际改的是主包。
+    const owner = ownerOf?.(key) ?? pack;
+    this.ledger.setModule(owner.id, key, enabled);
+    return { key, enabled, packId: owner.id };
   }
 
   /** 导出/备份：设置文件（授权、模块开关与包面板值）与待确认队列各一份，原样读出。 */
   exportState(now: Date = this.clock.wallNow()): AuthorizationExport {
     this.ledger.refresh(now);
-    this.pending.error();
+    // 读不出来就拒绝导出：空壳备份会把用户的授权与待确认请求静默清掉。
+    const ledgerError = this.ledger.error();
+    if (ledgerError !== undefined) throw new Error(`导不出授权台账：${ledgerError}`);
+    const pendingError = this.pending.error();
+    if (pendingError !== undefined) throw new Error(`导不出待确认队列：${pendingError}`);
     const snapshot = this.ledger.snapshot();
     const settings: ShellSettingsFile = {
       version: 1,

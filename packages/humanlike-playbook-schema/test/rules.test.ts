@@ -18,15 +18,17 @@ import {
   evaluateRuleCondition,
   evaluateRules,
   expressionStateRefs,
+  manualRuleEvaluation,
   permissionCovered,
   readRuleDeclaration,
+  readRuleCondition,
   readRuleLimits,
   renderRuleExpression,
   ruleActionPermission,
   ruleStateRefs,
   ruleTriggerTokens,
 } from '../src/rules.ts'
-import type { RuleAction, RuleDeclaration, RuleLimits } from '../src/rules.ts'
+import type { RuleAction, RuleDeclaration, RuleLimits, RuleProblem } from '../src/rules.ts'
 import { readStateDeclaration } from '../src/state.ts'
 import type { StateDeclaration } from '../src/state.ts'
 
@@ -380,9 +382,43 @@ test('解释器：expression 只产文本，按当前状态渲染；不写状态
     facts: new Set(['always']),
     values: { energy: 42 },
   })
-  assert.deepEqual(result.expressions, [{ ruleId: 'say', actionIndex: 0, text: '精力 42' }])
+  assert.deepEqual(result.expressions, [{ ruleId: 'say', actionIndex: 0, order: 0, text: '精力 42' }])
   assert.equal(result.values.energy, 42)
   assert.equal(renderRuleExpression('{{state.energy}}/{{state.missing}}', declarationsOf(energy), { energy: 7 }), '7/{{state.missing}}')
+})
+
+test('解释器：四类动作共用一条全局序号，跨类型也保持声明顺序', () => {
+  const mixed: RuleDeclaration = {
+    id: 'mix',
+    when: 'always',
+    unless: [],
+    actions: [
+      { type: 'set', state: 'energy', value: 40 },
+      { type: 'expression', text: '精力 {{state.energy}}' },
+      { type: 'emit', event: 'm1.ping', payload: {} },
+      { type: 'collection', collection: 'notes', op: 'add', value: {} },
+    ] as RuleDeclaration['actions'],
+  }
+  const result = evaluateRules({
+    rules: [mixed],
+    declarations: [energy],
+    facts: new Set(['always']),
+    values: { energy: 42 },
+    limits: limits({ maxRounds: 1 }),
+  })
+  const ordered = [
+    ...result.changes.map((item) => ({ kind: 'change', order: item.order })),
+    ...result.expressions.map((item) => ({ kind: 'expression', order: item.order })),
+    ...result.emissions.map((item) => ({ kind: 'emission', order: item.order })),
+    ...result.collectionOps.map((item) => ({ kind: 'collection', order: item.order })),
+  ].sort((left, right) => left.order - right.order)
+  assert.deepEqual(ordered, [
+    { kind: 'change', order: 0 },
+    { kind: 'expression', order: 1 },
+    { kind: 'emission', order: 2 },
+    { kind: 'collection', order: 3 },
+  ])
+  assert.equal(result.expressions[0]?.text, '精力 40', '表达按它前面那一步之后的状态渲染')
 })
 
 test('解释器：不改入参快照', () => {
@@ -394,4 +430,48 @@ test('解释器：不改入参快照', () => {
     values,
   })
   assert.deepEqual(values, { energy: 50 })
+})
+
+test('空布尔子句合法：{ all: [] } 恒真、{ any: [] } 恒假、{ none: [] } 恒真', () => {
+  for (const [node, expected] of [
+    [{ all: [] }, true],
+    [{ any: [] }, false],
+    [{ none: [] }, true],
+  ] as const) {
+    const problems: RuleProblem[] = []
+    const read = readRuleCondition(node, 'when', declarationsOf(), problems)
+    assert.deepEqual(problems, [], JSON.stringify(node))
+    assert.ok(read !== undefined)
+    assert.equal(evaluateRuleCondition(read, { facts: new Set(['always']), values: {} }), expected)
+  }
+  // 顶层空数组仍然拒：恒真要写成布尔子句，不能写裸的 []。
+  const problems: RuleProblem[] = []
+  assert.equal(readRuleCondition([], 'when', declarationsOf(), problems), undefined)
+  assert.equal(problems.length, 1)
+})
+
+test('手动触发也守动作数上限：按钮不能绕过模块声明（审查 L20）', () => {
+  const two = rule({
+    when: 'always',
+    actions: [
+      { type: 'set', state: 'energy', value: 40 },
+      { type: 'set', state: 'mood', value: 'happy' },
+    ],
+  })
+  const result = manualRuleEvaluation({
+    rule: two,
+    declarations: [energy, mood],
+    values: { energy: 50, mood: 'calm' },
+    limits: limits({ maxActions: 1 }),
+  })
+  assert.equal(result.changes.length, 1, '只执行第一步')
+  assert.equal(result.stopped?.reason, 'action_limit')
+  // 不给 limits 时按硬上限走：两步都执行。
+  const full = manualRuleEvaluation({
+    rule: two,
+    declarations: [energy, mood],
+    values: { energy: 50, mood: 'calm' },
+  })
+  assert.equal(full.changes.length, 2)
+  assert.equal(full.stopped, undefined)
 })

@@ -497,7 +497,8 @@ export function privateLeakOf(ctx: ImplementationContext, text: string): string 
   if (!scan.ok) {
     return `无法核对是否含当前会话的私人原话（${scan.reason}）不把它发出去。只查本地数据，或换成要查的那个词本身。`;
   }
-  const candidates = leakCandidates(text);
+  // 候选与来信压成同一口径：换行、重复空格、URL 编码的换行都不能绕过这道闸。
+  const candidates = leakCandidates(text).map((candidate) => candidate.replace(/\s+/g, ' ').trim());
   for (const event of scan.events) {
     if (!isIncomingEvent(event)) continue;
     if (!ctx.senderKeys.has(event.senderKey ?? '')) continue;

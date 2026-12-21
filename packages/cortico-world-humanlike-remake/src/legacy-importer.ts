@@ -40,6 +40,7 @@ import {
   isSnapshotComplete,
   readSnapshotFile,
   resolveSnapshotRel,
+  sameWrittenRecord,
   type ImportSnapshot,
 } from './legacy/snapshot.ts';
 import type {
@@ -105,6 +106,8 @@ export interface LegacyImporterOptions {
   readonly moduleDefaults?: () => ReadonlyMap<string, unknown>;
   /** 生产依赖：不占预设名额的零工具模块（与壳的有效选择同一判据）；缺省没有例外。 */
   readonly exemptModuleIds?: () => readonly string[];
+  /** 回滚删掉设置文件后通知入口：这一笔不经台账，基线要单独记。 */
+  readonly onSettingsRemoved?: () => void;
 }
 
 interface PreviewToken {
@@ -483,19 +486,28 @@ export class LegacyImporter {
 
     const now = this.clock.wallNow();
     const restored: LegacyRestoredRecord[] = [];
+    // 只撤销这次真的写下去的那些：半途停住的导入没碰过的键与文件，之后别人的改动要留住。
+    // shortcut: 写成功但快照进度没落盘的极窄窗口仍按「没写」处理，等 mark 改成先记后写再收口。
+    const wrote = (record: LegacyWrittenRecord): boolean =>
+      snapshot.written.some((have) => sameWrittenRecord(have, record));
+    const panelEntries = wrote({ kind: 'panel', keys: snapshot.panel.map((entry) => entry.key).sort() })
+      ? snapshot.panel
+      : [];
+    const moduleEntries = snapshot.modules.filter((entry) => wrote({ kind: 'module', key: entry.key }));
+    const fileEntries = snapshot.files.filter((entry) => wrote({ kind: 'file', rel: entry.rel }));
     try {
       this.assertWritable('回滚导入');
       // 上一次回滚可能在恢复完键之后、删快照之前把设置文件删掉了：
       // 还有要恢复的键时先补回最小骨架，重试才能把原值写回去。
       if (
         !existsSync(this.settingsPath) &&
-        (snapshot.panel.some((entry) => entry.before.present) ||
-          snapshot.modules.some((entry) => entry.before !== null))
+        (panelEntries.some((entry) => entry.before.present) ||
+          moduleEntries.some((entry) => entry.before !== null))
       ) {
         this.assertWritable('重建设置文件');
         this.opts.ledger.ensureSettingsFile(now);
       }
-      for (const entry of snapshot.panel) {
+      for (const entry of panelEntries) {
         this.assertWritable('回滚面板设置');
         if (entry.before.present) {
           this.opts.ledger.setPanelValues(snapshot.packId, { [entry.key]: entry.before.value }, now);
@@ -504,13 +516,13 @@ export class LegacyImporter {
         }
         restored.push({ kind: 'panel', key: entry.key });
       }
-      for (const entry of snapshot.modules) {
+      for (const entry of moduleEntries) {
         this.assertWritable('回滚模块开关');
         if (entry.before === null) this.opts.ledger.clearModule(snapshot.packId, entry.key, now);
         else this.opts.ledger.setModule(snapshot.packId, entry.key, entry.before, now);
         restored.push({ kind: 'module', key: entry.key });
       }
-      for (const file of snapshot.files) {
+      for (const file of fileEntries) {
         this.assertWritable('回滚旧档副本');
         const target = resolveSnapshotRel(this.opts.dataDir, file.rel);
         this.assertSafeTarget(target, '旧档副本');
@@ -523,7 +535,7 @@ export class LegacyImporter {
         }
         restored.push({ kind: 'file', rel: file.rel });
       }
-      if (!snapshot.settings.existed) {
+      if (!snapshot.settings.existed && wrote({ kind: "settings-init" })) {
         this.assertWritable('删除设置文件');
         this.opts.ledger.refresh(now);
         const error = this.opts.ledger.error();
@@ -533,6 +545,7 @@ export class LegacyImporter {
         }
         if (this.opts.ledger.isEmpty()) {
           rmSync(this.settingsPath, { force: true });
+          this.opts.onSettingsRemoved?.();
           restored.push({ kind: 'settings-file', action: 'removed' });
         }
       }
@@ -561,8 +574,8 @@ export class LegacyImporter {
       importId: snapshot.importId,
       restored,
       text:
-        `已回滚导入 ${snapshot.importId}：撤销 ${snapshot.panel.length} 项面板设置、` +
-        `${snapshot.modules.length} 个模块开关，恢复 ${snapshot.files.length} 个旧档副本。`,
+        `已回滚导入 ${snapshot.importId}：撤销 ${panelEntries.length} 项面板设置、` +
+        `${moduleEntries.length} 个模块开关，恢复 ${fileEntries.length} 个旧档副本。`,
     };
   }
 

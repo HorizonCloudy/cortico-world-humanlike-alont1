@@ -169,7 +169,7 @@ test('回执面板：挂载列出最近回执；get 的结果正文与错误可�
   setInput?.('op-1');
   await queryButton?.onClick?.();
   assert.ok(calls.includes('get'), '查询按 operationId 调 get');
-  assert.equal(details.length, 2, '结果正文与错误各一个可展开块');
+  assert.equal(details.length, 3, '摘要、结果正文与错误各一个可展开块：行上只留时间、做了什么、成没成');
 });
 
 interface TaggedNode {
@@ -1216,4 +1216,540 @@ test('包管理面板：挂载先列包，且只经面板 RPC', async () => {
   await client.panels[PACKS_PANEL]?.mount(ctx);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls, ['list']);
+});
+
+
+/* ── 客户端不把失败说成成功（审查 M65 / M66 / M73） ─────────────── */
+
+interface PanelStub {
+  ctx: Record<string, unknown>;
+  texts: string[];
+  buttons: Map<string, { onClick?: () => Promise<void> }>;
+  inputs: ((value: string) => void)[];
+  inputByPlaceholder: Map<string, (value: string) => void>;
+  checkboxes: { el: unknown; checked: boolean; setChecked(value: boolean): void }[];
+  selects: { value?: string; onChange?: (value: string) => void }[];
+  fail: Record<string, string>;
+  calls: Array<{ method: string; args: unknown[] }>;
+  status: {
+    textContent: string;
+    classList: { add(): void; remove(): void };
+    attributes: Record<string, string>;
+  };
+}
+
+/** 通用面板桩：记下 placeholder 文本、按钮 onClick、输入 onInput 与每次 RPC。 */
+function panelStub(responses: Record<string, unknown> = {}, fail: Record<string, string> = {}): PanelStub {
+  const texts: string[] = [];
+  const buttons = new Map<string, { onClick?: () => Promise<void> }>();
+  const inputs: ((value: string) => void)[] = [];
+  const inputByPlaceholder = new Map<string, (value: string) => void>();
+  const checkboxes: { el: unknown; checked: boolean; setChecked(value: boolean): void }[] = [];
+  const selects: { value?: string; onChange?: (value: string) => void }[] = [];
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+  const attributes: Record<string, string> = {};
+  const status = {
+    textContent: '',
+    classList: { add: () => {}, remove: () => {} },
+    attributes,
+    setAttribute: (name: string, value: string) => {
+      attributes[name] = String(value);
+    },
+  };
+  const ui = {
+    h: () => taggedNode(),
+    sheet: () => ({ el: taggedNode(), body: taggedNode(), note: taggedNode(), desc: null }),
+    section: () => taggedNode(),
+    rowbar: () => taggedNode(),
+    button: (label: string, options?: { onClick?: () => Promise<void> }) => {
+      buttons.set(label, options ?? {});
+      return taggedNode();
+    },
+    msgline: () => status,
+    pill: () => taggedNode(),
+    placeholder: (text: string) => {
+      texts.push(String(text));
+      return taggedNode();
+    },
+    input: (options: { onInput?: (value: string) => void; placeholder?: string }) => {
+      if (options.onInput) {
+        inputs.push(options.onInput);
+        if (options.placeholder !== undefined) inputByPlaceholder.set(options.placeholder, options.onInput);
+      }
+      return taggedNode();
+    },
+    textarea: (options: { onInput?: (value: string) => void }) => {
+      if (options.onInput) inputs.push(options.onInput);
+      return taggedNode();
+    },
+    select: (options: { value?: string; onChange?: (value: string) => void } = {}) => {
+      selects.push(options);
+      return taggedNode();
+    },
+    checkbox: () => {
+      const box = {
+        el: taggedNode(),
+        checked: false,
+        setChecked(value: boolean) {
+          box.checked = value;
+        },
+      };
+      checkboxes.push(box);
+      return box;
+    },
+    field: (_label: string, control: unknown) => control,
+    disable: () => ({ dispose: () => {} }),
+  };
+  const ctx = {
+    ui,
+    root: taggedNode(),
+    invoke: async (method: string, args: unknown[] = []) => {
+      calls.push({ method, args });
+      const refusal = fail[method];
+      if (refusal !== undefined) throw new Error(refusal);
+      return responses[method] ?? [];
+    },
+  };
+  return { ctx, texts, buttons, inputs, inputByPlaceholder, checkboxes, selects, fail, calls, status };
+}
+
+test('状态行给读屏软件播报：成功 polite，报错 alert，恢复后再回 polite（审查 L30）', async () => {
+  const stub = panelStub({ recent: [] }, { get: '回执文件坏了' });
+  await client.panels['receipts']?.mount(stub.ctx);
+  await flush();
+  assert.equal(stub.status.attributes['role'], 'status');
+  assert.equal(stub.status.attributes['aria-live'], 'polite');
+
+  stub.inputs[0]?.('op-1');
+  await stub.buttons.get('查询')?.onClick?.();
+  assert.match(stub.status.textContent, /回执文件坏了/);
+  assert.equal(stub.status.attributes['role'], 'alert', '报错要立刻播报，不能只换个颜色');
+  assert.equal(stub.status.attributes['aria-live'], 'assertive');
+
+  delete stub.fail['get'];
+  await stub.buttons.get('查询')?.onClick?.();
+  assert.equal(stub.status.attributes['role'], 'status');
+  assert.equal(stub.status.attributes['aria-live'], 'polite');
+});
+
+test('安全风险读失败时不报「未启用」：状态未知要说清楚（审查 M65）', async () => {
+  const stub = panelStub({
+    state: { pack: null, enablement: null, clock: 'now', ledgerError: null, pendingError: null },
+    panel: { riskError: '宿主配置读不了', risks: [], modules: [], preset: 'daily' },
+  });
+  await client.panels[AUTHORIZATION_PANEL]?.mount(stub.ctx);
+  await flush();
+  const text = stub.texts.join('\n');
+  assert.match(text, /状态未知/, text);
+  assert.equal(text.includes('未启用 workspace'), false, '读不出来不能报成一切正常');
+});
+
+test('每页条数非法输入退回 20：下一页不再把 offset 变成 NaN（审查 M73）', async () => {
+  const page = { total: 0, offset: 0, limit: 20, packs: [], composition: { document: null, slots: [], lines: [], writable: true, blockedReason: null } };
+  const stub = panelStub({ list: page });
+  await client.panels[PACKS_PANEL]?.mount(stub.ctx);
+  await flush();
+  stub.inputs[0]?.('abc');
+  await stub.buttons.get('下一页')?.onClick?.();
+  await flush();
+  const last = stub.calls.filter((entry) => entry.method === 'list').at(-1);
+  assert.ok(last);
+  const args = last.args[0] as { offset: number; limit: number };
+  assert.equal(args.limit, 20);
+  assert.equal(args.offset, 20, `offset 要是有限数：${JSON.stringify(args)}`);
+});
+
+test('预览卸载抛错时旧令牌作废：确认卸载不会删掉上一个包（审查 M66）', async () => {
+  const page = { total: 0, offset: 0, limit: 20, packs: [], composition: { document: null, slots: [], lines: [], writable: true, blockedReason: null } };
+  const stub = panelStub({
+    list: page,
+    uninstallPlan: {
+      ok: true,
+      preview: { token: 'tok-a', lines: [], writable: true, blockedReason: null, readError: null },
+    },
+  });
+  await client.panels[PACKS_PANEL]?.mount(stub.ctx);
+  await flush();
+  const setId = stub.inputByPlaceholder.get('要卸载的用户包 id');
+  assert.ok(setId, '卸载输入框应在');
+  setId('pack-a');
+  await stub.buttons.get('预览卸载')?.onClick?.();
+  await flush();
+  assert.ok(stub.calls.some((entry) => entry.method === 'uninstallPlan'));
+  // 第二次预览失败（输入清空）：旧令牌必须作废。
+  stub.fail['uninstallPlan'] = 'packId 不能为空';
+  setId('');
+  await stub.buttons.get('预览卸载')?.onClick?.();
+  await flush();
+  await stub.buttons.get('确认卸载')?.onClick?.();
+  await flush();
+  assert.equal(
+    stub.calls.some((entry) => entry.method === 'uninstallApply'),
+    false,
+    '预览失败后不该还能拿旧令牌确认卸载',
+  );
+  assert.match(stub.status.textContent, /先预览卸载/);
+});
+
+const memoryStatus = {
+  pack: { id: 'humanlike-memory', version: '0.1.0', moduleId: 'memory', mounted: true },
+  backend: { modelId: 'hash-v2-384', dim: 384, embedding: 'hash', network: false, model: false },
+  counts: {
+    records: 2,
+    images: 0,
+    tombstones: 0,
+    people: 1,
+    edges: 0,
+    snapshots: 0,
+    review: { pending: 0, approved: 0, rejected: 0 },
+  },
+  limits: { maxRecords: 20000, retentionDays: 180, halfLifeDays: 30 },
+  weeks: [],
+  drift: [],
+  derivedAt: 0,
+  settings: {},
+};
+
+test('清空记忆时级联没做完要报错，不能只说「已清空」（审查 M67）', async () => {
+  const stub = panelStub({
+    status: memoryStatus,
+    clear: { cascadeError: '关系边档案写不进去' },
+  });
+  await client.panels['memory']?.mount(stub.ctx);
+  await flush();
+  await stub.buttons.get('清空全部')?.onClick?.();
+  await flush();
+  assert.match(stub.status.textContent, /级联没做完：关系边档案写不进去/, stub.status.textContent);
+});
+
+test('没勾同意书就发起配对：不联网，也不清掉待保存的授权（审查 M71）', async () => {
+  const stub = panelStub({
+    status: { paired: false },
+    begin: { code: '1234', url: 'https://hub.invalid/x', expiresAt: 0, notice: '去 Hub 核对' },
+    poll: { subject: 'u1', expiresAt: 0, notice: '已授权' },
+  });
+  await client.panels['ffa-pairing']?.mount(stub.ctx);
+  await flush();
+  const consent = stub.checkboxes[0];
+  assert.ok(consent, '同意书勾选框应在');
+  consent.checked = true;
+  await stub.buttons.get('开始配对')?.onClick?.();
+  await flush();
+  consent.checked = true;
+  await stub.buttons.get('查询授权')?.onClick?.();
+  await flush();
+  assert.ok(stub.calls.some((entry) => entry.method === 'poll'));
+  // 同意书已复位：再点发起配对必须原地拒绝，待保存授权还在。
+  stub.texts.length = 0;
+  await stub.buttons.get('开始配对')?.onClick?.();
+  await flush();
+  assert.equal(stub.calls.filter((entry) => entry.method === 'begin').length, 1, '没同意不能再联网');
+  assert.match(stub.status.textContent, /请先勾选同意/);
+  assert.equal(stub.texts.includes('还没有可保存的授权。'), false, '待保存授权不该被清掉');
+});
+
+test('解除配对调用失败时短码还在：浏览器端不许先清态（审查 M71）', async () => {
+  const stub = panelStub(
+    {
+      status: { paired: false },
+      begin: { code: '1234', url: 'https://hub.invalid/x', expiresAt: 0, notice: '去 Hub 核对' },
+    },
+    { release: '宿主密钥写不进去' },
+  );
+  await client.panels['ffa-pairing']?.mount(stub.ctx);
+  await flush();
+  const consent = stub.checkboxes[0];
+  assert.ok(consent);
+  consent.checked = true;
+  await stub.buttons.get('开始配对')?.onClick?.();
+  await flush();
+  stub.texts.length = 0;
+  await stub.buttons.get('解除配对（写墓碑）')?.onClick?.();
+  await flush();
+  assert.match(stub.status.textContent, /宿主密钥写不进去/);
+  assert.equal(stub.texts.includes('没有进行中的配对。'), false, '解除失败不该清掉短码');
+});
+
+test('隔离级别保存后渲染壳回报的 codeRuns：没跑要说没跑（审查 M74）', async () => {
+  const responses: Record<string, unknown> = {
+    state: { pack: null, enablement: null, clock: 'now', ledgerError: null, pendingError: null },
+    panel: { risks: [], modules: [], preset: 'daily' },
+    isolation: {
+      pack: { id: 'p', version: '1.0.0', hash: 'a'.repeat(64) },
+      choice: { level: 'B', needsPrompt: false, changed: false },
+      options: [{ level: 'B', letter: 'B', title: '只读', notice: '不跑代码' }],
+      codeRuns: [{ moduleId: 'm1', ran: false, reason: '这个级别不跑代码' }],
+    },
+    setIsolation: {
+      choice: { level: 'B', needsPrompt: false, changed: false },
+      codeRuns: [{ moduleId: 'm1', ran: true, output: '跑了 1 段' }],
+    },
+  };
+  const stub = panelStub(responses);
+  await client.panels[AUTHORIZATION_PANEL]?.mount(stub.ctx);
+  await flush();
+  await stub.buttons.get('读取隔离级别')?.onClick?.();
+  await flush();
+  assert.match(stub.texts.join('\n'), /未执行（这个级别不跑代码）/);
+  stub.texts.length = 0;
+  await stub.buttons.get('保存隔离级别')?.onClick?.();
+  await flush();
+  const text = stub.texts.join('\n');
+  assert.match(text, /已执行已审代码/, text);
+  assert.match(text, /跑了 1 段/, text);
+});
+
+test('表单枚举不改选择也提交默认值：单选枚举不再永远缺字段（审查 M75）', async () => {
+  const ui = stubUi();
+  const root = uiNode('root');
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+  const model = {
+    title: '卡片',
+    root: {
+      type: 'form',
+      title: '表单',
+      action: 'save',
+      fields: [{ name: 'mode', type: 'enum', label: '模式', options: ['唯一'] }],
+    },
+    notes: [],
+  };
+  const invoke = async (method: string, args: unknown[] = []) => {
+    calls.push({ method, args });
+    if (method === 'list') {
+      return {
+        pack: { id: 'p', version: '1' },
+        entries: [
+          {
+            packId: 'p',
+            version: '1',
+            moduleId: 'm',
+            title: 'm',
+            uiPath: null,
+            scriptPath: null,
+            hasView: true,
+            enabled: true,
+            disabledReason: null,
+            actions: [],
+          },
+        ],
+      };
+    }
+    if (method === 'view') {
+      return { packId: 'p', version: '1', moduleId: 'm', title: 'm', model, actions: ['save'], limits: {} };
+    }
+    if (method === 'uiAction') return { status: 'executed', text: '已提交' };
+    return [];
+  };
+  await client.panels[PACK_UI_PANEL]?.mount({ ui, root, invoke });
+  await flush();
+  findByText(root, '提交')?.onClick?.();
+  await flush();
+  const action = calls.find((entry) => entry.method === 'uiAction');
+  assert.ok(action, '提交要走 uiAction');
+  assert.deepEqual((action.args[0] as { values: unknown }).values, { mode: '唯一' });
+});
+
+test('包界面面板：条目消失后旧框摘掉，卸载面板释放帧监听（审查 M76 / M77）', async (t) => {
+  const dom = new JSDOM('<!doctype html><body></body>');
+  t.after(() => dom.window.close());
+  const doc = dom.window.document;
+  const entry = {
+    packId: 'demo',
+    version: '1.0.0',
+    moduleId: 'card',
+    title: 'card',
+    enabled: true,
+    disabledReason: null,
+    uiPath: 'ui.html',
+    scriptPath: null,
+    hasView: false,
+    actions: [{ name: 'module.info' }],
+  };
+  let entries = [entry];
+  const calls: string[] = [];
+  const buttons = new Map<string, HTMLElement>();
+  const ui = {
+    h: (tag: string) => doc.createElement(tag),
+    sheet: () => {
+      const el = doc.createElement('div');
+      const body = doc.createElement('div');
+      el.append(body);
+      return { el, body, note: doc.createElement('div'), desc: null };
+    },
+    msgline: () => doc.createElement('div'),
+    rowbar: () => doc.createElement('div'),
+    button: (label: string, opts: { onClick?: () => unknown } = {}) => {
+      const button = doc.createElement('button');
+      button.textContent = label;
+      if (opts.onClick !== undefined) button.addEventListener('click', opts.onClick);
+      buttons.set(label, button);
+      return button;
+    },
+    placeholder: (text?: string) => {
+      const node = doc.createElement('div');
+      node.textContent = text ?? '';
+      return node;
+    },
+    pill: (text: string) => {
+      const node = doc.createElement('span');
+      node.textContent = text;
+      return node;
+    },
+    disable: () => ({ dispose: () => {} }),
+  };
+  const ctx = {
+    ui,
+    root: doc.createElement('div'),
+    invoke: async (method: string) => {
+      calls.push(method);
+      if (method === 'list') return { pack: { id: 'demo', version: '1.0.0' }, entries };
+      if (method === 'load') {
+        return {
+          packId: 'demo',
+          version: '1.0.0',
+          moduleId: 'card',
+          title: 'card',
+          html: '<button>go</button>',
+          actions: [{ name: 'module.info' }],
+        };
+      }
+      if (method === 'action') return { moduleId: 'card' };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const owned = (await client.panels['pack-ui']?.mount(ctx)) as { dispose(): void } | undefined;
+  for (let round = 0; round < 6; round += 1) await flush();
+  assert.equal(ctx.root.querySelectorAll('iframe').length, 1);
+
+  // M76：包/模块没了，刷新后旧框不能留在页面上。
+  entries = [];
+  buttons.get('刷新')?.click();
+  for (let round = 0; round < 4; round += 1) await flush();
+  assert.equal(ctx.root.querySelectorAll('iframe').length, 0, '条目消失后旧框要摘掉');
+
+  // M77：卸载面板后帧消息不再转发动作。
+  entries = [entry];
+  buttons.get('刷新')?.click();
+  for (let round = 0; round < 6; round += 1) await flush();
+  const frame = ctx.root.querySelector('iframe');
+  assert.ok(frame);
+  assert.ok(owned, 'mount 要返回可 dispose 的句柄');
+  owned.dispose();
+  const before = calls.filter((method) => method === 'action').length;
+  const message = new dom.window.MessageEvent('message', {
+    data: { type: 'humanlike-sandbox', id: 'req-1', payload: { kind: 'action', action: 'module.info', args: [] } },
+  });
+  Object.defineProperty(message, 'source', { value: frame.contentWindow });
+  dom.window.dispatchEvent(message);
+  for (let round = 0; round < 4; round += 1) await flush();
+  assert.equal(calls.filter((method) => method === 'action').length, before, '卸载后不该再转发动作');
+});
+
+test('状态变量空数字不存成 0：报错而不是替用户改值（审查 M81）', async () => {
+  const stub = panelStub({
+    list: {
+      scopeLabel: '包级',
+      retentionDays: null,
+      states: [
+        { module: 'm', name: 'n', type: 'number', value: 1, scope: ['pack'], visible: true, writable: true, entries: [] },
+      ],
+    },
+  });
+  await client.panels['state']?.mount(stub.ctx);
+  await flush();
+  stub.inputByPlaceholder.get('新值（number）')?.('');
+  await stub.buttons.get('保存')?.onClick?.();
+  await flush();
+  assert.equal(stub.calls.some((entry) => entry.method === 'set'), false, '空串不该当成 0 存下去');
+  assert.match(stub.status.textContent, /不是数字/);
+});
+
+test('状态变量布尔大写 TRUE 存成 true，不是 false（审查 M81）', async () => {
+  const stub = panelStub({
+    list: {
+      scopeLabel: '包级',
+      retentionDays: null,
+      states: [
+        { module: 'm', name: 'b', type: 'boolean', value: false, scope: ['pack'], visible: true, writable: true, entries: [] },
+      ],
+    },
+    set: { value: true },
+  });
+  await client.panels['state']?.mount(stub.ctx);
+  await flush();
+  stub.inputByPlaceholder.get('新值（boolean）')?.('TRUE');
+  await stub.buttons.get('保存')?.onClick?.();
+  await flush();
+  const set = stub.calls.find((entry) => entry.method === 'set');
+  assert.ok(set, 'TRUE 是合法布尔值，要存');
+  assert.equal((set.args[0] as { value: unknown }).value, true);
+});
+
+test('集合清除后旧行不留在页面上（审查 M82）', async () => {
+  const ui = stubUi();
+  const root = uiNode('root');
+  let cleared = false;
+  const collection = {
+    module: 'm',
+    name: 'c',
+    operations: ['list'],
+    fields: [],
+    retentionDays: null,
+    limits: { maxRows: 10, maxRowBytes: 100, maxTotalBytes: 1000, maxIndexEntries: 10, maxPageSize: 10, maxExportBytes: 1000 },
+  };
+  const invoke = async (method: string, args: unknown[] = []) => {
+    if (method === 'list') {
+      const request = args[0] as { collection?: string };
+      if (request.collection === undefined) {
+        return { collections: [{ ...collection, rows: cleared ? 0 : 1 }] };
+      }
+      return cleared
+        ? { scopeLabel: '包级', rows: [], hasMore: false }
+        : { scopeLabel: '包级', rows: [{ id: 'r1', scopeLabel: '包级', at: 0, fields: {} }], hasMore: false };
+    }
+    if (method === 'clear') {
+      cleared = true;
+      return { deleted: 1, refused: [] };
+    }
+    return [];
+  };
+  await client.panels['collections']?.mount({ ui, root, invoke });
+  await flush();
+  findByText(root, '浏览 / 搜索')?.onClick?.();
+  await flush();
+  assert.match(textOfTree(root), /r1/);
+  findByText(root, '清除当前范围')?.onClick?.();
+  await flush();
+  const text = textOfTree(root);
+  assert.doesNotMatch(text, /r1/, text);
+  assert.match(text, /已存 0 行/, text);
+});
+
+test('语感偏好保存失败要上屏，不是未处理的 promise 拒绝（审查 M83）', async () => {
+  const stub = panelStub(
+    {
+      state: { pack: null, enablement: null, clock: 'now', ledgerError: null, pendingError: null },
+      panel: {
+        pack: { id: 'p', version: '1' },
+        settings: { rpBoost: 'off', customPrompt: '' },
+        presets: [],
+        presetEditable: false,
+        cost: null,
+        rpBoostOptions: [
+          { value: 'off', label: '关' },
+          { value: 'on', label: '开' },
+        ],
+        risks: [],
+        modules: [],
+      },
+    },
+    { setPanelValue: '只读世界不能写面板偏好' },
+  );
+  await client.panels[AUTHORIZATION_PANEL]?.mount(stub.ctx);
+  await flush();
+  const rpSelect = stub.selects.find((select) => select.value === 'off');
+  assert.ok(rpSelect?.onChange, '语感偏好下拉应在');
+  rpSelect.onChange('on');
+  await flush();
+  assert.match(stub.status.textContent, /只读世界不能写面板偏好/, stub.status.textContent);
 });

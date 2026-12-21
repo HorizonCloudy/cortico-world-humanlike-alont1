@@ -423,3 +423,31 @@ test('包校验：uiLimits 高于硬上限被拒绝', () => {
   if (result.ok) return
   assert.ok(result.issues.some((item) => item.code === ERROR_CODES.UI_LIMIT))
 })
+
+
+test('静态正文没有绑定：不报「值不可用」，也不给 valueText', () => {
+  const result = read({ root: page([{ type: 'text', text: '一段静态说明' }]) })
+  assert.ok(result.view, JSON.stringify(result.problems))
+  const model = buildUiRenderModel(result.view)
+  const text = model.root.children?.[0]
+  assert.ok(text)
+  assert.equal(text.text, '一段静态说明')
+  assert.equal(Object.hasOwn(text, 'note'), false)
+  assert.equal(Object.hasOwn(text, 'valueText'), false)
+})
+
+test('表单选项超长：读取时就拒绝，不靠渲染截断改掉提交值', () => {
+  const result = read({
+    root: page([
+      {
+        type: 'form',
+        fields: [{ name: 'pick', label: '选一个', type: 'enum', options: ['x'.repeat(5000)] }],
+      },
+    ]),
+  })
+  assert.equal(result.view, undefined)
+  assert.ok(
+    result.problems.some((item) => item.message.includes('options 的每一项最多')),
+    JSON.stringify(result.problems),
+  )
+})

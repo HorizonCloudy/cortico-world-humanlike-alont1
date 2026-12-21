@@ -75,6 +75,8 @@ interface PlaneOptions {
   readonly scene?: ScopeScene
   readonly speakers?: ReadonlySet<string>
   readonly now?: number
+  /** true = 墓碑写失败：commit 把它折进 refusals 而不抛。 */
+  readonly tombstoneFailure?: boolean
 }
 
 /** 假数据面：判定仍调用共享包 decideScope，不另写规则。 */
@@ -110,7 +112,23 @@ function planeOf(options: PlaneOptions): DataPlanePort {
     },
     deletion: {
       onDelete: (request) => {
+        if (options.tombstoneFailure === true) {
+          return {
+            tombstones: 0,
+            receipts: 0,
+            proactiveQueue: 0,
+            proactiveHistory: 0,
+            refusals: ['墓碑：抑制表不可写'],
+          }
+        }
         for (const record of request.records) tombstones.add(record.id)
+        return {
+          tombstones: request.records.length,
+          receipts: 0,
+          proactiveQueue: 0,
+          proactiveHistory: 0,
+          refusals: [],
+        }
       },
     },
     audit: {
@@ -141,6 +159,8 @@ const storeFor = (options: {
   tombstones?: Set<string>
   workScene?: boolean
   moduleId?: string
+  allowPackLevel?: boolean
+  tombstoneFailure?: boolean
 }): DeclarativeStateStore =>
   new DeclarativeStateStore({
     packId: 'p',
@@ -153,10 +173,12 @@ const storeFor = (options: {
       now: options.now ?? NOW,
       ...(options.tombstones === undefined ? {} : { tombstones: options.tombstones }),
       ...(options.workScene === true ? { workScene: true } : {}),
+      ...(options.tombstoneFailure === true ? { tombstoneFailure: true } : {}),
     }),
     integrity,
     now: options.now ?? NOW,
     sources: ['test'],
+    ...(options.allowPackLevel === undefined ? {} : { allowPackLevel: options.allowPackLevel }),
   })
 
 test('默认值与范围：没存值给默认；越界值读取时夹取', () => {
@@ -306,7 +328,7 @@ test('导出范围：只导出请求范围可见的条目，并记审计', () =>
   assert.equal(result.states.length, 1)
   assert.deepEqual(
     result.manifest.sections.map((section) => ({ name: section.name, count: section.count })),
-    [{ name: 'm.energy', count: 1 }],
+    [{ name: 'm:energy', count: 1 }],
   )
   assert.equal(result.manifest.operatorPack, 'p')
   assert.equal(audits.length, 1)
@@ -499,4 +521,103 @@ test('不落明文密钥：状态文件里没有宿主 secret、环境变量或�
 
 test('面板 id 是稳定字面量：webUi 声明与浏览器端产物共用', () => {
   assert.equal(STATE_PANEL, 'state')
+})
+
+test('sweep 按作用域：别的会话与未确认的包级条目不清，也不抛错、不留悬空索引', () => {
+  const energy = declaration({ retentionDays: 1 })
+  const state = new MapState()
+  const s1 = groupRequest()
+  const s2 = { ...groupRequest(), session: 's2' }
+  storeFor({ declarations: [energy], request: s1, state }).write(energy, 1)
+  storeFor({ declarations: [energy], request: s2, state }).write(energy, 2)
+  const packScope: ScopeDescriptor = { pack: 'p' }
+  const globalNote = declaration({ name: 'global_note', scope: ['pack'], retentionDays: 1 })
+  storeFor({ declarations: [globalNote], request: packScope, state, allowPackLevel: true }).write(globalNote, 3)
+
+  const later = storeFor({ declarations: [energy], request: s1, state, now: NOW + 2 * DAY })
+  assert.equal(later.sweep(), 1, '只清本会话那一条')
+  assert.equal(state.read(stateValueName('energy', stateScopeKey(s1))), undefined)
+  assert.notEqual(state.read(stateValueName('energy', stateScopeKey(s2))), undefined, '别的会话留着')
+  assert.notEqual(state.read(stateValueName('global_note', stateScopeKey(packScope))), undefined, '包级留着')
+  // 索引与值仍一致：换个会话读不抛「索引指向的状态文件不存在」。
+  const other = storeFor({ declarations: [energy], request: s2, state, now: NOW + 2 * DAY })
+  assert.deepEqual(other.entries(energy), [])
+  assert.equal(other.readIndex(energy).length, 1, 's2 的索引条目还在')
+  const confirmed = storeFor({
+    declarations: [globalNote],
+    request: packScope,
+    state,
+    now: NOW + 2 * DAY,
+    allowPackLevel: true,
+  })
+  assert.equal(confirmed.sweep(), 1, '显式确认后才清包级条目')
+  assert.equal(state.read(stateValueName('global_note', stateScopeKey(packScope))), undefined)
+})
+
+
+test('墓碑没记下就不删值：宁可留着可再试（审查 H27）', () => {
+  const energy = declaration()
+  const state = new MapState()
+  const store = storeFor({
+    declarations: [energy],
+    request: groupRequest(),
+    state,
+    tombstoneFailure: true,
+  })
+  store.write(energy, 77)
+  const key = stateScopeKey(groupRequest())
+  const entry = store.readIndex(energy)[0]!
+  const result = store.remove(energy, entry)
+  assert.equal(result.removed, false)
+  assert.match(result.reason ?? '', /墓碑没记下/)
+  assert.match(result.reason ?? '', /抑制表不可写/)
+  assert.equal(state.read(stateValueName('energy', key)) !== undefined, true, '值必须还在')
+  assert.equal(store.readIndex(energy).length, 1, '索引也不能清')
+})
+
+
+test('索引写失败时不删值：不留指向不存在文件的索引条目（审查 M38）', () => {
+  class IndexFailState extends MapState {
+    failIndex = false
+    override write(name: string, value: unknown): void {
+      if (this.failIndex && name === stateIndexName('energy')) throw new Error('模拟索引写失败')
+      super.write(name, value)
+    }
+  }
+  const energy = declaration()
+  const state = new IndexFailState()
+  const tombstones = new Set<string>()
+  const store = storeFor({ declarations: [energy], request: groupRequest(), state, tombstones })
+  store.write(energy, 77)
+  const entry = store.readIndex(energy)[0]!
+  state.failIndex = true
+  assert.throws(() => store.remove(energy, entry), /模拟索引写失败/)
+  state.failIndex = false
+  const key = stateScopeKey(groupRequest())
+  assert.notEqual(state.read(stateValueName('energy', key)), undefined, '索引没摘成功就不该删值文件')
+  assert.equal(store.readIndex(energy).length, 1, '索引条目与值文件都还在：没有悬空引用')
+  assert.doesNotThrow(() => store.entries(energy))
+})
+
+test('列表与导出都带写入依据：rule/action 来源不丢（审查 L21）', () => {
+  const energy = declaration()
+  const state = new MapState()
+  const store = storeFor({ declarations: [energy], request: groupRequest(), state })
+  store.write(energy, 42, undefined, ['action:change', 'rule:say'])
+  // 封装里的 sources 按字典序存：断言按同一口径。
+  assert.deepEqual(store.exportAll()[0]?.sources, ['action:change', 'rule:say'])
+})
+
+test('没存过值的包级状态：窄范围里也算可读，不报假原因（审查 L18）', () => {
+  const bond = declaration({ name: 'bond', scope: ['pack'] })
+  const state = new MapState()
+  const store = storeFor({
+    declarations: [bond],
+    request: groupRequest(),
+    state,
+    allowPackLevel: true,
+  })
+  const read = store.readArchive(bond)
+  assert.equal(read.kind, 'missing')
+  assert.equal(read.reason, undefined, '包级状态在窄范围里可读，不该给不可见的原因')
 })

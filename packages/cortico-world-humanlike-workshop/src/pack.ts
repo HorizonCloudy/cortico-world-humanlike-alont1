@@ -132,6 +132,8 @@ export function unboundCapabilities(
     const readers = new Set<string>(SHELL_PANEL_KEYS)
     for (const module of modules) {
       if (module.enabledBy !== undefined) readers.add(module.enabledBy)
+      // reads 也是读取方：模块正文用 {{panel.x}} 读它，不算没人用。
+      for (const key of module.reads ?? []) readers.add(key)
     }
     let entries: ReturnType<typeof panelEntries> = []
     if (panelFile !== undefined) {

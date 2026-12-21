@@ -9,7 +9,7 @@
  *   每一步都是同步文件操作，不存在「先查哈希再被别人插进来改」的 await 间隙。
  */
 import { readdirSync, statSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import {
   FORM_EDIT_LIMIT,
   FORM_ERROR_CODES,
@@ -22,6 +22,7 @@ import {
   applyNodeEdits,
   buildFormModel,
   buildNodeModel,
+  declaredModulePaths,
   formFieldSpec,
   packContentHash,
   sortBundleFiles,
@@ -46,7 +47,7 @@ import type { WorkshopPaths } from './config.ts'
 import { readDraft } from './draft.ts'
 import { writeDraft } from './draft-write.ts'
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts'
-import { isInsideRoot, realOrUndefined } from './paths.ts'
+import { isInsideRoot, isUncOrDevicePath, realOrUndefined } from './paths.ts'
 
 /** 编辑器自己的稳定错误码（草稿路径错误仍用 E_DRAFT_*，包内容错误仍用共享错误码）。 */
 export const EDITOR_ERROR_CODES = {
@@ -144,6 +145,13 @@ export function checkDraftName(name: unknown): string | EditorFailure {
   if (trimmed === '') return failure(EDITOR_ERROR_CODES.NAME, '草稿名不能为空')
   if (trimmed.length > MAX_DRAFT_NAME) {
     return failure(EDITOR_ERROR_CODES.NAME, `草稿名超过 ${MAX_DRAFT_NAME} 字符上限`)
+  }
+  // 草稿名是草稿根下的相对路径：绝对路径会让 readDraft 拿它自己当边界，读到任意目录。
+  if (isAbsolute(trimmed) || isUncOrDevicePath(trimmed)) {
+    return failure(
+      EDITOR_ERROR_CODES.NAME,
+      `草稿名只能是草稿根下的相对路径，不接受绝对路径或 UNC 路径：${trimmed}`,
+    )
   }
   return trimmed
 }
@@ -290,7 +298,7 @@ export function checkDraftField(
 
   const read = readForEditor(paths, checked)
   if (!read.ok) return read
-  const spec = formFieldSpec(file, key)
+  const spec = formFieldSpec(file, key, declaredModulePaths(read.files))
   if (spec === undefined) {
     return failure(EDITOR_ERROR_CODES.UNKNOWN_FIELD, `普通模式的字段表里没有 ${file} 的 ${key}`)
   }
