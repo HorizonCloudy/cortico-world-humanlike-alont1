@@ -306,6 +306,80 @@ test('表单面板：分组字段、未覆盖字段、即时错误、预览与�
   assert.match(ctx.root.text, /E_EDITOR_CONFLICT/);
 });
 
+test('开发者面板：源码、SDK、日志与测试入口都经 RPC，浏览器不解析 YAML', async () => {
+  const ctx = makePanelContext({
+    invoke: (method) => {
+      if (method === 'drafts') return { ok: true, drafts: [{ name: 'alpha' }], skipped: [] };
+      if (method === 'source') {
+        return {
+          ok: true,
+          name: 'alpha',
+          hash: HASH,
+          files: [
+            {
+              file: 'playbook.yaml',
+              bytes: 9,
+              text: 'id: demo\n',
+              outline: { file: 'playbook.yaml', nodes: [], truncated: false },
+            },
+          ],
+          note: 'source note',
+        };
+      }
+      if (method === 'sdk') return { ok: true, contextKeys: ['panel'], text: 'SDK 文本：只有 panel' };
+      if (method === 'logs') {
+        return {
+          ok: true,
+          workshop: [{ at: '2026-01-01T00:00:00.000Z', op: 'sdk', ok: true }],
+          external: [],
+          note: '只给 basename 与错误码',
+        };
+      }
+      if (method === 'tests') {
+        return {
+          ok: true,
+          passed: true,
+          summary: { total: 1, passed: 1, failed: 0, skipped: 0 },
+          skippedForRuntime: 0,
+          text: '测试文本',
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  await bundle.panels['developer']?.mount(ctx);
+  await flush();
+
+  assert.match(ctx.root.text, /开发者模式/);
+  assert.match(ctx.root.text, /playbook\.yaml/);
+  assert.ok(ctx.invocations.some((item) => item.method === 'drafts'));
+  assert.ok(ctx.invocations.some((item) => item.method === 'source'));
+
+  const sdkTab = ctx.root.find((element) => element.label === 'SDK');
+  assert.ok(sdkTab, '应有 SDK 标签');
+  await sdkTab.onClick?.();
+  await flush();
+  assert.ok(ctx.invocations.some((item) => item.method === 'sdk'));
+  assert.match(ctx.root.text, /SDK 文本/);
+
+  const logsTab = ctx.root.find((element) => element.label === '日志');
+  assert.ok(logsTab, '应有日志标签');
+  await logsTab.onClick?.();
+  await flush();
+  assert.ok(ctx.invocations.some((item) => item.method === 'logs'));
+  assert.match(ctx.root.text, /只给 basename 与错误码/);
+
+  const testsTab = ctx.root.find((element) => element.label === '测试');
+  await testsTab?.onClick?.();
+  await flush();
+  const run = ctx.root.find((element) => element.label === '运行静态用例');
+  assert.ok(run);
+  await run.onClick?.();
+  await flush();
+  assert.ok(ctx.invocations.some((item) => item.method === 'tests'));
+  assert.match(ctx.root.text, /测试文本/);
+});
+
 test('UI 沙箱助手：iframe 只允许 allow-scripts，CSP 挡网络，消息校验不看 origin', () => {
   const sandbox = bundle.sandbox;
   assert.equal(sandbox.iframeSandbox, 'allow-scripts');

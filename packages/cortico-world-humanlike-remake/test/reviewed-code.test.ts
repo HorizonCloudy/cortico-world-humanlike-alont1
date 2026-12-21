@@ -8,6 +8,7 @@ import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  REVIEWED_CONTEXT_KEYS,
   buildBundle,
   bundleDigest,
   bundleManifestText,
@@ -353,7 +354,8 @@ test('reviewedContext：只有 panel 一个键，深拷贝冻结，不含 env �
   process.env.HUMANLIKE_TEST_SECRET = 'super-secret-value';
   const source = { 'scene.mode': 'daily', nested: { list: [1, 2] }, fn: () => 1 };
   const context = reviewedContext(source);
-  assert.deepEqual(Object.keys(context), ['panel']);
+  // SDK 声明的键与真实上下文是同一份：多一个或少一个都算漂移。
+  assert.deepEqual(Object.keys(context), [...REVIEWED_CONTEXT_KEYS]);
   assert.deepEqual(context['panel'], { 'scene.mode': 'daily', nested: { list: [1, 2] } });
   assert.equal(JSON.stringify(context).includes('super-secret-value'), false);
   assert.equal(Object.isFrozen(context), true);

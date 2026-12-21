@@ -6,7 +6,7 @@ import { delimiter, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import type { ToolCallContext, ToolDef, ToolOutcome } from 'cortico/core/types.ts';
 import { HumanlikeWorkshopWorld } from '../../src/index.ts';
-import type { IdentityOptions } from '../../src/index.ts';
+import type { DeveloperSecrets, IdentityOptions } from '../../src/index.ts';
 import {
   HUMANLIKE_WORKSHOP_LOGIN_DEFAULTS,
   type HumanlikeWorkshopLoginSection,
@@ -34,6 +34,8 @@ export interface HarnessOptions {
   login?: Partial<HumanlikeWorkshopLoginSection>;
   /** 登录的假 fetch、时钟与 secret 读取入口。 */
   loginRuntime?: LoginRuntimeOptions;
+  /** 开发者模式的密钥端口（默认没有：签名入口应明确拒绝）。 */
+  secrets?: DeveloperSecrets;
 }
 
 export async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Harness> {
@@ -51,6 +53,7 @@ export async function harness(t: TestContext, options: HarnessOptions = {}): Pro
     dataDir,
     ...(options.identity === undefined ? {} : { identity: options.identity }),
     ...(options.loginRuntime === undefined ? {} : { login: options.loginRuntime }),
+    ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
   });
   t.after(async () => {
     await world.stop();

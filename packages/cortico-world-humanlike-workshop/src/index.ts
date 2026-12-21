@@ -33,6 +33,32 @@ export type { IdentityOptions } from './identity.ts';
 export { TEMPLATE_KINDS, templateFiles } from './templates.ts';
 export { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts';
 export { resolveDraftsRoot } from './config.ts';
+export {
+  DEVELOPER_ERROR_CODES,
+  SIGNING_SECRET_NAME,
+  readLogs,
+  readSource,
+  redactLogLine,
+  reviewInventory,
+  reviewPreparation,
+  runDeveloperTests,
+  saveSourceEdits,
+  saveSourceText,
+  sdkInfo,
+  signBundle,
+  signingStatus,
+  storeSigningKey,
+} from './developer.ts';
+export type {
+  DeveloperFailure,
+  DeveloperLogEntry,
+  DeveloperSecrets,
+  DeveloperTestResult,
+  SignedBundle,
+  SigningStatus,
+  SourceFileView,
+  SourceRead,
+} from './developer.ts';
 export { readPackMeta, writePackMeta } from './pack-meta.ts';
 export { readDraft } from './draft.ts';
 export { measureText, previewPack } from './preview.ts';

@@ -136,7 +136,7 @@ const MAX_LISTED_DRAFTS = 1000
 
 const short = (hash: string): string => `${hash.slice(0, 12)}…`
 
-function checkName(name: unknown): string | EditorFailure {
+export function checkDraftName(name: unknown): string | EditorFailure {
   if (typeof name !== 'string') {
     return failure(EDITOR_ERROR_CODES.NAME, '草稿名必须是字符串')
   }
@@ -216,7 +216,7 @@ export function listDrafts(paths: WorkshopPaths): DraftList | EditorFailure {
 
 /** 读草稿并组装模型；校验不通过的草稿仍返回模型与问题（表单要能修它）。 */
 export function readDraftForm(paths: WorkshopPaths, name: unknown): DraftFormRead | EditorFailure {
-  const checked = checkName(name)
+  const checked = checkDraftName(name)
   if (typeof checked !== 'string') return checked
   const read = readForEditor(paths, checked)
   if (!read.ok) return read
@@ -277,7 +277,7 @@ export function checkDraftField(
   key: unknown,
   value: unknown,
 ): { readonly ok: true } | EditorFailure {
-  const checked = checkName(name)
+  const checked = checkDraftName(name)
   if (typeof checked !== 'string') return checked
   if (typeof file !== 'string' || file.trim() === '') {
     return failure(EDITOR_ERROR_CODES.ARG, 'file 必须是非空字符串')
@@ -322,7 +322,7 @@ export function checkDraftNode(
   name: unknown,
   edit: unknown,
 ): { readonly ok: true } | EditorFailure {
-  const checked = checkName(name)
+  const checked = checkDraftName(name)
   if (typeof checked !== 'string') return checked
   const parsed = parseNodeEdits([edit])
   if (!parsed.ok) return parsed
@@ -353,7 +353,7 @@ export function previewDraftForm(
   edits: unknown,
   nodeEdits?: unknown,
 ): DraftPreview | EditorFailure {
-  const checked = checkName(name)
+  const checked = checkDraftName(name)
   if (typeof checked !== 'string') return checked
   const parsed = parseEdits(edits)
   if (!parsed.ok) return parsed
@@ -400,7 +400,7 @@ export function saveDraftForm(
   expectedHash: unknown,
   nodeEdits?: unknown,
 ): DraftSaved | EditorFailure {
-  const checked = checkName(name)
+  const checked = checkDraftName(name)
   if (typeof checked !== 'string') return checked
   if (typeof expectedHash !== 'string' || expectedHash.trim() === '') {
     return failure(EDITOR_ERROR_CODES.ARG, 'expectedHash 必须是读草稿时拿到的内容哈希')
@@ -412,6 +412,7 @@ export function saveDraftForm(
 
   const read = readForEditor(paths, checked)
   if (!read.ok) return read
+  // 先核读时哈希：旧哈希的改动不再应用到新内容上（也避免误报字段错误）。
   const currentHash = packContentHash(read.files)
   if (currentHash !== expectedHash) {
     return failure(
@@ -428,7 +429,29 @@ export function saveDraftForm(
       problems: applied.problems,
     })
   }
-  const next = applied.files
+  return commitDraft(paths, checked, read.files, applied.files, expectedHash)
+}
+
+/**
+ * 把一份已算好的新文件集合落盘（表单、节点与源码编辑共用这一条保存通道）：
+ * 读时哈希 → 共享校验器 → staging → 读回复核 → 备份 → rename → 回滚。
+ * 读时哈希与当前内容不符（或保存途中被改）就整批拒绝，绝不覆盖。
+ */
+export function commitDraft(
+  paths: WorkshopPaths,
+  checked: string,
+  current: readonly PackFile[],
+  next: readonly PackFile[],
+  expectedHash: string,
+): DraftSaved | EditorFailure {
+  const currentHash = packContentHash(current)
+  if (currentHash !== expectedHash) {
+    return failure(
+      EDITOR_ERROR_CODES.CONFLICT,
+      `草稿在读取之后被修改（读时 ${short(expectedHash)}，现在 ${short(currentHash)}）；本次不覆盖，请刷新后重做`,
+      { currentHash },
+    )
+  }
 
   // 保存前必跑共享校验器：不通过的包不落盘。
   const validation = validatePack({ files: next }, { implementations: WORKSHOP_IMPLEMENTATIONS })

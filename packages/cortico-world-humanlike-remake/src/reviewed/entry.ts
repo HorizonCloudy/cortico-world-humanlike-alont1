@@ -17,7 +17,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { classifyFile, normalizePath } from 'humanlike-playbook-schema';
-import type { FileKind } from 'humanlike-playbook-schema';
+import type { FileKind, ReviewedContext } from 'humanlike-playbook-schema';
 import { isInsideRoot, realOrUndefined } from '../loader.ts';
 
 export interface ResolvedEntry {
@@ -392,7 +392,7 @@ export function moduleGraphProblem(entry: ResolvedEntry, packDir: string): strin
  */
 export function reviewedContext(
   panel: Readonly<Record<string, unknown>> = {},
-): Readonly<Record<string, unknown>> {
+): ReviewedContext {
   const copy = (value: unknown): unknown => {
     if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
       return value;
@@ -409,5 +409,5 @@ export function reviewedContext(
     }
     return undefined;
   };
-  return Object.freeze({ panel: copy(panel) });
+  return Object.freeze({ panel: copy(panel) as Readonly<Record<string, unknown>> });
 }

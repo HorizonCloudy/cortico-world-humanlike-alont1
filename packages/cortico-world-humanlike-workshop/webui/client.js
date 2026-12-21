@@ -14,6 +14,7 @@
 const STATUS = 'status';
 const ACCOUNT = 'account';
 const EDITOR = 'editor';
+const DEVELOPER = 'developer';
 
 /** 各面板共用的状态行与 RPC 包装：不各抄一段。 */
 function panelKit(ctx, status) {
@@ -1038,6 +1039,396 @@ function mountEditor(ctx) {
   void loadDrafts();
 }
 
+/* ── 开发者模式：YAML 源码、SDK、受审代码、日志、测试、签名、审核准备 ── */
+
+/**
+ * 开发者模式面板：所有 YAML 解析 / 写回、分类、签名都在服务端（共享包），
+ * 浏览器只收集文本与意图，经 ctx.invoke 走 RPC。不引 yaml、不写第二套解析器。
+ */
+function mountDeveloper(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '开发者模式',
+    desc: '源码编辑走共享 Document API；这里只显示服务端的分类、清单、日志摘要与签名结果，不执行包内代码，也不能批准审核。',
+  });
+  root.append(sheet.el);
+
+  const status = ui.msgline();
+  const draftSelect = ui.select({ options: [], onChange: (value) => void openDraft(value) });
+  const refresh = ui.button('刷新草稿', { size: 'sm', onClick: () => void loadDrafts() });
+  const toolbar = ui.rowbar();
+  toolbar.append(draftSelect, refresh, status);
+
+  const tabBar = ui.rowbar();
+  const tabButtons = new Map();
+  const TABS = [
+    ['source', 'YAML 源码'],
+    ['sdk', 'SDK'],
+    ['reviewed', '受审代码'],
+    ['logs', '日志'],
+    ['tests', '测试'],
+    ['signing', '签名'],
+    ['review', '审核准备'],
+  ];
+  for (const [id, label] of TABS) {
+    const button = ui.button(label, { size: 'sm', onClick: () => switchTab(id) });
+    tabButtons.set(id, button);
+    tabBar.append(button);
+  }
+
+  const body = ui.h('div');
+  sheet.body.append(toolbar, tabBar, body);
+
+  const { showError, showOk, call } = panelKit(ctx, status);
+  let currentName = null;
+  let source = null;
+  let tab = memoGet(ctx, 'developer.tab', 'source');
+  if (!TABS.some(([id]) => id === tab)) tab = 'source';
+
+  function switchTab(next) {
+    if (next === tab) return;
+    tab = next;
+    memoSet(ctx, 'developer.tab', next);
+    render();
+  }
+
+  function requireDraft() {
+    if (currentName === null) {
+      showError('先选择一个草稿。');
+      return null;
+    }
+    return currentName;
+  }
+
+  async function loadDrafts() {
+    try {
+      const result = await call('drafts');
+      if (!result.ok) throw new Error(errorText(result));
+      const names = (result.drafts ?? []).map((entry) =>
+        typeof entry === 'string' ? entry : entry.name,
+      );
+      draftSelect.replaceChildren(
+        ...names.map((name) => {
+          const option = ui.h('option', null, name);
+          option.value = name;
+          return option;
+        }),
+      );
+      if (names.length === 0) {
+        currentName = null;
+        source = null;
+        body.replaceChildren(ui.placeholder('草稿目录里还没有草稿：先用导入或模板建一个。'));
+        showOk('草稿目录为空。');
+        return;
+      }
+      draftSelect.value = names[0];
+      await openDraft(names[0]);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  async function openDraft(name) {
+    currentName = name;
+    source = null;
+    render();
+  }
+
+  function render() {
+    for (const [id, button] of tabButtons) {
+      if (id === tab) button.classList.add('active');
+      else button.classList.remove('active');
+    }
+    body.replaceChildren();
+    if (currentName === null) {
+      body.append(ui.placeholder('先选一个草稿。'));
+      return;
+    }
+    if (tab === 'source') void renderSource();
+    else if (tab === 'sdk') void renderSdk();
+    else if (tab === 'reviewed') void renderReviewed();
+    else if (tab === 'logs') renderLogs();
+    else if (tab === 'tests') renderTests();
+    else if (tab === 'signing') renderSigning();
+    else void renderReview();
+  }
+
+  async function renderSource() {
+    const name = requireDraft();
+    if (name === null) return;
+    if (source === null || source.name !== name) {
+      const result = await call('source', [{ name }]);
+      if (!result.ok) {
+        body.append(ui.msgline(errorText(result), true));
+        return;
+      }
+      source = result;
+    }
+    for (const file of source.files ?? []) {
+      const card = ui.sheet({ title: file.file, desc: `${file.bytes} 字节` });
+      body.append(card.el);
+      const problem = file.outline?.problem;
+      if (problem) {
+        card.body.append(
+          ui.msgline(
+            `${problem.code}${problem.line ? ` 第 ${problem.line} 行第 ${problem.column} 列` : ''}：${problem.reason}`,
+            true,
+          ),
+        );
+      }
+      const area = ui.textarea({ value: file.text, rows: 10 });
+      const save = ui.button('保存原文', {
+        size: 'sm',
+        onClick: () => void saveSourceText(file.file, area.value),
+      });
+      const saveRow = ui.rowbar();
+      saveRow.append(save);
+      card.body.append(area, saveRow);
+
+      const pathInput = ui.input({ placeholder: '路径 JSON，如 ["when", 0]' });
+      const opSelect = ui.select({ options: ['set', 'remove', 'insert'], value: 'set' });
+      const valueArea = ui.textarea({ rows: 2, placeholder: '值（JSON；set / insert 必填）' });
+      const apply = ui.button('结构化写回', {
+        size: 'sm',
+        onClick: () => void applySourceEdit(file.file, pathInput.value, opSelect.value, valueArea.value),
+      });
+      const editRow = ui.rowbar();
+      editRow.append(pathInput, opSelect, apply);
+      card.body.append(
+        ui.h('div', 'field-desc', '结构化改动走 yaml Document API：只动这一条路径，注释、键序与未知字段保留。'),
+        editRow,
+        valueArea,
+      );
+    }
+  }
+
+  async function saveSourceText(file, text) {
+    try {
+      const result = await call('sourceReplace', [
+        { name: currentName, file, text, expectedHash: source?.hash },
+      ]);
+      if (!result.ok) throw new Error(errorText(result));
+      showOk(`已保存 ${file}（${String(result.hash).slice(0, 12)}…）`);
+      source = null;
+      render();
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  async function applySourceEdit(file, pathText, op, valueText) {
+    let path;
+    try {
+      path = JSON.parse(pathText);
+    } catch {
+      showError('路径必须是 JSON 数组，如 ["when", 0]。');
+      return;
+    }
+    let value;
+    if (op !== 'remove') {
+      try {
+        value = JSON.parse(valueText);
+      } catch {
+        showError('值必须是合法 JSON。');
+        return;
+      }
+    }
+    try {
+      const result = await call('sourceSave', [
+        {
+          name: currentName,
+          edits: [{ file, path, op, ...(op === 'remove' ? {} : { value }) }],
+          expectedHash: source?.hash,
+        },
+      ]);
+      if (!result.ok) throw new Error(errorText(result));
+      showOk(`已写回 ${file}（${String(result.hash).slice(0, 12)}…）`);
+      source = null;
+      render();
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  async function renderSdk() {
+    const result = await call('sdk');
+    if (!result.ok) {
+      body.append(ui.msgline(errorText(result), true));
+      return;
+    }
+    body.append(
+      ui.h('h4', null, `context 的键：${(result.contextKeys ?? []).join('、')}`),
+      ui.h('pre', 'mono', String(result.text ?? '')),
+    );
+  }
+
+  async function renderReviewed() {
+    const name = requireDraft();
+    if (name === null) return;
+    const result = await call('reviewed', [{ name }]);
+    if (!result.ok) {
+      body.append(ui.msgline(errorText(result), true));
+      return;
+    }
+    body.append(ui.h('pre', 'mono', String(result.text ?? '')));
+  }
+
+  function renderLogs() {
+    const pathInput = ui.input({ placeholder: '外部日志路径（可选；不给就只看工坊自己的记录）' });
+    const rootsArea = ui.textarea({ rows: 2, placeholder: 'allowedRoots：每行一个目录（外部日志必填）' });
+    const readButton = ui.button('读取日志', {
+      size: 'sm',
+      onClick: () => void loadLogs(pathInput.value, rootsArea.value, output),
+    });
+    const row = ui.rowbar();
+    row.append(readButton);
+    const output = ui.h('div');
+    body.append(pathInput, rootsArea, row, output);
+    void loadLogs('', '', output);
+  }
+
+  async function loadLogs(pathText, rootsText, output) {
+    const roots = rootsText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line !== '');
+    const external =
+      pathText.trim() === '' ? undefined : [{ path: pathText.trim(), allowedRoots: roots }];
+    try {
+      const result = await call('logs', [external === undefined ? {} : { external }]);
+      if (!result.ok) throw new Error(errorText(result));
+      const workshop = result.workshop ?? [];
+      const lines = [
+        `工坊自己的运行记录：${workshop.length} 条`,
+        ...workshop.map(
+          (entry) =>
+            `- ${entry.at}｜${entry.op}｜${entry.ok ? 'ok' : '失败'}${entry.code ? `｜${entry.code}` : ''}`,
+        ),
+        '',
+        `外部日志摘要：${(result.external ?? []).length} 个（只有 basename 与错误码）`,
+        ...(result.external ?? []).map((entry) =>
+          entry.ok
+            ? `- ${entry.basename}｜${entry.bytes} 字节｜${entry.lines} 行｜错误码 ${(entry.codes ?? []).join('、') || '（无）'}｜脱敏行 ${entry.sensitiveLines}`
+            : `- ${entry.basename}｜拒绝 ${entry.code}：${entry.reason}`,
+        ),
+        '',
+        result.note ?? '',
+      ];
+      output.replaceChildren(ui.h('pre', 'mono', lines.join('\n')));
+    } catch (error) {
+      output.replaceChildren(ui.msgline(String(error), true));
+    }
+  }
+
+  function renderTests() {
+    const name = requireDraft();
+    if (name === null) return;
+    const counter = ui.checkbox('同时跑工坊反例集');
+    const runButton = ui.button('运行静态用例', {
+      size: 'sm',
+      onClick: () => void runTests(name, counter.checked, output),
+    });
+    const row = ui.rowbar();
+    row.append(counter.el, runButton);
+    const output = ui.h('div');
+    body.append(row, output);
+  }
+
+  async function runTests(name, counterexamples, output) {
+    try {
+      const result = await call('tests', [{ name, counterexamples }]);
+      if (!result.ok) throw new Error(errorText(result));
+      output.replaceChildren(
+        ui.msgline(
+          `${result.passed ? '通过' : '有失败'}：通过 ${result.summary?.passed ?? 0} / 失败 ${result.summary?.failed ?? 0} / 跳过 ${result.summary?.skipped ?? 0}；因运行时键跳过 ${result.skippedForRuntime ?? 0}`,
+        ),
+        ui.h('pre', 'mono', String(result.text ?? '')),
+      );
+    } catch (error) {
+      output.replaceChildren(ui.msgline(String(error), true));
+    }
+  }
+
+  function renderSigning() {
+    const output = ui.h('div');
+    const keyArea = ui.textarea({
+      rows: 3,
+      placeholder: '粘贴一次单行私钥：只经宿主 storeSecret 写入，不回显、不落明文',
+    });
+    const saveKey = ui.button('保存密钥', {
+      size: 'sm',
+      onClick: () => void saveSigningKey(keyArea, output),
+    });
+    const checkKey = ui.button('检查密钥', { size: 'sm', onClick: () => void loadSigning(output) });
+    const keyRow = ui.rowbar();
+    keyRow.append(saveKey, checkKey);
+
+    const outInput = ui.input({ placeholder: '导出路径（相对工坊导出目录；留空只回签名文本）' });
+    const signButton = ui.button('签名并打包', {
+      size: 'sm',
+      onClick: () => void signCurrent(outInput.value, output),
+    });
+    const signRow = ui.rowbar();
+    signRow.append(signButton);
+
+    body.append(keyArea, keyRow, outInput, signRow, output);
+    void loadSigning(output);
+  }
+
+  async function loadSigning(output) {
+    const result = await call('signing');
+    if (!result.ok) {
+      output.replaceChildren(ui.msgline(errorText(result), true));
+      return;
+    }
+    output.replaceChildren(ui.h('pre', 'mono', String(result.text ?? '')));
+  }
+
+  async function saveSigningKey(keyArea, output) {
+    try {
+      const result = await call('key', [{ value: keyArea.value }]);
+      // 无论成败都清掉输入框：私钥不留在界面上。
+      keyArea.value = '';
+      if (!result.ok) throw new Error(errorText(result));
+      showOk(`密钥已保存：指纹 ${result.fingerprint}`);
+      output.replaceChildren(ui.h('pre', 'mono', String(result.text ?? '')));
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  async function signCurrent(out, output) {
+    const name = requireDraft();
+    if (name === null) return;
+    try {
+      const result = await call('sign', [{ name, out: out.trim(), overwrite: false }]);
+      if (!result.ok) throw new Error(errorText(result));
+      const summary = `${result.id}@${result.version}｜文件 ${result.files} 个｜格式 v${result.formatVersion}｜清单 ${result.digest}｜指纹 ${String(result.fingerprint).slice(0, 16)}…${
+        result.out ? `｜已写入 ${result.out}` : ''
+      }`;
+      output.replaceChildren(
+        ui.msgline(`已签名：${summary}`),
+        ui.copyButton(result.text ?? summary),
+      );
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  async function renderReview() {
+    const name = requireDraft();
+    if (name === null) return;
+    const result = await call('review', [{ name }]);
+    if (!result.ok) {
+      body.append(ui.msgline(errorText(result), true));
+      return;
+    }
+    body.append(ui.h('pre', 'mono', String(result.text ?? '')));
+  }
+
+  void loadDrafts();
+}
+
 /**
  * UI 沙箱规则（与共享 schema 的 sandbox.ts 同一语义，测试逐项对照，防漂移）：
  * 包提供的 HTML/SVG/JS 只进 sandbox="allow-scripts" + srcdoc 的 iframe，
@@ -1382,6 +1773,7 @@ export default {
     [STATUS]: { mount: mountStatus },
     [ACCOUNT]: { mount: mountAccount },
     [EDITOR]: { mount: mountEditor },
+    [DEVELOPER]: { mount: mountDeveloper },
   },
   sandbox,
 };

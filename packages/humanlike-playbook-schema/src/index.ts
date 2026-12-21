@@ -1,6 +1,7 @@
 /** 公共入口：壳与工坊只从这里取东西，不深引内部文件。 */
 export {
   ERROR_CODES,
+  FILE_KINDS,
   INJECTION_CHANNELS,
   INJECTION_DELIVERY,
   MAX_FILE_BYTES,
@@ -217,11 +218,13 @@ export {
   FORM_ERROR_CODES,
   FORM_FIELD_TYPES,
   FORM_VALUE_BYTES,
+  MAX_ALIAS_COUNT,
   MODULE_FILE_PATTERN,
   MODULE_FORM_SECTION,
   ROOT_FORM_SECTION,
   applyFormEdits,
   buildFormModel,
+  documentRecord,
   formFieldSpec,
   formSectionSpec,
   packContentHash,
@@ -247,6 +250,46 @@ export type {
 } from './form.ts'
 export { renderPanelTemplate, resolvePanelReads, resolvePanelValue } from './reads.ts'
 export type { PanelFieldSpec } from './reads.ts'
+export {
+  SOURCE_EDIT_LIMIT,
+  SOURCE_ERROR_CODES,
+  SOURCE_MAX_DEPTH,
+  SOURCE_MAX_NODES,
+  SOURCE_PATH_MAX,
+  SOURCE_VALUE_BYTES,
+  applySourceEdits,
+  lineOfPath,
+  parseSourceDocument,
+  positionAt,
+  replaceSourceText,
+  sourceOutline,
+  sourcePathProblem,
+} from './source.ts'
+export type {
+  SourceApplyResult,
+  SourceEdit,
+  SourceEditOp,
+  SourceErrorCode,
+  SourceFilesResult,
+  SourceNode,
+  SourceNodeKind,
+  SourceOutline,
+  SourceParseResult,
+  SourcePosition,
+  SourceProblem,
+} from './source.ts'
+export {
+  REVIEWED_CONTEXT_KEYS,
+  REVIEWED_CONTEXT_UNAVAILABLE,
+  REVIEWED_ENTRYPOINT,
+  reviewedSdk,
+} from './sdk.ts'
+export type {
+  ReviewedContext,
+  ReviewedSdk,
+  ReviewedSdkContextKey,
+  ReviewedSdkIsolation,
+} from './sdk.ts'
 export {
   NODE_EDIT_LIMIT,
   NODE_ERROR_CODES,
@@ -551,7 +594,7 @@ export type {
   UiView,
   UiViewContext,
 } from './ui.ts'
-export { classifyFile, fileManifestText, isPackFileKind } from './files.ts'
+export { classifyFile, fileManifest, fileManifestText, isPackFileKind } from './files.ts'
 export type { FileManifestEntry } from './files.ts'
 export {
   bundleManifestText,

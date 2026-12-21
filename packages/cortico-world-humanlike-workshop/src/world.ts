@@ -63,13 +63,32 @@ import { readDraft } from './draft.ts';
 import {
   EDITOR_ERROR_CODES,
   checkDraftField,
+  checkDraftName,
   checkDraftNode,
   formModelOf,
   listDrafts,
   previewDraftForm,
   readDraftForm,
   saveDraftForm,
-} from './editor.ts';
+} from './editor.ts'
+import {
+  DEVELOPER_ERROR_CODES,
+  logEntry,
+  readLogs,
+  readSource,
+  reviewInventory,
+  reviewPreparation,
+  runDeveloperTests,
+  saveSourceEdits,
+  saveSourceText,
+  sdkInfo,
+  signBundle,
+  signingStatus,
+  storeSigningKey,
+  type DeveloperFailure,
+  type DeveloperLogEntry,
+  type DeveloperSecrets,
+} from './developer.ts';
 import { CANCELLED_MESSAGE } from './errors.ts';
 import { exportPack } from './export.ts';
 import {
@@ -321,6 +340,11 @@ export interface HumanlikeWorkshopOptions {
   readonly identity?: IdentityOptions;
   /** 登录的出网、时钟与密钥读取；省略时用全局 fetch 与真实时钟。 */
   readonly login?: LoginRuntimeOptions;
+  /**
+   * 开发者模式的密钥端口：私钥只经它读、只经它写（宿主 secret / storeSecret）。
+   * 省略时签名入口明确拒绝，不生成默认密钥。
+   */
+  readonly secrets?: DeveloperSecrets;
 }
 
 export class HumanlikeWorkshopWorld implements World {
@@ -328,6 +352,8 @@ export class HumanlikeWorkshopWorld implements World {
 
   private readonly opts: HumanlikeWorkshopOptions;
   private readonly login: LoginManager;
+  /** 开发者模式自己的运行记录：只有操作、结果码与文件数，环形缓冲。 */
+  private readonly developerLog: DeveloperLogEntry[] = [];
 
   constructor(opts: HumanlikeWorkshopOptions) {
     this.opts = opts;
@@ -1370,6 +1396,12 @@ export class HumanlikeWorkshopWorld implements World {
           description:
             '用表单或节点画布编辑草稿里的 Playbook：条件树、状态机与 UI 布局共用同一份草稿与保存通道；分组字段、即时校验、保存前预览；未覆盖字段只读标明。保存走 staging→复核→备份→rename→回滚，并以读时内容哈希做乐观并发。',
         },
+        {
+          id: 'developer',
+          title: '开发者模式',
+          description:
+            'YAML 源码（Document API 保真写回，问题带行/字段）、受审代码 SDK、代码清单、日志、静态测试、签名与审核准备。不执行包内代码，不批准审核，不写壳的信任锚或隔离选择；密钥只经宿主 secret 读写，面板只显示公钥与指纹。',
+        },
       ],
       config: [HUMANLIKE_WORKSHOP_CONFIG_GROUP],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
@@ -1383,6 +1415,7 @@ export class HumanlikeWorkshopWorld implements World {
       return this.state();
     }
     if (panel === 'editor') return this.editorInvoke(method, args);
+    if (panel === 'developer') return this.developerInvoke(method, args);
     if (panel !== 'account') throw new Error(`未知面板：${panel}`);
 
     switch (method) {
@@ -1473,6 +1506,137 @@ export class HumanlikeWorkshopWorld implements World {
     }
   }
 
+  /**
+   * 开发者模式面板的 RPC。全部是同步内存 / 草稿操作，没有 signal：
+   * 改动数、字节、日志大小由共享包与 developer.ts 自设上限；
+   * 不在任何分支 import / eval / vm 包内代码，也不起 worker 或子进程。
+   */
+  private developerInvoke(method: string, args: readonly unknown[]): unknown {
+    if (!this.opts.cfg.enabled) {
+      return {
+        ok: false,
+        code: EDITOR_ERROR_CODES.DISABLED,
+        reason:
+          '工坊未启用（worlds.humanlike-workshop.enabled=false），不能读写草稿；请先在设置里启用',
+      }
+    }
+    const resolved = resolveWorkshopPaths(this.opts.dataDir, this.opts.cfg.draftsRoot)
+    if (!resolved.ok) return { ok: false, code: resolved.code, reason: resolved.reason }
+    const paths = resolved.paths
+    const arg = argRecord(args[0])
+    const need = (hint: string): DeveloperFailure => ({
+      ok: false,
+      code: DEVELOPER_ERROR_CODES.ARG,
+      reason: `参数形状不对：${hint}`,
+    })
+    /** 读草稿；失败沿用 E_DRAFT_* / E_EDITOR_* 码。 */
+    const draft = (name: unknown): { readonly ok: true; readonly files: PackFile[] } | DeveloperFailure => {
+      const checked = checkDraftName(name)
+      if (typeof checked !== 'string') return checked
+      const read = readDraft(paths.draftsRoot, checked)
+      if (!read.ok) return { ok: false, code: read.code, reason: read.reason }
+      return { ok: true, files: read.files }
+    }
+
+    const run = (): unknown => {
+      switch (method) {
+        case 'drafts':
+          return listDrafts(paths)
+        case 'sdk':
+          return sdkInfo()
+        case 'source':
+          return arg === undefined ? need('source 的参数是 [{ name }]') : readSource(paths, arg['name'])
+        case 'sourceSave':
+          return arg === undefined
+            ? need('sourceSave 的参数是 [{ name, edits, expectedHash }]')
+            : saveSourceEdits(paths, arg['name'], arg['edits'], arg['expectedHash'])
+        case 'sourceReplace':
+          return arg === undefined
+            ? need('sourceReplace 的参数是 [{ name, file, text, expectedHash }]')
+            : saveSourceText(paths, arg['name'], arg['file'], arg['text'], arg['expectedHash'])
+        case 'reviewed': {
+          if (arg === undefined) return need('reviewed 的参数是 [{ name }]')
+          const read = draft(arg['name'])
+          return read.ok ? reviewInventory(read.files) : read
+        }
+        case 'logs':
+          return readLogs(
+            this.developerLog,
+            arg === undefined ? undefined : arg['external'],
+            { dataDir: this.opts.dataDir, configuredRoots: this.allowedRootList() },
+          )
+        case 'tests': {
+          if (arg === undefined) return need('tests 的参数是 [{ name, counterexamples? }]')
+          const read = draft(arg['name'])
+          return read.ok
+            ? runDeveloperTests(read.files, { counterexamples: arg['counterexamples'] === true })
+            : read
+        }
+        case 'signing':
+          return signingStatus(this.opts.secrets)
+        case 'key':
+          return arg === undefined
+            ? need('key 的参数是 [{ value }]')
+            : storeSigningKey(this.opts.secrets, arg['value'])
+        case 'sign': {
+          if (arg === undefined) return need('sign 的参数是 [{ name, out?, overwrite? }]')
+          const read = draft(arg['name'])
+          if (!read.ok) return read
+          const out = arg['out']
+          if (typeof out === 'string' && out.trim() !== '') {
+            const guard = this.absolutePathProblem(out, 'out')
+            if (guard !== undefined) {
+              return { ok: false, code: BUNDLE_ERROR_CODES.PATH, reason: guard }
+            }
+          }
+          return signBundle({
+            files: read.files,
+            author: this.authorIdentity().author,
+            secrets: this.opts.secrets,
+            dataDir: this.opts.dataDir,
+            ...(typeof out === 'string' ? { out } : {}),
+            overwrite: arg['overwrite'] === true,
+          })
+        }
+        case 'review': {
+          if (arg === undefined) return need('review 的参数是 [{ name, bundle? }]')
+          const read = draft(arg['name'])
+          if (!read.ok) return read
+          const bundleText = arg['bundle']
+          return reviewPreparation(
+            read.files,
+            typeof bundleText === 'string' ? { bundleText } : {},
+          )
+        }
+        default:
+          throw new Error(`未知方法：${method}`)
+      }
+    }
+
+    const result = run()
+    this.recordDeveloper(
+      logEntry(
+        method,
+        isRecord(result)
+          ? {
+              ok: result['ok'] === true,
+              ...(typeof result['code'] === 'string' ? { code: result['code'] } : {}),
+            }
+          : { ok: true },
+      ),
+    )
+    return result
+  }
+
+  /** 记一条开发者运行记录：环形缓冲，绝不记参数、路径或密钥。 */
+  private recordDeveloper(entry: DeveloperLogEntry): void {
+    this.developerLog.push(entry)
+    const limit = 200
+    if (this.developerLog.length > limit) {
+      this.developerLog.splice(0, this.developerLog.length - limit)
+    }
+  }
+
   private state(): Record<string, unknown> {
     const root = resolveDraftsRoot(this.opts.dataDir, this.opts.cfg.draftsRoot);
     const identity = this.authorIdentity();
@@ -1517,6 +1681,11 @@ export const HUMANLIKE_WORKSHOP: WorldDefinition<HumanlikeWorkshopSection> = {
       dataDir: ctx.dataDir,
       // 只传读取入口：FFA secret 在兑换那一步才按名字读。
       login: { secret: (name) => ctx.secret(name) },
+      // 开发者模式的签名私钥只经宿主 secret 读、storeSecret 写；工坊不自己落盘。
+      secrets: {
+        secret: (name) => ctx.secret(name),
+        storeSecret: (name, value) => ctx.storeSecret(name, value),
+      },
     }),
   // 实例的 tools() 与这里一一对应；本票不推出事件。
   describe: {
