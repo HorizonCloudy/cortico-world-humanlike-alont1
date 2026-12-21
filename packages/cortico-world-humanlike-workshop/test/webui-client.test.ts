@@ -38,12 +38,14 @@ const packageJson = JSON.parse(
   readFileSync(join(PACKAGE_DIR, 'package.json'), 'utf8'),
 ) as PackageJson;
 
-test('浏览器 bundle：无 import、无请求、无本地存储', () => {
+test('浏览器 bundle：无 import、无请求、无本地存储、无自带 YAML 解析', () => {
   const text = readFileSync(join(PACKAGE_DIR, 'webui', 'client.js'), 'utf8');
   assert.doesNotMatch(text, /^\s*import\s/m);
   assert.doesNotMatch(text, /\bfetch\s*\(/);
   assert.doesNotMatch(text, /XMLHttpRequest|WebSocket|EventSource/);
-  assert.doesNotMatch(text, /localStorage|sessionStorage|document\.cookie/);
+  assert.doesNotMatch(text, /localStorage|sessionStorage|indexedDB|document\.cookie/);
+  // YAML 的解析 / 序列化只在共享包里；浏览器产物不自己实现一套。
+  assert.doesNotMatch(text, /parseDocument|parseAllDocuments|YAML\.parse/);
   // 源码里不出现任何网址：授权链接与验证页都由运行时数据给出。
   assert.doesNotMatch(text, /https?:\/\//);
 });
@@ -77,6 +79,8 @@ test('panels 与 bundle 键一致', () => {
   });
   const declared = (world.webUi().panels ?? []).map((panel) => panel.id).sort();
   assert.deepEqual(Object.keys(bundle.panels).sort(), declared);
+  // 面板 id 只用 [a-z0-9-]：路由按 id 拼，不接受其它字符。
+  for (const id of declared) assert.match(id, /^[a-z0-9-]+$/);
 });
 
 const FFA_STATE = {
@@ -155,6 +159,149 @@ test('账户面板：GitHub 设备码与验证页真的显示，并开始轮询'
   assert.match(ctx.root.text, /https:\/\/github\.com\/login\/device/);
   assert.equal(ctx.intervals.length, 1);
   assert.equal(ctx.intervals[0]?.ms, 5000);
+});
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+const HASH = 'a'.repeat(64);
+
+const EDITOR_MODEL = {
+  sections: [
+    {
+      file: 'playbook.yaml',
+      kind: 'root',
+      label: '包根清单（playbook.yaml）',
+      description: '包的身份、结构与元信息。',
+      groups: [
+        {
+          id: 'identity',
+          label: '包身份',
+          fields: [
+            {
+              key: 'id',
+              label: '包 id',
+              description: '小写字母、数字、点、下划线或连字符。',
+              type: 'text',
+              required: true,
+              covered: true,
+              present: true,
+              editable: true,
+              value: 'demo',
+            },
+            {
+              key: 'modules',
+              label: '模块清单',
+              description: '每行一个路径。',
+              type: 'list',
+              required: true,
+              covered: true,
+              present: true,
+              editable: true,
+              value: ['modules/a/module.yaml'],
+            },
+          ],
+        },
+        {
+          id: 'advanced',
+          label: '进阶字段',
+          fields: [
+            {
+              key: 'derived',
+              label: '派生记录',
+              description: '父包身份。',
+              type: 'textarea',
+              required: false,
+              covered: false,
+              present: true,
+              editable: false,
+              value: undefined,
+              note: '进阶字段：普通模式不覆盖，原样保留。',
+            },
+          ],
+        },
+      ],
+      uncovered: [
+        { key: 'derived', label: '派生记录', valueText: '{"parent":"x"}', reason: 'advanced' },
+      ],
+    },
+  ],
+};
+
+test('表单面板：分组字段、未覆盖字段、即时错误、预览与带哈希的保存', async () => {
+  const ctx = makePanelContext({
+    invoke: (method) => {
+      if (method === 'drafts') return { ok: true, drafts: [{ name: 'alpha' }], skipped: [] };
+      if (method === 'read') {
+        return {
+          ok: true,
+          name: 'alpha',
+          hash: HASH,
+          files: [{ path: 'playbook.yaml', bytes: 12 }],
+          issues: [],
+          model: EDITOR_MODEL,
+        };
+      }
+      if (method === 'validateField') {
+        return { ok: false, code: 'E_FORM_ENUM', reason: '模块清单第 1 项格式不对' };
+      }
+      if (method === 'preview') {
+        return {
+          ok: true,
+          name: 'alpha',
+          hash: HASH,
+          problems: [],
+          issues: [],
+          changed: [{ path: 'playbook.yaml', text: 'modules:\n  - modules/b/module.yaml\n' }],
+        };
+      }
+      if (method === 'save') {
+        return { ok: false, code: 'E_EDITOR_CONFLICT', reason: '草稿在读取之后被修改', currentHash: 'b'.repeat(64) };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  await bundle.panels['editor']?.mount(ctx);
+  await flush();
+
+  // 分组、字段与未覆盖字段都渲染出来。
+  assert.match(ctx.root.text, /包身份/);
+  assert.match(ctx.root.text, /包 id/);
+  assert.match(ctx.root.text, /未覆盖字段（进阶模式编辑）/);
+  assert.match(ctx.root.text, /derived（派生记录）/);
+
+  // 改列表字段：防抖后走 validateField，错误即时显示在字段下。
+  const list = ctx.root.find((element) => element.tag === 'textarea');
+  assert.ok(list !== undefined, '列表字段应有 textarea');
+  list.onInput?.('modules/b/module.yaml');
+  await sleep(220);
+  await flush();
+  assert.match(ctx.root.text, /E_FORM_ENUM：模块清单第 1 项格式不对/);
+  assert.equal(ctx.invocations.some((item) => item.method === 'validateField'), true);
+
+  // 预览：显示改动后的 YAML，不发保存。
+  const preview = ctx.root.find((element) => element.label === '预览（不落盘）');
+  assert.ok(preview !== undefined);
+  await preview.onClick?.();
+  await flush();
+  assert.match(ctx.root.text, /modules\/b\/module\.yaml/);
+
+  // 保存：带上读时哈希；冲突回执只提示，不谎报成功。
+  const save = ctx.root.find((element) => element.label === '保存');
+  assert.ok(save !== undefined);
+  await save.onClick?.();
+  await flush();
+  const call = ctx.invocations.find((item) => item.method === 'save');
+  assert.deepEqual(call?.args, [
+    {
+      name: 'alpha',
+      edits: [{ file: 'playbook.yaml', key: 'modules', value: ['modules/b/module.yaml'] }],
+      expectedHash: HASH,
+    },
+  ]);
+  assert.match(ctx.root.text, /E_EDITOR_CONFLICT/);
 });
 
 test('UI 沙箱助手：iframe 只允许 allow-scripts，CSP 挡网络，消息校验不看 origin', () => {

@@ -212,6 +212,39 @@ export type {
 } from './events.ts'
 export { panelDefaults, panelDependencies, panelEntries, panelSpecs } from './panel.ts'
 export { normalizePath, validatePack } from './validate.ts'
+export {
+  FORM_EDIT_LIMIT,
+  FORM_ERROR_CODES,
+  FORM_FIELD_TYPES,
+  FORM_VALUE_BYTES,
+  MODULE_FILE_PATTERN,
+  MODULE_FORM_SECTION,
+  ROOT_FORM_SECTION,
+  applyFormEdits,
+  buildFormModel,
+  formFieldSpec,
+  formSectionSpec,
+  packContentHash,
+  previewFormEdits,
+  validateFormValue,
+} from './form.ts'
+export type {
+  FormApplyResult,
+  FormEdit,
+  FormErrorCode,
+  FormFieldSpec,
+  FormFieldState,
+  FormFieldType,
+  FormGroupSpec,
+  FormGroupState,
+  FormModel,
+  FormPreview,
+  FormProblem,
+  FormSectionSpec,
+  FormSectionState,
+  FormUncoveredState,
+  FormValue,
+} from './form.ts'
 export { renderPanelTemplate, resolvePanelReads, resolvePanelValue } from './reads.ts'
 export type { PanelFieldSpec } from './reads.ts'
 export {

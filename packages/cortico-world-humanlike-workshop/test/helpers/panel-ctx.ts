@@ -17,8 +17,12 @@ export class FakeElement {
   textContent = '';
   disabled = false;
   label = '';
+  value = '';
+  type = '';
+  placeholder = '';
   onClick: (() => unknown) | undefined;
   onInput: ((value: string) => void) | undefined;
+  onChange: ((value: string) => void) | undefined;
 
   constructor(tag: string) {
     this.tag = tag;
@@ -137,8 +141,46 @@ export function makePanelContext(options: PanelContextOptions = {}) {
     },
     pill: (text: string, tone?: string) => h('span', `pill ${tone ?? ''}`.trim(), text),
     placeholder: (text: string) => h('div', 'placeholder', text),
-    input: (opts: { onInput?: (value: string) => void } = {}) => {
+    input: (
+      opts: {
+        value?: string;
+        type?: string;
+        placeholder?: string;
+        onInput?: (value: string) => void;
+      } = {},
+    ) => {
       const element = h('input');
+      element.value = opts.value ?? '';
+      element.type = opts.type ?? 'text';
+      element.placeholder = opts.placeholder ?? '';
+      element.onInput = opts.onInput;
+      return element;
+    },
+    select: (
+      opts: {
+        value?: string;
+        options?: readonly (string | { value: string; label?: string })[];
+        onChange?: (value: string) => void;
+        onInput?: (value: string) => void;
+      } = {},
+    ) => {
+      const element = h('select');
+      element.value = opts.value ?? '';
+      element.onChange = opts.onChange;
+      element.onInput = opts.onInput;
+      for (const option of opts.options ?? []) {
+        const item = typeof option === 'string' ? { value: option, label: option } : option;
+        const node = h('option', null, item.label ?? item.value);
+        node.value = item.value;
+        element.append(node);
+      }
+      return element;
+    },
+    textarea: (
+      opts: { value?: string; rows?: number; onInput?: (value: string) => void } = {},
+    ) => {
+      const element = h('textarea');
+      element.value = opts.value ?? '';
       element.onInput = opts.onInput;
       return element;
     },
@@ -147,8 +189,11 @@ export function makePanelContext(options: PanelContextOptions = {}) {
       element.append(h('span', null, label), control);
       return element;
     },
-    checkbox: (label: string): FakeCheckbox => {
-      let checked = false;
+    checkbox: (
+      label: string,
+      opts: { checked?: boolean; onChange?: (checked: boolean) => void } = {},
+    ): FakeCheckbox => {
+      let checked = opts.checked ?? false;
       const el = h('label', 'check');
       const input = h('input');
       el.append(input, h('span', null, label));
@@ -161,6 +206,11 @@ export function makePanelContext(options: PanelContextOptions = {}) {
         setChecked(value: boolean) {
           checked = value;
         },
+      };
+      // 面板的 onChange 只在用户拨动时触发；setChecked 不触发（与宿主一致）。
+      input.onChange = () => {
+        checked = !checked;
+        opts.onChange?.(checked);
       };
       checkboxes.push(handle);
       return handle;

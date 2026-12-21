@@ -60,6 +60,15 @@ import {
 } from './config.ts';
 import { BUNDLE_ERROR_CODES, type BundleFailure } from './bundle.ts';
 import { readDraft } from './draft.ts';
+import {
+  EDITOR_ERROR_CODES,
+  checkDraftField,
+  formModelOf,
+  listDrafts,
+  previewDraftForm,
+  readDraftForm,
+  saveDraftForm,
+} from './editor.ts';
 import { CANCELLED_MESSAGE } from './errors.ts';
 import { exportPack } from './export.ts';
 import {
@@ -251,6 +260,17 @@ function booleanArg(args: Record<string, unknown>, field: string): Arg<boolean> 
   if (typeof value !== 'boolean') return { ok: false, reason: `${field} 必须是布尔值` };
   return { ok: true, value };
 }
+
+/** 面板 RPC 的参数：约定是单个对象，其余形状显式拒绝。 */
+function argRecord(value: unknown): Record<string, unknown> | undefined {
+  return isRecord(value) ? value : undefined;
+}
+
+const editorArgFailure = (hint: string): Record<string, unknown> => ({
+  ok: false,
+  code: EDITOR_ERROR_CODES.ARG,
+  reason: `参数形状不对：${hint}`,
+});
 
 /** parameters 声明了 additionalProperties:false，handler 必须同样显式拒绝未知键。 */
 function unknownArgs(args: Record<string, unknown>, allowed: readonly string[]): string | undefined {
@@ -1343,18 +1363,25 @@ export class HumanlikeWorkshopWorld implements World {
           description:
             'GitHub device flow / FFA OIDC 登录：默认关闭，每次登录都要显式同意；登录名只作 author 的可改默认值，token 不进面板、URL 或本地存储。',
         },
+        {
+          id: 'editor',
+          title: '表单编辑',
+          description:
+            '用表单编辑草稿里的 Playbook：分组字段、即时字段校验、保存前预览；未覆盖字段只读标明。保存走 staging→复核→备份→rename→回滚，并以读时内容哈希做乐观并发。',
+        },
       ],
       config: [HUMANLIKE_WORKSHOP_CONFIG_GROUP],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
     };
   }
 
-  /** 面板 RPC：status 只有 state；account 管登录与登出。网络只发生在 begin / complete / poll。 */
+  /** 面板 RPC：status 只有 state；account 管登录与登出；editor 管草稿表单（全部 POST）。 */
   private async invoke(panel: string, method: string, args: unknown[]): Promise<unknown> {
     if (panel === 'status') {
       if (method !== 'state') throw new Error(`未知方法：${method}`);
       return this.state();
     }
+    if (panel === 'editor') return this.editorInvoke(method, args);
     if (panel !== 'account') throw new Error(`未知面板：${panel}`);
 
     switch (method) {
@@ -1384,6 +1411,57 @@ export class HumanlikeWorkshopWorld implements World {
       case 'logout':
         this.login.logout();
         return this.state();
+      default:
+        throw new Error(`未知方法：${method}`);
+    }
+  }
+
+  /**
+   * 表单编辑面板的 RPC。全部是普通请求（宿主按 POST 路由），没有 signal：
+   * 改动数 / 字节 / 草稿名长度由 editor.ts 自设上限，读写都是同步操作。
+   * 工坊未启用时一律拒绝并提示，不建草稿根、不读目录。
+   */
+  private editorInvoke(method: string, args: readonly unknown[]): unknown {
+    if (!this.opts.cfg.enabled) {
+      return {
+        ok: false,
+        code: EDITOR_ERROR_CODES.DISABLED,
+        reason:
+          '工坊未启用（worlds.humanlike-workshop.enabled=false），不能读写草稿；请先在设置里启用',
+      };
+    }
+    const resolved = resolveWorkshopPaths(this.opts.dataDir, this.opts.cfg.draftsRoot);
+    if (!resolved.ok) return { ok: false, code: resolved.code, reason: resolved.reason };
+    const paths = resolved.paths;
+
+    switch (method) {
+      case 'drafts':
+        return listDrafts(paths);
+      case 'read': {
+        const arg = argRecord(args[0]);
+        if (arg === undefined) return editorArgFailure('read 的参数是 [{ name }]');
+        return readDraftForm(paths, arg['name']);
+      }
+      case 'model': {
+        const arg = argRecord(args[0]);
+        if (arg === undefined) return editorArgFailure('model 的参数是 [{ name }]');
+        return formModelOf(paths, arg['name']);
+      }
+      case 'validateField': {
+        const arg = argRecord(args[0]);
+        if (arg === undefined) return editorArgFailure('validateField 的参数是 [{ name, file, key, value }]');
+        return checkDraftField(paths, arg['name'], arg['file'], arg['key'], arg['value']);
+      }
+      case 'preview': {
+        const arg = argRecord(args[0]);
+        if (arg === undefined) return editorArgFailure('preview 的参数是 [{ name, edits }]');
+        return previewDraftForm(paths, arg['name'], arg['edits']);
+      }
+      case 'save': {
+        const arg = argRecord(args[0]);
+        if (arg === undefined) return editorArgFailure('save 的参数是 [{ name, edits, expectedHash }]');
+        return saveDraftForm(paths, arg['name'], arg['edits'], arg['expectedHash']);
+      }
       default:
         throw new Error(`未知方法：${method}`);
     }

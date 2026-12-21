@@ -13,6 +13,7 @@
 
 const STATUS = 'status';
 const ACCOUNT = 'account';
+const EDITOR = 'editor';
 
 /** 各面板共用的状态行与 RPC 包装：不各抄一段。 */
 function panelKit(ctx, status) {
@@ -344,6 +345,366 @@ function mountAccount(ctx) {
   void load();
 }
 
+
+/* ── 表单编辑（#63 / 18a）──────────────────────────────────────────
+ *
+ * 普通模式表单：按文件分节、按分组排列字段；改动只存在内存里，离开字段后经
+ * 面板 RPC 交给共享校验器即时提示；保存前可预览；未覆盖字段只读标明。
+ * 不 import 共享包或 yaml：YAML 的解析、序列化与字段校验全部在 World 进程里。
+ */
+
+/** 一次改动的稳定键：文件 + 文档内字段名。 */
+function editKey(file, key) {
+  return `${file}\u0000${key}`;
+}
+
+/** 字段值的短文本：列表用顿号连接，未声明与空列表分开显示。 */
+function editorValueText(value) {
+  if (value === undefined) return '（未声明）';
+  if (Array.isArray(value)) return value.length === 0 ? '（空列表）' : value.join('、');
+  return String(value);
+}
+
+function mountEditor(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '表单编辑',
+    desc: '用表单改草稿里的 Playbook：字段按文件与分组排列，改动后由共享校验器即时提示；保存前可预览，未覆盖字段只读标明。',
+  });
+  root.append(sheet.el);
+
+  const status = ui.msgline();
+  const draftSelect = ui.select({ options: [], onChange: (value) => void open(value) });
+  const refresh = ui.button('刷新草稿', { size: 'sm', onClick: () => void loadDrafts() });
+  const toolbar = ui.rowbar();
+  toolbar.append(draftSelect, refresh, status);
+
+  const body = ui.h('div');
+  const previewBody = ui.h('div');
+  const previewButton = ui.button('预览（不落盘）', { size: 'sm', onClick: () => void preview() });
+  const saveButton = ui.button('保存', { variant: 'primary', size: 'sm', onClick: () => void save() });
+  const actions = ui.rowbar();
+  actions.append(previewButton, saveButton);
+  sheet.body.append(toolbar, body, actions, previewBody);
+
+  const { showError, showOk, call } = panelKit(ctx, status);
+
+  /** 最近一次 read 回执：{ name, hash, model, ... }。 */
+  let current = null;
+  /** 未保存的改动：editKey → FormValue。 */
+  let edits = new Map();
+  /** 字段级错误：editKey → { code, reason }。 */
+  let errors = new Map();
+  /** 防抖计时器与每个字段的代数（丢弃过期回执）。 */
+  let timers = new Map();
+  let generations = new Map();
+  let loadSequence = 0;
+
+  function editList() {
+    return [...edits.entries()].map(([key, value]) => {
+      const split = key.indexOf('\u0000');
+      return { file: key.slice(0, split), key: key.slice(split + 1), value };
+    });
+  }
+
+  async function loadDrafts() {
+    try {
+      const result = await call('drafts');
+      if (!result.ok) throw new Error(errorText(result));
+      const names = (result.drafts ?? []).map((entry) =>
+        typeof entry === 'string' ? entry : entry.name,
+      );
+      draftSelect.replaceChildren(
+        ...names.map((name) => {
+          const option = ui.h('option', null, name);
+          option.value = name;
+          return option;
+        }),
+      );
+      if (names.length === 0) {
+        body.replaceChildren(ui.placeholder('草稿目录里还没有草稿：先用导入或模板建一个。'));
+        previewBody.replaceChildren();
+        showOk('草稿目录为空。');
+        return;
+      }
+      const first = names[0];
+      draftSelect.value = first;
+      await open(first);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  async function open(name) {
+    if (!name) return;
+    const mine = ++loadSequence;
+    try {
+      const result = await call('read', [{ name }]);
+      if (mine !== loadSequence) return;
+      if (!result.ok) throw new Error(errorText(result));
+      current = result;
+      edits = new Map();
+      errors = new Map();
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers = new Map();
+      generations = new Map();
+      render();
+      const issues = Array.isArray(result.issues) ? result.issues.length : 0;
+      showOk(`已读取 ${name}：${result.files?.length ?? 0} 个文件，${issues} 处校验问题。`);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  function render() {
+    body.replaceChildren();
+    previewBody.replaceChildren();
+    if (current === null) return;
+    for (const section of current.model?.sections ?? []) renderSection(section);
+  }
+
+  function renderSection(section) {
+    const card = ui.sheet({ title: section.label, desc: section.description });
+    body.append(card.el);
+    if (section.problem) {
+      card.body.append(ui.msgline(`${section.problem.code}：${section.problem.reason}`, true));
+      return;
+    }
+    card.body.append(ui.h('div', 'file-path mono', section.file));
+    for (const group of section.groups ?? []) {
+      card.body.append(ui.h('h4', 'group-title', group.label));
+      if (group.description) card.body.append(ui.h('div', 'group-desc', group.description));
+      for (const field of group.fields ?? []) card.body.append(renderField(section.file, field));
+    }
+    if ((section.uncovered ?? []).length > 0) {
+      card.body.append(ui.h('h4', 'group-title', '未覆盖字段（进阶模式编辑）'));
+      for (const item of section.uncovered) {
+        card.body.append(
+          ui.h('div', 'uncovered mono', `${item.key}（${item.label}）：${item.valueText}`),
+        );
+      }
+    }
+  }
+
+  /** 校验一个字段（防抖后走 RPC）；回执过期就丢弃，不覆盖更新的结果。 */
+  function schedule(file, fieldKey, key, value, showFieldError) {
+    const pending = timers.get(key);
+    if (pending !== undefined) clearTimeout(pending);
+    const generation = (generations.get(key) ?? 0) + 1;
+    generations.set(key, generation);
+    timers.set(
+      key,
+      setTimeout(() => {
+        timers.delete(key);
+        void validateOne(file, fieldKey, key, value, generation, showFieldError);
+      }, 180),
+    );
+  }
+
+  async function validateOne(file, fieldKey, key, value, generation, showFieldError) {
+    if (current === null) return;
+    const name = current.name;
+    try {
+      const result = await call('validateField', [{ name, file, key: fieldKey, value }]);
+      if (generations.get(key) !== generation) return;
+      showFieldError(result.ok ? null : result);
+    } catch (error) {
+      if (generations.get(key) !== generation) return;
+      showFieldError({ code: '错误', reason: String(error?.message ?? error) });
+    }
+  }
+
+  function renderField(file, field) {
+    const key = editKey(file, field.key);
+    const value = edits.has(key) ? edits.get(key) : field.value;
+    const wrap = ui.h('div', 'form-field');
+
+    if (!field.editable) {
+      wrap.append(
+        ui.h('div', 'field-label', field.label),
+        ui.h('div', 'field-desc', field.description),
+        ui.h(
+          'div',
+          'field-readonly',
+          `${field.note ?? '普通模式不覆盖'} 当前值：${editorValueText(field.value)}`,
+        ),
+      );
+      return wrap;
+    }
+
+    const errorLine = ui.h('div', 'field-error');
+    const showFieldError = (result) => {
+      if (result === null) {
+        errorLine.textContent = '';
+        errorLine.classList.remove('bad');
+        errors.delete(key);
+        return;
+      }
+      errorLine.textContent = `${result.code}：${result.reason}`;
+      errorLine.classList.add('bad');
+      errors.set(key, result);
+    };
+    const known = errors.get(key);
+    if (known) showFieldError(known);
+
+    /** 记录改动并排一次校验；清空即撤回改动（不写空值）。 */
+    const update = (next) => {
+      if (next === undefined) {
+        edits.delete(key);
+        showFieldError(null);
+        return;
+      }
+      edits.set(key, next);
+      schedule(file, field.key, key, next, showFieldError);
+    };
+
+    if (field.type === 'boolean') {
+      const box = ui.checkbox(field.label, {
+        checked: value === true,
+        ...(field.description ? { title: field.description } : {}),
+        onChange: (checked) => update(checked),
+      });
+      wrap.append(box.el, errorLine);
+      return wrap;
+    }
+
+    wrap.append(ui.h('div', 'field-label', field.required ? `${field.label} *` : field.label));
+    if (field.description) wrap.append(ui.h('div', 'field-desc', field.description));
+
+    let control;
+    if (field.type === 'enum') {
+      control = ui.select({
+        value: value === undefined ? '' : String(value),
+        options: [
+          { value: '', label: '（未设置）' },
+          ...(field.enumValues ?? []).map((item) => ({ value: item, label: item })),
+        ],
+        onChange: (next) => update(next === '' ? undefined : next),
+      });
+    } else if (field.type === 'list') {
+      const items = Array.isArray(value) ? value : [];
+      control = ui.textarea({
+        value: items.join('\n'),
+        rows: Math.min(8, Math.max(2, items.length + 1)),
+        onInput: (text) =>
+          update(
+            text
+              .split('\n')
+              .map((line) => line.trim())
+              .filter((line) => line !== ''),
+          ),
+      });
+    } else if (field.type === 'number') {
+      control = ui.input({
+        type: 'number',
+        value: value === undefined ? '' : String(value),
+        onInput: (text) => {
+          const trimmed = String(text).trim();
+          if (trimmed === '') return update(undefined);
+          const number = Number(trimmed);
+          return update(Number.isFinite(number) ? number : trimmed);
+        },
+      });
+    } else if (field.type === 'textarea') {
+      control = ui.textarea({
+        value: value === undefined ? '' : String(value),
+        rows: 4,
+        onInput: (text) => update(text),
+      });
+    } else {
+      control = ui.input({
+        value: value === undefined ? '' : String(value),
+        ...(field.placeholder ? { placeholder: field.placeholder } : {}),
+        onInput: (text) => update(text),
+      });
+    }
+    wrap.append(control, errorLine);
+    return wrap;
+  }
+
+  async function preview() {
+    if (current === null) {
+      showError('先选择一个草稿。');
+      return;
+    }
+    previewBody.replaceChildren(ui.placeholder('预览中…'));
+    try {
+      const result = await call('preview', [{ name: current.name, edits: editList() }]);
+      previewBody.replaceChildren();
+      const problems = result.problems ?? [];
+      if (problems.length > 0) {
+        previewBody.append(ui.h('h4', null, '改动无法写回'));
+        for (const problem of problems) {
+          previewBody.append(
+            ui.h(
+              'div',
+              'issue bad',
+              `${problem.code}${problem.field ? ` ${problem.field}` : ''}：${problem.reason}`,
+            ),
+          );
+        }
+        return;
+      }
+      const issues = result.issues ?? [];
+      previewBody.append(
+        ui.h(
+          'h4',
+          null,
+          issues.length === 0 ? '预览：校验通过，可保存。' : `预览：${issues.length} 处问题（保存会被拒绝）`,
+        ),
+      );
+      for (const issue of issues) {
+        previewBody.append(
+          ui.h(
+            'div',
+            'issue',
+            `${issue.code}${issue.file ? ` ${issue.file}` : ''}${issue.field ? ` ${issue.field}` : ''}：${issue.message}`,
+          ),
+        );
+      }
+      for (const file of result.changed ?? []) {
+        previewBody.append(ui.h('h4', 'mono', file.path));
+        previewBody.append(ui.h('pre', 'mono', file.text));
+      }
+    } catch (error) {
+      previewBody.replaceChildren(ui.msgline(String(error), true));
+    }
+  }
+
+  async function save() {
+    if (current === null) {
+      showError('先选择一个草稿。');
+      return;
+    }
+    const list = editList();
+    if (list.length === 0) {
+      showOk('没有改动。');
+      return;
+    }
+    const release = ui.disable(saveButton, previewButton);
+    try {
+      const result = await call('save', [
+        { name: current.name, edits: list, expectedHash: current.hash },
+      ]);
+      if (!result.ok) {
+        if (result.code === 'E_EDITOR_CONFLICT') {
+          // 冲突不覆盖，也不清掉用户的改动：重新读草稿后再决定。
+          showError(`${result.code}：${result.reason}`);
+          return;
+        }
+        throw new Error(errorText(result));
+      }
+      showOk(`已保存：${result.name}（${String(result.hash).slice(0, 12)}…）`);
+      await open(result.name);
+    } catch (error) {
+      showError(error);
+    } finally {
+      release.dispose();
+    }
+  }
+
+  void loadDrafts();
+}
 
 /**
  * UI 沙箱规则（与共享 schema 的 sandbox.ts 同一语义，测试逐项对照，防漂移）：
@@ -688,6 +1049,7 @@ export default {
   panels: {
     [STATUS]: { mount: mountStatus },
     [ACCOUNT]: { mount: mountAccount },
+    [EDITOR]: { mount: mountEditor },
   },
   sandbox,
 };

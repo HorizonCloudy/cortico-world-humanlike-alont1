@@ -34,6 +34,16 @@ export interface WriteDraftOptions {
   readonly files: readonly PackFile[]
   readonly overwrite: boolean
   readonly signal?: AbortSignal
+  /**
+   * 换入前复核 staging 副本（例如逐字节读回、再跑共享校验器）。
+   * 返回失败就整批放弃并清掉 staging，目标草稿保持原样。
+   */
+  readonly verify?: (stagingDir: string) => BundleFailure | undefined
+  /**
+   * 换入前最后一次确认（例如乐观并发的读时哈希是否仍是当前内容）。
+   * 返回失败就整批放弃并清掉 staging，目标草稿保持原样。
+   */
+  readonly confirm?: () => BundleFailure | undefined
 }
 
 export interface WriteDraftSuccess {
@@ -142,6 +152,13 @@ export function writeDraft(options: WriteDraftOptions): WriteDraftResult {
     )
   }
 
+  // 内容级复核（可选）：读回 staging、再跑校验器；失败不碰目标。
+  const verifyProblem = options.verify?.(stagingReal)
+  if (verifyProblem !== undefined) {
+    cleanup(stagingReal)
+    return settle(verifyProblem)
+  }
+
   const nowExists = entryExists(target.path)
   if (nowExists && !options.overwrite) {
     cleanup(stagingReal)
@@ -151,6 +168,13 @@ export function writeDraft(options: WriteDraftOptions): WriteDraftResult {
         `草稿在写入过程中出现了：${target.path}；要覆盖请显式传 overwrite: true`,
       ),
     )
+  }
+
+  // 最后一次确认（可选）：在备份 / rename 之前再核一次读时条件；失败不碰目标。
+  const confirmProblem = options.confirm?.()
+  if (confirmProblem !== undefined) {
+    cleanup(stagingReal)
+    return settle(confirmProblem)
   }
 
   const backupPath = nowExists
