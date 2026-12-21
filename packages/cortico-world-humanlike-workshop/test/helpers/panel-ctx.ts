@@ -107,6 +107,8 @@ export function makePanelContext(options: PanelContextOptions = {}) {
   const checkboxes: FakeCheckbox[] = [];
   const intervals: FakeInterval[] = [];
   const invocations: FakeInvocation[] = [];
+  const memoStore = new Map<string, unknown>();
+  const guards: Array<() => string | null> = [];
 
   const h = (tag: string, cls?: string | null, text?: string | null): FakeElement => {
     const element = new FakeElement(tag);
@@ -244,9 +246,28 @@ export function makePanelContext(options: PanelContextOptions = {}) {
         },
       };
     },
+    // 面板局部存储：与宿主一样按 page:panel 隔离的键值；测试用 memoStore 观察。
+    memo: {
+      get<T>(key: string, fallback: T): T {
+        return memoStore.has(key) ? (memoStore.get(key) as T) : fallback;
+      },
+      set(key: string, value: unknown): void {
+        memoStore.set(key, value);
+      },
+    },
+    // 离开拦截：测试可读取已登记的守卫并调用它，看有未保存改动时是否提示。
+    guardLeave: (fn: () => string | null): { dispose(): void } => {
+      guards.push(fn);
+      return {
+        dispose: () => {
+          const index = guards.indexOf(fn);
+          if (index >= 0) guards.splice(index, 1);
+        },
+      };
+    },
   };
 
-  return { ...ctx, checkboxes, intervals, invocations };
+  return { ...ctx, checkboxes, intervals, invocations, memoStore, guards };
 }
 
 /** 让挂载时 `void load()` 这类没有返回的异步链跑完。 */

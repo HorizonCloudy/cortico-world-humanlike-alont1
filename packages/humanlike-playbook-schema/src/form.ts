@@ -403,11 +403,11 @@ export const FORM_EDIT_LIMIT = 200
 export const FORM_VALUE_BYTES = 256 * 1024
 
 /** 别名最多展开几次：防 billion laughs；显式写上，不依赖库的默认值。 */
-const MAX_ALIAS_COUNT = 100
+export const MAX_ALIAS_COUNT = 100
 
-type ParsedDocument = ReturnType<typeof parseDocument>
+export type ParsedDocument = ReturnType<typeof parseDocument>
 
-type ParseResult =
+export type ParseResult =
   | { readonly ok: true; readonly doc: ParsedDocument }
   | { readonly ok: false; readonly problem: FormProblem }
 
@@ -443,7 +443,7 @@ function duplicateKeyProblem(node: unknown): string | undefined {
 }
 
 /** 解析一份 YAML：大小上限、语法错误与重复键都在这里统一成带码的问题。 */
-function parseFormDocument(file: string, text: string): ParseResult {
+export function parseFormDocument(file: string, text: string): ParseResult {
   if (utf8Length(text) > MAX_FILE_BYTES) {
     return {
       ok: false,
@@ -472,12 +472,12 @@ function parseFormDocument(file: string, text: string): ParseResult {
   return { ok: true, doc }
 }
 
-type RecordResult =
+export type RecordResult =
   | { readonly ok: true; readonly record: Record<string, unknown> }
   | { readonly ok: false; readonly problem: FormProblem }
 
 /** 文档顶层必须是映射；空文档当空映射（表单从零填）。别名展开超限折成 LIMIT。 */
-function documentRecord(doc: ParsedDocument, file: string): RecordResult {
+export function documentRecord(doc: ParsedDocument, file: string): RecordResult {
   let value: unknown
   try {
     value = doc.toJS({ maxAliasCount: MAX_ALIAS_COUNT })
@@ -522,8 +522,10 @@ function textOfValue(value: unknown): string {
 }
 
 /** 深比较：表单写回后的自检用它核对「除了被改的键，其它值一字不差」。 */
-function sameValue(a: unknown, b: unknown): boolean {
+export function sameValue(a: unknown, b: unknown): boolean {
   if (a === b) return true
+  // YAML 的 .nan 读出来是 NaN：自相等为假，但两份同样的值应当算一致。
+  if (typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b)) return true
   if (typeof a !== typeof b) return false
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false

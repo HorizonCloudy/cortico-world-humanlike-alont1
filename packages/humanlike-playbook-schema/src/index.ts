@@ -248,6 +248,35 @@ export type {
 export { renderPanelTemplate, resolvePanelReads, resolvePanelValue } from './reads.ts'
 export type { PanelFieldSpec } from './reads.ts'
 export {
+  NODE_EDIT_LIMIT,
+  NODE_ERROR_CODES,
+  NODE_MAX_DEPTH,
+  NODE_MAX_PER_FILE,
+  NODE_PATH_MAX,
+  NODE_VALUE_BYTES,
+  applyNodeEdits,
+  buildNodeModel,
+  nodePathText,
+  previewNodeEdits,
+} from './node.ts'
+export type {
+  EditorNode,
+  NodeAction,
+  NodeApplyResult,
+  NodeEdit,
+  NodeEditOp,
+  NodeErrorCode,
+  NodeField,
+  NodeFieldType,
+  NodeFileModel,
+  NodeModel,
+  NodePath,
+  NodePathSegment,
+  NodePreview,
+  NodeProblem,
+  NodeStructureKind,
+} from './node.ts'
+export {
   DEFAULT_STATE_SCOPE,
   STATE_DESCRIPTION_MAX,
   STATE_LABEL_MAX,

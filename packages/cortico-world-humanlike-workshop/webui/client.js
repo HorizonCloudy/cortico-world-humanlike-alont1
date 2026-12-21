@@ -346,11 +346,15 @@ function mountAccount(ctx) {
 }
 
 
-/* ── 表单编辑（#63 / 18a）──────────────────────────────────────────
+/* ── 表单与节点编辑（#63 / 18a、#64 / 18b）──────────────────────
  *
- * 普通模式表单：按文件分节、按分组排列字段；改动只存在内存里，离开字段后经
- * 面板 RPC 交给共享校验器即时提示；保存前可预览；未覆盖字段只读标明。
- * 不 import 共享包或 yaml：YAML 的解析、序列化与字段校验全部在 World 进程里。
+ * 两种视图共用同一份草稿、同一组未保存改动与同一条保存通道：
+ * - 表单视图：按文件分节、按分组排列字段；改动只存在内存里，离开字段后经
+ *   面板 RPC 交给共享校验器即时提示；保存前可预览；未覆盖字段只读标明。
+ * - 节点视图：条件树 / 状态机 / UI 布局的节点画布；结构动作（加子节点、加状态、
+ *   加迁移、删除、上移 / 下移）由共享包预先算成一条改动，这里只渲染与收集意图。
+ *   切换视图不丢未保存改动；折叠状态与当前视图只进 ctx.memo，不写进 Playbook。
+ * 不 import 共享包或 yaml：YAML 的解析、序列化、节点读写与字段校验全部在 World 进程里。
  */
 
 /** 一次改动的稳定键：文件 + 文档内字段名。 */
@@ -365,11 +369,33 @@ function editorValueText(value) {
   return String(value);
 }
 
+/** 面板局部存储：不可用时只是不记忆，不抛错、不退回浏览器本地存储。 */
+function memoGet(ctx, key, fallback) {
+  try {
+    return ctx.memo ? ctx.memo.get(key, fallback) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function memoSet(ctx, key, value) {
+  try {
+    ctx.memo?.set(key, value);
+  } catch {
+    // 存储不可用：这次改动仍然生效，只是不跨导航记忆。
+  }
+}
+
+/** 节点改动的一行签名：去重用。 */
+function nodeEditSignature(edit) {
+  return JSON.stringify([edit.file, edit.path, edit.op, edit.from, edit.to, edit.value]);
+}
+
 function mountEditor(ctx) {
   const { ui, root } = ctx;
   const sheet = ui.sheet({
-    title: '表单编辑',
-    desc: '用表单改草稿里的 Playbook：字段按文件与分组排列，改动后由共享校验器即时提示；保存前可预览，未覆盖字段只读标明。',
+    title: '表单与节点编辑',
+    desc: '用表单或节点画布改草稿里的 Playbook：两种视图共享同一份草稿与保存通道；改动后由共享校验器即时提示；保存前可预览，未覆盖字段只读标明。',
   });
   root.append(sheet.el);
 
@@ -379,26 +405,60 @@ function mountEditor(ctx) {
   const toolbar = ui.rowbar();
   toolbar.append(draftSelect, refresh, status);
 
+  const viewBar = ui.rowbar();
+  const formTab = ui.button('表单视图', { size: 'sm', onClick: () => switchView('form') });
+  const nodeTab = ui.button('节点视图', { size: 'sm', onClick: () => switchView('node') });
+  viewBar.append(formTab, nodeTab);
+
   const body = ui.h('div');
   const previewBody = ui.h('div');
   const previewButton = ui.button('预览（不落盘）', { size: 'sm', onClick: () => void preview() });
   const saveButton = ui.button('保存', { variant: 'primary', size: 'sm', onClick: () => void save() });
   const actions = ui.rowbar();
   actions.append(previewButton, saveButton);
-  sheet.body.append(toolbar, body, actions, previewBody);
+  sheet.body.append(toolbar, viewBar, body, actions, previewBody);
 
   const { showError, showOk, call } = panelKit(ctx, status);
 
-  /** 最近一次 read 回执：{ name, hash, model, ... }。 */
+  /** 最近一次 read 回执：{ name, hash, model, nodeModel, ... }。 */
   let current = null;
-  /** 未保存的改动：editKey → FormValue。 */
+  /** 表单视图的未保存改动：editKey → FormValue。 */
   let edits = new Map();
+  /** 节点视图的未保存改动：按提交顺序排列的 NodeEdit。 */
+  let nodeEdits = [];
+  /** 最近一次服务端给的节点树（已含待保存改动）。 */
+  let nodeModel = null;
   /** 字段级错误：editKey → { code, reason }。 */
   let errors = new Map();
+  /** 节点字段错误：节点字段键 → { code, reason }。 */
+  let nodeErrors = new Map();
   /** 防抖计时器与每个字段的代数（丢弃过期回执）。 */
   let timers = new Map();
   let generations = new Map();
+  let nodeTimers = new Map();
+  let nodeGenerations = new Map();
   let loadSequence = 0;
+  let nodeSequence = 0;
+  /** 当前视图：'form' | 'node'；只记在 ctx.memo，不进 Playbook。 */
+  let view = memoGet(ctx, 'editor.view', 'form') === 'node' ? 'node' : 'form';
+
+  const pendingCount = () => edits.size + nodeEdits.length;
+
+  // 离开拦截：有未保存改动时先提示（宿主没有 guardLeave 时退化为仅提示）。
+  ctx.guardLeave?.(() =>
+    pendingCount() === 0
+      ? null
+      : `还有 ${pendingCount()} 处未保存改动，确定离开？`,
+  );
+
+  function switchView(next) {
+    if (next === view) return;
+    view = next;
+    memoSet(ctx, 'editor.view', next);
+    // 未保存改动不清：两种视图共用同一份草稿与保存通道。
+    render();
+    if (pendingCount() > 0) showOk(`已切换视图；${pendingCount()} 处未保存改动仍在。`);
+  }
 
   function editList() {
     return [...edits.entries()].map(([key, value]) => {
@@ -444,10 +504,16 @@ function mountEditor(ctx) {
       if (!result.ok) throw new Error(errorText(result));
       current = result;
       edits = new Map();
+      nodeEdits = [];
+      nodeModel = result.nodeModel ?? { files: [] };
       errors = new Map();
+      nodeErrors = new Map();
       for (const timer of timers.values()) clearTimeout(timer);
       timers = new Map();
       generations = new Map();
+      for (const timer of nodeTimers.values()) clearTimeout(timer);
+      nodeTimers = new Map();
+      nodeGenerations = new Map();
       render();
       const issues = Array.isArray(result.issues) ? result.issues.length : 0;
       showOk(`已读取 ${name}：${result.files?.length ?? 0} 个文件，${issues} 处校验问题。`);
@@ -459,7 +525,19 @@ function mountEditor(ctx) {
   function render() {
     body.replaceChildren();
     previewBody.replaceChildren();
+    // 只加 / 去 active，不覆盖宿主给的按钮类名。
+    for (const [tab, active] of [
+      [formTab, view === 'form'],
+      [nodeTab, view === 'node'],
+    ]) {
+      if (active) tab.classList.add('active');
+      else tab.classList.remove('active');
+    }
     if (current === null) return;
+    if (view === 'node') {
+      renderNodeCanvas();
+      return;
+    }
     for (const section of current.model?.sections ?? []) renderSection(section);
   }
 
@@ -629,7 +707,14 @@ function mountEditor(ctx) {
     }
     previewBody.replaceChildren(ui.placeholder('预览中…'));
     try {
-      const result = await call('preview', [{ name: current.name, edits: editList() }]);
+      const result = await call('preview', [
+        {
+          name: current.name,
+          edits: editList(),
+          ...(nodeEdits.length === 0 ? {} : { nodeEdits }),
+        },
+      ]);
+      if (result.nodeModel) nodeModel = result.nodeModel;
       previewBody.replaceChildren();
       const problems = result.problems ?? [];
       if (problems.length > 0) {
@@ -677,18 +762,23 @@ function mountEditor(ctx) {
       return;
     }
     const list = editList();
-    if (list.length === 0) {
+    if (list.length === 0 && nodeEdits.length === 0) {
       showOk('没有改动。');
       return;
     }
     const release = ui.disable(saveButton, previewButton);
     try {
       const result = await call('save', [
-        { name: current.name, edits: list, expectedHash: current.hash },
+        {
+          name: current.name,
+          edits: list,
+          ...(nodeEdits.length === 0 ? {} : { nodeEdits }),
+          expectedHash: current.hash,
+        },
       ]);
       if (!result.ok) {
         if (result.code === 'E_EDITOR_CONFLICT') {
-          // 冲突不覆盖，也不清掉用户的改动：重新读草稿后再决定。
+          // 冲突不覆盖，也不清掉用户的改动（表单与节点两边都留着）：重新读草稿后再决定。
           showError(`${result.code}：${result.reason}`);
           return;
         }
@@ -700,6 +790,248 @@ function mountEditor(ctx) {
       showError(error);
     } finally {
       release.dispose();
+    }
+  }
+
+  /* ── 节点画布：只渲染共享包给的节点树，动作就是一条现成的改动 ── */
+
+  function pushNodeEdit(edit) {
+    if (edit.op === 'set') {
+      const pathText = JSON.stringify(edit.path);
+      const index = nodeEdits.findIndex(
+        (item) => item.op === 'set' && item.file === edit.file && JSON.stringify(item.path) === pathText,
+      );
+      if (index >= 0) {
+        nodeEdits[index] = edit;
+        return;
+      }
+    }
+    const signature = nodeEditSignature(edit);
+    if (nodeEdits.some((item) => nodeEditSignature(item) === signature)) return;
+    nodeEdits.push(edit);
+  }
+
+  function renderNodeCanvas() {
+    const files = nodeModel?.files ?? [];
+    if (files.length === 0) {
+      body.append(
+        ui.placeholder('这份草稿没有节点结构：模块清单里没有 when / unless / rules / machine / uiView。'),
+      );
+      return;
+    }
+    body.append(
+      ui.msgline(
+        nodeEdits.length === 0
+          ? '没有未保存的节点改动。'
+          : `${nodeEdits.length} 处节点改动未保存（与表单改动共用同一条保存通道）。`,
+      ),
+    );
+    for (const file of files) {
+      const card = ui.sheet({ title: file.file, desc: '条件树 · 状态机 · UI 布局（同一份数据，不另立格式）' });
+      body.append(card.el);
+      if (file.problem) {
+        card.body.append(ui.msgline(`${file.problem.code}：${file.problem.reason}`, true));
+        continue;
+      }
+      if ((file.structures ?? []).length === 0) {
+        card.body.append(ui.placeholder('这个文件没有可编辑的节点结构。'));
+        continue;
+      }
+      for (const structure of file.structures) card.body.append(renderNode(structure, 0));
+      if (file.truncated) card.body.append(ui.msgline('节点太多，只展开了前一部分。', true));
+    }
+  }
+
+  function renderNode(node, depth) {
+    const wrap = ui.h('div', 'node-card');
+    const head = ui.rowbar();
+    const collapsedKey = `editor.collapsed.${node.id}`;
+    const collapsed = memoGet(ctx, collapsedKey, false) === true;
+    const toggle = ui.button(collapsed ? '展开' : '收起', {
+      size: 'sm',
+      onClick: () => {
+        memoSet(ctx, collapsedKey, !collapsed);
+        render();
+      },
+    });
+    head.append(
+      ui.pill(node.role === '' ? '节点' : node.role, 'plain'),
+      ui.h('span', 'node-title', `${'· '.repeat(Math.min(depth, 8))}${node.label}`),
+      toggle,
+    );
+    if (node.summary) head.append(ui.h('span', 'node-summary', node.summary));
+    wrap.append(head);
+    if (collapsed) return wrap;
+
+    for (const field of node.fields ?? []) wrap.append(renderNodeField(node, field));
+
+    const nodeActions = node.actions ?? [];
+    if (nodeActions.length > 0) {
+      const row = ui.rowbar();
+      for (const action of nodeActions) {
+        row.append(ui.button(action.label, { size: 'sm', onClick: () => void submitNodeEdit(action.edit) }));
+      }
+      wrap.append(row);
+    }
+    for (const child of node.children ?? []) wrap.append(renderNode(child, depth + 1));
+    return wrap;
+  }
+
+  function renderNodeField(node, field) {
+    const key = `${node.id}\u0000${field.key}`;
+    const errorLine = ui.h('div', 'field-error');
+    const known = nodeErrors.get(key);
+    if (known) {
+      errorLine.textContent = `${known.code}：${known.reason}`;
+      errorLine.classList.add('bad');
+    }
+
+    const update = (next) => {
+      const path = [...node.path, ...field.path];
+      const edit =
+        next === undefined
+          ? field.path.length === 0
+            ? { file: node.file, path, op: 'set', value: field.type === 'list' ? [] : '' }
+            : { file: node.file, path, op: 'remove' }
+          : { file: node.file, path, op: 'set', value: next };
+      pushNodeEdit(edit);
+      scheduleNodeValidation(edit, errorLine, key);
+    };
+
+    const wrap = ui.h('div', 'node-field');
+    if (field.type === 'boolean') {
+      const box = ui.checkbox(field.label, {
+        checked: field.value === true,
+        onChange: (checked) => update(checked),
+      });
+      wrap.append(box.el, errorLine);
+      return wrap;
+    }
+
+    wrap.append(ui.h('div', 'field-label', field.label));
+    let control;
+    if (field.type === 'enum') {
+      control = ui.select({
+        value: field.value === undefined ? '' : String(field.value),
+        options: [
+          { value: '', label: '（未设置）' },
+          ...(field.enumValues ?? []).map((item) => ({ value: item, label: item })),
+        ],
+        onChange: (next) => update(next === '' ? undefined : next),
+      });
+    } else if (field.type === 'list') {
+      const items = Array.isArray(field.value) ? field.value : [];
+      control = ui.textarea({
+        value: items.join('\n'),
+        rows: Math.min(8, Math.max(2, items.length + 1)),
+        onInput: (text) =>
+          update(
+            text
+              .split('\n')
+              .map((line) => line.trim())
+              .filter((line) => line !== ''),
+          ),
+      });
+    } else if (field.type === 'number') {
+      control = ui.input({
+        type: 'number',
+        value: field.value === undefined ? '' : String(field.value),
+        onInput: (text) => {
+          const trimmed = String(text).trim();
+          if (trimmed === '') return update(undefined);
+          const number = Number(trimmed);
+          return update(Number.isFinite(number) ? number : trimmed);
+        },
+      });
+    } else if (field.type === 'textarea') {
+      control = ui.textarea({
+        value: field.value === undefined ? '' : String(field.value),
+        rows: 3,
+        onInput: (text) => update(text === '' ? undefined : text),
+      });
+    } else {
+      control = ui.input({
+        value: field.value === undefined ? '' : String(field.value),
+        ...(field.placeholder ? { placeholder: field.placeholder } : {}),
+        onInput: (text) => update(text === '' ? undefined : text),
+      });
+    }
+    wrap.append(control, errorLine);
+    return wrap;
+  }
+
+  /** 节点字段：防抖后走 validateNode；回执过期就丢弃，不覆盖更新的结果。 */
+  function scheduleNodeValidation(edit, errorLine, key) {
+    const pending = nodeTimers.get(key);
+    if (pending !== undefined) clearTimeout(pending);
+    const generation = (nodeGenerations.get(key) ?? 0) + 1;
+    nodeGenerations.set(key, generation);
+    nodeTimers.set(
+      key,
+      setTimeout(() => {
+        nodeTimers.delete(key);
+        void validateNodeEdit(edit, errorLine, key, generation);
+      }, 180),
+    );
+  }
+
+  async function validateNodeEdit(edit, errorLine, key, generation) {
+    if (current === null) return;
+    const name = current.name;
+    try {
+      const result = await call('validateNode', [{ name, edit }]);
+      if ((nodeGenerations.get(key) ?? 0) !== generation) return;
+      if (result.ok) {
+        nodeErrors.delete(key);
+        errorLine.textContent = '';
+        errorLine.classList.remove('bad');
+        return;
+      }
+      const problem = { code: result.code ?? '错误', reason: result.reason ?? '未知原因' };
+      nodeErrors.set(key, problem);
+      errorLine.textContent = `${problem.code}：${problem.reason}`;
+      errorLine.classList.add('bad');
+    } catch (error) {
+      if ((nodeGenerations.get(key) ?? 0) !== generation) return;
+      errorLine.textContent = String(error);
+      errorLine.classList.add('bad');
+    }
+  }
+
+  /** 结构动作：先记改动，再让服务端在内存里应用并回传新节点树。 */
+  async function submitNodeEdit(edit) {
+    pushNodeEdit(edit);
+    await syncNodeEdits();
+  }
+
+  async function syncNodeEdits() {
+    if (current === null) return;
+    const mine = ++nodeSequence;
+    try {
+      const result = await call('preview', [
+        {
+          name: current.name,
+          edits: editList(),
+          ...(nodeEdits.length === 0 ? {} : { nodeEdits }),
+        },
+      ]);
+      if (mine !== nodeSequence) return;
+      if ((result.problems ?? []).length > 0) {
+        const first = result.problems[0];
+        showError(`${first.code}：${first.reason}`);
+        return;
+      }
+      if (result.hash) current = { ...current, hash: result.hash };
+      if (result.nodeModel) nodeModel = result.nodeModel;
+      render();
+      const issues = result.issues ?? [];
+      showOk(
+        issues.length === 0
+          ? `节点改动已预览（${nodeEdits.length} 处，未落盘）。`
+          : `节点改动已预览：${issues.length} 处校验问题（保存会被拒绝）。`,
+      );
+    } catch (error) {
+      showError(error);
     }
   }
 

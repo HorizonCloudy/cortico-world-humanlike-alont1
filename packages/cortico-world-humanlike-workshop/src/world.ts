@@ -63,6 +63,7 @@ import { readDraft } from './draft.ts';
 import {
   EDITOR_ERROR_CODES,
   checkDraftField,
+  checkDraftNode,
   formModelOf,
   listDrafts,
   previewDraftForm,
@@ -1365,9 +1366,9 @@ export class HumanlikeWorkshopWorld implements World {
         },
         {
           id: 'editor',
-          title: '表单编辑',
+          title: '表单与节点编辑',
           description:
-            '用表单编辑草稿里的 Playbook：分组字段、即时字段校验、保存前预览；未覆盖字段只读标明。保存走 staging→复核→备份→rename→回滚，并以读时内容哈希做乐观并发。',
+            '用表单或节点画布编辑草稿里的 Playbook：条件树、状态机与 UI 布局共用同一份草稿与保存通道；分组字段、即时校验、保存前预览；未覆盖字段只读标明。保存走 staging→复核→备份→rename→回滚，并以读时内容哈希做乐观并发。',
         },
       ],
       config: [HUMANLIKE_WORKSHOP_CONFIG_GROUP],
@@ -1452,15 +1453,20 @@ export class HumanlikeWorkshopWorld implements World {
         if (arg === undefined) return editorArgFailure('validateField 的参数是 [{ name, file, key, value }]');
         return checkDraftField(paths, arg['name'], arg['file'], arg['key'], arg['value']);
       }
+      case 'validateNode': {
+        const arg = argRecord(args[0]);
+        if (arg === undefined) return editorArgFailure('validateNode 的参数是 [{ name, edit }]');
+        return checkDraftNode(paths, arg['name'], arg['edit']);
+      }
       case 'preview': {
         const arg = argRecord(args[0]);
-        if (arg === undefined) return editorArgFailure('preview 的参数是 [{ name, edits }]');
-        return previewDraftForm(paths, arg['name'], arg['edits']);
+        if (arg === undefined) return editorArgFailure('preview 的参数是 [{ name, edits?, nodeEdits? }]');
+        return previewDraftForm(paths, arg['name'], arg['edits'], arg['nodeEdits']);
       }
       case 'save': {
         const arg = argRecord(args[0]);
-        if (arg === undefined) return editorArgFailure('save 的参数是 [{ name, edits, expectedHash }]');
-        return saveDraftForm(paths, arg['name'], arg['edits'], arg['expectedHash']);
+        if (arg === undefined) return editorArgFailure('save 的参数是 [{ name, edits?, nodeEdits?, expectedHash }]');
+        return saveDraftForm(paths, arg['name'], arg['edits'], arg['expectedHash'], arg['nodeEdits']);
       }
       default:
         throw new Error(`未知方法：${method}`);

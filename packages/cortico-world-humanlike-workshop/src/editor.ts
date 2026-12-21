@@ -14,11 +14,16 @@ import {
   FORM_EDIT_LIMIT,
   FORM_ERROR_CODES,
   FORM_VALUE_BYTES,
+  NODE_EDIT_LIMIT,
+  NODE_ERROR_CODES,
+  NODE_PATH_MAX,
+  NODE_VALUE_BYTES,
   applyFormEdits,
+  applyNodeEdits,
   buildFormModel,
+  buildNodeModel,
   formFieldSpec,
   packContentHash,
-  previewFormEdits,
   sortBundleFiles,
   utf8Length,
   validateFormValue,
@@ -27,6 +32,11 @@ import {
   type FormModel,
   type FormProblem,
   type FormValue,
+  type NodeEdit,
+  type NodeEditOp,
+  type NodeModel,
+  type NodePath,
+  type NodeProblem,
   type PackFile,
   type ValidationIssue,
 } from 'humanlike-playbook-schema'
@@ -54,6 +64,9 @@ export const EDITOR_ERROR_CODES = {
   DISABLED: 'E_EDITOR_DISABLED',
 } as const
 
+/** 面板回执里的一处问题：表单问题与节点问题同形展示（code + reason + 定位）。 */
+export type EditorProblem = FormProblem | NodeProblem
+
 /** 面板 RPC 的失败回执：码 + 原因，能带上就带上当前哈希与逐条问题。 */
 export interface EditorFailure {
   readonly ok: false
@@ -61,7 +74,7 @@ export interface EditorFailure {
   readonly reason: string
   readonly currentHash?: string
   readonly issues?: readonly ValidationIssue[]
-  readonly problems?: readonly FormProblem[]
+  readonly problems?: readonly EditorProblem[]
 }
 
 export type EditorResult<T> = T | EditorFailure
@@ -78,7 +91,7 @@ export interface DraftList {
   readonly skipped: readonly { readonly name: string; readonly reason: string }[]
 }
 
-/** 一次草稿读取：内容哈希、文件清单、校验问题与表单模型。 */
+/** 一次草稿读取：内容哈希、文件清单、校验问题、表单模型与节点模型。 */
 export interface DraftFormRead {
   readonly ok: true
   readonly name: string
@@ -86,16 +99,18 @@ export interface DraftFormRead {
   readonly files: readonly { readonly path: string; readonly bytes: number }[]
   readonly issues: readonly ValidationIssue[]
   readonly model: FormModel
+  readonly nodeModel: NodeModel
 }
 
-/** 内存预览：不落盘，只回传问题与真正变了的文件。 */
+/** 内存预览：不落盘，只回传问题、真正变了的文件与改动后的节点模型。 */
 export interface DraftPreview {
   readonly ok: boolean
   readonly name: string
   readonly hash: string
-  readonly problems: readonly FormProblem[]
+  readonly problems: readonly EditorProblem[]
   readonly issues: readonly ValidationIssue[]
   readonly changed: readonly PackFile[]
+  readonly nodeModel: NodeModel
 }
 
 export interface DraftSaved {
@@ -213,6 +228,7 @@ export function readDraftForm(paths: WorkshopPaths, name: unknown): DraftFormRea
     files: read.files.map((file) => ({ path: file.path, bytes: utf8Length(file.text) })),
     issues: validation.ok ? [] : validation.issues,
     model: buildFormModel(read.files),
+    nodeModel: buildNodeModel(read.files),
   }
 }
 
@@ -220,10 +236,37 @@ export function readDraftForm(paths: WorkshopPaths, name: unknown): DraftFormRea
 export function formModelOf(
   paths: WorkshopPaths,
   name: unknown,
-): { readonly ok: true; readonly name: string; readonly hash: string; readonly model: FormModel } | EditorFailure {
+):
+  | {
+      readonly ok: true
+      readonly name: string
+      readonly hash: string
+      readonly model: FormModel
+      readonly nodeModel: NodeModel
+    }
+  | EditorFailure {
   const read = readDraftForm(paths, name)
   if (!read.ok) return read
-  return { ok: true, name: read.name, hash: read.hash, model: read.model }
+  return {
+    ok: true,
+    name: read.name,
+    hash: read.hash,
+    model: read.model,
+    nodeModel: read.nodeModel,
+  }
+}
+
+const issueKey = (issue: ValidationIssue): string =>
+  `${issue.code}\u0000${issue.file ?? ''}\u0000${issue.field ?? ''}\u0000${issue.message}`
+
+/** 只报这次改动「新带来」的问题：原有问题不重复刷屏。 */
+function freshIssue(
+  before: ReturnType<typeof validatePack>,
+  after: ReturnType<typeof validatePack>,
+): ValidationIssue | undefined {
+  if (after.ok) return undefined
+  const known = new Set((before.ok ? [] : before.issues).map(issueKey))
+  return after.issues.find((issue) => !known.has(issueKey(issue)))
 }
 
 /** 校验一个字段：先过字段表，再把这一处改动放进内存跑共享校验器，只报新出现的问题。 */
@@ -265,47 +308,89 @@ export function checkDraftField(
     })
   }
   const after = validatePack({ files: applied.files }, { implementations: WORKSHOP_IMPLEMENTATIONS })
-  if (after.ok) return { ok: true }
-
-  // 只报这次改动「新带来」的问题：原有问题不重复刷屏。
-  const known = new Set(
-    (before.ok ? [] : before.issues).map((issue) => `${issue.code}\u0000${issue.file ?? ''}\u0000${issue.field ?? ''}\u0000${issue.message}`),
-  )
-  const fresh = after.issues.find(
-    (issue) => !known.has(`${issue.code}\u0000${issue.file ?? ''}\u0000${issue.field ?? ''}\u0000${issue.message}`),
-  )
+  const fresh = freshIssue(before, after)
   if (fresh === undefined) return { ok: true }
   return failure(fresh.code, fresh.message, { issues: [fresh] })
 }
 
-/** 内存预览：应用改动、跑共享校验器；不写任何文件。 */
+/**
+ * 校验一条节点改动：先过路径 / 操作数形状，再把这一条放进内存跑共享校验器，
+ * 只报新出现的问题。与字段校验同一条判据。
+ */
+export function checkDraftNode(
+  paths: WorkshopPaths,
+  name: unknown,
+  edit: unknown,
+): { readonly ok: true } | EditorFailure {
+  const checked = checkName(name)
+  if (typeof checked !== 'string') return checked
+  const parsed = parseNodeEdits([edit])
+  if (!parsed.ok) return parsed
+
+  const read = readForEditor(paths, checked)
+  if (!read.ok) return read
+  const before = validatePack({ files: read.files }, { implementations: WORKSHOP_IMPLEMENTATIONS })
+  const applied = applyNodeEdits(read.files, parsed.edits)
+  if (!applied.ok) {
+    const first = applied.problems[0]
+    return failure(first?.code ?? NODE_ERROR_CODES.PATH, first?.reason ?? '节点改动无法写回', {
+      problems: applied.problems,
+    })
+  }
+  const after = validatePack({ files: applied.files }, { implementations: WORKSHOP_IMPLEMENTATIONS })
+  const fresh = freshIssue(before, after)
+  if (fresh === undefined) return { ok: true }
+  return failure(fresh.code, fresh.message, { issues: [fresh] })
+}
+
+/**
+ * 内存预览：应用表单与节点改动、跑共享校验器；不写任何文件。
+ * nodeModel 是改动后的节点树（改动无法写回时退回原草稿的树），供节点视图刷新。
+ */
 export function previewDraftForm(
   paths: WorkshopPaths,
   name: unknown,
   edits: unknown,
+  nodeEdits?: unknown,
 ): DraftPreview | EditorFailure {
   const checked = checkName(name)
   if (typeof checked !== 'string') return checked
   const parsed = parseEdits(edits)
   if (!parsed.ok) return parsed
+  const parsedNodes = parseNodeEdits(nodeEdits)
+  if (!parsedNodes.ok) return parsedNodes
   const read = readForEditor(paths, checked)
   if (!read.ok) return read
   const hash = packContentHash(read.files)
-  const preview = previewFormEdits(read.files, parsed.edits, {
-    implementations: WORKSHOP_IMPLEMENTATIONS,
-  })
+  const applied = applyBatch(read.files, parsed.edits, parsedNodes.edits)
+  if (!applied.ok) {
+    return {
+      ok: false,
+      name: checked,
+      hash,
+      problems: applied.problems,
+      issues: [],
+      changed: [],
+      nodeModel: buildNodeModel(read.files),
+    }
+  }
+  const validation = validatePack({ files: applied.files }, { implementations: WORKSHOP_IMPLEMENTATIONS })
+  const issues = validation.ok ? [] : validation.issues
+  const before = new Map(read.files.map((file) => [file.path, file.text] as const))
+  const changed = applied.files.filter((file) => before.get(file.path) !== file.text)
   return {
-    ok: preview.ok,
+    ok: issues.length === 0,
     name: checked,
     hash,
-    problems: preview.problems,
-    issues: preview.issues,
-    changed: preview.changed,
+    problems: [],
+    issues,
+    changed,
+    nodeModel: buildNodeModel(applied.files),
   }
 }
 
 /**
- * 保存：读时哈希 → 应用改动 → 共享校验器 → staging → 读回复核 → 备份 → rename → 回滚。
+ * 保存：读时哈希 → 应用表单与节点改动 → 共享校验器 → staging → 读回复核 → 备份 → rename → 回滚。
  * 读时哈希与当前内容不符（或保存途中被改）就整批拒绝，绝不覆盖。
  */
 export function saveDraftForm(
@@ -313,6 +398,7 @@ export function saveDraftForm(
   name: unknown,
   edits: unknown,
   expectedHash: unknown,
+  nodeEdits?: unknown,
 ): DraftSaved | EditorFailure {
   const checked = checkName(name)
   if (typeof checked !== 'string') return checked
@@ -321,6 +407,8 @@ export function saveDraftForm(
   }
   const parsed = parseEdits(edits)
   if (!parsed.ok) return parsed
+  const parsedNodes = parseNodeEdits(nodeEdits)
+  if (!parsedNodes.ok) return parsedNodes
 
   const read = readForEditor(paths, checked)
   if (!read.ok) return read
@@ -333,7 +421,7 @@ export function saveDraftForm(
     )
   }
 
-  const applied = applyFormEdits(read.files, parsed.edits)
+  const applied = applyBatch(read.files, parsed.edits, parsedNodes.edits)
   if (!applied.ok) {
     const first = applied.problems[0]
     return failure(first?.code ?? FORM_ERROR_CODES.TYPE, first?.reason ?? '改动无法写回', {
@@ -420,8 +508,9 @@ type ParsedEdits =
 
 const EDIT_KEYS = ['file', 'key', 'value'] as const
 
-/** 面板传来的改动：形状、条数、单项与整体字节上限都在这里拦。 */
+/** 面板传来的改动：形状、条数、单项与整体字节上限都在这里拦。省略是空改动。 */
 function parseEdits(raw: unknown): ParsedEdits {
+  if (raw === undefined) return { ok: true, edits: [] }
   if (!Array.isArray(raw)) {
     return failure(EDITOR_ERROR_CODES.ARG, 'edits 必须是数组')
   }
@@ -462,6 +551,112 @@ function parseEdits(raw: unknown): ParsedEdits {
     return failure(EDITOR_ERROR_CODES.LIMIT, `改动总量超过 ${FORM_VALUE_BYTES} 字节上限`)
   }
   return { ok: true, edits }
+}
+
+type ParsedNodeEdits =
+  | { readonly ok: true; readonly edits: readonly NodeEdit[] }
+  | EditorFailure
+
+const NODE_EDIT_KEYS = ['file', 'path', 'op', 'value', 'from', 'to'] as const
+const NODE_EDIT_OPS = ['set', 'remove', 'insert', 'move'] as const
+
+/** 面板传来的节点改动：路径段、操作、操作数与字节上限都在这里拦。省略是空改动。 */
+function parseNodeEdits(raw: unknown): ParsedNodeEdits {
+  if (raw === undefined) return { ok: true, edits: [] }
+  if (!Array.isArray(raw)) {
+    return failure(EDITOR_ERROR_CODES.ARG, 'nodeEdits 必须是数组')
+  }
+  if (raw.length > NODE_EDIT_LIMIT) {
+    return failure(EDITOR_ERROR_CODES.LIMIT, `一次最多 ${NODE_EDIT_LIMIT} 个节点改动`)
+  }
+  const edits: NodeEdit[] = []
+  let bytes = 0
+  for (const [index, item] of raw.entries()) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+      return failure(EDITOR_ERROR_CODES.ARG, `nodeEdits[${index}] 必须是对象`)
+    }
+    const record = item as Record<string, unknown>
+    const extra = Object.keys(record).filter((key) => !(NODE_EDIT_KEYS as readonly string[]).includes(key))
+    if (extra.length > 0) {
+      return failure(EDITOR_ERROR_CODES.ARG, `nodeEdits[${index}] 有未知键：${extra.join('、')}`)
+    }
+    const file = record['file']
+    if (typeof file !== 'string' || file.trim() === '') {
+      return failure(EDITOR_ERROR_CODES.ARG, `nodeEdits[${index}].file 必须是非空字符串`)
+    }
+    const path = record['path']
+    if (!Array.isArray(path) || path.length === 0 || path.length > NODE_PATH_MAX) {
+      return failure(EDITOR_ERROR_CODES.ARG, `nodeEdits[${index}].path 必须是 1–${NODE_PATH_MAX} 段数组`)
+    }
+    for (const [segmentIndex, segment] of path.entries()) {
+      const ok =
+        (typeof segment === 'string' && segment !== '' && segment.length <= 512) ||
+        (typeof segment === 'number' && Number.isInteger(segment) && segment >= 0)
+      if (!ok) {
+        return failure(
+          EDITOR_ERROR_CODES.ARG,
+          `nodeEdits[${index}].path[${segmentIndex}] 必须是非空字符串或非负整数`,
+        )
+      }
+    }
+    const op = record['op']
+    if (typeof op !== 'string' || !(NODE_EDIT_OPS as readonly string[]).includes(op)) {
+      return failure(EDITOR_ERROR_CODES.ARG, `nodeEdits[${index}].op 必须是 ${NODE_EDIT_OPS.join(' / ')}`)
+    }
+    if (op === 'set' || op === 'insert') {
+      if (!Object.hasOwn(record, 'value')) {
+        return failure(EDITOR_ERROR_CODES.ARG, `nodeEdits[${index}].value 必须给出`)
+      }
+      try {
+        if (JSON.stringify(record['value']) === undefined) {
+          return failure(EDITOR_ERROR_CODES.ARG, `nodeEdits[${index}].value 必须是可序列化的 JSON 值`)
+        }
+      } catch {
+        return failure(EDITOR_ERROR_CODES.ARG, `nodeEdits[${index}].value 不能含循环引用`)
+      }
+    }
+    if (op === 'move') {
+      for (const key of ['from', 'to'] as const) {
+        const value = record[key]
+        if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+          return failure(EDITOR_ERROR_CODES.ARG, `nodeEdits[${index}].${key} 必须是非负整数`)
+        }
+      }
+    }
+    const itemBytes = utf8Length(JSON.stringify(record) ?? '')
+    if (itemBytes > MAX_VALUE_BYTES) {
+      return failure(EDITOR_ERROR_CODES.LIMIT, `nodeEdits[${index}] 超过 ${MAX_VALUE_BYTES} 字节上限`)
+    }
+    bytes += itemBytes
+    edits.push({
+      file,
+      path: path as NodePath,
+      op: op as NodeEditOp,
+      ...(Object.hasOwn(record, 'value') ? { value: record['value'] } : {}),
+      ...(typeof record['from'] === 'number' ? { from: record['from'] } : {}),
+      ...(typeof record['to'] === 'number' ? { to: record['to'] } : {}),
+    })
+  }
+  if (bytes > NODE_VALUE_BYTES) {
+    return failure(EDITOR_ERROR_CODES.LIMIT, `节点改动总量超过 ${NODE_VALUE_BYTES} 字节上限`)
+  }
+  return { ok: true, edits }
+}
+
+type AppliedBatch =
+  | { readonly ok: true; readonly files: PackFile[] }
+  | { readonly ok: false; readonly problems: readonly EditorProblem[] }
+
+/** 同一批里先应用表单改动，再应用节点改动：两种视图共用一条保存通道。 */
+function applyBatch(
+  files: readonly PackFile[],
+  edits: readonly FormEdit[],
+  nodeEdits: readonly NodeEdit[],
+): AppliedBatch {
+  const formApplied = applyFormEdits(files, edits)
+  if (!formApplied.ok) return formApplied
+  if (nodeEdits.length === 0) return formApplied
+  return applyNodeEdits(formApplied.files, nodeEdits)
 }
 
 type ValueArg = { readonly ok: true; readonly value: FormValue } | { readonly ok: false; readonly reason: string }

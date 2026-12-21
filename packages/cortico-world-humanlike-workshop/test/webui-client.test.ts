@@ -44,6 +44,8 @@ test('浏览器 bundle：无 import、无请求、无本地存储、无自带 YA
   assert.doesNotMatch(text, /\bfetch\s*\(/);
   assert.doesNotMatch(text, /XMLHttpRequest|WebSocket|EventSource/);
   assert.doesNotMatch(text, /localStorage|sessionStorage|indexedDB|document\.cookie/);
+  // 标签与值一律 textContent：不拼 HTML 字符串。
+  assert.doesNotMatch(text, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
   // YAML 的解析 / 序列化只在共享包里；浏览器产物不自己实现一套。
   assert.doesNotMatch(text, /parseDocument|parseAllDocuments|YAML\.parse/);
   // 源码里不出现任何网址：授权链接与验证页都由运行时数据给出。
