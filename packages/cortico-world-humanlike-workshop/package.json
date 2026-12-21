@@ -24,7 +24,10 @@
     "displayName": "人味工坊",
     "describe": "describe.json",
     "webUiClient": "webui/client.js",
-    "tags": []
+    "tags": [
+      "sensitive-data",
+      "injection-risk"
+    ]
   },
   "files": [
     "src",
