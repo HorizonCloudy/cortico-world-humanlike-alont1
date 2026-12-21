@@ -55,6 +55,8 @@ interface HarnessOptions {
   readonly clock?: ManualClock;
   readonly grants?: readonly GrantSeed[];
   readonly packVersion?: string;
+  /** 面板键：写一个最小合法面板文件，供模块的 enabledBy 引用。 */
+  readonly panelKeys?: readonly string[];
   /** 测试缝：按写权复读阶段翻转旧世界启用位。 */
   readonly readLegacyGate?: (botDir: string, phase: WritePhase) => LegacyGate;
   /** 程序目录：默认用真实包目录；要造内置包时换临时目录。 */
@@ -90,7 +92,11 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
   const clock = options.clock ?? new ManualClock();
   const packsRoot = join(dataDir, 'humanlike-remake', 'packs');
   const modules = options.modules ?? [guardedModule(['lookup_local', 'net_query', 'local_peek'])];
-  writePack(packsRoot, { modules, version: options.packVersion ?? PACK_VERSION });
+  writePack(packsRoot, {
+    modules,
+    version: options.packVersion ?? PACK_VERSION,
+    ...(options.panelKeys === undefined ? {} : { panelKeys: options.panelKeys }),
+  });
 
   const settingsPath = join(dataDir, 'humanlike-remake', 'settings.json');
   if (options.grants !== undefined && options.grants.length > 0) {
@@ -844,6 +850,20 @@ test('授权台账坏时 fail-closed：A 与 B 都拒绝，且不新建待确认
   assert.ok(isFailed(b));
   assert.match(textOf(b), /授权台账不可读/);
   assert.equal(existsSync(h.pendingPath), false, '台账不可读时不登记新请求');
+});
+
+test('授权台账文件还不存在时，首次写入会创建它，不当成坏档', async (t) => {
+  const h = await harness(t, {
+    modules: [{ ...guardedModule(['net_query']), enabledBy: 'guarded.enabled' }],
+    panelKeys: ['guarded.enabled'],
+    levels: { net_query: 'B' },
+  });
+  await turn(h.host);
+  assert.equal(existsSync(h.settingsPath), false, '前置：台账文件还不存在');
+
+  await h.invoke('setModule', { key: `${MODULE_ID}.enabled`, enabled: true });
+
+  assert.equal(existsSync(h.settingsPath), true, '首次写入创建台账文件');
 });
 
 /* ── 级别判定（生产默认，不注入） ────────────────────────────── */
