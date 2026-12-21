@@ -32,6 +32,7 @@ import { FFA_PAIRING_PANEL } from '../src/ffa-pairing/types.ts';
 import { PACK_UI_PANEL } from '../src/pack-ui.ts';
 import { STATE_PANEL } from '../src/declarative-state.ts';
 import { COLLECTIONS_PANEL } from '../src/declarative-collections.ts';
+import { PACKS_PANEL } from '../src/packs/panel.ts';
 import { IMPLEMENTATIONS, type RegisteredImplementation } from '../src/registry.ts';
 import { ImplementationArgError } from '../src/implementations/shared.ts';
 import { IsolationStore } from '../src/reviewed/isolation.ts';
@@ -264,6 +265,7 @@ test('定义与工具：id、中文文案、exec 标 write、调试只读、授�
     PACK_UI_PANEL,
     STATE_PANEL,
     COLLECTIONS_PANEL,
+    PACKS_PANEL,
   ]);
   assert.equal(typeof decl.invoke, 'function', '授权与回执 RPC 经 webUi().invoke 提供');
   const envDoc = decl.promptDocs?.find((doc) => doc.role === 'envPrompt');

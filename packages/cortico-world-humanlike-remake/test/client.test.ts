@@ -19,7 +19,7 @@ import {
   sandboxDocument,
   sandboxNonce,
 } from '../../humanlike-playbook-schema/src/sandbox.ts';
-import { AUTHORIZATION_PANEL } from '../src/index.ts';
+import { AUTHORIZATION_PANEL, PACKS_PANEL } from '../src/index.ts';
 import { PACK_UI_PANEL } from '../src/pack-ui.ts';
 import client from '../webui/client.js';
 import { PACKAGE_DIR } from './helpers/world.ts';
@@ -1168,4 +1168,52 @@ test('声明式渲染器只用文本节点：产物里没有 HTML 注入入口',
   assert.doesNotMatch(source, /\.(innerHTML|outerHTML)\s*=/);
   assert.doesNotMatch(source, /insertAdjacentHTML\s*\(|document\.write\s*\(|createContextualFragment\s*\(/);
   assert.doesNotMatch(source, /\beval\s*\(|new\s+Function\s*\(/);
+});
+
+test('包管理面板：挂载先列包，且只经面板 RPC', async () => {
+  const ui = {
+    h: () => stubNode(),
+    sheet: () => ({ el: stubNode(), body: stubNode(), note: stubNode(), desc: null }),
+    section: () => stubNode(),
+    rowbar: () => stubNode(),
+    button: () => stubNode(),
+    msgline: () => stubNode(),
+    placeholder: () => stubNode(),
+    input: () => stubNode(),
+    textarea: () => stubNode(),
+    select: () => stubNode(),
+    checkbox: () => ({ el: stubNode(), checked: false, setChecked: () => {} }),
+    field: (_label: string, control: unknown) => control,
+    disable: () => ({ dispose: () => {} }),
+  };
+  const calls: string[] = [];
+  const ctx = {
+    ui,
+    root: stubNode(),
+    invoke: async (method: string) => {
+      calls.push(method);
+      if (method !== 'list') return {};
+      return {
+        total: 0,
+        offset: 0,
+        limit: 20,
+        packs: [],
+        composition: {
+          source: 'legacy',
+          path: 'composition.json',
+          error: null,
+          advice: null,
+          legacyActivePack: '',
+          document: { formatVersion: 1, primary: '', extensions: [], overrides: [] },
+          slots: [],
+          lines: [],
+          writable: true,
+          blockedReason: null,
+        },
+      };
+    },
+  };
+  await client.panels[PACKS_PANEL]?.mount(ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ['list']);
 });

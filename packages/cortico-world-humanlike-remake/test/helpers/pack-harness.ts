@@ -39,6 +39,8 @@ export interface PackHarnessOptions {
   readonly packageDir?: string;
   readonly clock?: Clock;
   readonly fetch?: FetchPort;
+  /** @internal 网址导入的 DNS 解析；缺省真实解析。 */
+  readonly resolveHost?: (host: string) => Promise<readonly string[]>;
   /** 宿主密钥读/写端口；FFA 配对用例注入。 */
   readonly secret?: (name: string) => string;
   readonly storeSecret?: (name: string, value: string) => void;
@@ -75,6 +77,7 @@ export async function packHarness(t: TestContext, options: PackHarnessOptions): 
     timezone: 'UTC',
     ...(options.clock === undefined ? {} : { clock: options.clock }),
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+    ...(options.resolveHost === undefined ? {} : { resolveHost: options.resolveHost }),
     ...(options.secret === undefined ? {} : { secret: options.secret }),
     ...(options.storeSecret === undefined ? {} : { storeSecret: options.storeSecret }),
     ...(options.implementations === undefined ? {} : { implementations: options.implementations }),

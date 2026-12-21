@@ -229,6 +229,14 @@ export { compareSemver, isSemver, parseSemver } from './packs/semver.ts';
 export type { SemverParts } from './packs/semver.ts';
 export { overridesPath, readOverrides, writeOverrides } from './packs/overrides.ts';
 export type { OverridesSnapshot, PackOverrideRecord, PackOverridesFile } from './packs/overrides.ts';
+export { PACKS_PANEL, PacksPanel, parseImportSource } from './packs/panel.ts';
+export type {
+  PacksPanelPorts,
+  UrlImportAuthorization,
+  CompositionImpact,
+  PackListEntry,
+  PackSummaryView,
+} from './packs/panel.ts';
 export { TURN_NOTE_TYPE } from './turn.ts';
 export { PROACTIVE_DEFAULTS, PROACTIVE_LIMITS } from './proactive/config.ts';
 export type { ProactiveConfig } from './proactive/config.ts';

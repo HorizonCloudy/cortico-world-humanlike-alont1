@@ -65,6 +65,7 @@ import {
   parseComposition,
 } from 'humanlike-playbook-schema';
 import type {
+  CompositionDocument,
   CompositionIssue,
   DeclarativeTool,
   EventEmission,
@@ -153,6 +154,14 @@ import { TurnNotePump } from './note-pump.ts';
 import { PackPrefixCache } from './prefix.ts';
 import { resolveComposition, writeComposition, type ResolvedComposition } from './packs/composition.ts';
 import { loadCompositionMounts, type MountedPacks } from './packs/mounts.ts';
+import { PackManager } from './packs/manager.ts';
+import { PACKS_PANEL, PacksPanel, type UrlImportAuthorization } from './packs/panel.ts';
+import type {
+  PackImportAuthorization,
+  PackImportAuthorizationRequest,
+} from './packs/import.ts';
+import { privateLeakOf } from './implementations/shared.ts';
+import type { ResolveHost } from './implementations/corpus/url.ts';
 import {
   RECEIPTS_PANEL,
   ReceiptStore,
@@ -349,6 +358,11 @@ export interface HumanlikeRemakeOptions {
    */
   readonly fetch?: FetchPort;
   /**
+   * @internal 测试缝：网址导入的 DNS 解析；缺省用真实解析。
+   * 只在测试里注入，生产不传。
+   */
+  readonly resolveHost?: ResolveHost;
+  /**
    * 宿主密钥读取（WorldContext.secret）：完整性签名用它，FFA 配对凭据也读它。
    * 缺省或返回空串时退回 0600 本地密钥文件，并明确告警。
    */
@@ -459,6 +473,10 @@ export class HumanlikeRemakeWorld implements World {
   private readonly ledger: AuthorizationLedger;
   private readonly pending: PendingStore;
   private readonly authorization: AuthorizationService;
+  /** 包的安装/替换/升级事务（面板 RPC 是它唯一的驱动者）。 */
+  private readonly packManager: PackManager;
+  /** 包管理面板（#67）：列表、选包、组合、四源导入、替换与卸载。 */
+  private readonly packsPanel: PacksPanel;
   /** 旧配置与旧档的一次性导入：只读旧命名空间，只写壳自己的设置与导入目录。 */
   private readonly legacy: LegacyImporter;
   private readonly receipts: ReceiptStore;
@@ -595,6 +613,39 @@ export class HumanlikeRemakeWorld implements World {
       enablement: () => this.enablement.get(),
       migration: () => this.lastMigration,
     });
+    this.implementations = opts.implementations ?? IMPLEMENTATIONS;
+    // 包管理（#67）：安装/替换/升级事务与面板。写权闸、授权服务、待确认队列
+    // 都复用同一份实例；面板不自己判写权，也不自己画「已授权」。
+    this.packManager = new PackManager({
+      packageDir: opts.packageDir,
+      dataDir: opts.dataDir,
+      packsRoot: opts.cfg.packsRoot,
+      ledger: this.ledger,
+      pending: this.pending,
+      clock: this.clock,
+      assertWritable: () => this.writerBlocked('panel'),
+      fetch: this.fetchPort,
+      authorizeImport: (request) => this.authorizePackImport(request),
+      privateLeakCheck: (text) => this.privateLeakCheckForPanel(text),
+      ...(opts.resolveHost === undefined ? {} : { resolveHost: opts.resolveHost }),
+    });
+    this.packsPanel = new PacksPanel({
+      dataDir: opts.dataDir,
+      packageDir: opts.packageDir,
+      packsRoot: resolvePacksRoot(opts.dataDir, opts.cfg.packsRoot),
+      manager: this.packManager,
+      clock: this.clock,
+      composition: () => this.composition,
+      mounts: () => this.mounts,
+      saveComposition: (document) => this.writeCompositionDocument(document),
+      resetComposition: () => this.writeCompositionLegacySingle(),
+      refresh: () => this.refresh(),
+      writeBlocked: () => this.writerBlocked('panel'),
+      authorizeUrlImport: (url) => this.authorizeUrlImport(url),
+      privateLeakCheck: (text) => this.privateLeakCheckForPanel(text),
+      moduleBlocked: (pack, module) => this.moduleDisabledReason(pack, module),
+      implementations: this.implementations,
+    });
     // 导入只写壳自己的命名空间；写权守卫与其它写点共用同一道闸，每个写点前复读。
     this.legacy = new LegacyImporter({
       botDir: opts.botDir,
@@ -688,9 +739,7 @@ export class HumanlikeRemakeWorld implements World {
       proactive: this.proactive,
       timeRules: this.timeRules,
     });
-    this.implementations = opts.implementations ?? IMPLEMENTATIONS;
     // 组合先从壳自有设置档读（含 HMAC 校验与旧 activePack 迁移），再逐槽位挂载。
-    // 坏档不在这里抛错：退回 activePack 单包，原因留在 composition.error，面板可见。
     this.composition = resolveComposition({
       dataDir: opts.dataDir,
       activePack: opts.cfg.activePack,
@@ -2981,6 +3030,12 @@ export class HumanlikeRemakeWorld implements World {
           description:
             '浏览模块声明的数据集合：搜索、分页、单条查看、按作用域增改、导出与清除；删除先记墓碑，写操作过写权与模块停用判据，包级范围需显式确认。',
         },
+        {
+          id: PACKS_PANEL,
+          title: '包管理',
+          description:
+            '列出内置与用户包、当前组合槽位、版本、来源、挂载状态与最近错误；设置主包、编辑组合并预览受影响的模块与权限；四源导入（本地、网址、粘贴、FFA 信封）先预览包身份/版本/权限差异/代码文件/签名与信任/隔离级别，再一次令牌确认安装、替换或卸载。卸载只撤出组合并回收运行态，不删包数据。',
+        },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
       config: [HUMANLIKE_REMAKE_CONFIG_GROUP],
@@ -3033,6 +3088,9 @@ export class HumanlikeRemakeWorld implements World {
     if (panel === HUMANIZER_PANEL) return this.invokeHumanizerPanelRpc(method, args);
     if (panel === STATE_PANEL) return this.invokeStatePanelRpc(method, args);
     if (panel === COLLECTIONS_PANEL) return this.invokeCollectionsPanelRpc(method, args);
+    // 包管理（#67）：列表/组合/导入/替换/卸载。写方法在面板内部逐写点复读写权；
+    // 网址导入的 B 级授权与私人原话核对复用壳的授权服务与当轮上下文。
+    if (panel === PACKS_PANEL) return this.packsPanel.invoke(method, args);
     // FFA 配对：联网每次显式同意；凭据只在确认后写宿主密钥，回执不含令牌。
     // confirm / release 写宿主密钥，因此和其它面板写操作过同一道写权闸。
     if (panel === FFA_PAIRING_PANEL) {
@@ -4398,12 +4456,11 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /**
-   * 保存组合档：先过共享校验器（覆盖只能指向已声明的包），再签名并原子落盘。
-   * 写操作过写权闸；保存后立即重读并刷新，坏档不可能从未经校验的输入产生。
+   * 校验并写组合档（签名、原子落盘），不刷新。
+   * 授权面板与包管理面板的保存共用这一份；每个写点前过写权闸。
    */
-  private saveCompositionRpc(args: unknown[]): unknown {
+  private writeCompositionDocument(document: unknown): CompositionDocument {
     this.assertPresetWritable();
-    if (args.length !== 1) throw new Error('saveComposition 只接受一个参数（组合文档）');
     const issueText = (issues: readonly CompositionIssue[]): string =>
       issues
         .map(
@@ -4411,7 +4468,7 @@ export class HumanlikeRemakeWorld implements World {
             `${issue.code}${issue.field === undefined ? '' : ` ${issue.field}`}：${issue.message}`,
         )
         .join('；');
-    const first = parseComposition(args[0]);
+    const first = parseComposition(document);
     if (!first.ok) throw new Error(`组合档不合法：${issueText(first.issues)}`);
     const second = parseComposition(first.composition, {
       knownPackIds: compositionPackIds(first.composition),
@@ -4423,6 +4480,27 @@ export class HumanlikeRemakeWorld implements World {
       this.integrity,
       this.opts.cfg.compositionFile ?? '',
     );
+    return second.composition;
+  }
+
+  /** 把组合档改写成 activePack 的单包组合（回滚路径）；不刷新。 */
+  private writeCompositionLegacySingle(): void {
+    this.assertPresetWritable();
+    writeComposition(
+      this.opts.dataDir,
+      legacyComposition(this.opts.cfg.activePack),
+      this.integrity,
+      this.opts.cfg.compositionFile ?? '',
+    );
+  }
+
+  /**
+   * 保存组合档：先过共享校验器（覆盖只能指向已声明的包），再签名并原子落盘。
+   * 写操作过写权闸；保存后立即重读并刷新，坏档不可能从未经校验的输入产生。
+   */
+  private saveCompositionRpc(args: unknown[]): unknown {
+    if (args.length !== 1) throw new Error('saveComposition 只接受一个参数（组合文档）');
+    this.writeCompositionDocument(args[0]);
     this.refresh();
     return this.compositionSnapshot();
   }
@@ -4432,15 +4510,104 @@ export class HumanlikeRemakeWorld implements World {
    * 这是契约要求的迁移与回滚路径：activePack 语义不变，组合档可随时被它覆盖。
    */
   private resetCompositionRpc(): unknown {
-    this.assertPresetWritable();
-    writeComposition(
-      this.opts.dataDir,
-      legacyComposition(this.opts.cfg.activePack),
-      this.integrity,
-      this.opts.cfg.compositionFile ?? '',
-    );
+    this.writeCompositionLegacySingle();
     this.refresh();
     return this.compositionSnapshot();
+  }
+
+  /* ── 包管理面板的授权与私人原话核对（#67） ───────────────────── */
+
+  /**
+   * 网址导入的 B 级授权：用授权服务的同一套判定与台账，不画「已授权」。
+   * - 没有主包：没有可登记请求的包身份，直接拒绝；
+   * - 已有 B 级常驻授权：放行（B 的范围是本次启用期）；
+   * - 否则登记/复用一条待确认请求，返回 requestId，让用户去授权面板确认。
+   * 只读时不登记：待确认队列本身也是写点。
+   */
+  private authorizeUrlImport(url: string): UrlImportAuthorization {
+    const blocked = this.writerBlocked('panel');
+    if (blocked !== undefined) return { ok: false, reason: `只读：${blocked}` };
+    const pack = this.mounts.primary;
+    if (pack === undefined) {
+      return { ok: false, reason: '没有挂载主包，无法登记网址导入的 B 级授权请求；先启用一个包' };
+    }
+    const tool = this.urlImportToolRef(pack);
+    // B 级范围是启用期，与会话无关。
+    if (this.authorization.hasStandingGrant(tool, 'B', '')) return { ok: true };
+    const decision = this.authorization.decide({
+      tool,
+      sessionId: '',
+      level: 'B',
+      reason: `从网址导入 Playbook 包（联网一次）：${url}`,
+    });
+    if (decision.state === 'authorized') return { ok: true };
+    if (decision.state === 'pending' || decision.state === 'denied') {
+      return {
+        ok: false,
+        reason:
+          `网址导入需要 B 级授权：请在「授权」面板确认请求 ${decision.request.id} 后再预览` +
+          `${decision.state === 'denied' ? '（上次被拒绝，可重新发起）' : ''}。`,
+        requestId: decision.request.id,
+      };
+    }
+    return { ok: false, reason: `无法登记 B 级授权请求：${decision.reason}` };
+  }
+
+  /** PackManager 的网址导入授权端口：只复核已有 B 级授权，不登记新请求。 */
+  private authorizePackImport(request: PackImportAuthorizationRequest): PackImportAuthorization {
+    void request;
+    const pack = this.mounts.primary;
+    if (pack === undefined) return { ok: false, reason: '没有挂载主包，无法核对 B 级授权' };
+    return this.authorization.hasStandingGrant(this.urlImportToolRef(pack), 'B', '')
+      ? { ok: true }
+      : { ok: false, reason: '网址导入需要 B 级授权（尚未确认）' };
+  }
+
+  /** 包导入的授权载体：以当前主包身份登记 B 级请求（B 的范围仍是启用期）。 */
+  private urlImportToolRef(pack: LoadedPack): ToolRef {
+    return {
+      pack: { id: pack.playbook.id, version: pack.playbook.version },
+      toolId: 'packs.import_url',
+    };
+  }
+
+  /**
+   * 面板里的私人原话核对：没有当轮工具上下文，就用本进程收到的各会话最近一批来信
+   * 逐会话核对（比只查一个会话更保守）。一个上下文都没有时 fail-closed。
+   */
+  private privateLeakCheckForPanel(text: string): string | undefined {
+    const host = this.host;
+    if (host === undefined) {
+      return '无法核对是否含当前会话的私人原话（世界未启动），不把它发出去。';
+    }
+    const contexts = [...this.turns.values()];
+    if (contexts.length === 0) {
+      return (
+        '无法核对是否含当前会话的私人原话（还没有收到任何来信上下文），不把它发出去。' +
+        '只查本地数据，或换成要查的那个词本身。'
+      );
+    }
+    for (const turn of contexts) {
+      let leak: string | undefined;
+      try {
+        leak = privateLeakOf(
+          {
+            store: host.store,
+            sessionId: turn.sessionKey,
+            beforeCursor: turn.fromCursor,
+            senderKeys: turn.senderKeys,
+            speakerIds: turn.speakerIds,
+            triggers: turn.triggers,
+          },
+          text,
+        );
+      } catch (error) {
+        // 读事件库失败也 fail-closed：没核对过的文字不出去。
+        return `无法核对是否含当前会话的私人原话（${messageOf(error)}），不把它发出去。`;
+      }
+      if (leak !== undefined) return leak;
+    }
+    return undefined;
   }
 
   /** 面板可见的已挂载工具：id、级别、说明与权限（组合下逐包列出）。 */

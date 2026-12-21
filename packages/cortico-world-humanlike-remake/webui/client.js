@@ -26,6 +26,7 @@ const PROACTIVE = 'proactive';
 const PACK_UI = 'pack-ui';
 const STATE = 'state';
 const COLLECTIONS = 'collections';
+const PACKS = 'packs';
 
 function scopeText(scope) {
   if (!scope || typeof scope !== 'object') return '未知范围';
@@ -3439,6 +3440,554 @@ function mountPackUi(ctx) {
   void load();
 }
 
+/**
+ * 包管理面板（#67）：列表、选主包、组合编辑（先预览再保存）、四源导入、卸载。
+ *
+ * 所有判定都在壳的 RPC 里：写权、包/模块停用、签名与信任、权限差异、一次性令牌。
+ * 这里只建元素与文本节点，只经 ctx.invoke 调用；不做任何网络、文件或存储访问。
+ */
+function mountPacks(ctx) {
+  const { ui, root } = ctx;
+  const sheet = ui.sheet({
+    title: '包管理',
+    desc: '列表、选包、组合、导入、替换与卸载。导入与卸载都要先预览，再一次令牌确认；卸载只删包目录，不删包数据。',
+  });
+  root.append(sheet.el);
+
+  const status = ui.msgline();
+  const { showError, showOk, call, act } = panelKit(ctx, status);
+
+  /* ── 包列表 ── */
+  let offset = 0;
+  let limit = 20;
+  const listBox = ui.h('div');
+  const compositionBox = ui.h('div');
+  const limitInput = ui.input({
+    value: String(limit),
+    placeholder: '每页条数（1–100）',
+    onInput: (value) => {
+      limit = Number(value);
+    },
+  });
+  const prevButton = ui.button('上一页', {
+    size: 'sm',
+    onClick: () => {
+      offset = Math.max(0, offset - limit);
+      void loadList();
+    },
+  });
+  const nextButton = ui.button('下一页', {
+    size: 'sm',
+    onClick: () => {
+      offset += limit;
+      void loadList();
+    },
+  });
+  const refreshButton = ui.button('刷新', { size: 'sm', onClick: () => void loadList() });
+  const listBar = ui.rowbar();
+  listBar.append(limitInput, prevButton, nextButton, refreshButton, status);
+
+  const listSection = ui.section(
+    '已安装包',
+    '内置与用户包、当前组合槽位、版本、来源、挂载状态与最近错误；每包一份状态摘要。',
+  );
+  listSection.append(listBar, compositionBox, listBox);
+
+  /* ── 组合编辑：预览后保存 ── */
+  const draft = { primary: '', extensions: '', overrides: '' };
+  let compositionToken = null;
+  let prefilled = false;
+  const primaryInput = ui.input({
+    value: '',
+    placeholder: '主包 id（留空 = 不挂载主包）',
+    onInput: (value) => {
+      draft.primary = value;
+    },
+  });
+  const extensionsInput = ui.input({
+    value: '',
+    placeholder: '扩展：id1,id2:off（逗号分隔；:off = 停用）',
+    onInput: (value) => {
+      draft.extensions = value;
+    },
+  });
+  const overridesInput = ui.textarea({
+    rows: 3,
+    value: '',
+    placeholder:
+      '覆盖：JSON 数组（可留空），如 [{"kind":"module-id","key":"x","packId":"p","packVersion":"1.0.0","action":"keep"}]',
+    onInput: (value) => {
+      draft.overrides = value;
+    },
+  });
+  const previewBox = ui.h('div');
+  const previewButton = ui.button('预览组合', {
+    size: 'sm',
+    onClick: () =>
+      act(previewButton, async () => {
+        const result = await call('previewComposition', [parseDraft()]);
+        compositionToken = result.token;
+        previewBox.replaceChildren();
+        for (const line of result.lines) previewBox.append(ui.h('div', null, line));
+        previewBox.append(ui.h('div', null, `令牌 ${result.expiresAt} 过期；保存后失效。`));
+        showOk(
+          result.writable ? '预览已生成：确认后点「保存组合」。' : `预览已生成，但当前只读：${result.blockedReason}`,
+        );
+      }),
+  });
+  const saveCompositionButton = ui.button('保存组合', {
+    size: 'sm',
+    onClick: () =>
+      act(saveCompositionButton, async () => {
+        if (compositionToken === null) throw new Error('先预览组合，再保存（令牌一次性）');
+        await call('saveComposition', [{ document: parseDraft(), token: compositionToken }]);
+        compositionToken = null;
+        previewBox.replaceChildren();
+        showOk('组合已保存并生效。');
+        await loadList();
+      }),
+  });
+  const resetButton = ui.button('回退单包', {
+    size: 'sm',
+    variant: 'danger',
+    onClick: () =>
+      act(resetButton, async () => {
+        if (typeof confirm === 'function' && !confirm('把组合档改写成 activePack 的单包组合？')) return;
+        await call('resetComposition', []);
+        compositionToken = null;
+        previewBox.replaceChildren();
+        showOk('已回退为单包组合。');
+        await loadList();
+      }),
+  });
+  const compositionEditor = ui.rowbar();
+  compositionEditor.append(
+    ui.field('主包', primaryInput),
+    ui.field('扩展', extensionsInput),
+    ui.field('覆盖（JSON）', overridesInput),
+    previewButton,
+    saveCompositionButton,
+    resetButton,
+  );
+  const compositionSection = ui.section(
+    '组合',
+    '主包 + 扩展 + 覆盖；保存前先预览受影响的模块与权限。保存写入壳自有设置档（带 HMAC），并立即重挂载。',
+  );
+  compositionSection.append(compositionEditor, previewBox);
+
+  /* ── 导入 / 替换 ── */
+  const SOURCE_HINTS = {
+    paste: '粘贴单文件 bundle 文本（JSON）。',
+    local: '本地包目录或单文件 bundle 的路径。',
+    url: '网址（只 http/https；先经 B 级授权，再核对私人原话，最后才出网）。',
+    ffa: 'FFA 信封：JSON 对象或信封文本；只取文本并核对 sha256。',
+  };
+  let sourceKind = 'paste';
+  let replaceBuiltin = false;
+  let acceptNewKey = false;
+  let isolation = 'worker';
+  let importToken = null;
+  const sourceHint = ui.h('div', null, SOURCE_HINTS[sourceKind]);
+  const sourceSelect = ui.select({
+    value: sourceKind,
+    options: [
+      { value: 'paste', label: '粘贴文本' },
+      { value: 'local', label: '本地路径' },
+      { value: 'url', label: '网址' },
+      { value: 'ffa', label: 'FFA 信封' },
+    ],
+    onChange: (value) => {
+      sourceKind = value;
+      sourceHint.textContent = SOURCE_HINTS[value] ?? '';
+    },
+  });
+  const sourceInput = ui.textarea({
+    rows: 5,
+    value: '',
+    placeholder: '粘贴 bundle 文本 / 本地路径 / 网址 / FFA 信封',
+  });
+  const replaceCheck = ui.checkbox('同 id 时显式替换内置包（先预览）', { checked: false });
+  const acceptKeyCheck = ui.checkbox('接受首次见到的作者公钥（预览后固定）', { checked: false });
+  const isolationSelect = ui.select({
+    value: isolation,
+    options: [
+      { value: 'worker', label: '隔离：worker（默认）' },
+      { value: 'subprocess', label: '隔离：子进程' },
+      { value: 'block', label: '隔离：阻断' },
+    ],
+    onChange: (value) => {
+      isolation = value;
+    },
+  });
+  const importPreviewBox = ui.h('div');
+  const previewImportButton = ui.button('预览导入', {
+    size: 'sm',
+    onClick: () =>
+      act(previewImportButton, async () => {
+        replaceBuiltin = replaceCheck.checked === true;
+        acceptNewKey = acceptKeyCheck.checked === true;
+        const result = await call('importPlan', [
+          { source: sourceArg(), replaceBuiltin, acceptNewKey },
+        ]);
+        importPreviewBox.replaceChildren();
+        if (result.ok !== true) {
+          importToken = null;
+          importPreviewBox.append(ui.h('div', null, `未生成预览：${result.code}：${result.reason}`));
+          if (result.replaceBuiltinRequired === true) {
+            importPreviewBox.append(
+              ui.h('div', null, '这是同 id 内置包：勾选「显式替换内置包」后重新预览。'),
+            );
+          }
+          if (result.requestId !== undefined) {
+            importPreviewBox.append(
+              ui.h('div', null, `B 级授权请求 ${result.requestId}：到「授权」面板确认后再预览。`),
+            );
+          }
+          return;
+        }
+        importToken = result.preview.token;
+        renderImportPreview(result.preview);
+      }),
+  });
+  const applyImportButton = ui.button('确认安装', {
+    size: 'sm',
+    onClick: () =>
+      act(applyImportButton, async () => {
+        if (importToken === null) throw new Error('先预览导入，再确认安装（令牌一次性）');
+        const result = await call('importApply', [{ token: importToken, isolation }]);
+        importToken = null;
+        if (result.ok !== true) {
+          showError(`安装失败：${result.reason ?? '原因未知'}`);
+          return;
+        }
+        showOk(
+          `已${result.action === 'install' ? '安装' : result.action === 'replace-builtin' ? '替换内置包并安装' : result.action} ` +
+            `${result.id}@${result.version}；旧授权迁移 ${result.migratedGrants} 条、作废 ${result.revokedGrants} 条。`,
+        );
+        importPreviewBox.replaceChildren();
+        await loadList();
+      }),
+  });
+  const cancelImportButton = ui.button('取消预览', {
+    size: 'sm',
+    onClick: () =>
+      act(cancelImportButton, async () => {
+        if (importToken === null) return;
+        await call('importCancel', [{ token: importToken }]);
+        importToken = null;
+        importPreviewBox.replaceChildren();
+        showOk('已取消这次预览。');
+      }),
+  });
+  const importRow = ui.rowbar();
+  importRow.append(sourceSelect, sourceHint);
+  const importActions = ui.rowbar();
+  importActions.append(isolationSelect, previewImportButton, applyImportButton, cancelImportButton);
+  const importSection = ui.section(
+    '导入 / 替换',
+    '四源：本地、网址、粘贴、FFA 信封。预览含包身份、版本、权限新增/移除/扩大/缩小、工具增删、代码文件、签名与信任、隔离级别；同 id 覆盖必须显式勾选。',
+  );
+  importSection.append(
+    importRow,
+    sourceInput,
+    replaceCheck.el,
+    acceptKeyCheck.el,
+    importActions,
+    importPreviewBox,
+  );
+
+  /* ── 卸载 ── */
+  let uninstallId = '';
+  let uninstallToken = null;
+  const uninstallInput = ui.input({
+    value: '',
+    placeholder: '要卸载的用户包 id',
+    onInput: (value) => {
+      uninstallId = value;
+    },
+  });
+  const uninstallPreviewBox = ui.h('div');
+  const uninstallPreviewButton = ui.button('预览卸载', {
+    size: 'sm',
+    onClick: () =>
+      act(uninstallPreviewButton, async () => {
+        const result = await call('uninstallPlan', [{ packId: uninstallId.trim() }]);
+        uninstallPreviewBox.replaceChildren();
+        if (result.ok !== true) {
+          uninstallToken = null;
+          uninstallPreviewBox.append(ui.h('div', null, `${result.code}：${result.reason}`));
+          return;
+        }
+        uninstallToken = result.preview.token;
+        for (const line of result.preview.lines) uninstallPreviewBox.append(ui.h('div', null, line));
+        uninstallPreviewBox.append(
+          ui.h(
+            'div',
+            null,
+            result.preview.writable ? '写权：可写' : `写权：只读（${result.preview.blockedReason}）`,
+          ),
+        );
+        if (result.preview.readError !== null) {
+          uninstallPreviewBox.append(ui.h('div', null, result.preview.readError));
+        }
+      }),
+  });
+  const uninstallApplyButton = ui.button('确认卸载', {
+    size: 'sm',
+    variant: 'danger',
+    onClick: () =>
+      act(uninstallApplyButton, async () => {
+        if (uninstallToken === null) throw new Error('先预览卸载，再确认（令牌一次性）');
+        if (
+          typeof confirm === 'function' &&
+          !confirm('卸载只删包目录；包数据、授权、回执与替换台账都保留。继续？')
+        ) {
+          return;
+        }
+        const result = await call('uninstallApply', [{ token: uninstallToken }]);
+        uninstallToken = null;
+        if (result.ok !== true) {
+          showError(`卸载未完成：${result.reason ?? '原因未知'}`);
+          await loadList();
+          return;
+        }
+        showOk(
+          `已卸载 ${result.id}${result.deletedDirectory ? '（包目录已删）' : ''}；` +
+            '包数据、授权、回执与替换台账保留。',
+        );
+        uninstallPreviewBox.replaceChildren();
+        await loadList();
+      }),
+  });
+  const uninstallActions = ui.rowbar();
+  uninstallActions.append(uninstallInput, uninstallPreviewButton, uninstallApplyButton);
+  const uninstallSection = ui.section(
+    '卸载',
+    '只卸用户包；内置包不可卸。先移出组合并 refresh 回收运行态，再删包目录；state/collections、授权、回执、替换台账一律不删。',
+  );
+  uninstallSection.append(uninstallActions, uninstallPreviewBox);
+
+  sheet.body.append(listSection, compositionSection, importSection, uninstallSection);
+
+  /* ── 渲染与调用 ── */
+
+  function parseDraft() {
+    const extensions = draft.extensions
+      .split(',')
+      .map((item) => item.trim())
+      .filter((item) => item !== '')
+      .map((item) => {
+        const off = item.endsWith(':off');
+        return { id: off ? item.slice(0, -4) : item, enabled: !off };
+      });
+    let overrides = [];
+    if (draft.overrides.trim() !== '') {
+      try {
+        overrides = JSON.parse(draft.overrides);
+      } catch (error) {
+        throw new Error(`覆盖不是合法 JSON：${String(error)}`);
+      }
+    }
+    return { formatVersion: 1, primary: draft.primary.trim(), extensions, overrides };
+  }
+
+  function sourceArg() {
+    const text = sourceInput.value ?? '';
+    if (sourceKind === 'local') return { kind: 'local', path: text.trim() };
+    if (sourceKind === 'url') return { kind: 'url', url: text.trim() };
+    if (sourceKind === 'paste') return { kind: 'paste', text };
+    const trimmed = text.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        return { kind: 'ffa', envelope: JSON.parse(trimmed) };
+      } catch {
+        // 不是 JSON：当信封字符串交给壳。
+      }
+    }
+    return { kind: 'ffa', envelope: text };
+  }
+
+  function renderImportPreview(preview) {
+    importPreviewBox.append(ui.h('strong', null, preview.summary));
+    importPreviewBox.append(
+      ui.h(
+        'div',
+        null,
+        `动作 ${preview.action} · ${preview.id}@${preview.version} · 来源 ${preview.source} · 令牌 ${preview.expiresAt} 过期`,
+      ),
+    );
+    if (preview.current !== null) {
+      importPreviewBox.append(
+        ui.h(
+          'div',
+          null,
+          `当前：${preview.current.id}@${preview.current.version}（${preview.current.origin}）`,
+        ),
+      );
+    }
+    if (preview.meta !== null) {
+      importPreviewBox.append(ui.h('div', null, `元信息：${JSON.stringify(preview.meta)}`));
+    }
+    for (const line of preview.lines) importPreviewBox.append(ui.h('div', null, line));
+    const diff = preview.permissionDiff;
+    importPreviewBox.append(
+      ui.h(
+        'div',
+        null,
+        `权限：新增 ${diff.added.length} · 移除 ${diff.removed.length} · 扩大 ${diff.broadened.length} · 缩小 ${diff.narrowed.length} · 工具 +${diff.toolsAdded.length}/-${diff.toolsRemoved.length}`,
+      ),
+    );
+    if (preview.review !== null) {
+      importPreviewBox.append(
+        ui.h(
+          'div',
+          null,
+          `签名：${preview.review.signature} · 信任：${preview.review.trust}` +
+            `${preview.review.publicKey === null ? '' : ` · 公钥 ${preview.review.publicKey}`}`,
+        ),
+      );
+      importPreviewBox.append(
+        ui.h(
+          'div',
+          null,
+          `代码文件：${preview.review.codeFiles.length === 0 ? '无' : preview.review.codeFiles.join('、')}` +
+            `${preview.review.isolation === null ? '' : ` · 隔离：${preview.review.isolation.level}${preview.review.isolation.needsPrompt ? '（需确认）' : ''}`}`,
+        ),
+      );
+      importPreviewBox.append(detailBlock(ui, '安装预览全文', preview.review.previewText));
+    }
+    importPreviewBox.append(detailBlock(ui, '授权迁移', preview.grantMigration.lines.join('\n')));
+  }
+
+  function slotText(entry) {
+    if (entry.composition === null) return '不在组合';
+    return `${entry.composition.role === 'primary' ? '主包' : '扩展'}${entry.composition.enabled ? '' : '（停用）'}`;
+  }
+
+  function packRow(entry) {
+    const box = ui.h('div');
+    box.append(ui.h('strong', null, `${entry.id}${entry.version === null ? '' : `@${entry.version}`}`));
+    box.append(
+      ui.h(
+        'div',
+        null,
+        `来源：${entry.effectiveOrigin === 'builtin' ? '内置' : entry.effectiveOrigin === 'user' ? '用户' : '未安装'}` +
+          ` · 槽位：${slotText(entry)}` +
+          ` · 挂载：${entry.mount === null ? '未在组合' : entry.mount.status}` +
+          `${entry.replaced ? ' · 已批准替换内置包' : ''}`,
+      ),
+    );
+    if (entry.shadowed !== null) {
+      box.append(ui.h('div', null, `被内置包遮挡：${entry.shadowed.reason}`));
+    }
+    if (entry.recentError !== null) box.append(ui.h('div', null, `最近错误：${entry.recentError}`));
+    if (entry.summary !== null) {
+      box.append(
+        ui.h(
+          'div',
+          null,
+          `模块 ${entry.summary.modules} · 工具 ${entry.summary.tools} · 面板项 ${entry.summary.panelItems} · ` +
+            `占用 ${entry.summary.storageBytes} 字节 · 保留期 ${
+              entry.summary.retentionDays === null ? '未声明' : `${entry.summary.retentionDays} 天`
+            }`,
+        ),
+      );
+      for (const blocked of entry.summary.blockedModules) {
+        box.append(ui.h('div', null, `模块停用：${blocked.id}（${blocked.reason}）`));
+      }
+    }
+    const bar = ui.rowbar();
+    const primaryButton = ui.button('设为主包', {
+      size: 'sm',
+      onClick: () =>
+        act(primaryButton, async () => {
+          await call('select', [{ packId: entry.id, role: 'primary' }]);
+          showOk(`已把 ${entry.id} 设为主包。`);
+          await loadList();
+        }),
+    });
+    const extensionButton = ui.button('加入扩展', {
+      size: 'sm',
+      onClick: () =>
+        act(extensionButton, async () => {
+          await call('setExtension', [{ packId: entry.id, enabled: true }]);
+          showOk(`已把 ${entry.id} 加入扩展槽位。`);
+          await loadList();
+        }),
+    });
+    const removeButton = ui.button('移出组合', {
+      size: 'sm',
+      variant: 'danger',
+      onClick: () =>
+        act(removeButton, async () => {
+          await call('setExtension', [{ packId: entry.id, remove: true }]);
+          showOk(`已从扩展槽位移除 ${entry.id}（主包需另设）。`);
+          await loadList();
+        }),
+    });
+    bar.append(primaryButton, extensionButton, removeButton);
+    box.append(bar);
+    return box;
+  }
+
+  function renderComposition(composition) {
+    if (!prefilled) {
+      prefilled = true;
+      draft.primary = composition.document.primary;
+      draft.extensions = composition.document.extensions
+        .map((item) => `${item.id}${item.enabled ? '' : ':off'}`)
+        .join(',');
+      draft.overrides =
+        composition.document.overrides.length === 0
+          ? ''
+          : JSON.stringify(composition.document.overrides, null, 2);
+      primaryInput.value = draft.primary;
+      extensionsInput.value = draft.extensions;
+      overridesInput.value = draft.overrides;
+    }
+    compositionBox.replaceChildren();
+    compositionBox.append(ui.h('div', null, `组合来源：${composition.source} · ${composition.path}`));
+    if (composition.error !== null) {
+      compositionBox.append(ui.h('div', null, `组合档错误：${composition.error}`));
+      if (composition.advice !== null) compositionBox.append(ui.h('div', null, composition.advice));
+    }
+    compositionBox.append(
+      ui.h(
+        'div',
+        null,
+        `主包：${composition.document.primary === '' ? '（无）' : composition.document.primary} · ` +
+          `扩展：${
+            composition.document.extensions.length === 0
+              ? '无'
+              : composition.document.extensions
+                  .map((item) => `${item.id}${item.enabled ? '' : '（停用）'}`)
+                  .join('、')
+          } · 覆盖：${composition.document.overrides.length} 条`,
+      ),
+    );
+    compositionBox.append(
+      ui.h('div', null, `写权：${composition.writable ? '可写' : `只读（${composition.blockedReason}）`}`),
+    );
+  }
+
+  async function loadList() {
+    listBox.replaceChildren();
+    try {
+      const result = await call('list', [{ offset, limit }]);
+      renderComposition(result.composition);
+      listBox.append(
+        ui.h('div', null, `共 ${result.total} 个包，本页 ${result.packs.length} 个（offset ${result.offset}）`),
+      );
+      if (result.packs.length === 0) listBox.append(ui.placeholder('没有包。'));
+      for (const entry of result.packs) listBox.append(packRow(entry));
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  void loadList();
+}
+
 
 /**
  * UI 沙箱规则（与共享 schema 的 sandbox.ts 同一语义，测试逐项对照，防漂移）：
@@ -3793,6 +4342,7 @@ export default {
     [PACK_UI]: { mount: mountPackUi },
     [STATE]: { mount: mountState },
     [COLLECTIONS]: { mount: mountCollections },
+    [PACKS]: { mount: mountPacks },
   },
   sandbox,
 };
