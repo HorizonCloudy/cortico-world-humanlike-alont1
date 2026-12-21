@@ -558,14 +558,16 @@ export class AuthorizationLedger {
 
     this.assertWritable();
     const raw = readJsonFile(this.path);
-    // 文件还不存在是正常状态（首次写入）：从空对象开始建。读不了或不是对象才拒绝。
+    // 文件还不存在是正常状态（首次写入）：按 ensureSettingsFile 同一份最小骨架建，
+    // 保证首次写出的形状读侧（refresh）能过校验；读不了或不是对象才拒绝。
     if (!raw.ok && !raw.missing) {
       throw new Error(`授权台账不可读：${raw.reason}`);
     }
     if (raw.ok && !isRecord(raw.value)) {
       throw new Error('授权台账不可读：设置文件不是对象');
     }
-    const body: Record<string, unknown> = raw.ok && isRecord(raw.value) ? { ...raw.value } : {};
+    const body: Record<string, unknown> =
+      raw.ok && isRecord(raw.value) ? { ...raw.value } : { version: 1, authorizedTools: [] };
     // 空段一律删键：文件里不留 `"modules": {}` 这样的空壳。
     for (const [key, value] of [
       ['modules', change.modules],

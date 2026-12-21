@@ -852,7 +852,7 @@ test('授权台账坏时 fail-closed：A 与 B 都拒绝，且不新建待确认
   assert.equal(existsSync(h.pendingPath), false, '台账不可读时不登记新请求');
 });
 
-test('授权台账文件还不存在时，首次写入会创建它，不当成坏档', async (t) => {
+test('授权台账文件还不存在时，首次写入会创建它，且写出的形状读侧能过', async (t) => {
   const h = await harness(t, {
     modules: [{ ...guardedModule(['net_query']), enabledBy: 'guarded.enabled' }],
     panelKeys: ['guarded.enabled'],
@@ -864,6 +864,17 @@ test('授权台账文件还不存在时，首次写入会创建它，不当成�
   await h.invoke('setModule', { key: `${MODULE_ID}.enabled`, enabled: true });
 
   assert.equal(existsSync(h.settingsPath), true, '首次写入创建台账文件');
+  // 真实宿主打出来的 bug：首次建档漏了 authorizedTools 键，下一次 refresh 判定
+  // 「不是合法设置文件」，模块开关与面板读取全灭。往返必须一起断言，不能只看写了没。
+  const body = JSON.parse(readFileSync(h.settingsPath, 'utf8')) as Record<string, unknown>;
+  assert.ok(Array.isArray(body['authorizedTools']), '新建台账带 authorizedTools 数组（可为空）');
+  // 再走一次写路径：setModule 开头会 refresh，坏形状会在这里炸。
+  await h.invoke('setModule', { key: `${MODULE_ID}.enabled`, enabled: false });
+  const reread = JSON.parse(readFileSync(h.settingsPath, 'utf8')) as {
+    modules?: Record<string, boolean>;
+  };
+  // 落盘键是 moduleSwitchKey 形状：包 id + 面板键。
+  assert.equal(reread.modules?.[`${PACK_ID}/${MODULE_ID}.enabled`], false, '第二次写入读回显式 false');
 });
 
 /* ── 级别判定（生产默认，不注入） ────────────────────────────── */
