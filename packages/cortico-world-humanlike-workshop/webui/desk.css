@@ -1,0 +1,662 @@
+/**
+ * 装订台台面样式（两个 World 各一份，逐字节相同，有测试钉住）。
+ *
+ * 色值逐个取自设计原件的实际填色：墨绿把手条 #13251f / 当前项 #1c382f，
+ * 纸卡 #fbfbfb 顶边 #00a870，盖章绿 #008656，红夹子 #b45950，琥珀 #e9b872。
+ * 三级墨与两种绿比原件取样各深一档：原件值在切割垫上只有 2.8–4.4 的对比度，读不清。
+ * 台面是切割垫细网格，卡片是纸面。纯色平涂，不用材质贴图、不用 canvas、不引依赖。
+ * 红色只给「等你」：别处的危险按钮走深色描边，进了等你抽屉才上红。
+ */
+
+.bd-desk {
+  --bd-ink: #1b1a1e;
+  --bd-ink-2: #5c5c60;
+  --bd-ink-3: #67676b;
+  --bd-paper: #fbfbfb;
+  --bd-paper-hi: #ffffff;
+  --bd-paper-lo: #f6f7f6;
+  --bd-rule: #e3e4e3;
+  --bd-rule-2: #d9dbd9;
+  --bd-rule-3: #ecedec;
+  --bd-edge: #d0d2d0;
+  --bd-edge-2: #aeb0ae;
+  --bd-stamp: #0b7656;
+  --bd-stamp-hi: #00a870;
+  --bd-stamp-2: #008656;
+  --bd-stamp-wash: #e7f5ef;
+  --bd-stamp-wash-2: #ecf3ee;
+  --bd-clip: #b45950;
+  --bd-clip-wash: #f8eae8;
+  --bd-note: #e9b872;
+  --bd-note-ink: #7d5f31;
+  --bd-note-wash: #f6efe3;
+  --bd-bar: #13251f;
+  --bd-bar-current: #1c382f;
+  --bd-bar-ink: #9cbab0;
+  --bd-bar-ink-hi: #ecf3ee;
+  --bd-mat: #e6e9e6;
+  --bd-mat-line: #dfe3df;
+  color: var(--bd-ink);
+  /* 切割垫：两层细网格，纯色平涂。 */
+  background-color: var(--bd-mat);
+  background-image:
+    repeating-linear-gradient(0deg, var(--bd-mat-line) 0 1px, transparent 1px 16px),
+    repeating-linear-gradient(90deg, var(--bd-mat-line) 0 1px, transparent 1px 16px);
+  padding: 14px;
+  border-radius: 14px;
+  font-size: 14px;
+  line-height: 1.6;
+  /* 台面是一座纸岛：宿主切到深色主题时，岛里的宿主控件仍按纸面配色走。
+     不钉这一份，宿主的标题会是近白色、下拉会是深色块，落在白纸上都读不清。
+     值取自宿主自己的浅色方案，三级墨与两种绿按对比度各深一档。派生量要一起钉：
+     它们在 :root 上已经算成深色，改基础量不会让它们重算。 */
+  color-scheme: light;
+  --paper: #f4f5f4;
+  --paper-2: #ecedec;
+  --sheet: #fbfbfb;
+  --sheet-2: #f2f3f2;
+  --sheet-3: #e8e9e8;
+  --ink: #1b1a1e;
+  --ink-soft: #5c5c60;
+  --ink-dim: #67676b;
+  --line: #e3e4e3;
+  --line-2: #d0d2d0;
+  --line-strong: #aeb0ae;
+  --accent: #00a870;
+  --accent-2: #54b494;
+  --on-accent: #082a1e;
+  --ok: #12734f;
+  --warn: #96743b;
+  --danger: #a54a42;
+  --ink-blue: #238268;
+  --violet: #25765e;
+  --agent-surface: #f4f5f4;
+  --world-bg: #f0f1f0;
+  --world-ink: #4a4a4e;
+  --bubble-bg: #e6e9e7;
+  --bubble-ink: #1f2221;
+  --tool-result: #087452;
+  --chart-hit: #19815e;
+  --chart-miss: #96743b;
+  --chart-output: #00a870;
+  --chart-1: #00a870;
+  --chart-2: #54b494;
+  --chart-3: #348f86;
+  --chart-4: #72967f;
+  --chart-5: #b59564;
+  --chart-6: #9b8071;
+  --chart-7: #4a8f9a;
+  --chart-8: #889460;
+  --background: var(--paper);
+  --surface: var(--sheet);
+  --surface-hover: var(--sheet-2);
+  --foreground: var(--ink);
+  --muted-foreground: var(--ink-soft);
+  --border: var(--line);
+  --border-strong: var(--line-2);
+  --hover: color-mix(in srgb, var(--ink) 3.5%, transparent);
+  --shadow-soft: color-mix(in srgb, var(--ink) 7%, transparent);
+  --shadow-strong: color-mix(in srgb, var(--ink) 20%, transparent);
+  --overlay: color-mix(in srgb, var(--ink) 44%, transparent);
+  --color-background: var(--paper);
+  --color-surface: var(--sheet);
+  --color-surface-hover: var(--sheet-2);
+  --color-hover: var(--hover);
+  --color-foreground: var(--ink);
+  --color-muted-foreground: var(--ink-soft);
+  --color-border: var(--line);
+  --color-border-strong: var(--line-2);
+  --color-ring: var(--accent);
+  --color-danger: var(--danger);
+}
+
+.bd-desk :focus-visible {
+  outline: 2px solid var(--bd-stamp-2);
+  outline-offset: 2px;
+}
+
+/* ── 把手条 ───────────────────────────────────────────────────── */
+
+.bd-handles {
+  display: flex;
+  gap: 4px;
+  align-items: stretch;
+  background: var(--bd-bar);
+  border-radius: 12px;
+  padding: 8px;
+  /* 窄屏横排改横向滚动，五个都在，不收进「更多」。 */
+  overflow-x: auto;
+}
+
+.bd-handle {
+  flex: 0 0 auto;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 76px;
+  border: 0;
+  background: transparent;
+  color: var(--bd-bar-ink);
+  border-radius: 10px;
+  padding: 10px 18px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.92em;
+}
+
+.bd-handle:hover { background: rgb(255 255 255 / 6%); }
+
+.bd-handle.is-current {
+  background: var(--bd-bar-current);
+  color: var(--bd-bar-ink-hi);
+}
+
+.bd-handle.has-waiting { color: var(--bd-note); }
+.bd-handle.has-waiting.is-current { color: var(--bd-note); }
+
+.bd-handle-icon {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.bd-badge {
+  position: absolute;
+  top: 6px;
+  right: 14px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--bd-note);
+  color: var(--bd-bar);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.bd-badge:empty { display: none; }
+
+.bd-handles-note {
+  margin-left: auto;
+  align-self: center;
+  padding: 0 14px;
+  color: var(--bd-note);
+  font-size: 0.92em;
+  white-space: nowrap;
+}
+
+.bd-handles-note:empty { display: none; }
+
+/* ── 台面状态行 ───────────────────────────────────────────────── */
+
+.bd-moment {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  padding: 12px 4px 10px;
+}
+
+.bd-lamp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+  padding: 3px 12px;
+  font-size: 0.9em;
+  font-weight: 600;
+  background: var(--bd-rule-3);
+  color: var(--bd-ink-2);
+}
+
+.bd-lamp {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--bd-edge-2);
+}
+
+.bd-lamp-chip.is-on { background: var(--bd-stamp-wash); color: var(--bd-stamp); }
+.bd-lamp-chip.is-on .bd-lamp { background: var(--bd-stamp-2); }
+.bd-lamp-chip.is-wait { background: var(--bd-note-wash); color: var(--bd-note-ink); }
+.bd-lamp-chip.is-wait .bd-lamp { background: var(--bd-note-ink); }
+.bd-lamp-chip.is-bad { background: var(--bd-clip-wash); color: var(--bd-clip); }
+.bd-lamp-chip.is-bad .bd-lamp { background: var(--bd-clip); }
+.bd-lamp-chip.is-off { background: var(--bd-rule-3); color: var(--bd-ink-2); }
+
+.bd-moment-line { color: var(--bd-ink); font-weight: 600; }
+.bd-moment-plain { color: var(--bd-ink-2); font-size: 0.92em; }
+.bd-moment-actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+
+.bd-status { padding: 0 4px 8px; color: var(--bd-ink-2); font-size: 0.92em; }
+.bd-status:empty { display: none; }
+
+.bd-why { color: var(--bd-ink-2); font-size: 0.9em; }
+.bd-why-text { padding: 6px 0 0; white-space: pre-wrap; }
+
+/* ── 抽屉 ─────────────────────────────────────────────────────── */
+
+.bd-drawers { margin-top: 4px; }
+.bd-drawer[hidden] { display: none; }
+
+.bd-note { margin: 0 0 10px; }
+
+.bd-note-q {
+  cursor: pointer;
+  color: var(--bd-ink-3);
+  font-size: 0.9em;
+}
+
+.bd-note-map { color: var(--bd-ink-3); font-size: 0.88em; margin-top: 4px; }
+
+.bd-embedded { margin-top: 12px; }
+
+/* 工坊的原分区整块进抽屉，没有 sectionhead 当纸卡，这里给它一张。 */
+.bd-panel-card {
+  background: var(--bd-paper);
+  border: 1px solid var(--bd-rule);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
+/* 台面：左边一张亮卡，右边解说栏。窄屏收成一段。 */
+.bd-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(240px, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.bd-rail { display: flex; flex-direction: column; gap: 12px; }
+
+.bd-rail-card {
+  background: var(--bd-paper);
+  border: 1px solid var(--bd-rule);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
+.bd-rail-card.is-dark {
+  background: var(--bd-bar);
+  border-color: var(--bd-bar);
+  color: var(--bd-bar-ink-hi);
+}
+
+.bd-rail-title {
+  color: var(--bd-stamp);
+  font-weight: 600;
+  font-size: 0.9em;
+  margin-bottom: 6px;
+}
+
+.bd-rail-card.is-dark .bd-rail-title { color: var(--bd-note); }
+.bd-rail-line { color: var(--bd-ink-2); font-size: 0.92em; }
+.bd-rail-card.is-dark .bd-rail-line { color: var(--bd-bar-ink-hi); }
+.bd-rail-line + .bd-rail-line { margin-top: 4px; }
+.bd-rail-card .bd-stamp { width: 100%; }
+.bd-rail-foot { color: var(--bd-ink-3); font-size: 0.86em; margin-top: 6px; }
+
+/* ── 纸卡 ─────────────────────────────────────────────────────── */
+
+.bd-slip {
+  /* 顶边色带画成背景层：背景跟着圆角裁，粗边框会在圆角处削成楔形。 */
+  --bd-slip-fill: linear-gradient(180deg, var(--bd-paper-hi), var(--bd-paper));
+  background:
+    linear-gradient(var(--bd-slip-edge, var(--bd-stamp-hi)), var(--bd-slip-edge, var(--bd-stamp-hi)))
+      top / 100% 3px no-repeat,
+    var(--bd-slip-fill);
+  border: 1px solid var(--bd-rule);
+  border-radius: 10px;
+  padding: 17px 16px 16px;
+  box-shadow: 0 6px 18px rgb(27 26 30 / 6%);
+}
+
+.bd-slip.is-tier-B { --bd-slip-edge: var(--bd-note); }
+.bd-slip.is-tier-C { --bd-slip-edge: var(--bd-clip); }
+
+/* 压着的卡：换浅底与次要文字色，不用 opacity，保证仍然读得清。 */
+.bd-slip.is-stacked {
+  --bd-slip-fill: var(--bd-paper);
+  --bd-slip-edge: var(--bd-rule-2);
+  box-shadow: none;
+}
+
+.bd-slip.is-stacked .bd-slip-title { color: var(--bd-ink-2); font-weight: 600; }
+.bd-slip.is-stacked .bd-slip-no { color: var(--bd-ink-3); }
+
+.bd-slip-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.bd-slip-title { font-size: 1.16em; font-weight: 700; }
+.bd-slip-no { color: var(--bd-stamp); font-weight: 700; font-variant-numeric: tabular-nums; }
+.bd-slip.is-tier-B .bd-slip-no { color: var(--bd-note-ink); }
+.bd-slip.is-tier-C .bd-slip-no { color: var(--bd-clip); }
+
+.bd-family {
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--bd-stamp);
+  font-size: 0.82em;
+}
+
+.bd-slip-at { color: var(--bd-ink-3); font-size: 0.86em; white-space: nowrap; }
+.bd-origin { color: var(--bd-ink-3); font-size: 0.88em; margin-top: 2px; }
+.bd-slip-plain { color: var(--bd-ink-2); margin-top: 8px; }
+
+.bd-rows { margin-top: 10px; display: grid; gap: 4px; }
+
+.bd-row {
+  display: grid;
+  grid-template-columns: 3.4em minmax(0, 1fr);
+  gap: 10px;
+  font-size: 0.92em;
+}
+
+.bd-row-key { color: var(--bd-ink-3); }
+.bd-row-val { color: var(--bd-ink-2); white-space: pre-wrap; }
+
+.bd-slip-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+
+.bd-tag {
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 0.84em;
+  background: var(--bd-stamp-wash);
+  color: var(--bd-stamp);
+}
+
+.bd-slip.is-tier-B .bd-tag { background: var(--bd-note-wash); color: var(--bd-note-ink); }
+.bd-slip.is-tier-C .bd-tag { background: var(--bd-clip-wash); color: var(--bd-clip); }
+
+.bd-slip-actions { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.bd-slip-hint { color: var(--bd-ink-3); font-size: 0.88em; }
+
+.bd-stacked-wrap { margin-top: 14px; }
+
+.bd-stacked {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.bd-stacked-note, .bd-section-note {
+  color: var(--bd-ink-3);
+  font-size: 0.9em;
+  margin: 0 0 8px;
+}
+
+.bd-stack { display: grid; gap: 12px; }
+
+/* 红夹子只出现在「等你」抽屉里。 */
+.bd-clip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--bd-clip);
+  color: var(--bd-paper-hi);
+  border-radius: 8px;
+  padding: 6px 14px;
+  font-weight: 600;
+  font-size: 0.92em;
+  margin-bottom: 10px;
+}
+
+/* ── 盖章 ─────────────────────────────────────────────────────── */
+
+.bd-stamp {
+  border: 1px solid var(--bd-edge);
+  background: var(--bd-paper-hi);
+  color: var(--bd-ink);
+  border-radius: 8px;
+  padding: 7px 16px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bd-stamp:hover { border-color: var(--bd-edge-2); }
+
+.bd-stamp.is-primary {
+  background: var(--bd-stamp-2);
+  border-color: var(--bd-stamp-2);
+  color: var(--bd-paper-hi);
+}
+
+.bd-stamp.is-primary:hover { background: var(--bd-stamp-hi); border-color: var(--bd-stamp-hi); }
+
+/* 别处不用红：危险按钮走深色描边加「危险」标记。 */
+.bd-stamp.is-danger {
+  border-color: var(--bd-ink);
+  border-width: 2px;
+  color: var(--bd-ink);
+  background: var(--bd-paper-hi);
+}
+
+/* 只有「等你」抽屉里的危险按钮上红。 */
+.bd-drawer--waiting .bd-stamp.is-danger {
+  background: var(--bd-clip);
+  border-color: var(--bd-clip);
+  color: var(--bd-paper-hi);
+}
+
+/* ── 回执行 ───────────────────────────────────────────────────── */
+
+.bd-receipt {
+  display: grid;
+  grid-template-columns: 4.2em minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  background: var(--bd-paper);
+  border: 1px solid var(--bd-rule);
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 8px;
+}
+
+.bd-receipt-at { color: var(--bd-ink-3); font-family: ui-monospace, monospace; font-size: 0.9em; }
+.bd-receipt-title { font-weight: 600; }
+.bd-receipt-sub { color: var(--bd-ink-2); font-size: 0.9em; }
+.bd-receipt-body { grid-column: 2 / -1; }
+
+/* ── 包卡 ─────────────────────────────────────────────────────── */
+
+.bd-packcard {
+  background: var(--bd-paper);
+  border: 1px solid var(--bd-rule);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+}
+
+.bd-packcard-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.bd-packcard-id { font-weight: 700; }
+.bd-packcard-ver { color: var(--bd-ink-3); font-family: ui-monospace, monospace; }
+.bd-packcard-meta { color: var(--bd-ink-2); font-size: 0.9em; margin-top: 2px; }
+.bd-packcard-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+
+.bd-packcard-tags .bd-tag {
+  background: var(--bd-paper-hi);
+  border: 1px solid var(--bd-rule);
+  color: var(--bd-ink-2);
+}
+
+/* ── 词典与规则 ───────────────────────────────────────────────── */
+
+.bd-glossary, .bd-rules { margin-top: 14px; }
+
+.bd-glossary > summary, .bd-rules > summary {
+  cursor: pointer;
+  color: var(--bd-ink-2);
+  font-weight: 600;
+  padding: 6px 0;
+}
+
+.bd-term-group { margin-top: 12px; }
+
+.bd-term-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.bd-term-group-name { font-weight: 700; }
+.bd-term-group-note { color: var(--bd-ink-3); font-size: 0.9em; }
+
+.bd-term-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.bd-term {
+  background: var(--bd-paper);
+  border: 1px solid var(--bd-rule);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.bd-term-plain { font-weight: 700; display: block; }
+.bd-term-note { color: var(--bd-ink-2); font-size: 0.92em; display: block; margin-top: 2px; }
+
+.bd-term-raw {
+  color: var(--bd-stamp);
+  font-family: ui-monospace, monospace;
+  font-size: 0.84em;
+  display: block;
+  margin-top: 6px;
+}
+
+.bd-rule { padding: 3px 0; color: var(--bd-ink-2); font-size: 0.92em; }
+
+/* ── 刻度带 ───────────────────────────────────────────────────── */
+
+.bd-budget {
+  background: var(--bd-bar);
+  border-radius: 12px;
+  padding: 14px 16px;
+  color: var(--bd-bar-ink-hi);
+}
+
+.bd-budget-head { color: var(--bd-note); font-weight: 600; font-size: 0.9em; margin-bottom: 10px; }
+
+.bd-budget-tape {
+  display: flex;
+  height: 26px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: rgb(255 255 255 / 8%);
+}
+
+.bd-budget-seg { height: 100%; }
+.bd-budget-seg.is-resident { background: var(--bd-stamp-hi); }
+.bd-budget-seg.is-tool { background: #4fbf9a; }
+.bd-budget-seg.is-turn { background: var(--bd-stamp); }
+.bd-budget-seg.is-receipt { background: var(--bd-note); }
+.bd-budget-seg.is-panel { background: #6b7f78; }
+.bd-budget-seg.is-spare { background: var(--bd-clip); }
+
+.bd-budget-ruler {
+  display: flex;
+  justify-content: space-between;
+  color: var(--bd-bar-ink);
+  font-size: 11px;
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bd-budget-legend { color: var(--bd-bar-ink); font-size: 0.86em; margin-top: 8px; }
+.bd-budget-total { color: var(--bd-bar-ink-hi); font-size: 0.88em; margin-top: 4px; }
+.bd-budget .bd-placeholder { color: var(--bd-bar-ink); }
+
+/* ── 底栏 ─────────────────────────────────────────────────────── */
+
+.bd-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--bd-rule-2);
+  color: var(--bd-ink-3);
+  font-size: 0.86em;
+}
+
+/* ── 分区（搬进来的原面板内容）───────────────────────────────── */
+
+.bd-desk .sectionhead {
+  background: var(--bd-paper);
+  border: 1px solid var(--bd-rule);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-top: 12px;
+}
+
+.bd-desk .sectionhead > h4 { margin: 0 0 4px; font-size: 1em; }
+.bd-desk .sectiondesc { color: var(--bd-ink-2); font-size: 0.9em; margin-bottom: 8px; }
+.bd-desk .sh-desc { color: var(--bd-ink-2); font-size: 0.9em; margin-bottom: 8px; }
+.bd-desk .sheet { background: transparent; border: 0; padding: 0; box-shadow: none; }
+/* 原面板把状态事实也画成 placeholder。宿主那是居中空态、上下留 30px，
+   落在纸卡里既居中又空一大块。这里左对齐收紧，跟宿主自己在 connection-step 里的做法一致。 */
+.bd-desk .placeholder {
+  text-align: left;
+  padding: 5px 0;
+  color: var(--bd-ink-2);
+}
+
+/* 墨绿卡里的空态句子用条上的浅墨：纸面的深墨落在墨绿上读不清。 */
+.bd-budget .placeholder,
+.bd-rail-card.is-dark .placeholder {
+  color: var(--bd-bar-ink-hi);
+}
+.bd-desk .sheethead h3 { font-size: 1.05em; }
+
+.bd-panel-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 6px; }
+.bd-panel-plain { font-weight: 700; font-size: 1.05em; }
+
+.bd-panel-raw {
+  color: var(--bd-stamp);
+  font-family: ui-monospace, monospace;
+  font-size: 0.84em;
+}
+
+.bd-handle-label { display: block; }
+.bd-slip-head + .bd-slip-head { margin-top: 6px; }
+.bd-lit .bd-slip { margin: 0; }
+
+/* ── 模板版柜 ─────────────────────────────────────────────────── */
+
+.bd-registry-row {
+  padding: 8px 0;
+  border-top: 1px solid var(--bd-rule-3);
+}
+
+.bd-registry-head { display: flex; align-items: center; gap: 8px; }
+.bd-registry-ref { font-weight: 600; font-family: ui-monospace, monospace; }
+.bd-registry-meta { color: var(--bd-ink-2); font-size: 0.9em; margin: 2px 0 4px; }
+
+@media (max-width: 900px) {
+  .bd-stage { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 640px) {
+  .bd-moment-actions { margin-left: 0; width: 100%; }
+  .bd-receipt { grid-template-columns: minmax(0, 1fr) auto; }
+  .bd-receipt-at { grid-column: 1 / -1; }
+  .bd-receipt-body { grid-column: 1 / -1; }
+}
