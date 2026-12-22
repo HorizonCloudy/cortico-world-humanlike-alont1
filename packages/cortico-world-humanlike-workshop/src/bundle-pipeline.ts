@@ -33,6 +33,7 @@ import {
   pruneEmptyDirs,
 } from './bundle-files.ts'
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts'
+import { isUncOrDevicePath } from './paths.ts'
 import { mergeCredits, readPackMeta, writePackMeta, type PackMeta } from './pack-meta.ts'
 
 /* ── 包处理 ─────────────────────────────────────────────────────── */
@@ -191,6 +192,10 @@ export function resolveBundleTarget(options: BundleTargetOptions): BundleTargetR
   const out = options.out.trim()
   if (options.mode === 'file' && out === '') {
     return bundleFailure(BUNDLE_ERROR_CODES.PATH, 'out 不能为空')
+  }
+  // POSIX 上 UNC 形状不是绝对路径，会被当成带反斜杠的普通文件名收下：先按原样拒。
+  if (isUncOrDevicePath(out)) {
+    return bundleFailure(BUNDLE_ERROR_CODES.PATH, `不支持 UNC 或设备路径：${out}`)
   }
   const relative = out === '' || !isAbsolute(out)
   const existsFailure = (path: string): BundleFailure =>
