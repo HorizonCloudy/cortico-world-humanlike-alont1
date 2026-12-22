@@ -1411,8 +1411,9 @@ function mountDeveloper(ctx) {
       card.body.append(area, saveRow);
 
       const edit = structuredEdits.get(file.file);
+      const baseHash = edit?.baseHash ?? source.hash;
       function rememberEdit() {
-        const input = { pathText: pathInput.value, op: opSelect.value, valueText: valueArea.value };
+        const input = { baseHash, pathText: pathInput.value, op: opSelect.value, valueText: valueArea.value };
         if (input.pathText || input.valueText || input.op !== 'set') structuredEdits.set(file.file, input);
         else structuredEdits.delete(file.file);
         return input;
@@ -1430,7 +1431,21 @@ function mountDeveloper(ctx) {
         size: 'sm',
         onClick: () => void applySourceEdit(file.file, rememberEdit()),
       });
-      save.disabled = apply.disabled = pendingRead !== null || conflicts.has(file.file);
+      save.disabled = pendingRead !== null || conflicts.has(file.file);
+      apply.disabled = save.disabled || baseHash !== source.hash;
+      if (baseHash !== source.hash) {
+        const confirmPath = ui.button('已核对结构化路径', { size: 'sm', onClick: () => {
+          if (sourceBusy || pendingRead || conflicts.has(file.file)) return;
+          const current = structuredEdits.get(file.file);
+          if (current) current.baseHash = source.hash;
+          render();
+        } });
+        confirmPath.disabled = save.disabled;
+        card.body.append(
+          ui.msgline('结构化输入基于旧版，列表下标可能已变化。请对照最新原文核对路径，确认后仍需手动写回。', true),
+          confirmPath,
+        );
+      }
       const editRow = ui.rowbar();
       editRow.append(pathInput, opSelect, apply);
       card.body.append(
@@ -1464,6 +1479,12 @@ function mountDeveloper(ctx) {
       }
       // 只清掉已写入且核对通过的那次输入，保留等待重读时的新改动。
       if (submitted && next.hash === hash && structuredEdits.get(file) === submitted) structuredEdits.delete(file);
+      // 仅正常读回本次写入时，其他原文完全未变的文件可以沿用当前路径。
+      if (!manual) {
+        for (const [key, edit] of structuredEdits) {
+          if (edit.baseHash === source.hash && disk.get(key) === previous.get(key)) edit.baseHash = next.hash;
+        }
+      }
       source = next;
       pendingRead = null;
       if (conflicts.size) showError('已读到新的磁盘版本，请逐份核对有冲突的原文。');
@@ -1512,7 +1533,8 @@ function mountDeveloper(ctx) {
     return commitSource(file, 'sourceReplace', { file, text });
   }
 
-  async function applySourceEdit(file, { pathText, op, valueText }) {
+  async function applySourceEdit(file, { baseHash, pathText, op, valueText }) {
+    if (baseHash !== source?.hash) return;
     if (rawEdits.has(file)) {
       showError('这份文件有未保存的原文，请先保存原文再做结构化改动。');
       return;

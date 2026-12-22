@@ -919,7 +919,14 @@ test('结构化输入按文件保留：冲突、切页和重读失败不丢值�
   await click('重新核对源码');
   assert.equal(writes.length, 1);
   assert.deepEqual(values(), edits);
-  assert.ok(ctx.root.findAll((el) => el.label === '结构化写回').every((el) => !el.disabled));
+  assert.match(ctx.root.text, /结构化输入基于旧版/);
+  const applyButtons = () => ctx.root.findAll((el) => el.label === '结构化写回');
+  assert.ok(applyButtons().every((el) => el.disabled));
+  await click('结构化写回');
+  assert.equal(writes.length, 1, '下标可能已移位，不能直接沿用旧路径');
+  await click('已核对结构化路径');
+  assert.deepEqual(applyButtons().map((el) => el.disabled), [false, true]);
+  assert.equal(writes.length, 1, '核对路径不自动写回');
   await click('结构化写回');
   const edit = { file: 'a.yaml', path: ['items', 0], op: 'insert', value: { n: 0, ok: false } };
   assert.deepEqual(writes, [HASH, fresh].map((expectedHash) => ({ name: 'alpha', expectedHash, edits: [edit] })));
@@ -928,5 +935,6 @@ test('结构化输入按文件保留：冲突、切页和重读失败不丢值�
   await click('重新核对源码');
   assert.equal(writes.length, 2, '核对已提交的 insert 不会再插入一次');
   assert.deepEqual(values(), [['', 'set', ''], edits[1]]);
+  assert.ok(applyButtons()[1]!.disabled, '确认第一份文件不能解锁另一份文件');
   assert.match(ctx.guards[0]?.() ?? '', /1 份/);
 });
