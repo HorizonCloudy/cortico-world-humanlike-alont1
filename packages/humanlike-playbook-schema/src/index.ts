@@ -222,11 +222,9 @@ export {
   DESK_MOMENTS,
   DESK_MOMENT_SPECS,
   DESK_RULES,
-  deskCardSpec,
   deskCopy,
   deskMomentFor,
   deskMomentSpec,
-  deskTermOf,
 } from './desk.ts'
 export type {
   DeskCardSpec,
@@ -371,7 +369,6 @@ export {
   MAX_TEMPLATES,
   TEMPLATE_REF_SEPARATOR,
   isBuiltinTemplateName,
-  isTemplateRef,
   isTemplateVersion,
   parseTemplateRef,
   templateFingerprint,

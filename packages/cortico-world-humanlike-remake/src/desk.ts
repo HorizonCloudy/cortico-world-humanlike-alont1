@@ -36,6 +36,7 @@ import { PACKS_PANEL, PACKS_PANEL_METHODS } from './packs/panel.ts';
 import { FFA_PAIRING_PANEL } from './ffa-pairing/types.ts';
 import { FFA_PAIRING_PANEL_METHODS } from './ffa-pairing/panel.ts';
 import { PACK_UI_PANEL, PACK_UI_METHODS } from './pack-ui.ts';
+import { isRecord, nonEmptyString } from './util.ts';
 
 /** 五个抽屉面板 id，顺序即台面顺序。 */
 export const DESK_PANEL_IDS: readonly string[] = DESK_HANDLE_SPECS.map((item) => item.panelId);
@@ -142,13 +143,9 @@ export interface DeskWaitingItem {
   readonly at?: string;
 }
 
-const RECORD = (value: unknown): Record<string, unknown> =>
-  value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+const RECORD = (value: unknown): Record<string, unknown> => (isRecord(value) ? value : {});
 
-const TEXT = (value: unknown, fallback = ''): string =>
-  typeof value === 'string' && value !== '' ? value : fallback;
+const TEXT = (value: unknown, fallback = ''): string => nonEmptyString(value) ?? fallback;
 
 /** 授权待确认 → 卡。A 级用第 1 张，B/C 级用第 2 张。 */
 export function authorizationWaiting(pending: readonly unknown[]): DeskWaitingItem[] {

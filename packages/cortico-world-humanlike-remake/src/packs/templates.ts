@@ -278,9 +278,8 @@ export function withoutTemplateVersion(
     (item) => item.ref !== ref || (fingerprint !== undefined && item.fingerprint !== fingerprint),
   );
   const pins = { ...registry.pins };
-  const stillThere = versions.some((item) => item.ref === ref);
-  if (!stillThere) delete pins[ref];
-  else if (pins[ref] !== undefined && !versions.some((item) => item.ref === ref && item.fingerprint === pins[ref])) {
+  // 钉的那块版没了就清钉：版号下一块不剩时这个判定同样成立，不必另设一支。
+  if (pins[ref] !== undefined && !versions.some((item) => item.ref === ref && item.fingerprint === pins[ref])) {
     delete pins[ref];
   }
   return { versions, pins };

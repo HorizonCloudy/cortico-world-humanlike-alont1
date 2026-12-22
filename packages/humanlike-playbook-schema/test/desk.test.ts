@@ -11,11 +11,9 @@ import {
   DESK_MOMENTS,
   DESK_MOMENT_SPECS,
   DESK_RULES,
-  deskCardSpec,
   deskCopy,
   deskMomentFor,
   deskMomentSpec,
-  deskTermOf,
 } from '../src/index.ts'
 import type { DeskMomentInput } from '../src/index.ts'
 
@@ -129,14 +127,11 @@ test('十九张卡：编号 1–19 连续，档位只有 A/B/C，每张一个主
   }
 })
 
-test('档位边界：A 不预览可撤，B 必须预览，C 要再确认且不可撤', () => {
+test('档位边界：只有 C 要再确认，19 张卡按 6/8/5 分档', () => {
   const byTier = new Map(DESK_CARD_TIER_SPECS.map((item) => [item.tier, item]))
-  assert.equal(byTier.get('A')?.preview, false)
-  assert.equal(byTier.get('A')?.undoable, true)
   assert.equal(byTier.get('A')?.reconfirm, false)
-  assert.equal(byTier.get('B')?.preview, true)
+  assert.equal(byTier.get('B')?.reconfirm, false)
   assert.equal(byTier.get('C')?.reconfirm, true)
-  assert.equal(byTier.get('C')?.undoable, false)
   assert.deepEqual(
     DESK_CARDS.filter((item) => item.tier === 'A').map((item) => item.no),
     [1, 2, 3, 4, 5, 6],
@@ -158,11 +153,6 @@ test('B 档卡的预览文案都写着预览；A 档不要求预览的写明「�
   }
 })
 
-test('deskCardSpec：认得的 id 给回同一条，不认得的抛错', () => {
-  for (const card of DESK_CARDS) assert.equal(deskCardSpec(card.id).no, card.no)
-  assert.throws(() => deskCardSpec('nope'), /未知决策卡/)
-})
-
 test('58 词词典：原词不重复，每条一句解释，分组计数 6/5/6/12/17/12', () => {
   assert.equal(DESK_GLOSSARY.length, 58)
   assert.equal(new Set(DESK_GLOSSARY.map((item) => item.term)).size, 58, '原词不重复')
@@ -176,12 +166,6 @@ test('58 词词典：原词不重复，每条一句解释，分组计数 6/5/6/1
     ['now', 'waiting', 'records', 'content', 'settings', 'security'].map(count),
     [6, 5, 6, 12, 17, 12],
   )
-})
-
-test('deskTermOf：按原词查得到，查不到给 undefined 不抛', () => {
-  assert.equal(deskTermOf('operationId')?.plain, '操作 id')
-  assert.equal(deskTermOf('level C')?.plain, 'C 级')
-  assert.equal(deskTermOf('不存在的词'), undefined)
 })
 
 test('八条规则：红色只给等你、次要动作叫先不、一次只问一件事都在里面', () => {

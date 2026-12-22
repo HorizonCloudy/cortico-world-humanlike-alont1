@@ -216,10 +216,6 @@ export interface DeskCardTierSpec {
   readonly tier: DeskCardTier
   readonly title: string
   readonly plain: string
-  /** 要不要先预览。 */
-  readonly preview: boolean
-  /** 盖完能不能撤。 */
-  readonly undoable: boolean
   /** 要不要再确认一次。 */
   readonly reconfirm: boolean
 }
@@ -229,24 +225,18 @@ export const DESK_CARD_TIER_SPECS: readonly DeskCardTierSpec[] = [
     tier: 'A',
     title: '一章就够',
     plain: '点一下就生效，随时能撤。',
-    preview: false,
-    undoable: true,
     reconfirm: false,
   },
   {
     tier: 'B',
     title: '先看再盖',
     plain: '必须先预览。预览带一次性令牌，刷新就作废。',
-    preview: true,
-    undoable: true,
     reconfirm: false,
   },
   {
     tier: 'C',
     title: '盖了就回不去',
     plain: '不可撤销，或者要你再确认一次。先看能不能导出。',
-    preview: true,
-    undoable: false,
     reconfirm: true,
   },
 ]
@@ -516,12 +506,6 @@ export const DESK_CARDS: readonly DeskCardSpec[] = [
   },
 ]
 
-export function deskCardSpec(id: string): DeskCardSpec {
-  const spec = DESK_CARDS.find((item) => item.id === id)
-  if (spec === undefined) throw new Error(`未知决策卡：${id}`)
-  return spec
-}
-
 /** 一条白话词典：白话名、原词、一句话、第一次遇到它的抽屉。 */
 export interface DeskTerm {
   readonly plain: string
@@ -670,11 +654,6 @@ export const DESK_GLOSSARY: readonly DeskTerm[] = [
     handle: 'security',
   },
 ]
-
-/** 按原词查一条白话。台面上每个词第一次出现时用它取解释。 */
-export function deskTermOf(term: string): DeskTerm | undefined {
-  return DESK_GLOSSARY.find((item) => item.term === term)
-}
 
 /** 八条台面规则。少任何一条，台面就退回「一堆带名字的按钮」。 */
 export const DESK_RULES: readonly string[] = [

@@ -10,7 +10,6 @@ import {
   MAX_TEMPLATES,
   ROOT_FORM_SECTION,
   isBuiltinTemplateName,
-  isTemplateRef,
   parseTemplateRef,
   templateFingerprint,
   templateRefText,
@@ -31,7 +30,6 @@ test('模板引用：内置写裸名，自定义写 <包 id>:<模板名>', () =>
   assert.deepEqual(parseTemplateRef('my-pack:extra'), { packId: 'my-pack', name: 'extra' })
   assert.equal(templateRefText(null, 'minimal'), 'minimal')
   assert.equal(templateRefText('my-pack', 'extra'), 'my-pack:extra')
-  assert.equal(isTemplateRef('my-pack:extra'), true)
 })
 
 test('模板引用：斜杠、@、多分隔符、坏名字、内置名带前缀都拒', () => {

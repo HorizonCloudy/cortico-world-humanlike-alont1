@@ -11,7 +11,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { JSDOM } from 'jsdom';
 import { createWebUi } from 'cortico/web/client/ui/index.ts';
-import { templateFingerprint, type PackFile } from 'humanlike-playbook-schema';
+import { deskCopy, templateFingerprint, type PackFile } from 'humanlike-playbook-schema';
 import { PACKS_PANEL } from '../src/index.ts';
 import {
   EMPTY_TEMPLATE_REGISTRY,
@@ -26,10 +26,10 @@ import {
   type TemplateCandidate,
   type TemplateRegistry,
 } from '../src/packs/templates.ts';
-import { DESK_FORWARD_TABLE } from '../src/desk.ts';
+import { DESK_FORWARD_TABLE, deskSnapshot } from '../src/desk.ts';
 import client from '../webui/client.js';
 import { packHarness, type PackHarness } from './helpers/pack-harness.ts';
-import { writeSettings, type SettingsSeed } from './helpers/grants.ts';
+import { writeSettings } from './helpers/grants.ts';
 import { tempDir, writePack, type PackFixture } from './helpers/pack.ts';
 
 /* ── 夹具 ───────────────────────────────────────────────────────── */
@@ -40,12 +40,9 @@ const TEMPLATE_FILES: PackFile[] = [
 ];
 
 /** 在写好的包目录里补一段 templates 声明与它的文件。共享夹具不动。 */
-function addTemplate(
-  dir: string,
-  options: { name?: string; version?: string; files?: readonly PackFile[] } = {},
-): void {
-  const name = options.name ?? 'extra';
-  const files = options.files ?? TEMPLATE_FILES;
+function addTemplate(dir: string): void {
+  const name = 'extra';
+  const files = TEMPLATE_FILES;
   for (const file of files) {
     const full = join(dir, file.path);
     mkdirSync(dirname(full), { recursive: true });
@@ -55,7 +52,7 @@ function addTemplate(
   const block = [
     'templates:',
     `  - name: ${name}`,
-    `    version: '${options.version ?? '0.1.0'}'`,
+    `    version: '0.1.0'`,
     `    files: [${files.map((file) => file.path).join(', ')}]`,
     '',
   ].join('\n');
@@ -63,7 +60,6 @@ function addTemplate(
 }
 
 interface RegistryHarness extends PackHarness {
-  readonly packsRoot: string;
   readonly packDir: string;
   readonly panel: (method: string, args?: unknown[]) => Promise<unknown>;
   readonly desk: (method: string, args?: unknown[]) => Promise<unknown>;
@@ -71,7 +67,7 @@ interface RegistryHarness extends PackHarness {
 
 async function harness(
   t: TestContext,
-  options: { writable?: boolean; settings?: SettingsSeed; template?: boolean } = {},
+  options: { writable?: boolean; template?: boolean } = {},
 ): Promise<RegistryHarness> {
   const packageDir = tempDir('tpl-reg-pkg-');
   t.after(() => rmSync(packageDir, { recursive: true, force: true }));
@@ -80,7 +76,7 @@ async function harness(
     dataDirPrefix: 'tpl-reg-',
     botDirPrefix: 'tpl-reg-bot-',
     cfg: { enabled: true, activePack: 'main-pack', packsRoot: '', compositionFile: '' },
-    writeSettings: (path, now) => writeSettings(path, options.settings ?? {}, now),
+    writeSettings: (path, now) => writeSettings(path, {}, now),
     packageDir,
     start: false,
   });
@@ -99,7 +95,6 @@ async function harness(
   assert.ok(invoke !== undefined, '壳没有面板 RPC');
   return {
     ...h,
-    packsRoot,
     packDir,
     panel: (method, args = []) => invoke(PACKS_PANEL, method, args),
     desk: (method, args = []) => invoke('desk-content', 'call', [PACKS_PANEL, method, args]),
@@ -432,11 +427,9 @@ test('「内容」抽屉里的版柜卡真跑一遍：候选、登记按钮与�
     invoke: async (method: string, args?: unknown[]) => {
       calls.push(method);
       if (method === 'copy') {
-        const { deskCopy } = await import('humanlike-playbook-schema');
         return deskCopy();
       }
       if (method === 'snapshot') {
-        const { deskSnapshot } = await import('../src/desk.ts');
         return deskSnapshot(
           { extensions: 0, mounting: false, busy: false, locked: false, lastReceiptSucceeded: false, baselineState: 'ok', writable: true, pack: { id: 'main-pack', version: '0.1.0' } },
           { authorization: [], proactive: [], memoryReview: [], socialReview: [] },
@@ -510,11 +503,9 @@ test('版柜卡：已登记的版给出钉住、看文件与撤销三个动作',
     memo: { get: (_k: string, f: unknown) => f, set: () => {} },
     invoke: async (method: string, args?: unknown[]) => {
       if (method === 'copy') {
-        const { deskCopy } = await import('humanlike-playbook-schema');
         return deskCopy();
       }
       if (method === 'snapshot') {
-        const { deskSnapshot } = await import('../src/desk.ts');
         return deskSnapshot(
           { extensions: 0, mounting: false, busy: false, locked: false, lastReceiptSucceeded: false, baselineState: 'ok', writable: true, pack: { id: 'main-pack', version: '0.1.0' } },
           { authorization: [], proactive: [], memoryReview: [], socialReview: [] },

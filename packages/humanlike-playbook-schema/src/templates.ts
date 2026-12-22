@@ -75,11 +75,6 @@ export function templateFingerprint(
   return sha256Hex(fileManifestText(fileManifest(files)))
 }
 
-/** 版号是不是合法形态（登记与钉版共用）。 */
-export function isTemplateRef(value: unknown): boolean {
-  return parseTemplateRef(value) !== undefined
-}
-
 /** 声明里的 version 必须是 semver：版号给人看，但写法仍按包的规矩。 */
 export function isTemplateVersion(value: unknown): value is string {
   return typeof value === 'string' && SEMVER_PATTERN.test(value)
