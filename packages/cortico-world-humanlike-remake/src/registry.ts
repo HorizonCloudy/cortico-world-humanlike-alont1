@@ -185,6 +185,8 @@ export interface ImplementationContext {
    * 生产由壳注入全局 fetch，测试注入假实现。
    */
   readonly fetch?: FetchPort;
+  /** @internal 与假 fetch 一起注入；生产由网络守卫解析，不来自包或输入。 */
+  readonly resolveHost?: import('./net/guarded.ts').ResolveHost;
   /**
    * 内容服务端口（FFA 安装凭据 + 配置的服务基址）；入口不提供时为 undefined。
    * 只用于读取自己在 FFA 登记的服务内容，不暴露令牌。

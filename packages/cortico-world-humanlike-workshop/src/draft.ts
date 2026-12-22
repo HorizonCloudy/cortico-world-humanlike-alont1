@@ -112,7 +112,7 @@ export function readDraft(draftsRoot: string, draft: string, signal?: AbortSigna
   if (name === '') return { ok: false, ...draftFailure(DRAFT_ERROR_CODES.PATH, '草稿路径不能为空') };
 
   const absolute = isAbsolute(name);
-  if (absolute && isUncOrDevicePath(name)) {
+  if (isUncOrDevicePath(name)) {
     return {
       ok: false,
       ...draftFailure(DRAFT_ERROR_CODES.PATH, `不支持 UNC 或设备路径：${name}`),

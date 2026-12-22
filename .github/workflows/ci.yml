@@ -31,6 +31,8 @@ jobs:
       - run: pnpm --filter cortico-world-humanlike-remake test
       - run: pnpm --filter cortico-world-humanlike-workshop typecheck
       - run: pnpm --filter cortico-world-humanlike-workshop test
+      - run: pnpm --filter cortico-world-humanlike-remake verify:install
+      - run: pnpm --filter cortico-world-humanlike-workshop verify:install
       - run: pnpm --filter cortico-world-humanlike-remake metrics
       - run: pnpm typecheck
       - run: pnpm test

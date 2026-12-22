@@ -347,6 +347,11 @@ const GLOBAL_FETCH: FetchPort = (url, init) => globalThis.fetch(url, init);
  */
 const MEMORY_PANEL_ID = MODULE_REGISTRY.requirePanelId(MEMORY_MODULE_ID);
 const MEMORY_MODULE_SWITCH = MODULE_REGISTRY.requireSwitchKey(MEMORY_MODULE_ID);
+const FAMILY_PANELS = [MEMORY_PANEL_ID, SOCIAL_PANEL, EMOTION_PANEL, CORPUS_PANEL, HUMANIZER_PANEL] as const;
+type MountedDeskFacts = DeskFacts & {
+  readonly families: Readonly<Record<string, string>>;
+  readonly mountKey: string;
+};
 
 /**
  * 一次模块受审代码的运行记录（面板只读显示）：
@@ -394,7 +399,7 @@ export interface HumanlikeRemakeOptions {
    */
   readonly fetch?: FetchPort;
   /**
-   * @internal 测试缝：网址导入的 DNS 解析；缺省用真实解析。
+   * @internal 测试缝：网址导入、语料与学习工具的 DNS 解析；缺省用真实解析。
    * 只在测试里注入，生产不传。
    */
   readonly resolveHost?: ResolveHost;
@@ -2457,6 +2462,7 @@ export class HumanlikeRemakeWorld implements World {
         now: this.clock.wallNow(),
         timezone: this.opts.timezone,
         // 联网出口按包计数：超过本包上限就拒绝，不把额度花在别的包上。
+        ...(this.opts.resolveHost === undefined ? {} : { resolveHost: this.opts.resolveHost }),
         fetch: (url, init) => {
           const over = budget?.noteNetwork();
           if (over !== undefined) throw new Error(over);
@@ -3266,9 +3272,42 @@ export class HumanlikeRemakeWorld implements World {
    */
   private async invokeDesk(method: string, args: unknown[]): Promise<unknown> {
     if (method === 'copy') return deskCopyForBrowser();
-    if (method === 'snapshot') return deskSnapshot(this.deskFacts(), this.deskQueues());
+    if (method === 'snapshot') {
+      const facts = this.deskFacts();
+      const errors: string[] = [];
+      const queues = this.deskQueues(facts, errors);
+      const snapshot = deskSnapshot(
+        errors.length ? { ...facts, error: [facts.error, ...errors].filter(Boolean).join('；') } : facts,
+        queues,
+      );
+      // B、C 共用一张纸卡，但 B 授权在启用期内可复用，C 才是一次性。
+      const requests = new Map(queues.authorization.map((request) => [request.id, request]));
+      const waiting = snapshot.waiting.map((item) => {
+        if (item.panel !== AUTHORIZATION_PANEL) return item;
+        const request = requests.get(String(item.confirmArgs[0]));
+        if (!request) return item;
+        const policy = LEVEL_POLICY[request.level];
+        const scope = request.scope.kind === 'session' ? `会话 ${request.scope.sessionId}` : '本次启用期间';
+        const duration = policy.standing
+          ? `确认后最长 ${policy.ttlMs / 3_600_000} 小时，${policy.survivesRestart ? '重启后仍有效' : '重启失效'}`
+          : '仅一次，重启或请求到期后失效';
+        return {
+          ...item,
+          family: `${request.level} 级授权`,
+          title: `允许使用 ${request.tool.moduleId ? request.tool.moduleId + '/' : ''}${request.tool.toolId}？`,
+          plain: request.reason || '没有给理由',
+          detail: `${request.tool.pack.id}@${request.tool.pack.version} · 请求截至 ${request.expiresAt}`,
+          result: `${scope} · ${duration}`,
+        };
+      });
+      return { ...snapshot, waiting };
+    }
     if (method === 'call') {
-      const forward = deskForward(args);
+      // 操作发起后可能已换包。新客户端带上所见的模块归属，旧版三参数调用仍可用。
+      const forward = deskForward(args.length === 4 ? args.slice(0, 3) : args);
+      if (args.length === 4 && (typeof args[3] !== 'string' || this.familyKey(forward.target) !== args[3])) {
+        throw new Error('模块归属已经变化，请刷新装订台后重新核对');
+      }
       return this.invoke(forward.target, forward.method, forward.args);
     }
     throw new Error(`未知的装订台方法：${method}（只支持 ${DESK_OWN_METHODS.join(' / ')}）`);
@@ -3279,18 +3318,23 @@ export class HumanlikeRemakeWorld implements World {
    * mounting 与 busy 恒为 false：壳同步装载包，没有后台维护任务标志。
    * 「正在启动」「正在忙」由浏览器在首次快照与长动作在途时本地显示。
    */
-  private deskFacts(): DeskFacts {
+  private deskFacts(): MountedDeskFacts {
     const identities = this.mountedIdentities();
     const primary = this.packState.ok ? this.packState.pack.playbook : undefined;
     const blocked = this.writerBlocked('panel');
     const baseline = this.baseline.snapshot();
-    const ledgerError = this.ledger.error();
+    const ledgerError = this.ledger.error() ?? this.pending.error() ?? this.receipts.error();
     const recent = this.receipts.recent(1);
     const last = recent[0];
     const failed = last !== undefined && last.status === 'failed';
     const error = ledgerError ?? (failed ? (last.error ?? last.summary) : undefined);
     return {
       ...(primary === undefined ? {} : { pack: { id: primary.id, version: primary.version } }),
+      mountKey: this.mountedKey,
+      families: Object.fromEntries(FAMILY_PANELS.flatMap((panel) => {
+        const key = this.familyKey(panel);
+        return key === undefined ? [] : [[panel, key]];
+      })),
       extensions: Math.max(0, identities.length - (primary === undefined ? 0 : 1)),
       ...(this.enablement.id() === undefined ? {} : { enablementId: this.enablement.id() }),
       mounting: false,
@@ -3305,25 +3349,73 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /**
-   * 「等你」的四个来源：授权待确认、记忆与社交审核候选、主动联系待发意图。
-   * 模块没挂载时它本来就没有队列，读不到按空队列处理，不当错误上报。
+   * 未安装的可选模块没有队列。某一个已安装模块读档失败时，保留其它队列和管理入口。
    */
-  private deskQueues(): DeskQueues {
-    const reviewOf = (run: () => unknown): readonly unknown[] => {
-      if (!this.packState.ok) return [];
+  private deskQueues(facts: MountedDeskFacts, errors: string[]) {
+    function read<T>(label: string, run: () => readonly T[]): readonly T[] {
       try {
-        const list = run();
-        return Array.isArray(list) ? list : [];
-      } catch {
+        return run();
+      } catch (error) {
+        errors.push(`${label}读取失败（${messageOf(error)}）`);
         return [];
       }
+    }
+    const reviewOf = (panel: string, run: () => unknown): readonly unknown[] => {
+      if (!facts.families[panel]) return [];
+      return read(panel, () => {
+        const rows = run();
+        if (!Array.isArray(rows)) throw new Error('审核队列格式异常');
+        return rows.map((row: unknown) => {
+          if (!isRecord(row)) throw new Error('审核候选格式异常');
+          // 存档里的有限数也可能超出 Date 范围，保留候选，只略去无效时间。
+          const time = panel === SOCIAL_PANEL ? row.createdAt : row.at;
+          const at = typeof time === 'number' && Number.isFinite(new Date(time).getTime()) ? time : undefined;
+          if (panel !== SOCIAL_PANEL) return { ...row, at };
+          // 台面读 text/at。社交面板返回的释义和已脱敏语境另有字段，不能当成空正文。
+          const context = Array.isArray(row.context) ? row.context.filter((s) => typeof s === 'string').join(' / ') : '';
+          const text = [row.suggestion, context].filter((s) => typeof s === 'string' && s.trim()).join(' · ');
+          return { ...row, text: text || row.text, at };
+        });
+      });
     };
     return {
-      authorization: this.authorization.activePending(this.mountedIdentities()),
-      proactive: this.proactive.pending(),
-      memoryReview: reviewOf(() => this.invokeMemoryPanel('review', ['pending'])),
-      socialReview: reviewOf(() => this.invokeSocialPanel('review', ['pending'])),
-    };
+      authorization: read('授权', () => this.authorization.activePending(this.mountedIdentities())
+        .filter((request) => request.status === 'pending')),
+      proactive: read('主动联系', () => this.proactive.pending()),
+      memoryReview: reviewOf(MEMORY_PANEL_ID, () => this.invokeMemoryPanel('review', ['pending'])),
+      socialReview: reviewOf(SOCIAL_PANEL, () => this.invokeSocialPanel('review', ['pending'])),
+    } satisfies DeskQueues;
+  }
+
+  /**
+   * 面板可见性与 RPC 都按冲突裁决后真正挂载的模块定位。沿用各家族对工具绑定的
+   * 检查，避免把工坊生成的同名纯提示词模块当成带后端的记忆模块。
+   */
+  private familyTarget(panel: string): { pack: LoadedPack; module: ModuleManifest } | undefined {
+    const owned = panel === MEMORY_PANEL_ID ? MODULE_REGISTRY.implementationIdsOf(MEMORY_MODULE_ID) : [];
+    if (!FAMILY_PANELS.some((id) => panel === id)) return undefined;
+    for (const pack of this.mounts.mounted) {
+      const module = pack.modules.find((item) => {
+        if (panel === HUMANIZER_PANEL) return item.id === HUMANIZER_MODULE_ID;
+        return item.tools.some((tool) => isToolBinding(tool) && (panel === MEMORY_PANEL_ID
+          ? owned.includes(tool.implementation)
+          : tool.implementation.startsWith(`builtin.${panel}_`)));
+      });
+      if (module !== undefined) return { pack, module };
+    }
+    return undefined;
+  }
+
+  private familyKey(panel: string): string | undefined {
+    const target = this.familyTarget(panel);
+    return target && `${target.pack.playbook.id}@${target.pack.playbook.version}/${target.module.id}`;
+  }
+
+  private requireFamily(panel: string, label: string): { pack: LoadedPack; module: ModuleManifest } {
+    const target = this.familyTarget(panel);
+    if (target) return target;
+    if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
+    throw new Error(`当前包没有${label}模块`);
   }
 
   /**
@@ -3655,13 +3747,7 @@ export class HumanlikeRemakeWorld implements World {
    * 没有挂载包/没有记忆模块时直接报错，不返回空表冒充「没有数据」。
    */
   private invokeMemoryPanel(method: string, args: unknown[]): unknown {
-    if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
-    const pack = this.packState.pack;
-    const owned = MODULE_REGISTRY.implementationIdsOf(MEMORY_MODULE_ID);
-    const module = pack.modules.find((item) =>
-      item.tools.some((tool) => isToolBinding(tool) && owned.includes(tool.implementation)),
-    );
-    if (module === undefined) throw new Error('当前包没有记忆模块');
+    const { pack, module } = this.requireFamily(MEMORY_PANEL_ID, '记忆');
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
     const settings = this.panelSettings(pack);
     // 挂载状态按「发言人已知」这一正常前置规划：面板 RPC 本身就有会话，
@@ -3708,14 +3794,7 @@ export class HumanlikeRemakeWorld implements World {
    * 只接受本包 fields.yaml 声明过的键。
    */
   private invokeSocialPanel(method: string, args: unknown[]): unknown {
-    if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
-    const pack = this.packState.pack;
-    const module = pack.modules.find((item) =>
-      item.tools.some(
-        (tool) => isToolBinding(tool) && tool.implementation.startsWith('builtin.social_'),
-      ),
-    );
-    if (module === undefined) throw new Error('当前包没有社交画像模块');
+    const { pack, module } = this.requireFamily(SOCIAL_PANEL, '社交画像');
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
     const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, new Set(['speaker_known']));
     return invokeSocialPanel(
@@ -3755,14 +3834,7 @@ export class HumanlikeRemakeWorld implements World {
    * 只接受本包 fields.yaml 声明过的键。
    */
   private invokeEmotionPanel(method: string, args: unknown[]): unknown {
-    if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
-    const pack = this.packState.pack;
-    const module = pack.modules.find((item) =>
-      item.tools.some(
-        (tool) => isToolBinding(tool) && tool.implementation.startsWith('builtin.emotion_'),
-      ),
-    );
-    if (module === undefined) throw new Error('当前包没有情绪模块');
+    const { pack, module } = this.requireFamily(EMOTION_PANEL, '情绪');
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
     const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, new Set(['speaker_known']));
     return invokeEmotionPanel(
@@ -3800,14 +3872,7 @@ export class HumanlikeRemakeWorld implements World {
    * 只接受本包 fields.yaml 声明过的键。
    */
   private invokeCorpusPanel(method: string, args: unknown[]): unknown {
-    if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
-    const pack = this.packState.pack;
-    const module = pack.modules.find((item) =>
-      item.tools.some(
-        (tool) => isToolBinding(tool) && tool.implementation.startsWith('builtin.corpus_'),
-      ),
-    );
-    if (module === undefined) throw new Error('当前包没有语料模块');
+    const { pack, module } = this.requireFamily(CORPUS_PANEL, '语料');
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
     const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, new Set(['speaker_known']));
     return invokeCorpusPanel(
@@ -3833,10 +3898,7 @@ export class HumanlikeRemakeWorld implements World {
    * 面板值与其它家族面板一致，落壳自己的 settings.json panel 段。
    */
   private invokeHumanizerPanelRpc(method: string, args: unknown[]): unknown {
-    if (!this.packState.ok) throw new Error(`没有挂载任何包：${this.packState.reason}`);
-    const pack = this.packState.pack;
-    const module = pack.modules.find((item) => item.id === HUMANIZER_MODULE_ID);
-    if (module === undefined) throw new Error('当前包没有 humanizer 模块');
+    const { pack, module } = this.requireFamily(HUMANIZER_PANEL, ' humanizer ');
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
     const { plan } = this.planFor(pack, CONTEXT_FREE_TRIGGER_TOKENS, new Set(['speaker_known']));
     return invokeHumanizerPanel(

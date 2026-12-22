@@ -1,9 +1,9 @@
 /** workshop_template 的模板：种类是唯一来源，文件集合由穷尽 switch 给出。 */
-import { SCHEMA_VERSION, WORLD_API, minimalPackFiles } from 'humanlike-playbook-schema';
+import { BUILTIN_TEMPLATE_KINDS, SCHEMA_VERSION, WORLD_API, minimalPackFiles } from 'humanlike-playbook-schema';
 import type { PackFile } from 'humanlike-playbook-schema';
 import { FIXED_CREDITS, ROOT_FILE_PATH, renderMetaBlock } from './pack-meta.ts';
 
-export const TEMPLATE_KINDS = ['minimal', 'family'] as const;
+export const TEMPLATE_KINDS = BUILTIN_TEMPLATE_KINDS;
 
 export type TemplateKind = (typeof TEMPLATE_KINDS)[number];
 

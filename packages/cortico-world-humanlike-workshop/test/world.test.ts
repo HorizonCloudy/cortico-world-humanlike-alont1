@@ -444,15 +444,11 @@ test('readDraft：越界与 UNC 设备路径都带稳定错误码', (t) => {
   const unc = readDraft(root, '\\\\server\\share');
   assert.equal(unc.ok, false);
   if (!unc.ok) {
-    assert.equal(unc.code, process.platform === 'win32' ? 'E_DRAFT_PATH' : 'E_DRAFT_NOT_FOUND');
+    assert.equal(unc.code, 'E_DRAFT_PATH');
   }
 });
 
-test('绝对草稿路径拒绝 UNC 与设备路径', async (t) => {
-  if (process.platform !== 'win32') {
-    t.skip('UNC 与设备路径只在 Windows 上是绝对路径');
-    return;
-  }
+test('草稿原始路径在各平台都拒绝 UNC 与设备路径', async (t) => {
   const h = await harness(t);
   for (const draft of ['\\\\server\\share', '\\\\?\\C:\\', '\\\\.\\pipe\\x']) {
     const outcome = await call(h.world, TOOL_VALIDATE, { draft });

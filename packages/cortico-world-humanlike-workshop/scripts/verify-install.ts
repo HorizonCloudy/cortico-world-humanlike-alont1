@@ -27,7 +27,7 @@ interface PackedManifest {
   devDependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
-  cortico?: { kind?: string; api?: number; describe?: string; webUiClient?: string };
+  cortico?: { kind?: string; api?: number; describe?: string; webUiClient?: string; webUiStyle?: string };
 }
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -206,6 +206,7 @@ try {
   const entry = packagePath(packageDir, manifest.main, 'main（入口）');
   packagePath(packageDir, manifest.cortico?.describe, 'cortico.describe');
   packagePath(packageDir, manifest.cortico?.webUiClient, 'cortico.webUiClient');
+  packagePath(packageDir, manifest.cortico?.webUiStyle, 'cortico.webUiStyle');
   if (!manifest.files?.includes('dist')) fail('files 没有带上 dist：入口在 dist/index.js，漏了它 tarball 就装不上。');
   for (const item of manifest.files ?? []) {
     if (/[*?[\]]/.test(item)) continue;

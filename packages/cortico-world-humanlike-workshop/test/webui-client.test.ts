@@ -69,11 +69,10 @@ test('清单与 files 成对：webUiClient 存在且被 files 覆盖', () => {
     packageJson.files.some((entry) => clientPath === entry || clientPath?.startsWith(`${entry}/`)),
     'webUiClient 必须被 files 的某一项覆盖',
   );
-  // webUiStyle 从属于 webUiClient：有样式就必须有客户端。
-  if (packageJson.cortico.webUiStyle !== undefined) {
-    assert.equal(typeof clientPath, 'string');
-    assert.ok(existsSync(join(PACKAGE_DIR, packageJson.cortico.webUiStyle)));
-  }
+  const cssPath = packageJson.cortico.webUiStyle;
+  assert.equal(cssPath, 'webui/desk.css');
+  assert.ok(packageJson.files.some((entry) => cssPath === entry || cssPath.startsWith(`${entry}/`)));
+  assert.match(readFileSync(join(PACKAGE_DIR, cssPath), 'utf8'), /\.bd-desk\b/);
 });
 
 test('bundle 键覆盖装订台声明，原 4 个 mount 仍在', () => {
@@ -700,4 +699,242 @@ test('脚本调用的构建器都在本包 devDependencies 里：过滤安装也
     }
   }
   assert.deepEqual(missing, [], '根目录的 .bin 不算：单包安装与 --filter 安装都要能跑');
+});
+
+test('同时编辑两份源码：跨页保留、切换先问、顺序提交沿用新哈希且不会覆盖外部版本', async () => {
+  const files = ['a.yaml', 'b.yaml'].map((file) => ({ file, bytes: 4, text: 'a: 1' }));
+  const hashes: string[] = [];
+  let hash = HASH;
+  const ctx = makePanelContext({
+    invoke: (method, args) => {
+      if (method === 'drafts') return { ok: true, drafts: ['alpha', 'beta'] };
+      if (method === 'source') return { ok: true, name: 'alpha', hash, files: structuredClone(files) };
+      if (method === 'sdk') return { ok: true, text: 'SDK' };
+      if (method === 'sourceReplace') {
+        const input = args?.[0] as { file: string; text: string; expectedHash: string };
+        hashes.push(input.expectedHash);
+        if (input.expectedHash !== hash) return { ok: false, code: 'E_EDITOR_CONFLICT', reason: '已被修改' };
+        files.find((file) => file.file === input.file)!.text = input.text;
+        hash = 'b'.repeat(64);
+        return { ok: true, hash };
+      }
+      throw new Error(method);
+    },
+  });
+  await bundle.panels['developer']?.mount(ctx);
+  await flush();
+  const area = (name: string) => ctx.root.find((el) => el.getAttribute('aria-label') === `${name}.yaml 原文`)!;
+  const click = async (label: string, index = 0) => {
+    const button = ctx.root.findAll((el) => el.label === label)[index];
+    assert.ok(button);
+    await button.onClick?.();
+    await flush();
+  };
+  for (const name of ['a', 'b']) {
+    area(name).value = `a: ${name}`;
+    area(name).onInput?.(area(name).value);
+  }
+  assert.match(ctx.guards[0]?.() ?? '', /2 份/);
+  await click('结构化写回');
+  assert.equal(ctx.invocations.some((i) => i.method === 'sourceSave'), false);
+  assert.match(ctx.root.text, /未保存的原文/);
+  await click('保存原文');
+  assert.equal(files[0]!.text, 'a: a');
+  assert.equal(files[1]!.text, 'a: 1');
+  assert.equal(area('b').value, 'a: b');
+  assert.match(ctx.guards[0]?.() ?? '', /1 份/);
+  await click('SDK');
+  await click('YAML 源码');
+  const globals = globalThis as unknown as { confirm?: () => boolean };
+  const previous = globals.confirm;
+  let confirms = 0;
+  try {
+    globals.confirm = () => { confirms += 1; return false; };
+    const select = ctx.root.find((el) => el.getAttribute('aria-label') === '选择草稿')!;
+    select.value = 'beta';
+    select.onChange?.('beta');
+    await click('刷新草稿');
+    assert.equal(select.value, 'alpha');
+    assert.equal(confirms, 2);
+    assert.equal(area('b').value, 'a: b');
+  } finally {
+    if (previous === undefined) delete globals.confirm;
+    else globals.confirm = previous;
+  }
+  hash = 'c'.repeat(64);
+  await click('保存原文', 1);
+  assert.deepEqual(hashes, [HASH, 'b'.repeat(64)]);
+  assert.match(ctx.root.text, /E_EDITOR_CONFLICT/);
+  assert.equal(area('b').value, 'a: b');
+  assert.equal(files[1]!.text, 'a: 1');
+});
+
+for (const mode of ['throw', 'error', 'changed', 'truncated'] as const) {
+  test(`写入成功后重读 ${mode}：切到 SDK 不丢原文，核对前不重写，核对后只用新版本`, async () => {
+    let hash = HASH;
+    const submitted = 'a: submitted';
+    const disk = new Map([['a.yaml', 'a: old'], ['b.yaml', 'b: old']]);
+    const writes: string[] = [];
+    let reads = 0;
+    const ctx = makePanelContext({
+      invoke: (method, args) => {
+        if (method === 'drafts') return { ok: true, drafts: ['alpha'] };
+        if (method === 'sdk') return { ok: true, text: 'SDK' };
+        if (method === 'sourceReplace') {
+          const { expectedHash, file, text } = args?.[0] as { expectedHash: string; file: string; text: string };
+          assert.equal(expectedHash, hash);
+          writes.push(expectedHash);
+          disk.set(file, text);
+          hash = ['b', 'd', 'e'][writes.length - 1]!.repeat(64);
+          return { ok: true, hash };
+        }
+        assert.equal(method, 'source');
+        reads++;
+        if (reads === 2) {
+          if (mode === 'throw') throw new Error('模拟中断');
+          if (mode === 'error') return { ok: false, reason: '模拟中断' };
+          if (mode === 'changed') {
+            hash = 'c'.repeat(64);
+            disk.set('a.yaml', 'a: external');
+          }
+        }
+        const truncated = mode === 'truncated' && reads === 2;
+        const files = [...disk].map(([file, text]) => ({ file, text, bytes: text.length }));
+        return { ok: true, name: 'alpha', hash, files: truncated ? files.slice(1) : files, truncated };
+      },
+    });
+    await bundle.panels['developer']?.mount(ctx);
+    await flush();
+    const area = (file: string) => ctx.root.find((el) => el.getAttribute('aria-label') === file + '.yaml 原文')!;
+    const click = async (label: string, index = 0) => {
+      const button = ctx.root.findAll((el) => el.label === label)[index];
+      assert.ok(button, label);
+      if (!button.disabled) await button.onClick?.();
+      await flush();
+    };
+    for (const [file, text] of [['a', submitted], ['b', 'b: local']] as const) {
+      area(file).value = text;
+      area(file).onInput?.(text);
+    }
+    await click('保存原文');
+    await click('SDK');
+    await click('YAML 源码');
+    assert.equal(area('a').value, submitted);
+    assert.equal(area('b').value, 'b: local');
+    assert.match(ctx.guards[0]?.() ?? '', /2 份/);
+    await click('保存原文', 1);
+    assert.deepEqual(writes, [HASH], '核对之前，不能拿旧哈希再写');
+    await click('重新核对源码');
+    assert.equal(reads, 3);
+    assert.equal(area('a').value, submitted);
+    assert.equal(area('b').value, 'b: local');
+    if (mode === 'changed') {
+      assert.match(ctx.root.text, /a: external/);
+      await click('保存原文');
+      assert.deepEqual(writes, [HASH], '冲突未解决，不覆盖外部新稿');
+      await click('保留我的输入');
+      assert.equal(area('a').value, submitted);
+      assert.match(ctx.guards[0]?.() ?? '', /2 份/);
+    } else {
+      assert.match(ctx.guards[0]?.() ?? '', /1 份/);
+    }
+    const expectedHash = hash;
+    await click('保存原文', 1);
+    assert.deepEqual(writes, [HASH, expectedHash]);
+    assert.equal(disk.get('b.yaml'), 'b: local');
+    if (mode === 'changed') {
+      assert.equal(disk.get('a.yaml'), 'a: external');
+      assert.match(ctx.guards[0]?.() ?? '', /1 份/);
+      await click('保存原文');
+      assert.deepEqual(writes, [HASH, expectedHash, 'd'.repeat(64)]);
+    }
+    assert.equal(disk.get('a.yaml'), submitted);
+    assert.equal(ctx.guards[0]?.(), null);
+  });
+}
+
+test('结构化输入按文件保留：冲突、切页和重读失败不丢值，核对成功后才允许手动重试', async () => {
+  const fresh = 'b'.repeat(64);
+  const saved = 'c'.repeat(64);
+  const writes: unknown[] = [];
+  let reads = 0;
+  const ctx = makePanelContext({
+    invoke: (method, args) => {
+      if (method === 'drafts') return { ok: true, drafts: ['alpha', 'beta'] };
+      if (method === 'sdk') return { ok: true, text: 'SDK' };
+      if (method === 'sourceSave') {
+        writes.push(args?.[0]);
+        if (writes.length === 1) return { ok: false, code: 'E_EDITOR_CONFLICT', reason: '草稿已变动' };
+        return { ok: true, hash: saved };
+      }
+      assert.equal(method, 'source');
+      reads++;
+      if (reads === 2 || reads === 5) throw new Error('模拟重读中断');
+      const hash = reads === 1 ? HASH : writes.length === 1 ? fresh : saved;
+      const files = [
+        { file: 'a.yaml', text: hash === saved ? 'items: [{n: 0, ok: false}]' : 'items: []' },
+        { file: 'b.yaml', text: 'other: true' },
+      ].map((item) => ({ ...item, bytes: item.text.length }));
+      if (reads === 3) files.pop(); // 读回被截断，另一份有输入的文件缺失。
+      return { ok: true, name: 'alpha', hash, files };
+    },
+  });
+  await bundle.panels['developer']?.mount(ctx);
+  await flush();
+  const fields = (i: number) => [
+    ctx.root.findAll((el) => el.tag === 'input')[i]!,
+    ctx.root.findAll((el) => el.tag === 'select' && !el.getAttribute('aria-label'))[i]!,
+    ctx.root.findAll((el) => el.tag === 'textarea' && !el.getAttribute('aria-label'))[i]!,
+  ];
+  const click = async (label: string, index = 0) => {
+    const button = ctx.root.findAll((el) => el.label === label)[index]!;
+    await button.onClick?.();
+    await flush();
+  };
+  const edits = [['[ "items", 0 ]', 'insert', '{ "n": 0, "ok": false }'], ['["other"]', 'remove', 'null']];
+  edits.forEach((values, i) => fields(i).forEach((el, j) => {
+    el.value = values[j]!;
+    (el.onInput ?? el.onChange)?.(el.value);
+  }));
+  const values = () => [0, 1].map((i) => fields(i).map((el) => el.value));
+  const blocked = () => {
+    const buttons = ctx.root.findAll((el) => el.label === '保存原文' || el.label === '结构化写回');
+    assert.equal(buttons.length, 4);
+    assert.ok(buttons.every((el) => el.disabled));
+  };
+  await click('结构化写回');
+  assert.match(ctx.root.text, /E_EDITOR_CONFLICT/);
+  assert.deepEqual(values(), edits);
+  blocked();
+  await click('SDK');
+  await click('YAML 源码');
+  for (const reason of [/模拟重读中断/, /读取被截断/]) {
+    await click('重新核对源码');
+    assert.match(ctx.root.text, reason);
+    assert.deepEqual(values(), edits);
+    blocked();
+  }
+  await click('结构化写回', 1); // 直接调回调，按钮禁用以外也要防重写。
+  assert.equal(writes.length, 1);
+  await click('重新核对源码');
+  assert.equal(writes.length, 1);
+  assert.deepEqual(values(), edits);
+  assert.match(ctx.root.text, /结构化输入基于旧版/);
+  const applyButtons = () => ctx.root.findAll((el) => el.label === '结构化写回');
+  assert.ok(applyButtons().every((el) => el.disabled));
+  await click('结构化写回');
+  assert.equal(writes.length, 1, '下标可能已移位，不能直接沿用旧路径');
+  await click('已核对结构化路径');
+  assert.deepEqual(applyButtons().map((el) => el.disabled), [false, true]);
+  assert.equal(writes.length, 1, '核对路径不自动写回');
+  await click('结构化写回');
+  const edit = { file: 'a.yaml', path: ['items', 0], op: 'insert', value: { n: 0, ok: false } };
+  assert.deepEqual(writes, [HASH, fresh].map((expectedHash) => ({ name: 'alpha', expectedHash, edits: [edit] })));
+  blocked();
+  assert.deepEqual(values(), edits);
+  await click('重新核对源码');
+  assert.equal(writes.length, 2, '核对已提交的 insert 不会再插入一次');
+  assert.deepEqual(values(), [['', 'set', ''], edits[1]]);
+  assert.ok(applyButtons()[1]!.disabled, '确认第一份文件不能解锁另一份文件');
+  assert.match(ctx.guards[0]?.() ?? '', /1 份/);
 });

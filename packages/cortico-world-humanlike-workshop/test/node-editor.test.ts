@@ -913,3 +913,50 @@ test('预览与节点同步遇到结构化失败要报错，不能说「可保�
   await flush();
   assert.equal(ctx.root.text.includes('节点改动已预览'), false, '节点同步失败不能报成已预览');
 });
+
+test('节点字段切页后显示未保存的值；输入有变化立即作废旧预览', async () => {
+  const ctx = editorCtx([], ['alpha']);
+  await bundle.panels['editor']?.mount(ctx);
+  await flush();
+  const click = async (label: string) => {
+    await ctx.root.find((el) => el.label === label)!.onClick?.();
+    await flush();
+  };
+  const token = () => ctx.root.find((el) => el.getAttribute('aria-label') === '触发词')!;
+  await click('节点视图');
+  await click('预览（不落盘）');
+  assert.match(ctx.root.text, /预览：校验通过/);
+  token().onInput?.('quoted_only');
+  assert.doesNotMatch(ctx.root.text, /预览：校验通过/);
+  await click('表单视图');
+  await click('节点视图');
+  assert.equal(token().value, 'quoted_only');
+});
+
+test('读草稿与预览乱序返回：迟到的失败不能改下拉或覆盖新草稿', async () => {
+  let failRead!: (error: Error) => void;
+  let failPreview!: (error: Error) => void;
+  const ctx = makePanelContext({
+    invoke: (method, args) => {
+      if (method === 'drafts') return { ok: true, drafts: ['a', 'b', 'c'] };
+      const name = (args?.[0] as { name: string }).name;
+      if (method === 'read' && name === 'b') return new Promise((_, reject) => { failRead = reject; });
+      if (method === 'read') return { ok: true, name, hash: HASH, model: FORM_MODEL, nodeModel: NODE_MODEL };
+      if (method === 'preview') return new Promise((_, reject) => { failPreview = reject; });
+      throw new Error(method);
+    },
+  });
+  await bundle.panels['editor']?.mount(ctx);
+  await flush();
+  const select = ctx.root.find((el) => el.getAttribute('aria-label') === '选择草稿')!;
+  await ctx.root.find((el) => el.label === '预览（不落盘）')!.onClick?.();
+  select.onChange?.('b');
+  select.onChange?.('c');
+  await flush();
+  failRead(new Error('过期读取'));
+  failPreview(new Error('过期预览'));
+  await flush();
+  assert.equal(select.value, 'c');
+  assert.match(ctx.root.text, /已读取 c/);
+  assert.doesNotMatch(ctx.root.text, /过期/);
+});

@@ -672,6 +672,7 @@ async function searchOnce(
   try {
     const reply = await guardedText({
       fetch: port,
+      ...(ctx.resolveHost === undefined ? {} : { resolve: ctx.resolveHost }),
       url,
       allowHosts: [...ALLOWED_HOSTS],
       timeoutMs: FETCH_TIMEOUT_MS,
