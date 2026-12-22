@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-humanlike-remake",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "人味·重制：通用执行壳，对模型只暴露 humanlike_list、humanlike_exec 与只读的 humanlike_debug，从数据目录读 Playbook 包并逐次校验授权。",
   "license": "MIT",
