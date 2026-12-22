@@ -824,3 +824,114 @@ test('升级装包后迁移报告不被刷新盖掉：保留的授权仍列在�
   assert.equal(isFailed(after), false, textOf(after));
   assert.deepEqual((await authState()).grants.map((grant) => grant.tool.pack.version), ['0.2.0']);
 });
+
+test('确认目标和旧预览不一致时，安装与卸载都拒绝，令牌即刻失效', async (t) => {
+  const h = await packsHarness(t, { activePack: 'alpha', packages: [{ id: 'alpha' }] });
+  const source = { kind: 'paste', text: bundleOf(t, { id: 'bravo' }) };
+  for (const [method, arg] of [['import', { source }], ['uninstall', { packId: 'alpha' }]] as const) {
+    const plan = await h.panel(method + 'Plan', [arg]) as { ok: boolean; preview: { token: string } };
+    assert.equal(plan.ok, true);
+    const token = plan.preview.token;
+    const changed = await h.panel(method + 'Apply', [{ token, packId: 'other' }]) as { ok: boolean; reason: string };
+    assert.equal(changed.ok, false);
+    assert.match(changed.reason, /与预览不一致/);
+    const replay = await h.panel(method + 'Apply', [{ token }]) as { ok: boolean };
+    assert.equal(replay.ok, false);
+    assert.equal(existsSync(join(h.packsRoot, 'alpha', 'playbook.yaml')), true);
+    assert.equal(existsSync(join(h.packsRoot, 'bravo')), false);
+  }
+});
+
+test('卸载不能把两次读取失败误判为内容相同，仍能卸载可读的坏清单', async (t) => {
+  const h = await packsHarness(t, { packages: [{ id: 'alpha' }] });
+  const dir = join(h.packsRoot, 'alpha');
+  const file = join(dir, 'large.md');
+  writeFileSync(file, 'x'.repeat(512 * 1024 + 1));
+  const bad = await h.panel('uninstallPlan', [{ packId: 'alpha' }]) as { ok: boolean; code: string };
+  assert.equal(bad.ok, false);
+  assert.equal(bad.code, 'unreadable');
+  assert.ok(existsSync(file));
+  rmSync(file);
+  writeFileSync(join(dir, 'playbook.yaml'), 'broken: [');
+  const plan = await h.panel('uninstallPlan', [{ packId: 'alpha' }]) as {
+    ok: boolean; preview: { fingerprint: string; readError: string; token: string };
+  };
+  assert.ok(plan.ok);
+  assert.match(plan.preview.fingerprint, /^[a-f0-9]{64}$/);
+  assert.match(plan.preview.readError, /校验失败/);
+  const result = await h.panel('uninstallApply', [{ token: plan.preview.token, packId: 'alpha' }]) as { ok: boolean };
+  assert.equal(result.ok, true);
+  assert.equal(existsSync(dir), false);
+});
+
+type RegistryView = {
+  writable: boolean;
+  error: string | null;
+  candidates: { ref: string; fingerprint: string; match: string; previewId: string }[];
+  versions: { fingerprint: string }[];
+  active: { ref: string; version: { fingerprint: string } }[];
+  pins: Record<string, string>;
+};
+
+async function templateFixture(t: TestContext) {
+  const h = await packsHarness(t, { activePack: 'sample', packages: [{ id: 'sample' }] });
+  const root = join(h.packsRoot, 'sample');
+  const path = join(root, 'playbook.yaml');
+  writeFileSync(path, readFileSync(path, 'utf8')
+    + '\ntemplates:\n  - name: salutation\n    version: 1.0.0\n    files: [modules/lookup/prompt.md]\n');
+  const view = () => h.panel('templates', [{ packId: 'sample' }]) as Promise<RegistryView>;
+  const register = (previewId: string, resolve?: 'keep' | 'replace') =>
+    h.panel('templateRegister', [{ packId: 'sample', name: 'salutation', previewId, resolve }]) as
+      Promise<{ ok: boolean; registered: boolean; code?: string }>;
+  return { h, root, path, view, register, prompt: join(root, 'modules', 'lookup', 'prompt.md') };
+}
+
+test('版柜以文件内容认版，覆盖要确认，钉版跨重读，撤销不删原包', async (t) => {
+  const { h, path, view, register, prompt } = await templateFixture(t);
+  const first = (await view()).candidates[0]!;
+  assert.equal(first.match, 'fresh');
+  assert.equal(first.ref, 'sample:salutation');
+  const { ref, fingerprint } = first;
+  assert.ok((await register(first.previewId)).registered);
+  const same = (await view()).candidates[0]!;
+  assert.equal(same.match, 'same');
+  assert.equal((await register(same.previewId)).registered, false);
+  assert.equal((await view()).versions.length, 1);
+  await h.panel('templatePin', [{ ref, fingerprint, previousPin: null }]);
+  writeFileSync(prompt, '版本号一样，但正文已经换了。');
+  const newer = (await view()).candidates[0]!;
+  assert.equal(newer.match, 'conflict');
+  assert.notEqual(newer.fingerprint, fingerprint);
+  assert.equal((await register(newer.previewId)).code, 'conflict');
+  assert.equal((await register(newer.previewId, 'keep')).registered, false);
+  assert.equal((await view()).versions.length, 1);
+  assert.ok((await register(newer.previewId, 'replace')).registered);
+  assert.equal((await view()).active[0]?.version.fingerprint, fingerprint);
+  await assert.rejects(h.panel('templatePin', [{ ref, previousPin: null }]), /发生变化/);
+  await h.panel('templatePin', [{ ref, previousPin: fingerprint }]);
+  assert.equal((await view()).active[0]?.version.fingerprint, newer.fingerprint);
+  await h.panel('templateRevoke', [{ ref, fingerprint: newer.fingerprint }]);
+  assert.equal((await view()).active[0]?.version.fingerprint, fingerprint);
+  await h.panel('templateRevoke', [{ ref, fingerprint }]);
+  assert.deepEqual((await view()).versions, []);
+  assert.ok(existsSync(path));
+  assert.equal(readFileSync(prompt, 'utf8'), '版本号一样，但正文已经换了。');
+  await assert.rejects(h.panel('templateRevoke', [{ ref: 'minimal' }]), /内置/);
+});
+
+test('预览后原模板变化要重读，版柜文件损坏时不允许覆盖', async (t) => {
+  const { h, view, register, prompt } = await templateFixture(t);
+  const candidate = (await view()).candidates[0]!;
+  writeFileSync(prompt, '用户预览后换了内容');
+  await assert.rejects(register(candidate.previewId, 'replace'), /预览后发生变化/);
+  assert.deepEqual((await view()).versions, []);
+  const file = join(h.dataDir, 'humanlike-remake', 'templates.json');
+  for (const bad of ['{', '{"formatVersion":1,"versions":[],"pins":{"bad":"unknown"}}', '{"formatVersion":2}']) {
+    writeFileSync(file, bad);
+    const result = await view();
+    assert.equal(result.writable, false);
+    assert.ok(result.error);
+    await assert.rejects(register(result.candidates[0]!.previewId), /版柜记录无法读取/);
+    assert.equal(readFileSync(file, 'utf8'), bad);
+  }
+});

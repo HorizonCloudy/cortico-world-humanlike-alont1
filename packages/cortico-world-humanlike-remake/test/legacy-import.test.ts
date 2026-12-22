@@ -772,10 +772,14 @@ test('旧档目录读不了：预览返回 ok:false 而不是抛', (t) => {
   }
   const f = fixture(t);
   chmodSync(f.legacyDir, 0o000);
-  t.after(() => chmodSync(f.legacyDir, 0o755));
-  const plan = f.importer.preview();
-  assert.equal(plan.ok, false);
-  if (!plan.ok) assert.match(plan.error, /读不到旧档目录/);
+  try {
+    const plan = f.importer.preview();
+    assert.equal(plan.ok, false);
+    if (!plan.ok) assert.match(plan.error, /读不到旧档目录/);
+  } finally {
+    // fixture 已注册清理钩子，必须在其递归删除前恢复目录权限。
+    chmodSync(f.legacyDir, 0o755);
+  }
 });
 
 /* ── 面板 RPC ──────────────────────────────────────────────────── */

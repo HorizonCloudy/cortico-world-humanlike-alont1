@@ -1,0 +1,117 @@
+/* 装订台。两个 World 可独立安装，样式随各自的包分发，只作用在台内。 */
+.bd-desk {
+  --bd-ink: var(--ink, #1a342d);
+  --bd-dim: var(--ink-soft, #54635f);
+  --bd-edge: var(--line-2, #d6dcd6);
+  --bd-card: var(--sheet, #fff);
+  --bd-paper: color-mix(in srgb, var(--bd-card) 94%, #b6945c);
+  --bd-green: #174b3d;
+  --bd-mark: #a43b31;
+  --bd-label: color-mix(in srgb, var(--bd-ink) 62%, #00885f);
+  --bd-gap: clamp(12px, 2cqi, 22px);
+  container: desk / inline-size;
+  color: var(--bd-ink);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.bd-desk *, .bd-desk *::before, .bd-desk *::after { box-sizing: border-box; }
+.bd-desk [hidden] { display: none !important; }
+.bd-desk :is(.bd-drawers, .bd-drawer, .bd-embedded, .bd-lit, .bd-rail, .bd-stage, .bd-slip, .bd-rows, .bd-row, .bd-stack, .bd-term-grid, .bd-registry) { min-width: 0; }
+.bd-desk :is(button, input, textarea, select, pre, iframe) { max-width: 100%; }
+.bd-desk :is(pre, code) { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bd-desk :is(button, summary, [role=button]):focus-visible { outline: 2px solid var(--bd-label); outline-offset: 3px; }
+.bd-desk :is(.bd-handle, .bd-stamp) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  line-height: 1.45; height: auto; min-height: 34px; padding: 7px 13px;
+  color: var(--bd-ink); background: var(--bd-card); border: 1px solid var(--bd-edge);
+  border-radius: 8px; cursor: pointer; white-space: normal; box-shadow: none;
+}
+.bd-desk :is(.bd-handle, .bd-stamp, .bd-slip.is-stacked):not(:disabled):hover { border-color: var(--bd-label); }
+.bd-desk .bd-stamp.is-danger { color: var(--danger, var(--bd-mark)); border-color: currentColor; }
+.bd-desk .bd-stamp.is-primary, .bd-desk .bd-handle.is-current {
+  color: #fff; background: var(--bd-green); border-color: var(--bd-green);
+}
+.bd-desk button:disabled { cursor: default; opacity: .55; }
+.bd-desk .bd-handles { display: flex; gap: 6px; border-bottom: 1px solid var(--bd-edge); }
+.bd-desk .bd-handle { border-radius: 9px 9px 0 0; border-bottom: 0; font-weight: 600; padding: 10px 16px; position: relative; }
+.bd-desk .bd-handle-icon { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.bd-desk .bd-badge { min-width: 19px; background: var(--bd-mark); color: #fff; border-radius: 12px; padding: 1px 5px; font-size: 11px; }
+.bd-desk :is(.bd-badge, .bd-status, .bd-registry):empty { display: none; }
+.bd-desk .bd-handles-note { margin-left: auto; align-self: center; color: var(--bd-dim); font-size: 12px; }
+.bd-desk :is(.bd-moment, .bd-slip-head, .bd-footer, .bd-panel-head, .bd-registry-head, .bd-packcard-head, .bd-term-group-head, .bd-budget-ruler) {
+  display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap;
+}
+.bd-desk .bd-moment { padding: 13px 0; }
+.bd-desk .bd-moment-actions { margin-left: auto; }
+.bd-desk .bd-lamp-chip { display: inline-flex; align-items: center; gap: 8px; font-weight: 650; }
+.bd-desk .bd-lamp { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #93958e; }
+.bd-desk .bd-lamp.is-on, .bd-desk .is-on .bd-lamp { background: #25936e; box-shadow: 0 0 0 3px #25936e1a; }
+.bd-desk .bd-lamp.is-wait, .bd-desk .is-wait .bd-lamp { background: #c5892a; }
+.bd-desk .bd-lamp.is-bad, .bd-desk .is-bad .bd-lamp { background: #c24a3d; }
+.bd-desk .bd-status { margin: 0 0 12px; color: var(--bd-label); white-space: pre-wrap; }
+.bd-desk .bd-status.bad { color: var(--danger, var(--bd-mark)); }
+.bd-desk :is(.bd-drawer, .bd-stage, .bd-rail, .bd-stack, .bd-stacked, .bd-registry, .bd-embedded) {
+  display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--bd-gap);
+}
+.bd-desk .bd-stage { grid-template-columns: minmax(0, 1.85fr) minmax(220px, 1fr); }
+.bd-desk .bd-stacked { grid-template-columns: repeat(auto-fit, minmax(min(245px, 100%), 1fr)); }
+.bd-desk :is(.bd-slip, .bd-rail-card, .bd-packcard, .bd-registry-row, .bd-embedded, .bd-term, .bd-receipt) {
+  padding: var(--bd-gap); background: var(--bd-card); border: 1px solid var(--bd-edge); border-radius: 12px;
+}
+.bd-desk .bd-slip.is-lit {
+  padding: clamp(16px, 3cqi, 32px); background: var(--bd-paper); border-top: 3px solid var(--bd-green);
+  box-shadow: 0 4px 12px #14392c0a; display: flex; flex-direction: column; gap: 12px;
+}
+.bd-desk .bd-lit .bd-slip { min-height: 100%; }
+.bd-desk .bd-slip.is-stacked { display: grid; gap: 6px; cursor: pointer; }
+.bd-desk :is(.bd-slip-head, .bd-packcard-head, .bd-registry-head, .bd-footer, .bd-budget-ruler) { justify-content: space-between; }
+.bd-desk :is(.bd-family, .bd-rail-title, .bd-packcard-id, .bd-receipt-title, .bd-term-plain, .bd-registry-ref, .bd-panel-plain, .bd-budget-total) { font-weight: 650; }
+.bd-desk .bd-family { color: var(--bd-label); font-size: 12px; letter-spacing: .06em; }
+.bd-desk .bd-slip-title { font-size: clamp(21px, 3cqi, 30px); line-height: 1.4; font-weight: 700; }
+.bd-desk .is-stacked .bd-slip-title { font-size: 16px; }
+.bd-desk :is(.bd-slip-no, .bd-panel-raw, .bd-term-raw, .bd-packcard-ver) { font-family: var(--mono, monospace); color: var(--bd-dim); }
+.bd-desk .bd-slip-no { font-size: 18px; }
+.bd-desk :is(.bd-slip-at, .bd-footer, .bd-stacked-note, .bd-origin, .bd-slip-hint, .bd-panel-raw, .bd-note-map, .bd-registry-meta, .bd-budget-legend, .bd-budget-ruler, .bd-term-group-note, .bd-term-raw, .bd-packcard-meta, .bd-receipt-at, .bd-receipt-sub, .bd-rail-foot) { color: var(--bd-dim); font-size: 12px; }
+.bd-desk .bd-slip-plain, .bd-desk .bd-row-val { white-space: pre-wrap; }
+.bd-desk .bd-rows { border-block: 1px solid var(--bd-edge); padding-block: 6px; }
+.bd-desk .bd-row { display: grid; grid-template-columns: 3em minmax(0,1fr); gap: 8px; padding-block: 4px; }
+.bd-desk .bd-row-key { color: var(--bd-dim); }
+.bd-desk :is(.bd-slip-tags, .bd-packcard-tags, .bd-slip-actions) { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.bd-desk .bd-slip-actions { margin-top: auto; padding-top: 8px; }
+.bd-desk :is(.bd-tag, .bd-tier) { padding: 2px 8px; border-radius: 6px; background: var(--sheet-3, #e6ece8); font-size: 12px; }
+.bd-desk .bd-rail-card.is-dark { background: var(--bd-green); color: white; border-color: transparent; }
+.bd-desk :is(.bd-rail-line, .bd-rail-foot, .bd-why-text, .bd-registry-meta, .bd-note-map) { margin-top: 6px; }
+.bd-desk .bd-rail-title { margin-bottom: 9px; }
+.bd-desk :is(.bd-clip, .bd-stacked-note) { border-inline-start: 3px solid var(--bd-mark); padding-left: 9px; font-weight: 600; }
+.bd-desk .bd-stacked-note { margin-bottom: 10px; }
+.bd-desk :is(.bd-note, .bd-why, .bd-rules, .bd-glossary, .bd-footer) { padding: 12px 0; border-top: 1px solid var(--bd-edge); }
+.bd-desk summary { cursor: pointer; }
+.bd-desk .bd-embedded { gap: 11px; overflow-x: auto; }
+.bd-desk .bd-embedded .sectionhead { margin: 6px 0 0; }
+.bd-desk .bd-embedded .rowbar { display: flex; flex-wrap: wrap; min-width: 0; }
+.bd-desk .bd-panel-plain { font-size: 16px; }
+.bd-desk .bd-packcard, .bd-desk .bd-receipt { margin-block: 10px; }
+.bd-desk .bd-registry-row { display: grid; gap: 8px; }
+.bd-desk .bd-budget { display: grid; gap: 6px; }
+.bd-desk .bd-budget-tape { display: flex; height: 10px; background: var(--bd-edge); border-radius: 5px; overflow: hidden; }
+.bd-desk .bd-budget-seg.is-resident { background: #256550; }
+.bd-desk .bd-budget-seg.is-tool { background: #50a287; }
+.bd-desk .bd-budget-seg.is-turn { background: #b37d37; }
+.bd-desk .bd-budget-seg.is-receipt { background: #6c75a2; }
+.bd-desk .bd-term-group-head { margin: 16px 0 8px; }
+.bd-desk .bd-term-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 10px; }
+.bd-desk .bd-term { display: grid; align-content: start; gap: 4px; padding: 12px; }
+@container desk (max-width: 690px) {
+  .bd-desk .bd-stage { grid-template-columns: minmax(0, 1fr); }
+  .bd-desk .bd-handles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 3px; }
+  .bd-desk .bd-handle { padding: 9px 0; gap: 5px; }
+  .bd-desk .bd-handles-note { display: none; }
+  .bd-desk .bd-moment-line { flex-basis: 100%; order: 1; }
+  .bd-desk .bd-badge { position: absolute; right: -2px; top: -7px; font-size: 10px; }
+}
+@container desk (max-width: 460px) {
+  .bd-desk .bd-handle { flex-direction: column; font-size: 12px; }
+  .bd-desk .bd-embedded { padding: 9px; }
+  .bd-desk .bd-slip-hint { flex-basis: 100%; }
+}

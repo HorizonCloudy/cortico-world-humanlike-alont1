@@ -241,6 +241,7 @@ test('learn 联网：未授权 0 请求；授权后只请求 1 次；私人原�
   const h = await harness(t, {
     readTools: LATER_READ_TOOLS,
     fetch: fake.port,
+    resolveHost: async () => ['93.184.216.34'],
     modules: { 'learn.enabled': true },
   });
   await askPrivate(h, '在吗');
@@ -257,10 +258,6 @@ test('learn 联网：未授权 0 请求；授权后只请求 1 次；私人原�
     { query: '破防' },
     { operationId: 'op-query-flow' },
   );
-  if (fake.calls.length === 0) {
-    t.skip('本机 DNS 把 zh.wikipedia.org 解析到内网地址，联网守卫拒绝；环境性跳过');
-    return;
-  }
   assert.match(after, /外部资料/);
   assert.match(after, /破防/);
   assert.match(after, /防线被击穿/, '去掉 HTML 标签');
@@ -299,6 +296,7 @@ test('learn 联网：请求失败只试一次，不重试', async (t) => {
   const h = await harness(t, {
     readTools: LATER_READ_TOOLS,
     fetch: fake.port,
+    resolveHost: async () => ['93.184.216.34'],
     modules: { 'learn.enabled': true },
   });
   await askPrivate(h, '在吗');
@@ -309,10 +307,6 @@ test('learn 联网：请求失败只试一次，不重试', async (t) => {
     { query: '绝绝子' },
     { operationId: 'op-fail-flow' },
   );
-  if (fake.calls.length === 0) {
-    t.skip('本机 DNS 把 zh.wikipedia.org 解析到内网地址，联网守卫拒绝；环境性跳过');
-    return;
-  }
   assert.match(after, /联网查询失败/);
   assert.match(after, /没有重试/);
   assert.equal(fake.calls.length, 1, '失败也只请求一次');

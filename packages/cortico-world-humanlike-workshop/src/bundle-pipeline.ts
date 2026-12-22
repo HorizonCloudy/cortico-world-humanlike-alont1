@@ -32,6 +32,7 @@ import {
   guardWritableFile,
   pruneEmptyDirs,
 } from './bundle-files.ts'
+import { isUncOrDevicePath } from './paths.ts'
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts'
 import { mergeCredits, readPackMeta, writePackMeta, type PackMeta } from './pack-meta.ts'
 
@@ -189,6 +190,10 @@ export type BundleTargetResult = BundleTarget | BundleFailure
  */
 export function resolveBundleTarget(options: BundleTargetOptions): BundleTargetResult {
   const out = options.out.trim()
+  // POSIX 会把反斜杠当成普通字符，resolve 也会吞掉开头的 //。先检查用户原文。
+  if (isUncOrDevicePath(out)) {
+    return bundleFailure(BUNDLE_ERROR_CODES.PATH, `不支持 UNC 或设备路径：${out}`)
+  }
   if (options.mode === 'file' && out === '') {
     return bundleFailure(BUNDLE_ERROR_CODES.PATH, 'out 不能为空')
   }

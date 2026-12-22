@@ -30,10 +30,12 @@ test('授权面板客户端与 manifest 成对：panels 声明、webUiClient 指
   assert.equal(typeof panel.mount, 'function');
 
   const manifest = JSON.parse(readFileSync(join(PACKAGE_DIR, 'package.json'), 'utf8')) as {
-    cortico: { webUiClient?: string };
+    cortico: { webUiClient?: string; webUiStyle?: string };
     files: string[];
   };
   assert.equal(manifest.cortico.webUiClient, 'webui/client.js');
+  assert.equal(manifest.cortico.webUiStyle, 'webui/desk.css');
+  assert.match(readFileSync(join(PACKAGE_DIR, manifest.cortico.webUiStyle), 'utf8'), /\.bd-desk\b/);
   assert.ok(manifest.files.includes('webui'), 'files 必须带上浏览器端产物');
   const source = readFileSync(join(PACKAGE_DIR, 'webui', 'client.js'), 'utf8');
   assert.ok(source.length > 0);
@@ -1752,4 +1754,66 @@ test('语感偏好保存失败要上屏，不是未处理的 promise 拒绝（�
   rpSelect.onChange('on');
   await flush();
   assert.match(stub.status.textContent, /只读世界不能写面板偏好/, stub.status.textContent);
+});
+
+test('只改卸载输入就会作废令牌，即使又改回同一个名字', async () => {
+  const stub = panelStub({
+    uninstallPlan: { ok: true, preview: { token: 'only-alpha', packId: 'alpha', lines: [], writable: true, readError: null } },
+  });
+  await client.panels[PACKS_PANEL]?.mount(stub.ctx);
+  await flush();
+  const edit = stub.inputByPlaceholder.get('要卸载的用户包 id')!;
+  edit('alpha');
+  await stub.buttons.get('预览卸载')!.onClick!();
+  edit('bravo');
+  edit('alpha');
+  await stub.buttons.get('确认卸载')!.onClick!();
+  assert.match(stub.status.textContent, /先预览卸载/);
+  assert.equal(stub.calls.filter(({ method }) => method === 'uninstallApply').length, 0);
+});
+
+test('卸载预览晚于下一次输入返回时不复活旧令牌', async () => {
+  let complete!: (value: unknown) => void;
+  const delayed = new Promise((resolve) => { complete = resolve; });
+  const stub = panelStub({ uninstallPlan: delayed });
+  await client.panels[PACKS_PANEL]?.mount(stub.ctx);
+  await flush();
+  const edit = stub.inputByPlaceholder.get('要卸载的用户包 id')!;
+  edit('alpha');
+  const inFlight = stub.buttons.get('预览卸载')!.onClick!();
+  edit('bravo');
+  complete({ ok: true, preview: { token: 'late', packId: 'alpha', lines: [], writable: true, readError: null } });
+  await inFlight;
+  await stub.buttons.get('确认卸载')!.onClick!();
+  assert.match(stub.status.textContent, /先预览卸载/);
+  assert.ok(!stub.calls.some(({ method }) => method === 'uninstallApply'));
+});
+
+test('取消仍在请求的导入预览，迟到结果只触发取消，不触发安装', async () => {
+  let complete!: (value: unknown) => void;
+  const delayed = new Promise((resolve) => { complete = resolve; });
+  const stub = panelStub({ importPlan: delayed });
+  await client.panels[PACKS_PANEL]?.mount(stub.ctx);
+  await flush();
+  const waiting = stub.buttons.get('预览导入')!.onClick!();
+  await stub.buttons.get('取消预览')!.onClick!();
+  complete({ ok: true, preview: { token: 'late', id: 'alpha' } });
+  await waiting;
+  await stub.buttons.get('确认安装')!.onClick!();
+  assert.deepEqual(stub.calls.filter(({ method }) => method === 'importCancel').map((c) => c.args), [[{ token: 'late' }]]);
+  assert.equal(stub.calls.some(({ method }) => method === 'importApply'), false);
+});
+
+test('组合变更作废预览，旧表单不能提交', async () => {
+  const stub = panelStub({ previewComposition: { token: 'former', lines: [], writable: true } });
+  await client.panels[PACKS_PANEL]?.mount(stub.ctx);
+  await flush();
+  const edit = stub.inputByPlaceholder.get('主包 id（留空 = 不挂载主包）')!;
+  edit('alpha');
+  await stub.buttons.get('预览组合')!.onClick!();
+  edit('bravo');
+  await stub.buttons.get('保存组合')!.onClick!();
+  assert.ok(stub.calls.some(({ method }) => method === 'previewComposition'));
+  assert.ok(!stub.calls.some(({ method }) => method === 'saveComposition'));
+  assert.match(stub.status.textContent, /先预览组合/);
 });

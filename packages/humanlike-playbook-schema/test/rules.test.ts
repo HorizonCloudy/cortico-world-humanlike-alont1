@@ -442,7 +442,7 @@ test('空布尔子句合法：{ all: [] } 恒真、{ any: [] } 恒假、{ none: 
     const read = readRuleCondition(node, 'when', declarationsOf(), problems)
     assert.deepEqual(problems, [], JSON.stringify(node))
     assert.ok(read !== undefined)
-    assert.equal(evaluateRuleCondition(read, { facts: new Set(['always']), values: {} }), expected)
+    assert.equal(evaluateRuleCondition(read, new Set(['always']), declarationsOf(), {}), expected)
   }
   // 顶层空数组仍然拒：恒真要写成布尔子句，不能写裸的 []。
   const problems: RuleProblem[] = []

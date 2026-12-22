@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  checkToolArgs,
   ERROR_CODES,
   TOOL_HARD_LIMITS,
   argsBytesProblem,

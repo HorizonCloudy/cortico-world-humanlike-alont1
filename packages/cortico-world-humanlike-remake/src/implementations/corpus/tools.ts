@@ -334,6 +334,7 @@ export const CORPUS_IMPORT_URL: RegisteredImplementation = {
       try {
         fetched = await fetchCorpusUrl(raw, {
           port,
+          ...(ctx.resolveHost === undefined ? {} : { resolve: ctx.resolveHost }),
           ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
         });
       } catch (error) {

@@ -114,6 +114,7 @@ export interface OperationContext {
   readonly timezone?: string;
   /** 网络端口；由 World 注入（生产全局 fetch，测试假实现）。 */
   readonly fetch?: FetchPort;
+  readonly resolveHost?: import('./net/guarded.ts').ResolveHost;
   /** 内容服务端口；由 World 用 FFA 配对客户端注入。 */
   readonly serviceFetch?: ServiceFetchPort;
   /** 附件句柄解析端口；由 World 注入（host.blob）。 */
@@ -291,6 +292,7 @@ export class OperationJournal {
           ...(now === undefined ? {} : { now }),
           ...(timezone === undefined ? {} : { timezone }),
           ...(fetch === undefined ? {} : { fetch }),
+          ...(context.resolveHost === undefined ? {} : { resolveHost: context.resolveHost }),
           ...(serviceFetch === undefined ? {} : { serviceFetch }),
           ...(blob === undefined ? {} : { blob }),
           ...(personProfile === undefined ? {} : { personProfile }),

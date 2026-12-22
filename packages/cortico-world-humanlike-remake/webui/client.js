@@ -973,6 +973,7 @@ function mount(ctx) {
     }
   }
 
+  ctx.onDeskRefresh?.(load);
   void load();
 }
 
@@ -1216,6 +1217,7 @@ function mountProactive(ctx) {
     }
   }
 
+  ctx.onDeskRefresh?.(load);
   void load();
 }
 
@@ -1600,6 +1602,7 @@ function mountMemory(ctx) {
     }
   }
 
+  ctx.onDeskRefresh?.(load);
   void load();
 }
 
@@ -1856,6 +1859,7 @@ function mountSocial(ctx) {
     }
   }
 
+  ctx.onDeskRefresh?.(load);
   void load();
 }
 
@@ -3536,6 +3540,48 @@ function mountPackUi(ctx) {
  * 所有判定都在壳的 RPC 里：写权、包/模块停用、签名与信任、权限差异、一次性令牌。
  * 这里只建元素与文本节点，只经 ctx.invoke 调用；不做任何网络、文件或存储访问。
  */
+function packPreview(box, discard) {
+  // 预览可能在用户改完输入后才返回。每次编辑、取消、提交都作废上一代请求。
+  let generation = 0;
+  let value = null;
+  let button;
+  const sync = () => {
+    if (button) button.disabled = !value || value.writable === false;
+  };
+  function reset(cancel = true) {
+    const old = value;
+    generation++;
+    value = null;
+    box.replaceChildren();
+    sync();
+    if (cancel && old) discard?.(old.token);
+    return generation;
+  }
+  return {
+    bind(el) { button = el; sync(); },
+    reset,
+    sync,
+    current: () => value,
+    async read(request) {
+      const epoch = reset();
+      let result;
+      try {
+        result = await request();
+      } catch (error) {
+        if (epoch === generation) throw error;
+        return;
+      }
+      if (epoch !== generation) {
+        if (result?.preview?.token) discard?.(result.preview.token);
+        return;
+      }
+      if (result?.ok !== false) value = result.preview ?? result;
+      sync();
+      return result;
+    },
+  };
+}
+
 function mountPacks(ctx) {
   const { ui, root } = ctx;
   const sheet = ui.sheet({
@@ -3589,13 +3635,16 @@ function mountPacks(ctx) {
 
   /* ── 组合编辑：预览后保存 ── */
   const draft = { primary: '', extensions: '', overrides: '' };
-  let compositionToken = null;
-  let prefilled = false;
+  const previewBox = ui.h('div');
+  const composition = packPreview(previewBox);
+  let draftDirty = false;
   const primaryInput = ui.input({
     value: '',
     placeholder: '主包 id（留空 = 不挂载主包）',
     onInput: (value) => {
       draft.primary = value;
+      draftDirty = true;
+      composition.reset();
     },
   });
   const extensionsInput = ui.input({
@@ -3603,6 +3652,8 @@ function mountPacks(ctx) {
     placeholder: '扩展：id1,id2:off（逗号分隔；:off = 停用）',
     onInput: (value) => {
       draft.extensions = value;
+      draftDirty = true;
+      composition.reset();
     },
   });
   const overridesInput = ui.textarea({
@@ -3612,17 +3663,16 @@ function mountPacks(ctx) {
       '覆盖：JSON 数组（可留空），如 [{"kind":"module-id","key":"x","packId":"p","packVersion":"1.0.0","action":"keep"}]',
     onInput: (value) => {
       draft.overrides = value;
+      draftDirty = true;
+      composition.reset();
     },
   });
-  const previewBox = ui.h('div');
   const previewButton = ui.button('预览组合', {
     size: 'sm',
     onClick: () =>
       act(previewButton, async () => {
-        compositionToken = null;
-        previewBox.replaceChildren();
-        const result = await call('previewComposition', [parseDraft()]);
-        compositionToken = result.token;
+        const result = await composition.read(() => call('previewComposition', [parseDraft()]));
+        if (!result) return;
         for (const line of result.lines) previewBox.append(ui.h('div', null, line));
         previewBox.append(ui.h('div', null, `令牌 ${result.expiresAt} 过期；保存后失效。`));
         showOk(
@@ -3634,14 +3684,17 @@ function mountPacks(ctx) {
     size: 'sm',
     onClick: () =>
       act(saveCompositionButton, async () => {
-        if (compositionToken === null) throw new Error('先预览组合，再保存（令牌一次性）');
-        await call('saveComposition', [{ document: parseDraft(), token: compositionToken }]);
-        compositionToken = null;
-        previewBox.replaceChildren();
+        const preview = composition.current();
+        if (!preview) throw new Error('先预览组合，再保存（令牌一次性）');
+        const document = parseDraft();
+        composition.reset();
+        await call('saveComposition', [{ document, token: preview.token }]);
+        if (JSON.stringify(document) === JSON.stringify(parseDraft())) draftDirty = false;
         showOk('组合已保存并生效。');
         await loadList();
-      }),
+      }).finally(composition.sync),
   });
+  composition.bind(saveCompositionButton);
   const resetButton = ui.button('回退单包', {
     size: 'sm',
     variant: 'danger',
@@ -3649,8 +3702,8 @@ function mountPacks(ctx) {
       act(resetButton, async () => {
         if (typeof confirm === 'function' && !confirm('把组合档改写成 activePack 的单包组合？')) return;
         await call('resetComposition', []);
-        compositionToken = null;
-        previewBox.replaceChildren();
+        composition.reset();
+        draftDirty = false;
         showOk('已回退为单包组合。');
         await loadList();
       }),
@@ -3678,10 +3731,18 @@ function mountPacks(ctx) {
     ffa: 'FFA 信封：JSON 对象或信封文本；只取文本并核对 sha256。',
   };
   let sourceKind = 'paste';
-  let replaceBuiltin = false;
-  let acceptNewKey = false;
   let isolation = 'worker';
-  let importToken = null;
+  const importPreviewBox = ui.h('div');
+  const importStatus = ui.msgline();
+  const importKit = panelKit(ctx, importStatus);
+  const importing = packPreview(importPreviewBox, (token) => {
+    // 即使宿主断线，浏览器也已经清除了令牌。未送达的取消由宿主超时清理。
+    void call('importCancel', [{ token }]).catch(() => {});
+  });
+  const clearImport = () => {
+    importing.reset();
+    importKit.showOk('');
+  };
   const sourceHint = ui.h('div', null, SOURCE_HINTS[sourceKind]);
   const sourceSelect = ui.select({
     value: sourceKind,
@@ -3693,6 +3754,7 @@ function mountPacks(ctx) {
     ],
     onChange: (value) => {
       sourceKind = value;
+      clearImport();
       sourceHint.textContent = SOURCE_HINTS[value] ?? '';
     },
   });
@@ -3700,9 +3762,10 @@ function mountPacks(ctx) {
     rows: 5,
     value: '',
     placeholder: '粘贴 bundle 文本 / 本地路径 / 网址 / FFA 信封',
+    onInput: clearImport,
   });
-  const replaceCheck = ui.checkbox('同 id 时显式替换内置包（先预览）', { checked: false });
-  const acceptKeyCheck = ui.checkbox('接受首次见到的作者公钥（预览后固定）', { checked: false });
+  const replaceCheck = ui.checkbox('同 id 时显式替换内置包（先预览）', { checked: false, onChange: clearImport });
+  const acceptKeyCheck = ui.checkbox('接受首次见到的作者公钥（预览后固定）', { checked: false, onChange: clearImport });
   const isolationSelect = ui.select({
     value: isolation,
     options: [
@@ -3712,23 +3775,19 @@ function mountPacks(ctx) {
     ],
     onChange: (value) => {
       isolation = value;
+      clearImport();
     },
   });
-  const importPreviewBox = ui.h('div');
   const previewImportButton = ui.button('预览导入', {
     size: 'sm',
     onClick: () =>
-      act(previewImportButton, async () => {
-        replaceBuiltin = replaceCheck.checked === true;
-        acceptNewKey = acceptKeyCheck.checked === true;
-        importToken = null;
-        importPreviewBox.replaceChildren();
-        const result = await call('importPlan', [
-          { source: sourceArg(), replaceBuiltin, acceptNewKey },
-        ]);
-        importPreviewBox.replaceChildren();
+      importKit.act(previewImportButton, async () => {
+        importKit.showOk('');
+        const result = await importing.read(() => call('importPlan', [{
+          source: sourceArg(), replaceBuiltin: replaceCheck.checked, acceptNewKey: acceptKeyCheck.checked,
+        }]));
+        if (!result) return;
         if (result.ok !== true) {
-          importToken = null;
           importPreviewBox.append(ui.h('div', null, `未生成预览：${result.code}：${result.reason}`));
           if (result.replaceBuiltinRequired === true) {
             importPreviewBox.append(
@@ -3742,39 +3801,35 @@ function mountPacks(ctx) {
           }
           return;
         }
-        importToken = result.preview.token;
         renderImportPreview(result.preview);
       }),
   });
   const applyImportButton = ui.button('确认安装', {
     size: 'sm',
     onClick: () =>
-      act(applyImportButton, async () => {
-        if (importToken === null) throw new Error('先预览导入，再确认安装（令牌一次性）');
-        const result = await call('importApply', [{ token: importToken, isolation }]);
-        importToken = null;
+      importKit.act(applyImportButton, async () => {
+        const preview = importing.current();
+        if (!preview) throw new Error('先预览导入，再确认安装（令牌一次性）');
+        importing.reset(false);
+        const result = await call('importApply', [{ token: preview.token, isolation, packId: preview.id }]);
         if (result.ok !== true) {
-          showError(`安装失败：${result.reason ?? '原因未知'}`);
+          importKit.showError(`安装失败：${result.reason ?? '原因未知'}`);
           return;
         }
-        showOk(
+        importKit.showOk(
           `已${result.action === 'install' ? '安装' : result.action === 'replace-builtin' ? '替换内置包并安装' : result.action} ` +
             `${result.id}@${result.version}；旧授权迁移 ${result.migratedGrants} 条、作废 ${result.revokedGrants} 条。`,
         );
-        importPreviewBox.replaceChildren();
         await loadList();
-      }),
+      }).finally(importing.sync),
   });
+  importing.bind(applyImportButton);
   const cancelImportButton = ui.button('取消预览', {
     size: 'sm',
-    onClick: () =>
-      act(cancelImportButton, async () => {
-        if (importToken === null) return;
-        await call('importCancel', [{ token: importToken }]);
-        importToken = null;
-        importPreviewBox.replaceChildren();
-        showOk('已取消这次预览。');
-      }),
+    onClick: () => {
+      importing.reset();
+      importKit.showOk('已取消这次预览。');
+    },
   });
   const importRow = ui.rowbar();
   importRow.append(sourceSelect, sourceHint);
@@ -3790,34 +3845,36 @@ function mountPacks(ctx) {
     replaceCheck.el,
     acceptKeyCheck.el,
     importActions,
+    importStatus,
     importPreviewBox,
   );
 
   /* ── 卸载 ── */
   let uninstallId = '';
-  let uninstallToken = null;
+  const uninstallPreviewBox = ui.h('div');
+  const uninstallStatus = ui.msgline();
+  const uninstallKit = panelKit(ctx, uninstallStatus);
+  const removing = packPreview(uninstallPreviewBox);
   const uninstallInput = ui.input({
     value: '',
     placeholder: '要卸载的用户包 id',
     onInput: (value) => {
       uninstallId = value;
+      removing.reset();
+      uninstallKit.showOk('');
     },
   });
-  const uninstallPreviewBox = ui.h('div');
   const uninstallPreviewButton = ui.button('预览卸载', {
     size: 'sm',
     onClick: () =>
-      act(uninstallPreviewButton, async () => {
-        // 先作废旧令牌与旧预览：预览 RPC 抛错时不能留着上一个包的确认入口。
-        uninstallToken = null;
-        uninstallPreviewBox.replaceChildren();
-        const result = await call('uninstallPlan', [{ packId: uninstallId.trim() }]);
+      uninstallKit.act(uninstallPreviewButton, async () => {
+        uninstallKit.showOk('');
+        const result = await removing.read(() => call('uninstallPlan', [{ packId: uninstallId.trim() }]));
+        if (!result) return;
         if (result.ok !== true) {
-          uninstallToken = null;
           uninstallPreviewBox.append(ui.h('div', null, `${result.code}：${result.reason}`));
           return;
         }
-        uninstallToken = result.preview.token;
         for (const line of result.preview.lines) uninstallPreviewBox.append(ui.h('div', null, line));
         uninstallPreviewBox.append(
           ui.h(
@@ -3835,36 +3892,37 @@ function mountPacks(ctx) {
     size: 'sm',
     variant: 'danger',
     onClick: () =>
-      act(uninstallApplyButton, async () => {
-        if (uninstallToken === null) throw new Error('先预览卸载，再确认（令牌一次性）');
-        if (
-          typeof confirm === 'function' &&
-          !confirm(`卸载 ${uninstallId.trim()}：只删包目录；包数据、授权、回执与替换台账都保留。继续？`)
-        ) {
-          return;
-        }
-        const result = await call('uninstallApply', [{ token: uninstallToken }]);
-        uninstallToken = null;
+      uninstallKit.act(uninstallApplyButton, async () => {
+        const preview = removing.current();
+        if (!preview || preview.packId !== uninstallId.trim()) throw new Error('先预览卸载，再确认（令牌一次性）');
+        const ok = await ui.confirm({
+          title: `卸载 ${preview.packId}${preview.version ? '@' + preview.version : ''}？`,
+          body: preview.lines.join('\n'),
+          danger: true,
+        });
+        if (!ok || removing.current() !== preview) return;
+        removing.reset();
+        const result = await call('uninstallApply', [{ token: preview.token, packId: preview.packId }]);
         if (result.ok !== true) {
-          showError(`卸载未完成：${result.reason ?? '原因未知'}`);
+          uninstallKit.showError(`卸载未完成：${result.reason ?? '原因未知'}`);
           await loadList();
           return;
         }
-        showOk(
+        uninstallKit.showOk(
           `已卸载 ${result.id}${result.deletedDirectory ? '（包目录已删）' : ''}；` +
             '包数据、授权、回执与替换台账保留。',
         );
-        uninstallPreviewBox.replaceChildren();
         await loadList();
-      }),
+      }).finally(removing.sync),
   });
+  removing.bind(uninstallApplyButton);
   const uninstallActions = ui.rowbar();
   uninstallActions.append(uninstallInput, uninstallPreviewButton, uninstallApplyButton);
   const uninstallSection = ui.section(
     '卸载',
     '只卸用户包；内置包不可卸。先移出组合并 refresh 回收运行态，再删包目录；state/collections、授权、回执、替换台账一律不删。',
   );
-  uninstallSection.append(uninstallActions, uninstallPreviewBox);
+  uninstallSection.append(uninstallActions, uninstallStatus, uninstallPreviewBox);
 
   sheet.body.append(listSection, compositionSection, importSection, uninstallSection);
 
@@ -4036,8 +4094,7 @@ function mountPacks(ctx) {
   }
 
   function renderComposition(composition) {
-    if (!prefilled) {
-      prefilled = true;
+    if (!draftDirty) {
       draft.primary = composition.document.primary;
       draft.extensions = composition.document.extensions
         .map((item) => `${item.id}${item.enabled ? '' : ':off'}`)
@@ -4075,9 +4132,12 @@ function mountPacks(ctx) {
     );
   }
 
+  let listGeneration = 0;
   async function loadList() {
+    const generation = ++listGeneration;
     try {
       const result = await call('list', [{ offset, limit }]);
+      if (generation !== listGeneration) return;
       // 读成功才换内容：失败时保留上一页，不留一片空白。
       listBox.replaceChildren();
       renderComposition(result.composition);
@@ -4087,7 +4147,7 @@ function mountPacks(ctx) {
       if (result.packs.length === 0) listBox.append(ui.placeholder('没有包。'));
       for (const entry of result.packs) listBox.append(packRow(entry));
     } catch (error) {
-      showError(error);
+      if (generation === listGeneration) showError(error);
     }
   }
 
@@ -4589,11 +4649,17 @@ function deskIcon(doc, handle) {
  * 给原面板一个子上下文：root 换成抽屉容器，invoke 经 call 转发到它自己的 id。
  * memo / interval / guardLeave 原样透传：生命周期归抽屉面板，卸载时一起收。
  */
-function deskSubCtx(ctx, panel, root) {
+function deskSubCtx(ctx, panel, root, forward) {
   const plain = DESK_PLAIN[panel] ?? panel;
+  let outer = true;
   const ui = {
     ...ctx.ui,
-    sheet: (opts) => ctx.ui.sheet({ ...opts, title: plain, en: opts.title }),
+    sheet: (opts) => {
+      // 只有最外层用抽屉名；里面的分区标题、文件名要原样显示。
+      if (!outer) return ctx.ui.sheet(opts);
+      outer = false;
+      return ctx.ui.sheet(opts.en ? opts : { ...opts, title: plain, en: opts.title });
+    },
     button: (label, opts) => {
       const el = ctx.ui.button(label, opts);
       el.classList.add('bd-stamp');
@@ -4606,7 +4672,7 @@ function deskSubCtx(ctx, panel, root) {
     ...ctx,
     root,
     ui,
-    invoke: (method, args) => ctx.invoke('call', [panel, method, args === undefined ? [] : args]),
+    invoke: forward ?? ((method, args) => ctx.invoke('call', [panel, method, args ?? []])),
   };
 }
 
@@ -4621,7 +4687,7 @@ function deskRow(ui, key, value) {
  * 一张纸卡。亮卡按原件摆全套：族名、编号、标题、白话、触发/预览/结果、词条、一个主按钮。
  * 压着的卡只摆族名、标题与白话，整张可点，点了就把它换到亮位——屏幕上永远只有一个章。
  */
-function deskSlip(ctx, item, spec, tier, lit, onAct, onPick) {
+function deskSlip(ctx, item, spec, tier, lit, onAct, onPick, submit, disabled) {
   const { ui } = ctx;
   const slip = ui.h('div', `bd-slip is-tier-${spec.tier} ${lit ? 'is-lit' : 'is-stacked'}`);
   const head = ui.h('div', 'bd-slip-head');
@@ -4668,47 +4734,13 @@ function deskSlip(ctx, item, spec, tier, lit, onAct, onPick) {
 
   const primary = ui.button(spec.primary, { variant: 'primary' });
   primary.classList.add('bd-stamp', 'is-primary');
-  primary.addEventListener('click', () => {
-    void (async () => {
-      const release = ui.disable(primary);
-      try {
-        if (tier.reconfirm) {
-          const ok = await ui.confirm({
-            title: spec.title,
-            body: `${spec.result}\n\n${spec.tags.join(' · ')}`,
-            danger: true,
-          });
-          if (!ok) return;
-        }
-        await ctx.invoke('call', [item.panel, item.confirmMethod, [...item.confirmArgs]]);
-        onAct(`${spec.primary}：${item.title}`);
-      } catch (error) {
-        onAct(String(error), true);
-      } finally {
-        release.dispose();
-      }
-    })();
-  });
+  primary.disabled = disabled;
+  primary.addEventListener('click', () => void submit(item, spec, tier));
   const secondary = ui.button(spec.secondary);
   secondary.classList.add('bd-stamp');
-  secondary.addEventListener('click', () => {
-    void (async () => {
-      if (item.secondaryAction === 'snooze' || item.denyMethod === undefined) {
-        onAct(null, false, item.key);
-        return;
-      }
-      const release = ui.disable(secondary);
-      try {
-        await ctx.invoke('call', [item.panel, item.denyMethod, [...(item.denyArgs ?? [])]]);
-        onAct(`${spec.secondary}：${item.title}`);
-      } catch (error) {
-        onAct(String(error), true);
-      } finally {
-        release.dispose();
-      }
-    })();
-  });
-  actions.append(primary, secondary, ui.h('span', 'bd-slip-hint', '不想管也行，它会一直压在这里等你。'));
+  secondary.addEventListener('click', () => onAct(null, false, item.key));
+  const hint = item.panel === PROACTIVE ? '先不处理时，仍按原计划调度。' : '先不处理，仍可在「等你」里查看。';
+  actions.append(primary, secondary, ui.h('span', 'bd-slip-hint', hint));
   slip.append(actions);
   return slip;
 }
@@ -4806,7 +4838,7 @@ function mountDesk(ctx) {
   const sheet = ui.sheet({
     title: '装订台',
     en: 'binding desk',
-    desc: '台面上永远只有一张亮着的卡。其余压暗，但仍然看得见，不藏起来。',
+    desc: '在「等你」里处理申请，在「内容」里选包。点下方的卡片可以切换当前事项。',
   });
   root.append(sheet.el);
   const desk = ui.h('div', 'bd-desk');
@@ -4822,19 +4854,27 @@ function mountDesk(ctx) {
   const body = ui.h('div', 'bd-drawers');
   const footer = ui.h('div', 'bd-footer');
   const footerLeft = ui.h('span', 'bd-footer-left');
-  footer.append(footerLeft, ui.h('span', 'bd-footer-right', '本机运行 · 不联网 · 不调模型'));
+  footer.append(footerLeft, ui.h('span', 'bd-footer-right', '台面状态来自本机'));
   const refresh = ui.button('刷新', { size: 'sm', onClick: () => void load() });
   refresh.classList.add('bd-stamp');
   desk.append(bar, moment, status, body, footer);
 
   let copy = null;
   let snapshot = null;
+  let requestId = 0;
+  let readFailed = false;
   let deskCost = null;
   let active = initialHandle;
   let litKey = null;
   const built = new Map();
   const buttons = new Map();
   const snoozed = new Set();
+  const submitting = new Set();
+  const families = [MEMORY, SOCIAL, EMOTION, CORPUS, HUMANIZER];
+  const reloadPanel = new Map();
+  let reloadRegistry;
+  const affectsPacks = new Set(['select', 'setExtension', 'saveComposition', 'resetComposition', 'importApply', 'uninstallApply']);
+  const affectsQueue = new Set(['confirm', 'deny', 'approve', 'reject', 'cancel', 'revoke']);
   /** 原面板只挂一次：分区拆成组，按去处搬进抽屉，搬过的不再搬。 */
   const panelGroups = new Map();
 
@@ -4855,7 +4895,21 @@ function mountDesk(ctx) {
     if (known !== undefined) return known;
     const holder = ui.h('div');
     try {
-      DESK_MOUNT[panel](deskSubCtx(ctx, panel, holder));
+      const owner = snapshot.facts.families?.[panel];
+      const sub = deskSubCtx(ctx, panel, holder, async (method, args) => {
+        const params = [panel, method, args ?? []];
+        if (owner) params.push(owner);
+        const result = await ctx.invoke('call', params);
+        if (panel === PACKS && affectsPacks.has(method) && (result?.ok !== false || result?.partial)) {
+          await load();
+          await reloadRegistry?.();
+        } else if (affectsQueue.has(method) || (panel === PACKS && result?.requestId)) {
+          await load();
+        }
+        return result;
+      });
+      sub.onDeskRefresh = (callback) => reloadPanel.set(panel, callback);
+      DESK_MOUNT[panel](sub);
     } catch (error) {
       holder.append(badLine(ui, String(error)));
     }
@@ -4888,6 +4942,7 @@ function mountDesk(ctx) {
   /** 把属于这个抽屉的分区搬进来。没挂过的面板到用时才挂。 */
   function fillDrawer(handle, box) {
     for (const panel of Object.keys(DESK_HOME)) {
+      if (families.includes(panel) && !snapshot.facts.families?.[panel]) continue;
       const known = panelGroups.get(panel);
       const wanted =
         known === undefined
@@ -4902,7 +4957,10 @@ function mountDesk(ctx) {
         wrap.append(...group.nodes);
         used = true;
       }
-      if (used) box.append(wrap);
+      if (used) {
+        wrap.dataset.panel = panel;
+        box.append(wrap);
+      }
     }
   }
 
@@ -4954,7 +5012,9 @@ function mountDesk(ctx) {
       const holder = ui.h('div', 'bd-embedded');
       box.append(holder);
       try {
-        mountTemplateRegistry(deskSubCtx(ctx, PACKS, holder));
+        const registry = deskSubCtx(ctx, PACKS, holder);
+        registry.onDeskRefresh = (callback) => { reloadRegistry = callback; };
+        mountTemplateRegistry(registry);
       } catch (error) {
         holder.append(badLine(ui, String(error)));
       }
@@ -4981,6 +5041,7 @@ function mountDesk(ctx) {
   function momentAction(id, which) {
     if (which === 'secondary') {
       if (id === 'waiting') {
+        litKey = null;
         for (const item of snapshot?.waiting ?? []) snoozed.add(item.key);
         showOk('先都不管。它们留在「等你」里，回来时还在原处。');
         render();
@@ -4999,7 +5060,8 @@ function mountDesk(ctx) {
     }
     if (id === 'empty') return show('content');
     if (id === 'ok' || id === 'done') return show('records');
-    if (id === 'waiting' || id === 'locked') return show('waiting');
+    if (id === 'locked') return show('settings');
+    if (id === 'waiting') return show('waiting');
     void load();
   }
 
@@ -5037,7 +5099,7 @@ function mountDesk(ctx) {
         ? copy?.moments.find((item) => item.id === 'starting')
         : copy?.moments.find((item) => item.id === snapshot.moment);
     if (spec === undefined) {
-      moment.append(ui.placeholder('正在读台面…'));
+      moment.append(ui.placeholder(status.classList.contains('bad') ? '读取失败，可重试。' : '正在读台面…'), refresh);
       return;
     }
     const count = snapshot === null ? 0 : snapshot.waiting.length;
@@ -5046,7 +5108,8 @@ function mountDesk(ctx) {
     lamp.setAttribute('role', 'img');
     lamp.setAttribute('aria-label', spec.title);
     chip.append(lamp, ui.h('span', null, spec.title));
-    const line = spec.id === 'waiting' ? `有 ${count} 件事等你盖章，其余一切照旧。` : spec.line;
+    const line = spec.id === 'waiting' ? `有 ${count} 件待查看。`
+      : (spec.id === 'error' || spec.id === 'locked') ? snapshot.why : spec.line;
     const acts = ui.h('div', 'bd-moment-actions');
     acts.append(refresh);
     moment.append(chip, ui.h('span', 'bd-moment-line', line), acts);
@@ -5071,6 +5134,10 @@ function mountDesk(ctx) {
       ...snapshot.waiting.filter((item) => !snoozed.has(item.key)),
       ...snapshot.waiting.filter((item) => snoozed.has(item.key)),
     ];
+    for (const key of snoozed) if (!ordered.some((item) => item.key === key)) snoozed.delete(key);
+    const litItem = ordered.find((item) => item.key === litKey && !snoozed.has(item.key))
+      ?? ordered.find((item) => !snoozed.has(item.key));
+    litKey = litItem?.key ?? null;
     const onAct = (text, bad, snoozeKey) => {
       if (snoozeKey !== undefined) {
         snoozed.add(snoozeKey);
@@ -5080,18 +5147,49 @@ function mountDesk(ctx) {
       }
       if (bad === true) showBad(text);
       else showOk(text);
-      void load();
     };
     const onPick = (key) => {
       litKey = key;
       snoozed.delete(key);
       render();
     };
+    // 两个抽屉共用一次提交。确认框打开时发生刷新，旧卡不能授权给新挂载的模块。
+    const submit = async (item, spec, tier) => {
+      if (submitting.has(item.key) || readFailed || !snapshot.facts.writable) return;
+      const owner = snapshot.facts.families?.[item.panel];
+      submitting.add(item.key);
+      renderCards();
+      try {
+        if (tier.reconfirm) {
+          const ok = await ui.confirm({
+            title: item.title,
+            body: [item.plain, item.detail, spec.result].filter(Boolean).join('\n'),
+            danger: true,
+          });
+          if (!ok) return;
+        }
+        if (!snapshot.waiting.includes(item) || ctx.signal?.aborted || readFailed) return;
+        const params = [item.panel, item.confirmMethod, [...item.confirmArgs]];
+        if (owner) params.push(owner);
+        const result = await ctx.invoke('call', params);
+        if (result?.ok === false) throw new Error(result.text ?? result.reason ?? '操作未完成');
+        onAct(result?.text ?? `已处理：${item.title}`);
+        await reloadPanel.get(item.panel)?.();
+        await load();
+      } catch (error) {
+        onAct(String(error), true);
+        await load();
+      } finally {
+        submitting.delete(item.key);
+        renderCards();
+      }
+    };
     const make = (item, lit) => {
       const spec = cards.get(item.card);
       const tier = spec === undefined ? undefined : tiers.get(spec.tier);
       if (spec === undefined || tier === undefined) return badLine(ui, `未知决策卡：${item.card}`);
-      return deskSlip(ctx, item, spec, tier, lit, onAct, onPick);
+      return deskSlip(ctx, item, spec, tier, lit, onAct, onPick, submit,
+        readFailed || !snapshot.facts.writable || submitting.has(item.key));
     };
     const nowBox = built.get('now');
     const litBox = nowBox?.querySelector('.bd-lit');
@@ -5101,8 +5199,9 @@ function mountDesk(ctx) {
       litBox.replaceChildren();
       railBox.replaceChildren();
       stackedBox.replaceChildren();
-      const litItem = ordered.find((item) => item.key === litKey) ?? ordered[0];
       const rest = ordered.filter((item) => item !== litItem);
+      // 没有选中待办时，右栏已经显示状态说明。
+      nowBox.querySelector('.bd-why').hidden = litItem === undefined;
       const note = nowBox.querySelector('.bd-stacked-note');
       nowBox.querySelector('.bd-stacked-wrap').hidden = rest.length === 0;
       if (note != null) note.textContent = `还压着 ${rest.length} 张`;
@@ -5113,7 +5212,8 @@ function mountDesk(ctx) {
       } else {
         litBox.append(make(litItem, true));
         const spec = cards.get(litItem.card);
-        const tier = tiers.get(spec.tier);
+        const tier = tiers.get(spec?.tier);
+        if (!tier) return;
         railBox.append(deskRailCard(ui, '盖章会发生什么', [spec.result, spec.preview], false));
         railBox.append(deskRailCard(ui, `${spec.tier} 档是什么`, [tier.plain], true));
       }
@@ -5137,8 +5237,9 @@ function mountDesk(ctx) {
       if (ordered.length === 0) {
         stackBox.append(ui.placeholder('没有事等你。红夹子上是空的。'));
       } else {
-        stackBox.append(ui.h('div', 'bd-clip', `等你盖章 · ${ordered.length} 件必须你点头的事`));
-        for (const [index, item] of ordered.entries()) stackBox.append(make(item, index === 0));
+        stackBox.append(ui.h('div', 'bd-clip', `待查看 · ${ordered.length} 件`));
+        if (litItem) stackBox.append(make(litItem, true));
+        for (const item of ordered) if (item !== litItem) stackBox.append(make(item, false));
       }
     }
   }
@@ -5171,11 +5272,38 @@ function mountDesk(ctx) {
   }
 
   async function load() {
+    const id = ++requestId;
     try {
-      if (copy === null) copy = await ctx.invoke('copy');
-      snapshot = await ctx.invoke('snapshot');
+      const nextCopy = copy ?? await ctx.invoke('copy');
+      if (id !== requestId) return;
+      const next = await ctx.invoke('snapshot');
+      if (id !== requestId || ctx.signal?.aborted) return;
+      copy = nextCopy;
+      if (readFailed) {
+        status.textContent = '';
+        status.classList.remove('bad');
+        announce(status, false);
+        readFailed = false;
+      }
+      const previous = snapshot;
+      snapshot = next;
+      if (previous) {
+        // 只重挂归属改变的分区。普通切换和刷新保留草稿、折叠状态及包管理输入框。
+        const changed = families.filter((panel) =>
+          previous.facts.families?.[panel] !== next.facts.families?.[panel]);
+        if (previous.footer !== next.footer || changed.length) changed.push(PANEL, STATE, COLLECTIONS, PACK_UI);
+        for (const panel of changed) {
+          panelGroups.delete(panel);
+          reloadPanel.delete(panel);
+          for (const box of built.values()) {
+            for (const el of box.querySelectorAll('.bd-embedded')) if (el.dataset.panel === panel) el.remove();
+          }
+        }
+        if (changed.length) for (const [handle, box] of built) fillDrawer(handle, box);
+      }
       // 成本读数只在设置抽屉挂过之后才取，不给首屏加一次请求。
       if (built.has('settings')) await loadCost();
+      if (id !== requestId || ctx.signal?.aborted) return;
       if (buttons.size === 0) {
         for (const spec of copy.handles) {
           const button = ui.button('');
@@ -5193,6 +5321,8 @@ function mountDesk(ctx) {
       show(active);
       render();
     } catch (error) {
+      if (id !== requestId || ctx.signal?.aborted) return;
+      readFailed = true;
       showBad(String(error));
       render();
     }
@@ -5235,8 +5365,12 @@ function mountTemplateRegistry(ctx) {
     const release = ui.disable(button);
     try {
       const result = await run();
-      say((result?.lines ?? []).join(' '));
-      await load();
+      const text = (result?.lines ?? []).join(' ') || result?.reason;
+      if (result?.ok === false) {
+        say(text || '未保存。请重读后再操作。', true);
+        return;
+      }
+      if (result) await load(text);
     } catch (error) {
       say(String(error), true);
     } finally {
@@ -5259,10 +5393,11 @@ function mountTemplateRegistry(ctx) {
   function versionRow(item, view) {
     const row = ui.h('div', 'bd-registry-row');
     const pinned = view.pins[item.ref] === item.fingerprint;
+    const active = view.active.some((entry) => entry.ref === item.ref && entry.version?.fingerprint === item.fingerprint);
     const head = ui.h('div', 'bd-registry-head');
     head.append(
       ui.h('span', 'bd-registry-ref', item.ref),
-      ui.pill(pinned ? '已钉住' : '未钉住', pinned ? 'on' : 'plain'),
+      ui.pill(pinned ? '已钉住' : active ? '当前默认' : '已登记', active ? 'on' : 'plain'),
     );
     const meta = ui.h(
       'div',
@@ -5272,10 +5407,11 @@ function mountTemplateRegistry(ctx) {
     const acts = ui.rowbar();
     const pin = ui.button(pinned ? '解除钉版' : '钉住这一版', { size: 'sm' });
     pin.classList.add('bd-stamp');
+    pin.disabled = !view.writable;
     pin.addEventListener('click', () =>
       void act(pin, () =>
         ctx.invoke('templatePin', [
-          { ref: item.ref, ...(pinned ? {} : { fingerprint: item.fingerprint }) },
+          { ref: item.ref, previousPin: view.pins[item.ref] ?? null, ...(pinned ? {} : { fingerprint: item.fingerprint }) },
         ]),
       ),
     );
@@ -5284,17 +5420,23 @@ function mountTemplateRegistry(ctx) {
     files.addEventListener('click', () => filesDrawer(item));
     const revoke = ui.button('撤销登记', { size: 'sm', variant: 'danger' });
     revoke.classList.add('bd-stamp', 'is-danger');
+    revoke.disabled = !view.writable;
     revoke.addEventListener('click', () =>
-      void act(revoke, () =>
-        ctx.invoke('templateRevoke', [{ ref: item.ref, fingerprint: item.fingerprint }]),
-      ),
+      void act(revoke, async () => {
+        if (!await ui.confirm({
+          title: `撤销登记 ${item.ref}？`,
+          body: `版本 ${item.version} · 指纹 ${item.fingerprint.slice(0, 12)}。只撤销登记，保留原包文件。`,
+          danger: true,
+        })) return;
+        return ctx.invoke('templateRevoke', [{ ref: item.ref, fingerprint: item.fingerprint }]);
+      }),
     );
     acts.append(pin, files, revoke);
     row.append(head, meta, acts);
     return row;
   }
 
-  function candidateCard(item) {
+  function candidateCard(item, view) {
     const card = ui.h('div', 'bd-slip');
     const head = ui.h('div', 'bd-slip-head');
     head.append(
@@ -5314,9 +5456,10 @@ function mountTemplateRegistry(ctx) {
     const acts = ui.rowbar();
     const primary = ui.button(item.match === 'fresh' ? '登记' : '用新的这块', { variant: 'primary' });
     primary.classList.add('bd-stamp', 'is-primary');
+    primary.disabled = !view.writable;
     primary.addEventListener('click', () =>
       void act(primary, async () => {
-        const args = { packId: item.packId, name: item.name };
+        const args = { packId: item.packId, name: item.name, previewId: item.previewId };
         if (item.match === 'conflict') {
           const ok = await ui.confirm({ title: `换版 ${item.ref}`, body: item.lines.join('\n') });
           if (!ok) return { lines: ['先不。版柜没有改动。'] };
@@ -5329,9 +5472,10 @@ function mountTemplateRegistry(ctx) {
     if (item.match === 'conflict') {
       const keep = ui.button('留旧的');
       keep.classList.add('bd-stamp');
+      keep.disabled = !view.writable;
       keep.addEventListener('click', () =>
         void act(keep, () =>
-          ctx.invoke('templateRegister', [{ packId: item.packId, name: item.name, resolve: 'keep' }]),
+          ctx.invoke('templateRegister', [{ packId: item.packId, name: item.name, resolve: 'keep', previewId: item.previewId }]),
         ),
       );
       acts.append(keep);
@@ -5352,7 +5496,7 @@ function mountTemplateRegistry(ctx) {
     );
     body.append(builtin);
     if (view.error != null) body.append(badLine(ui, view.error));
-    if (view.blockedReason != null) body.append(badLine(ui, `现在只读：${view.blockedReason}`));
+    if (view.blockedReason != null && view.blockedReason !== view.error) body.append(badLine(ui, `现在只读：${view.blockedReason}`));
     for (const pack of view.packs ?? []) {
       if (pack.error != null) body.append(badLine(ui, pack.error));
     }
@@ -5360,7 +5504,7 @@ function mountTemplateRegistry(ctx) {
     if ((view.candidates ?? []).length === 0) {
       candidates.append(ui.placeholder('已安装的包都没有声明模板。包根清单写 templates 才会出现在这里。'));
     }
-    for (const item of view.candidates ?? []) candidates.append(candidateCard(item));
+    for (const item of view.candidates ?? []) candidates.append(candidateCard(item, view));
     body.append(candidates);
     const registered = ui.section('版柜里的版', '同一个版号可以有多块版。钉住哪块，换版就不会静默换掉它。');
     if ((view.versions ?? []).length === 0) registered.append(ui.placeholder('版柜还是空的。'));
@@ -5368,19 +5512,24 @@ function mountTemplateRegistry(ctx) {
     body.append(registered);
   }
 
-  async function load() {
+  let loadId = 0;
+  async function load(message) {
+    const id = ++loadId;
     try {
-      render(await ctx.invoke('templates', []));
-      say('已重读。');
+      const view = await ctx.invoke('templates', []);
+      if (id !== loadId) return;
+      render(view);
+      say(message || '已重读。');
     } catch (error) {
-      say(String(error), true);
+      if (id === loadId) say(String(error), true);
     }
   }
+  ctx.onDeskRefresh?.(load);
   void load();
 }
 export default {
   panels: {
-    // 装订台：宿主只声明这五个。下面 13 个原 mount 保留，由抽屉的 call 转发进去。
+    // 装订台：宿主只声明这一个面板。下面 13 个原 mount 保留，由抽屉的 call 转发进去。
     desk: { mount: (ctx) => mountDesk(ctx) },
     [PANEL]: { mount },
     [RECEIPTS]: { mount: mountReceipts },

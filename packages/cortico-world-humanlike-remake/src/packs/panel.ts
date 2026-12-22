@@ -420,7 +420,7 @@ interface UninstallEntry {
   readonly packId: string;
   readonly version: string | null;
   readonly dir: string;
-  readonly fingerprint: string | null;
+  readonly fingerprint: string;
   readonly compositionDigest: string;
   readonly changed: boolean;
   readonly next: CompositionDocument;
@@ -965,7 +965,7 @@ export class PacksPanel {
   }
 
   private importApply(args: readonly unknown[]): unknown {
-    const input = singleObject(args, ['token', 'isolation'], 'importApply');
+    const input = singleObject(args, ['token', 'isolation', 'packId'], 'importApply');
     const token = requireToken(input, 'importApply');
     const isolation = input['isolation'];
     if (isolation !== undefined && !isIsolationLevel(isolation)) {
@@ -975,6 +975,9 @@ export class PacksPanel {
     this.proposals.delete(token);
     if (entry === undefined) {
       return { ok: false, reason: '确认令牌无效或已使用：请重新预览' };
+    }
+    if (input['packId'] !== undefined && input['packId'] !== entry.proposal.id) {
+      return { ok: false, reason: '确认的包与预览不一致，请重新预览' };
     }
     if (entry.expiresAt <= this.now()) {
       return { ok: false, reason: '确认令牌已过期：请重新预览' };
@@ -1056,7 +1059,7 @@ export class PacksPanel {
     packs: readonly { packId: string; error: string | null }[],
     error?: string,
   ): Record<string, unknown> {
-    const blocked = this.ports.writeBlocked();
+    const blocked = error ?? this.ports.writeBlocked();
     const refs = [...new Set(registry.versions.map((item) => item.ref))].sort(byCodePoints);
     return {
       builtin: [...BUILTIN_TEMPLATE_KINDS],
@@ -1102,7 +1105,7 @@ export class PacksPanel {
   }
 
   private templateRegister(args: readonly unknown[]): unknown {
-    const input = singleObject(args, ['packId', 'name', 'resolve'], 'templateRegister');
+    const input = singleObject(args, ['packId', 'name', 'resolve', 'previewId'], 'templateRegister');
     const packId = requireString(input, 'packId');
     const name = requireString(input, 'name');
     const resolve = input['resolve'];
@@ -1111,6 +1114,9 @@ export class PacksPanel {
     }
     const registry = this.registryForWrite('登记模板');
     const candidate = this.candidateOf(packId, name, registry);
+    if (input['previewId'] !== undefined && input['previewId'] !== candidate.previewId) {
+      throw new Error('包内模板或版柜在预览后发生变化，请重读后再登记');
+    }
     if (candidate.match === 'same') {
       return { ok: true, registered: false, ref: candidate.ref, lines: candidate.lines };
     }
@@ -1163,7 +1169,7 @@ export class PacksPanel {
   }
 
   private templatePin(args: readonly unknown[]): unknown {
-    const input = singleObject(args, ['ref', 'fingerprint'], 'templatePin');
+    const input = singleObject(args, ['ref', 'fingerprint', 'previousPin'], 'templatePin');
     const ref = requireString(input, 'ref');
     const parsed = parseTemplateRef(ref);
     if (parsed === undefined || parsed.packId === null) {
@@ -1171,6 +1177,9 @@ export class PacksPanel {
     }
     const fingerprint = input['fingerprint'] === undefined ? undefined : requireString(input, 'fingerprint');
     const registry = this.registryForWrite(fingerprint === undefined ? '解除钉版' : '钉住模板版');
+    if (input['previousPin'] !== undefined && input['previousPin'] !== (registry.pins[ref] ?? null)) {
+      throw new Error('钉版在预览后发生变化，请重读后再操作');
+    }
     if (fingerprint === undefined) {
       writeTemplateRegistry(this.ports.dataDir, withoutTemplatePin(registry, ref));
       return { ok: true, ref, pinned: null, lines: ['已解除钉版：回到最新登记的那块。'] };
@@ -1218,7 +1227,7 @@ export class PacksPanel {
     const dir = located.location.dir;
     const dirProblem = this.uninstallDirProblem(dir);
     if (dirProblem !== undefined) return { ok: false, code: 'unreadable', reason: dirProblem };
-    let fingerprint: string | null = null;
+    let fingerprint: string;
     let version: string | null = null;
     let readError: string | null = null;
     try {
@@ -1232,7 +1241,8 @@ export class PacksPanel {
           .join('、')}；仍可卸载，数据不删。`;
       }
     } catch (error) {
-      readError = `包不可读：${messageOf(error)}；仍可卸载，数据不删。`;
+      // 两次读取失败不能当成“内容相同”。能读但校验不通过的包仍可按指纹卸载。
+      return { ok: false, code: 'unreadable', reason: `包不可读，无法核对卸载内容：${messageOf(error)}` };
     }
 
     const document = this.ports.composition().document;
@@ -1306,12 +1316,15 @@ export class PacksPanel {
   }
 
   private uninstallApply(args: readonly unknown[]): unknown {
-    const input = singleObject(args, ['token'], 'uninstallApply');
+    const input = singleObject(args, ['token', 'packId'], 'uninstallApply');
     const token = requireToken(input, 'uninstallApply');
     const entry = this.uninstallPreviews.get(token);
     this.uninstallPreviews.delete(token);
     if (entry === undefined) {
       return { ok: false, reason: '卸载令牌无效或已使用：请重新预览' };
+    }
+    if (input['packId'] !== undefined && input['packId'] !== entry.packId) {
+      return { ok: false, reason: '确认的包与预览不一致，请重新预览' };
     }
     if (entry.expiresAt <= this.now()) {
       return { ok: false, reason: '卸载预览已过期：请重新预览' };
@@ -1381,6 +1394,10 @@ export class PacksPanel {
       };
     }
     try {
+      // 移出组合与 refresh 可能触发其它写入，最终删除前再核对一次内容。
+      if (fingerprintFiles(readPackDirectory(entry.dir)) !== entry.fingerprint) {
+        return { ok: false, partial: entry.changed, reason: '包目录在卸载期间发生变化，已保留文件，请重新预览' };
+      }
       rmSync(dirReal, { recursive: true, force: true });
     } catch (error) {
       return {

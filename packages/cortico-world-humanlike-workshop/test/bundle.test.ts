@@ -30,6 +30,7 @@ import {
   buildBundle,
   parseBundle,
   readDraft,
+  resolveBundleTarget,
   templateFiles,
 } from '../src/index.ts';
 import { bundleDigest, type BundleContent } from '../src/bundle.ts';
@@ -801,4 +802,17 @@ test('导出根自己是 junction 时相对 bundle 路径也拒读（审查 M49�
   }
   const guarded = resolveBundleReadPath(dataDir, 'pkg.json');
   assert.equal(guarded.ok, false, '导出根指到数据目录外时不能读');
+});
+
+test('文件与目录输出都先检查原始 UNC / 设备路径，不创建目录', (t) => {
+  const dataDir = tempDir('humanlike-export-unc-');
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  for (const mode of ['file', 'directory'] as const) {
+    for (const out of ['\\\\server\\share', '//server/share', '\\\\?\\C:\\', '\\\\.\\pipe\\x']) {
+      const result = resolveBundleTarget({ dataDir, out, mode, fileName: 'sample.json', overwrite: false, label: '导出文件' });
+      assert.equal(result.ok, false, out);
+      if (!result.ok) assert.equal(result.code, 'E_BUNDLE_PATH', out);
+    }
+  }
+  assert.deepEqual(walkTree(dataDir), { files: [], dirs: [] });
 });

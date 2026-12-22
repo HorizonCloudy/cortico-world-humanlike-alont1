@@ -75,6 +75,7 @@ export interface HarnessOptions {
   readonly clock?: Clock;
   /** 注入网络端口：联网实现用它，测试不出网。 */
   readonly fetch?: FetchPort;
+  readonly resolveHost?: (host: string) => Promise<readonly string[]>;
   readonly start?: boolean;
 }
 
@@ -142,6 +143,7 @@ export async function harness(t: TestContext, options: HarnessOptions = {}): Pro
     ...(options.packageDir === undefined ? {} : { packageDir: options.packageDir }),
     ...(options.clock === undefined ? {} : { clock: options.clock }),
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+    ...(options.resolveHost === undefined ? {} : { resolveHost: options.resolveHost }),
     ...(options.start === undefined ? {} : { start: options.start }),
   });
 }

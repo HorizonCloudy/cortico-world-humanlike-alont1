@@ -65,11 +65,10 @@ test('清单与 files 成对：webUiClient 存在且被 files 覆盖', () => {
     packageJson.files.some((entry) => clientPath === entry || clientPath?.startsWith(`${entry}/`)),
     'webUiClient 必须被 files 的某一项覆盖',
   );
-  // webUiStyle 从属于 webUiClient：有样式就必须有客户端。
-  if (packageJson.cortico.webUiStyle !== undefined) {
-    assert.equal(typeof clientPath, 'string');
-    assert.ok(existsSync(join(PACKAGE_DIR, packageJson.cortico.webUiStyle)));
-  }
+  const cssPath = packageJson.cortico.webUiStyle;
+  assert.equal(cssPath, 'webui/desk.css');
+  assert.ok(packageJson.files.some((entry) => cssPath === entry || cssPath.startsWith(`${entry}/`)));
+  assert.match(readFileSync(join(PACKAGE_DIR, cssPath), 'utf8'), /\.bd-desk\b/);
 });
 
 test('bundle 键覆盖装订台声明，原 4 个 mount 仍在', () => {
@@ -696,4 +695,72 @@ test('脚本调用的构建器都在本包 devDependencies 里：过滤安装也
     }
   }
   assert.deepEqual(missing, [], '根目录的 .bin 不算：单包安装与 --filter 安装都要能跑');
+});
+
+test('同时编辑两份源码：跨页保留、切换先问、顺序提交沿用新哈希且不会覆盖外部版本', async () => {
+  const files = ['a.yaml', 'b.yaml'].map((file) => ({ file, bytes: 4, text: 'a: 1' }));
+  const hashes: string[] = [];
+  let hash = HASH;
+  const ctx = makePanelContext({
+    invoke: (method, args) => {
+      if (method === 'drafts') return { ok: true, drafts: ['alpha', 'beta'] };
+      if (method === 'source') return { ok: true, name: 'alpha', hash, files: structuredClone(files) };
+      if (method === 'sdk') return { ok: true, text: 'SDK' };
+      if (method === 'sourceReplace') {
+        const input = args?.[0] as { file: string; text: string; expectedHash: string };
+        hashes.push(input.expectedHash);
+        if (input.expectedHash !== hash) return { ok: false, code: 'E_EDITOR_CONFLICT', reason: '已被修改' };
+        files.find((file) => file.file === input.file)!.text = input.text;
+        hash = 'b'.repeat(64);
+        return { ok: true, hash };
+      }
+      throw new Error(method);
+    },
+  });
+  await bundle.panels['developer']?.mount(ctx);
+  await flush();
+  const area = (name: string) => ctx.root.find((el) => el.getAttribute('aria-label') === `${name}.yaml 原文`)!;
+  const click = async (label: string, index = 0) => {
+    const button = ctx.root.findAll((el) => el.label === label)[index];
+    assert.ok(button);
+    await button.onClick?.();
+    await flush();
+  };
+  for (const name of ['a', 'b']) {
+    area(name).value = `a: ${name}`;
+    area(name).onInput?.(area(name).value);
+  }
+  assert.match(ctx.guards[0]?.() ?? '', /2 份/);
+  await click('结构化写回');
+  assert.equal(ctx.invocations.some((i) => i.method === 'sourceSave'), false);
+  assert.match(ctx.root.text, /未保存的原文/);
+  await click('保存原文');
+  assert.equal(files[0]!.text, 'a: a');
+  assert.equal(files[1]!.text, 'a: 1');
+  assert.equal(area('b').value, 'a: b');
+  assert.match(ctx.guards[0]?.() ?? '', /1 份/);
+  await click('SDK');
+  await click('YAML 源码');
+  const globals = globalThis as unknown as { confirm?: () => boolean };
+  const previous = globals.confirm;
+  let confirms = 0;
+  try {
+    globals.confirm = () => { confirms += 1; return false; };
+    const select = ctx.root.find((el) => el.getAttribute('aria-label') === '选择草稿')!;
+    select.value = 'beta';
+    select.onChange?.('beta');
+    await click('刷新草稿');
+    assert.equal(select.value, 'alpha');
+    assert.equal(confirms, 2);
+    assert.equal(area('b').value, 'a: b');
+  } finally {
+    if (previous === undefined) delete globals.confirm;
+    else globals.confirm = previous;
+  }
+  hash = 'c'.repeat(64);
+  await click('保存原文', 1);
+  assert.deepEqual(hashes, [HASH, 'b'.repeat(64)]);
+  assert.match(ctx.root.text, /E_EDITOR_CONFLICT/);
+  assert.equal(area('b').value, 'a: b');
+  assert.equal(files[1]!.text, 'a: 1');
 });
