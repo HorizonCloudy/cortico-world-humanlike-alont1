@@ -772,10 +772,15 @@ test('旧档目录读不了：预览返回 ok:false 而不是抛', (t) => {
   }
   const f = fixture(t);
   chmodSync(f.legacyDir, 0o000);
-  t.after(() => chmodSync(f.legacyDir, 0o755));
-  const plan = f.importer.preview();
-  assert.equal(plan.ok, false);
-  if (!plan.ok) assert.match(plan.error, /读不到旧档目录/);
+  // t.after 按登记顺序跑，fixture 的 rmSync 登记在前：权限要在测试体里还回去，
+  // 否则清理钩子扫不开这个目录。finally 让断言失败时也还。
+  try {
+    const plan = f.importer.preview();
+    assert.equal(plan.ok, false);
+    if (!plan.ok) assert.match(plan.error, /读不到旧档目录/);
+  } finally {
+    chmodSync(f.legacyDir, 0o755);
+  }
 });
 
 /* ── 面板 RPC ──────────────────────────────────────────────────── */
