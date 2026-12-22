@@ -31,6 +31,7 @@ import { flush, makePanelContext } from './helpers/panel-ctx.ts';
 const PACKAGE_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 interface PackageJson {
+  readonly main?: string;
   readonly files: string[];
   readonly cortico: { readonly webUiClient?: string; readonly webUiStyle?: string };
 }
@@ -58,7 +59,10 @@ test('清单与 files 成对：webUiClient 存在且被 files 覆盖', () => {
   const clientPath = packageJson.cortico.webUiClient;
   assert.equal(typeof clientPath, 'string');
   assert.ok(clientPath !== undefined && existsSync(join(PACKAGE_DIR, clientPath)));
+  // 入口所在的目录由 build / prepack 产出，干净检出上还没有：它的存在由 verify:install 核。
+  const built = packageJson.main?.replace(/^\.\//, '').split('/')[0];
   for (const entry of packageJson.files) {
+    if (entry === built) continue;
     assert.ok(existsSync(join(PACKAGE_DIR, entry)), `files 里的 ${entry} 不存在`);
   }
   assert.ok(
