@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- 装订台卸载时摘掉内嵌包界面的帧监听：`ensurePanel` 留下每个内嵌面板交回的 dispose，`mountDesk` 汇总后交回宿主。此前返回值被丢弃，`window` 上每挂一次留一个 `message` 监听。
+
+## 0.2.0 (2026-12-22)
+
+- 装订台按设计原件重做：墨绿把手条（描线图标 + 琥珀角标 + 右端计数）、状态行只放灯与一句话、亮位一张纸卡、右栏解说、其余压暗成两列、底栏两端对齐。回执行、包卡、白话词典四列网格、墨绿预算刻度带同批改。原分区按内容地图进四个抽屉（`DESK_SECTION_HOME`）。宿主只声明一个面板 `desk`，抽屉由台面把手条切换，上次那格记在 `ctx.memo`；五个旧抽屉 id 仍不许当转发目标。台面钉一份宿主浅色方案并设 `color-scheme: light`，宿主切深色主题时纸岛里的标题与下拉仍读得清。三级墨与两种绿比原件取样各深一档，纸卡里的状态句左对齐收紧。两份 `webui/desk.css` 逐字节相同。
+- 审查台账逐条修复，每条带回归测试。网址超时的判据改成错因：整次预算报超时，每跳一份预算报跳转超过；墙钟与精确跳数在全量并发下会假红。
+- 版本号升到 0.2.0：产物地址带版本号，同版本重打包时浏览器按 `immutable` 一直用旧产物。升一档让地址改变。
 - 包管理面板（#67）：新增 `packs` 面板与浏览器端 mount（`src/packs/panel.ts`、`webui/client.js`）。`list` 分页列出内置/用户包、当前组合槽位、版本、来源、挂载状态、最近错误与每包摘要（模块数、工具数、面板项、占用字节、保留期、停用的模块）；`select` / `setExtension` 改主包与扩展槽位；组合编辑先 `previewComposition`（列出新增/移除的包、模块、权限新增/移除/扩大/缩小与工具增删）再凭一次性令牌 `saveComposition`，`resetComposition` 回退 `activePack` 单包。四源导入复用 `PackManager.planImport`：预览含包身份/版本/动作、权限差异、授权迁移、代码文件、签名与信任、隔离级别；提案只留在服务端内存，`importApply` 凭一次性令牌执行。网址导入先用授权服务与台账登记 B 级请求（面板不自绘「已授权」），确认后再做私人原话核对（按本进程各会话最近一批来信逐会话核对，缺上下文 fail-closed），最后经注入的网络端口出网。同 id 内置包必须 `replaceBuiltin: true` 才能预览替换。`uninstallPlan` / `uninstallApply` 只卸用户包：先移出组合并 refresh 回收运行态，再删包目录；state/collections、授权、待确认、回执、替换台账一律不删，预览逐项写明。所有写方法在每个写点前复读写权，只读时拒绝并说明。
 
 - 行为调试器（#56）：新增只读工具 `humanlike_debug`，解释一次判定为什么触发或没触发，并给可执行的下一步。共享包新增 `debug.ts`：`explainWhen` 与 `evaluateWhen` 共用 `walkWhen` 遍历（空数组按数学语义）、`explainPlan` 复用 `planTurn` 给出挂载/跳过原因、依赖缺失与冲突组、`explainScope` 与 `decideScope` 共用 `scopeSteps`（判定顺序原样可见）、`explainRules` 与 `evaluateRules` 同一解释器给出逐原子条件与动作计划、`explainTime` 只调用纯的 `evaluateTimeRules`（不 tick、不写 occurrence）、`explainAuthorization` 把只读授权事实排成检查链并给下一步。输出有上限：`DEBUG_LIMITS`（项数 / 原子 / 文本）与 `toolLimits` 的新键 `maxDebugChars`（硬上限 4096，不超过 `maxReceiptChars`，包只能降低），超限分段截断并显式标 truncated。脱敏统一走 `redactText` / `redactValue` / `redactId` / `redactScope`：字符串默认只给长度与哈希，标识截断并附哈希。壳侧 `src/debug.ts` 只经只读端口取数（planTurn / factsFor / DeclarativeStateStore.derive+read / TimeRulesEngine.snapshot / 授权台账查询），不调用 tick、executeRules、事件 dispatch 或授权的 grant/confirm/register；调试历史是 World 实例字段（内存，不落盘），每步查 `ToolCallContext.signal`。

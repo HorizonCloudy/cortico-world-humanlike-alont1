@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- 导出与签名的目标路径按原样拒 UNC 与设备路径：POSIX 上 `\\server\share\x.json` 不是绝对路径，此前会被当成带反斜杠的普通文件名收进导出目录。
+
+## 0.2.0 (2026-12-22)
+
+- 装订台与壳同一套原件：墨绿把手条、亮位一张纸卡、右栏两张解说卡、底栏两端对齐。原 4 个分区整块进抽屉，外面加一张纸卡（`.bd-panel-card`）。宿主只声明一个面板 `desk`，抽屉记在 `ctx.memo`。
+- 台面钉一份宿主浅色方案，与壳共用同一份 `webui/desk.css`（逐字节相同，有测试钉住）。「无网址」闸放行 SVG 命名空间常量：它是 XML 标识符，不是可访问地址。
+- 清单声明 `sensitive-data` 与 `injection-risk` 标签。
+- 版本号升到 0.2.0：产物地址带版本号，升一档让浏览器取新产物。
 - 继承与派生（#62）：新增 `workshop_derive` / `workshop_diff` / `workshop_update` / `workshop_expand`，工具面从 10 个变成 14 个（describe.json 已重跑）。派生草稿在包根清单写可选 `derived` 记录（父包 id、版本、清单摘要与 author / credits / license / homepage 快照），由共享 schema 显式声明并校验：不改 bundle 固定形状、不塞进 packMeta、不引旁车文件。`credits` 固定以 HorizonCloudy、ALonT1 开头，只追加去重；撞 500 字符 / 32 项上限时明确失败，不截断。父包只从显式来源查找（`allowedRoots`、数据目录默认包根 `humanlike-remake/packs`、`parentBundle`、`parentDraft`），同 id 多候选必须用 `parentVersion`（精确 semver）或 `parentPath` 显式选择，解析不到报「父包来源不可达」并给导入办法。`workshop_diff` 与父包逐文件对比并标出同文件冲突；`workshop_update` 三方合并，冲突显式报告，`apply=true` 也绝不覆盖；`workshop_expand` 删掉派生记录、确认独立包 id 后展开为不依赖父包的成品单文件包。工坊没有可用的签名密钥来源，因此只产出纯数据成品，含 code / scripts / ui 时明确拒绝；许可与 credits 只记录事实并警告，不代表已获授权。
 
 - 行为调试器回放（#56）：新增只读工具 `workshop_debug`，与壳共用共享包同一份解释器与渲染（`explainPlan` / `explainWhen` / `explainScope` / `explainRules` / `explainTime`），时钟由 `at` 注入、时区由 `timezone` 注入。给包文件或草稿与一轮事实（triggers / disabled / unauthorized）、内存状态，逐项显示挂载/跳过原因、依赖缺失、冲突组、逐原子触发树；选定 `moduleId` 时再显示作用域判定的每一步、规则条件与计划动作、时间规则是否到期。只做内存回放，不执行包内代码、不读写运行时存档；同一输入同一输出，输出有上限并可截断。

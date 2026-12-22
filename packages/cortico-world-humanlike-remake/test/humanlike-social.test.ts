@@ -461,6 +461,28 @@ const reviewItem = (over: Partial<ReviewItem> = {}): ReviewItem => ({
   ...over,
 });
 
+test('装订台展示社交面板已有的释义、脱敏语境和时间，拒绝只处理选中项', async (t) => {
+  const h = await seeded(t);
+  const data = stored(h);
+  data.review.push(
+    reviewItem({ id: 'r-desk', suggestion: '约好去喝茶', context: ['说好暗号就出门', '暗号收到'], createdAt: +RECENT }),
+    reviewItem({ id: 'r-other', term: '蓝灯', context: ['蓝灯亮了'] }),
+  );
+  writeFileSync(statePath(h), JSON.stringify(data));
+  const invoke = h.world.webUi().invoke;
+  assert.ok(invoke);
+  const snapshot = await invoke('desk', 'snapshot', []) as import('../src/desk.ts').DeskSnapshot;
+  const card = snapshot.waiting.find((item) => item.key === 'social:review:r-desk');
+  assert.ok(card);
+  assert.match(card.detail, /约好去喝茶.*说好暗号就出门.*暗号收到/);
+  assert.equal(card.at, RECENT.toISOString());
+  assert.match(snapshot.waiting.find((item) => item.key === 'social:review:r-other')?.detail ?? '', /蓝灯亮了/);
+  await invoke('desk', 'call', [card.panel, card.denyMethod, card.denyArgs]);
+  const pending = await socialPanel(h, 'review', ['pending']) as Array<{ id: string }>;
+  assert.equal(pending.some((item) => item.id === 'r-desk'), false);
+  assert.equal(pending.some((item) => item.id === 'r-other'), true);
+});
+
 test('按人的审核项/词条只在本人私聊可见：工作场景与群聊（哪怕单人发言）都不列', () => {
   const data = emptySocialData();
   data.review.push(reviewItem());

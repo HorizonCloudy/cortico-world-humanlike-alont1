@@ -31,6 +31,7 @@ import { flush, makePanelContext } from './helpers/panel-ctx.ts';
 const PACKAGE_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 interface PackageJson {
+  readonly main?: string;
   readonly files: string[];
   readonly cortico: { readonly webUiClient?: string; readonly webUiStyle?: string };
 }
@@ -58,7 +59,10 @@ test('清单与 files 成对：webUiClient 存在且被 files 覆盖', () => {
   const clientPath = packageJson.cortico.webUiClient;
   assert.equal(typeof clientPath, 'string');
   assert.ok(clientPath !== undefined && existsSync(join(PACKAGE_DIR, clientPath)));
+  // 入口所在的目录由 build / prepack 产出，干净检出上还没有：它的存在由 verify:install 核。
+  const built = packageJson.main?.replace(/^\.\//, '').split('/')[0];
   for (const entry of packageJson.files) {
+    if (entry === built) continue;
     assert.ok(existsSync(join(PACKAGE_DIR, entry)), `files 里的 ${entry} 不存在`);
   }
   assert.ok(
@@ -764,3 +768,87 @@ test('同时编辑两份源码：跨页保留、切换先问、顺序提交沿�
   assert.equal(area('b').value, 'a: b');
   assert.equal(files[1]!.text, 'a: 1');
 });
+
+for (const mode of ['throw', 'error', 'changed', 'truncated'] as const) {
+  test(`写入成功后重读 ${mode}：切到 SDK 不丢原文，核对前不重写，核对后只用新版本`, async () => {
+    let hash = HASH;
+    const submitted = 'a: submitted';
+    const disk = new Map([['a.yaml', 'a: old'], ['b.yaml', 'b: old']]);
+    const writes: string[] = [];
+    let reads = 0;
+    const ctx = makePanelContext({
+      invoke: (method, args) => {
+        if (method === 'drafts') return { ok: true, drafts: ['alpha'] };
+        if (method === 'sdk') return { ok: true, text: 'SDK' };
+        if (method === 'sourceReplace') {
+          const { expectedHash, file, text } = args?.[0] as { expectedHash: string; file: string; text: string };
+          assert.equal(expectedHash, hash);
+          writes.push(expectedHash);
+          disk.set(file, text);
+          hash = ['b', 'd', 'e'][writes.length - 1]!.repeat(64);
+          return { ok: true, hash };
+        }
+        assert.equal(method, 'source');
+        reads++;
+        if (reads === 2) {
+          if (mode === 'throw') throw new Error('模拟中断');
+          if (mode === 'error') return { ok: false, reason: '模拟中断' };
+          if (mode === 'changed') {
+            hash = 'c'.repeat(64);
+            disk.set('a.yaml', 'a: external');
+          }
+        }
+        const truncated = mode === 'truncated' && reads === 2;
+        const files = [...disk].map(([file, text]) => ({ file, text, bytes: text.length }));
+        return { ok: true, name: 'alpha', hash, files: truncated ? files.slice(1) : files, truncated };
+      },
+    });
+    await bundle.panels['developer']?.mount(ctx);
+    await flush();
+    const area = (file: string) => ctx.root.find((el) => el.getAttribute('aria-label') === file + '.yaml 原文')!;
+    const click = async (label: string, index = 0) => {
+      const button = ctx.root.findAll((el) => el.label === label)[index];
+      assert.ok(button, label);
+      if (!button.disabled) await button.onClick?.();
+      await flush();
+    };
+    for (const [file, text] of [['a', submitted], ['b', 'b: local']] as const) {
+      area(file).value = text;
+      area(file).onInput?.(text);
+    }
+    await click('保存原文');
+    await click('SDK');
+    await click('YAML 源码');
+    assert.equal(area('a').value, submitted);
+    assert.equal(area('b').value, 'b: local');
+    assert.match(ctx.guards[0]?.() ?? '', /2 份/);
+    await click('保存原文', 1);
+    assert.deepEqual(writes, [HASH], '核对之前，不能拿旧哈希再写');
+    await click('重新核对源码');
+    assert.equal(reads, 3);
+    assert.equal(area('a').value, submitted);
+    assert.equal(area('b').value, 'b: local');
+    if (mode === 'changed') {
+      assert.match(ctx.root.text, /a: external/);
+      await click('保存原文');
+      assert.deepEqual(writes, [HASH], '冲突未解决，不覆盖外部新稿');
+      await click('保留我的输入');
+      assert.equal(area('a').value, submitted);
+      assert.match(ctx.guards[0]?.() ?? '', /2 份/);
+    } else {
+      assert.match(ctx.guards[0]?.() ?? '', /1 份/);
+    }
+    const expectedHash = hash;
+    await click('保存原文', 1);
+    assert.deepEqual(writes, [HASH, expectedHash]);
+    assert.equal(disk.get('b.yaml'), 'b: local');
+    if (mode === 'changed') {
+      assert.equal(disk.get('a.yaml'), 'a: external');
+      assert.match(ctx.guards[0]?.() ?? '', /1 份/);
+      await click('保存原文');
+      assert.deepEqual(writes, [HASH, expectedHash, 'd'.repeat(64)]);
+    }
+    assert.equal(disk.get('a.yaml'), submitted);
+    assert.equal(ctx.guards[0]?.(), null);
+  });
+}

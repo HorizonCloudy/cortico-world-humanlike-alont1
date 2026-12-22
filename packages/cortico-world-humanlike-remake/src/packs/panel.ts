@@ -180,6 +180,15 @@ const issuesText = (issues: readonly CompositionIssue[]): string =>
 
 const digestOf = (text: string): string => createHash('sha256').update(text).digest('hex');
 
+/** 只绑定该版号的声明、已有版和钉版，别的模板变化不让当前预览作废。 */
+function templatePreviewId(candidate: TemplateCandidate, registry: TemplateRegistry): string {
+  return digestOf(JSON.stringify([
+    candidate.ref, candidate.version, candidate.fingerprint,
+    candidate.existing.map(({ fingerprint, version, registeredAt }) => [fingerprint, version, registeredAt]),
+    registry.pins[candidate.ref] ?? null,
+  ]));
+}
+
 /** 组合文档的稳定序列化：键顺序固定，令牌绑定不依赖对象字面量顺序。 */
 function canonicalComposition(document: CompositionDocument): string {
   return JSON.stringify({
@@ -1066,7 +1075,7 @@ export class PacksPanel {
       versions: registry.versions,
       pins: registry.pins,
       active: refs.map((ref) => ({ ref, version: activeVersion(registry, ref) ?? null })),
-      candidates,
+      candidates: candidates.map((item) => ({ ...item, previewId: templatePreviewId(item, registry) })),
       packs,
       error: error ?? null,
       writable: blocked === undefined,
@@ -1114,7 +1123,7 @@ export class PacksPanel {
     }
     const registry = this.registryForWrite('登记模板');
     const candidate = this.candidateOf(packId, name, registry);
-    if (input['previewId'] !== undefined && input['previewId'] !== candidate.previewId) {
+    if (input['previewId'] !== undefined && input['previewId'] !== templatePreviewId(candidate, registry)) {
       throw new Error('包内模板或版柜在预览后发生变化，请重读后再登记');
     }
     if (candidate.match === 'same') {

@@ -931,8 +931,11 @@ function mount(ctx) {
         }),
     });
     const row = ui.rowbar();
+    const toolField = ui.field('工具', toolSelect);
+    // 路径形的工具名可能比窄屏上的整行还宽。
+    toolField.style.maxWidth = toolSelect.style.maxWidth = '100%';
     row.append(
-      ui.field('工具', toolSelect),
+      toolField,
       ui.field('会话', sessionInput),
       ui.field('期限', ttlSelect),
       grant,
@@ -3312,8 +3315,13 @@ function mountPackUi(ctx) {
   const { showError, showOk, call } = panelKit(ctx, status);
   /** key → { box, header, notice, frameBox, viewBox, entry, handle, mounting, viewMounted, filter, page } */
   const items = new Map();
+  let disposed = false;
+  let listId = 0;
 
   const frameKey = (entry) => `${entry.packId}@${entry.version}/${entry.moduleId}`;
+
+  // 同一个包卸下再装，键可以一样。迟到的 RPC 只能更新发起请求的那一行。
+  const isCurrent = (item) => !disposed && !ctx.signal?.aborted && items.get(frameKey(item.entry)) === item;
 
   function addItem(entry) {
     const box = ui.h('div');
@@ -3364,6 +3372,7 @@ function mountPackUi(ctx) {
       const loaded = await call('load', [
         { packId: entry.packId, version: entry.version, moduleId: entry.moduleId },
       ]);
+      if (!isCurrent(item) || !item.entry.enabled) return;
       if (
         loaded.packId !== entry.packId ||
         loaded.version !== entry.version ||
@@ -3416,6 +3425,7 @@ function mountPackUi(ctx) {
       const loaded = await call('view', [
         { packId: entry.packId, version: entry.version, moduleId: entry.moduleId },
       ]);
+      if (!isCurrent(item) || !item.entry.enabled) return;
       if (
         loaded.packId !== entry.packId ||
         loaded.version !== entry.version ||
@@ -3456,6 +3466,7 @@ function mountPackUi(ctx) {
    * 不在这里画确认框（包内容不能代替授权确认）。
    */
   async function runViewAction(item, action, values) {
+    if (!isCurrent(item)) return;
     if (typeof action !== 'string' || action === '') {
       item.notice.replaceChildren(ui.placeholder('这个控件没有绑定动作。'));
       return;
@@ -3486,7 +3497,7 @@ function mountPackUi(ctx) {
             ? result.reason
             : `动作 ${action} 已处理（${String(result?.status ?? '未知结果')}）。`;
       item.notice.replaceChildren(ui.placeholder(text));
-      await mountView(item);
+      if (isCurrent(item)) await mountView(item);
     } catch (error) {
       item.notice.replaceChildren(ui.placeholder(String(error)));
     }
@@ -3509,8 +3520,11 @@ function mountPackUi(ctx) {
   }
 
   async function load() {
+    if (disposed) return;
+    const id = ++listId;
     try {
       const state = await call('list');
+      if (disposed || ctx.signal?.aborted || id !== listId) return;
       render(state);
       const entries = Array.isArray(state?.entries) ? state.entries : [];
       const enabled = entries.filter((entry) => entry.enabled).length;
@@ -3520,7 +3534,7 @@ function mountPackUi(ctx) {
           : `包 ${state.pack.id}@${state.pack.version}`;
       showOk(`${pack} · 可挂载界面 ${enabled} 个`);
     } catch (error) {
-      showError(error);
+      if (!disposed && id === listId) showError(error);
     }
   }
 
@@ -3528,6 +3542,7 @@ function mountPackUi(ctx) {
   // 宿主卸载面板时只 dispose mount 的返回值：帧监听必须挂在这里，否则每挂一次漏一个。
   return {
     dispose() {
+      disposed = true;
       for (const item of items.values()) item.handle?.dispose();
       items.clear();
     },
@@ -4691,8 +4706,10 @@ function deskSlip(ctx, item, spec, tier, lit, onAct, onPick, submit, disabled) {
   const { ui } = ctx;
   const slip = ui.h('div', `bd-slip is-tier-${spec.tier} ${lit ? 'is-lit' : 'is-stacked'}`);
   const head = ui.h('div', 'bd-slip-head');
+  // 卡片档位与授权级别彼此独立，授权卡只显示工具本身的级别。
+  const family = item.panel === PANEL ? item.family : `${item.family} · ${spec.tier} 档`;
   head.append(
-    ui.h('span', 'bd-family', `${item.family} · ${spec.tier} 档`),
+    ui.h('span', 'bd-family', family),
     ui.h('span', 'bd-slip-at', item.at ?? tier.title),
   );
   const titleLine = ui.h('div', 'bd-slip-head');
@@ -4723,7 +4740,7 @@ function deskSlip(ctx, item, spec, tier, lit, onAct, onPick, submit, disabled) {
   rows.append(
     deskRow(ui, '触发', item.detail === '' ? spec.trigger : item.detail),
     deskRow(ui, '预览', spec.preview),
-    deskRow(ui, '结果', spec.result),
+    deskRow(ui, '结果', item.result ?? spec.result),
   );
   slip.append(rows);
   const tags = ui.h('div', 'bd-slip-tags');
@@ -4738,9 +4755,15 @@ function deskSlip(ctx, item, spec, tier, lit, onAct, onPick, submit, disabled) {
   primary.addEventListener('click', () => void submit(item, spec, tier));
   const secondary = ui.button(spec.secondary);
   secondary.classList.add('bd-stamp');
-  secondary.addEventListener('click', () => onAct(null, false, item.key));
-  const hint = item.panel === PROACTIVE ? '先不处理时，仍按原计划调度。' : '先不处理，仍可在「等你」里查看。';
-  actions.append(primary, secondary, ui.h('span', 'bd-slip-hint', hint));
+  const canDeny = item.secondaryAction === 'deny' && item.denyMethod;
+  const snooze = () => onAct(null, false, item.key);
+  secondary.disabled = Boolean(canDeny && disabled);
+  secondary.addEventListener('click', canDeny ? () => void submit(item, spec, tier, true) : snooze);
+  actions.append(primary, secondary);
+  // 拒绝会写入后端，先不只把这张卡压到队尾。两个动作不能共享同一个回调。
+  if (canDeny) actions.append(ui.button('先不', { size: 'sm', onClick: snooze }));
+  const hint = item.panel === PROACTIVE ? '留着时仍按原计划调度。' : '先不处理，仍可在「等你」里查看。';
+  actions.append(ui.h('span', 'bd-slip-hint', hint));
   slip.append(actions);
   return slip;
 }
@@ -4862,6 +4885,7 @@ function mountDesk(ctx) {
   let copy = null;
   let snapshot = null;
   let requestId = 0;
+  let disposed = false;
   let readFailed = false;
   let deskCost = null;
   let active = initialHandle;
@@ -4877,6 +4901,8 @@ function mountDesk(ctx) {
   const affectsQueue = new Set(['confirm', 'deny', 'approve', 'reject', 'cancel', 'revoke']);
   /** 原面板只挂一次：分区拆成组，按去处搬进抽屉，搬过的不再搬。 */
   const panelGroups = new Map();
+  /** 内嵌面板交回的 dispose：包界面的帧监听挂在这里，卸载台面时要一起摘。 */
+  const panelDisposers = new Map();
 
   const showOk = (text) => {
     status.textContent = text;
@@ -4909,7 +4935,8 @@ function mountDesk(ctx) {
         return result;
       });
       sub.onDeskRefresh = (callback) => reloadPanel.set(panel, callback);
-      DESK_MOUNT[panel](sub);
+      const handle = DESK_MOUNT[panel](sub);
+      if (typeof handle?.dispose === 'function') panelDisposers.set(panel, () => handle.dispose());
     } catch (error) {
       holder.append(badLine(ui, String(error)));
     }
@@ -4966,6 +4993,7 @@ function mountDesk(ctx) {
 
   /** 切抽屉：懒挂一次，之后只切显示。 */
   function show(handle) {
+    if (disposed) return;
     active = handle;
     for (const [name, el] of built) el.hidden = name !== handle;
     for (const [name, el] of buttons) {
@@ -5061,7 +5089,16 @@ function mountDesk(ctx) {
     if (id === 'empty') return show('content');
     if (id === 'ok' || id === 'done') return show('records');
     if (id === 'locked') return show('settings');
-    if (id === 'waiting') return show('waiting');
+    if (id === 'waiting') {
+      const first = snapshot?.waiting[0];
+      if (first) {
+        snoozed.delete(first.key);
+        litKey = first.key;
+      }
+      show('waiting');
+      renderCards();
+      return;
+    }
     void load();
   }
 
@@ -5072,10 +5109,13 @@ function mountDesk(ctx) {
     head.append(ui.h('span', 'bd-family', '台面 · 当前时刻'), ui.h('span', 'bd-slip-at', `${spec.no} / 08`));
     const titleLine = ui.h('div', 'bd-slip-head');
     titleLine.append(ui.h('span', 'bd-slip-title', spec.title), ui.h('span', 'bd-slip-no', spec.no));
-    slip.append(head, titleLine, ui.h('div', 'bd-slip-plain', `白话：${spec.plain}`));
+    const plain = spec.id === 'done' ? '结果已经写进记录，可以去看详情。'
+      : spec.id === 'locked' ? snapshot.why : spec.plain;
+    slip.append(head, titleLine, ui.h('div', 'bd-slip-plain', `白话：${plain}`));
     const actions = ui.rowbar();
     actions.classList.add('bd-slip-actions');
-    const primary = ui.button(spec.primary, { variant: 'primary' });
+    const label = { done: '查看记录', locked: '查看设置', busy: '刷新状态', starting: '刷新状态' }[spec.id];
+    const primary = ui.button(label ?? spec.primary, { variant: 'primary' });
     primary.classList.add('bd-stamp', 'is-primary');
     primary.addEventListener('click', () => momentAction(spec.id, 'primary'));
     actions.append(primary);
@@ -5108,7 +5148,7 @@ function mountDesk(ctx) {
     lamp.setAttribute('role', 'img');
     lamp.setAttribute('aria-label', spec.title);
     chip.append(lamp, ui.h('span', null, spec.title));
-    const line = spec.id === 'waiting' ? `有 ${count} 件待查看。`
+    const line = spec.id === 'waiting' ? `有 ${count} 件事等你盖章。`
       : (spec.id === 'error' || spec.id === 'locked') ? snapshot.why : spec.line;
     const acts = ui.h('div', 'bd-moment-actions');
     acts.append(refresh);
@@ -5154,26 +5194,28 @@ function mountDesk(ctx) {
       render();
     };
     // 两个抽屉共用一次提交。确认框打开时发生刷新，旧卡不能授权给新挂载的模块。
-    const submit = async (item, spec, tier) => {
+    const submit = async (item, spec, tier, deny = false) => {
       if (submitting.has(item.key) || readFailed || !snapshot.facts.writable) return;
       const owner = snapshot.facts.families?.[item.panel];
       submitting.add(item.key);
       renderCards();
       try {
-        if (tier.reconfirm) {
+        if (!deny && (tier.reconfirm || item.card === 'grant-bc' || item.panel === PROACTIVE)) {
           const ok = await ui.confirm({
             title: item.title,
-            body: [item.plain, item.detail, spec.result].filter(Boolean).join('\n'),
+            body: [item.plain, item.detail, item.result ?? spec.result].filter(Boolean).join('\n'),
             danger: true,
           });
           if (!ok) return;
         }
         if (!snapshot.waiting.includes(item) || ctx.signal?.aborted || readFailed) return;
-        const params = [item.panel, item.confirmMethod, [...item.confirmArgs]];
+        const params = deny
+          ? [item.panel, item.denyMethod, [...item.denyArgs]]
+          : [item.panel, item.confirmMethod, [...item.confirmArgs]];
         if (owner) params.push(owner);
         const result = await ctx.invoke('call', params);
         if (result?.ok === false) throw new Error(result.text ?? result.reason ?? '操作未完成');
-        onAct(result?.text ?? `已处理：${item.title}`);
+        onAct(result?.text ?? `${deny ? spec.secondary : spec.primary}：${item.title}`);
         await reloadPanel.get(item.panel)?.();
         await load();
       } catch (error) {
@@ -5214,8 +5256,10 @@ function mountDesk(ctx) {
         const spec = cards.get(litItem.card);
         const tier = tiers.get(spec?.tier);
         if (!tier) return;
-        railBox.append(deskRailCard(ui, '盖章会发生什么', [spec.result, spec.preview], false));
-        railBox.append(deskRailCard(ui, `${spec.tier} 档是什么`, [tier.plain], true));
+        railBox.append(deskRailCard(ui, '盖章会发生什么', [litItem.result ?? spec.result, spec.preview], false));
+        railBox.append(litItem.panel === PANEL
+          ? deskRailCard(ui, '暂缓或拒绝', ['「先不」只把这张卡放回队尾。拒绝会结束本次申请。'], true)
+          : deskRailCard(ui, `${spec.tier} 档是什么`, [tier.plain], true));
       }
       for (const item of rest) stackedBox.append(make(item, false));
       if (ordered.length > 0) {
@@ -5237,7 +5281,7 @@ function mountDesk(ctx) {
       if (ordered.length === 0) {
         stackBox.append(ui.placeholder('没有事等你。红夹子上是空的。'));
       } else {
-        stackBox.append(ui.h('div', 'bd-clip', `待查看 · ${ordered.length} 件`));
+        stackBox.append(ui.h('div', 'bd-clip', `等你盖章 · ${ordered.length} 件`));
         if (litItem) stackBox.append(make(litItem, true));
         for (const item of ordered) if (item !== litItem) stackBox.append(make(item, false));
       }
@@ -5272,6 +5316,7 @@ function mountDesk(ctx) {
   }
 
   async function load() {
+    if (disposed) return;
     const id = ++requestId;
     try {
       const nextCopy = copy ?? await ctx.invoke('copy');
@@ -5291,8 +5336,12 @@ function mountDesk(ctx) {
         // 只重挂归属改变的分区。普通切换和刷新保留草稿、折叠状态及包管理输入框。
         const changed = families.filter((panel) =>
           previous.facts.families?.[panel] !== next.facts.families?.[panel]);
-        if (previous.footer !== next.footer || changed.length) changed.push(PANEL, STATE, COLLECTIONS, PACK_UI);
+        if (previous.facts.mountKey !== next.facts.mountKey || previous.footer !== next.footer || changed.length) {
+          changed.push(PANEL, STATE, COLLECTIONS, PACK_UI);
+        }
         for (const panel of changed) {
+          panelDisposers.get(panel)?.();
+          panelDisposers.delete(panel);
           panelGroups.delete(panel);
           reloadPanel.delete(panel);
           for (const box of built.values()) {
@@ -5329,6 +5378,15 @@ function mountDesk(ctx) {
   }
 
   void load();
+  // 宿主卸载台面时只 dispose 这个返回值：内嵌面板的帧监听要跟着摘，否则每挂一次漏一个。
+  return {
+    dispose() {
+      disposed = true;
+      requestId++;
+      for (const dispose of panelDisposers.values()) dispose();
+      panelDisposers.clear();
+    },
+  };
 }
 
 /**
@@ -5529,7 +5587,7 @@ function mountTemplateRegistry(ctx) {
 }
 export default {
   panels: {
-    // 装订台：宿主只声明这一个面板。下面 13 个原 mount 保留，由抽屉的 call 转发进去。
+    // 装订台：宿主只声明这一个。下面 13 个原 mount 保留，由抽屉的 call 转发进去。
     desk: { mount: (ctx) => mountDesk(ctx) },
     [PANEL]: { mount },
     [RECEIPTS]: { mount: mountReceipts },

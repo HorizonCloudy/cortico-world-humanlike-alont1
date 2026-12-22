@@ -346,8 +346,12 @@ const GLOBAL_FETCH: FetchPort = (url, init) => globalThis.fetch(url, init);
  * 注册表在加载期已对账；这里取不到就是编程错误，直接抛错。
  */
 const MEMORY_PANEL_ID = MODULE_REGISTRY.requirePanelId(MEMORY_MODULE_ID);
-const FAMILY_PANELS = [MEMORY_PANEL_ID, SOCIAL_PANEL, EMOTION_PANEL, CORPUS_PANEL, HUMANIZER_PANEL] as const;
 const MEMORY_MODULE_SWITCH = MODULE_REGISTRY.requireSwitchKey(MEMORY_MODULE_ID);
+const FAMILY_PANELS = [MEMORY_PANEL_ID, SOCIAL_PANEL, EMOTION_PANEL, CORPUS_PANEL, HUMANIZER_PANEL] as const;
+type MountedDeskFacts = DeskFacts & {
+  readonly families: Readonly<Record<string, string>>;
+  readonly mountKey: string;
+};
 
 /**
  * 一次模块受审代码的运行记录（面板只读显示）：
@@ -3272,8 +3276,31 @@ export class HumanlikeRemakeWorld implements World {
       const facts = this.deskFacts();
       const errors: string[] = [];
       const queues = this.deskQueues(facts, errors);
-      if (errors.length) facts.error = [facts.error, ...errors].filter(Boolean).join('；');
-      return deskSnapshot(facts, queues);
+      const snapshot = deskSnapshot(
+        errors.length ? { ...facts, error: [facts.error, ...errors].filter(Boolean).join('；') } : facts,
+        queues,
+      );
+      // B、C 共用一张纸卡，但 B 授权在启用期内可复用，C 才是一次性。
+      const requests = new Map(queues.authorization.map((request) => [request.id, request]));
+      const waiting = snapshot.waiting.map((item) => {
+        if (item.panel !== AUTHORIZATION_PANEL) return item;
+        const request = requests.get(String(item.confirmArgs[0]));
+        if (!request) return item;
+        const policy = LEVEL_POLICY[request.level];
+        const scope = request.scope.kind === 'session' ? `会话 ${request.scope.sessionId}` : '本次启用期间';
+        const duration = policy.standing
+          ? `确认后最长 ${policy.ttlMs / 3_600_000} 小时，${policy.survivesRestart ? '重启后仍有效' : '重启失效'}`
+          : '仅一次，重启或请求到期后失效';
+        return {
+          ...item,
+          family: `${request.level} 级授权`,
+          title: `允许使用 ${request.tool.moduleId ? request.tool.moduleId + '/' : ''}${request.tool.toolId}？`,
+          plain: request.reason || '没有给理由',
+          detail: `${request.tool.pack.id}@${request.tool.pack.version} · 请求截至 ${request.expiresAt}`,
+          result: `${scope} · ${duration}`,
+        };
+      });
+      return { ...snapshot, waiting };
     }
     if (method === 'call') {
       // 操作发起后可能已换包。新客户端带上所见的模块归属，旧版三参数调用仍可用。
@@ -3291,7 +3318,7 @@ export class HumanlikeRemakeWorld implements World {
    * mounting 与 busy 恒为 false：壳同步装载包，没有后台维护任务标志。
    * 「正在启动」「正在忙」由浏览器在首次快照与长动作在途时本地显示。
    */
-  private deskFacts(): DeskFacts {
+  private deskFacts(): MountedDeskFacts {
     const identities = this.mountedIdentities();
     const primary = this.packState.ok ? this.packState.pack.playbook : undefined;
     const blocked = this.writerBlocked('panel');
@@ -3303,6 +3330,7 @@ export class HumanlikeRemakeWorld implements World {
     const error = ledgerError ?? (failed ? (last.error ?? last.summary) : undefined);
     return {
       ...(primary === undefined ? {} : { pack: { id: primary.id, version: primary.version } }),
+      mountKey: this.mountedKey,
       families: Object.fromEntries(FAMILY_PANELS.flatMap((panel) => {
         const key = this.familyKey(panel);
         return key === undefined ? [] : [[panel, key]];
@@ -3323,7 +3351,7 @@ export class HumanlikeRemakeWorld implements World {
   /**
    * 未安装的可选模块没有队列。某一个已安装模块读档失败时，保留其它队列和管理入口。
    */
-  private deskQueues(facts: DeskFacts, errors: string[]): DeskQueues {
+  private deskQueues(facts: MountedDeskFacts, errors: string[]) {
     function read<T>(label: string, run: () => readonly T[]): readonly T[] {
       try {
         return run();
@@ -3337,15 +3365,25 @@ export class HumanlikeRemakeWorld implements World {
       return read(panel, () => {
         const rows = run();
         if (!Array.isArray(rows)) throw new Error('审核队列格式异常');
-        return rows;
+        if (panel !== SOCIAL_PANEL) return rows;
+        // 台面读 text/at。社交面板返回的释义和已脱敏语境另有字段，不能当成空正文。
+        return rows.map((row: unknown) => {
+          if (!isRecord(row)) throw new Error('社交候选格式异常');
+          const context = Array.isArray(row.context) ? row.context.filter((s) => typeof s === 'string').join(' / ') : '';
+          const text = [row.suggestion, context].filter((s) => typeof s === 'string' && s.trim()).join(' · ');
+          const at = typeof row.createdAt === 'number' && Number.isFinite(new Date(row.createdAt).getTime())
+            ? row.createdAt : undefined;
+          return { ...row, text: text || row.text, at };
+        });
       });
     };
     return {
-      authorization: read('授权', () => this.authorization.activePending(this.mountedIdentities())),
+      authorization: read('授权', () => this.authorization.activePending(this.mountedIdentities())
+        .filter((request) => request.status === 'pending')),
       proactive: read('主动联系', () => this.proactive.pending()),
       memoryReview: reviewOf(MEMORY_PANEL_ID, () => this.invokeMemoryPanel('review', ['pending'])),
       socialReview: reviewOf(SOCIAL_PANEL, () => this.invokeSocialPanel('review', ['pending'])),
-    };
+    } satisfies DeskQueues;
   }
 
   /**

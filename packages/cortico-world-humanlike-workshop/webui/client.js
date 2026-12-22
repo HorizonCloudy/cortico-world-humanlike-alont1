@@ -1222,6 +1222,14 @@ function mountDeveloper(ctx) {
   let source = null;
   // 只在本次挂载内保留原文，避免切页签或保存另一份文件时丢失。
   const rawEdits = new Map();
+  // 写成功不代表已经读回。核对前不能用旧哈希写下一份，也不能把刚提交的文本丢掉。
+  let pendingRead = null;
+  const conflicts = new Set();
+  function resetSource() {
+    rawEdits.clear();
+    conflicts.clear();
+    source = pendingRead = null;
+  }
   let sourceBusy = false;
   function setSourceBusy(busy) {
     sourceBusy = busy;
@@ -1270,8 +1278,7 @@ function mountDeveloper(ctx) {
       );
       if (names.length === 0) {
         currentName = null;
-        source = null;
-        rawEdits.clear();
+        resetSource();
         renderSeq += 1;
         body.replaceChildren(ui.placeholder('草稿目录里还没有草稿：先用导入或模板建一个。'));
         showOk('草稿目录为空。');
@@ -1294,9 +1301,8 @@ function mountDeveloper(ctx) {
   }
 
   function selectDraft(name) {
-    rawEdits.clear();
+    resetSource();
     currentName = draftSelect.value = name;
-    source = null;
     render();
   }
 
@@ -1340,6 +1346,10 @@ function mountDeveloper(ctx) {
       source = result;
     }
     if (mine !== renderSeq) return;
+    if (pendingRead) {
+      const retry = ui.button('重新核对源码', { size: 'sm', onClick: () => void retrySource() });
+      body.append(ui.msgline(pendingRead.note, true), retry);
+    }
     if (source.truncated) body.append(ui.msgline(source.note, true));
     for (const file of source.files ?? []) {
       const card = ui.sheet({ title: file.file, desc: `${file.bytes} 字节` });
@@ -1361,7 +1371,7 @@ function mountDeveloper(ctx) {
         value: rawEdits.get(file.file) ?? file.text,
         rows: 10,
         onInput: (text) => {
-          if (text === file.text) rawEdits.delete(file.file);
+          if (text === file.text && !pendingRead && !conflicts.has(file.file)) rawEdits.delete(file.file);
           else rawEdits.set(file.file, text);
           showPending();
         },
@@ -1372,6 +1382,23 @@ function mountDeveloper(ctx) {
         size: 'sm',
         onClick: () => void saveSourceText(file.file, area.value),
       });
+      if (conflicts.has(file.file)) {
+        const keep = ui.button('保留我的输入', { size: 'sm', onClick: () => {
+          conflicts.delete(file.file);
+          if (area.value === file.text) rawEdits.delete(file.file);
+          render();
+        } });
+        const take = ui.button('采用磁盘原文', { size: 'sm', onClick: () => {
+          if (typeof confirm !== 'function' || !confirm('放弃这份文件的输入，改用下面的磁盘原文？')) return;
+          conflicts.delete(file.file);
+          rawEdits.delete(file.file);
+          render();
+        } });
+        card.body.append(
+          ui.msgline('磁盘上的原文也变了。请核对下面的磁盘版本和你的输入。保留输入后仍需手动保存。', true),
+          ui.h('pre', 'mono', file.text), keep, take,
+        );
+      }
       const saveRow = ui.rowbar();
       saveRow.append(save, pending);
       card.body.append(area, saveRow);
@@ -1383,6 +1410,7 @@ function mountDeveloper(ctx) {
         size: 'sm',
         onClick: () => void applySourceEdit(file.file, pathInput.value, opSelect.value, valueArea.value),
       });
+      save.disabled = apply.disabled = pendingRead !== null || conflicts.has(file.file);
       const editRow = ui.rowbar();
       editRow.append(pathInput, opSelect, apply);
       card.body.append(
@@ -1393,22 +1421,63 @@ function mountDeveloper(ctx) {
     }
   }
 
+  async function checkSource(manual) {
+    const { file, hash } = pendingRead;
+    try {
+      const next = await call('source', [{ name: currentName }]);
+      if (!next.ok) throw new Error(errorText(next));
+      if (next.name !== currentName || !next.hash || !Array.isArray(next.files)) throw new Error('草稿回执不完整');
+      if (!manual && next.hash !== hash) throw new Error('草稿又有变化');
+      const disk = new Map(next.files.map((item) => [item.file, item.text]));
+      // 读回可能被截断。看不见的待保存项不能因为换了缓存而从编辑器消失。
+      if (!disk.has(file) || [...rawEdits.keys()].some((key) => !disk.has(key))) {
+        throw new Error('文件已移走或本次读取被截断，请先复制输入再刷新草稿');
+      }
+      const previous = new Map(source.files.map((item) => [item.file, item.text]));
+      for (const [key, text] of rawEdits) {
+        if (disk.get(key) === text) {
+          rawEdits.delete(key);
+          conflicts.delete(key);
+        } else if (key === file || disk.get(key) !== previous.get(key)) {
+          conflicts.add(key);
+        }
+      }
+      source = next;
+      pendingRead = null;
+      if (conflicts.size) showError('已读到新的磁盘版本，请逐份核对有冲突的原文。');
+      else showOk(`已核对 ${file}（${next.hash.slice(0, 12)}…）`);
+    } catch (error) {
+      const state = pendingRead.written ? '已写入，但尚未核对' : '本次未写入';
+      pendingRead.note = `${file} ${state}。当前保留原输入和上次读取的内容。\n${String(error)}`;
+      showError(pendingRead.note);
+    }
+    render();
+  }
+
+  async function retrySource() {
+    if (sourceBusy || !pendingRead) return;
+    setSourceBusy(true);
+    try {
+      await checkSource(true);
+    } finally {
+      setSourceBusy(false);
+    }
+  }
+
   async function commitSource(file, method, change) {
-    if (sourceBusy || !source?.hash || source.name !== currentName) return;
+    if (sourceBusy || pendingRead || conflicts.has(file) || !source?.hash || source.name !== currentName) return;
     setSourceBusy(true);
     try {
       const result = await call(method, [{ name: currentName, ...change, expectedHash: source.hash }]);
-      if (!result.ok) throw new Error(errorText(result));
-      rawEdits.delete(file);
-      showOk(`${method === 'sourceReplace' ? '已保存' : '已写回'} ${file}（${String(result.hash).slice(0, 12)}…）`);
-      // 其它文件的输入仍基于刚提交的版本，不能悄悄接受外部写入的新哈希。
-      const next = await call('source', [{ name: currentName }]);
-      if (!next.ok || next.hash !== result.hash) {
-        showError(`${file} 已写入，但重读失败或草稿又有变化。请先复制未保存的内容再刷新。`);
-        return;
+      if (!result.ok) {
+        if (result.code === 'E_EDITOR_CONFLICT') {
+          pendingRead = { file, note: '草稿已经变动，本次未写入。请重新核对磁盘版本。' };
+          render();
+        }
+        throw new Error(errorText(result));
       }
-      source = next;
-      render();
+      pendingRead = { file, hash: result.hash, written: true };
+      await checkSource(false);
     } catch (error) {
       showError(error);
     } finally {
@@ -2226,10 +2295,13 @@ function mountDesk(ctx) {
     head.append(ui.h('span', 'bd-family', '台面 · 当前时刻'), ui.h('span', 'bd-slip-at', `${spec.no} / 08`));
     const titleLine = ui.h('div', 'bd-slip-head');
     titleLine.append(ui.h('span', 'bd-slip-title', spec.title), ui.h('span', 'bd-slip-no', spec.no));
-    slip.append(head, titleLine, ui.h('div', 'bd-slip-plain', `白话：${spec.plain}`));
+    const plain = spec.id === 'ok' ? '在「内容」编辑草稿，在「记录」查看 YAML 源码。'
+      : (spec.id === 'locked' || spec.id === 'empty') ? snapshot.why : spec.plain;
+    slip.append(head, titleLine, ui.h('div', 'bd-slip-plain', `白话：${plain}`));
     const actions = ui.rowbar();
     actions.classList.add('bd-slip-actions');
-    const primary = ui.button(spec.primary, { variant: 'primary' });
+    const label = { ok: '打开草稿', empty: '打开草稿', locked: '查看设置', done: '查看记录' }[spec.id];
+    const primary = ui.button(label ?? spec.primary, { variant: 'primary' });
     primary.classList.add('bd-stamp', 'is-primary');
     primary.addEventListener('click', () => momentAction(spec.id, 'primary'));
     actions.append(primary);

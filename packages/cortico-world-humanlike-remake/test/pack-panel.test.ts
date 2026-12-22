@@ -21,6 +21,7 @@ import {
   type CompositionDocument,
   type PackFile,
 } from 'humanlike-playbook-schema';
+import { templateRegistryPath } from '../src/packs/templates.ts';
 import { PACKS_PANEL, readPackDirectory } from '../src/index.ts';
 import { IMPLEMENTATION_INFOS, type FetchPort } from '../src/registry.ts';
 import { packHarness, type PackHarness } from './helpers/pack-harness.ts';
@@ -893,11 +894,13 @@ test('版柜以文件内容认版，覆盖要确认，钉版跨重读，撤销�
   assert.equal(first.ref, 'sample:salutation');
   const { ref, fingerprint } = first;
   assert.ok((await register(first.previewId)).registered);
+  await assert.rejects(register(first.previewId), /版柜在预览后发生变化/);
   const same = (await view()).candidates[0]!;
   assert.equal(same.match, 'same');
   assert.equal((await register(same.previewId)).registered, false);
   assert.equal((await view()).versions.length, 1);
   await h.panel('templatePin', [{ ref, fingerprint, previousPin: null }]);
+  await assert.rejects(register(same.previewId), /版柜在预览后发生变化/);
   writeFileSync(prompt, '版本号一样，但正文已经换了。');
   const newer = (await view()).candidates[0]!;
   assert.equal(newer.match, 'conflict');
@@ -922,16 +925,17 @@ test('版柜以文件内容认版，覆盖要确认，钉版跨重读，撤销�
 test('预览后原模板变化要重读，版柜文件损坏时不允许覆盖', async (t) => {
   const { h, view, register, prompt } = await templateFixture(t);
   const candidate = (await view()).candidates[0]!;
+  assert.match(candidate.previewId, /^[a-f0-9]{64}$/);
   writeFileSync(prompt, '用户预览后换了内容');
   await assert.rejects(register(candidate.previewId, 'replace'), /预览后发生变化/);
   assert.deepEqual((await view()).versions, []);
-  const file = join(h.dataDir, 'humanlike-remake', 'templates.json');
+  const file = templateRegistryPath(h.dataDir);
   for (const bad of ['{', '{"formatVersion":1,"versions":[],"pins":{"bad":"unknown"}}', '{"formatVersion":2}']) {
     writeFileSync(file, bad);
     const result = await view();
     assert.equal(result.writable, false);
     assert.ok(result.error);
-    await assert.rejects(register(result.candidates[0]!.previewId), /版柜记录无法读取/);
+    await assert.rejects(register(result.candidates[0]!.previewId), /登记模板被拒：模板版柜/);
     assert.equal(readFileSync(file, 'utf8'), bad);
   }
 });
