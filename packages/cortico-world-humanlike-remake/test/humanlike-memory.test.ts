@@ -15,6 +15,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { validatePack } from 'humanlike-playbook-schema';
+import { emptyMemoryData } from '../src/implementations/memory/store.ts';
 import { readPackDirectory } from '../src/loader.ts';
 import { IMPLEMENTATION_INFOS } from '../src/registry.ts';
 import {
@@ -429,4 +430,23 @@ test('memory_stats 只报当前作用域的人物向量与审核数，不报全�
   );
   assert.match(statsB, /人物向量 0 个（当前作用域）/);
   assert.match(statsB, /审核 待 0 \/ 准 0 \/ 拒 0/);
+});
+
+test('装订台遇到超出日期范围的记忆仍显示候选，不改写存档', async (t) => {
+  const h = await memoryHarness(t);
+  const review = [1e20, 0, -1e20].map((at, i) => ({
+    id: 'r' + i, key: 'k' + i, text: '测试候选' + i, kind: 'profile', status: 'pending', at,
+  }));
+  seedState(h, { ...emptyMemoryData(), review });
+  const before = readState(h);
+  const invoke = h.world.webUi().invoke;
+  assert.ok(invoke);
+  const snapshot = await invoke('desk', 'snapshot', []) as import('../src/desk.ts').DeskSnapshot;
+  for (const { id, text, at } of review) {
+    const card = snapshot.waiting.find((item) => item.key === 'memory:review:' + id);
+    assert.ok(card, id);
+    assert.ok(card.detail.includes(text));
+    assert.equal(card.at, at === 0 ? '1970-01-01T00:00:00.000Z' : undefined);
+  }
+  assert.equal(readState(h), before);
 });

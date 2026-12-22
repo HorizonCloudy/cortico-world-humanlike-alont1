@@ -852,3 +852,81 @@ for (const mode of ['throw', 'error', 'changed', 'truncated'] as const) {
     assert.equal(ctx.guards[0]?.(), null);
   });
 }
+
+test('结构化输入按文件保留：冲突、切页和重读失败不丢值，核对成功后才允许手动重试', async () => {
+  const fresh = 'b'.repeat(64);
+  const saved = 'c'.repeat(64);
+  const writes: unknown[] = [];
+  let reads = 0;
+  const ctx = makePanelContext({
+    invoke: (method, args) => {
+      if (method === 'drafts') return { ok: true, drafts: ['alpha', 'beta'] };
+      if (method === 'sdk') return { ok: true, text: 'SDK' };
+      if (method === 'sourceSave') {
+        writes.push(args?.[0]);
+        if (writes.length === 1) return { ok: false, code: 'E_EDITOR_CONFLICT', reason: '草稿已变动' };
+        return { ok: true, hash: saved };
+      }
+      assert.equal(method, 'source');
+      reads++;
+      if (reads === 2 || reads === 5) throw new Error('模拟重读中断');
+      const hash = reads === 1 ? HASH : writes.length === 1 ? fresh : saved;
+      const files = [
+        { file: 'a.yaml', text: hash === saved ? 'items: [{n: 0, ok: false}]' : 'items: []' },
+        { file: 'b.yaml', text: 'other: true' },
+      ].map((item) => ({ ...item, bytes: item.text.length }));
+      if (reads === 3) files.pop(); // 读回被截断，另一份有输入的文件缺失。
+      return { ok: true, name: 'alpha', hash, files };
+    },
+  });
+  await bundle.panels['developer']?.mount(ctx);
+  await flush();
+  const fields = (i: number) => [
+    ctx.root.findAll((el) => el.tag === 'input')[i]!,
+    ctx.root.findAll((el) => el.tag === 'select' && !el.getAttribute('aria-label'))[i]!,
+    ctx.root.findAll((el) => el.tag === 'textarea' && !el.getAttribute('aria-label'))[i]!,
+  ];
+  const click = async (label: string, index = 0) => {
+    const button = ctx.root.findAll((el) => el.label === label)[index]!;
+    await button.onClick?.();
+    await flush();
+  };
+  const edits = [['[ "items", 0 ]', 'insert', '{ "n": 0, "ok": false }'], ['["other"]', 'remove', 'null']];
+  edits.forEach((values, i) => fields(i).forEach((el, j) => {
+    el.value = values[j]!;
+    (el.onInput ?? el.onChange)?.(el.value);
+  }));
+  const values = () => [0, 1].map((i) => fields(i).map((el) => el.value));
+  const blocked = () => {
+    const buttons = ctx.root.findAll((el) => el.label === '保存原文' || el.label === '结构化写回');
+    assert.equal(buttons.length, 4);
+    assert.ok(buttons.every((el) => el.disabled));
+  };
+  await click('结构化写回');
+  assert.match(ctx.root.text, /E_EDITOR_CONFLICT/);
+  assert.deepEqual(values(), edits);
+  blocked();
+  await click('SDK');
+  await click('YAML 源码');
+  for (const reason of [/模拟重读中断/, /读取被截断/]) {
+    await click('重新核对源码');
+    assert.match(ctx.root.text, reason);
+    assert.deepEqual(values(), edits);
+    blocked();
+  }
+  await click('结构化写回', 1); // 直接调回调，按钮禁用以外也要防重写。
+  assert.equal(writes.length, 1);
+  await click('重新核对源码');
+  assert.equal(writes.length, 1);
+  assert.deepEqual(values(), edits);
+  assert.ok(ctx.root.findAll((el) => el.label === '结构化写回').every((el) => !el.disabled));
+  await click('结构化写回');
+  const edit = { file: 'a.yaml', path: ['items', 0], op: 'insert', value: { n: 0, ok: false } };
+  assert.deepEqual(writes, [HASH, fresh].map((expectedHash) => ({ name: 'alpha', expectedHash, edits: [edit] })));
+  blocked();
+  assert.deepEqual(values(), edits);
+  await click('重新核对源码');
+  assert.equal(writes.length, 2, '核对已提交的 insert 不会再插入一次');
+  assert.deepEqual(values(), [['', 'set', ''], edits[1]]);
+  assert.match(ctx.guards[0]?.() ?? '', /1 份/);
+});

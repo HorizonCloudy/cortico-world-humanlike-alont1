@@ -1220,13 +1220,16 @@ function mountDeveloper(ctx) {
   const { showError, showOk, call } = panelKit(ctx, status);
   let currentName = null;
   let source = null;
-  // 只在本次挂载内保留原文，避免切页签或保存另一份文件时丢失。
+  // 按文件保留原文和结构化表单的原始输入，不把 JSON 解析结果写回表单。
   const rawEdits = new Map();
+  const structuredEdits = new Map();
+  const dirtyFiles = () => new Set([...rawEdits.keys(), ...structuredEdits.keys()]);
   // 写成功不代表已经读回。核对前不能用旧哈希写下一份，也不能把刚提交的文本丢掉。
   let pendingRead = null;
   const conflicts = new Set();
   function resetSource() {
     rawEdits.clear();
+    structuredEdits.clear();
     conflicts.clear();
     source = pendingRead = null;
   }
@@ -1236,10 +1239,14 @@ function mountDeveloper(ctx) {
     draftSelect.disabled = refresh.disabled = body.inert = tabBar.inert = busy;
   }
   function discardSource() {
-    return !sourceBusy && (rawEdits.size === 0 ||
-      (typeof confirm === 'function' && confirm(`有 ${rawEdits.size} 份源码未保存，切换或刷新草稿会丢掉。确定继续？`)));
+    const count = dirtyFiles().size;
+    return !sourceBusy && (count === 0 ||
+      (typeof confirm === 'function' && confirm(`有 ${count} 份源码未保存，切换或刷新草稿会丢掉。确定继续？`)));
   }
-  ctx.guardLeave?.(() => rawEdits.size ? `还有 ${rawEdits.size} 份源码未保存，确定离开？` : null);
+  ctx.guardLeave?.(() => {
+    const count = dirtyFiles().size;
+    return count ? `还有 ${count} 份源码未保存，确定离开？` : null;
+  });
   /** 渲染代数：换页签或换草稿后，在途回执一律丢弃，不画进新的 body。 */
   let renderSeq = 0;
   let tab = memoGet(ctx, 'developer.tab', 'source');
@@ -1403,12 +1410,25 @@ function mountDeveloper(ctx) {
       saveRow.append(save, pending);
       card.body.append(area, saveRow);
 
-      const pathInput = ui.input({ placeholder: '路径 JSON，如 ["when", 0]' });
-      const opSelect = ui.select({ options: ['set', 'remove', 'insert'], value: 'set' });
-      const valueArea = ui.textarea({ rows: 2, placeholder: '值（JSON；set / insert 必填）' });
+      const edit = structuredEdits.get(file.file);
+      function rememberEdit() {
+        const input = { pathText: pathInput.value, op: opSelect.value, valueText: valueArea.value };
+        if (input.pathText || input.valueText || input.op !== 'set') structuredEdits.set(file.file, input);
+        else structuredEdits.delete(file.file);
+        return input;
+      }
+      const pathInput = ui.input({
+        placeholder: '路径 JSON，如 ["when", 0]', value: edit?.pathText ?? '', onInput: rememberEdit,
+      });
+      const opSelect = ui.select({
+        options: ['set', 'remove', 'insert'], value: edit?.op ?? 'set', onChange: rememberEdit,
+      });
+      const valueArea = ui.textarea({
+        rows: 2, placeholder: '值（JSON；set / insert 必填）', value: edit?.valueText ?? '', onInput: rememberEdit,
+      });
       const apply = ui.button('结构化写回', {
         size: 'sm',
-        onClick: () => void applySourceEdit(file.file, pathInput.value, opSelect.value, valueArea.value),
+        onClick: () => void applySourceEdit(file.file, rememberEdit()),
       });
       save.disabled = apply.disabled = pendingRead !== null || conflicts.has(file.file);
       const editRow = ui.rowbar();
@@ -1422,7 +1442,7 @@ function mountDeveloper(ctx) {
   }
 
   async function checkSource(manual) {
-    const { file, hash } = pendingRead;
+    const { file, hash, submitted } = pendingRead;
     try {
       const next = await call('source', [{ name: currentName }]);
       if (!next.ok) throw new Error(errorText(next));
@@ -1430,7 +1450,7 @@ function mountDeveloper(ctx) {
       if (!manual && next.hash !== hash) throw new Error('草稿又有变化');
       const disk = new Map(next.files.map((item) => [item.file, item.text]));
       // 读回可能被截断。看不见的待保存项不能因为换了缓存而从编辑器消失。
-      if (!disk.has(file) || [...rawEdits.keys()].some((key) => !disk.has(key))) {
+      if (!disk.has(file) || [...dirtyFiles()].some((key) => !disk.has(key))) {
         throw new Error('文件已移走或本次读取被截断，请先复制输入再刷新草稿');
       }
       const previous = new Map(source.files.map((item) => [item.file, item.text]));
@@ -1442,6 +1462,8 @@ function mountDeveloper(ctx) {
           conflicts.add(key);
         }
       }
+      // 只清掉已写入且核对通过的那次输入，保留等待重读时的新改动。
+      if (submitted && next.hash === hash && structuredEdits.get(file) === submitted) structuredEdits.delete(file);
       source = next;
       pendingRead = null;
       if (conflicts.size) showError('已读到新的磁盘版本，请逐份核对有冲突的原文。');
@@ -1468,6 +1490,7 @@ function mountDeveloper(ctx) {
     if (sourceBusy || pendingRead || conflicts.has(file) || !source?.hash || source.name !== currentName) return;
     setSourceBusy(true);
     try {
+      const submitted = method === 'sourceSave' ? structuredEdits.get(file) : undefined;
       const result = await call(method, [{ name: currentName, ...change, expectedHash: source.hash }]);
       if (!result.ok) {
         if (result.code === 'E_EDITOR_CONFLICT') {
@@ -1476,7 +1499,7 @@ function mountDeveloper(ctx) {
         }
         throw new Error(errorText(result));
       }
-      pendingRead = { file, hash: result.hash, written: true };
+      pendingRead = { file, hash: result.hash, written: true, submitted };
       await checkSource(false);
     } catch (error) {
       showError(error);
@@ -1489,7 +1512,7 @@ function mountDeveloper(ctx) {
     return commitSource(file, 'sourceReplace', { file, text });
   }
 
-  async function applySourceEdit(file, pathText, op, valueText) {
+  async function applySourceEdit(file, { pathText, op, valueText }) {
     if (rawEdits.has(file)) {
       showError('这份文件有未保存的原文，请先保存原文再做结构化改动。');
       return;

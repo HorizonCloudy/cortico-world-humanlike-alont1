@@ -3365,14 +3365,15 @@ export class HumanlikeRemakeWorld implements World {
       return read(panel, () => {
         const rows = run();
         if (!Array.isArray(rows)) throw new Error('审核队列格式异常');
-        if (panel !== SOCIAL_PANEL) return rows;
-        // 台面读 text/at。社交面板返回的释义和已脱敏语境另有字段，不能当成空正文。
         return rows.map((row: unknown) => {
-          if (!isRecord(row)) throw new Error('社交候选格式异常');
+          if (!isRecord(row)) throw new Error('审核候选格式异常');
+          // 存档里的有限数也可能超出 Date 范围，保留候选，只略去无效时间。
+          const time = panel === SOCIAL_PANEL ? row.createdAt : row.at;
+          const at = typeof time === 'number' && Number.isFinite(new Date(time).getTime()) ? time : undefined;
+          if (panel !== SOCIAL_PANEL) return { ...row, at };
+          // 台面读 text/at。社交面板返回的释义和已脱敏语境另有字段，不能当成空正文。
           const context = Array.isArray(row.context) ? row.context.filter((s) => typeof s === 'string').join(' / ') : '';
           const text = [row.suggestion, context].filter((s) => typeof s === 'string' && s.trim()).join(' · ');
-          const at = typeof row.createdAt === 'number' && Number.isFinite(new Date(row.createdAt).getTime())
-            ? row.createdAt : undefined;
           return { ...row, text: text || row.text, at };
         });
       });
