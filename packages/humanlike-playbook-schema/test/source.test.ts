@@ -181,5 +181,5 @@ test('值字节上限按整批算：两个文件各半份也超限', () => {
   assert.ok(result.problems.some((item) => item.code === SOURCE_ERROR_CODES.LIMIT))
   // 单份半量仍然通过。
   const single = applySourceEdits(files, [{ file: 'a.yaml', op: 'set', path: ['value'], value: half }])
-  assert.equal(single.ok, true, JSON.stringify(single.problems))
+  assert.equal(single.ok, true, JSON.stringify(single))
 })

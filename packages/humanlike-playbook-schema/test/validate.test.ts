@@ -508,7 +508,7 @@ test('绑定工具 id 与声明式工具同一套规则：保留名与带空格�
 })
 
 test('number 面板字段拒绝 .nan / .inf：夹取不会把合法存量算成 NaN', () => {
-  const numberField = (extra) => [
+  const numberField = (extra: string[]) => [
     'lookup.budget:',
     '  type: number',
     '  default: 400',
