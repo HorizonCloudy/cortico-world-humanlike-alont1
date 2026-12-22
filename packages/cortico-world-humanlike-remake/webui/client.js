@@ -4837,6 +4837,8 @@ function mountDesk(ctx) {
   const snoozed = new Set();
   /** 原面板只挂一次：分区拆成组，按去处搬进抽屉，搬过的不再搬。 */
   const panelGroups = new Map();
+  /** 内嵌面板交回的 dispose：包界面的帧监听挂在这里，卸载台面时要一起摘。 */
+  const panelDisposers = new Map();
 
   const showOk = (text) => {
     status.textContent = text;
@@ -4855,7 +4857,8 @@ function mountDesk(ctx) {
     if (known !== undefined) return known;
     const holder = ui.h('div');
     try {
-      DESK_MOUNT[panel](deskSubCtx(ctx, panel, holder));
+      const handle = DESK_MOUNT[panel](deskSubCtx(ctx, panel, holder));
+      if (typeof handle?.dispose === 'function') panelDisposers.set(panel, handle.dispose);
     } catch (error) {
       holder.append(badLine(ui, String(error)));
     }
@@ -5199,6 +5202,13 @@ function mountDesk(ctx) {
   }
 
   void load();
+  // 宿主卸载台面时只 dispose 这个返回值：内嵌面板的帧监听要跟着摘，否则每挂一次漏一个。
+  return {
+    dispose() {
+      for (const dispose of panelDisposers.values()) dispose();
+      panelDisposers.clear();
+    },
+  };
 }
 
 /**
@@ -5380,7 +5390,7 @@ function mountTemplateRegistry(ctx) {
 }
 export default {
   panels: {
-    // 装订台：宿主只声明这五个。下面 13 个原 mount 保留，由抽屉的 call 转发进去。
+    // 装订台：宿主只声明这一个。下面 13 个原 mount 保留，由抽屉的 call 转发进去。
     desk: { mount: (ctx) => mountDesk(ctx) },
     [PANEL]: { mount },
     [RECEIPTS]: { mount: mountReceipts },

@@ -550,3 +550,91 @@ test('原分区按内容地图进抽屉：授权的安全去设置、待确认�
   controller.abort();
   dom.window.close();
 });
+
+test('装订台卸载时摘掉内嵌包界面的帧监听：dispose 转交内嵌面板', async () => {
+  const dom = new JSDOM('<!doctype html><body><div id="root"></div><div id="overlay"></div></body>');
+  const doc = dom.window.document;
+  const controller = new dom.window.AbortController();
+  // 帧监听挂在 window 上：数挂了几次、摘了几次，差额就是漏掉的监听。
+  const added: string[] = [];
+  const removed: string[] = [];
+  const win = dom.window as unknown as {
+    addEventListener: (...args: unknown[]) => void;
+    removeEventListener: (...args: unknown[]) => void;
+  };
+  const add = win.addEventListener.bind(dom.window);
+  const remove = win.removeEventListener.bind(dom.window);
+  win.addEventListener = (...args: unknown[]) => {
+    if (args[0] === 'message') added.push('message');
+    add(...args);
+  };
+  win.removeEventListener = (...args: unknown[]) => {
+    if (args[0] === 'message') removed.push('message');
+    remove(...args);
+  };
+  const ui = createWebUi({
+    memo: { get: (_key, fallback) => fallback as never, set: () => {} },
+    overlayHost: doc.getElementById('overlay') as HTMLElement,
+    signal: controller.signal,
+    doc,
+  });
+  const root = doc.getElementById('root') as HTMLElement;
+  const entry = {
+    packId: 'humanlike-default',
+    version: '0.1.0',
+    moduleId: 'life',
+    title: '作息',
+    enabled: true,
+    uiPath: 'ui.html',
+    scriptPath: null,
+    hasView: false,
+  };
+  const ctx = {
+    ui,
+    root,
+    signal: controller.signal,
+    memo: { get: (_k: string, f: unknown) => f, set: () => {} },
+    invoke: async (method: string, args?: unknown[]) => {
+      if (method === 'copy') return deskCopy();
+      if (method === 'snapshot') {
+        return deskSnapshot(
+          { ...CALM, pack: { id: 'humanlike-default', version: '0.1.0' }, enablementId: 'e1' },
+          EMPTY,
+        );
+      }
+      if (method === 'call') {
+        const [panel, name] = (args ?? []) as [string, string];
+        if (panel === 'pack-ui' && name === 'list') {
+          return { pack: { id: 'humanlike-default', version: '0.1.0' }, entries: [entry] };
+        }
+        if (panel === 'pack-ui' && name === 'load') {
+          return {
+            packId: entry.packId,
+            version: entry.version,
+            moduleId: entry.moduleId,
+            html: '<p>包内容</p>',
+            svg: null,
+            script: null,
+            actions: [],
+          };
+        }
+        if (name === 'panel') return { cost: null };
+        return [];
+      }
+      return [];
+    },
+  };
+  const handle = (await client.panels.desk?.mount(ctx as never)) as
+    | { dispose?: () => void }
+    | undefined;
+  for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  await openDrawer(root, '内容');
+  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve));
+
+  assert.ok(added.length > 0, '包界面挂上了帧监听');
+  assert.equal(typeof handle?.dispose, 'function', '台面把 dispose 交回宿主');
+  handle?.dispose?.();
+  assert.deepEqual(removed, added, '挂上的每个帧监听都摘掉');
+  controller.abort();
+  dom.window.close();
+});
