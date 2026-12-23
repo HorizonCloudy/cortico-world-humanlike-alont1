@@ -42,6 +42,7 @@ import {
   BYTES_PER_TOKEN,
   ISOLATION_OPTIONS,
   PACK_ID_PATTERN,
+  PACK_IMPLEMENTATION,
   classifyFile,
   isIsolationLevel,
   isolationNotice,
@@ -122,6 +123,7 @@ import { IsolationStore } from './reviewed/isolation.ts';
 import { TrustStore } from './reviewed/trust.ts';
 import { runReviewed } from './reviewed/isolation.ts';
 import { resolveReviewedEntry, reviewedContext } from './reviewed/entry.ts';
+import { packCodeToolImplementation } from './reviewed/pack-tool.ts';
 import { contentHashOf } from './reviewed/manifest.ts';
 import { LEVEL_POLICY, levelOfPermission, levelPurpose, requiredLevelOf, type AuthLevel } from './authorization/levels.ts';
 import { enablementScope, sameScope, sessionScope } from './authorization/scope.ts';
@@ -1933,7 +1935,8 @@ export class HumanlikeRemakeWorld implements World {
     if (presetBlocked !== undefined) return { ok: false, reason: presetBlocked };
     // 实现绑定必须有运行时实现；声明式工具没有实现，由 exec 按声明构建。
     const implementation = isToolBinding(binding)
-      ? this.implementations.get(binding.implementation)
+      ? this.implementations.get(binding.implementation) ??
+        this.packCodeRuntime(pack, module, binding)
       : undefined;
     if (isToolBinding(binding) && implementation === undefined) {
       return { ok: false, reason: `实现未登记：${binding.implementation}` };
@@ -2071,7 +2074,8 @@ export class HumanlikeRemakeWorld implements World {
     const toolLine = (module: ModuleManifest, binding: ModuleTool, usable: boolean): string => {
       const level = this.levelOf(binding);
       const implementation = isToolBinding(binding)
-        ? this.implementations.get(binding.implementation)
+        ? this.implementations.get(binding.implementation) ??
+          this.packCodeRuntime(pack, module, binding)
         : undefined;
       const what = isToolBinding(binding) ? binding.implementation : '声明式';
       const description = isToolBinding(binding)
@@ -4633,6 +4637,38 @@ export class HumanlikeRemakeWorld implements World {
       });
     }
     this.codeRuns = runs;
+  }
+
+  /**
+   * 包自带工具（implementation: pack.run）：实现就是本模块 code 入口的 run 导出。
+   * 预审表里没有这个 id，所以只有模块声明了 code 才成立；否则仍按「实现未登记」拒绝。
+   *
+   * 工具说明取 input.description（JSON Schema 形状）；没写就说清它跑哪份代码。
+   * 隔离选择每次调用重查，不缓存：用户可能在确认授权期间改了级别。
+   */
+  private packCodeRuntime(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    binding: ToolBinding,
+  ): RegisteredImplementation | undefined {
+    if (binding.implementation !== PACK_IMPLEMENTATION) return undefined;
+    const codeFile = module.code;
+    if (codeFile === undefined) return undefined;
+    const described = binding.input?.['description'];
+    return packCodeToolImplementation({
+      toolId: binding.id,
+      description:
+        typeof described === 'string' && described !== ''
+          ? described
+          : `包自带实现：运行 ${codeFile}`,
+      packDir: pack.dir,
+      codeFile,
+      files: manifestEntriesOf([...pack.files].map(([path, text]) => ({ path, text }))),
+      panel: this.panelReadsOf(pack, module) ?? {},
+      limits: toolLimitsOf(module.toolLimits),
+      isolation: () =>
+        this.isolationStore().lookup(pack.playbook.id, this.packContentHash(pack)),
+    });
   }
 
   /**

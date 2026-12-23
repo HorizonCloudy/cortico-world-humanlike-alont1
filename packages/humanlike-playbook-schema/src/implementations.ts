@@ -84,6 +84,13 @@ export const BUILTIN_IMPLEMENTATIONS: ReadonlyMap<string, ImplementationInfo> = 
 ]);
 
 /**
+ * 包自带实现的保留 id：实现就是本模块 code 入口的 run 导出，不查预审表。
+ * 一个模块只有一份 code，所以只用一个 id；哪个工具被调用看 context.tool。
+ * 预审表里没有它，requiredLevelOf 因此判 C：每次调用都要用户确认。
+ */
+export const PACK_IMPLEMENTATION = 'pack.run'
+
+/**
  * 附注提供者：不是工具，不能绑定进 module.tools。
  *
  * 它们没有 run，只在 turn_event 通道里给纯提示词模块补动态正文；权限只用于核定

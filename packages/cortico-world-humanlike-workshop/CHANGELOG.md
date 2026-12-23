@@ -2,7 +2,19 @@
 
 ## Unreleased
 
-- 导出与签名的目标路径按原样拒 UNC 与设备路径：POSIX 上 `\\server\share\x.json` 不是绝对路径，此前会被当成带反斜杠的普通文件名收进导出目录。
+- 工坊接受包自带工具实现：模块声明 `code` 后工具可以绑 `pack.run`，`unboundCapabilities` 不再把它报成「宿主无从绑定」。没有 `code` 仍列出来，并说清缺什么。
+- 开发者模式的 SDK 文本补上工具调用上下文：`tool` 与 `args` 两个键、C 级授权口径、写状态交给声明式动作。启用时那一次运行的键不变，仍只有 `panel`。
+
+## 0.2.1 (2026-12-23)
+
+- 导出与签名的目标路径按原样拒 UNC 与设备路径：POSIX 上 `\\server\share\x.json` 不是绝对路径，此前会被当成带反斜杠的普通文件名收进导出目录。草稿路径同判据（PR #68）。
+- 切页签与保存失败不再丢未保存的 YAML（PR #68）：读取用 `loadSequence` 认领，每条异步续路再核 `current !== draft`；读取与保存期间正文、视图条与操作区置 `inert`；校验有 problems 时不接受新节点树；单字段输入先进 `pendingNodeFields`，切视图也显示将要保存的值。
+- 开发者模式的原文改动整次挂载保留（PR #68）：`rawEdits` 不再提前清空，`pendingRead` 与 `conflicts` 拦住用旧哈希写下一份。此前切页签或保存另一份文件会丢掉刚提交的文本。
+- 结构化改动绑基线哈希（PR #68）：每份输入记 `baseHash`，原文变了就禁用应用并给一条「已核对结构化路径」确认；只有正常读回且其它原文完全未变时才沿用当前路径。
+- `TEMPLATE_KINDS` 改为引用共享规范包的 `BUILTIN_TEMPLATE_KINDS`（PR #68）：内置模板名只有一处来源。
+- `verify:install` 增核 `cortico.webUiStyle`，CI 对两个 World 各跑一次 `verify:install`（PR #68）。
+- 两份 `desk.css` 去掉 5 处死样式，仍逐字节相同。行为不变。
+- 版本号升到 0.2.1：产物地址带版本号，升一档让浏览器取新产物。两个 World 的包版本还必须完全相同才能同时启用，所以工坊与壳一起升。
 
 ## 0.2.0 (2026-12-22)
 

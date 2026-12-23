@@ -77,7 +77,11 @@ export type { TestCase, TestCaseCheck, TestCaseSyntax } from './cases.ts'
 export { BYTES_PER_TOKEN, utf8Length } from './measure.ts'
 export { SKIP_REASON_TEXT, requiresUnmetHint } from './text.ts'
 export { isRecord, pemPublicKeyProblem } from './guards.ts'
-export { BUILTIN_IMPLEMENTATIONS, BUILTIN_TURN_NOTE_PROVIDERS } from './implementations.ts'
+export {
+  BUILTIN_IMPLEMENTATIONS,
+  BUILTIN_TURN_NOTE_PROVIDERS,
+  PACK_IMPLEMENTATION,
+} from './implementations.ts'
 export { minimalPackFiles } from './samples.ts'
 export { evaluateWhen, planTurn, triggerTokensOf, walkWhen } from './plan.ts'
 export type { PlanConflict, SkippedModule, TurnFacts, TurnPlan, WhenNodeKind, WhenVisit } from './plan.ts'
@@ -310,6 +314,7 @@ export {
   REVIEWED_CONTEXT_KEYS,
   REVIEWED_CONTEXT_UNAVAILABLE,
   REVIEWED_ENTRYPOINT,
+  REVIEWED_TOOL_CONTEXT_KEYS,
   reviewedSdk,
 } from './sdk.ts'
 export type {
@@ -317,6 +322,7 @@ export type {
   ReviewedSdk,
   ReviewedSdkContextKey,
   ReviewedSdkIsolation,
+  ReviewedToolContext,
 } from './sdk.ts'
 export {
   NODE_EDIT_LIMIT,

@@ -11,6 +11,7 @@ import {
   type TestCaseSyntax,
 } from './cases.ts'
 import { isNonEmptyString, isRecord, isStringArray, isUnsafePanelKey } from './guards.ts'
+import { PACK_IMPLEMENTATION } from './implementations.ts'
 import { readDerivation, type DerivationRecord } from './derivation.ts'
 import {
   PACK_META_FIELDS,
@@ -543,6 +544,7 @@ function validateTools(
   file: string,
   toolIds: Set<string>,
   implementations: ReadonlyMap<string, ImplementationInfo>,
+  moduleCode: string | undefined,
   declarations: ReadonlyMap<string, StateDeclaration>,
   moduleId: string,
   limits: ToolLimits,
@@ -601,7 +603,17 @@ function validateTools(
         ctx.add(ERROR_CODES.TOOL_SHAPE, 'implementation 必须是非空字符串', file, 'tools')
       } else {
         implementation = raw.implementation
-        if (!implementations.has(implementation)) {
+        if (implementation === PACK_IMPLEMENTATION) {
+          // 包自带实现：入口就是本模块的 code，没有 code 就没有实现可跑。
+          if (moduleCode === undefined) {
+            ctx.add(
+              ERROR_CODES.UNKNOWN_IMPL,
+              `${PACK_IMPLEMENTATION} 要本模块声明 code 入口，现在没有`,
+              file,
+              'tools',
+            )
+          }
+        } else if (!implementations.has(implementation)) {
           ctx.add(ERROR_CODES.UNKNOWN_IMPL, `未登记的预审实现：${implementation}`, file, 'tools')
         }
       }
@@ -820,6 +832,7 @@ function validateModules(
       path,
       toolIds,
       implementations,
+      moduleCode,
       declarations,
       moduleId,
       limits,

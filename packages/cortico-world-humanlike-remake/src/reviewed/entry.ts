@@ -17,7 +17,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { classifyFile, normalizePath } from 'humanlike-playbook-schema';
-import type { FileKind, ReviewedContext } from 'humanlike-playbook-schema';
+import type { FileKind, ReviewedContext, ReviewedToolContext } from 'humanlike-playbook-schema';
 import { isInsideRoot, realOrUndefined } from '../loader.ts';
 
 export interface ResolvedEntry {
@@ -387,12 +387,14 @@ export function moduleGraphProblem(entry: ResolvedEntry, packDir: string): strin
 
 /**
  * 只读上下文：深拷贝并冻结面板值。
- * 只有 `panel` 一个键——没有 env、secret、宿主对象、文件或网络端口。
+ * 启用时那一次运行只有 `panel`；给了 call 就是工具调用，多 `tool` 与 `args`。
+ * 两种形状都没有 env、secret、宿主对象、文件或网络端口。
  * 非 JSON 原始值（函数、符号等）一律丢弃，不把宿主对象带进包代码。
  */
 export function reviewedContext(
   panel: Readonly<Record<string, unknown>> = {},
-): ReviewedContext {
+  call?: { readonly tool: string; readonly args: Readonly<Record<string, unknown>> },
+): ReviewedContext | ReviewedToolContext {
   const copy = (value: unknown): unknown => {
     if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
       return value;
@@ -409,5 +411,11 @@ export function reviewedContext(
     }
     return undefined;
   };
-  return Object.freeze({ panel: copy(panel) as Readonly<Record<string, unknown>> });
+  const base = Object.freeze({ panel: copy(panel) as Readonly<Record<string, unknown>> });
+  if (call === undefined) return base;
+  return Object.freeze({
+    ...base,
+    tool: call.tool,
+    args: copy(call.args) as Readonly<Record<string, unknown>>,
+  });
 }

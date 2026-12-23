@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { ModuleManifest, Playbook } from 'humanlike-playbook-schema'
+import { PACK_IMPLEMENTATION } from 'humanlike-playbook-schema'
 import {
   SHELL_PANEL_KEYS,
   TOOL_EXPORT,
@@ -205,6 +206,17 @@ test('unboundCapabilities：未知实现与附注提供者都列出来', () => {
     items.map((item) => `${item.kind}:${unboundLabel(item)}`),
     ['tool_implementation:memory/recall', 'turn_note_provider:memory/recall'],
   )
+})
+
+test('unboundCapabilities：包自带实现有 code 入口就不算未绑定，没有 code 仍列出来', () => {
+  const withCode: ModuleManifest = { ...moduleWith(PACK_IMPLEMENTATION), code: 'modules/memory/run.mjs' }
+  assert.deepEqual(unboundCapabilities(playbook(), [withCode], []), [])
+  const items = unboundCapabilities(playbook(), [moduleWith(PACK_IMPLEMENTATION)], [])
+  assert.deepEqual(
+    items.map((item) => `${item.kind}:${unboundLabel(item)}`),
+    ['tool_implementation:memory/recall'],
+  )
+  assert.match(items[0]?.reason ?? '', /要本模块声明 code 入口/)
 })
 
 test('unboundCapabilities：面板键按读取方判定（enabledBy 与 dependsOn）', () => {

@@ -2,12 +2,14 @@
  * 受审代码 SDK 的文档与类型（工坊开发者模式 / #65）。
  *
  * 唯一权威是壳实际传给包代码的东西（reviewedContext）：
- * - 上下文只有一个键 `panel`：只读、深冻结、JSON 可表示的深拷贝；
+ * - 启用时那一次运行只有一个键 `panel`：只读、深冻结、JSON 可表示的深拷贝；
+ * - 工具调用（implementation: pack.run）多 `tool` 与 `args` 两个键，同样深冻结；
  * - panel 里只含模块 `reads` 声明过的面板键，按字段类型 / 范围 / 默认值解析；
  * - 没有 ctx、env、secret、process.env、文件、网络、宿主对象或工具调用入口。
  *
  * 这里不承诺壳给不了的能力：文案由类型与常量派生，测试逐项对照壳的 reviewedContext。
  */
+import { PACK_IMPLEMENTATION } from './implementations.ts'
 import { ISOLATION_OPTIONS } from './isolation.ts'
 import type { IsolationLevel, IsolationOption } from './isolation.ts'
 
@@ -15,11 +17,25 @@ import type { IsolationLevel, IsolationOption } from './isolation.ts'
 export const REVIEWED_CONTEXT_KEYS = ['panel'] as const
 
 /**
+ * 工具调用时的上下文键（implementation: pack.run）：panel 加本次调用的工具 id 与入参。
+ * 启用时的那一次运行没有 tool 与 args，只有 panel。
+ */
+export const REVIEWED_TOOL_CONTEXT_KEYS = ['panel', 'tool', 'args'] as const
+
+/**
  * 受审代码拿到的上下文类型：一个只读的 panel 值。
  * 用类型别名（不是 interface）：它才能赋给宿主要求的 Record<string, unknown>。
  */
 export type ReviewedContext = {
   readonly panel: Readonly<Record<string, unknown>>
+}
+
+/** 工具调用的上下文：多两个键，仍然没有宿主对象、密钥与网络。 */
+export type ReviewedToolContext = ReviewedContext & {
+  /** 本次被调用的工具 id（module.tools 里的 id）。 */
+  readonly tool: string
+  /** 本次入参：已过 input schema 与字节上限，深冻结的 JSON 副本。 */
+  readonly args: Readonly<Record<string, unknown>>
 }
 
 /** 不允许出现在上下文里的东西：每项都是壳不提供的能力。 */
@@ -52,6 +68,8 @@ export interface ReviewedSdkIsolation {
 export interface ReviewedSdk {
   readonly entrypoint: string
   readonly contextKeys: readonly string[]
+  /** 工具调用（implementation: pack.run）时的上下文键。 */
+  readonly toolContextKeys: readonly string[]
   readonly context: readonly ReviewedSdkContextKey[]
   readonly unavailable: readonly string[]
   readonly isolation: readonly ReviewedSdkIsolation[]
@@ -81,6 +99,9 @@ export function reviewedSdk(): ReviewedSdk {
     '返回值必须是 JSON 可表示的 output：worker 与子进程都按 JSON 回传。',
     '同一个包的文件清单在加载前会被逐文件复核 sha256；运行中读不到 ctx.secret 或 process.env。',
     '隔离级别由用户在安装弹窗里选择，包自己不能选；工坊也不能替你选。',
+    `模块声明 code 后，工具可以绑 ${PACK_IMPLEMENTATION}：每次调用运行同一个 run，按 context.tool 分派。`,
+    '包自带工具没有预审权限表，所以判 C 级：每次调用都要用户在面板确认。',
+    '包代码只做计算并返回 output。写状态交给同一份工具声明的声明式动作与规则。',
   ]
   const text = [
     '受审代码 SDK（与壳实际传入的上下文一致）',
@@ -88,6 +109,10 @@ export function reviewedSdk(): ReviewedSdk {
     '',
     'context 的键：',
     ...context.map((item) => `- ${item.key}：${item.description}`),
+    '',
+    `工具调用（implementation: ${PACK_IMPLEMENTATION}）多两个键：`,
+    '- tool：本次被调用的工具 id。',
+    '- args：本次入参，已过 input schema 与字节上限，深冻结的 JSON 副本。',
     '',
     '没有的东西（壳不提供，SDK 也不承诺）：',
     ...REVIEWED_CONTEXT_UNAVAILABLE.map((item) => `- ${item}`),
@@ -101,6 +126,7 @@ export function reviewedSdk(): ReviewedSdk {
   return {
     entrypoint: REVIEWED_ENTRYPOINT,
     contextKeys: [...REVIEWED_CONTEXT_KEYS],
+    toolContextKeys: [...REVIEWED_TOOL_CONTEXT_KEYS],
     context,
     unavailable: [...REVIEWED_CONTEXT_UNAVAILABLE],
     isolation,

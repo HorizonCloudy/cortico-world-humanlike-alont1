@@ -18,6 +18,7 @@ import { parse } from 'yaml'
 import {
   BUILTIN_IMPLEMENTATIONS,
   BUILTIN_TURN_NOTE_PROVIDERS,
+  PACK_IMPLEMENTATION,
   isToolBinding,
   panelDependencies,
   panelEntries,
@@ -107,6 +108,8 @@ export function unboundCapabilities(
     for (const tool of module.tools) {
       // 声明式工具（#54）不绑定实现：没有实现可核对，动作与模板已由共享校验器把关。
       if (!isToolBinding(tool)) continue;
+      // 包自带实现：绑的是本模块 code 入口的 run，宿主能绑，不算未绑定能力。
+      const packOwn = tool.implementation === PACK_IMPLEMENTATION && module.code !== undefined;
       if (BUILTIN_TURN_NOTE_PROVIDERS.has(tool.implementation)) {
         items.push({
           kind: 'turn_note_provider',
@@ -115,13 +118,16 @@ export function unboundCapabilities(
           implementation: tool.implementation,
           reason: `实现 ${tool.implementation} 是附注提供者，不是工具，不能绑进 module.tools`,
         })
-      } else if (!BUILTIN_IMPLEMENTATIONS.has(tool.implementation)) {
+      } else if (!packOwn && !BUILTIN_IMPLEMENTATIONS.has(tool.implementation)) {
         items.push({
           kind: 'tool_implementation',
           module: module.id,
           tool: tool.id,
           implementation: tool.implementation,
-          reason: `实现 ${tool.implementation} 不在共享预审表，宿主无从绑定`,
+          reason:
+            tool.implementation === PACK_IMPLEMENTATION
+              ? `${PACK_IMPLEMENTATION} 要本模块声明 code 入口，现在没有`
+              : `实现 ${tool.implementation} 不在共享预审表，宿主无从绑定`,
         })
       }
     }

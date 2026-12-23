@@ -217,6 +217,20 @@ test('SDK 上下文与壳的 reviewedContext 逐键一致：只有 panel', async
   assert.doesNotMatch(result.text, /ctx\.secret\s*[:：]\s*可用/)
 })
 
+test('SDK 的工具调用上下文与壳逐键一致：panel 加 tool 与 args', async (t) => {
+  const h = await harness(t)
+  const result = (await rpc(h.world)('sdk')) as { ok: true; toolContextKeys: string[]; text: string }
+  const call = reviewedContext({ 'a.b': 1 }, { tool: 'double', args: { amount: 7 } })
+  assert.deepEqual(result.toolContextKeys, Object.keys(call))
+  assert.deepEqual(result.toolContextKeys, ['panel', 'tool', 'args'])
+  assert.equal(Object.isFrozen(call), true)
+  assert.equal(
+    JSON.stringify(call),
+    JSON.stringify({ panel: { 'a.b': 1 }, tool: 'double', args: { amount: 7 } }),
+  )
+  assert.match(result.text, /implementation: pack\.run/)
+})
+
 /* ── 3. 受审代码入口：只分类、列清单、展示 ───────────────────── */
 
 function codeDraftFiles(marker: string): PackFile[] {
