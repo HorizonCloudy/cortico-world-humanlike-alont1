@@ -18,6 +18,8 @@ jobs:
         node-version: [22]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
@@ -36,6 +38,13 @@ jobs:
       - run: pnpm --filter cortico-world-humanlike-remake metrics
       - run: pnpm typecheck
       - run: pnpm test
+      - name: Check tracked public text for local paths and credentials
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base="${BASE_REF:-}"
+          git rev-parse --verify --quiet "$base^{commit}" >/dev/null || base=HEAD~1
+          pnpm check:public-text --changed "$base"
       - name: Test the packaged UI and verify tracked build output
         run: |
           out=$(mktemp -d)

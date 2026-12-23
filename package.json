@@ -60,6 +60,7 @@
     "check:prefix": "tsx scripts/check-prefix-health.ts",
     "check:ui": "node scripts/check-ui.mjs",
     "check:layout": "node --import tsx scripts/check-layout.mjs",
+    "check:public-text": "node scripts/check-public-text.mjs",
     "prepack": "npm run build:console && npm run describe:local && npm run check:ui"
   },
   "devDependencies": {
