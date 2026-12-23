@@ -39,3 +39,12 @@
 - **Frontier query**：按 map 顺序列出 map 下未关闭、无 assignee、无未关闭 blocker 的 sub-issue，第一个就是下一票：`gh api --paginate repos/{owner}/{repo}/issues/<map>/sub_issues --jq '.[] | select(.state == "open" and (.assignees | length) == 0 and .issue_dependencies_summary.blocked_by == 0) | "#\(.number) \(.title)"'`。没有 sub-issue 时改读 map 的 task list，并跳过有 assignee 或 `Blocked by` 行里有未关闭 issue 的。
 - **Claim**：`gh issue edit <n> --add-assignee @me`，这是本会话的第一次写。
 - **Resolve**：`gh issue comment <n> --body "<answer>"`，再 `gh issue close <n>`，最后把上下文指针（gist + 链接）加到 map 的 `## Decisions so far` 下。
+
+### Research 票验收项
+
+审查 `wayfinder:research` 票时逐条核对，任一项不满足即不通过：
+
+1. **接口锚点**：每条能力面结论写明查的是哪个接口或类型，并给出文件路径与行号。
+2. **同层清查**：列出同层其它接口的名字，逐个标「已查」或「未查」。漏掉同层接口（例如只查 WorldHost，漏掉 Persona 的 CoreApi）即不通过。
+3. **作用域写明**：把结论的作用域写在句子里，如「WorldHost 没有」而不是「平台没有」。
+4. **版本证据**：版本归属只认部署字节或子模块指针，并写明用的是哪一种证据。
