@@ -1,0 +1,26 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #58：13 状态机（模块声明初始状态、状态集合与迁移 from/to/when；按人/会话存状态；非法迁移拒绝；复用 #52 存储、五词作用域、墓碑、导出删除；迁移动作复用 #53）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：world 扩展两份（壳 cortico-world-humanlike-remake、工坊 cortico-world-humanlike-workshop，cortico.api 精确等于 6）加私有共享库 humanlike-playbook-schema；不是形象包，也不是第四类扩展。平台能力面：纯数据+壳解释只需 WorldDefinition/World/tools()/webUi/dataDir（profile §3.3、§3.4、§4.1、§4.3、§4.4），不碰 §4.8；工具只在 tools()/SessionDecl.tools()；面板路由与状态面板真实存在；World 拿不到用户消息原文（§4.1、§3.6），迁移只能由工具调用、自身事件或生命周期钩子驱动；存储走 dataDir，不依赖宿主 /api/storage 写接口（§4.4）。硬约束：1 机器当前状态必须是 #52 的 StateDeclaration，同一模块命名空间，保留前缀，拒绝作者占用，名字不超 STATE_NAME_PATTERN 24 字符，计入或另立上限须写明，不得另起不经 #52 的存储（导出只遍历 declarations）；2 机器状态只许机器解释器写，作者 rules/工具 actions/包界面规则在校验期拒绝指向它，面板 set 已被 panel 闸挡但 reset 与 delete 没有，必须加机器归属判据，list 行如实标不可写；3 删除写墓碑后 decideScope 拒绝一切读写，机器遇墓碑停在初始状态只读并说明，面板删除前提示；4 坏存档 fail-closed，不得靠 resolveStateValue 静默退默认，要能区分没存过与存坏了，迁移旧值须一次性带回执；5 图校验 initial∈states、from/to∈states、状态非空去重、迁移 id 唯一、when 复用 RuleOperand、成环允许但顺序与每轮次数确定、未知字段拒绝、各项硬上限且包只能降低；6 迁移动作必须走 #53 同一执行路径，不另建权限表，from 不匹配即跳过并给原因绝不写，每步前重读存档，自动迁移不写包级；7 循环复用 #53 上限 maxRounds 4/maxSteps 32/maxActions 64 与 (rule.id, canonical(values)) 循环判据，包只能降低；8 并发：读判写在同一同步段（无 await）或按 (机器,作用域键) 串行，原因 #52 明说无锁后写覆盖，多进程共享 dataDir 只承诺后写覆盖并写明；9 机器状态必须在 #52 的 list/export/delete/级联/审计/保留期里，来源标签 machine:<id>，包级导出要 confirmPack，不许影子文件，迁移历史要么不存要么并入同一套导出删除并一起审；10 纯解释器放共享包，壳只做持久化与授权，工坊 simulate/preview 用同一份，测试要同输入同结果；11 测试矩阵：schema 非法输入表驱动，壳覆盖非法 from、坏存档、墓碑后写、面板绕过、跨会话/跨人隔离、成环到上限、并发交错、部分成功、导出删除保留期，工坊预览；12 工具面若变必须重跑 describe 并让 files 带上 describe.json，工具名保持唯一前缀且不撞 external_event_frame；13 状态与回执不得含 ctx.secret、process.env 或完整性密钥。风险：module.code 可绕过机器不变量（L3 信任，不是安全边界）；备份导回可复活旧的有效状态（墓碑只管已删）；panel:false 的行现在仍显示可写；24 字符上限约束机器 id；同一人在不同会话/位置可能是不同机器实例；迁移动作部分失败的提交点顺序须先定并测，不许承诺原子。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**"
+  ],
+  "verify_commands": [
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test",
+    "pnpm typecheck"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T18:09:58+08:00",
+  "expires_at": "2027-03-20T23:59:59+08:00"
+}

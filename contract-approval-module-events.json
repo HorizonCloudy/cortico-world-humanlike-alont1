@@ -1,0 +1,26 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #57：12 模块事件总线（有 schema 的模块间事件；事件名与负载校验；作用域随会话继承并禁止跨作用域携带他人数据；传播深度与循环保护并记录截断；来源可核；事件不绕过授权；上限归壳、包只能降低；事件只在壳内、不推送宿主）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：三份 world 扩展（根包 cortico-world-humanlike-alont1、壳 cortico-world-humanlike-remake、工坊 cortico-world-humanlike-workshop，cortico.api 均精确等于 6）加纯 TS 共享库 humanlike-playbook-schema；是扩展内的模块事件总线，不是形象包、不是第四类扩展、不改宿主事件面。依据：纯 TS 与壳自有判定没有平台问题（入口 import 进宿主进程；WorldContext 是普通对象；WorldHost 无调模型/发 HTTP 成员；工具只在 World.tools() 声明）：事件总线全在扩展自己的代码与数据目录里，不需要任何新的宿主能力。事件是壳内数据：不调用宿主 pushEvent/pushDeferred/pushCandidate，就不触及宿主事件库、模型上下文与已发消息，也不进 describe.events。作用域与授权面已经够用（decideScope、intersectScopes、scopeWithin、declarative-actions 的每步权限判定）。存储与上限由壳自己负责（state 命名空间；平台无 World/面板数量上限；无工具执行预算），深度、循环与资源上限必须由壳给硬常量。硬约束：一，三份包保持 cortico.kind=world、cortico.api 精确等于 6，不升 api，不新增扩展类型；不新增宿主可见工具，若必须新增则保持 humanlike_ 前缀并重跑 describe。二，禁止调用 WorldHost.pushEvent/pushDeferred/pushCandidate，禁止把内部模块事件写进 describe.events；事件只走壳内数据结构，模型可见性只能来自已有 turn_event 附注通道。三，事件声明是包清单可选字段（向后兼容）；事件名带包/模块命名空间且唯一，禁用宿主保留名；负载是封闭字段集，只允许 boolean/string/number/enum/有界数组，禁止任意嵌套对象、函数、BigInt、循环引用；未知字段拒绝；每字段有类型、长度/范围与必填性；校验失败整条丢弃并记回执，不进队列；手写校验器，零新增运行时依赖。四，事件继承当轮会话 request scope；投递前对接收方 request scope 再跑 decideScope（必要时 scopeWithin），pack/location/session/subject/工作场景/场景/保留期/墓碑任一不过即丢弃并记原因；跨包、跨会话、跨人一律不投递；携带已存数据的负载字段必须带来源作用域标记，派生值只许 intersectScopes，冲突即拒绝；授权级别不能替代作用域判定；任何路径不得放宽范围。五，事件处理不得调用授权服务的授予/确认/登记路径，不得登记新的待确认请求，不得提升级别；处理器每个动作沿用 #53 的 stepPermissionVerdict，有效权限 = 本次工具调用声明的权限 ∩ 处理器模块自己声明的权限（交集，不是并集），级别取本次已授权级别，不满足即跳过并记回执；处理器不得读写其它模块命名空间、不得写未声明状态，包级范围仍只读；信封来源只是审计信息，不是授权凭据，负载不得携带权限、级别、令牌或授权键。六，信封由壳盖章（包 id、模块 id、规则/动作或实现 id、链 id、深度、时刻、作用域），发送方不能覆盖；回执逐条记 emit/handle/drop/truncate 与确定原因码；若落盘，走 #52 存储与 RecordIntegrity HMAC，文件名遵守 dataDir 布局与 World id 前缀约定；不落盘的当轮队列在重启即丢，须写明。七，上限归壳：共享包给硬常量（最大深度、每轮事件数、每条处理器数、链总长、负载字节、字符串长度、每处理器动作数），包只能经 eventLimits 降低，校验器拒绝更大值；派发同步、顺序确定、不可重入；链上记已访问 (事件名, 来源模块, 作用域哈希)，重复即截断记 loop；到深度/数量上限记 truncated 并停链，不抛错拖垮整轮；处理器抛错只记该条；每步前查 ToolCallContext.signal。八，坏 schema、跨作用域、未授权、超限、循环、处理器异常各有确定回执，绝不默认放行；部分成功如实列出；有副作用未完成按结果未知收尾、不重试；事件失败不改变工具调用的成功语义（除非确有未完成副作用）。九，工坊只调共享纯函数与内存回放，不执行包内代码；预览显示链、命中、截断原因与每步作用域；与壳同一结果。十，测试至少覆盖共享包表驱动（非法输入、越界、循环、上限、确定性）、壳的外部行为（投递、回执、跨包/跨会话不达）、工坊预览与一条跨包往返。十一，总线必须是 World 实例级，不许模块级单例（同进程多部署会串数据）。风险：处理器在工具调用内同步执行，长链会拖住整轮，平台没有工具执行预算，唯一中止是 signal，上限要小；跨轮/跨重启投递会引入持久化、保留期、墓碑与并发，建议本票只做当轮内存总线；壳无法检查任意字符串里是否夹带他人数据，封闭 schema + 来源作用域标记 + 代码审核是上限，不宣称绝对防泄漏；零新增依赖是目标，若加 schema 库会动三个包与 lockfile，需重新审议。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T18:08:59+08:00",
+  "expires_at": "2027-03-20T18:08:59+08:00"
+}

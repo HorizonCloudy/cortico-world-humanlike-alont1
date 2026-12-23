@@ -1,0 +1,27 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #61：16 多 Playbook 组合（primary + extensions + overrides；壳处理包/模块 id 冲突、能力重复、提示词合并、每包独立授权与独立数据命名空间、停用或卸载一个不影响另一个；不把 activePack 简单改成数组；组合配置的表达与单包旧配置迁移）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：world 扩展三份（根包 cortico-world-humanlike-alont1、壳 cortico-world-humanlike-remake、工坊 cortico-world-humanlike-workshop，cortico.api 必须精确等于 6）加纯 TS 共享库 humanlike-playbook-schema；不是形象包，也不是第四类扩展。能力面：组合完全是壳自有配置与加载逻辑，平台面无缺口。配置段由壳的 ConfigGroup 声明（worlds.humanlike-remake.*，x-hot 宿主支持），但宿主配置页只可编辑 boolean/string/integer/number 与两个数字的数组，字符串数组只读，所以组合清单与每包开关必须放壳自有设置（settings.json 或独立档，ADR 0003），worlds.<id> 段只留字符串/布尔；面板 RPC 路由真实存在；dataDir 与 humanlike-remake 命名空间够用，模块状态与集合本就按包分层；授权台账键含包 id 与包版本，组合下天然唯一；外层工具面仍是 humanlike_list/humanlike_exec，不需要新宿主能力。硬约束：一，三份包保持 kind=world、api 精确等于 6，不新增扩展类型、宿主路由或宿主可见工具。二，组合清单与每包开关放壳自有设置，不得把 string[] 当宿主配置页可编辑项。三，activePack 继续作为 primary 的迁移来源与回滚路径至少一个发布周期，空串语义不变，坏组合档 fail-closed 并给回退单包的办法。四，同一包 id 在组合里只出现一次，槽位先经 locatePack 解析，替换批准按 id 不按槽位，同 id 双槽位拒绝。五，包引用必须含包 id（现参数只有 packVersion/moduleId/toolId），工具参数一改就重跑 describe 并更新 files 与 CHANGELOG；授权键保持包 id+版本+工具 id+范围+级别，禁止跨包迁移或作废，syncPack 接受挂载集合。六，模块状态保持 state/<包 id>/<模块 id>/，集合保持 collections/<包>/<模块>，新增文件以 World id 开头，删除与导出按包过滤，一个包的卸载不得删或作废另一个包的数据与授权，不落明文密钥。七，逐包故障隔离：一个包缺失、校验失败、停用或卸载只影响该包，前缀按包缓存，turns 只清受影响包。八，冲突规则确定且可测试，overrides 记包 id+版本，升级后陈旧覆盖失效或重新确认。九，组合包数、模块数、提示词、步骤、时间、内存、存储、事件深度、联网次数上限归壳，包只能降低。十，测试覆盖票面五条验收加迁移、坏档、同 id 双槽位与单包故障隔离，工坊与壳共用同一份组合校验器。风险：宿主配置页不支持字符串数组；exec 参数变更需同步 describe；syncPack/前缀缓存/turns/迁移观察现在都是单包假设；同版本两包同 moduleId/toolId 时 packVersion 不足以消歧；dataDir 无跨进程锁，组合档要原子写加 HMAC；大组合扫描挤占主循环。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T21:00:00+08:00",
+  "expires_at": "2027-03-20T23:59:59+08:00"
+}

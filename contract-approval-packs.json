@@ -1,0 +1,25 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制「默认包与家族包」批次 #13–#21：默认包其余五模块、八预设与面板、旧配置旧档导入、memory-1、memory-2、social、emotion、corpus、humanizer",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）：交付物仍是 world 扩展 cortico-world-humanlike-remake（id humanlike-remake / api 6）与共享 schema 库；家族包是随壳分发的 Playbook 数据，不是第四类扩展，形象包/桌宠不在本批。工具、事件、dataDir/botDir、webUi 面板与 ConfigGroup 都在 World api 6 能力面内。硬约束：一，不新增任何 npm 依赖，尤其不装 onnxruntime-node、sharp；两者只能动态 import 并降级，包内不携带模型或图片库，默认嵌入为 hash，Windows 上保持纯 JS。二，联网能力（learn_query、corpus 网址导入、API 嵌入）默认关闭、B 级授权、逐次可撤销；只用自己的 fetch，只 http/https，拒内网与 localhost，解析后再核，逐跳复核，带超时与字节上限，绝不发送当前会话私人原话；API 嵌入属外部模型调用，面板必须明示且不得自动启用。三，宿主不提供调模型接口，依赖宿主调模型的写法一律不做；humanizer、emotion、social 与 memory 默认零模型调用。四，数据只写 <dataDir> 下带 world/pack 前缀的命名空间，按人按会话分键，保留期与按人删除/导出必须有测试，删除后不可检索，不跨会话读他人画像；密钥只走 ctx.secret() 与部署 .env，禁止进包、进仓库、落明文。五，旧档导入只读旧 dataDir 与旧 world 配置段，先预览再确认，可回滚，失败保留现场，不写旧命名空间，测试只用合成档案。六，面板默认值存在壳自己的设置里，宿主配置只留全局开关。七，图片模式无解码器时只做内容哈希与上下文标签。八，本批不改 pnpm-workspace.yaml；确需加依赖时重新送审并把 pnpm-workspace.yaml 与 pnpm-lock.yaml 一起写进 scope。工具面变化后重跑 describe 并让 files 带上 describe.json。",
+  "plan_file": ".scratch/humanlike-remake/spec.md",
+  "plan_sha256": "a3d553d27d282dfba07d15e097874c792846ff74bc8fcf4d863501697edcf017",
+  "scope": [
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/humanlike-playbook-schema/**"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm typecheck",
+    "pnpm test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-18T11:01:46+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

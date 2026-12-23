@@ -1,0 +1,20 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #32：授权升级按权限差异逐条迁移 A 级授权（spec 第三轮修订，ADR 0005）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏。自有 JSON 台账迁移在能力面内（profile §3.3、§4.4；WorldContext.dataDir 本机宿主 src/world.ts:44）；判据只需包内模块清单、预审实现权限表与 ToolCallContext.role 会话 id（profile §4.1；src/core/types.ts:231），不需要模型或会话身份的额外平台信息；预览走授权面板（profile §4.3；src/core/types.ts:885/888，src/web/server.ts:2340-2341）。边界：只迁当前版本键；downgrade 不迁；一次原子提交并原样保留 expiresAt/级别/范围；B/C 作废、待确认作废。",
+  "plan_file": ".scratch/humanlike-remake/spec.md",
+  "plan_sha256": "ca31802efc21e47b8d2c706d67f2f673d969248834e332bcd6af581eaf4a16bd",
+  "scope": [
+    "packages/cortico-world-humanlike-remake/**"
+  ],
+  "verify_commands": [
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-19T17:42:55+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

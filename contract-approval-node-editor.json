@@ -1,0 +1,28 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #64（18b）：工坊节点编辑器（条件树、状态机、UI 布局的节点式编辑；与表单模式共享同一份数据；不产生第二套格式；有往返测试；等 #55 稳定后再做）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：既有 World 扩展 cortico-world-humanlike-workshop（world，api 6）的 WebUI 面板功能扩展 + 私有共享库 humanlike-playbook-schema 的节点模型，必要时连带壳 cortico-world-humanlike-remake；不是新扩展、不是形象包，两包 cortico.api 保持 6。能力面：面板与 invoke 存在（profile §4.3；宿主 src/web/shared/client-panel.ts:67 invoke、:127 ui、:173 WebUi 接口；调用点 src/web/server.ts:2298）；webUiClient 必须预构建 .js/.mjs（§2.2）；面板 id 用 [a-z0-9-]（§4.3）；不需要新 REST 路由，PUT/DELETE/PATCH/OPTIONS 注册数为 0（§4.8 第 5 条）；契约档位 world 6 不变（§2.5）。#55 与 blocked-by #63 均已关闭，前置满足。节点图数据模型唯一权威放共享包：form.ts 已是 YAML Document 往返与写回自检的权威，rules.ts/machine.ts/ui.ts 已有读取与校验。硬约束：C1 不改 kind/api、不新增扩展；C2 浏览器产物保持预构建且无 import/第三方请求/本地存储，YAML 解析与序列化只在共享包经 RPC，不产生第二套格式；C3 两种视图共用同一份 PackFile[]/内存草稿与同一条保存通道，节点改动走同一 Document API 并保留注释、键序、未知字段，写回自检覆盖节点路径；C4 三类结构各做 parse→node→serialize→parse 等价测试并加 form→node→form 交叉往返；C5 复用 editor 面板方法面，panel id 合规，POST body 受 64mb 上限，invoke 无 signal，World 侧自设上限；C6 节点改动过字段校验与 validatePack，非法图不落盘，预览只内存，保存带 expectedHash 乐观并发、冲突整批拒绝；C7 草稿读写限 drafts root（realpath 前缀守卫），未启用拒绝，标签一律 textContent、不 innerHTML，不读密钥不外发；C8 只消费 #55/#58 现有形状（ui.ts、machine.ts、rules.ts），布局等纯 UI 态只进 ctx.memo，不写进 Playbook；C9 包 UI 的 HTML/SVG/JS 绝不注入宿主面板（ADR 0006，只在沙箱 iframe 里运行）；C10 不新增工具/事件时 describe 不必重跑，若新增则重跑 describe 并让 files 带上，发布前在 Cortico 检出跑 describe:extension 与 check:extension。风险：手写 client.js 无构建步骤，节点画布会大一个量级；YAML 圆整保真；嵌套 edit 形状易绕开写回自检；大图性能；视图切换丢未保存改动；并发覆盖；覆盖范围被误当全量；面板 RPC 无 signal。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "packages/cortico-world-humanlike-remake/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test",
+    "pnpm typecheck"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-21T02:00:00+08:00",
+  "expires_at": "2027-03-21T23:59:59+08:00"
+}

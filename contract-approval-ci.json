@@ -1,0 +1,31 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "全仓 CI #41：三个包的 typecheck/test 与度量接进 GitHub Actions，保留旧世界回归，文档给本地等价命令",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：GitHub Actions 工作流（仓库工具链配置），不是 Cortico 扩展也不是形象包：不改任何 world/provider/bot 入口与 manifest，三包身份不变（cortico-world-humanlike-remake 与 -workshop 是两个 world，api 6；humanlike-playbook-schema 是私有共享 TS 库），不涉及 figure.json 的 manifest 2 / api 2（§1.2、§3.2、§10.1）。能力面：GitHub Actions 不是 Cortico 的运行能力，profile 无「不支持」条目，可做；适用平台约束三条：一，Node 走 22 线（engines.node >=22、MIN_NODE_MAJOR=22，§2.5；本机 v22.23.5）；二，本仓是 pnpm workspace（lockfileVersion 9.0、allowBuilds esbuild，本机 pnpm 12.29.0），CI 钉同一 pnpm 版本并跑 pnpm install --frozen-lockfile，别照抄扩展模板的 pnpm@11.28.6（§2.5）而不先在本机验证它能读这份 lockfile；三，workflow 与 README 不写密钥、.env 值或宿主绝对路径，不需要 secrets，permissions: contents: read 即可（§4.5、§4.7）。硬约束：一，保留 ubuntu-latest，job 写 timeout-minutes，任何 step 不得 continue-on-error，任一步非零即红。二，顺序固定：install → 三包 typecheck/test → 度量 → 根 typecheck → 根 test → 产物新鲜度；根 pnpm test 会跑 pretest 重建 dist/console.js（pnpm 默认执行 pre/post 脚本），所以其后必须显式 pnpm run describe:local 再 git diff --exit-code -- dist/console.js describe.json（或保留现有 npm pack 步骤，它跑 prepack，再 diff），否则 pretest 会悄悄修好过期产物、diff 永远绿；describe.json 不由 pretest 重建。三，不在 workflow 里跑 check:extension / describe:extension（需要 Cortico 检出，npm 的 cortico 包不含 scripts/，§7.1、§4.8 第 4 条），也不启动 Coopanion 宿主。四，度量只认 METRIC_DEFINITIONS 的三个闸门：cacheHitRatio 必须 100%、unauthorizedReads 与 readOnlyWriteAttempts 必须 0；P95 与工具往返是信息项；它若在 ubuntu 上不稳，修确定性，不许降级成 continue-on-error。风险：[未核验] ubuntu-latest 首跑（本机 win32，四个 typecheck 已全绿，测试与度量未跑）；[未核验] 12.29.0 以外的 pnpm 对 lockfileVersion 9.0 的兼容；若出现 Windows 假设，优先修测试，其次在同一 ci.yml 加 windows-latest 矩阵。",
+  "plan_file": ".scratch/humanlike-remake/spec.md",
+  "plan_sha256": "4e2907f939259c0da8a501a6a994c1cd73ca206a828811657020993d3819bcad",
+  "scope": [
+    ".github/workflows/ci.yml",
+    "README.md"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test",
+    "pnpm --filter cortico-world-humanlike-remake metrics",
+    "pnpm typecheck",
+    "pnpm test",
+    "pnpm run build:console",
+    "pnpm run describe:local",
+    "git diff --exit-code -- dist/console.js describe.json"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T11:00:00+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

@@ -1,0 +1,28 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #36：模块扩展（when 复合条件、reads 面板读取绑定、requires 模块依赖）、受审代码（作者签名+清单哈希+人工审核+安装确认）、脚本包隔离级别（worker / 子进程+权限模型 / 阻断）与沙箱 UI（iframe sandbox）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "裁决：准奏（带硬约束）。交付物判为 world 扩展两份（cortico-world-humanlike-remake / cortico-world-humanlike-workshop，cortico.api 必须精确等于 6）加纯 TS 共享库 humanlike-playbook-schema；Playbook 包与单文件包是 World 自管数据，不是第四类扩展，形象包/桌宠不在本票。when 布尔树、reads 面板绑定、requires 模块依赖全是 schema 数据与壳内解释，面板/配置/promptDocs 在 WorldWebUiDecl 十字段内，{{panel.key}} 命中框架占位符规则，不需要新平台接口。受审代码：扩展在宿主 Node 进程内无沙箱运行，壳动态 import 包内 .mjs 可行；同进程 JS 无法真沙箱化（node:vm 官方明言不是安全机制）；worker 实测可读进程文件系统，只是故障隔离；子进程加 --permission 实测挡 fs 越界/再起子进程/worker，但不挡网络且环境变量可见，官方明言对恶意代码无保证，嵌入式运行时行为未核验；UI 用 iframe sandbox=allow-scripts 可行（宿主页只有 frame-ancestors CSP，webui bundle 在页面内且拿到 HTMLElement 根）。Ed25519 走 node:crypto 本机实测可用；公钥信任锚是本方案缺口。硬约束：一，作者公钥不得取自同一不受信 bundle，用 TOFU 固定或独立通道导入，密钥变更醒目重确认，签名覆盖规范化清单（包 id、版本、每文件类型/sha256/大小），验证后复核哈希防 TOCTOU；二，worker 弹窗与文档逐字写不隔离文件/网络/密钥，不能只写 docs；三，子进程权限模型只作纵深防御，env 白名单清洗，网络同意与额度由壳自管，只能宣称它实际挡住的；四，iframe 不得加 allow-same-origin/allow-top-navigation/allow-popups，srcdoc 内加 CSP 挡网络，postMessage 校验 event.source 与消息 schema 而不是 origin；五，受审代码入口 realpath 前缀守卫、拒符号链接越界与二进制/程序、模块解析不得经 node_modules 逃出包目录、不把 ctx.secret 值或 process.env 传给包代码、失败 fail-closed；六，签名私钥不进包/仓库/日志；七，World api 保持 6，不改共享接口，schemaVersion 只加可选字段；八，工具描述变化后重跑 describe 并让 files 带上；九，旧准奏因 spec 改动全部失效，本记录是唯一有效记录。风险：默认 worker 不是隔离，签名加人工审核是唯一门禁；权限模型不挡网络；iframe 父页无 CSP 不替沙箱帧挡网络。",
+  "plan_file": ".scratch/humanlike-remake/spec.md",
+  "plan_sha256": "ca31802efc21e47b8d2c706d67f2f673d969248834e332bcd6af581eaf4a16bd",
+  "scope": [
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "packages/humanlike-playbook-schema/**"
+  ],
+  "verify_commands": [
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test",
+    "node --check packages/cortico-world-humanlike-remake/webui/client.js",
+    "node --check packages/cortico-world-humanlike-workshop/webui/client.js",
+    "pnpm typecheck"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-19T13:19:30+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

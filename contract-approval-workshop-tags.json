@@ -1,0 +1,20 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 审查修复：工坊 cortico.tags 从空数组补为敏感声明（sensitive-data、injection-risk），对齐壳包既有标签口径（WSL check:extension 提示 tags 未声明）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（窄改）。交付物类型：既有 world 扩展 cortico-world-humanlike-workshop（api=6）的 package.json 清单字段修正，不是新扩展、不是行为变更。理由：工坊处理含个人语料与用户身份（GitHub handle、FFA 身份）的草稿与 bundle，敏感面与壳同源；bundle 内含提示词正文，注入风险类别同样适用。壳已声明 sensitive-data、injection-risk，工坊留空会让市场与操作员低估风险。硬约束：一，只改 packages/cortico-world-humanlike-workshop/package.json 的 cortico.tags 值，不改其它清单字段、不改 kind/api/webUiClient/describe。二，不重跑 describe（tags 不影响工具面）；不改版本号（0.1.0 未发布，属发布前元数据补全）。三，若维护者词表要求其它标签拼写，以 Pal-AI-Lab/cortico-extensions TAGS.md 为准后续再改；本次采用与壳一致的既有拼写。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/cortico-world-humanlike-workshop/package.json"
+  ],
+  "verify_commands": [
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test",
+    "git diff --exit-code -- packages/cortico-world-humanlike-workshop/describe.json"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-21T15:55:00+08:00",
+  "expires_at": "2027-03-21T23:59:59+08:00"
+}

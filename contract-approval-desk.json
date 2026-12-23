@@ -1,0 +1,34 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 3.0：装订台台面（两个 World 面板声明收成 5 个抽屉、转发方法、8 时刻与 19 张决策卡）与模板版柜（包根 templates 声明、指纹认版、卡片）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：不是新扩展、不是形象包；是既有三个包（world cortico-world-humanlike-remake api=6、world cortico-world-humanlike-workshop api=6、共享库 humanlike-playbook-schema）内的面板声明、预构建浏览器 bundle、壳与工坊的 RPC/校验逻辑、模板版柜与测试。平台面无缺口：WebUiPageContribution.invoke(panel, method, args) 是通用分派面（webui-protocol.ts:263、webui-pages.ts:312-336），面板声明数量无上限（dry-mount 只查 id 格式与重复）；5 个抽屉 id（desk-now/desk-waiting/desk-records/desk-content/desk-settings）均合 [a-z0-9-]；ctx.invoke 硬绑当前 panelId（context.ts:87-88），所以抽屉把目标 panelId 与方法名作为参数发给自己的声明面板，再由壳 this.invoke 内部分派转发，不新增宿主路由。mountSlot 插槽是平台既有能力（host.ts:345-380、context.ts:101），但用它就得把原 13+4 个面板重新声明并挂 slot，违背用户裁定的「只声明 5 个抽屉」，故不用；转发是当前裁定下的正确路。硬约束：一，不新增宿主路由、不新增扩展类型、cortico.api 保持 6、不加依赖、不引入构建步骤、不重跑 describe（describe.json 不含 panels）。二，面板声明改成恰好 5 个抽屉，两个 World 各自声明；原 13+4 个 mount 保留在 client.js 导出里供测试与回退；不得新增 lamps（MODULE_LAMP_MAX/LAMP_MAX=7，壳现为 6 个加可选 shadow，即已满）。三，转发方法 call 只挂抽屉面板、省略 getMethods（仅 POST）；目标 panelId 只许原 13（工坊 4）个内部 id，不许转发到抽屉自身或未知 id；方法名只许命中各面板既有方法表（receipts/proactive/state/collections/packs/ffa 等内联分派须先导出显式常量，测试钉住允许表与真实分派一致）；原样把 args 交给 this.invoke(target, method, args)，不得绕过 ledger.refresh、授权服务、写权闸、模块停用判据与 C 级令牌，不许缓存或改写结果。四，内部 13+4 个 RPC panel id 与方法名不变；宿主 HTTP 路由只解析已声明面板（webui-pages.ts:292-296），撤声明后旧 id 不再对 HTTP 可达是预期行为，浏览器只经抽屉 call；测试里经 webUi().invoke 直调旧 id 保持可用；同步更新断言固定面板清单的既有测试（world.test.ts、webui-client.test.ts、ffa-pairing.test.ts、login.test.ts、developer.test.ts 等）。五，浏览器端仍是预构建自包含 ESM、无 import、无第三方请求、无 localStorage/sessionStorage、只经 ctx.invoke、只用 textContent、不碰 ctx.root 外 DOM；文案与 58 词词典由壳经 RPC 下发，浏览器不另抄一份；台面样式走 cortico.webUiStyle 包内 .css（需改两份 package.json）或在 ctx.root 内以 textContent 写 style；两个 World 共享色值不走浏览器运行时跨包 import。六，ctx.ui 只用既有原语加 ui.h 建自定义节点（纸卡/盖章/把手/厚度条/刻度带），可用 ui.progress 画厚度条与刻度带；不引入 canvas、shader、依赖；8 时刻优先级、19 张卡档位、单主按钮与「先不」、窄屏把手横排横滚照方案；不加声音、倒计时、弹窗。七，模板版柜：包根 templates 声明经共享 schema 读取并校验（validateRoot 不拒未知根键，不校验会静默忽略；ROOT_FORM_SECTION 必须同步加项，否则既有 form 测试失败）；模板文件路径全部落在包内、去重、在上限内，且 classifyFile 必须为 data，出现 code/script/ui/unknown/binary 一律拒绝；指纹算声明的整份文件集合（路径与正文、稳定排序）；内置 minimal/family 不可覆盖，自定义版号登记时加 <packId>:<templateName> 前缀；同名不同指纹必须摆出来让用户选，不静默覆盖；登记只读包内文件、不执行包内任何内容，版柜写壳数据目录，撤销登记只删版柜条目不删包文件；换版可按指纹钉旧版。八，分隔符例外只给模板引用：不得放宽 ui.ts 的 CROSS_PACK_SEPARATOR 去放行 binding.name 或 action 里的冒号；用专用模板引用解析，只收 <包 id>:<模板名> 两段各按既有名字规则，斜杠与 @ 继续拒绝；组件词表仍 17 种封闭、未知组件与未知属性照样拒绝；既有跨包拒绝测试保持有效。九，既有硬约束照旧：授权 A/B/C 判据、作用域五词与默认最小、写权闸每个写点前复读写权、结果未知不回滚不重试、墓碑分包 HMAC、抑制表与审计不随包导出、静态前缀同启用期逐字节稳定、主动联系只由壳调度、沙箱 iframe 无 same-origin、密钥不进包/草稿/明文盘/日志/浏览器/URL（版柜记录只存包 id、版号、指纹、路径与时间，不含凭据或带令牌 URL）。十，三包 typecheck 与测试基线（方案所记 910/352/279，0 失败）、verify:install、pnpm test 全绿；真实宿主冒烟按方案 §6 走。scope 只列三个包的 src/webui/test 与两份 package.json；动 scripts/、根目录清单或 lockfile 须重新送审。",
+  "plan_file": ".scratch/humanlike-remake/spec-3.0-desk.md",
+  "plan_sha256": "fd664e55a593b021db1ca957534ccff8e814c847e13a2f5e134120948ec9a382",
+  "scope": [
+    "packages/cortico-world-humanlike-remake/src/**",
+    "packages/cortico-world-humanlike-remake/webui/**",
+    "packages/cortico-world-humanlike-remake/test/**",
+    "packages/cortico-world-humanlike-remake/package.json",
+    "packages/cortico-world-humanlike-workshop/src/**",
+    "packages/cortico-world-humanlike-workshop/webui/**",
+    "packages/cortico-world-humanlike-workshop/test/**",
+    "packages/cortico-world-humanlike-workshop/package.json",
+    "packages/humanlike-playbook-schema/src/**",
+    "packages/humanlike-playbook-schema/test/**"
+  ],
+  "verify_commands": [
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test",
+    "pnpm --filter cortico-world-humanlike-remake verify:install",
+    "pnpm test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-21T16:40:00+08:00",
+  "expires_at": "2027-03-21T23:59:59+08:00"
+}
