@@ -204,7 +204,7 @@ spec 的七项 Out of Scope（`.scratch/humanlike-remake/spec.md`）在本交付
 ### 6.0 先记录（5 分钟）
 
 ```sh
-REPO="E:/Users/54301/Downloads/cortico-world-humanlike-alont1-0.7.7/cortico-world-humanlike-alont1"
+REPO="/path/to/cortico-world-humanlike-alont1"
 BOT_DIR="/path/to/cortico/config"     # 含 config.json
 DATA_DIR="/path/to/cortico/data"      # 含 humanlike-remake/
 BACKUP_DIR="/path/to/backup"
@@ -460,7 +460,7 @@ pnpm --filter cortico-world-humanlike-remake test
 契约门禁命令（在仓库根运行）：
 
 ```sh
-python C:/Users/54301/.zcode/skills/coopanion-forge/scripts/check_contract_approval.py \
+python "$HOME/.zcode/skills/coopanion-forge/scripts/check_contract_approval.py" \
   --approval contract-approval-packs.json \
   packages/cortico-world-humanlike-remake/DELIVERY.md
 ```

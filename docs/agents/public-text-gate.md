@@ -27,10 +27,10 @@ CI 跑 `--changed`。仓里既有文档的存量 error 不拦新改动，但仍�
 
 这些形态当前不判 error。要改先改这里，再改用例。
 
-1. **路由与路径同形**。`/users/list` 在 Markdown 链接、HTML `href`/`src`、JSON 字符串里仍报 error。
+1. **路由与路径同形**。`/users/<name>` 这种根相对路由在 Markdown 链接、HTML `href`/`src`、JSON 字符串里仍报 error。
    根相对路由与 POSIX 家目录路径无法区分。掩掉链接目标会连真实本机路径一起掩掉，所以不掩。
    命中时读那一行自己判断。
-2. **JSON 转义斜杠**。`\/users\/alice` 这种根相对路由报 error。带 scheme 的 `https:\/\/…` 已掩掉。
+2. **JSON 转义斜杠**。`\/users\/<name>` 这种根相对路由报 error。带 scheme 的 `https:\/\/…` 已掩掉。
 3. **点段穿越**。`C:\Users\Public\..\54301\x` 只报 warn。按段走栈才能识别，当前不做。
 4. **只覆盖 IPv4**。公网 IPv6 主机位置不检。
 5. **正斜杠 UNC**。`//server/share` 不检，与协议相对 URL 歧义。
@@ -39,6 +39,21 @@ CI 跑 `--changed`。仓里既有文档的存量 error 不拦新改动，但仍�
 8. **非地址位置的四段小数字**。四段都小于 10 时按版本号放过。`HOST=8.8.8.8` 与 `ssh deploy@8.8.8.8` 只报 warn。
 9. **`--changed` 比的是工作区**。只 `git add` 而未提交、且工作区已还原的泄露不检。跑之前先提交。
 10. **表格几何在剥代码跨度之后算**。ste-lint 的表格判定对转义竖线与多反引号代码跨度会误切分。
+
+## 存量命中：第三方服务地址
+
+`--all` 当前仍非零。余下命中全是 FFA Hub 服务自己的公网地址，出现在变体研究文档与变体部署说明里：
+
+- `docs/variants-report.md` 第 9 节，指向变体源码 `src/books.ts` 的默认端点。
+- `docs/variants-tree.html` 同一份报告的渲染。
+- `variants/alont1-corpus/docs/corpus-import.md` 与 `variants/alont1-corpus-scene/docs/corpus-import.md`。
+- `variants/alont1-ffahub-0.7.7/service/README.md`。
+
+这些不是本机标识，是第三方服务的公开端点，且写在变体源码里。改文档不改源码没有意义，
+改源码会改变变体行为。所以保留，并在这里记明它们是预期命中。
+
+本机路径已脱敏：`docs/adr/0007` 与 `packages/cortico-world-humanlike-remake/DELIVERY.md`
+用占位符替掉了账号名。**git 历史仍含旧字节**，要不要改写历史另定。
 
 ## 夹具
 

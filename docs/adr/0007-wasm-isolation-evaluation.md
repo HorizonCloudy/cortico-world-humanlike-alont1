@@ -37,8 +37,9 @@ node --import tsx scripts/wasm-isolation-probe.ts
 # WASM 与隔离能力实测探针（票 #66）
 # 时间：2026-12-20T16:27:33.592Z
 # Node v22.23.5 / win32 x64
-# 脚本路径：E:\Users\54301\Downloads\cortico-world-humanlike-alont1-0.7.7\cortico-world-humanlike-alont1\packages\cortico-world-humanlike-remake\scripts\wasm-isolation-probe.ts
-# 临时目录：C:\Users\54301\AppData\Local\Temp
+# 路径已脱敏：本机账号名换成占位符，其余字节为原始输出。
+# 脚本路径：<repo>\packages\cortico-world-humanlike-remake\scripts\wasm-isolation-probe.ts
+# 临时目录：%LOCALAPPDATA%\Temp
 # REVIEWED_LIMITS：{"maxOldGenerationSizeMb":128,"maxYoungGenerationSizeMb":32,"stackSizeMb":4,"maxOutputBytes":1048576}
 [PASS] wasm.global-available {"hasModule":true,"hasInstance":true,"hasMemory":true}
 [PASS] wasm.import-table [{"module":"env","name":"log","kind":"function"}]
@@ -56,7 +57,7 @@ node --import tsx scripts/wasm-isolation-probe.ts
 [PASS] subprocess.worker-denied "denied:ERR_ACCESS_DENIED"
 [INFO] subprocess.network {"observed":"connected","note":"Node 22 权限模型不覆盖网络；这里只记录实测，不当作通过。"}
 [PASS] subprocess.env-whitelisted {"secretVisible":"no","pathVisible":"yes","passedKeys":["PATH","Path","SystemRoot","SYSTEMROOT","windir","WINDIR","TEMP","TMP","LANG"]}
-[INFO] host.process-execPath {"execPath":"C:\\Users\\54301\\AppData\\Local\\Volta\\tools\\image\\node\\22.23.5\\node.exe","basename":"node.exe","absolute":true,"exists":true,"isFile":true,"size":87077704,"executable":"X_OK","note":"真实 Coopanion 宿主里是否可执行 Node 仍是未核验（宿主冒烟 #42 未完成）。"}
+[INFO] host.process-execPath {"execPath":"%LOCALAPPDATA%\\Volta\\tools\\image\\node\\22.23.5\\node.exe","basename":"node.exe","absolute":true,"exists":true,"isFile":true,"size":87077704,"executable":"X_OK","note":"真实 Coopanion 宿主里是否可执行 Node 仍是未核验（宿主冒烟 #42 未完成）。"}
 # 汇总：{"PASS":14,"FAIL":0,"INFO":3,"SKIP":0}
 ```
 
@@ -109,7 +110,7 @@ OS 账户、容器/Job Object 或进程级配额。CPU 同理：WASM 实例内�
 
 ### 4. process.execPath：当前环境的形态
 
-本机为 `C:\Users\54301\AppData\Local\Volta\tools\image\node\22.23.5\node.exe`：
+本机 Node 在 `%LOCALAPPDATA%\Volta\tools\image\node\22.23.5\node.exe`（路径已脱敏）：
 绝对路径、存在、普通文件、`X_OK`。
 
 **真实 Coopanion 宿主里是否可执行 Node 仍是未核验**（宿主冒烟 #42 未完成）。
