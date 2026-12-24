@@ -121,6 +121,15 @@ test('agent-preflight 输出分支、HEAD 与 tracked 状态', (t) => {
   assert.match(result.stdout, /^- 未提交改动（git status --short --untracked-files=no，1 行）：$/m)
   assert.match(result.stdout, /^ M tracked\.txt$/m)
   assert.doesNotMatch(result.stdout, /untracked\.txt/)
+  assert.match(result.stdout, /^- worktrees：$/m)
+  assert.match(result.stdout, /\s[0-9a-f]{7,}\s+\[preflight-fixture\]$/m)
+})
+
+test('agent-preflight 干净工作区报 0 行', (t) => {
+  const dir = gitRepo(t)
+  const result = spawnSync(process.execPath, [preflightScript], { cwd: dir, encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /^- 未提交改动（git status --short --untracked-files=no，0 行）：$/m)
 })
 
 test('deployment-facts --upstream 空树或空输出明确报错并返回非零', async (t) => {
@@ -163,6 +172,26 @@ test('deployment-facts --upstream 在 gh 失败或 tree 截断时明确报错并
   const truncated = capture(() => main([root, '--upstream', 'owner/repo', 'cafe1234'], () => truncatedRaw))
   assert.equal(truncated.value, 1)
   assert.match(truncated.out, /上游 owner\/repo@cafe1234 git tree 被截断/)
+})
+
+test('deployment-facts 说明 missing 来自构建裁剪', async (t) => {
+  const root = fixture(t)
+  const { main, gitBlobSha1 } = (await import(pathToFileURL(script).href)) as {
+    main: (args: string[], runGh?: (args: string[]) => string) => number
+    gitBlobSha1: (bytes: Buffer | string) => string
+  }
+  const src = join(root, 'resources', 'app', 'build', 'cortico', 'src')
+  const raw = JSON.stringify({
+    tree: [
+      { type: 'blob', path: 'src/a.ts', sha: gitBlobSha1(readFileSync(join(src, 'a.ts'))) },
+      { type: 'blob', path: 'src/nested/b.bin', sha: gitBlobSha1(readFileSync(join(src, 'nested', 'b.bin'))) },
+      { type: 'blob', path: 'src/worlds/trimmed.ts', sha: 'trimmed-by-build' },
+    ],
+  })
+  const { value, out } = capture(() => main([root, '--upstream', 'owner/repo', 'cafe1234'], () => raw))
+  assert.equal(value, 0, out)
+  assert.match(out, /^missing: 1$/m)
+  assert.match(out, /^missing 说明：应用构建裁剪了这些上游文件，只有 differ 才表示字节不同$/m)
 })
 
 test('deployment-facts --upstream 打印上游 commit 并逐文件比对', async (t) => {

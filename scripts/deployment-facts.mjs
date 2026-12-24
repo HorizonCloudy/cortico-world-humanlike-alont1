@@ -125,6 +125,8 @@ export function main(args = process.argv.slice(2), runGh = defaultGh) {
   console.log(`identical: ${counts.identical}`)
   console.log(`differ: ${counts.differ}`)
   console.log(`missing: ${counts.missing}`)
+  // 应用构建会裁剪上游文件，missing 不表示部署改过。
+  if (counts.missing > 0) console.log('missing 说明：应用构建裁剪了这些上游文件，只有 differ 才表示字节不同')
   console.log(`extra: ${counts.extra}`)
   for (const detail of details) console.log(detail)
   return 0
