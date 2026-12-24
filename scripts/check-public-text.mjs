@@ -99,39 +99,45 @@ const PUBLIC_USER_NAMES =
   /^(?:Shared|Public|Default(?: User)?|All Users|defaultuser0|systemprofile|LocalService|NetworkService|Windows|ProgramData)$/i
 const PLACEHOLDER_NAMES = /^(?:user|username|name|yourname|your name|example)$/i
 
-const isAccountName = (raw) => {
+const isAccountName = (raw, separatorTerminated) => {
   // 段尾标点不算名字的一部分：Public. 与 user。都要认出是公共目录与占位词。
   const strip = (s) => s.trim().replace(/[.,;:!?。、，；：！？]+$/, '')
   const name = strip(raw)
   if (!name) return false
   if (/^[$%<{~*?[(.:]/.test(name)) return false
   const known = (s) => PUBLIC_USER_NAMES.test(s) || PLACEHOLDER_NAMES.test(s)
-  // 整段是已知公共名就否掉（All Users）。整段带正文时再看首词（Public 文档）。
-  return !known(name) && !known(strip(name.split(/\s+/)[0]))
+  if (known(name)) return false
+  // 分隔符结尾说明这是一个完整路径段，Public Smith 是真账号，不看首词。
+  // 只有跑到窗口末尾的段才可能是正文，这时再看首词（Public 文档）。
+  if (separatorTerminated) return true
+  return !known(strip(name.split(/\s+/)[0]))
 }
 
 // 段内字符：非空白、非引号括号、非路径分隔符。
 const SEG = String.raw`[^\s\`'"<>|)\\/]`
-// 账号名段。空格只在「后接一段路径或到此为止」时算段内空格，所以 All Users 收全。
-// 正文由 pathWindow 先切掉，这里不会吞进散文。
-const ACCOUNT = String.raw`${SEG}+(?: ${SEG}+(?=[\\/]|$))?`
-// 账号锚点只写一遍，user-dir 规则与 hasRealUserSegment 共用。
-const USER_ANCHOR = String.raw`(?:Users|home)[\\/]+(${ACCOUNT})`
+// 续词另排除冒号，否则「和 C:」会被当成续词，把下一条路径吞进本段。
+const CONT = String.raw`[^\s\`'"<>|)\\/:]`
+// 账号名段：收全部分隔符前的词，词数不限（Alice Jane Smith 也是账号）。
+const ACCOUNT = String.raw`${SEG}+(?: ${CONT}+)*`
+// 账号锚点只写一遍。第 2 组捕到分隔符就说明这一段是完整路径段。
+const USER_ANCHOR = String.raw`(?:Users|home)[\\/]+(${ACCOUNT})([\\/]?)`
 
 const hasRealUserSegment = (text) => {
   for (const m of text.matchAll(new RegExp(String.raw`(?:^|[\\/]+)${USER_ANCHOR}`, 'gi'))) {
-    if (isAccountName(m[1])) return true
+    if (isAccountName(m[1], m[2] !== '')) return true
   }
   // 盘符根下紧跟 AppData 时，前面那一段是账号名。共享名与裸 AppData 不算。
   for (const m of text.matchAll(new RegExp(String.raw`^[A-Za-z]:[\\/]+(${ACCOUNT})[\\/]+AppData(?:[\\/]|$)`, 'gi'))) {
-    if (isAccountName(m[1])) return true
+    if (isAccountName(m[1], true)) return true
   }
   return false
 }
 
 // 从匹配起点取一段路径，不看到行尾：否则同行后面的真实路径会污染前面的通用路径。
-// 空格规则与 ACCOUNT 一致。
-const PATH_WINDOW = new RegExp(String.raw`^[^\s\`'"<>|)]*(?: ${SEG}+(?=[\\/]|$)[^\s\`'"<>|)]*)*`)
+// 空格后必须是「一串词 + 分隔符或行尾」才算路径内空格，词数不限。
+const PATH_WINDOW = new RegExp(
+  String.raw`^[^\s\`'"<>|)]*(?:(?: ${CONT}+)+(?=[\\/]|$)[^\s\`'"<>|)]*)*`,
+)
 const pathWindow = (line, start) => PATH_WINDOW.exec(line.slice(start))?.[0] ?? ''
 
 // 盘符：大写字母任意位置都认（pathC:\Users 是真路径）；小写只在前面不是字母时认，

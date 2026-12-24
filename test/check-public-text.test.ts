@@ -419,12 +419,33 @@ test('一条路径的判定不受同行其它路径或 URL 影响', () => {
   assert.equal(backup?.level, 'warn', JSON.stringify(contaminated))
   assert.ok(contaminated.some((hit) => hit.level === 'error'), '真实家目录仍要报')
 
+  const urlLine = String.raw`C:\Program Files\x https://example.com/Users/placeholder-user`
+  assert.ok(
+    scanLine(urlLine).every((hit) => hit.level !== 'error'),
+    urlLine,
+  )
+
+  // 通用路径不报，同时真实账号路径必须仍报 error。只断言前者会漏掉「整条都丢了」。
+  const twoPaths = String.raw`C:\Users\Public 和 C:\Users\placeholder-user\x`
+  const hits = scanLine(twoPaths)
+  assert.ok(
+    hits.filter((hit) => !hit.match.includes('placeholder-user')).every((hit) => hit.level !== 'error'),
+    twoPaths,
+  )
+  assert.ok(
+    hits.some((hit) => hit.match.includes('placeholder-user') && hit.level === 'error'),
+    `真实账号路径仍要报 error：${JSON.stringify(hits)}`,
+  )
+})
+
+test('多词账号名收全，分隔符结尾的段不看首词', () => {
   for (const line of [
-    String.raw`C:\Program Files\x https://example.com/Users/placeholder-user`,
-    String.raw`C:\Users\Public 和 C:\Users\placeholder-user\x`,
+    String.raw`C:\Users\Public Smith\repo`,
+    String.raw`C:\Alice Jane Smith\AppData\Local\Temp\x`,
+    String.raw`C:\Users\Alice Jane Smith\repo\x`,
+    '/home/Anna Marie Smith/repo/x',
   ]) {
-    const generic = scanLine(line).filter((hit) => !hit.match.includes('placeholder-user'))
-    assert.ok(generic.every((hit) => hit.level !== 'error'), line)
+    assert.ok(scanLine(line).some((hit) => hit.level === 'error'), line)
   }
 })
 
