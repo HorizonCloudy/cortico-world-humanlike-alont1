@@ -13,7 +13,11 @@ const normalizeWidth = (line) =>
     .replace(/\u3000/g, ' ')
 
 const IPV4_OCTET = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|0?\\d{1,2})'
-const IPV4_RE = new RegExp(`(?<![\\d.])(?:${IPV4_OCTET}\\.){3}${IPV4_OCTET}(?![\\d]|\\.\\d)`, 'g')
+// 左边界挡住更长的数字串，但放过省略号后的地址（...8.8.8.8）。
+const IPV4_RE = new RegExp(
+  `(?:(?<![\\d.])|(?<=\\.\\.))(?:${IPV4_OCTET}\\.){3}${IPV4_OCTET}(?![\\d]|\\.\\d)`,
+  'g',
+)
 
 const octets = (ip) => ip.split('.').map(Number)
 
@@ -53,7 +57,6 @@ const isVersionForm = (line, start, end, match) => {
 }
 
 const classifyIpv4 = (match, line, start) => {
-  if (isVersionHeadingLine(line) || isVersionForm(line, start, start + match.length, match)) return null
   const before = line.slice(0, start)
   const after = line.slice(start + match.length)
   const url = /[a-z][a-z0-9+.-]*:\/\/[^\s]*$/i.exec(before)
@@ -62,7 +65,11 @@ const classifyIpv4 = (match, line, start) => {
     const afterScheme = url[0].replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
     isUrlHost = /^(?:[^/@\s]*@)?$/.test(afterScheme)
   }
-  const isHostPort = !url && /^:\d{1,5}(?!\d)/.test(after)
+  const isHostPort = /^\]?:\d{1,5}(?!\d)/.test(after)
+  // 地址位置一律按地址判，版本号豁免只用于裸数字。
+  if (!isUrlHost && !isHostPort && (isVersionHeadingLine(line) || isVersionForm(line, start, start + match.length, match))) {
+    return null
+  }
   const isCidr = !isUrlHost && /^\/\d{1,3}(?!\d)/.test(after)
   const [a, b, c] = octets(match)
   const nonPublic =
@@ -80,23 +87,34 @@ const classifyIpv4 = (match, line, start) => {
   return (isUrlHost || isHostPort) && !isCidr && !nonPublic ? 'error' : 'warn'
 }
 
+// 系统公共目录与占位符不是真实账号名。
+const PUBLIC_USER_NAMES = /^(?:Shared|Public|Default(?: User)?|All Users|defaultuser0)$/i
+const hasRealUserSegment = (text) => {
+  for (const m of text.matchAll(/(?:^|[\\/]+)(?:Users|home|AppData)[\\/]+([^\s`'"<>|)\\/]+)/gi)) {
+    if (/^[$%<{~]/.test(m[1]) || PUBLIC_USER_NAMES.test(m[1])) continue
+    return true
+  }
+  return false
+}
+
 export const RULES = [
   {
     id: 'drive-path',
     // 单个冒号后跟分隔符；只挡 :// 协议，不挡 JSON 里的 C:\\Users。
     re: /[A-Za-z]:(?!\/\/)[\\/][^\s`'"<>|)]*/g,
-    level: (match) =>
-      /(?:^|[\\/])(?:Users|AppData|home)(?:[\\/]|$)/i.test(match) ? 'error' : 'warn',
+    level: (match) => (hasRealUserSegment(match) ? 'error' : 'warn'),
   },
   {
     id: 'user-dir',
-    re: /(?<![A-Za-z0-9])[\\/](?:Users|home)(?:[\\/]|$)[^\s`'"<>|)]*/gi,
-    level: 'error',
+    // 要求账号名段，放过 /home/ 这类路由与目录说明。允许 /mnt/<盘符>/Users。
+    re: /(?<![A-Za-z0-9])[\\/]+(?:mnt[\\/]+[a-z][\\/]+)?(?:Users|home)[\\/]+[^\s`'"<>|)\\/]+[^\s`'"<>|)]*/gi,
+    level: (match) => (hasRealUserSegment(match) ? 'error' : null),
   },
   {
     id: 'unc-path',
-    re: /\\\\[A-Za-z0-9._-]+\\[^\s`'"<>|)]*/g,
-    level: 'error',
+    // 排除 \\.\ 设备命名空间与 \\n\\t 这类转义对。
+    re: /\\\\(?!\.\\)(?:\?\\UNC\\)?[A-Za-z0-9._-]+\\(?![\\])[^\s`'"<>|)]*/g,
+    level: (match) => (hasRealUserSegment(match) ? 'error' : 'warn'),
   },
   { id: 'ipv4', re: IPV4_RE, level: classifyIpv4 },
   {
@@ -115,15 +133,22 @@ export const RULES = [
   {
     id: 'deploy-dir',
     level: 'warn',
-    re: /(?<![A-Za-z0-9])(?:\/(?:etc|srv|opt|var\/lib)\/[A-Za-z0-9._-]+|(?:Program Files|ProgramData)[\\/]|AppData[\\/](?:Local[\\/])?Programs[\\/])/g,
+    re: /(?<![A-Za-z0-9])(?:\/(?:etc|srv|opt|var\/lib)\/[A-Za-z0-9._-]+|(?:Program Files|ProgramData)[\\/]|AppData[\\/](?:Local[\\/])?(?:Programs|Temp)[\\/])/g,
   },
 ]
 
+// 路径类规则跳过 URL 内的路由与查询串。file: 后面仍是本机路径，不跳过。
+const PATH_RULES = new Set(['drive-path', 'user-dir', 'unc-path', 'deploy-dir'])
+const maskUrls = (line) =>
+  line.replace(/\b(?!file:)[a-z][a-z0-9+.-]*:\/\/[^\s`'"<>|)]*/gi, (s) => ' '.repeat(s.length))
+
 export function scanLine(line) {
   const normalized = normalizeWidth(line)
+  const masked = maskUrls(normalized)
   const hits = []
   for (const rule of RULES) {
-    for (const match of normalized.matchAll(rule.re)) {
+    const subject = PATH_RULES.has(rule.id) ? masked : normalized
+    for (const match of subject.matchAll(rule.re)) {
       const level = typeof rule.level === 'function' ? rule.level(match[0], normalized, match.index) : rule.level
       if (!level) continue
       hits.push({
@@ -136,6 +161,7 @@ export function scanLine(line) {
     }
   }
   // 同一段文本只留最具体的一条，127.0.0.1:port 不重复报 ipv4。
+  // 但 warn 不得吞掉被它包含的 error。
   return hits
     .sort((a, b) => a.start - b.start || b.end - a.end)
     .filter(
@@ -145,7 +171,8 @@ export function scanLine(line) {
             j !== i &&
             other.start <= hit.start &&
             other.end >= hit.end &&
-            other.end - other.start > hit.end - hit.start,
+            other.end - other.start > hit.end - hit.start &&
+            (other.level === 'error' || hit.level !== 'error'),
         ),
     )
 }
@@ -166,31 +193,42 @@ const stripDataUris = (text) =>
     .replace(/url\(\s*["']?data:[^\r\n)]*["']?\s*\)/gi, 'url()')
     .replace(/(=\s*")data:[^"\r\n]*"/gi, '$1"')
     .replace(/(=\s*')data:[^'\r\n]*'/gi, "$1'")
-    .replace(/data:[^\s"'<>)]*/gi, '')
+    // 左边界与 MIME 约束：metadata:https://… 不是 data: URI。
+    .replace(/(?<![A-Za-z0-9_-])data:[a-z0-9.+-]+\/[^\s"'<>)]*/gi, '')
 
 function git(root, args) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 }
 
-function parseAddedLines(diff) {
-  const lines = new Set()
+// 一次解析整份 diff，按 +++ 头归组新增行。带 -M 时纯重命名没有 hunk，
+// 存量 error 不算新增；不带 pathspec 时 git 才认得出重命名源。
+function parseAddedByFile(diff) {
+  const byFile = new Map()
+  let file = null
   let next = 0
   let inHunk = false
   for (const raw of diff.split(/\r?\n/)) {
+    if (raw.startsWith('+++ ')) {
+      const path = raw.slice(4).trim()
+      file = path === '/dev/null' ? null : path.replace(/^b\//, '')
+      if (file && !byFile.has(file)) byFile.set(file, new Set())
+      inHunk = false
+      continue
+    }
     if (raw.startsWith('@@ ')) {
       const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw)
-      inHunk = Boolean(hunk)
+      inHunk = Boolean(hunk && file)
       if (hunk) next = Number(hunk[1])
       continue
     }
     if (!inHunk) continue
     if (raw.startsWith('+')) {
-      lines.add(next++)
+      byFile.get(file).add(next++)
     } else if (raw.startsWith(' ')) {
       next++
     }
   }
-  return lines
+  return byFile
 }
 
 function parseArgs(argv) {
@@ -225,29 +263,24 @@ function main() {
     process.exit(2)
   }
 
-  const changed =
+  // --root 归一到仓库根，ls-files 与 diff 的路径基准才一致。
+  opts.root = git(opts.root, ['rev-parse', '--show-toplevel']).trim()
+
+  const addedByFile =
     opts.mode === 'changed'
-      ? new Set(git(opts.root, ['diff', '-z', '--name-only', opts.baseRef]).split('\0').filter(Boolean))
+      ? parseAddedByFile(
+          git(opts.root, [
+            '-c',
+            'core.quotePath=false',
+            'diff',
+            '-U0',
+            '-M',
+            '--no-color',
+            '--no-ext-diff',
+            opts.baseRef,
+          ]),
+        )
       : null
-  const addedByFile = new Map()
-  const addedLines = (file) => {
-    if (!addedByFile.has(file)) {
-      const diff = git(opts.root, [
-        '--literal-pathspecs',
-        '-c',
-        'core.quotePath=false',
-        'diff',
-        '-U0',
-        '--no-color',
-        '--no-ext-diff',
-        opts.baseRef,
-        '--',
-        file,
-      ])
-      addedByFile.set(file, parseAddedLines(diff))
-    }
-    return addedByFile.get(file)
-  }
 
   const files = git(opts.root, ['ls-files', '-z']).split('\0').filter((file) => file && isCandidate(file))
   let errors = 0
@@ -266,7 +299,7 @@ function main() {
       if (hit.level === 'error') {
         errors++
         if (opts.mode === 'all') failed = true
-        if (opts.mode === 'changed' && changed?.has(file) && addedLines(file).has(hit.line)) failed = true
+        if (opts.mode === 'changed' && addedByFile.get(file)?.has(hit.line)) failed = true
       } else {
         warns++
       }

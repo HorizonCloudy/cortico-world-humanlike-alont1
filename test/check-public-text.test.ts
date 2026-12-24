@@ -192,9 +192,11 @@ test('本机路径 error 只限 Users/AppData 与用户目录，通用示例降 
     '/Users/placeholder-user/repo/file.ts',
     '/home/placeholder-user/repo/file.ts',
     String.raw`\Users\placeholder-user\AppData\Local\Temp`,
-    String.raw`\\server\share\file.txt`,
     String.raw`\\server\share\Users\placeholder-user`,
     '＼＼server＼share＼Users＼placeholder-user',
+    '/mnt/c/Users/placeholder-user/repo/x',
+    '/mnt/d/home/placeholder-user/repo/x',
+    String.raw`\\?\UNC\server\share\Users\placeholder-user`,
   ]) {
     const hits = scanLine(line)
     assert.ok(hits.some((hit) => hit.level === 'error'), line)
@@ -205,10 +207,57 @@ test('本机路径 error 只限 Users/AppData 与用户目录，通用示例降 
     'E:\\cortico-backup\\',
     'E:/x',
     'C:\\',
+    String.raw`\\server\share\file.txt`,
+    String.raw`C:\Users\Public\Documents`,
+    String.raw`C:\Users\Default\NTUSER.DAT`,
+    String.raw`C:\Users\%USERNAME%\repo`,
   ]) {
     const hits = scanLine(line)
     assert.ok(hits.length > 0, line)
     assert.ok(hits.every((hit) => hit.level === 'warn'), line)
+  }
+})
+
+test('URL 路由、查询串与占位符目录不报 error', () => {
+  for (const line of [
+    'https://example.com/redirect?next=/home',
+    'https://example.com/#/home',
+    'https://example.com/#!/home',
+    'https://example.com/#/users/list',
+    'https://example.com/api?path=/users/alice',
+    'GET /home/ HTTP/1.1',
+    'location /home/ { }',
+    '<a href="/home/">首页</a>',
+    '[首页](/home/)',
+    '/home/$USER/project',
+    '/Users/Shared/file.txt',
+    'Linux 布局：/home/ 存放用户目录',
+  ]) {
+    assert.ok(scanLine(line).every((hit) => hit.level !== 'error'), line)
+  }
+})
+
+test('转义对与设备命名空间不算 UNC，带账号名的 UNC 仍报 error', () => {
+  for (const line of [
+    String.raw`printf '\\n\\t'`,
+    String.raw`{"sep": "\\n\\t"}`,
+    String.raw`\\begin\\end`,
+    String.raw`\\.\pipe\mynamedpipe`,
+  ]) {
+    assert.ok(scanLine(line).every((hit) => hit.level !== 'error'), line)
+  }
+})
+
+test('地址位置不吃版本号豁免，去重不让 warn 吞掉 error', () => {
+  for (const line of [
+    `[8.8.8.8]:${fakePort}`,
+    `release: 8.8.8.8:${fakePort}`,
+    `...8.8.8.8:${fakePort}`,
+    String.raw`密钥明文写入 C:\Users\placeholder-user\.env`,
+    `部署在 /srv/8.8.8.8:${fakePort}`,
+  ]) {
+    const hits = scanLine(line)
+    assert.ok(hits.some((hit) => hit.level === 'error'), line)
   }
 })
 
@@ -337,4 +386,47 @@ test('--changed 用 git diff -z 处理非 ASCII 文件名', (t) => {
   const result = check(root, '--changed', base)
   assert.notEqual(result.status, 0, result.stdout + result.stderr)
   assert.match(result.stdout, /docs\/泄露\.md:2: error drive-path/)
+})
+
+test('--changed 纯重命名不把存量 error 当新增', (t) => {
+  const body = '第一行\n' + String.raw`旧路径 Q:\Users\placeholder-user\old.md` + '\n第三行\n'
+  const root = fixture(t, { 'docs/a.md': body })
+  const base = git(root, 'rev-parse', 'HEAD').trim()
+
+  git(root, 'mv', 'docs/a.md', 'docs/b.md')
+  git(root, 'commit', '-q', '-m', 'pure rename')
+  const renamed = check(root, '--changed', base)
+  assert.equal(renamed.status, 0, renamed.stdout + renamed.stderr)
+  assert.match(renamed.stdout, /docs\/b\.md:2: error drive-path/)
+
+  write(root, 'docs/b.md', body.replace('第一行', '第一行改'))
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'rename plus clean edit')
+  const edited = check(root, '--changed', base)
+  assert.equal(edited.status, 0, edited.stdout + edited.stderr)
+})
+
+test('--root 指向子目录时仍按仓库根判新增行', (t) => {
+  const root = fixture(t, { 'docs/bypass.md': '第一行\n' })
+  const base = git(root, 'rev-parse', 'HEAD').trim()
+
+  write(root, 'docs/bypass.md', '第一行\n' + String.raw`新地址 Q:\Users\placeholder-user\new.md` + '\n')
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'subdir leak change')
+
+  const result = check(join(root, 'docs'), '--changed', base)
+  assert.notEqual(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /docs\/bypass\.md:2: error drive-path/)
+})
+
+test('HTML 里 metadata: 前缀不被当成 data: URI 剥掉', (t) => {
+  const root = fixture(t, {
+    'docs/bypass.html':
+      '<p>metadata:https://8.8.8.8</p>' +
+      String.raw`<p>metadata:C:\Users\placeholder-user\x</p>`,
+  })
+  const result = check(root, '--all')
+  assert.notEqual(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /error ipv4 8\.8\.8\.8/)
+  assert.match(result.stdout, /error drive-path/)
 })
