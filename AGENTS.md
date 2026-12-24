@@ -22,3 +22,4 @@ Single-context: root `GLOSSARY.md` + `docs/adr/`. See `docs/agents/domain.md`.
 - 要证明部署字节与上游一致，加 `--upstream <owner/repo> <sha>`。只有 `differ` 表示字节不同，`missing` 是构建裁剪。
 - 派子代理前运行 `node scripts/agent-preflight.mjs`，把输出贴进 brief。
 - brief 里写明：干完切回 `main`。
+- 公开文本闸的 error 依据与已知限制见 `docs/agents/public-text-gate.md`。

@@ -275,6 +275,125 @@ test('凭据落盘措辞与部署目录名降为 warn', () => {
   }
 })
 
+test('账号名判定：占位符、公共目录与共享名不算账号', () => {
+  for (const line of [
+    String.raw`C:\Users\%USERNAME%\AppData\Local\Temp`,
+    String.raw`C:\Users\Public\AppData\Local`,
+    String.raw`C:\Windows\System32\config\systemprofile\AppData\Local`,
+    String.raw`\\server\share\AppData\Local\Temp`,
+    String.raw`C:\Users\All Users\Documents`,
+    String.raw`\\server\share\Users\All Users\repo`,
+    String.raw`C:\Users\Your Name\Documents`,
+    '/home/user/project',
+    '/home/username/project',
+    '/home/[username]/repo',
+    'rm -rf /home/*/.cache',
+    '/home/./x',
+    '/home/../x',
+    String.raw`AppData\Local\Temp`,
+  ]) {
+    assert.ok(scanLine(line).every((hit) => hit.level !== 'error'), line)
+  }
+  for (const line of [
+    'C://Users/placeholder-user/x',
+    String.raw`\\wsl$\Debian\home\placeholder-user\x`,
+    String.raw`\\?\unc\wsl.localhost\Debian\home\placeholder-user\x`,
+    '/c/Users/placeholder-user/x',
+    '/mnt/c/Users/placeholder-user/x',
+    String.raw`D:\My Backup\Users\placeholder-user\x`,
+    '/srv/home/placeholder-user/x',
+  ]) {
+    assert.ok(scanLine(line).some((hit) => hit.level === 'error'), line)
+  }
+})
+
+test('保留网段降 warn，全角句点地址仍命中', () => {
+  for (const line of [
+    `198.18.0.1:${fakePort}`,
+    'https://198.18.0.1/',
+    `192.0.0.9:${fakePort}`,
+    `192.88.99.1:${fakePort}`,
+  ]) {
+    assert.ok(scanLine(line).every((hit) => hit.level !== 'error'), line)
+  }
+  assert.ok(
+    scanLine(`http://8。8。8。8:${fakePort}/x`).some(
+      (hit) => hit.rule === 'ipv4' && hit.level === 'error',
+    ),
+  )
+})
+
+test('data: URI 空 MIME 剥离，data: 后跟空格不剥离', (t) => {
+  const root = fixture(t, {
+    'docs/page.html':
+      '<p>data:,/home/placeholder-user</p>' +
+      String.raw`<p title="data: C:\Users\placeholder-user\x">t</p>`,
+  })
+  const result = check(root, '--all')
+  assert.match(result.stdout, /error drive-path/)
+  assert.doesNotMatch(result.stdout, /error user-dir/)
+})
+
+test('--changed 不把内容里的 +++ 行当文件头', (t) => {
+  const root = fixture(t, { 'docs/a.md': '第一行\n' })
+  const base = git(root, 'rev-parse', 'HEAD').trim()
+  write(root, 'docs/a.md', '第一行\n++ b/docs/decoy.md\n' + String.raw`新地址 Q:\Users\placeholder-user\x` + '\n')
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'plus plus content')
+  const result = check(root, '--changed', base)
+  assert.notEqual(result.status, 0, result.stdout + result.stderr)
+})
+
+test('--changed 对含 NUL 的 Markdown 仍判新增', (t) => {
+  const root = fixture(t, { 'docs/bin.md': '第一行\n' })
+  const base = git(root, 'rev-parse', 'HEAD').trim()
+  write(root, 'docs/bin.md', '第一行\n\0\n' + String.raw`Q:\Users\placeholder-user\x` + '\n')
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'nul content')
+  assert.notEqual(check(root, '--changed', base).status, 0)
+})
+
+test('--changed 固定 diff 前缀，不受 mnemonicPrefix 与 noprefix 影响', (t) => {
+  const root = fixture(t, { 'docs/x.md': '第一行\n' })
+  git(root, 'config', 'diff.mnemonicPrefix', 'true')
+  git(root, 'config', 'diff.noprefix', 'true')
+  const base = git(root, 'rev-parse', 'HEAD').trim()
+  write(root, 'docs/x.md', '第一行\n' + String.raw`Q:\Users\placeholder-user\x` + '\n')
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'prefix config')
+  assert.notEqual(check(root, '--changed', base).status, 0)
+})
+
+test('--changed 从非候选范围重命名进来时整份算新增', (t) => {
+  const root = fixture(t, { 'docs/notes.txt': String.raw`Q:\Users\placeholder-user\x` + '\n' })
+  const base = git(root, 'rev-parse', 'HEAD').trim()
+  git(root, 'mv', 'docs/notes.txt', 'docs/notes.md')
+  git(root, 'commit', '-q', '-m', 'rename into scope')
+  assert.notEqual(check(root, '--changed', base).status, 0)
+})
+
+test('--changed 低相似度重命名不把存量 error 当新增', (t) => {
+  const keep = String.raw`旧路径 Q:\Users\placeholder-user\old`
+  const root = fixture(t, { 'docs/old.md': `${keep}\n二\n三\n四\n` })
+  const base = git(root, 'rev-parse', 'HEAD').trim()
+  git(root, 'mv', 'docs/old.md', 'docs/new.md')
+  write(root, 'docs/new.md', `${keep}\n完全不同的第二行内容写长一些\n完全不同的第三行内容写长一些\n完全不同的第四行内容写长一些\n`)
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'low similarity rename')
+  const result = check(root, '--changed', base)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+})
+
+test('UTF-16 BOM 文件按 UTF-16 解码', (t) => {
+  const root = fixture(t, { 'docs/u.md': '第一行\n' })
+  const base = git(root, 'rev-parse', 'HEAD').trim()
+  const text = '第一行\n' + String.raw`Q:\Users\placeholder-user\x` + '\n'
+  writeFileSync(join(root, 'docs/u.md'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]))
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'utf16 content')
+  assert.notEqual(check(root, '--changed', base).status, 0)
+})
+
 test('默认模式打印全部命中与行号但退出 0，只扫跟踪的候选文件', (t) => {
   const root = fixture(t, {
     'docs/leak.md': leaky(),

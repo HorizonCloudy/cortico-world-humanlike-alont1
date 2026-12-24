@@ -6,11 +6,15 @@ import { pathToFileURL } from 'node:url'
 // 候选范围：跟踪的 *.md（含大写 .MD）、contract-approval*.json 与 *.html/*.htm。
 // 跟踪 HTML 纳入扫描（其中可能有真实地址），读入时剥掉 data: URI，
 // 避免内联 SVG 路径数字被误当成 IPv4。
+//
+// 这是启发式扫描器，不是无泄露证明。已知限制见 docs/agents/public-text-gate.md。
 
 const normalizeWidth = (line) =>
   line
     .replace(/[\uFF01-\uFF5E]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
     .replace(/\u3000/g, ' ')
+    // 全角句点只在数字之间当小数点，不动中文句末。
+    .replace(/(?<=\d)[\u3002\uFF61](?=\d)/g, '.')
 
 const IPV4_OCTET = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|0?\\d{1,2})'
 // 左边界挡住更长的数字串，但放过省略号后的地址（...8.8.8.8）。
@@ -82,17 +86,37 @@ const classifyIpv4 = (match, line, start) => {
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 168) ||
     (a === 192 && b === 0 && c === 2) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 192 && b === 88 && c === 99) ||
+    (a === 198 && (b === 18 || b === 19)) ||
     (a === 198 && b === 51 && c === 100) ||
     (a === 203 && b === 0 && c === 113)
   return (isUrlHost || isHostPort) && !isCidr && !nonPublic ? 'error' : 'warn'
 }
 
-// 系统公共目录与占位符不是真实账号名。
-const PUBLIC_USER_NAMES = /^(?:Shared|Public|Default(?: User)?|All Users|defaultuser0)$/i
+// 系统公共目录、服务账号与占位词不是真实账号名。
+const PUBLIC_USER_NAMES =
+  /^(?:Shared|Public|Default(?: User)?|All Users|defaultuser0|systemprofile|LocalService|NetworkService|Windows|ProgramData)$/i
+const PLACEHOLDER_NAMES = /^(?:user|username|name|yourname|your name|example)$/i
+
+const isAccountName = (raw) => {
+  const name = raw.trim()
+  if (!name) return false
+  if (/^[$%<{~*?[(.:]/.test(name)) return false
+  return !PUBLIC_USER_NAMES.test(name) && !PLACEHOLDER_NAMES.test(name)
+}
+
+// 账号名段：首字符非空白，段内允许空格（All Users、Your Name），到下一个分隔符为止。
+const ACCOUNT = String.raw`[^\s\`'"<>|)\\/][^\`'"<>|)\\/]*`
+
 const hasRealUserSegment = (text) => {
-  for (const m of text.matchAll(/(?:^|[\\/]+)(?:Users|home|AppData)[\\/]+([^\s`'"<>|)\\/]+)/gi)) {
-    if (/^[$%<{~]/.test(m[1]) || PUBLIC_USER_NAMES.test(m[1])) continue
-    return true
+  // Users|home 后面的一段是账号名。
+  for (const m of text.matchAll(new RegExp(String.raw`(?:^|[\\/]+)(?:Users|home)[\\/]+(${ACCOUNT})`, 'gi'))) {
+    if (isAccountName(m[1])) return true
+  }
+  // 盘符根下紧跟 AppData 时，前面那一段是账号名。共享名与裸 AppData 不算。
+  for (const m of text.matchAll(new RegExp(String.raw`^[A-Za-z]:[\\/]+(${ACCOUNT})[\\/]+AppData(?:[\\/]|$)`, 'gi'))) {
+    if (isAccountName(m[1])) return true
   }
   return false
 }
@@ -100,21 +124,21 @@ const hasRealUserSegment = (text) => {
 export const RULES = [
   {
     id: 'drive-path',
-    // 单个冒号后跟分隔符；只挡 :// 协议，不挡 JSON 里的 C:\\Users。
-    re: /[A-Za-z]:(?!\/\/)[\\/][^\s`'"<>|)]*/g,
-    level: (match) => (hasRealUserSegment(match) ? 'error' : 'warn'),
+    re: /[A-Za-z]:[\\/][^\s`'"<>|)]*/g,
+    // 匹配在空格处截断，账号名可能带空格，所以从起点看到行尾。
+    level: (match, line, start) => (hasRealUserSegment(line.slice(start)) ? 'error' : 'warn'),
   },
   {
     id: 'user-dir',
-    // 要求账号名段，放过 /home/ 这类路由与目录说明。允许 /mnt/<盘符>/Users。
-    re: /(?<![A-Za-z0-9])[\\/]+(?:mnt[\\/]+[a-z][\\/]+)?(?:Users|home)[\\/]+[^\s`'"<>|)\\/]+[^\s`'"<>|)]*/gi,
+    // 要求账号名段，放过 /home/ 这类目录说明。允许 /mnt/<盘符>/Users。
+    re: new RegExp(String.raw`[\\/]+(?:mnt[\\/]+[a-z][\\/]+)?(?:Users|home)[\\/]+(${ACCOUNT})`, 'gi'),
     level: (match) => (hasRealUserSegment(match) ? 'error' : null),
   },
   {
     id: 'unc-path',
     // 排除 \\.\ 设备命名空间与 \\n\\t 这类转义对。
-    re: /\\\\(?!\.\\)(?:\?\\UNC\\)?[A-Za-z0-9._-]+\\(?![\\])[^\s`'"<>|)]*/g,
-    level: (match) => (hasRealUserSegment(match) ? 'error' : 'warn'),
+    re: /\\\\(?!\.\\)(?:\?\\UNC\\)?[A-Za-z0-9._$-]+\\(?![\\])[^\s`'"<>|)]*/gi,
+    level: (match, line, start) => (hasRealUserSegment(line.slice(start)) ? 'error' : 'warn'),
   },
   { id: 'ipv4', re: IPV4_RE, level: classifyIpv4 },
   {
@@ -137,10 +161,15 @@ export const RULES = [
   },
 ]
 
-// 路径类规则跳过 URL 内的路由与查询串。file: 后面仍是本机路径，不跳过。
+// 路径类规则跳过 URL 与 HTTP 路由上下文。file: 后面仍是本机路径，不跳过。
 const PATH_RULES = new Set(['drive-path', 'user-dir', 'unc-path', 'deploy-dir'])
+const blank = (s) => ' '.repeat(s.length)
 const maskUrls = (line) =>
-  line.replace(/\b(?!file:)[a-z][a-z0-9+.-]*:\/\/[^\s`'"<>|)]*/gi, (s) => ' '.repeat(s.length))
+  line
+    // 单字母盘符不是 scheme，所以 scheme 至少两个字符。JSON 的 \/ 转义也认。
+    .replace(/\b(?!file:)[a-z][a-z0-9+.-]+:(?:\\?\/){2}[^\s`'"<>|]*/gi, blank)
+    .replace(/^\s*(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH)\s+\S+/gi, blank)
+    .replace(/^\s*(?:location|rewrite|try_files|return|proxy_pass)\b.*/gi, blank)
 
 export function scanLine(line) {
   const normalized = normalizeWidth(line)
@@ -188,47 +217,106 @@ const isCandidate = (file) =>
   /\.html?$/i.test(file) ||
   /(?:^|\/)contract-approval[^/]*\.json$/.test(file)
 
+// 只剥真正的 data: URI。MIME 可以为空，但 data: 后跟空格不是 URI。
+const DATA_BODY = '(?:[a-z0-9.+-]+\\/|(?=[,;]))'
 const stripDataUris = (text) =>
   text
-    .replace(/url\(\s*["']?data:[^\r\n)]*["']?\s*\)/gi, 'url()')
-    .replace(/(=\s*")data:[^"\r\n]*"/gi, '$1"')
-    .replace(/(=\s*')data:[^'\r\n]*'/gi, "$1'")
-    // 左边界与 MIME 约束：metadata:https://… 不是 data: URI。
-    .replace(/(?<![A-Za-z0-9_-])data:[a-z0-9.+-]+\/[^\s"'<>)]*/gi, '')
+    .replace(new RegExp(`url\\(\\s*["']?data:${DATA_BODY}[^\\r\\n)]*["']?\\s*\\)`, 'gi'), 'url()')
+    .replace(new RegExp(`(=\\s*")data:${DATA_BODY}[^"\\r\\n]*"`, 'gi'), '$1"')
+    .replace(new RegExp(`(=\\s*')data:${DATA_BODY}[^'\\r\\n]*'`, 'gi'), "$1'")
+    .replace(new RegExp(`(?<![A-Za-z0-9_-])data:${DATA_BODY}[^\\s"'<>)]*`, 'gi'), '')
 
 function git(root, args) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 }
 
-// 一次解析整份 diff，按 +++ 头归组新增行。带 -M 时纯重命名没有 hunk，
-// 存量 error 不算新增；不带 pathspec 时 git 才认得出重命名源。
-function parseAddedByFile(diff) {
+// 按 hunk 的新增行数消费内容，只在 hunk 外识别文件头。
+// 否则内容里的 +++ 行会被当成文件头，把后续 hunk 归到别的文件。
+export function parseAddedByFile(diff) {
   const byFile = new Map()
+  const allLines = new Set()
   let file = null
   let next = 0
-  let inHunk = false
+  let remaining = 0
+  let renameFrom = null
+  let isNewFile = false
   for (const raw of diff.split(/\r?\n/)) {
-    if (raw.startsWith('+++ ')) {
+    if (remaining === 0 && raw.startsWith('diff --git ')) {
+      file = null
+      renameFrom = null
+      isNewFile = false
+      continue
+    }
+    if (remaining === 0 && raw.startsWith('rename from ')) {
+      renameFrom = raw.slice('rename from '.length)
+      continue
+    }
+    if (remaining === 0 && raw.startsWith('rename to ')) {
+      // 纯重命名没有 +++ 头，目标路径只在这里出现。
+      file = raw.slice('rename to '.length)
+      if (!byFile.has(file)) byFile.set(file, new Set())
+      if (renameFrom !== null && !isCandidate(renameFrom)) allLines.add(file)
+      continue
+    }
+    if (remaining === 0 && raw.startsWith('new file mode ')) {
+      isNewFile = true
+      continue
+    }
+    if (remaining === 0 && raw.startsWith('+++ ')) {
       const path = raw.slice(4).trim()
       file = path === '/dev/null' ? null : path.replace(/^b\//, '')
-      if (file && !byFile.has(file)) byFile.set(file, new Set())
-      inHunk = false
+      if (!file) continue
+      if (!byFile.has(file)) byFile.set(file, new Set())
+      // 新增文件，或从非候选范围重命名进来：整份文件都算新增。
+      if (isNewFile || (renameFrom !== null && !isCandidate(renameFrom))) allLines.add(file)
       continue
     }
     if (raw.startsWith('@@ ')) {
-      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw)
-      inHunk = Boolean(hunk && file)
+      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(raw)
+      remaining = hunk && file ? (hunk[2] === undefined ? 1 : Number(hunk[2])) : 0
       if (hunk) next = Number(hunk[1])
       continue
     }
-    if (!inHunk) continue
+    if (remaining === 0 || !file) continue
     if (raw.startsWith('+')) {
       byFile.get(file).add(next++)
+      remaining -= 1
     } else if (raw.startsWith(' ')) {
-      next++
+      next += 1
+      remaining -= 1
+    } else if (!raw.startsWith('-')) {
+      remaining = 0
     }
   }
-  return byFile
+  return { byFile, allLines }
+}
+
+function addedLinesOf(root, baseRef) {
+  const args = [
+    '-c',
+    'core.quotePath=false',
+    '-c',
+    'diff.noprefix=false',
+    '-c',
+    'diff.mnemonicPrefix=false',
+    'diff',
+    '-U0',
+    '-M20%',
+    '--text',
+    '--no-color',
+    '--no-ext-diff',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
+    baseRef,
+  ]
+  return parseAddedByFile(git(root, args))
+}
+
+const readText = (path) => {
+  const bytes = readFileSync(path)
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes.subarray(2))
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes.subarray(2))
+  return bytes.toString('utf8')
 }
 
 function parseArgs(argv) {
@@ -265,22 +353,7 @@ function main() {
 
   // --root 归一到仓库根，ls-files 与 diff 的路径基准才一致。
   opts.root = git(opts.root, ['rev-parse', '--show-toplevel']).trim()
-
-  const addedByFile =
-    opts.mode === 'changed'
-      ? parseAddedByFile(
-          git(opts.root, [
-            '-c',
-            'core.quotePath=false',
-            'diff',
-            '-U0',
-            '-M',
-            '--no-color',
-            '--no-ext-diff',
-            opts.baseRef,
-          ]),
-        )
-      : null
+  const added = opts.mode === 'changed' ? addedLinesOf(opts.root, opts.baseRef) : null
 
   const files = git(opts.root, ['ls-files', '-z']).split('\0').filter((file) => file && isCandidate(file))
   let errors = 0
@@ -289,7 +362,7 @@ function main() {
   for (const file of files) {
     let text
     try {
-      text = readFileSync(join(opts.root, file), 'utf8')
+      text = readText(join(opts.root, file))
     } catch {
       continue // 已删除的跟踪文件
     }
@@ -299,7 +372,7 @@ function main() {
       if (hit.level === 'error') {
         errors++
         if (opts.mode === 'all') failed = true
-        if (opts.mode === 'changed' && addedByFile.get(file)?.has(hit.line)) failed = true
+        if (added && (added.allLines.has(file) || added.byFile.get(file)?.has(hit.line))) failed = true
       } else {
         warns++
       }
