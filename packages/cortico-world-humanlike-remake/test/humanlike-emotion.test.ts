@@ -729,7 +729,8 @@ test('检索有相关度下限：不相干的查询不返回，也不在附注�
 });
 
 test('导出有上限：最多 200 条并说明截断', async (t) => {
-  const h = await emotionHarness(t);
+  // 夹具日期写死，exportBundle 按 180 天保留期过滤，时钟必须钉住。
+  const h = await emotionHarness(t, { clock: new ManualClock() });
   await emotionAskPrivate(h, '在吗', RECENT);
   await emotionAuthorizeAndExec(
     h,

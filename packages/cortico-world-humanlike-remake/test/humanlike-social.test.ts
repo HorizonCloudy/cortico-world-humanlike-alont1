@@ -242,7 +242,11 @@ test('审核队列：批准前不进提示词、批准后进、拒绝不进', as
 
 /** 一套「私聊 + 群聊都有画像」的夹具：场景预设只差注入，不改统计。 */
 async function seeded(t: TestContext): Promise<SocialHarness> {
-  const h = await socialHarness(t, { scopes: [SOCIAL_SESSION_A, SOCIAL_GROUP_SESSION] });
+  // 夹具日期写死，180 天保留期按真实 now 清数据，所以时钟必须钉住。
+  const h = await socialHarness(t, {
+    scopes: [SOCIAL_SESSION_A, SOCIAL_GROUP_SESSION],
+    clock: new ManualClock(),
+  });
   await socialAskPrivate(h, '我喜欢乌龙茶', RECENT);
   await socialAskPrivate(h, '在吗', RECENT);
   await socialAuthorizeAndExec(h, 'social_observe', {}, { operationId: 'op-p' });
@@ -290,7 +294,11 @@ test('scene quiet：完全不注入，工具仍可用', async (t) => {
 });
 
 test('按人导出、按人删除：画像、群成员与词统计贡献一起消失，并留墓碑', async (t) => {
-  const h = await socialHarness(t, { scopes: [SOCIAL_SESSION_A, SOCIAL_GROUP_SESSION] });
+  // 同上：导出读的是保留期清过之后的 people，时钟必须钉住。
+  const h = await socialHarness(t, {
+    scopes: [SOCIAL_SESSION_A, SOCIAL_GROUP_SESSION],
+    clock: new ManualClock(),
+  });
   await socialAskPrivate(h, '我喜欢桂花', RECENT);
   await socialAskPrivate(h, '在吗', RECENT);
   await socialAuthorizeAndExec(h, 'social_observe', {}, { operationId: 'op-p' });
