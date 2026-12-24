@@ -117,8 +117,8 @@ const isAccountName = (raw, separatorTerminated) => {
 const SEG = String.raw`[^\s\`'"<>|)\\/]`
 // 续词另排除冒号，否则「和 C:」会被当成续词，把下一条路径吞进本段。
 const CONT = String.raw`[^\s\`'"<>|)\\/:]`
-// 账号名段：收全部分隔符前的词，词数不限（Alice Jane Smith 也是账号）。
-const ACCOUNT = String.raw`${SEG}+(?: ${CONT}+)*`
+// 账号名段：收全部分隔符前的词，词数与词间空格数都不限（Alice  Jane 也是账号）。
+const ACCOUNT = String.raw`${SEG}+(?: +${CONT}+)*`
 // 账号锚点只写一遍。第 2 组捕到分隔符就说明这一段是完整路径段。
 const USER_ANCHOR = String.raw`(?:Users|home)[\\/]+(${ACCOUNT})([\\/]?)`
 
@@ -136,7 +136,7 @@ const hasRealUserSegment = (text) => {
 // 从匹配起点取一段路径，不看到行尾：否则同行后面的真实路径会污染前面的通用路径。
 // 空格后必须是「一串词 + 分隔符或行尾」才算路径内空格，词数不限。
 const PATH_WINDOW = new RegExp(
-  String.raw`^[^\s\`'"<>|)]*(?:(?: ${CONT}+)+(?=[\\/]|$)[^\s\`'"<>|)]*)*`,
+  String.raw`^[^\s\`'"<>|)]*(?:(?: +${CONT}+)+(?=[\\/]|$)[^\s\`'"<>|)]*)*`,
 )
 const pathWindow = (line, start) => PATH_WINDOW.exec(line.slice(start))?.[0] ?? ''
 

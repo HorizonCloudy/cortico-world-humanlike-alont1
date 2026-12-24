@@ -444,9 +444,15 @@ test('多词账号名收全，分隔符结尾的段不看首词', () => {
     String.raw`C:\Alice Jane Smith\AppData\Local\Temp\x`,
     String.raw`C:\Users\Alice Jane Smith\repo\x`,
     '/home/Anna Marie Smith/repo/x',
+    // 词间空格数不限：双空格在 Windows 账号名里合法。
+    String.raw`C:\Alice  Jane\AppData\Local\Temp\x`,
+    String.raw`C:\Users\Alice  Smith\repo\x`,
   ]) {
     assert.ok(scanLine(line).some((hit) => hit.level === 'error'), line)
   }
+  // 多个空格不能把下一条路径吞进本段。
+  const spaced = scanLine(String.raw`E:\backup\  到 /home/placeholder-user/x`)
+  assert.equal(spaced.find((hit) => hit.match.startsWith('E:'))?.level, 'warn', JSON.stringify(spaced))
 })
 
 test('--changed 旧文件无尾换行时仍判新增行', (t) => {
