@@ -195,6 +195,8 @@ test('审核队列：批准前不进提示词、批准后进、拒绝不进', as
   const h = await socialHarness(t, {
     scopes: [SOCIAL_SESSION_A, SOCIAL_GROUP_SESSION],
     tools: ['social_recall', 'social_review'],
+    // 爆发度按 weekKey(now) 取本周桶，时钟必须与夹具日期同桶，否则候选恒为空。
+    clock: new ManualClock(),
   });
   const old = new Date('2026-11-17T10:00:00Z');
   const fresh = new Date('2026-12-17T10:00:00Z');
@@ -643,7 +645,11 @@ test('预设只改注入，不改统计', async (t) => {
 });
 
 test('面板写方法：审核、释义、关系、雷点、预算与清空', async (t) => {
-  const h = await socialHarness(t, { scopes: [SOCIAL_SESSION_A, SOCIAL_GROUP_SESSION] });
+  // 同上：候选生成看本周桶，时钟钉在与夹具同桶的默认值。
+  const h = await socialHarness(t, {
+    scopes: [SOCIAL_SESSION_A, SOCIAL_GROUP_SESSION],
+    clock: new ManualClock(),
+  });
   await socialAskPrivate(h, '我喜欢乌龙茶', RECENT);
   await socialAskPrivate(h, '在吗', RECENT);
   await socialAuthorizeAndExec(h, 'social_observe', {}, { operationId: 'op-p' });
