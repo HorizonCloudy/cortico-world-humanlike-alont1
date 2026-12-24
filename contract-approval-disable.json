@@ -1,0 +1,19 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #50：6a 授权停用机制：停用即不可执行",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物判为 world 扩展一份：cortico-world-humanlike-remake，cortico.api 必须精确等于 6；本机 0.2.28 宿主 src/extensions/manifest.ts:23-27 实读 world 6 / provider 6 / bot 7（⓪ P1 通过）。五类入口全在壳自己的代码里：exec 是 tools() 的 handler；当轮附注走 pushDeferred 的 render，render 返回 null 即不落库不投递（profile §4.2）；受审代码由壳起 worker/子进程（packages/cortico-world-humanlike-remake/src/reviewed/isolation.ts:226-239），平台不加载包代码；面板动作是 webUi().invoke 的壳 handler（profile §4.3）；回执账本是壳自己的文件（packages/cortico-world-humanlike-remake/src/receipts.ts:155、src/operation-journal.ts:153-185）。平台没有模块级停用原语：WorldSection 只有 enabled:boolean（宿主内置副本 src/world.ts:20-22），不得声称宿主会代拦，也不得把模块停用与 worlds.<id>.enabled 混为一谈。在途：唯一中止通道是 ToolCallContext.signal，注释逐字列出的触发源只有关机、循环换代、跨进程代理超时，interruptible 工具另加 interrupt（宿主内置副本 src/core/types.ts:246-249），用户停用不触发；MODULE_STOP_MS=20_000 只限 World stop（profile §6.1）。故不得等待在途、不得宣称回滚已发生的外部副作用：停用立即返回，新入口全拒；在途允许跑完并照实写回执；壳自建信号中止或写点被停用闸拦下时按 operation-journal 的 unknown 收尾（packages/cortico-world-humanlike-remake/src/operation-journal.ts:275-295、:342），同一 operationId 只回人工核对、绝不重发（同文件 :141-151）。授权台账与模块开关是两段：setModule 只改 modules，授权记录原样保留（packages/cortico-world-humanlike-remake/src/ledger.ts:582-599；test/humanlike-default.test.ts:509），停用不等于撤销；每个入口必须先判停用再判授权，停用期间不得确认待确认请求（confirm 现不看停用，packages/cortico-world-humanlike-remake/src/authorization/service.ts:362），重新启用不得续期，B 级仍不跨启用期。三条硬约束：一，台账读不了时必须 fail-closed，不能按包默认值当启用（读失败会把 modules 置空并记 lastError，packages/cortico-world-humanlike-remake/src/ledger.ts:193-198；moduleEnabled 现不查 error）；二，旧回执若选择停用事件后永久作废，只能返回拒绝墓碑，绝不能因找不到回执而重新执行副作用，并与现有回执跨卸载重装仍在的行为对齐（packages/cortico-world-humanlike-remake/test/idiom-pack.test.ts:268-269）；三，受审代码现只按 module.code 过滤而不看 moduleEnabled（packages/cortico-world-humanlike-remake/src/world.ts:2681），start 与 setIsolation 都会运行（同文件 :2894、:2757），必须改用同一份启用判据并写明重新启用是否重新加载。另两处建议同票处理或明确另开票：已排队主动联系意图的发送路径不核模块停用（packages/cortico-world-humanlike-remake/src/proactive/scheduler.ts 无 moduleEnabled 命中）；面板只读查询（回执 get）不算重放，停用期间仍可人工查看。范围只动 packages/cortico-world-humanlike-remake/**；不改共享接口、不升 World api、不动 worlds.<id>.enabled；若必须改 humanlike-playbook-schema 或根包须重新送审。验收：pnpm --filter cortico-world-humanlike-remake typecheck 与 test（typecheck 本机今日实跑通过；本工作区没有 check:extension/describe:extension 脚本，不列入）。",
+  "plan_file": ".scratch/humanlike-remake/spec.md",
+  "plan_sha256": "4e2907f939259c0da8a501a6a994c1cd73ca206a828811657020993d3819bcad",
+  "scope": [
+    "packages/cortico-world-humanlike-remake/**"
+  ],
+  "verify_commands": [
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T11:30:00+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

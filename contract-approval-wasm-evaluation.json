@@ -1,0 +1,23 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "19 WASM 与隔离能力评估（票 #66）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：评估文档 + 壳内探针脚本；不是第四类扩展，不是形象包，不改 World api 6 契约，不新增工具、事件、面板路由或 manifest 字段。能力面：一，WebAssembly 是 Node 22 的全局对象，无需新依赖（本机 Node v22.23.5 实测）。二，WASM 能力面完全由宿主导入对象决定，可先审后装：WebAssembly.Module.imports(mod) 在实例化前返回导入表，应按此拒绝未知导入；WASM 自身没有 fs/net/process 权限。三，扩展在宿主 Node 进程内运行、宿主不提供沙箱。四，低权限子进程用 Node 权限模型，壳已在用（isolation.ts:333-341）：本机实测挡目录外读、再起子进程、worker，但不挡网络，env 默认继承（壳自行清洗）。五，worker 不是安全边界；子进程权限模型也不是完整沙箱，文档不得把它们写成沙箱。硬约束：一，不新增任何 npm 依赖，不引入 WAT 编译器或 WASM 运行时包，不改 pnpm-workspace.yaml 与 pnpm-lock.yaml。二，导入对象默认空、显式白名单；不给 WASI、fs、net、child_process、process 或 globalThis 一类导入；宿主函数要校验参数。三，探针不得读部署密钥、宿主 .env 或真实用户数据；临时夹具只写 os.tmpdir。四，worker 与子进程都要有超时、输出上限与内存上限，沿用 REVIEWED_LIMITS 口径。五，两项必须实测不得预设：worker 的 resourceLimits 是否约束 WASM 线性内存；process.execPath 在真实 Coopanion 宿主里是否仍是可执行 Node 的路径（[未核验]，宿主冒烟 #42 未完成）。六，结论必须是「实测数据 + 采用/不采用理由」，不预先承诺能力；若结论是采用，另立三包票重新送审。降级：权限模型不可用时明确跳过并记录，不伪装成通过。风险：进程内 WASM 只限制能力，不限制 CPU/内存耗尽；真正的安全边界仍是 OS 账户、容器与网络出口。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "docs/adr/0007-wasm-isolation-evaluation.md",
+    "packages/cortico-world-humanlike-remake/scripts/wasm-isolation-probe.ts"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm typecheck",
+    "pnpm test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T21:15:00+08:00",
+  "expires_at": "2027-03-20T23:59:59+08:00"
+}

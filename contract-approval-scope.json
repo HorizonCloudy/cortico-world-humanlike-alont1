@@ -1,0 +1,27 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #48：5a 数据作用域模型定稿（五词模型、删除级联与导出语义）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏。交付物类型是 world 扩展（world api 6，与 P1 实测档位一致），不是形象包；纯 TS 领域模块无平台面。能力面逐条核过：WorldHost.store 是只读 EventStoreReader（get/latestCursor/range/around/grep，本机 src/core/types.ts:170-177、:713-738），按会话读事件库可行；自有数据经 ctx.dataDir 写 <dataDir>/humanlike-remake/（本机 src/world.ts:31-55；profile §4.4）；面板 RPC 由 WorldWebUiDecl.invoke 提供，路由 GET/POST /api/webui/providers/:provider/panels/:panel/:method，invoke 可返回 JSON 或 { $binary }（profile §4.3；本机 src/world.ts:1702-1800）；分包 HMAC 子密钥可从 ctx.secret(name) 做域分离派生（profile §4.5；现有 src/integrity.ts:55-101 同做法）。边界：World 只能读宿主事件库、不能删改，所以「删除后不可检索」只覆盖壳自有文件（state、receipts、proactive、settings、pending），宿主事件库、模型上下文与已发出消息不可撤回，文档必须如实；senderKey 是产生方定义的过滤键，group:/private: 前缀不是宿主契约，解析失败必须回退到最小范围；密钥丢失时不可验证的墓碑必须 fail-closed，换机恢复顺序写进文档；面板无会话上下文，管理面范围只来自显式参数。",
+  "plan_file": ".scratch/humanlike-remake/spec.md",
+  "plan_sha256": "4e2907f939259c0da8a501a6a994c1cd73ca206a828811657020993d3819bcad",
+  "scope": [
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "packages/humanlike-playbook-schema/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T12:00:00+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

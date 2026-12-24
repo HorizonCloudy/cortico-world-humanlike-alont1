@@ -1,0 +1,27 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #53：声明式动作与规则（when/unless 复用复合条件 + 动作序列 set/increase/decrease/append/tag/expression；动作只操作本模块声明的状态；每步过权限检查；每轮步数、动作次数、循环与传播上限；失败给明确回执、部分成功如实报告；沿用 #52 的存储、五词作用域、墓碑与审计；工坊模拟对话并显示命中规则与状态变化）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：world 扩展三份（根包 cortico-world-humanlike-alont1、壳 cortico-world-humanlike-remake、工坊 cortico-world-humanlike-workshop，cortico.api 必须精确等于 6）加纯 TS 共享库 humanlike-playbook-schema；不是形象包，也不是第四类扩展。能力面：纯数据规则加壳解释属普通 World 代码（World 在宿主进程内、无沙箱）；工具只从 World.tools() 声明，模型入口保持 humanlike_exec；动作授权是壳内台账（state.write 已映射 B 级，新权限名未入表一律 C 级），平台没有逐动作权限机制；循环与资源上限由壳实现，平台不设执行步数预算（只有关机 stop 20 秒与 ToolCallContext.signal）；expression 只生成提示词文本（WorldHost 无发消息、无调模型成员，输出只有工具回执、事件、环境提示词三个入口）；工坊模拟走既有 panels RPC。硬约束：一，三份 world 扩展 cortico.api 精确等于 6，不升 api；二，append/tag 必须落在 #52 四类型内（boolean/string/number/enum），append 只能是 string 追加带上限或新增集合类型并同步校验/读取/面板/工坊，不许绕过 fail-closed 校验；三，每步权限判定只用 binding.permissions 加 levelOfPermission 一张表，新前缀必须入表并测试，授权粒度仍是 per tool，整条序列在执行前按最宽级别一次授权，逐步骤独立令牌必须扩台账键并证明 C 级单次令牌只焚毁一次；四，自动规则不得无确认写包级范围（沿用包级只读 + confirmPack）；五，每轮步数/动作次数/循环与传播上限为硬常量且包只能降低，覆盖传播与写文件次数，每步前查 ctx.signal；六，失败回执沿用 ToolOutcome/failed 约定，部分成功如实报告，缺轴/未声明/未授权/停用/超预算各给确定回执；七，写路径沿用 #52（索引后写、坏档整份拒绝、墓碑先记、sources 标来源），工具写与面板写串行或幂等；八，expression 有长度上限，只进本模块声明的 inject 通道或本工具回执，不发送消息、不调模型；九，工坊只调共享解释器纯函数与内存模拟，不执行包内代码，与壳同结果；十，工具面变化重跑 describe 并让 files 带上 describe.json。风险：工具 handler 在主循环同步运行，平台不设工具执行超时，传播失控会挂住整轮；append/tag 类型缺口可能迫使共享 schema 扩充；逐步骤独立令牌会改授权台账形状；状态读改写无锁，规则写与面板写并发最坏丢一次更新；B 级授权不跨重启。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test",
+    "pnpm typecheck"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T15:30:00+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

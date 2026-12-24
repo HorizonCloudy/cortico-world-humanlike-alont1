@@ -1,0 +1,27 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #63（18a）：工坊表单编辑器（用表单与模板制作 Playbook，普通模式表单；表单与 YAML 双向一致、非法值即时提示、保存前预览、有测试；进阶/开发者模式后续票）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：既有 World 扩展 cortico-world-humanlike-workshop（world，api 6）的 WebUI 面板改造 + 共享 schema 扩展，不是新扩展、不是形象包；workshop 的 cortico.api 保持 6。能力面：面板与 invoke 存在（profile §4.3；宿主 src/core/types.ts:806-813、:888；面板 GET/POST 路由 src/web/server.ts:2340-2341，POST body 上限 64mb）；浏览器表单原语齐全（client-panel.ts:173 起，select :231、textarea :234、table :258）；webUiClient 必须预构建 .js/.mjs，现有工坊产物无 import、无 fetch、无本地存储；草稿根在 dataDir 命名空间并带 realpath 前缀守卫，读草稿已守卫越界/UNC/符号链接/非普通文件，写草稿已有 staging→读回复核→备份→rename→失败回滚；校验与预览入口已存在。不需要新 REST 路由（宿主 server.ts 的 PUT/DELETE/PATCH/OPTIONS 注册数为 0），保存走面板 POST 足够。必须新增面板 RPC 方法：现 invoke 只覆盖 status.state 与 account 的登录方法，没有列/读草稿、YAML↔表单模型、字段校验、预览、保存的入口；底层函数均已存在，属接线不是新能力。双向转换权威必须在共享包 humanlike-playbook-schema：它依赖 yaml ^2.8.1 且 validate.ts 已 import parse；浏览器产物无 import，不能引共享包或 yaml，客户端自写 YAML 解析/生成即票面禁止的第二套格式。硬约束：C1 不改 kind/api、不新增扩展；C2 浏览器产物保持预构建且无 import/fetch/本地存储，YAML 解析/序列化/字段校验一律在共享包经 RPC；C3 往返保真（yaml Document API 保留注释、键序、未知字段）并有 parse→form→serialize→parse 等价测试；C4 保存复用或等价实现 import 的 staging→复核→备份→rename→回滚，不得原地覆写，保存前必跑 validatePack，预览只用内存态不落盘；C5 普通模式表单为限，进阶/开发者模式后续票，UI 标明未覆盖字段；C6 不设计 PUT/DELETE 路由，不用 actionViews；C7 草稿写限 drafts root（dataDir 命名空间或用户显式路径），工坊未启用时拒绝并提示；C8 面板 invoke 无 signal，World 侧自设上限与取消点；C9 面板 id 用 [a-z0-9-]，不改 webUiClient 路径。风险：手写无构建步骤的 client.js 规模大一个量级；YAML 圆整保真是最大坑；面板 RPC 无 signal；并发覆盖；普通模式覆盖不全被误当全部。发布前另在 Cortico 检出跑 describe:extension 与 check:extension（不在 verify_commands：扩展包内只有 test/typecheck）。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-21T01:00:00+08:00",
+  "expires_at": "2027-03-20T23:59:59+08:00"
+}

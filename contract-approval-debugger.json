@@ -1,0 +1,28 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #56：11 行为调试器（解释模块为何触发/未触发：布尔树逐原子结果、挂载与跳过原因、依赖缺失、授权状态、场景裁剪、时间规则是否到期；给可执行解决办法；不展示模型内部思考，只展示框架实际判定；工坊与壳同一份解释器；输出有上限并脱敏，不回显他人数据与密钥；调试历史只在内存/当次回执）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：packages/ 下三个 world 扩展/库（壳 cortico-world-humanlike-remake、工坊 cortico-world-humanlike-workshop、纯 TS 共享库 humanlike-playbook-schema）内的行为调试能力；三包保持 cortico.kind=world、cortico.api 精确等于 6；不是形象包，不是第四类扩展；根包 cortico-world-humanlike-alont1 不在本票范围。依据：纯 TS 与壳自有判定没有平台问题，解释器输入全是壳内数据（TurnPlan、TurnContext、ScopeDescriptor、RuleEvaluation、TimeEvaluation），World 运行在宿主 Node 进程内，不需要新宿主能力；输出面用真实入口（World.tools() 的 humanlike_list/humanlike_exec、webUi().panels 加 invoke、宿主面板 RPC 路由），不新增 HTTP 路由，宿主 /ws/debug 不是扩展可注册的通道；宿主无工具结果截断，上限必须壳给（先例 TOOL_HARD_LIMITS 的 maxReceiptChars 8192 / maxListChars 16384）；导航灯上限 7 已满，不得加灯；密钥只经 WorldContext.secret()/storeSecret()，调试器不得调用，只显示名字与是否设置，脱敏先例 <redacted>；作用域复用 decideScope/scopeWithin/intersectScopes 与 DeclarativeStateStore 的 visible 加 reason，不枚举他人条目；调试历史不落盘（TurnContext 内存态，无来信即清），持久化需走 #52 并另票；工坊与壳共用共享包纯函数，工坊不执行包内代码。硬约束：一，三包保持 kind=world、api 精确 6，不升 api、不新增扩展类型、不改根包与旧世界。二，解释逻辑放共享包，纯函数、无 IO、不 import 宿主类型、时钟由调用方传入。三，诊断零副作用：不得调用 TimeRulesEngine.tick()（会写 occurrence 并 enqueue 意图）、executeRules（会写状态）、模块事件 dispatch（会执行处理器）或授权 grant/confirm/register，只读内存与纯解释器。四，输出有壳级硬上限（如 maxDebugChars，默认不超过 maxReceiptChars），分段截断并显式标 truncated，包只能降低，新增 toolLimits 键向后兼容。五，脱敏：不回显密钥值、.env 值、令牌、他人会话/群/人的状态与事件正文，只显示原因码、布尔结果、字段名/类型/长度/哈希、当前作用域可见值，标识截断或哈希，坏档 fail-closed 只报原因。六，只展示框架实际判定，不读模型思考、不调模型。七，默认不新增宿主可见工具；若新增必须 humanlike_ 前缀、参数 schema 不超过 4096 字节与 32 键、重跑 describe:extension 并让 files 带上；面板 id 用 [a-z0-9-]、只读、不加灯。八，不新增 describe.events，不调用 pushEvent/pushDeferred/pushCandidate。九，调试状态是 World 实例字段，不许模块级单例，每步查 ToolCallContext.signal。十，工坊只调共享纯函数与内存回放、注入时钟，不读真实部署数据，同输入同输出。十一，零新增运行时依赖，加依赖就动 lockfile 并重新审议。十二，测试覆盖共享包表驱动（布尔树逐原子、空数组语义、坏表达式、上限、确定性、脱敏）、壳的外部行为（挂载/跳过/依赖/授权/场景/时间各一正一反）、工坊与壳一致、一条跨包往返。风险：跨轮调试做不到（内存事实下一批来信即清）；时间解释须注入时钟，否则壳与工坊不一致；explainWhen 与 evaluateWhen 必须共用遍历语义并有测试钉住；事件与规则只能解释到壳的门槛，不能解释模型为何没调用工具；调试回执进模型上下文，上限要小且可关；宿主无沙箱，脱敏是代码纪律不是平台保证；Coopanion main 已前移，引用 Coopanion 侧行号锚点需重核。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test",
+    "pnpm typecheck"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T22:50:00+08:00",
+  "expires_at": "2027-03-20T23:59:59+08:00"
+}

@@ -1,0 +1,27 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #49：5b 各模块迁移到统一作用域（旧口径映射五词模型、跨会话读取、群聊/工作裁剪、旧档处理写明导入或拒绝）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏：world 扩展（api 6）把 memory/social/emotion/corpus/humanizer/learn/together/affinity 的存储与读取映射到五词作用域，纯 TS + 壳自有命名空间，不新增宿主能力、密钥、出访或路由；读事件库仍只经只读 EventStoreReader。旧档按模块在映射表写明：一次性导入须走预览/确认/回滚，就地加标签只增字段、先备份、可撤销，未知口径不猜或拒绝并保留原档。三包与 lockfile 在 scope 内；验收为三包 typecheck/test 与壳的 describe。",
+  "plan_file": ".scratch/humanlike-remake/spec.md",
+  "plan_sha256": "4e2907f939259c0da8a501a6a994c1cd73ca206a828811657020993d3819bcad",
+  "scope": [
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "packages/humanlike-playbook-schema/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm --dir packages/humanlike-playbook-schema typecheck",
+    "pnpm --dir packages/humanlike-playbook-schema test",
+    "pnpm --dir packages/cortico-world-humanlike-remake typecheck",
+    "pnpm --dir packages/cortico-world-humanlike-remake test",
+    "pnpm --dir packages/cortico-world-humanlike-remake describe",
+    "pnpm --dir packages/cortico-world-humanlike-workshop typecheck",
+    "pnpm --dir packages/cortico-world-humanlike-workshop test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T13:00:00+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

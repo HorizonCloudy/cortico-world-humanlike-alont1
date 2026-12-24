@@ -1,0 +1,27 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #59：14 时间规则（模块声明每天/每周/间隔/冷却/进入状态后多久；优先惰性计算；只产生「想做某件事」的意图、不直接发送；静默/间隔/额度/授权/写权仍由壳的主动联系调度决定；大量规则不产生后台开销；时间规则状态按 #52 存储；有测试）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：两个 world 扩展（壳 cortico-world-humanlike-remake、工坊 cortico-world-humanlike-workshop，cortico.api 均精确等于 6）加纯 TS 共享库 humanlike-playbook-schema 的模块能力；是扩展内的声明式时间规则解释器，不是形象包、不是第四类扩展、不改宿主事件面。依据：纯数据 + 壳解释没有平台问题。WorldContext 确有 timezone（宿主 src/world.ts:31-55），壳已有按时区算本地日期的 local-time.ts；扩展在宿主 Node 进程内运行，模块状态走 ModuleStateStore（每模块一个命名空间、写前守卫）；ProactiveScheduler 是唯一 pushEvent 持有者，静默/间隔/额度/授权/写权都在它里面；壳已有一个 5 秒 unref ticker，惰性计算不需要新定时器；world 契约 6。硬约束：一，时间规则只许经 ProactiveScheduler.enqueue 产生意图，解释器不得调用 pushEvent/pushDeferred/pushCandidate，不新增 describe.events。二，禁止每规则定时器；最多复用现有 World ticker；无到期规则时一次 tick 只做常数次比较、不读盘；规则数/每 tick 处理数/意图数/occurrence 保留数/文本长度/间隔上下限归壳给硬常量，包只能降。三，occurrence、armedAt、lastFiredAt 按 #52 存进模块自己的命名空间，固定小写状态名，写前过 writerBlocked，坏文件 fail-closed，带 RecordIntegrity HMAC，删除级联覆盖。四，时区只取 WorldContext.timezone 并复用 local-time.ts，比较用绝对毫秒；时钟回拨不触发且 occurrence 幂等，前跳只补最近一次，DST 不存在时刻延后到下一 tick、重复时刻按本地日期去重，时区变更策略写明。五，enqueue 需要 ProactiveAuthorization（level/sessionId/enablementId）：后台 tick 没有会话时必须明确身份来源并允许被调度器的复核丢弃，不得新增授权路径、登记待确认请求或提升级别。六，解释器是 World 实例字段，不许模块级单例；tick 用 inflight 守卫；stop 后旧代次不登记；工具上下文每步查 signal。七，进入状态后的计时自带持久化 armedAt，#58 机器状态没有进入时刻，重启不重新计时也不立即补发。八，工坊只调共享纯函数与内存回放、注入时钟，不执行包内代码，与壳同一结果。九，默认不新增宿主可见工具；若新增保持 humanlike_ 前缀并重跑 describe；零新增运行时依赖，加依赖需重审。十，测试覆盖共享 schema 表驱动（坏输入、DST、回拨、上限）、壳的外部行为（只登记不发送、硬限制拦截顺序、跨重启幂等）、工坊预览与一条跨包往返。风险：后台意图可能因无可用会话授权而长期丢弃；大量规则同时到期仍可能有一次可感知停顿；occurrence 记账需保留上限；时钟大幅拨动与时区切换只能保证不重复、不无限等待，不保证语义符合直觉。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test",
+    "pnpm typecheck"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T20:43:52+08:00",
+  "expires_at": "2027-03-20T20:43:52+08:00"
+}

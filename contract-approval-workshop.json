@@ -1,0 +1,23 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #22–#24：人味工坊 World 承载包（cortico-world-humanlike-workshop）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物判为 world 扩展：包名 cortico-world-humanlike-workshop、World id humanlike-workshop、cortico.api 必须精确等于 6。workshop_schema/template/validate/preview/export/import 六工具由 World 自己的 tools() 声明，属能力面。硬约束：manifest 齐全；六工具全部写进 describe.tools，干装载通过；只读原包，写入限 dataDir（humanlike-workshop 前缀）或用户明确路径，realpath 前缀守卫、拒符号链接越界、绝不 import/eval/vm 包内文件、只收发数据文件、导出前重校验并算哈希、不写密钥/运行数据；长耗时工具检查 signal，stop() 不超 20s；共享 schema 与壳同版本锁定，但 humanlike-playbook-schema 现为 private:true，包外安装前必须定发布或打包路线；#22「与壳同输入同结果」在壳包落地前只能以同一 validatePack 入口 + 共享夹具验收，#24 仍被 #6 阻塞，不得提前勾选。",
+  "plan_file": ".scratch/humanlike-remake/spec.md",
+  "plan_sha256": "a3d553d27d282dfba07d15e097874c792846ff74bc8fcf4d863501697edcf017",
+  "scope": [
+    "packages/cortico-world-humanlike-workshop/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-18T00:23:24+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

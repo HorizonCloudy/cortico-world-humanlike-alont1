@@ -1,0 +1,28 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #60：数据集合（模块声明表结构/保留期/允许操作，壳提供通用增删查改、上限、分页、导出与删除，按 #48 五词作用域隔离，不开放任意文件与 SQL）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：world 扩展三份（根包 cortico-world-humanlike-alont1、壳 cortico-world-humanlike-remake、工坊 cortico-world-humanlike-workshop，cortico.api 必须精确等于 6）加纯 TS 共享库 humanlike-playbook-schema；不是形象包，也不是第四类扩展。能力面：壳自有存储可行（WorldContext.dataDir 部署级共享，DATA_NAMESPACE='humanlike-remake'）；面板 invoke 与路由真实存在；StoragePart 有 stat/clear/danger 声明面；密钥经 secret/storeSecret；删除导出复用 #48 的墓碑/审计/级联；作用域只有 decideScope 一处；不开放任意文件或 SQL 是正确收口。硬约束：一，三份 world 扩展 cortico.api 精确等于 6，不升 api。二，集合数据只落壳自己的持久层（dataDir 下的 humanlike-remake 命名空间），不得写进 worlds.<id> 部署配置，不得依赖宿主 /api/storage 写接口；文件名以 World id 开头。三，文件名不得直接拼作用域 id 或行内容，沿用 #52 的 sha256 前缀加索引模式。四，字段类型校验 fail-closed，坏存档不静默当空，未知字段拒绝。五，上限与分页：壳设硬上限（每集合行数、每行字节、每包总量、索引条数、单页条数、导出总量），包只能降低；所有列表分页；保留期在读取/导出时判，只有显式 sweep 才真删，文档不得写「过期即删」。六，删除与导出纳入 #48：先记墓碑再删/脱敏，导出先 buildScopeExportManifest 再写 export-audit（只记元数据不记正文），包级导出二次确认；不可验证墓碑 fail-closed，恢复顺序（密钥 → 数据）写进文档。七，并发：同一集合的面板写与工具写要串行或幂等，索引后写，最坏留孤儿值不留悬空索引。八，不把 ctx.secret 值、process.env 或主密钥材料交给包代码，集合不落明文密钥，错误回执不回显原始作用域 id。九，工具面变化重跑 describe 并让 files 带上 describe.json，CHANGELOG 补当前版本段。十，不得提供任意文件读写、SQL 或让包指定落盘路径的入口：包只声明表结构，路径与布局由壳决定。风险：平台没有成文的 World 存储配额，失控全靠壳的上限；V8 最大串长是真天花板，大集合必须分片；面板 RPC 与工具都在宿主 Node 进程内，大扫描会挤占主循环；宿主 storage owner 命名空间与壳的文件命名空间是两套，别混写；墓碑只覆盖壳自有文件，备份、旧日志与模型上下文里的副本仍可能复活；保留期依赖时钟，改系统时钟可绕过；dataDir 是部署级共享目录，文件隔离靠命名空间，不声称跨进程锁。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test",
+    "pnpm typecheck"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T18:00:00+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

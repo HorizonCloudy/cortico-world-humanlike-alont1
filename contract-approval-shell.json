@@ -1,0 +1,26 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制「壳基础批次」#3–#11：共享触发纯函数、壳最小 World、注入通道、只读样包端到端、写权互斥、授权三级、包覆盖升级、写超时回执、主动联系调度",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）：交付物为 world 扩展（cortico-world-humanlike-remake / id humanlike-remake / api 6），非形象包、非 bot/provider。两工具、envPromptVars、pushEvent/pushDeferred、webUi 面板与静态配置组、dataDir/botDir、面板 RPC 均在 World api 6 能力面内。WorldHost 十三成员无跨 World 控制、无权限/静默 API，写权只能单向：旧版先开则新版拒启，新版先开旧版后开则新版转只读；必须在 preflight、start、每次写前三点复读 <ctx.botDir>/config.json 的旧世界启用位，读失败 fail-closed，绝不写他人的 worlds.<id> 段，在途写带回执或结果未知中止且不重试。授权台账与主动联系硬限制由壳自管属允许范围，但须：键含包 id+版本+工具+范围+级别，过期/撤销/升级逐次核，C/B 级确认只认面板 RPC 不认模型文本，包不得自报权限，主动联系一律经壳 pushEvent 且额度/间隔/静默/退避持久化不可绕过，本批不调模型。包加载只读 dataDir 自有命名空间，realpath 前缀守卫，禁 import/eval/vm，声明式测试只解释不执行，面板转义。scope 为两个包加 pnpm-lock.yaml；样包与夹具必须在包内。",
+  "plan_file": ".scratch/humanlike-remake/spec.md",
+  "plan_sha256": "a3d553d27d282dfba07d15e097874c792846ff74bc8fcf4d863501697edcf017",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-remake/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm typecheck",
+    "pnpm test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-17T23:48:03+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

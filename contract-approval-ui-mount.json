@@ -1,0 +1,26 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "6b UI 挂载与停用联动 (#51)",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏：面板 invoke 通道、面板内 sandbox iframe、postMessage、包文件经 invoke/$file 回传、停用判据（moduleDisabledReason）、壳绘制授权确认、POST-only 参数面均落在 World api 6 能力面内（profile §4.3、§7.2、§2.5）。红线：UI 脚本只进 srcdoc，不放宽世界进程受审代码闸；停用后旧按钮必须由服务端 invoke 判据拒绝；动作携带 pack id+version+module id。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-workshop/webui/**",
+    "packages/cortico-world-humanlike-workshop/test/webui-client.test.ts"
+  ],
+  "verify_commands": [
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T14:00:00+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

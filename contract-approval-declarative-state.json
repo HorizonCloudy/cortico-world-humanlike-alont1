@@ -1,0 +1,27 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #52：声明式状态变量（类型/默认值/范围/作用域声明、壳通用管理、按 #48 五词作用域存取、导出/删除/保留期、面板显示与调整、工坊预览）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：world 扩展三份（根包 cortico-world-humanlike-alont1、壳 cortico-world-humanlike-remake、工坊 cortico-world-humanlike-workshop，cortico.api 必须精确等于 6）加纯 TS 共享库 humanlike-playbook-schema；不是形象包，也不是第四类扩展。能力面：声明式状态变量在清单里声明、壳通用管理属纯数据，可行；自有命名空间与 #48 作用域；面板 panels 与 RPC 真实存在；模型入口只有工具，无文件写入口；#48 已完成，无新平台依赖，不改共享接口。硬约束：一，三份 world 扩展 cortico.api 精确等于 6，不升 api；二，按作用域状态只落壳自己的持久层（dataDir 或壳设置文件），不得塞进 worlds.<id> 部署配置，不得依赖宿主 /api/storage 写接口；三，状态文件名不得直接拼作用域 id：PACK_ID_PATTERN 只收小写字母数字点下划线连字符，作用域 id 字符集更宽，用哈希或白名单编码；四，读写删导出全走 decideScope 一处判定，不另写规则；五，删除/导出/保留期必须纳入 #48 的级联与审计（deletion、export-audit、墓碑），文档如实写宿主事件库、模型上下文与已发消息不可撤回；六，非法声明 fail-closed（共享校验器拒绝并给错误码），坏存档不静默当空，坏封装不当合法值，越界值按 reads 规则；七，工具面变了重跑 describe 并让 files 带上 describe.json；八，同一状态的工具写与面板写要串行或幂等（writeJsonFile 只保单次写原子，读改写无锁）；九，状态不落明文密钥，不把 ctx.secret 值或 process.env 传给包代码（沿用 #36）。风险：状态文件无完整性 MAC（state.ts 不经 RecordIntegrity），同机进程可改，要防篡改就复用墓碑/审计的 HMAC；ScopedState 是一名字一封装，多作用域集合需每作用域一文件或键内映射；保留期是读/导出时判加各实现自扫，过期文件不保证已从磁盘消失，文档别写「过期即删」；面板值与状态是两套存储，别让同一语义有两份真相。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test",
+    "pnpm typecheck"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T14:30:00+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

@@ -1,0 +1,25 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "10 通用动态 UI 组件 (#55)：布局/数据/交互组件声明、绑定静态校验（面板键/状态/动作）、壳 webui 渲染、渲染预算与列表上限、授权确认由壳绘制、与 #51 沙箱的分工",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：world 扩展（壳 cortico-world-humanlike-remake 的 webUiClient 产物与面板 RPC）加纯 TS 共享库 humanlike-playbook-schema，工坊做同源预览；不是形象包，也不是第四类扩展。能力面：webUi 的 panels/invoke 与面板 RPC 路由真实存在（profile §4.3、§7.2）；平台不提供声明式 UI 渲染器（WorldWebUiDecl 无 actionViews，§4.8 第 8 条），组件必须由我们的 webui bundle 在面板内渲染；数据来自模块 reads 已声明的面板键、#52 状态与 #53 动作，全在自有代码内判定，不需要新宿主 API；授权确认由壳绘制是唯一可行路径。硬约束：一，组件类型封闭，未知组件/未知绑定静态拒绝，壳与工坊共用同一校验器；二，绑定只解析本包内已声明的面板键（且须在该模块 reads 内）、模块限定状态名与 #53 已声明动作名，跨模块歧义名与跨包引用拒绝；三，包内字符串只进文本节点，禁止 innerHTML，不开放包控制的属性/URL/CSS，授权确认窗是壳的固定组件、不可由包内容参数化或仿冒；四，按钮动作必须走与工具调用同一套写权、模块停用、作用域判定（复用 #51 requireCurrent 与 #52 decideScope），每条 RPC 带 pack id+version+module id，旧帧/旧包/停用模块拒绝，包 UI 桥的授权硬拒名单不动；五，渲染预算与列表上限是壳自己的硬常量，包只能降低（与 ruleLimits/toolLimits 同构），分页或虚拟化，禁止整份档案进 DOM，不宣称这是上游上限；六，声明式优先，自定义 HTML/SVG/JS 仍只走 #51 的 sandbox iframe，不接触面板 DOM；七，不新增宿主路由，不改 cortico.api（保持 6），不新增扩展类型，不碰形象包。风险：包内容首次进入面板 DOM，XSS 边界从 iframe 移到我们的渲染器；上游升到 world 7 时 webUi 契约需重核（api 6 钉值会让 check:extension 先拦）；面板值/状态/动作三套命名空间不同，绑定校验必须一次解析，否则壳与工坊结果分叉；授权确认是安全关键面，需回归覆盖换包、停用、旧帧重放与连点。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**"
+  ],
+  "verify_commands": [
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T17:30:00+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

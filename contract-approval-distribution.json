@@ -1,0 +1,34 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #40：独立安装与分发（remake、workshop 两个 World 在干净环境可单独安装并干装载，版本不一致给出可读拒绝）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：两个 world 扩展（cortico-world-humanlike-remake / id humanlike-remake；cortico-world-humanlike-workshop / id humanlike-workshop），cortico.api 精确等于 6，type 为 module，cortico 块、describe 与预构建 webUiClient（.js/.mjs）齐全；不是形象包、不是第四类扩展（§2.2、§2.5、§6.7、§10.1）。共享 schema 的分发以 B 为主：把 humanlike-playbook-schema 构建进各自产物，保持单一源码、两个产物，包内不再出现 workspace:/file:/link: 依赖。依据：扩展是 npm 包，安装落点是 extensions/ 这个 pnpm workspace，安装就是在其中跑 pnpm add（§1.2、§1.4）；manifest 解析器不检查 dependencies（§2.2）；main 可以是包内 .ts 或 .js（§3.1），只有 webUiClient 必须预构建 .js/.mjs（§2.2）；现态 pnpm pack 直接报 ERR_PNPM_PRIVATE_WORKSPACE_DEPENDENCY（2026-12-20 实跑），且 workspace: 在仓外不可解析。A（schema 独立发布并精确锁版本）同样合规，前提是 schema 真在 registry 上；采用 A 时干净环境验收必须针对 registry 版本跑，不能拿本地 tarball 冒充。C（bundledDependencies）不作契约路径：bundled 依赖能否被 pnpm 保留 [未核验]。硬约束：一，出包清单不得残留 workspace:/file:/link: 说明；manifest 引用的入口、describe、icon、webUiClient 必须是包内相对路径且文件存在（§2.2、§10-market-install §5）。二，两包必须能在空目录各自 pnpm add tarball 后 import 并通过 dryMountWorld（cortico/extensions/dry-mount.ts，与 check:extension 同一干装载），不依赖克隆仓库。三，版本不一致的拒绝必须写清三个版本号与下一步，不许只写「版本不兼容」；实现用进程内 globalThis 版本登记（同进程、无沙箱，§1.3）或在 <dataDir> 下带 World 前缀的原子标记（部署级共享，§4.4），在 preflight 抛出（§3.3 原样给操作者）；单包安装、陈旧标记、两种启用顺序都要有测试。四，check:extension 需要 Cortico 检出（npm 的 cortico 包不含 scripts/，§7.1），干净环境验证不得宣称跑过它。五，数据只写 <dataDir> 下带 world 前缀的命名空间，不写密钥、不读他人数据（§4.4、§4.5）。六，改版本时同步 CHANGELOG 当前版本段（§8.3，check 只提示不拦）；工具面变化则重跑 describe 并让 files 带上 describe.json（§2.7）。",
+  "plan_file": ".scratch/humanlike-remake/spec.md",
+  "plan_sha256": "4e2907f939259c0da8a501a6a994c1cd73ca206a828811657020993d3819bcad",
+  "scope": [
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "packages/humanlike-playbook-schema/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test",
+    "pnpm -C packages/humanlike-playbook-schema pack --dry-run --json",
+    "pnpm -C packages/cortico-world-humanlike-remake pack --dry-run --json",
+    "pnpm -C packages/cortico-world-humanlike-workshop pack --dry-run --json",
+    "pnpm --filter cortico-world-humanlike-remake verify:install",
+    "pnpm --filter cortico-world-humanlike-workshop verify:install",
+    "pnpm typecheck",
+    "pnpm test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T10:00:00+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

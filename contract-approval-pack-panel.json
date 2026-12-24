@@ -1,0 +1,23 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #67：壳的包管理面板（列表、选包、组合、导入、替换、卸载；四源导入复用既有守卫与授权，写操作过写权与停用判据，卸载不删包数据，同 id 覆盖显式确认）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：不是新扩展、不是形象包；是既有 world 扩展 cortico-world-humanlike-remake（id humanlike-remake，cortico.api 精确等于 6）内的面板 RPC 方法、预构建浏览器 bundle（webui/client.js）与壳内包管理逻辑及测试。平台面无缺口：WorldWebUiDecl 的 panels/invoke 都可用，面板 RPC 路由真实存在，扩展进程无沙箱可做本地文件与自有网络，dataDir 可存包与草稿，不需要任何新宿主路由。硬约束：一，不新增宿主路由、不新增扩展类型、不改 manifest 契约字段；包管理只走既有面板 RPC（POST），不得调用 /api/extensions/install|uninstall 管包，不得新增 /health 类路由，cortico.api 保持 6，webUiClient 仍指包内预构建 .js。二，不加导航灯：MODULE_LAMP_MAX = 7，现有 lamps 已用满；面板 id 用 [a-z0-9-]、不带 world 前缀、不与已登记模块面板 id 冲突；getMethods 省略即只收 POST，大文本一律 POST。三，四源导入复用既有守卫：本地 realpath+普通文件/目录+字节上限；网址先 B 级授权再私人原话核对再出网，缺端口 fail-closed，只 http/https、拒内网与 localhost、解析后再核、逐跳复核重定向、超时与字节上限、不重试；bundle 先核字节上限再走共享 parseBundle；FFA 只取文本并核 sha256；B 级确认必须走同一套授权服务与台账，不许面板自绘已授权。四，草稿、包目录、替换/卸载目标一律经真实路径守卫落在 <dataDir> 内，先守卫再建目录，草稿带 HMAC 或只存内存，不落明文密钥。五，所有写 RPC 在每个写点前复读写权闸，只读时拒绝并说明；包或模块停用时除只读查看与重新启用外一律拒绝，判据与挂载计划同一份。六，同 id 覆盖两步：plan 预览（内置包须 replaceBuiltin:true）→ 一次性令牌 → apply；令牌 5 分钟、单次、绑定提案与台账快照；预览列权限新增/移除/扩大/缩小、工具增删与授权迁移；替换台账绑定内置包版本+指纹。七，卸载只撤出组合并回收运行态，包档案（state/collections、授权、回执、替换台账、组合外数据）一律不删；只卸用户包，内置包不可卸；先移出组合并 refresh 再删目录；是否删包目录本身写进预览，不把删目录说成删数据。八，浏览器端只用 ctx.invoke，无 import、无第三方请求、无 localStorage/sessionStorage，包内容只进文本节点。九，范围只动 packages/cortico-world-humanlike-remake/**，不改共享 schema 与 lockfile（确需时重新送审），改版本同步 CHANGELOG，工具面变化才重跑 describe。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/cortico-world-humanlike-remake/**"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-remake verify:install",
+    "pnpm typecheck",
+    "pnpm test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-21T15:00:00+08:00",
+  "expires_at": "2027-03-21T23:59:59+08:00"
+}

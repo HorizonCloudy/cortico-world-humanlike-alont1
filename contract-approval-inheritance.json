@@ -1,0 +1,27 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #62：17 继承与派生（派生包记录父包 id 与版本、credits 追加不覆盖、可对比上游更新、检测合并冲突、重新签名与哈希、最终展开为独立可安装的成品包；author 是制作者身份，credits 去重固定以 HorizonCloudy、ALonT1 开头；许可与 credits 只记录不代表获得再分发许可）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏（带硬约束）。交付物类型：world 扩展（壳 cortico-world-humanlike-remake、工坊 cortico-world-humanlike-workshop）加纯 TS 共享库 humanlike-playbook-schema，三处 cortico.api 必须精确等于 6；不是形象包，也不是第四类扩展（profile §2.5、§6.7、§4.8 第 3 条、§10.1）。派生模型整体是纯数据加工坊自有工具：父包记录、credits、上游对比、合并冲突、哈希与展开都是包内数据与共享库的纯逻辑，平台面无缺口；workshop_* 工具走工坊自己的 tools()，不新增宿主可见工具、宿主路由或扩展类型（profile §4.1、§4.3、§4.4）。硬约束：一，父包查找不得假设宿主有跨扩展包注册或发现接口（profile §4.4；§4.8 第 16 条只讲 id 撞名）；内置父包只能走显式 allowedRoots、用户导入的 bundle，或由壳把内置包物化到共享 dataDir；工坊对壳的用户包根只能作为显式配置或文档化默认（壳 packsRoot 可配置而工坊看不到壳配置，packages/cortico-world-humanlike-remake/src/loader.ts:39、:107）；解析不到必须报不可达并给导入办法，不猜不静默取第一个。二，同 id 多候选必须列候选并显式选择；父包版本只接受精确 semver，不接受区间。三，派生记录不得改动 bundle 固定形状（共享包 bundle.ts:431-603 拒绝未知字段）：只能作为 playbook.yaml 的可选字段由共享 schema 显式声明，或升 BUNDLE_FORMAT_VERSION 并保留 v1/v2 读取；不得往 packMeta 塞非 author/credits/license/homepage 字段；包内旁车文件必须在共享 schema 声明，否则 undeclaredPackFiles 会拒。四，credits 只追加去重，author 是本次制作者身份，credits 固定以 HorizonCloudy、ALonT1 开头（pack-meta.ts:34、:44-60）；每项 500 字符、数组 32 项上限（meta.ts:36-38）撞限必须明确失败，不许截断。五，许可与 credits 只记录事实，不构成再分发授权；父包 license 缺失或限制性时原样显示并警告。六，重签名若做只走平台密钥面：私钥不进包、草稿、明文盘或日志（profile §4.5、§4.8 第 26–27 条），只能来自 WorldContext.secret()/部署 .env 或既有登录通道；纯数据包不需签名，含 code/scripts/ui 的派生包无有效签名壳会拒装（ADR 0006；壳 src/reviewed/install.ts:66），要么实现密钥来源并签，要么只产出纯数据派生包。七，展开成品必须通过 validatePack 且运行时不读父包；派生包用独立包 id（或显式声明替换/升级），同 id 会被 same-id-builtin/升级规则接管（壳 packs/manager.ts:701-713）。八，落盘只在 dataDir 的工坊命名空间与现有 drafts/exports 守卫内，原子写，不写壳运行时台账，不落明文密钥。九，三份包 api 精确等于 6，describe 与代码一致、files 含 describe 产物、CHANGELOG 有当前版本段（profile §2.5、§6.7、§9A）。风险：父包不可达或版本已消失时对比只能降级；内置来源依赖显式路径；credits 上限限制深链；签名依赖密钥来源；同 id 派生触发授权迁移；工坊与壳无跨进程锁。测试须覆盖票面五条加父包不可达、credits 撞限、同文件冲突、展开后独立校验与工坊往返。",
+  "plan_file": ".scratch/humanlike-remake/spec-2.0.md",
+  "plan_sha256": "050a4a8e9292c3ce4dd419f1c26d6ae8b158a6cd0b9618fd6a7d24bb97e0c6ad",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "packages/cortico-world-humanlike-remake/**",
+    "packages/cortico-world-humanlike-workshop/**",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm --filter cortico-world-humanlike-remake typecheck",
+    "pnpm --filter cortico-world-humanlike-remake test",
+    "pnpm --filter cortico-world-humanlike-workshop typecheck",
+    "pnpm --filter cortico-world-humanlike-workshop test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-20T23:23:13+08:00",
+  "expires_at": "2027-03-20T23:59:59+08:00"
+}

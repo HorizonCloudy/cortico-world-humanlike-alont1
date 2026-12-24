@@ -1,0 +1,24 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "人味重制 #2：共享 schema 包与校验器最小闭环（humanlike-playbook-schema）",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "准奏：新增纯 TS 共享库，不是扩展，不受 world/api 6 契约约束；根包 manifest 不动。scope 含 workspace 文件与 lockfile。验收含根回归与包内 typecheck/test（test 须含浏览器安全断言）。",
+  "plan_file": ".scratch/humanlike-remake/spec.md",
+  "plan_sha256": "a3d553d27d282dfba07d15e097874c792846ff74bc8fcf4d863501697edcf017",
+  "scope": [
+    "packages/humanlike-playbook-schema/**",
+    "pnpm-workspace.yaml",
+    "pnpm-lock.yaml"
+  ],
+  "verify_commands": [
+    "pnpm install --frozen-lockfile",
+    "pnpm --filter humanlike-playbook-schema typecheck",
+    "pnpm --filter humanlike-playbook-schema test",
+    "pnpm typecheck",
+    "pnpm test"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-17T22:45:24+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}

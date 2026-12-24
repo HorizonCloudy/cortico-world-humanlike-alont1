@@ -1,0 +1,28 @@
+{
+  "schema": "coopanion-forge/contract-approval@1",
+  "task": "learn #2：canonical/source 字段、满额拒绝、同主题提示、人物档案只读注入、forget 加 kind、补 ENV_PROMPT.md",
+  "platform": "cortico@0.2.21",
+  "decision": "approved",
+  "verdict": "裁决：准奏（缩减范围）。C1/C2 封驳：WorldHost 与 World 契约没有跨 World 同步读接口，跨源写前硬拦截不在本方案；事件库共享但不是状态源，最多做 advisory。C5 有条件准奏：同包内由组合根注入窄只读人物档案端口（personProfile），learn 不直接依赖 AffinityWorld。C6 准奏 learn 自有改动：canonical/source 字段、满额拒绝与 N/M 显示、同主题提示；条件：learn.json v1 向后兼容、保持原子写、补测试、重生成 describe.json。C7：forget 加 kind，消除跨 kind 误删。C8：补 learn 的 ENV_PROMPT.md，并让归类纪律进入 toPromptBlock 才有实际落点。C9：人物账号与笔记只本地保存，不回传外部搜索，日志脱敏。C10：当前源码树是 0.9.12，对外回复按 0.9.x 逐条复核。风险：同主题启发式可能误报，只有规范化 key 完全相等才硬拦，模糊匹配只提示。追加准奏（双轴审查后）：src/modules/learn/config.ts 的容量文案随行为改为满额拒绝；scripts/describe.ts 写出前归一化 CRLF，避免 describe.json 随检出平台漂移。",
+  "scope": [
+    "src/modules/learn/world.ts",
+    "src/modules/learn/ENV_PROMPT.md",
+    "src/modules/learn/config.ts",
+    "src/modules/affinity/world.ts",
+    "src/world.ts",
+    "src/compact-tools.ts",
+    "scripts/describe.ts",
+    "test/feeling.test.ts",
+    "test/learn.test.ts",
+    "describe.json"
+  ],
+  "verify_commands": [
+    "pnpm typecheck",
+    "pnpm test",
+    "pnpm describe:local",
+    "pnpm check:ui"
+  ],
+  "issued_by": "coopanion-forge-contract",
+  "issued_at": "2026-12-18T13:15:55+08:00",
+  "expires_at": "2027-03-31T23:59:59+08:00"
+}
