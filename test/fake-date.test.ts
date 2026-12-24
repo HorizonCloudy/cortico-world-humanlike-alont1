@@ -43,6 +43,24 @@ test('fake-date 偏移 0 等于真实时钟，相对时间照常推进', () => {
   assert.ok(Number(result.stdout.trim()) >= 20, '偏移后 Date.now() 仍要推进')
 })
 
+test('fake-date 保留 Date() 不带 new 的调用形态', () => {
+  const env: NodeJS.ProcessEnv = { ...process.env, FAKE_OFFSET_DAYS: '190' }
+  delete env.NODE_OPTIONS
+  const code = [
+    'const s = Date();',
+    'if (typeof s !== "string") throw new Error("Date() 应返回字符串");',
+    'if (!(new Date() instanceof Date)) throw new Error("instanceof 坏了");',
+    'if (Date.parse("2026-12-17T10:00:00Z") !== 1797501600000) throw new Error("parse 被改了");',
+    'if (new Date(0).getTime() !== 0) throw new Error("显式入参被偏移了");',
+    'console.log(new Date(s).getUTCFullYear());',
+  ].join('')
+  const result = spawnSync(process.execPath, ['--require', shim, '-e', code], { encoding: 'utf8', env })
+  assert.equal(result.status, 0, result.stderr)
+  const year = Number(result.stdout.trim())
+  const expected = new Date(nowWith('190', true)).getUTCFullYear()
+  assert.equal(year, expected)
+})
+
 test('fake-date 对非法偏移明确报错', () => {
   const env: NodeJS.ProcessEnv = { ...process.env, FAKE_OFFSET_DAYS: '不是数字' }
   delete env.NODE_OPTIONS

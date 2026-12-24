@@ -16,23 +16,24 @@ if (!Number.isFinite(days)) {
 }
 const delta = Math.round(days * 86400000);
 
-class FakeDate extends RealDate {
-  constructor(...args) {
-    if (args.length === 0) super(RealDate.now() + delta);
-    else super(...args);
-  }
-  static now() {
-    return RealDate.now() + delta;
-  }
-  static parse(...args) {
-    return RealDate.parse(...args);
-  }
-  static UTC(...args) {
-    return RealDate.UTC(...args);
-  }
-}
+// 用 Proxy 而不是 class：class 不能不带 new 调用，而原生 Date() 返回时间字符串。
+// 只替换时钟，不改 Date 的其它行为。
+const shiftedNow = () => RealDate.now() + delta;
+const FakeDate = new Proxy(RealDate, {
+  // Date() 不带 new：原生返回当前时间字符串，这里返回偏移后的时间字符串。
+  apply() {
+    return new RealDate(shiftedNow()).toString();
+  },
+  construct(target, args) {
+    return args.length === 0 ? new target(shiftedNow()) : new target(...args);
+  },
+  get(target, prop, receiver) {
+    if (prop === 'now') return shiftedNow;
+    return Reflect.get(target, prop, receiver);
+  },
+});
 
 globalThis.Date = FakeDate;
 if (process.env.FAKE_DATE_DEBUG === '1') {
-  console.error('[fake-date] now =', new RealDate(FakeDate.now()).toISOString(), 'offsetDays =', days);
+  console.error('[fake-date] now =', new RealDate(shiftedNow()).toISOString(), 'offsetDays =', days);
 }
