@@ -100,18 +100,26 @@ const PUBLIC_USER_NAMES =
 const PLACEHOLDER_NAMES = /^(?:user|username|name|yourname|your name|example)$/i
 
 const isAccountName = (raw) => {
-  const name = raw.trim()
+  // 段尾标点不算名字的一部分：Public. 与 user。都要认出是公共目录与占位词。
+  const strip = (s) => s.trim().replace(/[.,;:!?。、，；：！？]+$/, '')
+  const name = strip(raw)
   if (!name) return false
   if (/^[$%<{~*?[(.:]/.test(name)) return false
-  return !PUBLIC_USER_NAMES.test(name) && !PLACEHOLDER_NAMES.test(name)
+  const known = (s) => PUBLIC_USER_NAMES.test(s) || PLACEHOLDER_NAMES.test(s)
+  // 整段是已知公共名就否掉（All Users）。整段带正文时再看首词（Public 文档）。
+  return !known(name) && !known(strip(name.split(/\s+/)[0]))
 }
 
-// 账号名段：首字符非空白，段内允许空格（All Users、Your Name），到下一个分隔符为止。
-const ACCOUNT = String.raw`[^\s\`'"<>|)\\/][^\`'"<>|)\\/]*`
+// 段内字符：非空白、非引号括号、非路径分隔符。
+const SEG = String.raw`[^\s\`'"<>|)\\/]`
+// 账号名段。空格只在「后接一段路径或到此为止」时算段内空格，所以 All Users 收全。
+// 正文由 pathWindow 先切掉，这里不会吞进散文。
+const ACCOUNT = String.raw`${SEG}+(?: ${SEG}+(?=[\\/]|$))?`
+// 账号锚点只写一遍，user-dir 规则与 hasRealUserSegment 共用。
+const USER_ANCHOR = String.raw`(?:Users|home)[\\/]+(${ACCOUNT})`
 
 const hasRealUserSegment = (text) => {
-  // Users|home 后面的一段是账号名。
-  for (const m of text.matchAll(new RegExp(String.raw`(?:^|[\\/]+)(?:Users|home)[\\/]+(${ACCOUNT})`, 'gi'))) {
+  for (const m of text.matchAll(new RegExp(String.raw`(?:^|[\\/]+)${USER_ANCHOR}`, 'gi'))) {
     if (isAccountName(m[1])) return true
   }
   // 盘符根下紧跟 AppData 时，前面那一段是账号名。共享名与裸 AppData 不算。
@@ -121,24 +129,35 @@ const hasRealUserSegment = (text) => {
   return false
 }
 
+// 从匹配起点取一段路径，不看到行尾：否则同行后面的真实路径会污染前面的通用路径。
+// 空格规则与 ACCOUNT 一致。
+const PATH_WINDOW = new RegExp(String.raw`^[^\s\`'"<>|)]*(?: ${SEG}+(?=[\\/]|$)[^\s\`'"<>|)]*)*`)
+const pathWindow = (line, start) => PATH_WINDOW.exec(line.slice(start))?.[0] ?? ''
+
+// 盘符：大写字母任意位置都认（pathC:\Users 是真路径）；小写只在前面不是字母时认，
+// 否则 workspace:/ 与 file:/ 的尾字母会被当成盘符。
+const DRIVE = String.raw`(?:(?<![A-Za-z])[A-Za-z]|[A-Z]):[\\/]`
+
 export const RULES = [
   {
     id: 'drive-path',
-    re: /[A-Za-z]:[\\/][^\s`'"<>|)]*/g,
-    // 匹配在空格处截断，账号名可能带空格，所以从起点看到行尾。
-    level: (match, line, start) => (hasRealUserSegment(line.slice(start)) ? 'error' : 'warn'),
+    path: true,
+    re: new RegExp(String.raw`${DRIVE}[^\s\`'"<>|)]*`, 'g'),
+    level: (match, line, start) => (hasRealUserSegment(pathWindow(line, start)) ? 'error' : 'warn'),
   },
   {
     id: 'user-dir',
+    path: true,
     // 要求账号名段，放过 /home/ 这类目录说明。允许 /mnt/<盘符>/Users。
-    re: new RegExp(String.raw`[\\/]+(?:mnt[\\/]+[a-z][\\/]+)?(?:Users|home)[\\/]+(${ACCOUNT})`, 'gi'),
-    level: (match) => (hasRealUserSegment(match) ? 'error' : null),
+    re: new RegExp(String.raw`[\\/]+(?:mnt[\\/]+[a-z][\\/]+)?${USER_ANCHOR}`, 'gi'),
+    level: (match, line, start) => (hasRealUserSegment(pathWindow(line, start)) ? 'error' : null),
   },
   {
     id: 'unc-path',
+    path: true,
     // 排除 \\.\ 设备命名空间与 \\n\\t 这类转义对。
     re: /\\\\(?!\.\\)(?:\?\\UNC\\)?[A-Za-z0-9._$-]+\\(?![\\])[^\s`'"<>|)]*/gi,
-    level: (match, line, start) => (hasRealUserSegment(line.slice(start)) ? 'error' : 'warn'),
+    level: (match, line, start) => (hasRealUserSegment(pathWindow(line, start)) ? 'error' : 'warn'),
   },
   { id: 'ipv4', re: IPV4_RE, level: classifyIpv4 },
   {
@@ -156,13 +175,15 @@ export const RULES = [
   { id: 'credential-adminkey', level: 'warn', re: /\badminKey\b/g },
   {
     id: 'deploy-dir',
+    path: true,
     level: 'warn',
     re: /(?<![A-Za-z0-9])(?:\/(?:etc|srv|opt|var\/lib)\/[A-Za-z0-9._-]+|(?:Program Files|ProgramData)[\\/]|AppData[\\/](?:Local[\\/])?(?:Programs|Temp)[\\/])/g,
   },
 ]
 
 // 路径类规则跳过 URL 与 HTTP 路由上下文。file: 后面仍是本机路径，不跳过。
-const PATH_RULES = new Set(['drive-path', 'user-dir', 'unc-path', 'deploy-dir'])
+// 名单由 RULES 推导，别手抄第二份。
+const PATH_RULES = new Set(RULES.filter((rule) => rule.path).map((rule) => rule.id))
 const blank = (s) => ' '.repeat(s.length)
 const maskUrls = (line) =>
   line
@@ -178,7 +199,8 @@ export function scanLine(line) {
   for (const rule of RULES) {
     const subject = PATH_RULES.has(rule.id) ? masked : normalized
     for (const match of subject.matchAll(rule.re)) {
-      const level = typeof rule.level === 'function' ? rule.level(match[0], normalized, match.index) : rule.level
+      // level 也要看掩过的行，否则 URL 会从回调里绕回来。
+      const level = typeof rule.level === 'function' ? rule.level(match[0], subject, match.index) : rule.level
       if (!level) continue
       hits.push({
         rule: rule.id,
@@ -234,7 +256,7 @@ function git(root, args) {
 // 否则内容里的 +++ 行会被当成文件头，把后续 hunk 归到别的文件。
 export function parseAddedByFile(diff) {
   const byFile = new Map()
-  const allLines = new Set()
+  const wholeFiles = new Set() // 整份文件都算新增：新增文件，或从非候选范围重命名进来。
   let file = null
   let next = 0
   let remaining = 0
@@ -255,7 +277,7 @@ export function parseAddedByFile(diff) {
       // 纯重命名没有 +++ 头，目标路径只在这里出现。
       file = raw.slice('rename to '.length)
       if (!byFile.has(file)) byFile.set(file, new Set())
-      if (renameFrom !== null && !isCandidate(renameFrom)) allLines.add(file)
+      if (renameFrom !== null && !isCandidate(renameFrom)) wholeFiles.add(file)
       continue
     }
     if (remaining === 0 && raw.startsWith('new file mode ')) {
@@ -268,7 +290,7 @@ export function parseAddedByFile(diff) {
       if (!file) continue
       if (!byFile.has(file)) byFile.set(file, new Set())
       // 新增文件，或从非候选范围重命名进来：整份文件都算新增。
-      if (isNewFile || (renameFrom !== null && !isCandidate(renameFrom))) allLines.add(file)
+      if (isNewFile || (renameFrom !== null && !isCandidate(renameFrom))) wholeFiles.add(file)
       continue
     }
     if (raw.startsWith('@@ ')) {
@@ -278,6 +300,8 @@ export function parseAddedByFile(diff) {
       continue
     }
     if (remaining === 0 || !file) continue
+    // \ No newline at end of file 是标记行，不消费新增计数，也不能中断 hunk。
+    if (raw.startsWith('\\')) continue
     if (raw.startsWith('+')) {
       byFile.get(file).add(next++)
       remaining -= 1
@@ -288,7 +312,7 @@ export function parseAddedByFile(diff) {
       remaining = 0
     }
   }
-  return { byFile, allLines }
+  return { byFile, wholeFiles }
 }
 
 function addedLinesOf(root, baseRef) {
@@ -372,7 +396,7 @@ function main() {
       if (hit.level === 'error') {
         errors++
         if (opts.mode === 'all') failed = true
-        if (added && (added.allLines.has(file) || added.byFile.get(file)?.has(hit.line))) failed = true
+        if (added && (added.wholeFiles.has(file) || added.byFile.get(file)?.has(hit.line))) failed = true
       } else {
         warns++
       }

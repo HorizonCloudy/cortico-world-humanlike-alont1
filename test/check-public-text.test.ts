@@ -394,6 +394,51 @@ test('UTF-16 BOM 文件按 UTF-16 解码', (t) => {
   assert.notEqual(check(root, '--changed', base).status, 0)
 })
 
+test('账号名段不吞空格后的正文，协议前缀带斜杠也不算盘路径', () => {
+  for (const line of [
+    String.raw`C:\Users\Public 文档`,
+    String.raw`C:\Users\Public.`,
+    String.raw`C:\Users\Shared 文档`,
+    String.raw`C:\Users\All Users`,
+    String.raw`C:\Users\Your Name`,
+    '/home/user 文档',
+    '/home/user。',
+    'workspace:/file:/link:',
+    'file:/x',
+    'group:/private:/y',
+  ]) {
+    assert.ok(scanLine(line).every((hit) => hit.level !== 'error'), line)
+  }
+  // 协议前缀本身不产生盘路径命中。
+  assert.deepEqual(scanLine('workspace:/file:/link:'), [])
+})
+
+test('一条路径的判定不受同行其它路径或 URL 影响', () => {
+  const contaminated = scanLine(String.raw`E:\backup\ 到 /home/placeholder-user/x`)
+  const backup = contaminated.find((hit) => hit.match.startsWith('E:'))
+  assert.equal(backup?.level, 'warn', JSON.stringify(contaminated))
+  assert.ok(contaminated.some((hit) => hit.level === 'error'), '真实家目录仍要报')
+
+  for (const line of [
+    String.raw`C:\Program Files\x https://example.com/Users/placeholder-user`,
+    String.raw`C:\Users\Public 和 C:\Users\placeholder-user\x`,
+  ]) {
+    const generic = scanLine(line).filter((hit) => !hit.match.includes('placeholder-user'))
+    assert.ok(generic.every((hit) => hit.level !== 'error'), line)
+  }
+})
+
+test('--changed 旧文件无尾换行时仍判新增行', (t) => {
+  const root = fixture(t, { 'docs/a.md': '第一行' }) // 故意不写尾换行
+  const base = git(root, 'rev-parse', 'HEAD').trim()
+  write(root, 'docs/a.md', '第一行\n' + String.raw`新地址 Q:\Users\placeholder-user\new.md` + '\n')
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'append to file without trailing newline')
+  const result = check(root, '--changed', base)
+  assert.notEqual(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /docs\/a\.md:2: error drive-path/)
+})
+
 test('默认模式打印全部命中与行号但退出 0，只扫跟踪的候选文件', (t) => {
   const root = fixture(t, {
     'docs/leak.md': leaky(),
@@ -494,7 +539,7 @@ test('--changed 不因改动文件里的存量 error 失败', (t) => {
   assert.match(result.stdout, /docs\/mixed\.md:2: error drive-path/)
 })
 
-test('--changed 用 git diff -z 处理非 ASCII 文件名', (t) => {
+test('--changed 用 core.quotePath=false 处理非 ASCII 文件名', (t) => {
   const root = fixture(t, { 'docs/泄露.md': '第一行\n' })
   const base = git(root, 'rev-parse', 'HEAD').trim()
 

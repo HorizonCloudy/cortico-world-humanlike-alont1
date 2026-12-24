@@ -27,7 +27,7 @@ _Avoid_: 框架、引擎
 _Avoid_: taste 包（本语境）、插件、扩展
 
 **默认包（humanlike-default）**:
-复刻原版行为、可被同 id 新版本替换的 **Playbook**。
+复刻旧世界行为、可被同 id 新版本替换的 **Playbook**。
 
 **模块（module）**:
 **Playbook** 里按一个可感知行为划分的单元，带触发、排除、冲突、提示词与工具绑定。
