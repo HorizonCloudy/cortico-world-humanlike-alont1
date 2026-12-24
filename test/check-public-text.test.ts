@@ -22,6 +22,7 @@ const { scanLine, scanText } = (await import(pathToFileURL(script).href)) as {
 
 // 运行时拼出占位端口，提交内容里不写端口号。
 const fakePort = String(Date.now()).slice(-5)
+const fullwidthPort = fakePort.replace(/\d/g, (digit) => String.fromCharCode(0xff10 + Number(digit)))
 
 const gitConfig = [
   '-c',
@@ -62,7 +63,7 @@ function leaky(): string {
     '# 本机记录',
     String.raw`脚本 Q:\Users\placeholder-user\repo\probe.ts`,
     String.raw`临时目录 R:\placeholder-user\AppData\Local\Temp`,
-    `地址 192.0.2.10，回环 localhost:${fakePort}`,
+    `公网主机 8.8.8.8:${fakePort}，回环 localhost:${fakePort}`,
     '写入明文 .env，文件 0600，process.env 同进程可读，adminKey 不进日志',
     '部署在 /srv/placeholder-app',
   ].join('\n')
@@ -79,32 +80,136 @@ test('协议前缀与普通文本不算盘路径', () => {
   ]) {
     assert.deepEqual(scanLine(line), [], line)
   }
-  // link: 前缀本身不是盘路径，后面的 E:/x 仍是本机路径。
+  // link: 前缀本身不是盘路径，后面的 E:/x 仍是通用路径示例，降为 warn。
   assert.deepEqual(scanLine('link:E:/x').map((hit) => hit.match), ['E:/x'])
+  assert.ok(scanLine('link:E:/x').every((hit) => hit.level === 'warn'))
   assert.deepEqual(
     scanText('第一行\n第二行 link:E:/x\n').map((hit) => [hit.line, hit.match]),
     [[2, 'E:/x']],
   )
 })
 
-test('必须命中真实盘路径、IPv4 与回环端口', () => {
-  const cases: Array<[string, string]> = [
-    [String.raw`Q:\Users\placeholder-user\repo\probe.ts`, 'drive-path'],
-    [String.raw`R:\placeholder-user\AppData\Local\Temp`, 'drive-path'],
-    ['示例地址 192.0.2.10', 'ipv4'],
-    [`监听 localhost:${fakePort}`, 'loopback-port'],
-    [`回环 127.0.0.1:${fakePort}`, 'loopback-port'],
-  ]
-  for (const [line, rule] of cases) {
+test('版本号形态不报 error', () => {
+  for (const line of [
+    '## [0.7.9.1] - 2026-01-01',
+    '## v0.7.9.1',
+    '## 0.7.9.1',
+    '## 0.7.9.1 · 2026-12-14',
+    '### 0.7.9.1',
+    '版本 0.7.9.1',
+    '版本：0.7.9.1',
+    'version 0.7.9.1',
+    'release tag v0.7.9.1',
+    'https://github.com/org/repo/releases/tag/v0.7.9.1',
+    'https://example.com/v1.2.3.4/docs',
+    '`0.7.9.1`',
+    '[0.7.9.1]',
+    '1.2.3.4-rc.1',
+    '1.2.3.4+meta',
+  ]) {
+    assert.deepEqual(scanLine(line), [], line)
+  }
+  // 裸四段数字不是 error，但仍保留 warn。
+  for (const line of [
+    'Electron 32.0.0.0',
+    '0.7.9.1 已发布。',
+    'https://registry.npmjs.org/foo/-/foo-1.2.3.4.tgz',
+  ]) {
     const hits = scanLine(line)
-    assert.ok(hits.some((hit) => hit.level === 'error' && hit.rule === rule), line)
+    assert.ok(hits.length > 0, line)
+    assert.ok(hits.every((hit) => hit.level !== 'error'), line)
+  }
+})
+
+test('IPv4 error 只限公网主机位置，文档网段与私网降 warn', () => {
+  for (const line of [
+    'https://8.8.8.8',
+    `http://8.8.8.8:${fakePort}/path`,
+    `8.8.8.8:${fakePort}`,
+    'http://8.8.8.8.',
+  ]) {
+    const hits = scanLine(line)
+    assert.ok(hits.some((hit) => hit.rule === 'ipv4' && hit.level === 'error'), line)
+  }
+  for (const line of [
+    '访问地址 8.8.8.8.',
+    '访问地址 192.0.2.10.',
+    'http://192.0.2.10.',
+    '192.168.1.10',
+    '10.0.0.1',
+    '172.16.0.1',
+    '0.0.0.0',
+    '127.0.0.1',
+    '192.168.1.0/24',
+    '8.8.8.0/24',
+    '192.0.2.10',
+    '198.51.100.4',
+    '203.0.113.5',
+    '## 192.0.2.10',
+    '192.0.2.010',
+    '192.168.001.010',
+    '１９２.０.２.１０',
+  ]) {
+    const hits = scanLine(line)
+    assert.ok(hits.some((hit) => hit.rule === 'ipv4' && hit.level === 'warn'), line)
+    assert.ok(hits.every((hit) => hit.level !== 'error'), line)
+  }
+})
+
+test('回环端口大小写、全角与 [::1] 命中且降 warn', () => {
+  for (const line of [
+    `localhost:${fakePort}`,
+    `LOCALHOST:${fakePort}`,
+    `Localhost:${fakePort}`,
+    `localhost：${fakePort}`,
+    `localhost:${fullwidthPort}`,
+    `http://127.0.0.1:${fakePort}`,
+    `127.000.000.001:${fakePort}`,
+    `[::1]:${fakePort}`,
+    '[::1]',
+  ]) {
+    const hits = scanLine(line)
+    assert.ok(hits.some((hit) => hit.rule === 'loopback-port' && hit.level === 'warn'), line)
+    assert.ok(hits.every((hit) => hit.level !== 'error'), line)
   }
   assert.deepEqual(
-    scanLine(`回环 127.0.0.1:${fakePort}`).map((hit) => hit.rule),
+    scanLine(`http://127.0.0.1:${fakePort}`).map((hit) => hit.rule),
     ['loopback-port'],
   )
-  // 版本标题不是 IP。
-  assert.deepEqual(scanLine('## 0.7.9.1'), [])
+})
+
+test('本机路径 error 只限 Users/AppData 与用户目录，通用示例降 warn', () => {
+  for (const line of [
+    String.raw`Q:\Users\placeholder-user\repo\probe.ts`,
+    String.raw`R:\placeholder-user\AppData\Local\Temp`,
+    'C:/Users/placeholder-user/x',
+    String.raw`C:\\Users\\placeholder-user\\x`,
+    'file:///C:/Users/placeholder-user/x',
+    String.raw`pathC:\Users\placeholder-user\x`,
+    String.raw`1C:\Users\placeholder-user\x`,
+    'C：\\Users\\placeholder-user',
+    'Ｃ：＼Ｕｓｅｒｓ＼ｐｌａｃｅｈｏｌｄｅｒ',
+    '/Users/placeholder-user/repo/file.ts',
+    '/home/placeholder-user/repo/file.ts',
+    String.raw`\Users\placeholder-user\AppData\Local\Temp`,
+    String.raw`\\server\share\file.txt`,
+    String.raw`\\server\share\Users\placeholder-user`,
+    '＼＼server＼share＼Users＼placeholder-user',
+  ]) {
+    const hits = scanLine(line)
+    assert.ok(hits.some((hit) => hit.level === 'error'), line)
+  }
+  for (const line of [
+    String.raw`C:\Program Files\nodejs\node.exe`,
+    String.raw`C:\ProgramData\demo`,
+    'E:\\cortico-backup\\',
+    'E:/x',
+    'C:\\',
+  ]) {
+    const hits = scanLine(line)
+    assert.ok(hits.length > 0, line)
+    assert.ok(hits.every((hit) => hit.level === 'warn'), line)
+  }
 })
 
 test('凭据落盘措辞与部署目录名降为 warn', () => {
@@ -121,7 +226,7 @@ test('凭据落盘措辞与部署目录名降为 warn', () => {
   }
 })
 
-test('默认模式打印全部命中与行号但退出 0，只扫跟踪的 md 与合约 json', (t) => {
+test('默认模式打印全部命中与行号但退出 0，只扫跟踪的候选文件', (t) => {
   const root = fixture(t, {
     'docs/leak.md': leaky(),
     'notes/ignored.txt': String.raw`Q:\Users\placeholder-user\ignored.txt`,
@@ -134,24 +239,49 @@ test('默认模式打印全部命中与行号但退出 0，只扫跟踪的 md �
   const result = check(root)
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /docs\/leak\.md:2: error drive-path Q:\\Users\\placeholder-user/)
-  assert.match(result.stdout, /docs\/leak\.md:4: error ipv4 192\.0\.2\.10/)
+  assert.match(result.stdout, /docs\/leak\.md:4: error ipv4 8\.8\.8\.8/)
   assert.match(
     result.stdout,
-    new RegExp(`docs/leak\\.md:4: error loopback-port localhost:${fakePort}`),
+    new RegExp(`docs/leak\\.md:4: warn loopback-port localhost:${fakePort}`),
   )
   assert.match(result.stdout, /docs\/leak\.md:5: warn credential-mode 0600/)
   assert.match(result.stdout, /docs\/leak\.md:6: warn deploy-dir \/srv\/placeholder-app/)
   assert.match(result.stdout, /contracts\/contract-approval-demo\.json:1: error drive-path/)
   assert.doesNotMatch(result.stdout, /ignored\.txt/)
   assert.doesNotMatch(result.stdout, /untracked\.md/)
-  assert.match(result.stdout, /扫描 2 个文件：error 5 条，warn 5 条/)
+  assert.match(result.stdout, /扫描 2 个文件：error 4 条，warn 6 条/)
+})
+
+test('候选范围含大写 .MD 与跟踪 HTML，并剥掉 data: URI', (t) => {
+  const root = fixture(t, {
+    'docs/upper.MD': String.raw`Q:\Users\placeholder-user\upper.md`,
+    'docs/page.html':
+      `<style>mask: url("data:image/svg+xml,<svg d='M1.23.82.72 2.33.66.07'/>")</style>` +
+      `<img src="data:image/svg+xml,<svg d='M4.56.78.91'/>">` +
+      '<p>https://8.8.8.8</p>',
+    'notes/ignored.txt': String.raw`Q:\Users\placeholder-user\ignored.txt`,
+    'contracts/contract-approval-scope.json': JSON.stringify({
+      path: String.raw`Q:\Users\placeholder-user\c.md`,
+    }),
+  })
+
+  const result = check(root)
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /docs\/upper\.MD:1: error drive-path/)
+  assert.match(result.stdout, /docs\/page\.html:1: error ipv4 8\.8\.8\.8/)
+  assert.doesNotMatch(result.stdout, /1\.23\.82\.72|2\.33\.66\.07|4\.56\.78\.91/)
+  assert.doesNotMatch(result.stdout, /ignored\.txt/)
+  assert.match(result.stdout, /扫描 3 个文件：error 3 条，warn 0 条/)
+
+  const failed = check(root, '--all')
+  assert.notEqual(failed.status, 0)
 })
 
 test('--all 有 error 时退出非零，只有 warn 时退出 0', (t) => {
   const root = fixture(t, { 'docs/leak.md': leaky() })
   const failed = check(root, '--all')
   assert.notEqual(failed.status, 0)
-  assert.match(failed.stdout, /error 4 条，warn 5 条，未通过/)
+  assert.match(failed.stdout, /error 3 条，warn 6 条，未通过/)
 
   const warnRoot = fixture(t, { 'docs/warn.md': '文件 0600，明文 .env\n' })
   const passed = check(warnRoot, '--all')
@@ -159,7 +289,7 @@ test('--all 有 error 时退出非零，只有 warn 时退出 0', (t) => {
   assert.match(passed.stdout, /warn credential-mode 0600/)
 })
 
-test('--changed 只对改动文件里的 error 失败，既有泄露仍打印', (t) => {
+test('--changed 只对改动文件里的新增 error 失败，既有泄露仍打印', (t) => {
   const root = fixture(t, {
     'docs/legacy.md': leaky(),
     'docs/safe.md': '普通说明\n',
@@ -174,10 +304,37 @@ test('--changed 只对改动文件里的 error 失败，既有泄露仍打印', 
   assert.equal(clean.status, 0, clean.stdout + clean.stderr)
   assert.match(clean.stdout, /docs\/legacy\.md:2: error drive-path/)
 
-  write(root, 'docs/safe.md', String.raw`新地址 Q:\Users\placeholder-user\new.md` + '\n')
+  write(root, 'docs/safe.md', '普通说明\n补一行\n' + String.raw`新地址 Q:\Users\placeholder-user\new.md` + '\n')
   git(root, 'add', '-A')
   git(root, 'commit', '-q', '-m', 'leak change')
   const dirty = check(root, '--changed', base)
   assert.notEqual(dirty.status, 0)
-  assert.match(dirty.stdout, /docs\/safe\.md:1: error drive-path/)
+  assert.match(dirty.stdout, /docs\/safe\.md:3: error drive-path/)
+})
+
+test('--changed 不因改动文件里的存量 error 失败', (t) => {
+  const original = '第一行\n' + String.raw`旧路径 Q:\Users\placeholder-user\old.md` + '\n第三行\n'
+  const root = fixture(t, { 'docs/mixed.md': original })
+  const base = git(root, 'rev-parse', 'HEAD').trim()
+
+  write(root, 'docs/mixed.md', original.replace('第一行', '第一行改').replace('第三行', '第三行改'))
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'clean line edits')
+
+  const result = check(root, '--changed', base)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /docs\/mixed\.md:2: error drive-path/)
+})
+
+test('--changed 用 git diff -z 处理非 ASCII 文件名', (t) => {
+  const root = fixture(t, { 'docs/泄露.md': '第一行\n' })
+  const base = git(root, 'rev-parse', 'HEAD').trim()
+
+  write(root, 'docs/泄露.md', '第一行\n' + String.raw`新地址 Q:\Users\placeholder-user\泄露.md` + '\n')
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'non-ascii leak change')
+
+  const result = check(root, '--changed', base)
+  assert.notEqual(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /docs\/泄露\.md:2: error drive-path/)
 })
