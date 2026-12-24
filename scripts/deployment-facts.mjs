@@ -42,57 +42,65 @@ function listFiles(dir, base = dir) {
   })
 }
 
-function fail(message) {
-  console.error(`错误：${message}`)
-  process.exit(1)
+function defaultGh(args) {
+  return execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 }
 
-function fetchUpstreamTree(ownerRepo, sha) {
+export function parseUpstreamTree(raw, label = '上游') {
+  let tree
+  try {
+    tree = JSON.parse(raw)
+  } catch (error) {
+    throw new Error(`${label} git tree 不是合法 JSON：${error instanceof Error ? error.message : error}`)
+  }
+  if (tree.truncated) throw new Error(`${label} git tree 被截断，无法完整比对`)
+  const blobs = (tree.tree ?? []).filter((entry) => entry.type === 'blob' && entry.path.startsWith('src/'))
+  if (blobs.length === 0) throw new Error(`${label} git tree 不含 src/ 文件，无法比对`)
+  return new Map(blobs.map((entry) => [entry.path, entry.sha]))
+}
+
+export function fetchUpstreamTree(ownerRepo, sha, runGh = defaultGh) {
+  const label = `上游 ${ownerRepo}@${sha}`
   let raw
   try {
-    raw = execFileSync('gh', ['api', `repos/${ownerRepo}/git/trees/${encodeURIComponent(sha)}?recursive=1`], {
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-    })
+    raw = runGh(['api', `repos/${ownerRepo}/git/trees/${encodeURIComponent(sha)}?recursive=1`])
   } catch (error) {
-    fail(`gh api 取上游树失败：${error.stderr?.toString().trim() || error.message}`)
+    const stderr = error?.stderr?.toString().trim()
+    throw new Error(`gh api 取${label} 失败：${stderr || error?.message || error}`)
   }
-  const tree = JSON.parse(raw)
-  if (tree.truncated) fail('上游 git tree 被截断，无法完整比对')
-  return new Map(
-    (tree.tree ?? [])
-      .filter((entry) => entry.type === 'blob' && entry.path.startsWith('src/'))
-      .map((entry) => [entry.path, entry.sha]),
-  )
+  return parseUpstreamTree(raw, label)
 }
 
-function main() {
-  const args = process.argv.slice(2)
+export function main(args = process.argv.slice(2), runGh = defaultGh) {
+  const fail = (message) => {
+    console.error(`错误：${message}`)
+    return 1
+  }
   let deployRoot
   let upstream
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === '--upstream') {
       const ownerRepo = args[(i += 1)]
       const sha = args[(i += 1)]
-      if (!ownerRepo || !sha) fail('--upstream 需要 <owner/repo> <sha>')
+      if (!ownerRepo || !sha) return fail('--upstream 需要 <owner/repo> <sha>')
       upstream = { ownerRepo, sha }
     } else if (deployRoot === undefined) {
       deployRoot = args[i]
     } else {
-      fail(`未知参数：${args[i]}`)
+      return fail(`未知参数：${args[i]}`)
     }
   }
-  if (!deployRoot) fail('用法：node scripts/deployment-facts.mjs <部署根目录> [--upstream <owner/repo> <sha>]')
+  if (!deployRoot) return fail('用法：node scripts/deployment-facts.mjs <部署根目录> [--upstream <owner/repo> <sha>]')
 
   const root = resolve(deployRoot)
-  if (!existsSync(root) || !statSync(root).isDirectory()) fail(`部署目录不存在：${root}`)
+  if (!existsSync(root) || !statSync(root).isDirectory()) return fail(`部署目录不存在：${root}`)
   const manifestPath = join(root, 'resources', 'app', 'package.json')
-  if (!existsSync(manifestPath)) fail(`找不到 ${manifestPath}`)
+  if (!existsSync(manifestPath)) return fail(`找不到 ${manifestPath}`)
   let manifest
   try {
     manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
   } catch (error) {
-    fail(`无法解析 ${manifestPath}：${error instanceof Error ? error.message : error}`)
+    return fail(`无法解析 ${manifestPath}：${error instanceof Error ? error.message : error}`)
   }
 
   const corticoDir = join(root, 'resources', 'app', 'build', 'cortico')
@@ -104,8 +112,14 @@ function main() {
   console.log(`resources/app/build/cortico exists: ${corticoExists}`)
   console.log(`resources/app/build/cortico/src files: ${files.length}`)
 
-  if (!upstream) return
-  const upstreamMap = fetchUpstreamTree(upstream.ownerRepo, upstream.sha)
+  if (!upstream) return 0
+  console.log(`upstream: ${upstream.ownerRepo}@${upstream.sha}`)
+  let upstreamMap
+  try {
+    upstreamMap = fetchUpstreamTree(upstream.ownerRepo, upstream.sha, runGh)
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error))
+  }
   const localMap = new Map(files.map((file) => [`src/${file}`, gitBlobSha1(readFileSync(join(srcDir, file)))]))
   const { counts, details } = compareBlobShas(localMap, upstreamMap)
   console.log(`identical: ${counts.identical}`)
@@ -113,6 +127,9 @@ function main() {
   console.log(`missing: ${counts.missing}`)
   console.log(`extra: ${counts.extra}`)
   for (const detail of details) console.log(detail)
+  return 0
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main()
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = main()
+}
