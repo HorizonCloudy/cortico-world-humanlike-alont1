@@ -1,0 +1,6 @@
+#!/bin/sh
+# 钩子在提交前扫描暂存区的新增行。
+# 工作区还原后，钩子仍拦下会进入提交的新增泄露。
+# 通过时保持安静。失败时打印命中与统计。
+set -e
+exec node "$(dirname "$0")/../scripts/check-staged.mjs"

@@ -2,24 +2,29 @@
 
 本仓的 agent 协作约定。
 
-## Agent skills
+## 默认范围
 
-### Issue tracker
+根包与 packages/ 下的三个包（remake、workshop、playbook-schema）共四个包受 CI 覆盖。variants/ 的 11 个历史变体不在 CI。改动前先问用户。各分支不合并，见 docs/variants-thoughts.md:38。
 
-Issues live in GitHub Issues on the fork `HorizonCloudy/cortico-world-humanlike-alont1`. See `docs/agents/issue-tracker.md`.
+## 按场景读文档
 
-### Triage labels
+- 建票、查票、认领、加阻塞、关票前读 docs/agents/issue-tracker.md。
+- 打 triage 标签前读 docs/agents/triage-labels.md。
+- 探索代码库、写领域术语或 ADR 前读 docs/agents/domain.md。
+- 改公开文本或排查公开文本闸 error 前读 docs/agents/public-text-gate.md。
+- 改正则、启发式、分类规则或做多镜头核实前读 CODING_STANDARDS.md。
+- 跑完一轮多代理核实后读 CODING_STANDARDS.md 的台账一节。
+- 报版本、重启或验收实例前读 docs/agents/instances.md。
 
-Five canonical roles, default label strings. See `docs/agents/triage-labels.md`.
+## 验证与发布
 
-### Domain docs
-
-Single-context: root `GLOSSARY.md` + `docs/adr/`. See `docs/agents/domain.md`.
+- 提交或开 PR 前跑 `pnpm gate`。
+- 合并前跑 `pnpm pr:ready`。
+- 查日历炸弹前跑 `pnpm check:calendar`。
+- 装 git 钩子时跑 `pnpm setup:hooks`。
 
 ## 部署与子代理预检
 
-- 报部署版本前运行 `node scripts/deployment-facts.mjs <部署根目录>`；版本取 `resources/app/package.json`，不要按目录名或上游指针猜。
-- 要证明部署字节与上游一致，加 `--upstream <owner/repo> <sha>`。只有 `differ` 表示字节不同，`missing` 是构建裁剪。
+- 报部署版本前运行 `node scripts/deployment-facts.mjs <部署根目录>`。版本取 `resources/app/package.json`，不要按目录名或上游指针猜。
 - 派子代理前运行 `node scripts/agent-preflight.mjs`，把输出贴进 brief。
 - brief 里写明：干完切回 `main`。
-- 公开文本闸的 error 依据与已知限制见 `docs/agents/public-text-gate.md`。

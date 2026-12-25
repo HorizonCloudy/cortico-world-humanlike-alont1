@@ -37,7 +37,8 @@ CI 跑 `--changed`。仓里既有文档的存量 error 不拦新改动，但仍�
 6. **看起来五段的数字串**。`1.8.8.8.8:port` 不检。
 7. **无盘符的裸 AppData**。`AppData\Local\Temp` 与 `%USERPROFILE%\AppData\Local\Temp` 零命中，因为没有账号名。带 `Programs` 或 `Temp` 子目录时由 `deploy-dir` 报 warn。
 8. **非地址位置的四段小数字**。四段都小于 10 时按版本号放过。`HOST=8.8.8.8` 与 `ssh deploy@8.8.8.8` 只报 warn。
-9. **`--changed` 比的是工作区**。只 `git add` 而未提交、且工作区已还原的泄露不检。跑之前先提交。
+9. **命令行扫描器只读工作区，pre-commit 钩子读暂存区**。`--all` 与 `--changed` 只取 `git ls-files` 的工作区文件，未跟踪的新文件要先 `git add`。`--changed` 比的是工作区。pre-commit 钩子扫描暂存区的新增行。钩子在工作区还原后仍拦下暂存的新增泄露。新克隆运行 `pnpm install` 时，`prepare` 自动启用钩子。显式启用时运行 `pnpm setup:hooks`。
+10. **merge 提交不经 pre-commit**：`--no-ff` 与快进两种 merge 都不运行 `pre-commit` 钩子。CI 运行 `check-public-text --changed` 作为本仓的兜底。
 
 ## 存量命中：第三方服务地址
 
@@ -56,5 +57,5 @@ CI 跑 `--changed`。仓里既有文档的存量 error 不拦新改动，但仍�
 
 ## 回归断言
 
-断言全在 `test/check-public-text.test.ts`，30 个用例，随 `pnpm test` 跑。
+断言全在 `test/check-public-text.test.ts`，随 `pnpm test` 跑。用例以 `test/check-public-text.test.ts` 为准。
 建造期的对抗核实夹具是会话临时产物，不在仓库里，别依赖它们。

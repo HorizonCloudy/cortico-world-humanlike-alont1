@@ -71,7 +71,30 @@ export function fetchUpstreamTree(ownerRepo, sha, runGh = defaultGh) {
   return parseUpstreamTree(raw, label)
 }
 
+const USAGE = '用法：node scripts/deployment-facts.mjs <部署根目录> [--upstream <owner/repo> <sha>]'
+const HELP = `${USAGE}
+
+读取 <部署根目录>/resources/app/package.json 的版本。
+读取 <部署根目录>/resources/app/build/cortico/src 的文件清单。
+
+  --upstream <owner/repo> <sha>  用 gh api 取上游该提交的 git tree，与本地 src/ 按 git blob sha1 比对
+      identical  字节相同
+      differ     字节不同
+      missing    上游有、本地没有。应用构建会裁剪上游文件，所以 missing 不表示部署改过
+      extra      本地有、上游没有
+      只有 differ 表示字节不同
+
+  --help                         显示本帮助
+
+示例：
+  node scripts/deployment-facts.mjs <部署根目录>
+  node scripts/deployment-facts.mjs <部署根目录> --upstream <owner/repo> <sha>`
+
 export function main(args = process.argv.slice(2), runGh = defaultGh) {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(HELP)
+    return 0
+  }
   const fail = (message) => {
     console.error(`错误：${message}`)
     return 1
@@ -90,7 +113,7 @@ export function main(args = process.argv.slice(2), runGh = defaultGh) {
       return fail(`未知参数：${args[i]}`)
     }
   }
-  if (!deployRoot) return fail('用法：node scripts/deployment-facts.mjs <部署根目录> [--upstream <owner/repo> <sha>]')
+  if (!deployRoot) return fail(USAGE)
 
   const root = resolve(deployRoot)
   if (!existsSync(root) || !statSync(root).isDirectory()) return fail(`部署目录不存在：${root}`)

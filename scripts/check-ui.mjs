@@ -18,7 +18,14 @@ if (!archive) {
 } else {
   const scratch = mkdtempSync(join(root, '.ui-review-'))
   try {
-    execFileSync('tar', ['-xzf', resolve(archive), '-C', scratch])
+    // Git Bash 的 GNU tar 把 C: 当远程主机。Windows 反斜杠绝对路径在 tar 里还会被转义。bsdtar 可能没有 --force-local。
+    const gnuTar = /GNU tar/.test(execFileSync('tar', ['--version'], { encoding: 'utf8' }))
+    const tarPath = (value) => (process.platform === 'win32' ? value.replaceAll('\\', '/') : value)
+    execFileSync('tar', [
+      ...(gnuTar ? ['--force-local'] : []),
+      '-xzf', tarPath(resolve(archive)),
+      '-C', tarPath(scratch),
+    ])
     const dir = join(scratch, 'package')
     const pkg = manifest(dir)
     const expected = manifest(root)

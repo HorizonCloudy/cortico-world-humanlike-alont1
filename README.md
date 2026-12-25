@@ -164,18 +164,19 @@ pnpm add --save-exact cortico-world-humanlike-alont1@0.9.12
 
 ## 开发与致谢
 
-开发包包含测试和锁文件。用 `pnpm install --frozen-lockfile` 安装开发依赖，运行 `pnpm run typecheck`、`pnpm run build:console`、`pnpm run describe:local` 和 `pnpm test`。修改工具或控制台后请更新声明与浏览器产物。对实际压缩包再做一次隔离安装和宿主检查。
+开发包包含测试和锁文件。用 `pnpm install --frozen-lockfile` 安装开发依赖。提交或开 PR 前在仓库根运行 `pnpm gate`。修改工具或控制台后请更新声明与浏览器产物。对实际压缩包再做一次隔离安装和宿主检查。
 
-三个 workspace 包（`humanlike-playbook-schema`、`cortico-world-humanlike-remake`、`cortico-world-humanlike-workshop`）与 CI 的本地等价命令：
+`pnpm gate` 是本地与 CI 共用的门禁。它覆盖四包的 typecheck、测试、`verify:install` 与 `metrics`，还覆盖公开文本检查、`+190` 天偏移测试、`npm pack` 后的产物对比和 `check:ui`。`pnpm gate --all` 跑全矩阵，与 CI 等价。
 
-```bash
-pnpm install --frozen-lockfile
-pnpm --filter humanlike-playbook-schema typecheck && pnpm --filter humanlike-playbook-schema test
-pnpm --filter cortico-world-humanlike-remake typecheck && pnpm --filter cortico-world-humanlike-remake test
-pnpm --filter cortico-world-humanlike-workshop typecheck && pnpm --filter cortico-world-humanlike-workshop test
-pnpm --filter cortico-world-humanlike-remake metrics
-pnpm typecheck && pnpm test
-```
+| 选项 | 用途 |
+|---|---|
+| `pnpm gate` | 只跑受改动影响的套件。 |
+| `pnpm gate --all` | 跑全矩阵。 |
+| `pnpm gate --quick <测试文件>` | 只跑 typecheck 与指定的测试文件。 |
+| `pnpm gate --offset <天数>` | 只跑四包的偏移时钟测试，默认 190 天。 |
+| `pnpm gate --red-proof <源文件> <测试文件>` | 源文件要有未提交改动。脚本用 `git stash` 暂存源文件改动。测试变红后，脚本恢复改动。 |
+
+完整选项见 `pnpm gate --help`。
 
 - 八轴情绪核心来自 szhiyu 的 `cortico-world-feeling`，保留 MIT 声明于 `src/modules/feeling/inner/LICENSE`。
 - 主动搭话效用计算移植自 yaya-super 的 `cortico-world-private-companion` 0.10.1，按源文件所列版权和 MIT 许可附于 `src/modules/life/LICENSE`。

@@ -4,3 +4,8 @@ node_modules/
 *.mine-*
 .DS_Store
 preview/
+.archify/
+.scratch/
+.scratch-ui/
+.claude/
+.impeccable/

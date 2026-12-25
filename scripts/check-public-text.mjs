@@ -258,14 +258,14 @@ export function scanText(text) {
     .flatMap((line, i) => scanLine(line).map((hit) => ({ line: i + 1, ...hit })))
 }
 
-const isCandidate = (file) =>
+export const isCandidate = (file) =>
   /\.md$/i.test(file) ||
   /\.html?$/i.test(file) ||
   /(?:^|\/)contract-approval[^/]*\.json$/.test(file)
 
 // 只剥真正的 data: URI。MIME 可以为空，但 data: 后跟空格不是 URI。
 const DATA_BODY = '(?:[a-z0-9.+-]+\\/|(?=[,;]))'
-const stripDataUris = (text) =>
+export const stripDataUris = (text) =>
   text
     .replace(new RegExp(`url\\(\\s*["']?data:${DATA_BODY}[^\\r\\n)]*["']?\\s*\\)`, 'gi'), 'url()')
     .replace(new RegExp(`(=\\s*")data:${DATA_BODY}[^"\\r\\n]*"`, 'gi'), '$1"')
@@ -339,7 +339,7 @@ export function parseAddedByFile(diff) {
   return { byFile, wholeFiles }
 }
 
-function addedLinesOf(root, baseRef) {
+export function addedLinesOf(root, baseRef, cached = false) {
   const args = [
     '-c',
     'core.quotePath=false',
@@ -348,6 +348,7 @@ function addedLinesOf(root, baseRef) {
     '-c',
     'diff.mnemonicPrefix=false',
     'diff',
+    ...(cached ? ['--cached'] : []),
     '-U0',
     '-M20%',
     '--text',
@@ -355,17 +356,18 @@ function addedLinesOf(root, baseRef) {
     '--no-ext-diff',
     '--src-prefix=a/',
     '--dst-prefix=b/',
-    baseRef,
   ]
+  if (baseRef) args.push(baseRef)
   return parseAddedByFile(git(root, args))
 }
 
-const readText = (path) => {
-  const bytes = readFileSync(path)
+export const decodeText = (bytes) => {
   if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes.subarray(2))
   if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes.subarray(2))
   return bytes.toString('utf8')
 }
+
+const readText = (path) => decodeText(readFileSync(path))
 
 function parseArgs(argv) {
   const opts = { mode: 'default', baseRef: '', root: process.cwd() }
