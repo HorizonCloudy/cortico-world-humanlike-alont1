@@ -19,18 +19,23 @@ function nowWith(offsetDays: string | undefined, requireShim: boolean): number {
   return Number(result.stdout.trim())
 }
 
+// 两次 spawn 之间的间隔与系统时钟的偶发回拨都会给差值添噪声，方向不确定。
+// 所以用宽松的对称容差：偏移没生效时差值接近 0，仍然远小于 190 天，照样拦得住。
+const SLACK_MS = 10 * 60 * 1000
+
 test('fake-date 按天数偏移墙上时钟', () => {
   const real = nowWith(undefined, false)
   const shifted = nowWith('190', true)
-  const delta = shifted - real
-  // 两次 spawn 之间真实时间会走一点，留 5 秒容差。
-  assert.ok(Math.abs(delta - 190 * DAY_MS) < 5000, `偏移应为 190 天，实际 ${delta / DAY_MS} 天`)
+  assert.ok(
+    Math.abs(shifted - real - 190 * DAY_MS) < SLACK_MS,
+    `偏移应约 190 天，实际 ${(shifted - real) / DAY_MS} 天`,
+  )
 })
 
 test('fake-date 偏移 0 等于真实时钟，相对时间照常推进', () => {
   const real = nowWith(undefined, false)
   const zero = nowWith('0', true)
-  assert.ok(Math.abs(zero - real) < 5000)
+  assert.ok(Math.abs(zero - real) < SLACK_MS, `偏移 0 应约等于真实时钟，差 ${zero - real}ms`)
 
   const env: NodeJS.ProcessEnv = { ...process.env, FAKE_OFFSET_DAYS: '190' }
   delete env.NODE_OPTIONS

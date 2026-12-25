@@ -99,46 +99,89 @@ const PUBLIC_USER_NAMES =
   /^(?:Shared|Public|Default(?: User)?|All Users|defaultuser0|systemprofile|LocalService|NetworkService|Windows|ProgramData)$/i
 const PLACEHOLDER_NAMES = /^(?:user|username|name|yourname|your name|example)$/i
 
-const isAccountName = (raw) => {
-  const name = raw.trim()
+const isAccountName = (raw, terminal) => {
+  // 段尾标点不算名字的一部分：Public. 与 user。都要认出是公共目录与占位词。
+  const strip = (s) => s.trim().replace(/[.,;:!?。、，；：！？]+$/, '')
+  const name = strip(raw)
   if (!name) return false
   if (/^[$%<{~*?[(.:]/.test(name)) return false
-  return !PUBLIC_USER_NAMES.test(name) && !PLACEHOLDER_NAMES.test(name)
+  const known = (s) => PUBLIC_USER_NAMES.test(s) || PLACEHOLDER_NAMES.test(s)
+  if (known(name)) return false
+  // 只有开放式结尾才可能是「名字 + 正文」，这时才看首词。
+  // 分隔符或收尾符都表示这一段名字完整，Public Smith 就是真账号。
+  if (terminal !== 'open') return true
+  return !known(strip(name.split(/\s+/)[0]))
 }
 
-// 账号名段：首字符非空白，段内允许空格（All Users、Your Name），到下一个分隔符为止。
-const ACCOUNT = String.raw`[^\s\`'"<>|)\\/][^\`'"<>|)\\/]*`
+// 段内字符：非空白、非引号括号、非路径分隔符。
+const SEG = String.raw`[^\s\`'"<>|)\\/]`
+// 续词另排除冒号，否则「和 C:」会被当成续词，把下一条路径吞进本段。
+const CONT = String.raw`[^\s\`'"<>|)\\/:]`
+// 收尾符：闭合引号、反引号、括号、尖括号、竖线。段落在这些符号上说明名字已完整。
+const CLOSE = String.raw`[\`'"<>|)]`
+// 段边界：分隔符、行尾或收尾符。
+const AT_BOUNDARY = String.raw`(?=[\\/]|$|${CLOSE})`
+// 账号名段：收全部分隔符前的词，词数与词间空格数都不限（Alice  Jane 也是账号）。
+const ACCOUNT = String.raw`${SEG}+(?: +${CONT}+)*`
+// 账号锚点只写一遍。末尾的分隔符用前瞻判断，不吃掉，否则下一个锚点找不到自己的前置分隔符。
+const USER_ANCHOR = String.raw`(?:Users|home)[\\/]+(${ACCOUNT})`
+
+// 锚点后面的第一个字符决定这一段怎么收尾。
+const TERMINAL = new RegExp(`^(${String.raw`[\\/]`}|${CLOSE})`)
+const terminalOf = (text, end) => {
+  const at = TERMINAL.exec(text.slice(end))
+  if (at === null) return 'open'
+  return at[1] === '\\' || at[1] === '/' ? 'path' : 'quoted'
+}
+
+const anchorRe = new RegExp(String.raw`(?:^|[\\/]+)${USER_ANCHOR}`, 'gi')
+// 盘符根下紧跟 AppData 时，前面那一段是账号名。共享名与裸 AppData 不算。
+const appDataRe = new RegExp(String.raw`^[A-Za-z]:[\\/]+(${ACCOUNT})[\\/]+AppData(?=[\\/]|$)`, 'i')
 
 const hasRealUserSegment = (text) => {
-  // Users|home 后面的一段是账号名。
-  for (const m of text.matchAll(new RegExp(String.raw`(?:^|[\\/]+)(?:Users|home)[\\/]+(${ACCOUNT})`, 'gi'))) {
-    if (isAccountName(m[1])) return true
+  for (const m of text.matchAll(anchorRe)) {
+    if (isAccountName(m[1], terminalOf(text, m.index + m[0].length))) return true
   }
-  // 盘符根下紧跟 AppData 时，前面那一段是账号名。共享名与裸 AppData 不算。
-  for (const m of text.matchAll(new RegExp(String.raw`^[A-Za-z]:[\\/]+(${ACCOUNT})[\\/]+AppData(?:[\\/]|$)`, 'gi'))) {
-    if (isAccountName(m[1])) return true
-  }
-  return false
+  const appData = appDataRe.exec(text)
+  return appData !== null && isAccountName(appData[1], 'path')
 }
+
+// 从匹配起点取一段路径，不看到行尾：否则同行后面的真实路径会污染前面的通用路径。
+// 续词后面必须落到段边界，所以 `C:\Users\All Users` 这类闭合写法收全。
+const PATH_WINDOW = new RegExp(
+  String.raw`^[^\s\`'"<>|)]*(?:(?: +${CONT}+)+${AT_BOUNDARY}[^\s\`'"<>|)]*)*`,
+)
+const pathWindow = (line, start) => {
+  const taken = PATH_WINDOW.exec(line.slice(start))?.[0] ?? ''
+  // 把紧跟的收尾符带进窗口，否则 terminalOf 看不到它，完整名字会被当成开放式结尾。
+  const next = line.charAt(start + taken.length)
+  return new RegExp(CLOSE).test(next) ? taken + next : taken
+}
+
+// 盘符：大写字母任意位置都认（pathC:\Users 是真路径）；小写只在前面不是字母时认，
+// 否则 workspace:/ 与 file:/ 的尾字母会被当成盘符。
+const DRIVE = String.raw`(?:(?<![A-Za-z])[A-Za-z]|[A-Z]):[\\/]`
 
 export const RULES = [
   {
     id: 'drive-path',
-    re: /[A-Za-z]:[\\/][^\s`'"<>|)]*/g,
-    // 匹配在空格处截断，账号名可能带空格，所以从起点看到行尾。
-    level: (match, line, start) => (hasRealUserSegment(line.slice(start)) ? 'error' : 'warn'),
+    path: true,
+    re: new RegExp(String.raw`${DRIVE}[^\s\`'"<>|)]*`, 'g'),
+    level: (match, line, start) => (hasRealUserSegment(pathWindow(line, start)) ? 'error' : 'warn'),
   },
   {
     id: 'user-dir',
+    path: true,
     // 要求账号名段，放过 /home/ 这类目录说明。允许 /mnt/<盘符>/Users。
-    re: new RegExp(String.raw`[\\/]+(?:mnt[\\/]+[a-z][\\/]+)?(?:Users|home)[\\/]+(${ACCOUNT})`, 'gi'),
-    level: (match) => (hasRealUserSegment(match) ? 'error' : null),
+    re: new RegExp(String.raw`[\\/]+(?:mnt[\\/]+[a-z][\\/]+)?${USER_ANCHOR}`, 'gi'),
+    level: (match, line, start) => (hasRealUserSegment(pathWindow(line, start)) ? 'error' : null),
   },
   {
     id: 'unc-path',
+    path: true,
     // 排除 \\.\ 设备命名空间与 \\n\\t 这类转义对。
     re: /\\\\(?!\.\\)(?:\?\\UNC\\)?[A-Za-z0-9._$-]+\\(?![\\])[^\s`'"<>|)]*/gi,
-    level: (match, line, start) => (hasRealUserSegment(line.slice(start)) ? 'error' : 'warn'),
+    level: (match, line, start) => (hasRealUserSegment(pathWindow(line, start)) ? 'error' : 'warn'),
   },
   { id: 'ipv4', re: IPV4_RE, level: classifyIpv4 },
   {
@@ -156,13 +199,15 @@ export const RULES = [
   { id: 'credential-adminkey', level: 'warn', re: /\badminKey\b/g },
   {
     id: 'deploy-dir',
+    path: true,
     level: 'warn',
     re: /(?<![A-Za-z0-9])(?:\/(?:etc|srv|opt|var\/lib)\/[A-Za-z0-9._-]+|(?:Program Files|ProgramData)[\\/]|AppData[\\/](?:Local[\\/])?(?:Programs|Temp)[\\/])/g,
   },
 ]
 
 // 路径类规则跳过 URL 与 HTTP 路由上下文。file: 后面仍是本机路径，不跳过。
-const PATH_RULES = new Set(['drive-path', 'user-dir', 'unc-path', 'deploy-dir'])
+// 名单由 RULES 推导，别手抄第二份。
+const PATH_RULES = new Set(RULES.filter((rule) => rule.path).map((rule) => rule.id))
 const blank = (s) => ' '.repeat(s.length)
 const maskUrls = (line) =>
   line
@@ -178,7 +223,8 @@ export function scanLine(line) {
   for (const rule of RULES) {
     const subject = PATH_RULES.has(rule.id) ? masked : normalized
     for (const match of subject.matchAll(rule.re)) {
-      const level = typeof rule.level === 'function' ? rule.level(match[0], normalized, match.index) : rule.level
+      // level 也要看掩过的行，否则 URL 会从回调里绕回来。
+      const level = typeof rule.level === 'function' ? rule.level(match[0], subject, match.index) : rule.level
       if (!level) continue
       hits.push({
         rule: rule.id,
@@ -234,7 +280,7 @@ function git(root, args) {
 // 否则内容里的 +++ 行会被当成文件头，把后续 hunk 归到别的文件。
 export function parseAddedByFile(diff) {
   const byFile = new Map()
-  const allLines = new Set()
+  const wholeFiles = new Set() // 整份文件都算新增：新增文件，或从非候选范围重命名进来。
   let file = null
   let next = 0
   let remaining = 0
@@ -255,7 +301,7 @@ export function parseAddedByFile(diff) {
       // 纯重命名没有 +++ 头，目标路径只在这里出现。
       file = raw.slice('rename to '.length)
       if (!byFile.has(file)) byFile.set(file, new Set())
-      if (renameFrom !== null && !isCandidate(renameFrom)) allLines.add(file)
+      if (renameFrom !== null && !isCandidate(renameFrom)) wholeFiles.add(file)
       continue
     }
     if (remaining === 0 && raw.startsWith('new file mode ')) {
@@ -268,7 +314,7 @@ export function parseAddedByFile(diff) {
       if (!file) continue
       if (!byFile.has(file)) byFile.set(file, new Set())
       // 新增文件，或从非候选范围重命名进来：整份文件都算新增。
-      if (isNewFile || (renameFrom !== null && !isCandidate(renameFrom))) allLines.add(file)
+      if (isNewFile || (renameFrom !== null && !isCandidate(renameFrom))) wholeFiles.add(file)
       continue
     }
     if (raw.startsWith('@@ ')) {
@@ -278,6 +324,8 @@ export function parseAddedByFile(diff) {
       continue
     }
     if (remaining === 0 || !file) continue
+    // \ No newline at end of file 是标记行，不消费新增计数，也不能中断 hunk。
+    if (raw.startsWith('\\')) continue
     if (raw.startsWith('+')) {
       byFile.get(file).add(next++)
       remaining -= 1
@@ -288,7 +336,7 @@ export function parseAddedByFile(diff) {
       remaining = 0
     }
   }
-  return { byFile, allLines }
+  return { byFile, wholeFiles }
 }
 
 function addedLinesOf(root, baseRef) {
@@ -372,7 +420,7 @@ function main() {
       if (hit.level === 'error') {
         errors++
         if (opts.mode === 'all') failed = true
-        if (added && (added.allLines.has(file) || added.byFile.get(file)?.has(hit.line))) failed = true
+        if (added && (added.wholeFiles.has(file) || added.byFile.get(file)?.has(hit.line))) failed = true
       } else {
         warns++
       }
