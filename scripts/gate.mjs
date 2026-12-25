@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve, sep } from 'node:path'
@@ -37,8 +38,10 @@ const USAGE = `用法：pnpm gate [选项]
   --timeout <秒>        设置每步超时，默认 600 秒
   --help                显示本帮助`
 
-function git(args) {
-  const result = spawnSync('git', args, { cwd: ROOT, encoding: 'utf8' })
+function git(args, extraEnv) {
+  const options = { cwd: ROOT, encoding: 'utf8' }
+  if (extraEnv) options.env = { ...process.env, ...extraEnv }
+  const result = spawnSync('git', args, options)
   return { status: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
 }
 
@@ -62,15 +65,21 @@ export function resolveBase(explicit) {
 
 export function listChangedFiles(base) {
   const files = new Set()
-  const committed = git([...GIT_DIFF_GUARD_ARGS, '--name-only', `${base}...HEAD`])
+  const committed = git([...GIT_DIFF_GUARD_ARGS, '--name-status', '-M', '-z', `${base}...HEAD`])
   if (committed.status === 0) {
-    for (const line of committed.stdout.split(/\r?\n/)) if (line.trim()) files.add(line.trim())
+    const fields = committed.stdout.split('\0')
+    for (let i = 0; fields[i];) {
+      const kind = fields[i++][0]
+      files.add(fields[i++])
+      if (kind === 'R' || kind === 'C') files.add(fields[i++])
+    }
   }
-  const status = git(['-c', 'core.quotePath=false', 'status', '--porcelain', '--untracked-files=all'])
-  for (const line of status.stdout.split(/\r?\n/)) {
-    if (line.length < 4) continue
-    const path = line.slice(3).split(' -> ').pop()
-    if (path) files.add(path)
+  const status = git(['-c', 'core.quotePath=false', 'status', '--porcelain', '-z', '--untracked-files=all'])
+  const records = status.stdout.split('\0')
+  for (let i = 0; records[i]; i++) {
+    const flags = records[i].slice(0, 2)
+    files.add(records[i].slice(3))
+    if (flags.includes('R') || flags.includes('C')) files.add(records[++i])
   }
   return [...files]
 }
@@ -355,6 +364,82 @@ function restoreIndexEntry(srcRel, entry) {
   return ''
 }
 
+const PROOF_REF_PREFIX = 'refs/gate-red-proof/'
+const PROOF_IDENTITY = ['-c', 'user.name=gate-red-proof', '-c', 'user.email=gate-red-proof@localhost']
+
+// 自建 stash 提交并挂到私有 ref，不去碰 refs/stash 栈。
+function createProofStash(srcRel, savedIndex, marker) {
+  const scratch = mkdtempSync(join(tmpdir(), 'cortico-red-proof-'))
+  const run = (args, extraEnv) => {
+    const result = git(args, extraEnv)
+    if (result.status !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `git ${args[0]} exit ${result.status}`)
+    return result.stdout.trim()
+  }
+  try {
+    const head = run(['rev-parse', '--verify', 'HEAD'])
+    const indexTree = run(['write-tree'])
+    const tracked = run(['ls-tree', '-z', 'HEAD', '--', srcRel]).length > 0
+    const exists = existsSync(join(ROOT, srcRel))
+    const untracked = !savedIndex.entry && exists
+    const stashIndex = { GIT_INDEX_FILE: join(scratch, 'stash.index') }
+    run(['read-tree', indexTree], stashIndex)
+    if (exists && (tracked || savedIndex.entry)) run(['add', '-f', '--', srcRel], stashIndex)
+    else run(['update-index', '--force-remove', '--', srcRel], stashIndex)
+    const stashTree = run(['write-tree'], stashIndex)
+    const indexCommit = run([...PROOF_IDENTITY, 'commit-tree', indexTree, '-p', head, '-m', `index on ${marker}`])
+    const parents = [head, indexCommit]
+    if (untracked) {
+      const untrackedIndex = { GIT_INDEX_FILE: join(scratch, 'untracked.index') }
+      run(['read-tree', '--empty'], untrackedIndex)
+      run(['add', '-f', '--', srcRel], untrackedIndex)
+      const untrackedTree = run(['write-tree'], untrackedIndex)
+      parents.push(run([...PROOF_IDENTITY, 'commit-tree', untrackedTree, '-m', `untracked files on ${marker}`]))
+    }
+    const sha = run([...PROOF_IDENTITY, 'commit-tree', stashTree, ...parents.flatMap((parent) => ['-p', parent]), '-m', marker])
+    const ref = `${PROOF_REF_PREFIX}${marker}`
+    run(['update-ref', ref, sha])
+    return { sha, ref, tracked }
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+function resetProofSource(srcRel, tracked) {
+  if (tracked) {
+    const result = git(['checkout', '-q', 'HEAD', '--', srcRel])
+    return result.status === 0 ? '' : result.stderr.trim() || result.stdout.trim() || `git checkout exit ${result.status}`
+  }
+  const result = git(['update-index', '--force-remove', '--', srcRel])
+  if (result.status !== 0) return result.stderr.trim() || result.stdout.trim() || `git update-index exit ${result.status}`
+  rmSync(join(ROOT, srcRel), { force: true })
+  return ''
+}
+
+function restoreProofStash(ref, sha, srcRel, entry) {
+  const apply = git(['stash', 'apply', '-q', sha])
+  // Git 可能只恢复部分文件。即使 Git 报错，也要恢复原索引。
+  const indexError = restoreIndexEntry(srcRel, entry)
+  if (apply.status !== 0) {
+    console.log(`red-proof: FAIL 恢复失败：${srcRel}，stash ${sha}。${apply.stderr.trim() || apply.stdout.trim() || `git stash apply exit ${apply.status}`}`)
+  }
+  if (indexError) console.log(`red-proof: FAIL 恢复暂存区失败：${srcRel}，stash ${sha}。${indexError}`)
+  if (apply.status !== 0 || indexError) {
+    console.log(`red-proof: FAIL 保留 stash 引用 ${ref}。可用 git stash apply ${sha} 恢复。`)
+    return false
+  }
+
+  // 私有 ref 只属于本次运行。删除它不会移动用户 stash 栈。
+  const cleanup = git(['update-ref', '-d', ref, sha])
+  if (cleanup.status !== 0) {
+    console.log(`red-proof: FAIL 无法删除私有引用 ${ref}：${cleanup.stderr.trim() || cleanup.stdout.trim() || `git update-ref exit ${cleanup.status}`}`)
+    return false
+  }
+  console.log(`red-proof: 已恢复 ${srcRel}`)
+  return true
+}
+
 // 只认测试运行器的汇总行。进程没启动或文件损坏时没有汇总行，不能算变红。
 function ranTestFailure(stdout, stderr) {
   const output = `${stdout}\n${stderr}`.replace(/\x1b\[[0-9;]*m/g, '')
@@ -382,37 +467,25 @@ export async function redProof(src, testFile, options = {}) {
     console.log(`red-proof: FAIL 读取索引状态失败：${savedIndex.error}`)
     return 2
   }
-  const before = git(['rev-parse', '-q', '--verify', 'refs/stash']).stdout.trim()
-  const push = git(['stash', 'push', '-u', '-m', 'gate-red-proof', '--', srcRel])
-  if (push.status !== 0) {
-    console.log(`red-proof: FAIL stash 失败：${push.stderr.trim() || push.stdout.trim()}`)
+  const marker = `gate-red-proof-${randomUUID()}`
+  const created = createProofStash(srcRel, savedIndex, marker)
+  if (created.error) {
+    const indexError = restoreIndexEntry(srcRel, savedIndex.entry)
+    console.log(`red-proof: FAIL stash 失败：${srcRel}，${marker}。${created.error}`)
+    if (indexError) console.log(`red-proof: FAIL 恢复暂存区失败：${indexError}`)
     return 2
   }
-  const after = git(['rev-parse', '-q', '--verify', 'refs/stash']).stdout.trim()
-  const created = push.stdout.includes('Saved working directory') || (after !== '' && after !== before)
-  if (!created) {
-    console.log(`red-proof: FAIL 没有暂存任何改动：${push.stdout.trim()}`)
+  const { sha, ref, tracked } = created
+  const resetError = resetProofSource(srcRel, tracked)
+  if (resetError) {
+    console.log(`red-proof: FAIL 重置源文件失败：${srcRel}，stash ${sha}。${resetError}`)
+    restoreProofStash(ref, sha, srcRel, savedIndex.entry)
     return 2
   }
   console.log(`red-proof: 已暂存 ${srcRel}`)
 
-  let restored = false
-  const restoreStash = () => {
-    if (restored) return true
-    restored = true
-    const pop = git(['stash', 'pop', '-q', 'stash@{0}'])
-    if (pop.status !== 0) {
-      console.log(`red-proof: FAIL 恢复失败，请手动执行 git stash pop。${pop.stderr.trim() || pop.stdout.trim()}`)
-      return false
-    }
-    const indexError = restoreIndexEntry(srcRel, savedIndex.entry)
-    if (indexError) {
-      console.log(`red-proof: FAIL 恢复暂存区失败：${indexError}`)
-      return false
-    }
-    console.log(`red-proof: 已恢复 ${srcRel}`)
-    return true
-  }
+  let restored
+  const restoreStash = () => restored ??= restoreProofStash(ref, sha, srcRel, savedIndex.entry)
 
   let activeChild = null
   const onSignal = (signal) => {

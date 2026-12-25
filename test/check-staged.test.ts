@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { pathToFileURL } from 'node:url'
@@ -167,22 +167,46 @@ test('textconv 偏移行号时仍按暂存 blob 行号拦下新增泄露', (t) =
   assert.deepEqual([...(addedLinesOf(dir, 'HEAD', true).byFile.get('docs/a.md') ?? [])], [2])
 })
 
-test('结构断言：行号口径比较只有一处，git diff 参数统一走共享守卫', () => {
+const literalDiff = /(['"])diff\1/
+
+function scanSources(root: string) {
   const sourceExtensions = /\.(?:mjs|cjs|js|ts|tsx|py)$/
   const excluded = /(?:^|\/)(?:test|tests|docs|variants|dist|node_modules)\//
-  const files = git(repoRoot, 'ls-files', '--cached', '--others', '--exclude-standard')
-    .split(/\r?\n/)
-    .filter((file) => file && sourceExtensions.test(file) && !excluded.test(file))
-  assert.ok(files.includes('scripts/git-diff.mjs'), files.join(', '))
-  const sources = new Map(
-    files.map((file) => [file, readFileSync(join(repoRoot, file), 'utf8')] as const),
-  )
+  const files = git(root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard').split('\0')
+  const sources = new Map<string, string>()
+  for (const file of files) {
+    if (!sourceExtensions.test(file) || excluded.test(file)) continue
+    try {
+      sources.set(file, readFileSync(join(root, file), 'utf8'))
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
+    }
+  }
   const owners = (pattern: RegExp) =>
     [...sources].filter(([, text]) => pattern.test(text)).map(([file]) => file)
+  return { sources, owners }
+}
 
+test('结构断言跳过已删除脚本并识别现有脚本中的裸 diff', (t) => {
+  const dir = tempDir(t, 'humanlike-scan-')
+  git(dir, 'init', '-q', '-b', 'main')
+  const raw = "git(['diff', '--cached'])\n"
+  write(dir, 'scripts/staged.mjs', raw)
+  write(dir, 'scripts/missing.mjs', raw)
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  git(dir, 'rm', '-q', 'scripts/staged.mjs')
+  rmSync(join(dir, 'scripts/missing.mjs'))
+  write(dir, 'scripts/active.mjs', raw)
+  assert.deepEqual(scanSources(dir).owners(literalDiff), ['scripts/active.mjs'])
+})
+
+test('结构断言：行号口径比较只有一处，git diff 参数统一走共享守卫', () => {
+  const { sources, owners } = scanSources(repoRoot)
+  assert.ok(sources.has('scripts/git-diff.mjs'), [...sources.keys()].join(', '))
   assert.deepEqual(owners(/行号口径不一致/), ['scripts/git-diff.mjs'], '行号口径文案只允许一处实现')
   assert.deepEqual(owners(/(?:===|==)\s*0x0a/i), ['scripts/git-diff.mjs'], '原始字节换行计数只允许一处实现')
-  assert.deepEqual(owners(/(['"])diff\1/), ['scripts/git-diff.mjs'], '所有生产 git diff 调用必须使用共享参数')
+  assert.deepEqual(owners(literalDiff), ['scripts/git-diff.mjs'], '所有生产 git diff 调用必须使用共享参数')
 
   for (const caller of ['scripts/check-public-text.mjs', 'scripts/check-staged.mjs']) {
     const text = sources.get(caller) ?? ''
