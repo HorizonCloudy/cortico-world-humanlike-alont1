@@ -15,9 +15,10 @@ interface Hit {
 }
 
 const script = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'check-public-text.mjs')
-const { scanLine, scanText } = (await import(pathToFileURL(script).href)) as {
+const { scanLine, scanText, parseAddedByFile } = (await import(pathToFileURL(script).href)) as {
   scanLine: (line: string) => Hit[]
   scanText: (text: string) => Array<Hit & { line: number }>
+  parseAddedByFile: (diff: string) => { byFile: Map<string, Set<number>>; wholeFiles: Set<string> }
 }
 
 // 运行时拼出占位端口，提交内容里不写端口号。
@@ -637,4 +638,37 @@ test('HTML 里 metadata: 前缀不被当成 data: URI 剥掉', (t) => {
   assert.notEqual(result.status, 0, result.stdout + result.stderr)
   assert.match(result.stdout, /error ipv4 8\.8\.8\.8/)
   assert.match(result.stdout, /error drive-path/)
+})
+
+test('parseAddedByFile 解码 rename 与 +++ 头里的引号路径', () => {
+  const pure = parseAddedByFile(
+    [
+      'diff --git "a/docs/a\\"old.md" "b/docs/a\\"new.md"',
+      'similarity index 100%',
+      'rename from "docs/a\\"old.md"',
+      'rename to "docs/a\\"new.md"',
+      '',
+    ].join('\n'),
+  )
+  assert.deepEqual([...pure.wholeFiles], [])
+  assert.deepEqual([...pure.byFile.keys()], ['docs/a"new.md'])
+  assert.equal(pure.byFile.get('docs/a"new.md')?.size, 0)
+
+  const edited = parseAddedByFile(
+    [
+      'diff --git "a/docs/a\\"old.md" "b/docs/a\\"new.md"',
+      'similarity index 55%',
+      'rename from "docs/a\\"old.md"',
+      'rename to "docs/a\\"new.md"',
+      'index bcdefdc..656312c 100644',
+      '--- "a/docs/a\\"old.md"',
+      '+++ "b/docs/a\\"new.md"',
+      '@@ -4,0 +5 @@',
+      '+新增 Q:\\Users\\placeholder-user\\new.md',
+      '',
+    ].join('\n'),
+  )
+  assert.deepEqual([...edited.wholeFiles], [])
+  assert.deepEqual([...edited.byFile.keys()], ['docs/a"new.md'])
+  assert.deepEqual([...edited.byFile.get('docs/a"new.md')!], [5])
 })

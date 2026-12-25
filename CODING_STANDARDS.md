@@ -37,11 +37,11 @@
 
 示例：`pnpm ledger <run 目录> --out ../.scratch-audit/retro2/ledger.json`。不给 `--out` 时，脚本写到当前目录的 `ledger.json`。默认路径在仓库内时脚本报错，请用 `--out` 指定仓库外路径。
 
-## 多镜头核实用现成模板
+## 多镜头核实按四阶段派工
 
-做多镜头核实前读并调用现成模板，不要每轮手写脚本。现成模板在 `~/.claude/workflows/component-review.js`。仓内模板放 `.claude/workflows/`。
+做多镜头核实前按四阶段派工，不要每轮手写脚本。四个阶段是 Attack、Cluster、Verify、Synthesize。
 
-模板为 27,027 字节，带 Facts、Scope、Find、Cluster、Verify、Plan、Gap 阶段与 reportPath 参数。模板只在 anchors、verify 与 lens 设 effort: high。多镜头核实默认让 Attack、Verify、Reproduce 用 effort: high，Cluster 与 Synthesize 用 medium 或 low。返回只给不超过 1,000 字的摘要、reportPath 与 counts。全文写报告文件。
+Attack 找反例，Cluster 去重归类，Verify 做对抗核实，Synthesize 汇总成报告。Attack 与 Verify 用 effort: high，Cluster 与 Synthesize 用 medium 或 low。每阶段只返回不超过 1,000 字的摘要、reportPath 与 counts。全文写报告文件。
 
 本轮数字：
 

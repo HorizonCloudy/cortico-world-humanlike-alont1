@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { insideRepo } from './repo-paths.mjs'
 
 // 本脚本是本地与 CI 共用的门禁。步骤顺序必须与旧 CI 一致。
 // CI 调用 `pnpm gate --all`，本地默认只跑受影响套件。
@@ -83,6 +84,12 @@ export function affectedSuites(files) {
   for (const raw of files) {
     const file = raw.split('\\').join('/')
     if (isDocOnly(file)) continue
+    // 锁文件管四个包的依赖，改动它就要跑全矩阵。
+    if (file === 'pnpm-lock.yaml') {
+      for (const pkg of PACKAGES) suites.add(pkg)
+      suites.add('root')
+      continue
+    }
     if (file.startsWith('packages/humanlike-playbook-schema/')) {
       suites.add('humanlike-playbook-schema')
       suites.add('cortico-world-humanlike-remake')
@@ -245,7 +252,7 @@ function appendLimited(current, chunk) {
   return next.length > OUTPUT_LIMIT ? next.slice(-OUTPUT_LIMIT) : next
 }
 
-export function runStep(step, index, total) {
+export function runStep(step, index, total, hooks = {}) {
   return new Promise((resolveStep) => {
     const started = Date.now()
     const timeoutMs = step.timeoutMs ?? DEFAULT_TIMEOUT_MS
@@ -254,6 +261,7 @@ export function runStep(step, index, total) {
     const child = isWindows
       ? spawn(shellLine(step.command, step.args), { cwd: step.cwd, env, shell: true, windowsHide: true })
       : spawn(step.command, step.args, { cwd: step.cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    if (hooks.onChild) hooks.onChild(child)
     let stdout = ''
     let stderr = ''
     let timedOut = false
@@ -321,10 +329,43 @@ export async function runOffset(days = DEFAULT_OFFSET_DAYS, options = {}) {
   return runGate({ ...options, offset: days })
 }
 
+function readStagedEntry(srcRel) {
+  const result = git(['ls-files', '--stage', '--', srcRel])
+  if (result.status !== 0) {
+    return { error: result.stderr.trim() || result.stdout.trim() || `git ls-files exit ${result.status}` }
+  }
+  const lines = result.stdout.split(/\r?\n/).filter(Boolean)
+  if (lines.length === 0) return { entry: null }
+  if (lines.length > 1) return { error: `索引有 ${lines.length} 个阶段` }
+  const meta = lines[0].split('\t')[0]
+  const [mode, sha, stage] = meta.split(' ')
+  if (!mode || !sha || stage !== '0') return { error: `无法解析索引条目：${meta}` }
+  return { entry: { mode, sha } }
+}
+
+function restoreIndexEntry(srcRel, entry) {
+  if (entry) {
+    const result = git(['update-index', '--add', '--cacheinfo', entry.mode, entry.sha, srcRel])
+    if (result.status !== 0) return result.stderr.trim() || result.stdout.trim() || `git update-index exit ${result.status}`
+    return ''
+  }
+  const result = git(['update-index', '--force-remove', '--', srcRel])
+  if (result.status !== 0) return result.stderr.trim() || result.stdout.trim() || `git update-index exit ${result.status}`
+  return ''
+}
+
+// 只认测试运行器的汇总行。进程没启动或文件损坏时没有汇总行，不能算变红。
+function ranTestFailure(stdout, stderr) {
+  const output = `${stdout}\n${stderr}`.replace(/\x1b\[[0-9;]*m/g, '')
+  const tests = /^(?:#|ℹ) tests (\d+)\s*$/m.exec(output)
+  const fail = /^(?:#|ℹ) fail (\d+)\s*$/m.exec(output)
+  return Boolean(tests && fail && Number(tests[1]) > 0 && Number(fail[1]) > 0)
+}
+
 export async function redProof(src, testFile, options = {}) {
   const srcAbs = resolve(ROOT, src)
   const srcRel = relative(ROOT, srcAbs).split(sep).join('/')
-  if (srcRel.startsWith('..')) {
+  if (!insideRepo(ROOT, srcAbs)) {
     console.log('red-proof: FAIL 源文件必须在仓库内')
     return 2
   }
@@ -333,6 +374,11 @@ export async function redProof(src, testFile, options = {}) {
   const dirty = git(['status', '--porcelain', '--', srcRel])
   if (!dirty.stdout.trim()) {
     console.log(`red-proof: FAIL ${srcRel} 没有改动，无法证明测试变红`)
+    return 2
+  }
+  const savedIndex = readStagedEntry(srcRel)
+  if (savedIndex.error) {
+    console.log(`red-proof: FAIL 读取索引状态失败：${savedIndex.error}`)
     return 2
   }
   const before = git(['rev-parse', '-q', '--verify', 'refs/stash']).stdout.trim()
@@ -348,18 +394,45 @@ export async function redProof(src, testFile, options = {}) {
     return 2
   }
   console.log(`red-proof: 已暂存 ${srcRel}`)
+
+  let restored = false
+  const restoreStash = () => {
+    if (restored) return true
+    restored = true
+    const pop = git(['stash', 'pop', '-q', 'stash@{0}'])
+    if (pop.status !== 0) {
+      console.log(`red-proof: FAIL 恢复失败，请手动执行 git stash pop。${pop.stderr.trim() || pop.stdout.trim()}`)
+      return false
+    }
+    const indexError = restoreIndexEntry(srcRel, savedIndex.entry)
+    if (indexError) {
+      console.log(`red-proof: FAIL 恢复暂存区失败：${indexError}`)
+      return false
+    }
+    console.log(`red-proof: 已恢复 ${srcRel}`)
+    return true
+  }
+
+  let activeChild = null
+  const onSignal = (signal) => {
+    if (activeChild) killTree(activeChild)
+    const ok = restoreStash()
+    process.exit(ok ? (signal === 'SIGINT' ? 130 : 143) : 2)
+  }
+  const handlers = { SIGINT: () => onSignal('SIGINT'), SIGTERM: () => onSignal('SIGTERM') }
+  for (const [signal, handler] of Object.entries(handlers)) process.on(signal, handler)
+
   let result = { ok: false, timedOut: false }
   try {
-    result = await runStep(run, 0, 1)
+    result = await runStep(run, 0, 1, {
+      onChild: (child) => {
+        activeChild = child
+      },
+    })
   } finally {
-    // shortcut: stash pop 只恢复工作区，暂存状态要用户重新 git add。
-    const pop = git(['stash', 'pop', '-q', 'stash@{0}'])
-    if (pop.status === 0) {
-      console.log(`red-proof: 已恢复 ${srcRel}`)
-    } else {
-      console.log(`red-proof: FAIL 恢复失败，请手动执行 git stash pop。${pop.stderr.trim()}`)
-      result.restoreFailed = true
-    }
+    activeChild = null
+    if (!restoreStash()) result.restoreFailed = true
+    for (const [signal, handler] of Object.entries(handlers)) process.removeListener(signal, handler)
   }
   if (result.restoreFailed) return 2
   if (result.timedOut) {
@@ -368,6 +441,10 @@ export async function redProof(src, testFile, options = {}) {
   }
   if (result.ok) {
     console.log('red-proof: FAIL 暂存源文件后测试仍通过，证明无效')
+    return 1
+  }
+  if (!ranTestFailure(result.stdout, result.stderr)) {
+    console.log('red-proof: FAIL 测试运行器没有启动或没有报告失败的测试，不能算变红')
     return 1
   }
   console.log('red-proof: PASS 暂存源文件后测试变红，改动已恢复')

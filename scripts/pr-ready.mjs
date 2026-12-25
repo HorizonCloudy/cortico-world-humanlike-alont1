@@ -7,7 +7,8 @@ import { resolve } from 'node:path'
 
 const ROOT = resolve(fileURLToPath(new URL('../', import.meta.url)))
 const GH_ENV = { ...process.env, MSYS_NO_PATHCONV: '1', MSYS2_ARG_CONV_EXCL: '*' }
-const VIEW_FIELDS = 'number,state,mergeable,mergeStateStatus,isDraft,reviewDecision,url,statusCheckRollup'
+const VIEW_FIELDS = 'number,state,mergeable,mergeStateStatus,isDraft,reviewDecision,url,statusCheckRollup,headRefOid'
+const MAX_THREAD_PAGES = 20
 const USAGE = `用法：pnpm pr:ready [--pr <号>] [--merge --yes]
 
   默认检查当前分支的 PR。
@@ -65,21 +66,24 @@ function repoFromUrl(url) {
   return match ? `${match[1]}/${match[2]}` : null
 }
 
-function unresolvedThreads(pr) {
+function unresolvedThreads(pr, options = {}) {
+  const maxPages = options.maxPages ?? MAX_THREAD_PAGES
+  const runGh = options.gh ?? gh
   let repo = repoFromUrl(pr.url)
-  if (!repo) repo = gh(['repo', 'view', '--json', 'nameWithOwner'], { json: true }).nameWithOwner
+  if (!repo) repo = runGh(['repo', 'view', '--json', 'nameWithOwner'], { json: true }).nameWithOwner
   const [owner, name] = String(repo).split('/')
   if (!owner || !name) throw new Error(`无法识别仓库：${repo}`)
   let cursor = null
   let total = 0
   let outdated = 0
   let pages = 0
-  do {
+  let hasNextPage = true
+  while (hasNextPage && pages < maxPages) {
     const withCursor = Boolean(cursor)
     const query = `query($owner:String!,$repo:String!,$number:Int!${withCursor ? ',$cursor:String!' : ''}){repository(owner:$owner,name:$repo){pullRequest(number:$number){reviewThreads(first:100${withCursor ? ',after:$cursor' : ''}){nodes{isResolved isOutdated} pageInfo{hasNextPage endCursor}}}}}`
     const args = ['api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`, '-f', `repo=${name}`, '-F', `number=${pr.number}`]
     if (cursor) args.push('-f', `cursor=${cursor}`)
-    const data = gh(args, { json: true })
+    const data = runGh(args, { json: true })
     const connection = data?.data?.repository?.pullRequest?.reviewThreads
     if (!connection) throw new Error('GraphQL 返回缺少 reviewThreads')
     for (const thread of connection.nodes ?? []) {
@@ -87,13 +91,21 @@ function unresolvedThreads(pr) {
       total += 1
       if (thread.isOutdated) outdated += 1
     }
-    cursor = connection.pageInfo?.hasNextPage ? connection.pageInfo.endCursor : null
+    hasNextPage = Boolean(connection.pageInfo?.hasNextPage)
+    cursor = hasNextPage ? (connection.pageInfo?.endCursor ?? null) : null
     pages += 1
-  } while (cursor && pages < 20)
-  return { total, outdated }
+    if (hasNextPage && !cursor) break
+  }
+  return { total, outdated, complete: !hasNextPage, pages }
 }
 
-export function evaluate(pr) {
+export function confirmHead(pr, runGh = gh) {
+  const current = runGh(['pr', 'view', String(pr.number), '--json', 'headRefOid'], { json: true })
+  const head = current?.headRefOid ?? null
+  return { ok: Boolean(pr.headRefOid) && head === pr.headRefOid, evaluated: pr.headRefOid ?? null, current: head }
+}
+
+export function evaluate(pr, options = {}) {
   const reasons = []
   if (pr.state !== 'OPEN') reasons.push(`state ${pr.state || 'UNKNOWN'}`)
   if (pr.isDraft) reasons.push('draft PR')
@@ -123,7 +135,10 @@ export function evaluate(pr) {
 
   let threads = null
   try {
-    threads = unresolvedThreads(pr)
+    threads = unresolvedThreads(pr, options)
+    if (!threads.complete) {
+      reasons.push(`review thread 扫描不完整：只扫描前 ${threads.pages} 页，还有未扫描的线程`)
+    }
     if (threads.total > 0) {
       const extra = threads.outdated > 0 ? `，其中 ${threads.outdated} 条已过时` : ''
       reasons.push(`${threads.total} 条未解决 review thread${extra}`)
@@ -151,32 +166,19 @@ function parseArgs(argv) {
   return options
 }
 
-function main() {
-  let options
-  try {
-    options = parseArgs(process.argv.slice(2))
-  } catch (error) {
-    console.error(USAGE)
-    console.error(error.message)
-    return 2
-  }
-  if (options.help) {
-    console.log(USAGE)
-    return 0
-  }
-
+export function runPrReady(options, runGh = gh) {
   let pr
   try {
     const args = ['pr', 'view']
     if (options.pr) args.push(String(options.pr))
     args.push('--json', VIEW_FIELDS)
-    pr = gh(args, { json: true })
+    pr = runGh(args, { json: true })
   } catch (error) {
     console.log(`blocked PR: gh pr view 失败：${oneLine(error.message)}`)
     return 1
   }
 
-  const { ready, reasons, threads } = evaluate(pr)
+  const { ready, reasons, threads } = evaluate(pr, { gh: runGh })
   const label = `PR #${pr.number}`
   if (!ready) {
     console.log(`blocked ${label}: ${reasons.join(', ')}`)
@@ -191,14 +193,42 @@ function main() {
     console.log(`blocked ${label}: --merge 需要 --yes`)
     return 1
   }
+  let head
   try {
-    gh(['pr', 'merge', String(pr.number), '--merge'], { timeoutMs: 180000 })
+    head = confirmHead(pr, runGh)
+  } catch (error) {
+    console.log(`blocked ${label}: 合并前复核 head 失败：${oneLine(error.message)}`)
+    return 1
+  }
+  if (!head.ok) {
+    console.log(`blocked ${label}: head 在评估后变化（评估 ${head.evaluated ?? '未知'}，合并前 ${head.current ?? '未知'}）`)
+    return 1
+  }
+  try {
+    // GitHub 端按评估过的 head oid 校验，重读之后的变化也会被拒绝。
+    runGh(['pr', 'merge', String(pr.number), '--merge', '--match-head-commit', pr.headRefOid], { timeoutMs: 180000 })
   } catch (error) {
     console.log(`blocked ${label}: 合并失败：${oneLine(error.message)}`)
     return 1
   }
   console.log(`ready ${label}: ${passText}, 已合并`)
   return 0
+}
+
+function main() {
+  let options
+  try {
+    options = parseArgs(process.argv.slice(2))
+  } catch (error) {
+    console.error(USAGE)
+    console.error(error.message)
+    return 2
+  }
+  if (options.help) {
+    console.log(USAGE)
+    return 0
+  }
+  return runPrReady(options)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

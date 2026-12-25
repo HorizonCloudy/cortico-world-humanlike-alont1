@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { insideRepo } from './repo-paths.mjs'
 
 // 输入一个 run 目录。按 message.id 去重计 token，按 tool_use.id 计工具调用。
 // REFUTED 与 CONFIRMED 只统计 journal result 里显式的 confirmed/refuted 数组。
@@ -13,11 +14,6 @@ const USAGE = `用法：node scripts/workflow-ledger.mjs <run 目录> [--out <�
   --help        显示本帮助
 
 示例：pnpm ledger <run 目录> --out ../.scratch-audit/<round>/ledger.json`
-
-function insideRepo(file) {
-  const rel = relative(REPO_ROOT, file)
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
-}
 
 function parseJsonLines(file) {
   const lines = readFileSync(file, 'utf8').split(/\r?\n/)
@@ -336,7 +332,7 @@ function main() {
     return 2
   }
   const outPath = opts.out ? resolve(opts.out) : resolve('ledger.json')
-  if (!opts.out && insideRepo(outPath)) {
+  if (!opts.out && insideRepo(REPO_ROOT, outPath)) {
     console.error(`默认输出 ${outPath} 在仓库内。请用 --out 指定仓库外的路径。`)
     return 2
   }

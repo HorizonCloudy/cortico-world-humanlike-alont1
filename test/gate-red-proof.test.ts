@@ -1,0 +1,167 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+import { cleanEnv, git, repoRoot, tempDir, write } from './helpers/git-fixture.ts'
+
+const gateScript = join(repoRoot, 'scripts', 'gate.mjs')
+const repoPaths = join(repoRoot, 'scripts', 'repo-paths.mjs')
+
+function installGate(dir: string): void {
+  mkdirSync(join(dir, 'scripts'), { recursive: true })
+  copyFileSync(gateScript, join(dir, 'scripts', 'gate.mjs'))
+  copyFileSync(repoPaths, join(dir, 'scripts', 'repo-paths.mjs'))
+}
+
+function plainTest(importPath: string): string {
+  return [
+    "import assert from 'node:assert/strict'",
+    "import test from 'node:test'",
+    `import { value } from '${importPath}'`,
+    "test('expects two', () => { assert.equal(value, 2) })",
+    '',
+  ].join('\n')
+}
+
+function slowTest(importPath: string): string {
+  return [
+    "import assert from 'node:assert/strict'",
+    "import { writeFileSync } from 'node:fs'",
+    "import test from 'node:test'",
+    `import { value } from '${importPath}'`,
+    "test('slow', async () => {",
+    '  writeFileSync(process.env.CHILD_PID_FILE, String(process.pid))',
+    '  await new Promise((resolve) => setTimeout(resolve, 5000))',
+    '  assert.equal(value, 2)',
+    '})',
+    '',
+  ].join('\n')
+}
+
+// HEAD 是 value=1。暂存 value=2，工作区改 value=3，形成半暂存状态。
+function proofRepo(t: TestContext, options: { src?: string; slow?: boolean } = {}): string {
+  const src = options.src ?? 'src.mjs'
+  const importPath = src === 'src.mjs' ? '../src.mjs' : '../..cache/src.mjs'
+  const dir = tempDir(t, 'humanlike-red-proof-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, src, 'export const value = 1\n')
+  write(dir, 'other.txt', 'a\n')
+  write(dir, 'test/red.test.mjs', options.slow ? slowTest(importPath) : plainTest(importPath))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  write(dir, src, 'export const value = 2\n')
+  git(dir, 'add', '--', src)
+  write(dir, src, 'export const value = 3\n')
+  write(dir, 'other.txt', 'b\n')
+  git(dir, 'add', '--', 'other.txt')
+  return dir
+}
+
+function runGate(dir: string, args: string[], env: NodeJS.ProcessEnv = cleanEnv) {
+  return spawnSync(process.execPath, [join(dir, 'scripts', 'gate.mjs'), ...args], {
+    cwd: dir,
+    encoding: 'utf8',
+    env,
+  })
+}
+
+function assertHalfStagedRestored(dir: string): void {
+  const status = git(dir, 'status', '--porcelain')
+  assert.match(status, /^MM src\.mjs$/m, status)
+  assert.match(status, /^M  other\.txt$/m, status)
+  assert.equal(git(dir, 'show', ':src.mjs'), 'export const value = 2\n')
+  assert.equal(readFileSync(join(dir, 'src.mjs'), 'utf8'), 'export const value = 3\n')
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
+}
+
+test('red-proof 接受仓内 ..cache 子目录的源文件', (t) => {
+  const dir = proofRepo(t, { src: '..cache/src.mjs' })
+  const result = runGate(dir, ['--red-proof', '..cache/src.mjs', 'test/red.test.mjs'])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.doesNotMatch(result.stdout, /源文件必须在仓库内/)
+  assert.match(result.stdout, /red-proof: PASS/)
+  assert.equal(git(dir, 'show', ':..cache/src.mjs'), 'export const value = 2\n')
+  assert.equal(readFileSync(join(dir, '..cache', 'src.mjs'), 'utf8'), 'export const value = 3\n')
+})
+
+test('red-proof 仍拒绝真正的仓外路径', (t) => {
+  const base = tempDir(t, 'humanlike-red-proof-outside-')
+  const dir = join(base, 'repo')
+  mkdirSync(dir)
+  installGate(dir)
+  const result = runGate(dir, ['--red-proof', '../outside/src.mjs', 'test/red.test.mjs'])
+  assert.equal(result.status, 2, result.stdout + result.stderr)
+  assert.match(result.stdout, /源文件必须在仓库内/)
+})
+
+test('red-proof 恢复半暂存索引与无关暂存', (t) => {
+  const dir = proofRepo(t)
+  assert.match(git(dir, 'status', '--porcelain'), /^MM src\.mjs$/m)
+  const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: 已暂存 src\.mjs/)
+  assert.match(result.stdout, /red-proof: 已恢复 src\.mjs/)
+  assert.match(result.stdout, /red-proof: PASS/)
+  assertHalfStagedRestored(dir)
+})
+
+function signalProof(t: TestContext, signal: 'SIGINT' | 'SIGTERM', expected: number): void {
+  const dir = proofRepo(t, { slow: true })
+  const scratch = tempDir(t, 'humanlike-interrupt-')
+  const preload = join(scratch, 'interrupt.cjs').replaceAll('\\', '/')
+  writeFileSync(
+    preload,
+    [
+      "const fs = require('node:fs')",
+      "const entry = process.argv[1] || ''",
+      "if (entry.endsWith('gate.mjs')) {",
+      '  const file = process.env.INTERRUPT_WHEN_FILE',
+      "  const signal = process.env.INTERRUPT_SIGNAL || 'SIGINT'",
+      '  const timer = setInterval(() => {',
+      '    if (file && fs.existsSync(file)) {',
+      '      clearInterval(timer)',
+      '      process.emit(signal)',
+      '    }',
+      '  }, 25)',
+      '  timer.unref()',
+      '}',
+      '',
+    ].join('\n'),
+  )
+  const pidFile = join(scratch, 'child.pid')
+  const env = {
+    ...cleanEnv,
+    NODE_OPTIONS: `--require ${preload}`,
+    INTERRUPT_WHEN_FILE: pidFile,
+    CHILD_PID_FILE: pidFile,
+    INTERRUPT_SIGNAL: signal,
+  }
+  const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'], env)
+  assert.equal(result.status, expected, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: 已暂存 src\.mjs/)
+  assert.match(result.stdout, /red-proof: 已恢复 src\.mjs/)
+  assert.equal(existsSync(pidFile), true, result.stdout + result.stderr)
+  const pid = Number(readFileSync(pidFile, 'utf8').trim())
+  assert.ok(Number.isInteger(pid) && pid > 0)
+  assert.equal(isAlive(pid), false)
+  assertHalfStagedRestored(dir)
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+test('SIGINT 中断 red-proof 时恢复暂存改动并结束子进程', (t) => {
+  signalProof(t, 'SIGINT', 130)
+})
+
+test('SIGTERM 中断 red-proof 时恢复暂存改动并结束子进程', (t) => {
+  signalProof(t, 'SIGTERM', 143)
+})

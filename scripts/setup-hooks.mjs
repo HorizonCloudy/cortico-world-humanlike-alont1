@@ -64,19 +64,24 @@ function main() {
   // 只在本仓根设置钩子。安装副本与 npm pack 解包处不做任何事。
   if (!samePath(top.stdout.trim(), root)) return skip('当前目录不是仓根')
   if (!existsSync(join(root, '.githooks', 'pre-commit'))) return skip('缺少 .githooks/pre-commit')
-  // 只读仓内配置。宿主全局值不阻挡本仓启用钩子。
-  const current = runGit(['config', '--local', '--get', 'core.hooksPath'])
+  // 读生效值并保留 include。本地配置里的值保留，宿主全局值不阻挡本仓启用钩子。
+  const current = runGit(['config', '--show-scope', '--get', 'core.hooksPath'])
   if (current.status !== 0 && current.status !== 1) {
     console.error(`读取 core.hooksPath 失败：${reasonOf(current)}`)
     return 1
   }
   if (current.status === 0) {
-    const value = current.stdout.trim()
-    // 已有自定义钩子路径时保留原值，不覆盖 husky 等用户配置。
-    if (!samePath(resolve(root, value), join(root, '.githooks'))) {
-      console.log(`core.hooksPath 已有值 ${value || '空值'}，保留原值。`)
+    const line = current.stdout.replace(/\r?\n$/, '')
+    const tab = line.indexOf('\t')
+    const scope = tab === -1 ? '' : line.slice(0, tab)
+    const value = tab === -1 ? line : line.slice(tab + 1)
+    if (scope !== 'global' && scope !== 'system') {
+      // 已有自定义钩子路径时保留原值，不覆盖 husky 等用户配置。
+      if (!samePath(resolve(root, value), join(root, '.githooks'))) {
+        console.log(`core.hooksPath 已有值 ${value || '空值'}，保留原值。`)
+      }
+      return 0
     }
-    return 0
   }
   const write = runGit(['config', '--local', 'core.hooksPath', '.githooks'])
   if (write.status !== 0) {

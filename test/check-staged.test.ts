@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+import { pathToFileURL } from 'node:url'
+import { cleanEnv, git, repoRoot, tempDir, write } from './helpers/git-fixture.ts'
+
+const script = join(repoRoot, 'scripts', 'check-staged.mjs')
+const publicText = join(repoRoot, 'scripts', 'check-public-text.mjs')
+const { addedLinesOf, decodeGitPath, isCandidate } = (await import(pathToFileURL(publicText).href)) as {
+  addedLinesOf: (root: string, baseRef: string | null, cached?: boolean) => {
+    byFile: Map<string, Set<number>>
+    wholeFiles: Set<string>
+  }
+  decodeGitPath: (raw: string) => string
+  isCandidate: (file: string) => boolean
+}
+
+const leakLine = (tag: string) => `旧行 Q:\\Users\\placeholder-user\\${tag}.md`
+const filler = ['二', '三', '四']
+
+function runCheckStaged(cwd: string) {
+  return spawnSync(process.execPath, [script], { cwd, encoding: 'utf8', env: cleanEnv })
+}
+
+function addIndexEntry(dir: string, sha: string, file: string): void {
+  const result = spawnSync(
+    'git',
+    ['-c', 'user.name=hook-fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'core.protectNTFS=false', 'update-index', '--add', '--cacheinfo', '100644', sha, file],
+    { cwd: dir, encoding: 'utf8', env: cleanEnv },
+  )
+  assert.equal(result.status, 0, result.stderr)
+}
+
+function hashBlob(dir: string, scratch: string, name: string, content: string | Buffer): string {
+  const file = join(scratch, name)
+  writeFileSync(file, content)
+  return git(dir, 'hash-object', '-w', file).trim()
+}
+
+// Windows 工作区不能建带双引号的文件。这里用 update-index 直接构造两个带引号的路径。
+function quotedRenameRepo(t: TestContext, oldBody: string, newBody: string): string {
+  const dir = tempDir(t, 'humanlike-quoted-')
+  const scratch = tempDir(t, 'humanlike-quoted-blob-')
+  git(dir, 'init', '-q', '-b', 'main')
+  const oldBlob = hashBlob(dir, scratch, 'old', oldBody)
+  const newBlob = hashBlob(dir, scratch, 'new', newBody)
+  addIndexEntry(dir, oldBlob, 'docs/a"old.md')
+  const base = git(dir, 'commit-tree', git(dir, 'write-tree').trim(), '-m', 'base').trim()
+  git(dir, 'update-ref', 'refs/heads/main', base)
+  git(dir, 'rm', '--cached', '-q', '--', 'docs/a"old.md')
+  addIndexEntry(dir, newBlob, 'docs/a"new.md')
+  return dir
+}
+
+test('decodeGitPath 解码引号、制表符、反斜杠与八进制字节', () => {
+  assert.equal(decodeGitPath('"docs/a\\"b.md"'), 'docs/a"b.md')
+  assert.equal(decodeGitPath('"docs/a\\tb.md"'), 'docs/a\tb.md')
+  assert.equal(decodeGitPath('"docs/a\\\\b.md"'), 'docs/a\\b.md')
+  assert.equal(decodeGitPath('"docs/\\344\\270\\255.md"'), 'docs/中.md')
+  assert.equal(decodeGitPath('docs/plain.md'), 'docs/plain.md')
+})
+
+test('带引号候选文件之间的 R100 改名零新增行时退 0', (t) => {
+  const body = [leakLine('old'), ...filler].join('\n') + '\n'
+  const dir = quotedRenameRepo(t, body, body)
+  const parsed = addedLinesOf(dir, 'HEAD', true)
+  assert.deepEqual([...parsed.wholeFiles], [])
+  assert.deepEqual([...parsed.byFile.keys()], ['docs/a"new.md'])
+  assert.equal(parsed.byFile.get('docs/a"new.md')?.size, 0)
+  assert.equal(isCandidate('docs/a"new.md'), true)
+
+  const result = runCheckStaged(dir)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+})
+
+test('带引号改名只把真实新增行算新增，退 1', (t) => {
+  const oldBody = [leakLine('old'), ...filler].join('\n') + '\n'
+  const newBody = [leakLine('old'), ...filler, leakLine('new')].join('\n') + '\n'
+  const dir = quotedRenameRepo(t, oldBody, newBody)
+
+  const result = runCheckStaged(dir)
+  assert.notEqual(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /docs\/a"new\.md:5: error drive-path/)
+  assert.doesNotMatch(result.stdout, /docs\/a"new\.md:1: error/)
+})
+
+test('带引号的新增文件仍按整份新增扫描', (t) => {
+  const dir = tempDir(t, 'humanlike-quoted-new-')
+  const scratch = tempDir(t, 'humanlike-quoted-new-blob-')
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, 'base.txt', 'base\n')
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  const blob = hashBlob(dir, scratch, 'leak', `${leakLine('quoted-new')}\n`)
+  addIndexEntry(dir, blob, 'docs/a"new.md')
+
+  const result = runCheckStaged(dir)
+  assert.notEqual(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /docs\/a"new\.md:1: error drive-path/)
+})
+
+test('UTF-16 行号口径不一致时 fail-closed', (t) => {
+  const dir = tempDir(t, 'humanlike-u16-')
+  git(dir, 'init', '-q', '-b', 'main')
+  const encode = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')])
+  // U+010A 的 UTF-16LE 低字节是 0x0A，git 的原始字节行号会比解码后多算一行。
+  write(dir, 'docs/u.md', encode('A\u010AB\nold\n'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  write(dir, 'docs/u.md', encode(`A\u010AB\n${leakLine('u16')}\nold\n`))
+  git(dir, 'add', '-A')
+
+  const result = runCheckStaged(dir)
+  assert.notEqual(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /docs\/u\.md: 行号口径不一致/)
+  assert.match(result.stdout, /未通过/)
+})
+
+test('UTF-16 行号口径一致时仍拦下新增泄露', (t) => {
+  const dir = tempDir(t, 'humanlike-u16-ok-')
+  git(dir, 'init', '-q', '-b', 'main')
+  const encode = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')])
+  write(dir, 'docs/u.md', encode('第一行\nold\n'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  write(dir, 'docs/u.md', encode(`第一行\n${leakLine('u16-ok')}\nold\n`))
+  git(dir, 'add', '-A')
+
+  const result = runCheckStaged(dir)
+  assert.notEqual(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /docs\/u\.md:2: error drive-path/)
+  assert.doesNotMatch(result.stdout, /行号口径不一致/)
+})
