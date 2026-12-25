@@ -109,7 +109,7 @@ test('red-proof 恢复半暂存索引与无关暂存', (t) => {
 
 function signalProof(t: TestContext, signal: 'SIGINT' | 'SIGTERM', expected: number): void {
   const dir = proofRepo(t, { slow: true })
-  const scratch = tempDir(t, 'humanlike-interrupt-')
+  const scratch = tempDir(t, 'humanlike interrupt-')
   const preload = join(scratch, 'interrupt.cjs').replaceAll('\\', '/')
   writeFileSync(
     preload,
@@ -131,9 +131,11 @@ function signalProof(t: TestContext, signal: 'SIGINT' | 'SIGTERM', expected: num
     ].join('\n'),
   )
   const pidFile = join(scratch, 'child.pid')
+  // NODE_OPTIONS 按空格拆分参数，含空格的路径必须加引号。
+  const quoted = /\s/.test(preload) ? `"${preload}"` : preload
   const env = {
     ...cleanEnv,
-    NODE_OPTIONS: `--require ${preload}`,
+    NODE_OPTIONS: `--require ${quoted}`,
     INTERRUPT_WHEN_FILE: pidFile,
     CHILD_PID_FILE: pidFile,
     INTERRUPT_SIGNAL: signal,

@@ -28,7 +28,7 @@ interface ThreadPage {
 }
 
 const script = join(repoRoot, 'scripts', 'pr-ready.mjs')
-const { evaluate, confirmHead, runPrReady } = (await import(pathToFileURL(script).href)) as {
+const { evaluate, confirmHead, runPrReady, parseArgs } = (await import(pathToFileURL(script).href)) as {
   evaluate: (
     pr: Pr,
     options?: { maxPages?: number; gh?: (args: string[], options?: Record<string, unknown>) => unknown },
@@ -38,9 +38,10 @@ const { evaluate, confirmHead, runPrReady } = (await import(pathToFileURL(script
     runGh?: (args: string[], options?: Record<string, unknown>) => unknown,
   ) => { ok: boolean; evaluated: string | null; current: string | null }
   runPrReady: (
-    options: { pr: number | null; merge: boolean; yes: boolean },
+    options: { pr?: number | null; merge: boolean; yes: boolean },
     runGh?: (args: string[], options?: Record<string, unknown>) => unknown,
   ) => number
+  parseArgs: (argv: string[]) => { pr?: number; merge: boolean; yes: boolean; help: boolean }
 }
 
 const HEAD = 'aaa111'
@@ -203,4 +204,44 @@ test('合并前重读发现 head 变化时提前拒绝且不调用合并', () =>
   assert.match(out, /head 在评估后变化/)
   assert.match(out, /评估 aaa111，合并前 bbb222/)
   assert.equal(calls.some((args) => args[0] === 'pr' && args[1] === 'merge'), false)
+})
+
+test('parseArgs 只接受正的安全整数并说明拒绝原因', () => {
+  for (const [args, reason] of [
+    [['--pr', '0'], /需要正数/],
+    [['--pr', '-1'], /需要正数/],
+    [['--pr', '1.5'], /需要整数/],
+    [['--pr', 'NaN'], /正的安全整数/],
+    [['--pr', '9007199254740993'], /超出安全整数范围/],
+    [['--pr'], /缺少 PR 号/],
+  ] as const) {
+    assert.throws(() => parseArgs([...args]), reason, args.join(' '))
+  }
+  assert.deepEqual(parseArgs(['--pr', '87', '--merge', '--yes']), {
+    pr: 87,
+    merge: true,
+    yes: true,
+    help: false,
+  })
+  assert.equal(parseArgs([]).pr, undefined)
+})
+
+test('无效 --pr 被拒绝且不调用任何 view 或 merge', () => {
+  for (const pr of [0, -1, 1.5, Number.NaN, 9007199254740992]) {
+    const { stub, calls } = makeStub()
+    const { value, out } = capture(() => runPrReady({ pr, merge: true, yes: true }, stub))
+    assert.deepEqual(calls, [], `--pr ${pr} 不应调用 gh：${out}`)
+    assert.equal(value, 2, `--pr ${pr}：${out}`)
+    assert.match(out, /blocked PR: --pr /)
+  }
+})
+
+test('不传 --pr 时回落到当前分支的 PR', () => {
+  const { stub, calls } = makeStub()
+  const { value, out } = capture(() => runPrReady({ merge: false, yes: false }, stub))
+  assert.equal(value, 0, out)
+  assert.equal(calls[0].length, 4)
+  assert.deepEqual(calls[0].slice(0, 3), ['pr', 'view', '--json'])
+  assert.match(calls[0][3], /number/)
+  assert.equal(calls.some((args) => args.includes('87')), false)
 })

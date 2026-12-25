@@ -394,6 +394,8 @@ export function addedLinesOf(root, baseRef, cached = false) {
     '--text',
     '--no-color',
     '--no-ext-diff',
+    // textconv 会改写内容，行号就不再属于暂存 blob 本身。
+    '--no-textconv',
     '--src-prefix=a/',
     '--dst-prefix=b/',
   ]

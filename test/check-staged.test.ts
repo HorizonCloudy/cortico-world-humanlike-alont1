@@ -133,3 +133,33 @@ test('UTF-16 行号口径一致时仍拦下新增泄露', (t) => {
   assert.match(result.stdout, /docs\/u\.md:2: error drive-path/)
   assert.doesNotMatch(result.stdout, /行号口径不一致/)
 })
+
+test('textconv 偏移行号时仍按暂存 blob 行号拦下新增泄露', (t) => {
+  const dir = tempDir(t, 'humanlike-textconv-')
+  const scratch = tempDir(t, 'humanlike-textconv-cmd-')
+  const prepend = join(scratch, 'prepend.cjs')
+  writeFileSync(
+    prepend,
+    "const fs = require('node:fs')\nprocess.stdout.write('prepended\\n')\nprocess.stdout.write(fs.readFileSync(process.argv[2]))\n",
+  )
+  const quote = (path: string) => `"${path.replaceAll('\\', '/')}"`
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, '.gitattributes', 'docs/*.md diff=prepend\n')
+  write(dir, 'docs/a.md', '第一行\n第三行\n')
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  git(dir, 'config', 'diff.prepend.textconv', `${quote(process.execPath)} ${quote(prepend)}`)
+
+  write(dir, 'docs/a.md', `第一行\n${leakLine('textconv')}\n第三行\n`)
+  git(dir, 'add', '-A')
+
+  // textconv 在开头加一行，git 会把真实第 2 行的新增报成第 3 行。
+  const shifted = git(dir, 'diff', '--cached', '-U0', '--text', '--no-color', '--no-ext-diff', '--', 'docs/a.md')
+  assert.match(shifted, /@@ -2,0 \+3 @@/)
+  assert.equal(git(dir, 'show', '--no-color', ':docs/a.md').split('\n')[1], leakLine('textconv'))
+
+  const result = runCheckStaged(dir)
+  assert.notEqual(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /docs\/a\.md:2: error drive-path/)
+  assert.deepEqual([...(addedLinesOf(dir, 'HEAD', true).byFile.get('docs/a.md') ?? [])], [2])
+})

@@ -150,14 +150,27 @@ export function evaluate(pr, options = {}) {
   return { ready: reasons.length === 0, reasons, threads }
 }
 
-function parseArgs(argv) {
-  const options = { pr: null, merge: false, yes: false, help: false }
+function parsePrNumber(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') throw new Error('--pr 缺少 PR 号')
+  const text = String(raw).trim()
+  if (typeof raw !== 'number' && !/^[+-]?\d+$/.test(text)) {
+    if (/^[+-]?\d+\.\d+$/.test(text)) throw new Error(`--pr 需要整数，收到：${raw}`)
+    throw new Error(`--pr 需要正的安全整数，收到：${raw}`)
+  }
+  const value = typeof raw === 'number' ? raw : Number(text)
+  if (!Number.isFinite(value)) throw new Error(`--pr 需要正的安全整数，收到：${raw}`)
+  if (!Number.isInteger(value)) throw new Error(`--pr 需要整数，收到：${raw}`)
+  if (value <= 0) throw new Error(`--pr 需要正数，收到：${raw}`)
+  if (!Number.isSafeInteger(value)) throw new Error(`--pr 超出安全整数范围，收到：${raw}`)
+  return value
+}
+
+export function parseArgs(argv) {
+  const options = { pr: undefined, merge: false, yes: false, help: false }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--pr') {
-      const value = argv[++i]
-      if (!value || !/^\d+$/.test(value)) throw new Error('--pr 需要 PR 号')
-      options.pr = Number(value)
+      options.pr = parsePrNumber(argv[++i])
     } else if (arg === '--merge') options.merge = true
     else if (arg === '--yes') options.yes = true
     else if (arg === '--help' || arg === '-h') options.help = true
@@ -167,10 +180,17 @@ function parseArgs(argv) {
 }
 
 export function runPrReady(options, runGh = gh) {
+  let target
+  try {
+    target = options.pr === undefined || options.pr === null ? undefined : parsePrNumber(options.pr)
+  } catch (error) {
+    console.log(`blocked PR: ${error.message}`)
+    return 2
+  }
   let pr
   try {
     const args = ['pr', 'view']
-    if (options.pr) args.push(String(options.pr))
+    if (target !== undefined) args.push(String(target))
     args.push('--json', VIEW_FIELDS)
     pr = runGh(args, { json: true })
   } catch (error) {
