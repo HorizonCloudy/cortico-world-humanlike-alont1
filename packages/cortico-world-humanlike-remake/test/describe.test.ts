@@ -43,10 +43,11 @@ test('describe：CRLF 检出的提示词生成与 LF 相同的产物', (t) => {
   }
 
   const generate = (): string => {
-    // 全量并行时子进程可能被挤到 10s 以上：这里验的是产物一致，不是速度。
+    // 单跑 6.6 秒。96 个忙线程下整用例两次 generate 合计 184 秒，最坏 341 秒（文件 354 秒，墙钟 406 秒）。
+    // 480 秒按整用例最坏 341 秒只有 1.4 倍，偏薄。timeout 按单次 generate 计，即使单次占满 341 秒，720 秒仍留 2.1 倍，对旧 60 秒留 12 倍，并保留超时以暴露真挂死。
     execFileSync(process.execPath, ['--import', 'tsx', 'scripts/describe.ts'], {
       cwd: fixture,
-      timeout: 60_000,
+      timeout: 720_000,
     });
     return readFileSync(join(fixture, 'describe.json'), 'utf8');
   };

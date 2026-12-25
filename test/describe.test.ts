@@ -17,8 +17,9 @@ test('describe：CRLF 检出的提示词生成与 LF 相同的产物', (t) => {
   symlinkSync(join(root, 'node_modules'), join(fixture, 'node_modules'), 'junction')
 
   const generate = () => {
-    // 全量并行时子进程可能被挤到 10s 以上，这里验的是产物一致，不是速度。
-    execFileSync(process.execPath, ['--import', 'tsx', 'scripts/describe.ts'], { cwd: fixture, timeout: 60_000 })
+    // 单跑 2.9 秒。96 个忙线程下 60 秒档在第一次 generate 处 ETIMEDOUT（用例 64.8 秒），240 秒档 87.1 秒通过。
+    // 480 秒档最坏 239 秒通过（文件 266 秒，墙钟 310 秒）。按整用例 239 秒算 480 秒只有 2.0 倍，取 720 秒留 3.0 倍，对旧 60 秒留 12 倍，并保留超时以暴露真挂死。
+    execFileSync(process.execPath, ['--import', 'tsx', 'scripts/describe.ts'], { cwd: fixture, timeout: 720_000 })
     return readFileSync(join(fixture, 'describe.json'), 'utf8')
   }
   const promptFile = join(fixture, 'src', 'ENV_PROMPT.md')
