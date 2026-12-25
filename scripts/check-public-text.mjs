@@ -99,7 +99,7 @@ const PUBLIC_USER_NAMES =
   /^(?:Shared|Public|Default(?: User)?|All Users|defaultuser0|systemprofile|LocalService|NetworkService|Windows|ProgramData)$/i
 const PLACEHOLDER_NAMES = /^(?:user|username|name|yourname|your name|example)$/i
 
-const isAccountName = (raw, separatorTerminated) => {
+const isAccountName = (raw, terminal) => {
   // 段尾标点不算名字的一部分：Public. 与 user。都要认出是公共目录与占位词。
   const strip = (s) => s.trim().replace(/[.,;:!?。、，；：！？]+$/, '')
   const name = strip(raw)
@@ -107,9 +107,9 @@ const isAccountName = (raw, separatorTerminated) => {
   if (/^[$%<{~*?[(.:]/.test(name)) return false
   const known = (s) => PUBLIC_USER_NAMES.test(s) || PLACEHOLDER_NAMES.test(s)
   if (known(name)) return false
-  // 分隔符结尾说明这是一个完整路径段，Public Smith 是真账号，不看首词。
-  // 只有跑到窗口末尾的段才可能是正文，这时再看首词（Public 文档）。
-  if (separatorTerminated) return true
+  // 只有开放式结尾才可能是「名字 + 正文」，这时才看首词。
+  // 分隔符或收尾符都表示这一段名字完整，Public Smith 就是真账号。
+  if (terminal !== 'open') return true
   return !known(strip(name.split(/\s+/)[0]))
 }
 
@@ -117,28 +117,46 @@ const isAccountName = (raw, separatorTerminated) => {
 const SEG = String.raw`[^\s\`'"<>|)\\/]`
 // 续词另排除冒号，否则「和 C:」会被当成续词，把下一条路径吞进本段。
 const CONT = String.raw`[^\s\`'"<>|)\\/:]`
+// 收尾符：闭合引号、反引号、括号、尖括号、竖线。段落在这些符号上说明名字已完整。
+const CLOSE = String.raw`[\`'"<>|)]`
+// 段边界：分隔符、行尾或收尾符。
+const AT_BOUNDARY = String.raw`(?=[\\/]|$|${CLOSE})`
 // 账号名段：收全部分隔符前的词，词数与词间空格数都不限（Alice  Jane 也是账号）。
 const ACCOUNT = String.raw`${SEG}+(?: +${CONT}+)*`
-// 账号锚点只写一遍。第 2 组捕到分隔符就说明这一段是完整路径段。
-const USER_ANCHOR = String.raw`(?:Users|home)[\\/]+(${ACCOUNT})([\\/]?)`
+// 账号锚点只写一遍。末尾的分隔符用前瞻判断，不吃掉，否则下一个锚点找不到自己的前置分隔符。
+const USER_ANCHOR = String.raw`(?:Users|home)[\\/]+(${ACCOUNT})`
+
+// 锚点后面的第一个字符决定这一段怎么收尾。
+const TERMINAL = new RegExp(`^(${String.raw`[\\/]`}|${CLOSE})`)
+const terminalOf = (text, end) => {
+  const at = TERMINAL.exec(text.slice(end))
+  if (at === null) return 'open'
+  return at[1] === '\\' || at[1] === '/' ? 'path' : 'quoted'
+}
+
+const anchorRe = new RegExp(String.raw`(?:^|[\\/]+)${USER_ANCHOR}`, 'gi')
+// 盘符根下紧跟 AppData 时，前面那一段是账号名。共享名与裸 AppData 不算。
+const appDataRe = new RegExp(String.raw`^[A-Za-z]:[\\/]+(${ACCOUNT})[\\/]+AppData(?=[\\/]|$)`, 'i')
 
 const hasRealUserSegment = (text) => {
-  for (const m of text.matchAll(new RegExp(String.raw`(?:^|[\\/]+)${USER_ANCHOR}`, 'gi'))) {
-    if (isAccountName(m[1], m[2] !== '')) return true
+  for (const m of text.matchAll(anchorRe)) {
+    if (isAccountName(m[1], terminalOf(text, m.index + m[0].length))) return true
   }
-  // 盘符根下紧跟 AppData 时，前面那一段是账号名。共享名与裸 AppData 不算。
-  for (const m of text.matchAll(new RegExp(String.raw`^[A-Za-z]:[\\/]+(${ACCOUNT})[\\/]+AppData(?:[\\/]|$)`, 'gi'))) {
-    if (isAccountName(m[1], true)) return true
-  }
-  return false
+  const appData = appDataRe.exec(text)
+  return appData !== null && isAccountName(appData[1], 'path')
 }
 
 // 从匹配起点取一段路径，不看到行尾：否则同行后面的真实路径会污染前面的通用路径。
-// 空格后必须是「一串词 + 分隔符或行尾」才算路径内空格，词数不限。
+// 续词后面必须落到段边界，所以 `C:\Users\All Users` 这类闭合写法收全。
 const PATH_WINDOW = new RegExp(
-  String.raw`^[^\s\`'"<>|)]*(?:(?: +${CONT}+)+(?=[\\/]|$)[^\s\`'"<>|)]*)*`,
+  String.raw`^[^\s\`'"<>|)]*(?:(?: +${CONT}+)+${AT_BOUNDARY}[^\s\`'"<>|)]*)*`,
 )
-const pathWindow = (line, start) => PATH_WINDOW.exec(line.slice(start))?.[0] ?? ''
+const pathWindow = (line, start) => {
+  const taken = PATH_WINDOW.exec(line.slice(start))?.[0] ?? ''
+  // 把紧跟的收尾符带进窗口，否则 terminalOf 看不到它，完整名字会被当成开放式结尾。
+  const next = line.charAt(start + taken.length)
+  return new RegExp(CLOSE).test(next) ? taken + next : taken
+}
 
 // 盘符：大写字母任意位置都认（pathC:\Users 是真路径）；小写只在前面不是字母时认，
 // 否则 workspace:/ 与 file:/ 的尾字母会被当成盘符。

@@ -466,6 +466,23 @@ test('--changed 旧文件无尾换行时仍判新增行', (t) => {
   assert.match(result.stdout, /docs\/a\.md:2: error drive-path/)
 })
 
+test('收尾符表示名字完整，锚点不吃掉后面的分隔符', () => {
+  for (const line of [
+    '"C:\\Users\\Public Smith"',
+    '`C:\\Users\\Anna Berg`',
+    String.raw`C:\Users\Public\Users\Alice\repo`,
+  ]) {
+    assert.ok(scanLine(line).some((hit) => hit.level === 'error'), line)
+  }
+  for (const line of [
+    '`C:\\Users\\All Users`',
+    '"C:\\Users\\Your Name"',
+    '(C:\\Users\\All Users)',
+  ]) {
+    assert.ok(scanLine(line).every((hit) => hit.level !== 'error'), line)
+  }
+})
+
 test('默认模式打印全部命中与行号但退出 0，只扫跟踪的候选文件', (t) => {
   const root = fixture(t, {
     'docs/leak.md': leaky(),
