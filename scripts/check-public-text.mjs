@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { GIT_DIFF_GUARD_ARGS, newlineCaliberError } from './git-diff.mjs'
 
 // 候选范围：跟踪的 *.md（含大写 .MD）、contract-approval*.json 与 *.html/*.htm。
 // 跟踪 HTML 纳入扫描（其中可能有真实地址），读入时剥掉 data: URI，
@@ -381,23 +382,11 @@ export function parseAddedByFile(diff) {
 
 export function addedLinesOf(root, baseRef, cached = false) {
   const args = [
-    '-c',
-    'core.quotePath=false',
-    '-c',
-    'diff.noprefix=false',
-    '-c',
-    'diff.mnemonicPrefix=false',
-    'diff',
+    ...GIT_DIFF_GUARD_ARGS,
     ...(cached ? ['--cached'] : []),
     '-U0',
     '-M20%',
     '--text',
-    '--no-color',
-    '--no-ext-diff',
-    // textconv 会改写内容，行号就不再属于暂存 blob 本身。
-    '--no-textconv',
-    '--src-prefix=a/',
-    '--dst-prefix=b/',
   ]
   if (baseRef) args.push(baseRef)
   return parseAddedByFile(git(root, args))
@@ -408,8 +397,6 @@ export const decodeText = (bytes) => {
   if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes.subarray(2))
   return bytes.toString('utf8')
 }
-
-const readText = (path) => decodeText(readFileSync(path))
 
 function parseArgs(argv) {
   const opts = { mode: 'default', baseRef: '', root: process.cwd() }
@@ -452,11 +439,24 @@ function main() {
   let warns = 0
   let failed = false
   for (const file of files) {
+    let bytes
     let text
     try {
-      text = readText(join(opts.root, file))
+      bytes = readFileSync(join(opts.root, file))
+      text = decodeText(bytes)
     } catch {
       continue // 已删除的跟踪文件
+    }
+    // 只有部分改动需要逐行映射。整份新增直接按解码后行号扫描。
+    const partialAdded = added && !added.wholeFiles.has(file) ? added.byFile.get(file) : null
+    if (partialAdded && partialAdded.size > 0) {
+      const caliberError = newlineCaliberError(file, bytes, text)
+      if (caliberError) {
+        console.log(caliberError)
+        errors++
+        failed = true
+        continue
+      }
     }
     if (/\.html?$/i.test(file)) text = stripDataUris(text)
     for (const hit of scanText(text)) {

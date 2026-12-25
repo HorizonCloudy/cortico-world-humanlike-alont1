@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { GIT_DIFF_GUARD_ARGS } from './git-diff.mjs'
 import { insideRepo } from './repo-paths.mjs'
 
 // 本脚本是本地与 CI 共用的门禁。步骤顺序必须与旧 CI 一致。
@@ -61,7 +62,7 @@ export function resolveBase(explicit) {
 
 export function listChangedFiles(base) {
   const files = new Set()
-  const committed = git(['-c', 'core.quotePath=false', 'diff', '--name-only', `${base}...HEAD`])
+  const committed = git([...GIT_DIFF_GUARD_ARGS, '--name-only', `${base}...HEAD`])
   if (committed.status === 0) {
     for (const line of committed.stdout.split(/\r?\n/)) if (line.trim()) files.add(line.trim())
   }
@@ -163,7 +164,7 @@ function packSteps(tmpDir) {
   const tgz = join(tmpDir, `${baseName}-${pkg.version}.tgz`)
   return [
     step('npm pack', 'npm', ['pack', '--pack-destination', tmpDir]),
-    step('tracked build diff', 'git', ['diff', '--exit-code', '--', 'dist/console.js', 'describe.json']),
+    step('tracked build diff', 'git', [...GIT_DIFF_GUARD_ARGS, '--exit-code', '--', 'dist/console.js', 'describe.json']),
     step('check:ui on tgz', 'npm', ['run', 'check:ui', '--', tgz]),
   ]
 }

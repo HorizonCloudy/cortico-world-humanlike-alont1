@@ -40,12 +40,12 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', [...gitConfig, ...args], { cwd, encoding: 'utf8' })
 }
 
-function write(root: string, file: string, content: string): void {
+function write(root: string, file: string, content: string | Buffer): void {
   mkdirSync(dirname(join(root, file)), { recursive: true })
   writeFileSync(join(root, file), content)
 }
 
-function fixture(t: TestContext, files: Record<string, string>): string {
+function fixture(t: TestContext, files: Record<string, string | Buffer>): string {
   const root = mkdtempSync(join(tmpdir(), 'humanlike-public-text-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   git(root, 'init', '-q')
@@ -393,6 +393,20 @@ test('UTF-16 BOM 文件按 UTF-16 解码', (t) => {
   git(root, 'add', '-A')
   git(root, 'commit', '-q', '-m', 'utf16 content')
   assert.notEqual(check(root, '--changed', base).status, 0)
+})
+
+test('UTF-16 行号口径不一致时 --changed fail-closed', (t) => {
+  const encode = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')])
+  const root = fixture(t, { 'docs/u.md': encode('上\n旧行\n保持行\n') })
+  const base = git(root, 'rev-parse', 'HEAD').trim()
+  // U+4E0A 的 UTF-16LE 低字节是 0x0A。git 按原始字节算行号，会把新增行报成第 3 行。
+  write(root, 'docs/u.md', encode(`上\n${String.raw`Q:\Users\placeholder-user\new.md`}\n保持行\n`))
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'utf16 caliber mismatch')
+
+  const result = check(root, '--changed', base)
+  assert.notEqual(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /docs\/u\.md: 行号口径不一致（原始字节 4 处换行，解码后 3 处），无法判定新增行/)
 })
 
 test('账号名段不吞空格后的正文，协议前缀带斜杠也不算盘路径', () => {

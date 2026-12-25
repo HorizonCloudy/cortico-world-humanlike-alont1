@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { cleanEnv, git, repoRoot, tempDir, write } from './helpers/git-fixture.ts'
+import { pathToFileURL } from 'node:url'
+import { cleanEnv, git, gitResult, repoRoot, tempDir, write } from './helpers/git-fixture.ts'
 
 const gateScript = join(repoRoot, 'scripts', 'gate.mjs')
 const repoPaths = join(repoRoot, 'scripts', 'repo-paths.mjs')
+const gitDiff = join(repoRoot, 'scripts', 'git-diff.mjs')
 
 function installGate(dir: string): void {
   mkdirSync(join(dir, 'scripts'), { recursive: true })
   copyFileSync(gateScript, join(dir, 'scripts', 'gate.mjs'))
   copyFileSync(repoPaths, join(dir, 'scripts', 'repo-paths.mjs'))
+  copyFileSync(gitDiff, join(dir, 'scripts', 'git-diff.mjs'))
 }
 
 function plainTest(importPath: string): string {
@@ -166,4 +169,42 @@ test('SIGINT 中断 red-proof 时恢复暂存改动并结束子进程', (t) => {
 
 test('SIGTERM 中断 red-proof 时恢复暂存改动并结束子进程', (t) => {
   signalProof(t, 'SIGTERM', 143)
+})
+
+test('tracked build diff 在本地配置 textconv 时仍检出产物漂移', async (t) => {
+  const dir = tempDir(t, 'humanlike-build-diff-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, 'package.json', `${JSON.stringify({ name: '@fixture/pkg', version: '1.0.0' })}\n`)
+  write(dir, '.gitattributes', 'dist/console.js diff=constant\n')
+  write(dir, 'dist/console.js', "console.log('old')\n")
+  write(dir, 'describe.json', '{}\n')
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+
+  const scratch = tempDir(t, 'humanlike-textconv-constant-')
+  const constant = join(scratch, 'constant.cjs')
+  writeFileSync(constant, "process.stdout.write('constant\\n')\n")
+  const quote = (path: string) => `"${path.replaceAll('\\', '/')}"`
+  git(dir, 'config', 'diff.constant.textconv', `${quote(process.execPath)} ${quote(constant)}`)
+  write(dir, 'dist/console.js', "console.log('new')\n")
+
+  // 先证明 textconv 能把真实漂移掩盖成无差异。
+  assert.equal(gitResult(dir, ['diff', '--exit-code', '--', 'dist/console.js']).status, 0)
+  assert.equal(gitResult(dir, ['diff', '--exit-code', '--no-textconv', '--', 'dist/console.js']).status, 1)
+
+  const gateUrl = pathToFileURL(join(dir, 'scripts', 'gate.mjs')).href
+  const planGate = ((await import(gateUrl)) as {
+    planGate: (options: { all: boolean; base: string }) => {
+      steps: Array<{ label: string; command: string; args: string[]; cwd: string }>
+      tmpDir: string | null
+    }
+  }).planGate
+  const plan = planGate({ all: true, base: 'HEAD' })
+  if (plan.tmpDir) t.after(() => rmSync(plan.tmpDir!, { recursive: true, force: true }))
+  const step = plan.steps.find((entry) => entry.label === 'tracked build diff')
+  assert.ok(step, plan.steps.map((entry) => entry.label).join(', '))
+
+  const result = spawnSync(step.command, step.args, { cwd: step.cwd, encoding: 'utf8', env: cleanEnv })
+  assert.notEqual(result.status, 0, `${step.args.join(' ')}\n${result.stdout}${result.stderr}`)
 })

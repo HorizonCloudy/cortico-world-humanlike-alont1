@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { pathToFileURL } from 'node:url'
@@ -15,6 +15,9 @@ const { addedLinesOf, decodeGitPath, isCandidate } = (await import(pathToFileURL
   }
   decodeGitPath: (raw: string) => string
   isCandidate: (file: string) => boolean
+}
+const shared = (await import(pathToFileURL(join(repoRoot, 'scripts', 'git-diff.mjs')).href)) as {
+  GIT_DIFF_GUARD_ARGS: string[]
 }
 
 const leakLine = (tag: string) => `旧行 Q:\\Users\\placeholder-user\\${tag}.md`
@@ -162,4 +165,44 @@ test('textconv 偏移行号时仍按暂存 blob 行号拦下新增泄露', (t) =
   assert.notEqual(result.status, 0, result.stdout + result.stderr)
   assert.match(result.stdout, /docs\/a\.md:2: error drive-path/)
   assert.deepEqual([...(addedLinesOf(dir, 'HEAD', true).byFile.get('docs/a.md') ?? [])], [2])
+})
+
+test('结构断言：行号口径比较只有一处，git diff 参数统一走共享守卫', () => {
+  const sourceExtensions = /\.(?:mjs|cjs|js|ts|tsx|py)$/
+  const excluded = /(?:^|\/)(?:test|tests|docs|variants|dist|node_modules)\//
+  const files = git(repoRoot, 'ls-files', '--cached', '--others', '--exclude-standard')
+    .split(/\r?\n/)
+    .filter((file) => file && sourceExtensions.test(file) && !excluded.test(file))
+  assert.ok(files.includes('scripts/git-diff.mjs'), files.join(', '))
+  const sources = new Map(
+    files.map((file) => [file, readFileSync(join(repoRoot, file), 'utf8')] as const),
+  )
+  const owners = (pattern: RegExp) =>
+    [...sources].filter(([, text]) => pattern.test(text)).map(([file]) => file)
+
+  assert.deepEqual(owners(/行号口径不一致/), ['scripts/git-diff.mjs'], '行号口径文案只允许一处实现')
+  assert.deepEqual(owners(/(?:===|==)\s*0x0a/i), ['scripts/git-diff.mjs'], '原始字节换行计数只允许一处实现')
+  assert.deepEqual(owners(/(['"])diff\1/), ['scripts/git-diff.mjs'], '所有生产 git diff 调用必须使用共享参数')
+
+  for (const caller of ['scripts/check-public-text.mjs', 'scripts/check-staged.mjs']) {
+    const text = sources.get(caller) ?? ''
+    assert.match(text, /from ['"]\.\/git-diff\.mjs['"]/, `${caller} 必须导入共享口径模块`)
+    assert.match(text, /newlineCaliberError\(/, `${caller} 必须调用 newlineCaliberError`)
+  }
+  for (const caller of ['scripts/check-public-text.mjs', 'scripts/gate.mjs']) {
+    const text = sources.get(caller) ?? ''
+    assert.match(text, /from ['"]\.\/git-diff\.mjs['"]/, `${caller} 必须导入共享 git diff 参数`)
+    assert.match(text, /\.\.\.GIT_DIFF_GUARD_ARGS/, `${caller} 必须展开共享 git diff 参数`)
+  }
+  for (const flag of [
+    '--no-textconv',
+    '--no-ext-diff',
+    '--no-color',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
+    'core.quotePath=false',
+  ]) {
+    assert.ok(shared.GIT_DIFF_GUARD_ARGS.includes(flag), `共享参数缺少 ${flag}`)
+  }
+  assert.ok(shared.GIT_DIFF_GUARD_ARGS.includes('diff'), '共享参数必须包含 diff 子命令')
 })
