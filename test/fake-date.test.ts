@@ -19,18 +19,25 @@ function nowWith(offsetDays: string | undefined, requireShim: boolean): number {
   return Number(result.stdout.trim())
 }
 
+// 两次 spawn 之间的真实间隔只会让差值偏大，机器负载高时可达几十秒。
+// 所以下界要精确（偏移没生效就是差 190 天），上界放宽到 10 分钟。
+const SLACK_MS = 10 * 60 * 1000
+
 test('fake-date 按天数偏移墙上时钟', () => {
   const real = nowWith(undefined, false)
   const shifted = nowWith('190', true)
   const delta = shifted - real
-  // 两次 spawn 之间真实时间会走一点，留 5 秒容差。
-  assert.ok(Math.abs(delta - 190 * DAY_MS) < 5000, `偏移应为 190 天，实际 ${delta / DAY_MS} 天`)
+  assert.ok(
+    delta >= 190 * DAY_MS && delta - 190 * DAY_MS < SLACK_MS,
+    `偏移应至少 190 天且不超过 10 分钟误差，实际 ${delta / DAY_MS} 天`,
+  )
 })
 
 test('fake-date 偏移 0 等于真实时钟，相对时间照常推进', () => {
   const real = nowWith(undefined, false)
   const zero = nowWith('0', true)
-  assert.ok(Math.abs(zero - real) < 5000)
+  const gap = zero - real
+  assert.ok(gap >= 0 && gap < SLACK_MS, `偏移 0 应只剩 spawn 间隔，实际 ${gap}ms`)
 
   const env: NodeJS.ProcessEnv = { ...process.env, FAKE_OFFSET_DAYS: '190' }
   delete env.NODE_OPTIONS
