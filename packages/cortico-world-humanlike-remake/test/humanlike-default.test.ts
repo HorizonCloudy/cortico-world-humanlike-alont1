@@ -707,3 +707,22 @@ test('作息：主动联系只登记意图，发送由壳调度', async (t) => {
   assert.match(after, /尚未发送/);
   assert.equal(h.host.pushed.length, 1, '登记不发消息：只有来信本身落库');
 });
+
+test('回执范围：从私聊切到工作场景，不重放上次查到的私人交情', async (t) => {
+  const h = await harness(t);
+  await askPrivate(h, '在吗');
+  const target = { person: 'u-a' };
+  await authorizeAndExec(h, 'affinity', 'affinity_update', { ...target, note: '蓝叶标记' });
+  const lookup = (operationId: string) => exec(h, 'affinity', 'affinity_lookup', target, { operationId });
+  assert.match(textOf(await lookup('private-read')), /蓝叶标记/);
+
+  await askPrivate(h, '请检查单元测试');
+  for (const id of ['work-read', 'private-read']) {
+    const restricted = await lookup(id);
+    assert.doesNotMatch(textOf(restricted), /蓝叶标记/);
+    assert.equal(isFailed(restricted), true);
+    assert.match(textOf(restricted), /作用域/);
+  }
+  await askPrivate(h, '回来啦');
+  assert.match(textOf(await lookup('private-read')), /蓝叶标记/, '相同范围仍可取回原结果');
+});

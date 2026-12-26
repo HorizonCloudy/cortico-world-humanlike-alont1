@@ -45,6 +45,7 @@ import {
 import { isSelfAuthored, sessionKeyOf } from '../src/turn.ts';
 import { ManualClock } from './helpers/clock.ts';
 import { makeFakeHost } from './helpers/fake-host.ts';
+import { familyAsk } from './helpers/pack-harness.ts';
 import { pushIncoming } from './helpers/world.ts';
 import {
   HUMANIZER_GROUP_SENDER,
@@ -615,6 +616,28 @@ test('scene=private：只在私聊注入，群聊连静态说明也没有', asyn
   h.world.refresh();
   assert.equal(await humanizerAskGroup(h, '大家好'), null);
   assert.match((await humanizerAsk(h, '在吗')) ?? '', /少用/);
+});
+
+test('口风场景：同一会话从群聊回到私聊，群聊预设不再注入', async (t) => {
+  const h = await seeded(t, { scene: 'group' });
+  const group = await familyAsk(h, '大家好', {
+    senderKey: HUMANIZER_GROUP_SENDER, sessionKey: HUMANIZER_SESSION_A, sender: 'u-a',
+  });
+  assert.match(group ?? '', /口风校准/);
+  assert.equal(await humanizerAsk(h, '在吗'), null);
+});
+
+test('口风场景：群聊后回到私聊恢复静态说明，混合位置不放宽档案读取', async (t) => {
+  const h = await seeded(t, { scene: 'private' });
+  assert.match((await humanizerAsk(h, '在吗')) ?? '', /少用/);
+  const group = await familyAsk(h, '大家好', {
+    senderKey: HUMANIZER_GROUP_SENDER, sessionKey: HUMANIZER_SESSION_A, sender: 'u-a',
+  });
+  assert.equal(group, null);
+  const back = await humanizerAsk(h, '又见面啦');
+  assert.match(back ?? '', /口风校准/);
+  assert.doesNotMatch(back ?? '', /少用/);
+  assert.equal(await humanizerAsk(h, '请检查这个单元测试。'), null);
 });
 
 test('scene=quiet：完全不注入，含静态说明', async (t) => {
