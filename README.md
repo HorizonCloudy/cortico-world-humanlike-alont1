@@ -174,7 +174,7 @@ pnpm add --save-exact cortico-world-humanlike-alont1@0.9.12
 | `pnpm gate --all` | 跑全矩阵。 |
 | `pnpm gate --quick <测试文件>` | 只跑 typecheck 与指定的测试文件。 |
 | `pnpm gate --offset <天数>` | 只跑四包的偏移时钟测试，默认 190 天。 |
-| `pnpm gate --red-proof <源文件> <测试文件>` | 源文件要有未提交改动。脚本用 `git stash` 暂存源文件改动。测试变红后，脚本恢复改动。 |
+| `pnpm gate --red-proof <源文件> <测试文件>` | 源文件要有未提交改动。脚本自建私有保存点，不读写用户 stash 栈。恢复失败时保留保存点，并给出 `git stash apply <提交号>` 恢复命令。 |
 
 完整选项见 `pnpm gate --help`。
 
