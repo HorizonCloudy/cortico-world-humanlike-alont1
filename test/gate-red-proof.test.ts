@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { cleanEnv, git, gitResult, repoRoot, tempDir, write } from './helpers/git-fixture.ts'
@@ -392,6 +392,85 @@ for (const coreSymlinks of ['false', 'true'] as const) {
     assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
   })
 }
+
+// 一次证明前后的暂存区和工作区都要比。状态码相同仍可能把索引中的内容换掉。
+function proofState(dir: string) {
+  assert.equal(git(dir, 'stash', 'list'), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof'), '')
+  return {
+    status: git(dir, 'status', '--porcelain', '-z'),
+    index: git(dir, 'ls-files', '--stage', '-z'),
+  }
+}
+
+function checkProof(
+  dir: string, src: string, expected: 0 | 2, message: string, env: NodeJS.ProcessEnv = cleanEnv,
+): void {
+  const before = proofState(dir)
+  const result = runGate(dir, ['--red-proof', src, 'test/red.test.mjs'], env)
+  assert.equal(result.status, expected, result.stdout + result.stderr)
+  assert.ok(result.stdout.includes(message), result.stdout + result.stderr)
+  assert.deepEqual(proofState(dir), before, src)
+}
+
+// 用文件内容做断言，文件名可以没有扩展名，在 POSIX 也可含字面反斜杠。
+function expectsSource(src: string): string {
+  return [
+    "import assert from 'node:assert/strict'",
+    "import { readFileSync } from 'node:fs'",
+    "import test from 'node:test'",
+    `test('requires working copy', () => assert.equal(readFileSync(${JSON.stringify(src)}, 'utf8'), 'working\\n'))`,
+    '',
+  ].join('\n')
+}
+
+function checkLiteralPaths(t: TestContext, pairs: readonly (readonly [string, string])[], absolute = false): void {
+  const dir = tempDir(t, 'humanlike-literal-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  for (const [src, sibling] of pairs) {
+    write(dir, src, 'base\n')
+    write(dir, sibling, 'sibling\n')
+  }
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  for (const [src, sibling] of pairs) {
+    const path = join(dir, src)
+    const arg = !absolute ? src : process.platform === 'win32' && path[1] === ':'
+      ? path.slice(0, 1).toLowerCase() + path.slice(1) : path
+    write(dir, 'test/red.test.mjs', expectsSource(src))
+    write(dir, sibling, 'index sibling\n')
+    git(dir, 'add', '--', ':(literal)' + sibling.split(sep).join('/'))
+    write(dir, sibling, 'working sibling\n')
+    checkProof(dir, arg, 2, '没有改动，无法证明测试变红')
+    assert.equal(readFileSync(path, 'utf8'), 'base\n')
+    assert.equal(readFileSync(join(dir, sibling), 'utf8'), 'working sibling\n')
+    write(dir, src, 'index\n')
+    git(dir, 'add', '--', ':(literal)' + src.split(sep).join('/'))
+    write(dir, src, 'working\n')
+    checkProof(dir, arg, 0, 'red-proof: PASS')
+    assert.equal(readFileSync(path, 'utf8'), 'working\n')
+    assert.equal(readFileSync(join(dir, sibling), 'utf8'), 'working sibling\n')
+  }
+}
+
+test('red-proof 字面路径：花括号、感叹号与带方括号目录的反斜杠形式', (t) => {
+  checkLiteralPaths(t, [
+    ['be{1,2}', 'be1'], ['!src[1].mjs', '!src1.mjs'], ['dir[1]\\src.mjs', 'dir1\\src.mjs'],
+  ])
+})
+
+test('red-proof 字面路径：星号、问号和冒号开头的 pathspec', (t) => {
+  if (process.platform === 'win32') return t.skip('Windows 文件名不允许星号、问号或冒号')
+  checkLiteralPaths(t, [
+    ['src*', 'src-more'], ['src?', 'src0'], [':src', 'src'], [':(literal)x', 'x'],
+    [':(glob)x', 'x'], [':!x', 'x'],
+  ])
+})
+
+test('red-proof 字面路径：仓内绝对路径，Windows 盘符用小写', (t) => {
+  checkLiteralPaths(t, [['src[1].mjs', 'src1.mjs']], true)
+})
 
 test('red-proof 不把兄弟文件改动误报为方括号名源文件的改动', (t) => {
   const cleanDir = tempDir(t, 'humanlike-red-proof-bracket-clean-')
