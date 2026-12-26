@@ -472,6 +472,39 @@ test('red-proof 字面路径：仓内绝对路径，Windows 盘符用小写', (t
   checkLiteralPaths(t, [['src[1].mjs', 'src1.mjs']], true)
 })
 
+test('red-proof 链接目标：两级链接、绝对路径和中文 emoji 不改写目标', (t) => {
+  const dir = proofRepo(t)
+  if (!canCreateSymlink(t, dir, 'file')) return
+  // Git 不负责恢复链接时也必须保留原始目标文本，不能把链展开成末端文件。
+  git(dir, 'config', 'core.symlinks', 'false')
+  const name = '测试🌱.mjs'
+  const src = join(dir, 'src.mjs')
+  write(dir, name, 'export const value = 2\n')
+  symlinkSync(name, join(dir, 'via.mjs'), 'file')
+  for (const target of ['via.mjs', join(dir, name), name]) {
+    unlinkSync(src)
+    symlinkSync(target, src, 'file')
+    const original = readlinkSync(src)
+    checkProof(dir, 'src.mjs', 0, 'red-proof: PASS')
+    assert.equal(lstatSync(src).isSymbolicLink(), true)
+    assert.equal(readlinkSync(src), original)
+    assert.equal(readlinkSync(join(dir, 'via.mjs')), name)
+    assert.equal(readFileSync(src, 'utf8'), 'export const value = 2\n')
+  }
+})
+
+test('red-proof 链接目标：POSIX 自环在快照时拒收，链接和索引不变', (t) => {
+  if (process.platform === 'win32') return t.skip('此断言针对 POSIX stat 返回的 ELOOP，Windows 用 PowerShell 读链接类型')
+  const dir = proofRepo(t)
+  if (!canCreateSymlink(t, dir, 'file')) return
+  const src = join(dir, 'src.mjs')
+  unlinkSync(src)
+  symlinkSync('src.mjs', src, 'file')
+  checkProof(dir, 'src.mjs', 2, '无法安全快照')
+  assert.equal(readlinkSync(src), 'src.mjs')
+  assert.deepEqual(probeEntries(dir), [])
+})
+
 test('red-proof 不把兄弟文件改动误报为方括号名源文件的改动', (t) => {
   const cleanDir = tempDir(t, 'humanlike-red-proof-bracket-clean-')
   installGate(cleanDir)
