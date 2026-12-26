@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { pathToFileURL } from 'node:url'
@@ -889,8 +889,44 @@ test('red-proof 在无法创建符号链接时于改动仓库前中止', (t) => 
   assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith('.gate-red-proof-probe-')), [])
 })
 
-test('red-proof 探针 unlink 失败时报告残留路径并中止', (t) => {
-  const dir = tempDir(t, 'humanlike-red-proof-probe-unlink-')
+// 探针删除的注入方式。deny：unlinkSync 与 rmSync 都失败，探针残留。
+// fallback：unlinkSync 失败，rmSync 的包装删掉探针。
+type ProbeDeletion = 'deny' | 'fallback'
+
+type ProbeDeletionRun = {
+  dir: string
+  result: ReturnType<typeof runGate>
+  probe: string
+  statusBefore: string
+  stageBefore: string
+}
+
+function probeEntries(dir: string): string[] {
+  return readdirSync(dir).filter((name) => name.startsWith('.gate-red-proof-probe-'))
+}
+
+// 探针是悬空符号链接。existsSync 会跟随链接，查不到它自己的条目，所以用 lstat。
+function lstatExists(path: string): boolean {
+  try {
+    lstatSync(path)
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+}
+
+// 未跟踪悬空符号链接源文件的仓库。preload 只拦截探针路径，其余调用走原始实现。
+// 两种注入都把命中路径记进标记文件。
+function probeDeletionProof(t: TestContext, mode: ProbeDeletion): ProbeDeletionRun | null {
+  let dir = ''
+  // t.after 按注册顺序执行。这条先于 tempDir 的目录清理运行。
+  // unlinkSync 不经 rimraf，任何 Node 版本都能删符号链接。
+  t.after(() => {
+    for (const name of probeEntries(dir)) unlinkSync(join(dir, name))
+    assert.deepEqual(probeEntries(dir), [], '探针必须清干净')
+  })
+  dir = tempDir(t, `humanlike-red-proof-probe-${mode}-`)
   installGate(dir)
   git(dir, 'init', '-q', '-b', 'main')
   git(dir, 'config', 'core.symlinks', 'false')
@@ -898,20 +934,27 @@ test('red-proof 探针 unlink 失败时报告残留路径并中止', (t) => {
   write(dir, 'test/red.test.mjs', plainTest('../src.mjs'))
   git(dir, 'add', '-A')
   git(dir, 'commit', '-q', '-m', 'base')
-  if (!canCreateSymlink(t, dir)) return
+  if (!canCreateSymlink(t, dir)) return null
   symlinkSync('missing-target.mjs', join(dir, 'src.mjs'))
 
-  const scratch = tempDir(t, 'humanlike-red-proof-probe-unlink-preload-')
-  const preload = join(scratch, 'deny-unlink.cjs').replaceAll('\\', '/')
+  const scratch = tempDir(t, `humanlike-red-proof-probe-${mode}-preload-`)
+  const preload = join(scratch, 'probe-deletion.cjs').replaceAll('\\', '/')
   const markerFile = join(scratch, 'unlink.json')
-  // PROBE_WARM_RIMRAF=1 预先加载 rimraf，模拟 rmSync 能删除探针的 Node 版本。
+  const rmSyncBody = mode === 'deny'
+    ? [
+        "    record('rm', path)",
+        "    const error = new Error('EPERM: operation not permitted, rm')",
+        "    error.code = 'EPERM'",
+        '    throw error',
+      ]
+    : ["    record('rm', path)", '    realUnlink(path)', '    return']
   writeFileSync(
     preload,
     [
       "const fs = require('node:fs')",
       'const realUnlink = fs.unlinkSync',
       'const realRm = fs.rmSync',
-      "if (process.env.PROBE_WARM_RIMRAF === '1') fs.rmSync('.gate-red-proof-rimraf-warmup', { force: true })",
+      "const isProbe = (path) => String(path).includes('.gate-red-proof-probe-')",
       'const record = (key, path) => {',
       '  let seen = {}',
       "  try { seen = JSON.parse(fs.readFileSync(process.env.UNLINK_MARKER, 'utf8')) } catch {}",
@@ -919,7 +962,7 @@ test('red-proof 探针 unlink 失败时报告残留路径并中止', (t) => {
       '  fs.writeFileSync(process.env.UNLINK_MARKER, JSON.stringify(seen))',
       '}',
       'fs.unlinkSync = function (path) {',
-      "  if (String(path).includes('.gate-red-proof-probe-')) {",
+      '  if (isProbe(path)) {',
       "    record('unlink', path)",
       "    const error = new Error('EPERM: operation not permitted, unlink')",
       "    error.code = 'EPERM'",
@@ -928,7 +971,9 @@ test('red-proof 探针 unlink 失败时报告残留路径并中止', (t) => {
       '  return realUnlink.apply(this, arguments)',
       '}',
       'fs.rmSync = function (path, options) {',
-      "  if (String(path).includes('.gate-red-proof-probe-')) record('rm', path)",
+      '  if (isProbe(path)) {',
+      ...rmSyncBody,
+      '  }',
       '  return realRm.apply(this, arguments)',
       '}',
       "require('node:module').syncBuiltinESMExports()",
@@ -942,40 +987,53 @@ test('red-proof 探针 unlink 失败时报告残留路径并中止', (t) => {
 
   const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'], env)
   assert.equal(existsSync(markerFile), true, 'unlink 与 rm 注入必须执行')
-  const denied = JSON.parse(readFileSync(markerFile, 'utf8')) as { unlink?: string; rm?: string }
-  assert.ok(denied.unlink, 'unlink 注入必须执行')
-  assert.match(denied.unlink.replaceAll('\\', '/'), /\/\.gate-red-proof-probe-[0-9a-f-]+$/)
-  // 兜底 rmSync 必须被调用，但不改变它在当前 Node 版本下的真实结果。
-  assert.equal(denied.rm, denied.unlink)
-  let residue = true
-  try {
-    lstatSync(denied.unlink)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') residue = false
-    else throw error
-  }
-  if (residue) {
-    // 清理失败分支：两处删除都失败。gate 报告残留并保持仓库原状。
-    assert.equal(result.status, 2, result.stdout + result.stderr)
-    assert.match(result.stdout, /red-proof: FAIL 无法创建符号链接/)
-    assert.match(result.stdout, /删除探针符号链接失败/)
-    assert.ok(result.stdout.includes(`残留 ${denied.unlink}`), result.stdout)
-    assert.equal(lstatSync(denied.unlink).isSymbolicLink(), true)
-    rmSync(denied.unlink, { force: true })
-  } else {
-    // 清理成功分支：rmSync 兜底删掉探针。gate 继续运行并完成 red-proof。
-    assert.equal(result.status, 0, result.stdout + result.stderr)
-    assert.match(result.stdout, /red-proof: PASS/)
-    assert.doesNotMatch(result.stdout, /删除探针符号链接失败/)
-    assert.doesNotMatch(result.stdout, /残留 /)
-  }
+  const hits = JSON.parse(readFileSync(markerFile, 'utf8')) as { unlink?: string; rm?: string }
+  assert.ok(hits.unlink, 'unlink 注入必须执行')
+  assert.match(hits.unlink.replaceAll('\\', '/'), /\/\.gate-red-proof-probe-[0-9a-f-]+$/)
+  // 兜底 rmSync 必须被调用，且命中的是同一个探针。
+  assert.equal(hits.rm, hits.unlink)
+  return { dir, result, probe: hits.unlink, statusBefore, stageBefore }
+}
+
+test('red-proof 探针 unlink 与 rmSync 都失败时报告残留路径并中止', (t) => {
+  const run = probeDeletionProof(t, 'deny')
+  if (!run) return
+  const { dir, result, probe, statusBefore, stageBefore } = run
+  // 两种删除都失败。gate 报告残留，并在改动仓库前中止。
+  assert.equal(result.status, 2, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: FAIL 无法创建符号链接/)
+  assert.match(result.stdout, /删除探针符号链接失败/)
+  assert.ok(result.stdout.includes(`残留 ${probe}`), result.stdout)
+  assert.equal(lstatSync(probe).isSymbolicLink(), true)
+  assert.equal(lstatSync(join(dir, 'src.mjs')).isSymbolicLink(), true, result.stdout)
+  assert.equal(readlinkSync(join(dir, 'src.mjs')), 'missing-target.mjs')
+  // 残留的探针自己是一条未跟踪项。去掉它那一行后，status 必须与运行前一致。
+  const statusWithoutProbe = git(dir, 'status', '--porcelain')
+    .split('\n')
+    .filter((line) => !line.includes('.gate-red-proof-probe-'))
+  assert.equal(statusWithoutProbe.join('\n'), statusBefore)
+  assert.equal(git(dir, 'ls-files', '--stage', '--', 'src.mjs'), stageBefore)
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+})
+
+// 包装用原始 unlink 删探针，是在模拟「rmSync 兜底删除成功」这个结果，不是在测 Node 的 rmSync 实现。
+test('red-proof 探针 unlink 失败后由 rmSync 兜底删除并完成证明', (t) => {
+  const run = probeDeletionProof(t, 'fallback')
+  if (!run) return
+  const { dir, result, probe, statusBefore, stageBefore } = run
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: PASS/)
+  assert.doesNotMatch(result.stdout, /删除探针符号链接失败/)
+  assert.doesNotMatch(result.stdout, /残留 /)
+  assert.equal(lstatExists(probe), false)
+  assert.deepEqual(probeEntries(dir), [])
   assert.equal(lstatSync(join(dir, 'src.mjs')).isSymbolicLink(), true, result.stdout)
   assert.equal(readlinkSync(join(dir, 'src.mjs')), 'missing-target.mjs')
   assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
   assert.equal(git(dir, 'ls-files', '--stage', '--', 'src.mjs'), stageBefore)
   assert.equal(git(dir, 'stash', 'list').trim(), '')
   assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
-  assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith('.gate-red-proof-probe-')), [])
 })
 
 test('red-proof 无法安全快照时在改动仓库前中止', (t) => {
