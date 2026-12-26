@@ -15,9 +15,10 @@ interface Hit {
 }
 
 const script = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'check-public-text.mjs')
-const { scanLine, scanText } = (await import(pathToFileURL(script).href)) as {
+const { scanLine, scanText, parseAddedByFile } = (await import(pathToFileURL(script).href)) as {
   scanLine: (line: string) => Hit[]
   scanText: (text: string) => Array<Hit & { line: number }>
+  parseAddedByFile: (diff: string) => { byFile: Map<string, Set<number>>; wholeFiles: Set<string> }
 }
 
 // 运行时拼出占位端口，提交内容里不写端口号。
@@ -39,12 +40,12 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', [...gitConfig, ...args], { cwd, encoding: 'utf8' })
 }
 
-function write(root: string, file: string, content: string): void {
+function write(root: string, file: string, content: string | Buffer): void {
   mkdirSync(dirname(join(root, file)), { recursive: true })
   writeFileSync(join(root, file), content)
 }
 
-function fixture(t: TestContext, files: Record<string, string>): string {
+function fixture(t: TestContext, files: Record<string, string | Buffer>): string {
   const root = mkdtempSync(join(tmpdir(), 'humanlike-public-text-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   git(root, 'init', '-q')
@@ -394,6 +395,20 @@ test('UTF-16 BOM 文件按 UTF-16 解码', (t) => {
   assert.notEqual(check(root, '--changed', base).status, 0)
 })
 
+test('UTF-16 行号口径不一致时 --changed fail-closed', (t) => {
+  const encode = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')])
+  const root = fixture(t, { 'docs/u.md': encode('上\n旧行\n保持行\n') })
+  const base = git(root, 'rev-parse', 'HEAD').trim()
+  // U+4E0A 的 UTF-16LE 低字节是 0x0A。git 按原始字节算行号，会把新增行报成第 3 行。
+  write(root, 'docs/u.md', encode(`上\n${String.raw`Q:\Users\placeholder-user\new.md`}\n保持行\n`))
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'utf16 caliber mismatch')
+
+  const result = check(root, '--changed', base)
+  assert.notEqual(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /docs\/u\.md: 行号口径不一致（原始字节 4 处换行，解码后 3 处），无法判定新增行/)
+})
+
 test('账号名段不吞空格后的正文，协议前缀带斜杠也不算盘路径', () => {
   for (const line of [
     String.raw`C:\Users\Public 文档`,
@@ -637,4 +652,37 @@ test('HTML 里 metadata: 前缀不被当成 data: URI 剥掉', (t) => {
   assert.notEqual(result.status, 0, result.stdout + result.stderr)
   assert.match(result.stdout, /error ipv4 8\.8\.8\.8/)
   assert.match(result.stdout, /error drive-path/)
+})
+
+test('parseAddedByFile 解码 rename 与 +++ 头里的引号路径', () => {
+  const pure = parseAddedByFile(
+    [
+      'diff --git "a/docs/a\\"old.md" "b/docs/a\\"new.md"',
+      'similarity index 100%',
+      'rename from "docs/a\\"old.md"',
+      'rename to "docs/a\\"new.md"',
+      '',
+    ].join('\n'),
+  )
+  assert.deepEqual([...pure.wholeFiles], [])
+  assert.deepEqual([...pure.byFile.keys()], ['docs/a"new.md'])
+  assert.equal(pure.byFile.get('docs/a"new.md')?.size, 0)
+
+  const edited = parseAddedByFile(
+    [
+      'diff --git "a/docs/a\\"old.md" "b/docs/a\\"new.md"',
+      'similarity index 55%',
+      'rename from "docs/a\\"old.md"',
+      'rename to "docs/a\\"new.md"',
+      'index bcdefdc..656312c 100644',
+      '--- "a/docs/a\\"old.md"',
+      '+++ "b/docs/a\\"new.md"',
+      '@@ -4,0 +5 @@',
+      '+新增 Q:\\Users\\placeholder-user\\new.md',
+      '',
+    ].join('\n'),
+  )
+  assert.deepEqual([...edited.wholeFiles], [])
+  assert.deepEqual([...edited.byFile.keys()], ['docs/a"new.md'])
+  assert.deepEqual([...edited.byFile.get('docs/a"new.md')!], [5])
 })

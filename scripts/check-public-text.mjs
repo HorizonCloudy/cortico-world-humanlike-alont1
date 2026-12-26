@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { GIT_DIFF_GUARD_ARGS, newlineCaliberError } from './git-diff.mjs'
 
 // 候选范围：跟踪的 *.md（含大写 .MD）、contract-approval*.json 与 *.html/*.htm。
 // 跟踪 HTML 纳入扫描（其中可能有真实地址），读入时剥掉 data: URI，
@@ -258,14 +259,14 @@ export function scanText(text) {
     .flatMap((line, i) => scanLine(line).map((hit) => ({ line: i + 1, ...hit })))
 }
 
-const isCandidate = (file) =>
+export const isCandidate = (file) =>
   /\.md$/i.test(file) ||
   /\.html?$/i.test(file) ||
   /(?:^|\/)contract-approval[^/]*\.json$/.test(file)
 
 // 只剥真正的 data: URI。MIME 可以为空，但 data: 后跟空格不是 URI。
 const DATA_BODY = '(?:[a-z0-9.+-]+\\/|(?=[,;]))'
-const stripDataUris = (text) =>
+export const stripDataUris = (text) =>
   text
     .replace(new RegExp(`url\\(\\s*["']?data:${DATA_BODY}[^\\r\\n)]*["']?\\s*\\)`, 'gi'), 'url()')
     .replace(new RegExp(`(=\\s*")data:${DATA_BODY}[^"\\r\\n]*"`, 'gi'), '$1"')
@@ -274,6 +275,46 @@ const stripDataUris = (text) =>
 
 function git(root, args) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+}
+
+const GIT_ESCAPES = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 }
+
+// git 给含双引号、制表符等字符的路径加引号并转义。这里把引号路径还原为真实路径。
+export function decodeGitPath(raw) {
+  if (!raw.startsWith('"') || !raw.endsWith('"')) return raw
+  const body = raw.slice(1, -1)
+  const bytes = []
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i]
+    if (ch !== '\\') {
+      const point = body.codePointAt(i)
+      const width = point > 0xffff ? 2 : 1
+      bytes.push(...Buffer.from(body.slice(i, i + width), 'utf8'))
+      i += width - 1
+      continue
+    }
+    const next = body[i + 1]
+    if (next !== undefined && next in GIT_ESCAPES) {
+      bytes.push(GIT_ESCAPES[next])
+      i += 1
+      continue
+    }
+    if (next !== undefined && next >= '0' && next <= '7') {
+      let octal = next
+      let j = i + 2
+      while (octal.length < 3 && j < body.length && body[j] >= '0' && body[j] <= '7') {
+        octal += body[j]
+        j += 1
+      }
+      const value = parseInt(octal, 8)
+      if (value > 255) throw new Error(`八进制转义超出字节：${octal}`)
+      bytes.push(value)
+      i = j - 1
+      continue
+    }
+    throw new Error(`未知转义：\\${next ?? ''}`)
+  }
+  return Buffer.from(bytes).toString('utf8')
 }
 
 // 按 hunk 的新增行数消费内容，只在 hunk 外识别文件头。
@@ -294,12 +335,12 @@ export function parseAddedByFile(diff) {
       continue
     }
     if (remaining === 0 && raw.startsWith('rename from ')) {
-      renameFrom = raw.slice('rename from '.length)
+      renameFrom = decodeGitPath(raw.slice('rename from '.length))
       continue
     }
     if (remaining === 0 && raw.startsWith('rename to ')) {
       // 纯重命名没有 +++ 头，目标路径只在这里出现。
-      file = raw.slice('rename to '.length)
+      file = decodeGitPath(raw.slice('rename to '.length))
       if (!byFile.has(file)) byFile.set(file, new Set())
       if (renameFrom !== null && !isCandidate(renameFrom)) wholeFiles.add(file)
       continue
@@ -310,7 +351,7 @@ export function parseAddedByFile(diff) {
     }
     if (remaining === 0 && raw.startsWith('+++ ')) {
       const path = raw.slice(4).trim()
-      file = path === '/dev/null' ? null : path.replace(/^b\//, '')
+      file = path === '/dev/null' ? null : decodeGitPath(path).replace(/^b\//, '')
       if (!file) continue
       if (!byFile.has(file)) byFile.set(file, new Set())
       // 新增文件，或从非候选范围重命名进来：整份文件都算新增。
@@ -339,29 +380,19 @@ export function parseAddedByFile(diff) {
   return { byFile, wholeFiles }
 }
 
-function addedLinesOf(root, baseRef) {
+export function addedLinesOf(root, baseRef, cached = false) {
   const args = [
-    '-c',
-    'core.quotePath=false',
-    '-c',
-    'diff.noprefix=false',
-    '-c',
-    'diff.mnemonicPrefix=false',
-    'diff',
+    ...GIT_DIFF_GUARD_ARGS,
+    ...(cached ? ['--cached'] : []),
     '-U0',
     '-M20%',
     '--text',
-    '--no-color',
-    '--no-ext-diff',
-    '--src-prefix=a/',
-    '--dst-prefix=b/',
-    baseRef,
   ]
+  if (baseRef) args.push(baseRef)
   return parseAddedByFile(git(root, args))
 }
 
-const readText = (path) => {
-  const bytes = readFileSync(path)
+export const decodeText = (bytes) => {
   if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes.subarray(2))
   if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes.subarray(2))
   return bytes.toString('utf8')
@@ -408,11 +439,24 @@ function main() {
   let warns = 0
   let failed = false
   for (const file of files) {
+    let bytes
     let text
     try {
-      text = readText(join(opts.root, file))
+      bytes = readFileSync(join(opts.root, file))
+      text = decodeText(bytes)
     } catch {
       continue // 已删除的跟踪文件
+    }
+    // 只有部分改动需要逐行映射。整份新增直接按解码后行号扫描。
+    const partialAdded = added && !added.wholeFiles.has(file) ? added.byFile.get(file) : null
+    if (partialAdded && partialAdded.size > 0) {
+      const caliberError = newlineCaliberError(file, bytes, text)
+      if (caliberError) {
+        console.log(caliberError)
+        errors++
+        failed = true
+        continue
+      }
     }
     if (/\.html?$/i.test(file)) text = stripDataUris(text)
     for (const hit of scanText(text)) {

@@ -14,8 +14,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
-        node-version: [22]
+        node-version: [22, 24]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,36 +28,7 @@ jobs:
         with:
           version: 12.29.0
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter humanlike-playbook-schema typecheck
-      - run: pnpm --filter humanlike-playbook-schema test
-      - run: pnpm --filter cortico-world-humanlike-remake typecheck
-      - run: pnpm --filter cortico-world-humanlike-remake test
-      - run: pnpm --filter cortico-world-humanlike-workshop typecheck
-      - run: pnpm --filter cortico-world-humanlike-workshop test
-      - run: pnpm --filter cortico-world-humanlike-remake verify:install
-      - run: pnpm --filter cortico-world-humanlike-workshop verify:install
-      - run: pnpm --filter cortico-world-humanlike-remake metrics
-      - run: pnpm typecheck
-      - run: pnpm test
-      - name: Check tracked public text for local paths and credentials
+      - name: Run shared gate
         env:
           BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          base="${BASE_REF:-}"
-          git rev-parse --verify --quiet "$base^{commit}" >/dev/null || base=HEAD~1
-          pnpm check:public-text --changed "$base"
-      - name: Run every suite 190 days ahead to catch calendar bombs
-        env:
-          FAKE_OFFSET_DAYS: '190'
-          NODE_OPTIONS: --require ${{ github.workspace }}/test/helpers/fake-date.cjs
-        run: |
-          pnpm --filter humanlike-playbook-schema test
-          pnpm --filter cortico-world-humanlike-remake test
-          pnpm --filter cortico-world-humanlike-workshop test
-          pnpm test
-      - name: Test the packaged UI and verify tracked build output
-        run: |
-          out=$(mktemp -d)
-          npm pack --pack-destination "$out"
-          git diff --exit-code -- dist/console.js describe.json
-          npm run check:ui -- "$out"/*.tgz
+        run: pnpm gate --all

@@ -61,6 +61,12 @@
     "check:ui": "node scripts/check-ui.mjs",
     "check:layout": "node --import tsx scripts/check-layout.mjs",
     "check:public-text": "node scripts/check-public-text.mjs",
+    "check:calendar": "node scripts/check-calendar.mjs",
+    "gate": "node scripts/gate.mjs",
+    "pr:ready": "node scripts/pr-ready.mjs",
+    "ledger": "node scripts/workflow-ledger.mjs",
+    "setup:hooks": "node scripts/setup-hooks.mjs",
+    "prepare": "node -e \"require('node:fs').existsSync('scripts/setup-hooks.mjs') && require('node:child_process').execFileSync(process.execPath, ['scripts/setup-hooks.mjs'], { stdio: 'inherit' })\"",
     "prepack": "npm run build:console && npm run describe:local && npm run check:ui"
   },
   "devDependencies": {
