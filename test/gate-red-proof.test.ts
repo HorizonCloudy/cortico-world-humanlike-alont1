@@ -520,6 +520,62 @@ test('red-proof 路径大小写：同目录大小写文件并存，互不重置'
   checkLiteralPaths(t, [['SRC.MJS', 'src.mjs']])
 })
 
+test('red-proof 索引异常：真实未合并条目与单个非零阶段在保存前拒收', (t) => {
+  const dir = proofRepo(t)
+  const blobs = [
+    git(dir, 'rev-parse', 'HEAD:src.mjs').trim(),
+    git(dir, 'rev-parse', ':src.mjs').trim(),
+    git(dir, 'hash-object', '-w', 'src.mjs').trim(),
+  ]
+  const entries = blobs.map((sha, i) => `100644 ${sha} ${i + 1}\tsrc.mjs\n`)
+  for (const rows of [entries, entries.slice(1, 2)]) {
+    git(dir, 'update-index', '--force-remove', '--', 'src.mjs')
+    const result = spawnSync('git', ['update-index', '--index-info'], {
+      cwd: dir, encoding: 'utf8', env: cleanEnv, input: rows.join(''),
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(git(dir, 'ls-files', '--unmerged', '--', 'src.mjs'), rows.join(''))
+    const reason = rows.length === 1 ? '无法解析索引条目' : '索引有 3 个阶段'
+    checkProof(dir, 'src.mjs', 2, '读取索引状态失败：' + reason)
+    assert.equal(readFileSync(join(dir, 'src.mjs'), 'utf8'), 'export const value = 3\n')
+  }
+})
+
+test('red-proof 索引异常：字段残缺、路径不匹配和重复条目各有原因', (t) => {
+  const dir = proofRepo(t)
+  const scratch = tempDir(t, 'humanlike index-')
+  const preload = join(scratch, 'stage.cjs').replaceAll('\\', '/')
+  const marker = join(scratch, 'injected')
+  writeFileSync(preload, [
+    "const cp = require('node:child_process')",
+    "const fs = require('node:fs')",
+    'const run = cp.spawnSync',
+    'cp.spawnSync = function(command, args, options) {',
+    '  const result = run(command, args, options)',
+    "  if (command === 'git' && args.includes('ls-files') && args.includes('--stage') && result.status === 0) {",
+    '    fs.writeFileSync(process.env.STAGE_MARKER, result.stdout)',
+    '    result.stdout = process.env.STAGE_OUTPUT',
+    '  }',
+    '  return result',
+    '}',
+    "require('node:module').syncBuiltinESMExports()",
+  ].join('\n'))
+  const row = git(dir, 'ls-files', '--stage', '--', 'src.mjs')
+  for (const [output, reason] of [
+    ['no-tab\n', '无法解析索引条目'],
+    ['100644\tsrc.mjs\n', '无法解析索引条目'],
+    [row.replace('src.mjs', 'other.txt'), '索引路径与目标不一致'],
+    [row + row, '索引有 2 个阶段'],
+  ] as const) {
+    rmSync(marker, { force: true })
+    checkProof(dir, 'src.mjs', 2, '读取索引状态失败：' + reason, {
+      ...cleanEnv, NODE_OPTIONS: `--require ${JSON.stringify(preload)}`, STAGE_OUTPUT: output, STAGE_MARKER: marker,
+    })
+    assert.equal(readFileSync(marker, 'utf8'), row)
+    assertHalfStagedRestored(dir)
+  }
+})
+
 test('red-proof 不把兄弟文件改动误报为方括号名源文件的改动', (t) => {
   const cleanDir = tempDir(t, 'humanlike-red-proof-bracket-clean-')
   installGate(cleanDir)
