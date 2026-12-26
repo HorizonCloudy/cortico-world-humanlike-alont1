@@ -505,6 +505,21 @@ test('red-proof 链接目标：POSIX 自环在快照时拒收，链接和索引�
   assert.deepEqual(probeEntries(dir), [])
 })
 
+test('red-proof 路径大小写：只有小写索引条目时大写路径不能取用它', (t) => {
+  const dir = proofRepo(t)
+  if (existsSync(join(dir, 'SRC.MJS'))) return t.skip('此用例要求工作区区分文件名大小写')
+  checkProof(dir, 'SRC.MJS', 2, 'SRC.MJS 没有改动')
+  assert.equal(existsSync(join(dir, 'SRC.MJS')), false)
+  assertHalfStagedRestored(dir)
+})
+
+test('red-proof 路径大小写：同目录大小写文件并存，互不重置', (t) => {
+  const probe = tempDir(t, 'humanlike-case-')
+  write(probe, 'src.mjs', 'lower\n')
+  if (existsSync(join(probe, 'SRC.MJS'))) return t.skip('此文件系统不支持两个仅大小写不同的文件并存')
+  checkLiteralPaths(t, [['SRC.MJS', 'src.mjs']])
+})
+
 test('red-proof 不把兄弟文件改动误报为方括号名源文件的改动', (t) => {
   const cleanDir = tempDir(t, 'humanlike-red-proof-bracket-clean-')
   installGate(cleanDir)
