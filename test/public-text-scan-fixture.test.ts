@@ -64,7 +64,8 @@ for (const item of cases) {
       assert.fail(`expect 应是 none/warn/error 之一：${context}`)
     }
     if (item.rule !== undefined) {
-      assert.ok(hits.some((hit) => hit.rule === item.rule), context)
+      // 规则与级别要落在同一条命中上。分开查的话，「别的规则报 error、这条规则只报 warn」也能通过。
+      assert.ok(hits.some((hit) => hit.rule === item.rule && hit.level === item.expect), context)
     }
     if (item.absentRule !== undefined) {
       assert.ok(!hits.some((hit) => hit.rule === item.absentRule), context)
