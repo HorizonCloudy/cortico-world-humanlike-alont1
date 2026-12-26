@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -339,27 +339,68 @@ export async function runOffset(days = DEFAULT_OFFSET_DAYS, options = {}) {
   return runGate({ ...options, offset: days })
 }
 
+// Git 把 pathspec 里的方括号当成字符类。src[1].mjs 会匹配兄弟文件 src1.mjs。
+// 所有传给 git 的动态路径都经过这个 helper。update-index 不解析 pathspec，调用时传 raw。
+function gitPath(file, raw = false) {
+  return raw ? file : `:(literal)${file}`
+}
+
+// git 在 core.quotePath=false 时仍会 C 转义路径。按字节解码八进制转义后再比较。
+export function decodeGitPath(raw) {
+  if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) return raw
+  const bytes = []
+  for (let i = 1; i < raw.length - 1; i++) {
+    const ch = raw[i]
+    if (ch !== '\\') {
+      bytes.push(...Buffer.from(ch, 'utf8'))
+      continue
+    }
+    const next = raw[++i]
+    if (next >= '0' && next <= '7') {
+      let oct = next
+      while (oct.length < 3 && i + 1 < raw.length - 1 && raw[i + 1] >= '0' && raw[i + 1] <= '7') oct += raw[++i]
+      bytes.push(parseInt(oct, 8))
+      continue
+    }
+    const escapes = { a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11, '\\': 92, '"': 34 }
+    if (Object.hasOwn(escapes, next)) bytes.push(escapes[next])
+    else bytes.push(...Buffer.from(next ?? '', 'utf8'))
+  }
+  return Buffer.from(bytes).toString('utf8')
+}
+
 function readStagedEntry(srcRel) {
-  const result = git(['ls-files', '--stage', '--', srcRel])
+  const result = git(['-c', 'core.quotePath=false', 'ls-files', '--stage', '--', gitPath(srcRel)])
   if (result.status !== 0) {
     return { error: result.stderr.trim() || result.stdout.trim() || `git ls-files exit ${result.status}` }
   }
   const lines = result.stdout.split(/\r?\n/).filter(Boolean)
   if (lines.length === 0) return { entry: null }
-  if (lines.length > 1) return { error: `索引有 ${lines.length} 个阶段` }
-  const meta = lines[0].split('\t')[0]
-  const [mode, sha, stage] = meta.split(' ')
-  if (!mode || !sha || stage !== '0') return { error: `无法解析索引条目：${meta}` }
-  return { entry: { mode, sha } }
+  const matched = []
+  const paths = []
+  for (const line of lines) {
+    const tab = line.indexOf('\t')
+    if (tab < 0) return { error: `无法解析索引条目：${line}` }
+    const meta = line.slice(0, tab)
+    const [mode, sha, stage] = meta.split(' ')
+    if (!mode || !sha || !stage) return { error: `无法解析索引条目：${meta}` }
+    const path = decodeGitPath(line.slice(tab + 1))
+    paths.push(path)
+    if (path === srcRel) matched.push({ meta, mode, sha, stage })
+  }
+  if (matched.length === 0) return { error: `索引路径与目标不一致：期望 ${srcRel}，实际 ${paths.join(', ')}` }
+  if (matched.length > 1) return { error: `索引有 ${matched.length} 个阶段` }
+  if (matched[0].stage !== '0') return { error: `无法解析索引条目：${matched[0].meta}` }
+  return { entry: { mode: matched[0].mode, sha: matched[0].sha } }
 }
 
 function restoreIndexEntry(srcRel, entry) {
   if (entry) {
-    const result = git(['update-index', '--add', '--cacheinfo', entry.mode, entry.sha, srcRel])
+    const result = git(['update-index', '--add', '--cacheinfo', entry.mode, entry.sha, gitPath(srcRel, true)])
     if (result.status !== 0) return result.stderr.trim() || result.stdout.trim() || `git update-index exit ${result.status}`
     return ''
   }
-  const result = git(['update-index', '--force-remove', '--', srcRel])
+  const result = git(['update-index', '--force-remove', '--', gitPath(srcRel, true)])
   if (result.status !== 0) return result.stderr.trim() || result.stdout.trim() || `git update-index exit ${result.status}`
   return ''
 }
@@ -367,39 +408,180 @@ function restoreIndexEntry(srcRel, entry) {
 const PROOF_REF_PREFIX = 'refs/gate-red-proof/'
 const PROOF_IDENTITY = ['-c', 'user.name=gate-red-proof', '-c', 'user.email=gate-red-proof@localhost']
 
+// Windows 的 junction 也满足 lstat 的 isSymbolicLink。用 PowerShell 的 LinkType 与 Target 区分链接类型。
+function symlinkType(abs) {
+  if (process.platform === 'win32') {
+    const script = [
+      '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)',
+      '$item=Get-Item -LiteralPath $env:GATE_LINK_PATH -Force',
+      '[Console]::Out.Write((@{ LinkType=$item.LinkType; Target=@($item.Target); Container=$item.PSIsContainer } | ConvertTo-Json -Compress))',
+    ].join('; ')
+    const probe = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8',
+      env: { ...process.env, GATE_LINK_PATH: abs },
+    })
+    if (probe.error) return { error: probe.error.message }
+    if (probe.status !== 0) return { error: probe.stderr.trim() || `powershell exit ${probe.status}` }
+    let info
+    try {
+      info = JSON.parse(probe.stdout)
+    } catch (error) {
+      return { error: `无法解析 PowerShell 输出：${probe.stdout.trim()}` }
+    }
+    if (info.LinkType === 'Junction') return { type: 'junction' }
+    if (info.LinkType !== 'SymbolicLink') return { error: `不支持的链接类型：${String(info.LinkType)}` }
+    const target = Array.isArray(info.Target) ? info.Target[0] : info.Target
+    if (typeof target !== 'string' || !target) return { error: '无法读取符号链接目标' }
+    return { type: info.Container ? 'dir' : 'file' }
+  }
+  try {
+    const target = statSync(abs)
+    return { type: target.isDirectory() ? 'dir' : 'file' }
+  } catch (error) {
+    if (!error || error.code !== 'ENOENT') return { error: error instanceof Error ? error.message : String(error) }
+    return { type: 'file' }
+  }
+}
+
+// 用 lstat 区分符号链接与不存在。existsSync 跟随符号链接，会把悬空链接误判为不存在。
+function snapshotSource(srcRel) {
+  const abs = join(ROOT, srcRel)
+  let stat
+  try {
+    stat = lstatSync(abs)
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return { kind: 'absent' }
+    return { error: `无法读取 ${srcRel} 的 lstat：${error instanceof Error ? error.message : String(error)}` }
+  }
+  if (stat.isSymbolicLink()) {
+    let target
+    try {
+      target = readlinkSync(abs)
+    } catch (error) {
+      return { error: `无法读取符号链接 ${srcRel} 的目标：${error instanceof Error ? error.message : String(error)}` }
+    }
+    const linkType = symlinkType(abs)
+    if (linkType.error) return { error: `无法读取符号链接 ${srcRel} 的类型：${linkType.error}` }
+    if (linkType.type === 'junction') return { error: `${srcRel} 是 Windows junction。junction 无法按符号链接重建，不能安全快照。` }
+    return { kind: 'symlink', target, linkType: linkType.type }
+  }
+  if (stat.isFile()) return { kind: 'file' }
+  return { error: `${srcRel} 不是普通文件或符号链接` }
+}
+
+function restoreSymlink(srcRel, target, linkType) {
+  const abs = join(ROOT, srcRel)
+  let stat = null
+  try {
+    stat = lstatSync(abs)
+  } catch (error) {
+    if (!error || error.code !== 'ENOENT') return `无法读取 ${srcRel}：${error instanceof Error ? error.message : String(error)}`
+  }
+  if (stat) {
+    if (stat.isSymbolicLink()) {
+      let currentTarget
+      try {
+        currentTarget = readlinkSync(abs)
+      } catch (error) {
+        return `无法读取符号链接 ${srcRel}：${error instanceof Error ? error.message : String(error)}`
+      }
+      if (currentTarget === target) {
+        if (process.platform !== 'win32') return ''
+        // readlink 相等还不够。Windows 的链接类型可能被降级，需要按快照重建。
+        const currentType = symlinkType(abs)
+        if (currentType.error) return `无法读取 ${srcRel} 的链接类型：${currentType.error}`
+        if (currentType.type === linkType) return ''
+      }
+    } else if (stat.isDirectory()) {
+      return `${srcRel} 当前是目录，无法恢复为符号链接`
+    }
+    try {
+      unlinkSync(abs)
+    } catch (error) {
+      return `无法清理 ${srcRel}：${error instanceof Error ? error.message : String(error)}`
+    }
+  }
+  try {
+    if (process.platform === 'win32') symlinkSync(target, abs, linkType === 'dir' ? 'dir' : 'file')
+    else symlinkSync(target, abs)
+    return ''
+  } catch (error) {
+    return `无法重建符号链接 ${srcRel}：${error instanceof Error ? error.message : String(error)}`
+  }
+}
+
+// 恢复时会先删原条目再重建符号链接。重建失败会留下半状态。动手前先验证本机权限。
+function probeSymlinkCreation(linkType) {
+  const probe = join(ROOT, `.gate-red-proof-probe-${randomUUID()}`)
+  try {
+    if (process.platform === 'win32') symlinkSync('probe-target', probe, linkType === 'dir' ? 'dir' : 'file')
+    else symlinkSync('probe-target', probe)
+  } catch (error) {
+    const code = error && error.code ? `（${error.code}）` : ''
+    const next = process.platform === 'win32'
+      ? '请开启 Windows 开发者模式，或以管理员身份运行终端后重试。'
+      : '请检查仓库目录的写权限后重试。'
+    return { error: `创建探针符号链接失败${code}：${error instanceof Error ? error.message : String(error)}。${next}` }
+  }
+  try {
+    unlinkSync(probe)
+  } catch (error) {
+    try {
+      rmSync(probe, { force: true })
+    } catch {
+      // rmSync 的 force 会吞掉删除错误。下方用 lstat 确认是否真有残留。
+    }
+    let residue = true
+    try {
+      lstatSync(probe)
+    } catch (checkError) {
+      if (checkError && checkError.code === 'ENOENT') residue = false
+    }
+    if (residue) {
+      return { error: `删除探针符号链接失败：${error instanceof Error ? error.message : String(error)}。残留 ${probe}，请手动删除后重试。` }
+    }
+  }
+  return {}
+}
+
 // 自建 stash 提交并挂到私有 ref，不去碰 refs/stash 栈。
-function createProofStash(srcRel, savedIndex, marker) {
+function createProofStash(srcRel, savedIndex, snapshot, marker) {
   const scratch = mkdtempSync(join(tmpdir(), 'cortico-red-proof-'))
   const run = (args, extraEnv) => {
     const result = git(args, extraEnv)
     if (result.status !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `git ${args[0]} exit ${result.status}`)
     return result.stdout.trim()
   }
+  let createdRef = null
   try {
     const head = run(['rev-parse', '--verify', 'HEAD'])
     const indexTree = run(['write-tree'])
-    const tracked = run(['ls-tree', '-z', 'HEAD', '--', srcRel]).length > 0
-    const exists = existsSync(join(ROOT, srcRel))
-    const untracked = !savedIndex.entry && exists
+    const tracked = run(['ls-tree', '-z', 'HEAD', '--', gitPath(srcRel)]).length > 0
+    const exists = snapshot.kind !== 'absent'
+    // 暂存删除时路径仍在 HEAD。它走 tracked 恢复。只有 HEAD 与索引都没有该路径才算 untracked。
+    const untracked = !tracked && !savedIndex.entry && exists
     const stashIndex = { GIT_INDEX_FILE: join(scratch, 'stash.index') }
     run(['read-tree', indexTree], stashIndex)
-    if (exists && (tracked || savedIndex.entry)) run(['add', '-f', '--', srcRel], stashIndex)
-    else run(['update-index', '--force-remove', '--', srcRel], stashIndex)
+    if (exists && (tracked || savedIndex.entry)) run(['add', '-f', '--', gitPath(srcRel)], stashIndex)
+    else run(['update-index', '--force-remove', '--', gitPath(srcRel, true)], stashIndex)
     const stashTree = run(['write-tree'], stashIndex)
     const indexCommit = run([...PROOF_IDENTITY, 'commit-tree', indexTree, '-p', head, '-m', `index on ${marker}`])
     const parents = [head, indexCommit]
     if (untracked) {
       const untrackedIndex = { GIT_INDEX_FILE: join(scratch, 'untracked.index') }
       run(['read-tree', '--empty'], untrackedIndex)
-      run(['add', '-f', '--', srcRel], untrackedIndex)
+      run(['add', '-f', '--', gitPath(srcRel)], untrackedIndex)
       const untrackedTree = run(['write-tree'], untrackedIndex)
       parents.push(run([...PROOF_IDENTITY, 'commit-tree', untrackedTree, '-m', `untracked files on ${marker}`]))
     }
     const sha = run([...PROOF_IDENTITY, 'commit-tree', stashTree, ...parents.flatMap((parent) => ['-p', parent]), '-m', marker])
     const ref = `${PROOF_REF_PREFIX}${marker}`
     run(['update-ref', ref, sha])
+    createdRef = ref
     return { sha, ref, tracked }
   } catch (error) {
+    // 私有 ref 只属于本次运行。创建后出错就立即清理。
+    if (createdRef) git(['update-ref', '-d', createdRef])
     return { error: error instanceof Error ? error.message : String(error) }
   } finally {
     rmSync(scratch, { recursive: true, force: true })
@@ -408,24 +590,27 @@ function createProofStash(srcRel, savedIndex, marker) {
 
 function resetProofSource(srcRel, tracked) {
   if (tracked) {
-    const result = git(['checkout', '-q', 'HEAD', '--', srcRel])
+    const result = git(['checkout', '-q', 'HEAD', '--', gitPath(srcRel)])
     return result.status === 0 ? '' : result.stderr.trim() || result.stdout.trim() || `git checkout exit ${result.status}`
   }
-  const result = git(['update-index', '--force-remove', '--', srcRel])
+  const result = git(['update-index', '--force-remove', '--', gitPath(srcRel, true)])
   if (result.status !== 0) return result.stderr.trim() || result.stdout.trim() || `git update-index exit ${result.status}`
   rmSync(join(ROOT, srcRel), { force: true })
   return ''
 }
 
-function restoreProofStash(ref, sha, srcRel, entry) {
+function restoreProofStash(ref, sha, srcRel, entry, snapshot) {
   const apply = git(['stash', 'apply', '-q', sha])
+  // Git 在 core.symlinks=false 时把符号链接写成普通文件。恢复成功后按快照重建链接。
+  const linkError = apply.status === 0 && snapshot.kind === 'symlink' ? restoreSymlink(srcRel, snapshot.target, snapshot.linkType) : ''
   // Git 可能只恢复部分文件。即使 Git 报错，也要恢复原索引。
   const indexError = restoreIndexEntry(srcRel, entry)
   if (apply.status !== 0) {
     console.log(`red-proof: FAIL 恢复失败：${srcRel}，stash ${sha}。${apply.stderr.trim() || apply.stdout.trim() || `git stash apply exit ${apply.status}`}`)
   }
+  if (linkError) console.log(`red-proof: FAIL 恢复符号链接失败：${srcRel}，stash ${sha}。${linkError}`)
   if (indexError) console.log(`red-proof: FAIL 恢复暂存区失败：${srcRel}，stash ${sha}。${indexError}`)
-  if (apply.status !== 0 || indexError) {
+  if (apply.status !== 0 || linkError || indexError) {
     console.log(`red-proof: FAIL 保留 stash 引用 ${ref}。可用 git stash apply ${sha} 恢复。`)
     return false
   }
@@ -457,7 +642,7 @@ export async function redProof(src, testFile, options = {}) {
   }
   const { step: run } = testStep(testFile)
   if (options.timeoutMs) run.timeoutMs = options.timeoutMs
-  const dirty = git(['status', '--porcelain', '--', srcRel])
+  const dirty = git(['status', '--porcelain', '--', gitPath(srcRel)])
   if (!dirty.stdout.trim()) {
     console.log(`red-proof: FAIL ${srcRel} 没有改动，无法证明测试变红`)
     return 2
@@ -467,25 +652,35 @@ export async function redProof(src, testFile, options = {}) {
     console.log(`red-proof: FAIL 读取索引状态失败：${savedIndex.error}`)
     return 2
   }
+  const snapshot = snapshotSource(srcRel)
+  if (snapshot.error) {
+    console.log(`red-proof: FAIL 无法安全快照：${srcRel}。${snapshot.error}`)
+    return 2
+  }
+  if (snapshot.kind === 'symlink') {
+    const probe = probeSymlinkCreation(snapshot.linkType)
+    if (probe.error) {
+      console.log(`red-proof: FAIL 无法创建符号链接：${srcRel}。${probe.error}`)
+      return 2
+    }
+  }
   const marker = `gate-red-proof-${randomUUID()}`
-  const created = createProofStash(srcRel, savedIndex, marker)
+  const created = createProofStash(srcRel, savedIndex, snapshot, marker)
   if (created.error) {
-    const indexError = restoreIndexEntry(srcRel, savedIndex.entry)
     console.log(`red-proof: FAIL stash 失败：${srcRel}，${marker}。${created.error}`)
-    if (indexError) console.log(`red-proof: FAIL 恢复暂存区失败：${indexError}`)
     return 2
   }
   const { sha, ref, tracked } = created
   const resetError = resetProofSource(srcRel, tracked)
   if (resetError) {
     console.log(`red-proof: FAIL 重置源文件失败：${srcRel}，stash ${sha}。${resetError}`)
-    restoreProofStash(ref, sha, srcRel, savedIndex.entry)
+    restoreProofStash(ref, sha, srcRel, savedIndex.entry, snapshot)
     return 2
   }
   console.log(`red-proof: 已暂存 ${srcRel}`)
 
   let restored
-  const restoreStash = () => restored ??= restoreProofStash(ref, sha, srcRel, savedIndex.entry)
+  const restoreStash = () => restored ??= restoreProofStash(ref, sha, srcRel, savedIndex.entry, snapshot)
 
   let activeChild = null
   const onSignal = (signal) => {

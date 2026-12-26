@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { pathToFileURL } from 'node:url'
@@ -23,6 +23,21 @@ function plainTest(importPath: string): string {
     "import test from 'node:test'",
     `import { value } from '${importPath}'`,
     "test('expects two', () => { assert.equal(value, 2) })",
+    '',
+  ].join('\n')
+}
+
+// 特殊字符路径按段 URL 编码后再导入。测试文件位于 test/ 目录。
+function specialImportTest(rel: string): string {
+  return [
+    "import assert from 'node:assert/strict'",
+    "import test from 'node:test'",
+    "test('expects two', async () => {",
+    `  const rel = ${JSON.stringify(rel)}`,
+    "  const url = new URL('../' + rel.split('/').map(encodeURIComponent).join('/'), import.meta.url)",
+    '  const { value } = await import(url)',
+    '  assert.equal(value, 2)',
+    '})',
     '',
   ].join('\n')
 }
@@ -70,12 +85,71 @@ function runGate(dir: string, args: string[], env: NodeJS.ProcessEnv = cleanEnv)
   })
 }
 
+// 受限机器不能创建符号链接。先用探针确认权限，再决定跳过或继续。
+function canCreateSymlink(t: TestContext, dir: string, type?: 'file' | 'dir'): boolean {
+  const probe = join(dir, '.symlink-probe')
+  try {
+    symlinkSync('probe-target', probe, type)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? 'UNKNOWN'
+    if (code === 'EPERM' || code === 'EACCES' || code === 'UNKNOWN' || code === 'ENOSYS') {
+      t.skip(`本机不能创建符号链接（${code}），跳过此用例。`)
+      return false
+    }
+    throw error
+  }
+  rmSync(probe, { force: true })
+  return true
+}
+
+function createJunction(link: string, target: string) {
+  return spawnSync('cmd.exe', ['/d', '/c', `mklink /J "${link}" "${target}"`], {
+    encoding: 'utf8',
+    windowsVerbatimArguments: true,
+    env: cleanEnv,
+  })
+}
+
+// junction 只能在 Windows 上用 cmd 创建。创建失败时跳过并写明原因。
+function canCreateJunction(t: TestContext, dir: string): boolean {
+  if (process.platform !== 'win32') {
+    t.skip('junction 仅在 Windows 可用，跳过此用例。')
+    return false
+  }
+  const target = join(dir, '.junction-probe-target')
+  const link = join(dir, '.junction-probe-link')
+  mkdirSync(target)
+  const probe = createJunction(link, target)
+  rmSync(link, { recursive: true, force: true })
+  rmSync(target, { recursive: true, force: true })
+  if (probe.status !== 0) {
+    const detail = (probe.stderr || probe.stdout).trim() || `exit ${probe.status}`
+    t.skip(`本机不能创建 junction（${detail}），跳过此用例。`)
+    return false
+  }
+  return true
+}
+
 function assertHalfStagedRestored(dir: string): void {
   const status = git(dir, 'status', '--porcelain')
   assert.match(status, /^MM src\.mjs$/m, status)
   assert.match(status, /^M  other\.txt$/m, status)
   assert.equal(git(dir, 'show', ':src.mjs'), 'export const value = 2\n')
   assert.equal(readFileSync(join(dir, 'src.mjs'), 'utf8'), 'export const value = 3\n')
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+}
+
+function assertUntrackedBoth(dir: string, source: string, sibling: string, result: ReturnType<typeof runGate>): void {
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: PASS/)
+  assert.equal(lstatSync(join(dir, source)).isSymbolicLink(), true, result.stdout)
+  assert.equal(readlinkSync(join(dir, source)), 'missing-target.mjs')
+  assert.equal(readFileSync(join(dir, sibling), 'utf8'), 'sibling\n')
+  assert.deepEqual(
+    git(dir, 'ls-files', '-z', '--others', '--exclude-standard').split('\0').filter(Boolean).sort(),
+    [source, sibling].sort(),
+  )
   assert.equal(git(dir, 'stash', 'list').trim(), '')
   assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
 }
@@ -128,6 +202,720 @@ test('red-proof 暂存未跟踪源文件并在恢复后保留未跟踪状态', (
   assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
 })
 
+for (const [label, target] of [
+  ['悬空符号链接', 'missing-target.mjs'],
+  ['有效符号链接', 'real.mjs'],
+] as const) {
+  test(`red-proof 保留未跟踪的${label}源文件`, (t) => {
+    const dir = tempDir(t, 'humanlike-red-proof-symlink-')
+    installGate(dir)
+    git(dir, 'init', '-q', '-b', 'main')
+    // 与 Windows 默认一致。Git 在这里会把符号链接写成普通文件。
+    git(dir, 'config', 'core.symlinks', 'false')
+    write(dir, 'other.txt', 'a\n')
+    write(dir, 'real.mjs', 'export const value = 2\n')
+    write(dir, 'test/red.test.mjs', [
+      "import assert from 'node:assert/strict'",
+      "import test from 'node:test'",
+      "test('expects two', async () => {",
+      "  const { value } = await import('../src.mjs')",
+      '  assert.equal(value, 2)',
+      '})',
+      '',
+    ].join('\n'))
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-q', '-m', 'base')
+    if (!canCreateSymlink(t, dir)) return
+    symlinkSync(target, join(dir, 'src.mjs'))
+
+    const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'])
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    assert.match(result.stdout, /red-proof: PASS/)
+    assert.equal(lstatSync(join(dir, 'src.mjs')).isSymbolicLink(), true, result.stdout)
+    assert.equal(readlinkSync(join(dir, 'src.mjs')), target)
+    assert.equal(git(dir, 'status', '--porcelain').trim(), '?? src.mjs')
+    assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+  })
+}
+
+for (const name of ['中文 源[1].mjs', 'space name [x].mjs', 'bracket[1].mjs']) {
+  test(`red-proof 保留名称含特殊字符的悬空符号链接源文件：${name}`, (t) => {
+    const dir = tempDir(t, 'humanlike-red-proof-symlink-name-')
+    installGate(dir)
+    git(dir, 'init', '-q', '-b', 'main')
+    git(dir, 'config', 'core.symlinks', 'false')
+    write(dir, 'other.txt', 'a\n')
+    write(dir, 'test/red.test.mjs', [
+      "import assert from 'node:assert/strict'",
+      "import test from 'node:test'",
+      "test('expects two', async () => {",
+      `  const url = new URL('../' + encodeURIComponent(${JSON.stringify(name)}), import.meta.url)`,
+      '  const { value } = await import(url)',
+      '  assert.equal(value, 2)',
+      '})',
+      '',
+    ].join('\n'))
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-q', '-m', 'base')
+    if (!canCreateSymlink(t, dir)) return
+    symlinkSync('missing-target.mjs', join(dir, name))
+
+    const result = runGate(dir, ['--red-proof', name, 'test/red.test.mjs'])
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    assert.match(result.stdout, /red-proof: PASS/)
+    assert.equal(lstatSync(join(dir, name)).isSymbolicLink(), true, result.stdout)
+    assert.equal(readlinkSync(join(dir, name)), 'missing-target.mjs')
+    assert.equal(git(dir, 'ls-files', '-z', '--others', '--exclude-standard'), `${name}\0`)
+    assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+  })
+}
+
+for (const coreSymlinks of ['false', 'true'] as const) {
+  test(`red-proof 保留未跟踪的目录型悬空符号链接源文件（core.symlinks=${coreSymlinks}）`, (t) => {
+    const dir = tempDir(t, 'humanlike-red-proof-symlink-dir-')
+    installGate(dir)
+    git(dir, 'init', '-q', '-b', 'main')
+    git(dir, 'config', 'core.symlinks', coreSymlinks)
+    write(dir, 'other.txt', 'a\n')
+    write(dir, 'test/red.test.mjs', [
+      "import assert from 'node:assert/strict'",
+      "import test from 'node:test'",
+      "test('expects two', async () => {",
+      "  const { value } = await import('../src.mjs/value.mjs')",
+      '  assert.equal(value, 2)',
+      '})',
+      '',
+    ].join('\n'))
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-q', '-m', 'base')
+    if (!canCreateSymlink(t, dir, 'dir')) return
+    symlinkSync('future-dir', join(dir, 'src.mjs'), 'dir')
+
+    const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'])
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    assert.match(result.stdout, /red-proof: PASS/)
+    assert.equal(lstatSync(join(dir, 'src.mjs')).isSymbolicLink(), true, result.stdout)
+    assert.equal(readlinkSync(join(dir, 'src.mjs')), 'future-dir')
+    assert.equal(git(dir, 'status', '--porcelain').trim(), '?? src.mjs')
+    // 目标在 gate 运行后才出现。文件型链接不能指向目录，stat 会抛 EPERM。
+    write(dir, 'future-dir/value.mjs', 'export const value = 2\n')
+    assert.equal(statSync(join(dir, 'src.mjs')).isDirectory(), true)
+    assert.equal(readFileSync(join(dir, 'src.mjs', 'value.mjs'), 'utf8'), 'export const value = 2\n')
+    assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+  })
+}
+
+test('red-proof 保留已跟踪文件改成的悬空符号链接源文件', (t) => {
+  const dir = proofRepo(t)
+  if (!canCreateSymlink(t, dir)) return
+  rmSync(join(dir, 'src.mjs'))
+  symlinkSync('missing-target.mjs', join(dir, 'src.mjs'))
+
+  const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: PASS/)
+  assert.equal(lstatSync(join(dir, 'src.mjs')).isSymbolicLink(), true, result.stdout)
+  assert.equal(readlinkSync(join(dir, 'src.mjs')), 'missing-target.mjs')
+  assert.equal(git(dir, 'show', ':src.mjs'), 'export const value = 2\n')
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+})
+
+for (const coreSymlinks of ['false', 'true'] as const) {
+  test(`red-proof 保留暂存删除后的悬空符号链接源文件（core.symlinks=${coreSymlinks}）`, (t) => {
+    const dir = tempDir(t, 'humanlike-red-proof-symlink-staged-delete-')
+    installGate(dir)
+    git(dir, 'init', '-q', '-b', 'main')
+    git(dir, 'config', 'core.symlinks', coreSymlinks)
+    write(dir, 'src.mjs', 'export const value = 1\n')
+    write(dir, 'other.txt', 'a\n')
+    write(dir, 'test/red.test.mjs', plainTest('../src.mjs'))
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-q', '-m', 'base')
+    git(dir, 'rm', '--cached', '-q', '-f', '--', 'src.mjs')
+    if (!canCreateSymlink(t, dir)) return
+    rmSync(join(dir, 'src.mjs'), { force: true })
+    symlinkSync('missing-target.mjs', join(dir, 'src.mjs'))
+    const statusBefore = git(dir, 'status', '--porcelain')
+    assert.match(statusBefore, /^D  src\.mjs$/m)
+    assert.match(statusBefore, /^\?\? src\.mjs$/m)
+    assert.equal(git(dir, 'ls-files', '--stage', '--', 'src.mjs'), '')
+
+    const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'])
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    assert.match(result.stdout, /red-proof: PASS/)
+    assert.equal(lstatSync(join(dir, 'src.mjs')).isSymbolicLink(), true, result.stdout)
+    assert.equal(readlinkSync(join(dir, 'src.mjs')), 'missing-target.mjs')
+    assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
+    assert.equal(git(dir, 'ls-files', '--stage', '--', 'src.mjs'), '')
+    assert.equal(git(dir, 'stash', 'list').trim(), '')
+    assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+  })
+}
+
+for (const coreSymlinks of ['false', 'true'] as const) {
+  test(`red-proof 拒绝目录被符号链接替换的源文件（core.symlinks=${coreSymlinks}）`, (t) => {
+    const dir = tempDir(t, 'humanlike-red-proof-dir-replaced-')
+    installGate(dir)
+    git(dir, 'init', '-q', '-b', 'main')
+    git(dir, 'config', 'core.symlinks', coreSymlinks)
+    write(dir, 'src.mjs/value.mjs', 'export const value = 1\n')
+    write(dir, 'realdir/value.mjs', 'export const value = 2\n')
+    write(dir, 'other.txt', 'a\n')
+    write(dir, 'test/red.test.mjs', [
+      "import assert from 'node:assert/strict'",
+      "import test from 'node:test'",
+      "test('expects two', async () => {",
+      "  const { value } = await import('../src.mjs/value.mjs')",
+      '  assert.equal(value, 2)',
+      '})',
+      '',
+    ].join('\n'))
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-q', '-m', 'base')
+    if (!canCreateSymlink(t, dir, 'dir')) return
+    rmSync(join(dir, 'src.mjs'), { recursive: true, force: true })
+    symlinkSync('realdir', join(dir, 'src.mjs'), 'dir')
+    const statusBefore = git(dir, 'status', '--porcelain')
+    const stageBefore = git(dir, 'ls-files', '--stage', '--', 'src.mjs')
+    assert.match(statusBefore, /src\.mjs/, statusBefore)
+
+    const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'])
+    assert.equal(result.status, 2, result.stdout + result.stderr)
+    assert.match(result.stdout, /red-proof: FAIL 读取索引状态失败/)
+    assert.match(result.stdout, /索引路径与目标不一致/)
+    assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
+    assert.equal(git(dir, 'ls-files', '--stage', '--', 'src.mjs'), stageBefore)
+    assert.equal(lstatSync(join(dir, 'src.mjs')).isSymbolicLink(), true, result.stdout)
+    assert.equal(readlinkSync(join(dir, 'src.mjs')), 'realdir')
+    assert.equal(git(dir, 'stash', 'list').trim(), '')
+    assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+  })
+}
+
+test('red-proof 不把兄弟文件改动误报为方括号名源文件的改动', (t) => {
+  const cleanDir = tempDir(t, 'humanlike-red-proof-bracket-clean-')
+  installGate(cleanDir)
+  git(cleanDir, 'init', '-q', '-b', 'main')
+  write(cleanDir, 'src[1].mjs', 'export const value = 1\n')
+  write(cleanDir, 'src1.mjs', 's1\n')
+  write(cleanDir, 'test/red.test.mjs', specialImportTest('src[1].mjs'))
+  git(cleanDir, 'add', '-A')
+  git(cleanDir, 'commit', '-q', '-m', 'base')
+  write(cleanDir, 'src1.mjs', 's1-modified\n')
+  const cleanStatusBefore = git(cleanDir, 'status', '--porcelain')
+  const clean = runGate(cleanDir, ['--red-proof', 'src[1].mjs', 'test/red.test.mjs'])
+  assert.equal(clean.status, 2, clean.stdout + clean.stderr)
+  assert.match(clean.stdout, /src\[1\]\.mjs 没有改动/)
+  assert.equal(git(cleanDir, 'status', '--porcelain'), cleanStatusBefore)
+  assert.equal(readFileSync(join(cleanDir, 'src[1].mjs'), 'utf8'), 'export const value = 1\n')
+  assert.equal(readFileSync(join(cleanDir, 'src1.mjs'), 'utf8'), 's1-modified\n')
+  assert.equal(git(cleanDir, 'stash', 'list').trim(), '')
+  assert.equal(git(cleanDir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+
+  const dirtyDir = tempDir(t, 'humanlike-red-proof-bracket-dirty-')
+  installGate(dirtyDir)
+  git(dirtyDir, 'init', '-q', '-b', 'main')
+  write(dirtyDir, 'src[1].mjs', 'export const value = 1\n')
+  write(dirtyDir, 'src1.mjs', 's1\n')
+  write(dirtyDir, 'test/red.test.mjs', specialImportTest('src[1].mjs'))
+  git(dirtyDir, 'add', '-A')
+  git(dirtyDir, 'commit', '-q', '-m', 'base')
+  write(dirtyDir, 'src[1].mjs', 'export const value = 3\n')
+  const dirty = runGate(dirtyDir, ['--red-proof', 'src[1].mjs', 'test/red.test.mjs'])
+  assert.equal(dirty.status, 0, dirty.stdout + dirty.stderr)
+  assert.match(dirty.stdout, /red-proof: PASS/)
+  assert.equal(readFileSync(join(dirtyDir, 'src[1].mjs'), 'utf8'), 'export const value = 3\n')
+  assert.equal(readFileSync(join(dirtyDir, 'src1.mjs'), 'utf8'), 's1\n')
+  assert.equal(git(dirtyDir, 'status', '--porcelain'), ' M src[1].mjs\n')
+  assert.equal(git(dirtyDir, 'stash', 'list').trim(), '')
+  assert.equal(git(dirtyDir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+})
+
+test('red-proof 保留方括号名源文件的半暂存兄弟索引', (t) => {
+  const dir = tempDir(t, 'humanlike-red-proof-bracket-sibling-index-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, 'src[1].mjs', 'export const value = 1\n')
+  write(dir, 'src1.mjs', 's1\n')
+  write(dir, 'test/red.test.mjs', specialImportTest('src[1].mjs'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  write(dir, 'src[1].mjs', 'export const value = 3\n')
+  write(dir, 'src1.mjs', 's1-staged\n')
+  git(dir, 'add', '--', 'src1.mjs')
+  write(dir, 'src1.mjs', 's1-work\n')
+  const statusBefore = git(dir, 'status', '--porcelain')
+  const stageBefore = git(dir, 'ls-files', '--stage')
+  assert.match(statusBefore, /^MM src1\.mjs$/m)
+  assert.match(statusBefore, /^ M src\[1\]\.mjs$/m)
+  const result = runGate(dir, ['--red-proof', 'src[1].mjs', 'test/red.test.mjs'])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: PASS/)
+  assert.equal(readFileSync(join(dir, 'src[1].mjs'), 'utf8'), 'export const value = 3\n')
+  assert.equal(readFileSync(join(dir, 'src1.mjs'), 'utf8'), 's1-work\n')
+  assert.equal(git(dir, 'show', ':src1.mjs'), 's1-staged\n')
+  assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
+  assert.equal(git(dir, 'ls-files', '--stage'), stageBefore)
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+})
+
+for (const coreSymlinks of ['false', 'true'] as const) {
+  test(`red-proof 保留方括号名悬空链接与未跟踪兄弟（core.symlinks=${coreSymlinks}）`, (t) => {
+    const dir = tempDir(t, 'humanlike-red-proof-bracket-untracked-')
+    installGate(dir)
+    git(dir, 'init', '-q', '-b', 'main')
+    git(dir, 'config', 'core.symlinks', coreSymlinks)
+    write(dir, 'other.txt', 'a\n')
+    write(dir, 'test/red.test.mjs', specialImportTest('src[1].mjs'))
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-q', '-m', 'base')
+    if (!canCreateSymlink(t, dir)) return
+    write(dir, 'src1.mjs', 'sibling\n')
+    symlinkSync('missing-target.mjs', join(dir, 'src[1].mjs'))
+    const result = runGate(dir, ['--red-proof', 'src[1].mjs', 'test/red.test.mjs'])
+    assertUntrackedBoth(dir, 'src[1].mjs', 'src1.mjs', result)
+  })
+}
+
+test('red-proof 保留空格加方括号名悬空链接与未跟踪兄弟', (t) => {
+  const dir = tempDir(t, 'humanlike-red-proof-space-bracket-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  git(dir, 'config', 'core.symlinks', 'false')
+  write(dir, 'other.txt', 'a\n')
+  write(dir, 'test/red.test.mjs', specialImportTest('src [x].mjs'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  if (!canCreateSymlink(t, dir)) return
+  write(dir, 'src x.mjs', 'sibling\n')
+  symlinkSync('missing-target.mjs', join(dir, 'src [x].mjs'))
+  const result = runGate(dir, ['--red-proof', 'src [x].mjs', 'test/red.test.mjs'])
+  assertUntrackedBoth(dir, 'src [x].mjs', 'src x.mjs', result)
+})
+
+test('red-proof 保留目录名带方括号的悬空链接与未跟踪兄弟', (t) => {
+  const dir = tempDir(t, 'humanlike-red-proof-dir-bracket-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  git(dir, 'config', 'core.symlinks', 'false')
+  write(dir, 'other.txt', 'a\n')
+  write(dir, 'test/red.test.mjs', specialImportTest('dir[1]/src.mjs'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  if (!canCreateSymlink(t, dir)) return
+  write(dir, 'dir1/src.mjs', 'sibling\n')
+  mkdirSync(join(dir, 'dir[1]'), { recursive: true })
+  symlinkSync('missing-target.mjs', join(dir, 'dir[1]', 'src.mjs'))
+  const result = runGate(dir, ['--red-proof', 'dir[1]/src.mjs', 'test/red.test.mjs'])
+  assertUntrackedBoth(dir, 'dir[1]/src.mjs', 'dir1/src.mjs', result)
+})
+
+for (const coreSymlinks of ['false', 'true'] as const) {
+  test(`red-proof 保留已跟踪方括号名悬空链接与未跟踪兄弟（core.symlinks=${coreSymlinks}）`, (t) => {
+    const dir = tempDir(t, 'humanlike-red-proof-tracked-bracket-untracked-')
+    installGate(dir)
+    git(dir, 'init', '-q', '-b', 'main')
+    git(dir, 'config', 'core.symlinks', coreSymlinks)
+    write(dir, 'src[1].mjs', 'export const value = 1\n')
+    write(dir, 'test/red.test.mjs', specialImportTest('src[1].mjs'))
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-q', '-m', 'base')
+    if (!canCreateSymlink(t, dir)) return
+    write(dir, 'src1.mjs', 'sibling\n')
+    rmSync(join(dir, 'src[1].mjs'))
+    symlinkSync('missing-target.mjs', join(dir, 'src[1].mjs'))
+    const statusBefore = git(dir, 'status', '--porcelain')
+    const stageBefore = git(dir, 'ls-files', '--stage')
+    assert.match(statusBefore, /^ T src\[1\]\.mjs$/m)
+    assert.match(statusBefore, /^\?\? src1\.mjs$/m)
+    const result = runGate(dir, ['--red-proof', 'src[1].mjs', 'test/red.test.mjs'])
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    assert.match(result.stdout, /red-proof: PASS/)
+    assert.equal(lstatSync(join(dir, 'src[1].mjs')).isSymbolicLink(), true, result.stdout)
+    assert.equal(readlinkSync(join(dir, 'src[1].mjs')), 'missing-target.mjs')
+    assert.equal(readFileSync(join(dir, 'src1.mjs'), 'utf8'), 'sibling\n')
+    assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
+    assert.equal(git(dir, 'ls-files', '--stage'), stageBefore)
+    assert.equal(git(dir, 'stash', 'list').trim(), '')
+    assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+  })
+}
+
+for (const coreSymlinks of ['false', 'true'] as const) {
+  test(`red-proof 保留暂存删除后的方括号名悬空链接与半暂存兄弟（core.symlinks=${coreSymlinks}）`, (t) => {
+    const dir = tempDir(t, 'humanlike-red-proof-bracket-staged-delete-')
+    installGate(dir)
+    git(dir, 'init', '-q', '-b', 'main')
+    git(dir, 'config', 'core.symlinks', coreSymlinks)
+    write(dir, 'src[1].mjs', 'export const value = 1\n')
+    write(dir, 'src1.mjs', 's1\n')
+    write(dir, 'test/red.test.mjs', specialImportTest('src[1].mjs'))
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-q', '-m', 'base')
+    git(dir, 'update-index', '--force-remove', '--', 'src[1].mjs')
+    write(dir, 'src1.mjs', 's1-staged\n')
+    git(dir, 'add', '--', 'src1.mjs')
+    write(dir, 'src1.mjs', 's1-work\n')
+    if (!canCreateSymlink(t, dir)) return
+    rmSync(join(dir, 'src[1].mjs'), { force: true })
+    symlinkSync('missing-target.mjs', join(dir, 'src[1].mjs'))
+    const statusBefore = git(dir, 'status', '--porcelain')
+    const stageBefore = git(dir, 'ls-files', '--stage')
+    assert.match(statusBefore, /^D  src\[1\]\.mjs$/m)
+    assert.match(statusBefore, /^MM src1\.mjs$/m)
+    const result = runGate(dir, ['--red-proof', 'src[1].mjs', 'test/red.test.mjs'])
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    assert.match(result.stdout, /red-proof: PASS/)
+    assert.equal(lstatSync(join(dir, 'src[1].mjs')).isSymbolicLink(), true, result.stdout)
+    assert.equal(readlinkSync(join(dir, 'src[1].mjs')), 'missing-target.mjs')
+    assert.equal(git(dir, 'show', ':src1.mjs'), 's1-staged\n')
+    assert.equal(readFileSync(join(dir, 'src1.mjs'), 'utf8'), 's1-work\n')
+    assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
+    assert.equal(git(dir, 'ls-files', '--stage'), stageBefore)
+    assert.equal(git(dir, 'stash', 'list').trim(), '')
+    assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+  })
+}
+
+test('red-proof 保留方括号名常规源文件改动与未跟踪兄弟', (t) => {
+  const dir = tempDir(t, 'humanlike-red-proof-bracket-untracked-file-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, 'src[1].mjs', 'export const value = 1\n')
+  write(dir, 'test/red.test.mjs', specialImportTest('src[1].mjs'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  write(dir, 'src[1].mjs', 'export const value = 3\n')
+  write(dir, 'src1.mjs', 'sibling\n')
+  const statusBefore = git(dir, 'status', '--porcelain')
+  const result = runGate(dir, ['--red-proof', 'src[1].mjs', 'test/red.test.mjs'])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: PASS/)
+  assert.equal(readFileSync(join(dir, 'src[1].mjs'), 'utf8'), 'export const value = 3\n')
+  assert.equal(readFileSync(join(dir, 'src1.mjs'), 'utf8'), 'sibling\n')
+  assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+})
+
+test('red-proof 保留方括号名与兄弟文件的双重暂存删除', (t) => {
+  const dir = tempDir(t, 'humanlike-red-proof-bracket-double-staged-delete-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  git(dir, 'config', 'core.symlinks', 'false')
+  write(dir, 'src[1].mjs', 'export const value = 1\n')
+  write(dir, 'src1.mjs', 's1\n')
+  write(dir, 'test/red.test.mjs', specialImportTest('src[1].mjs'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  git(dir, 'update-index', '--force-remove', '--', 'src[1].mjs')
+  git(dir, 'update-index', '--force-remove', '--', 'src1.mjs')
+  if (!canCreateSymlink(t, dir)) return
+  rmSync(join(dir, 'src[1].mjs'), { force: true })
+  symlinkSync('missing-target.mjs', join(dir, 'src[1].mjs'))
+  const statusBefore = git(dir, 'status', '--porcelain')
+  const stageBefore = git(dir, 'ls-files', '--stage')
+  assert.match(statusBefore, /^D  src1\.mjs$/m)
+  assert.match(statusBefore, /^D  src\[1\]\.mjs$/m)
+  assert.match(statusBefore, /^\?\? src1\.mjs$/m)
+  const result = runGate(dir, ['--red-proof', 'src[1].mjs', 'test/red.test.mjs'])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: PASS/)
+  assert.equal(lstatSync(join(dir, 'src[1].mjs')).isSymbolicLink(), true, result.stdout)
+  assert.equal(readlinkSync(join(dir, 'src[1].mjs')), 'missing-target.mjs')
+  assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
+  assert.equal(git(dir, 'ls-files', '--stage'), stageBefore)
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+})
+
+test('gate 源码的所有动态路径都通过 gitPath helper', () => {
+  const source = readFileSync(gateScript, 'utf8')
+  const lines = source.split(/\r?\n/)
+  assert.match(
+    source,
+    /function gitPath\(file, raw = false\) \{\r?\n\s+return raw \? file : `:\(literal\)\$\{file\}`\r?\n\}/,
+  )
+  // pathspec magic 只能出现在 helper 定义里。调用点不得自己拼 :(literal)。
+  assert.equal(lines.filter((line) => line.includes(':(literal)')).length, 1)
+  const gitCalls = lines.filter((line) => /\b(?:git|run)\(\[/.test(line))
+  const withVarPath = gitCalls.filter((line) => line.includes('srcRel'))
+  assert.equal(withVarPath.length, 10)
+  for (const line of withVarPath) {
+    assert.match(line, /gitPath\(srcRel(?:, true)?\)/, line)
+  }
+  // 所有 "-- <动态路径>" 调用都必须经 gitPath 包装。禁止裸变量直接跟在 -- 后。
+  for (const line of gitCalls.filter((entry) => entry.includes("'--',"))) {
+    assert.match(line, /'--', gitPath\(/, line)
+  }
+  // update-index 只收字面路径。raw 模式只能用于 update-index。
+  const rawCalls = withVarPath.filter((line) => line.includes('gitPath(srcRel, true)'))
+  assert.equal(rawCalls.length, 4)
+  for (const line of rawCalls) {
+    assert.match(line, /'update-index'/, line)
+  }
+  assert.equal(withVarPath.filter((line) => line.includes('gitPath(srcRel)')).length, 6)
+})
+
+test('red-proof 正常已跟踪文件与暂存条目照常通过', (t) => {
+  const dir = proofRepo(t)
+  const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: PASS/)
+  assertHalfStagedRestored(dir)
+})
+
+test('red-proof 匹配八进制转义的索引路径', (t) => {
+  const src = 'src\u007f.mjs'
+  const dir = tempDir(t, 'humanlike-red-proof-octal-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, src, 'export const value = 1\n')
+  write(dir, 'test/red.test.mjs', [
+    "import assert from 'node:assert/strict'",
+    "import test from 'node:test'",
+    "test('expects two', async () => {",
+    `  const url = new URL('../' + encodeURIComponent(${JSON.stringify(src)}), import.meta.url)`,
+    '  const { value } = await import(url)',
+    '  assert.equal(value, 2)',
+    '})',
+    '',
+  ].join('\n'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  // git 对 DEL 字符使用八进制转义。先确认输出真含转义，用例才有意义。
+  const staged = git(dir, 'ls-files', '--stage', '--', src)
+  assert.match(staged, /\\177/, staged)
+  write(dir, src, 'export const value = 2\n')
+  git(dir, 'add', '--', src)
+  write(dir, src, 'export const value = 3\n')
+
+  const result = runGate(dir, ['--red-proof', src, 'test/red.test.mjs'])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: PASS/)
+  assert.equal(readFileSync(join(dir, src), 'utf8'), 'export const value = 3\n')
+  assert.equal(git(dir, 'show', `:${src}`), 'export const value = 2\n')
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+})
+
+test('red-proof 拒绝 Windows junction 源文件', (t) => {
+  const dir = tempDir(t, 'humanlike-red-proof-junction-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, 'other.txt', 'a\n')
+  write(dir, 'test/red.test.mjs', [
+    "import assert from 'node:assert/strict'",
+    "import test from 'node:test'",
+    "test('expects two', async () => {",
+    "  const { value } = await import('../src.mjs/value.mjs')",
+    '  assert.equal(value, 2)',
+    '})',
+    '',
+  ].join('\n'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  if (!canCreateJunction(t, dir)) return
+  const target = tempDir(t, 'humanlike-red-proof-junction-target-')
+  write(target, 'value.mjs', 'export const value = 2\n')
+  const link = join(dir, 'src.mjs')
+  const created = createJunction(link, target)
+  assert.equal(created.status, 0, created.stderr + created.stdout)
+  const statusBefore = git(dir, 'status', '--porcelain')
+  const stageBefore = git(dir, 'ls-files', '--stage', '--', 'src.mjs')
+  assert.equal(lstatSync(link).isSymbolicLink(), true)
+  assert.equal(readlinkSync(link), target)
+
+  const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'])
+  assert.equal(result.status, 2, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: FAIL 无法安全快照/)
+  assert.match(result.stdout, /junction/)
+  assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
+  assert.equal(git(dir, 'ls-files', '--stage', '--', 'src.mjs'), stageBefore)
+  assert.equal(lstatSync(link).isSymbolicLink(), true, result.stdout)
+  assert.equal(readlinkSync(link), target)
+  assert.equal(existsSync(join(target, 'value.mjs')), true)
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+})
+
+for (const name of ['中文 junction [1]', 'space junction [x]', 'bracket-junction[1]']) {
+  test(`red-proof 拒绝名称含特殊字符的 Windows junction 源文件：${name}`, (t) => {
+    if (process.platform !== 'win32') {
+      t.skip('junction 仅在 Windows 可用，跳过此用例。')
+      return
+    }
+    const dir = tempDir(t, 'humanlike-red-proof-junction-name-')
+    installGate(dir)
+    git(dir, 'init', '-q', '-b', 'main')
+    write(dir, 'other.txt', 'a\n')
+    write(dir, 'test/red.test.mjs', [
+      "import assert from 'node:assert/strict'",
+      "import test from 'node:test'",
+      "test('expects two', async () => {",
+      `  const url = new URL('../' + encodeURIComponent(${JSON.stringify(name)}) + '/value.mjs', import.meta.url)`,
+      '  const { value } = await import(url)',
+      '  assert.equal(value, 2)',
+      '})',
+      '',
+    ].join('\n'))
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-q', '-m', 'base')
+    if (!canCreateJunction(t, dir)) return
+    const target = tempDir(t, 'humanlike-red-proof-junction-target-')
+    write(target, 'value.mjs', 'export const value = 2\n')
+    const link = join(dir, name)
+    const created = createJunction(link, target)
+    assert.equal(created.status, 0, created.stderr + created.stdout)
+    const statusBefore = git(dir, 'status', '--porcelain')
+    const stageBefore = git(dir, 'ls-files', '--stage', '--', name)
+    assert.equal(lstatSync(link).isSymbolicLink(), true)
+    assert.equal(readlinkSync(link), target)
+
+    const result = runGate(dir, ['--red-proof', name, 'test/red.test.mjs'])
+    assert.equal(result.status, 2, result.stdout + result.stderr)
+    assert.match(result.stdout, /red-proof: FAIL 无法安全快照/)
+    assert.match(result.stdout, /是 Windows junction/)
+    assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
+    assert.equal(git(dir, 'ls-files', '--stage', '--', name), stageBefore)
+    assert.equal(lstatSync(link).isSymbolicLink(), true, result.stdout)
+    assert.equal(readlinkSync(link), target)
+    assert.equal(git(dir, 'stash', 'list').trim(), '')
+    assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+  })
+}
+
+test('red-proof 在无法创建符号链接时于改动仓库前中止', (t) => {
+  const dir = tempDir(t, 'humanlike-red-proof-link-probe-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, 'other.txt', 'a\n')
+  write(dir, 'test/red.test.mjs', [
+    "import assert from 'node:assert/strict'",
+    "import test from 'node:test'",
+    "test('expects two', async () => {",
+    "  const { value } = await import('../src.mjs')",
+    '  assert.equal(value, 2)',
+    '})',
+    '',
+  ].join('\n'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  if (!canCreateSymlink(t, dir)) return
+  symlinkSync('missing-target.mjs', join(dir, 'src.mjs'))
+
+  const scratch = tempDir(t, 'humanlike-red-proof-link-probe-preload-')
+  const preload = join(scratch, 'deny.cjs').replaceAll('\\', '/')
+  const markerFile = join(scratch, 'probe.json')
+  writeFileSync(
+    preload,
+    [
+      "const fs = require('node:fs')",
+      'fs.symlinkSync = function (target, path, type) {',
+      "  fs.writeFileSync(process.env.PROBE_MARKER, JSON.stringify({ target, path, type: type ?? null }))",
+      "  const error = new Error('EPERM: operation not permitted, symlink')",
+      "  error.code = 'EPERM'",
+      '  throw error',
+      '}',
+      "require('node:module').syncBuiltinESMExports()",
+      '',
+    ].join('\n'),
+  )
+  const quoted = /\s/.test(preload) ? `"${preload}"` : preload
+  const env = { ...cleanEnv, NODE_OPTIONS: `--require ${quoted}`, PROBE_MARKER: markerFile }
+  const statusBefore = git(dir, 'status', '--porcelain')
+  const stageBefore = git(dir, 'ls-files', '--stage', '--', 'src.mjs')
+
+  const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'], env)
+  assert.equal(result.status, 2, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: FAIL 无法创建符号链接/)
+  assert.match(result.stdout, /开发者模式|管理员/)
+  assert.equal(existsSync(markerFile), true, '探针注入必须执行')
+  const probed = JSON.parse(readFileSync(markerFile, 'utf8')) as { target: string; path: string; type: string | null }
+  assert.match(probed.path.replaceAll('\\', '/'), /\/\.gate-red-proof-probe-[0-9a-f-]+$/)
+  assert.equal(lstatSync(join(dir, 'src.mjs')).isSymbolicLink(), true, result.stdout)
+  assert.equal(readlinkSync(join(dir, 'src.mjs')), 'missing-target.mjs')
+  assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
+  assert.equal(git(dir, 'ls-files', '--stage', '--', 'src.mjs'), stageBefore)
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+  assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith('.gate-red-proof-probe-')), [])
+})
+
+test('red-proof 探针 unlink 失败时报告残留路径并中止', (t) => {
+  const dir = tempDir(t, 'humanlike-red-proof-probe-unlink-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  git(dir, 'config', 'core.symlinks', 'false')
+  write(dir, 'other.txt', 'a\n')
+  write(dir, 'test/red.test.mjs', plainTest('../src.mjs'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  if (!canCreateSymlink(t, dir)) return
+  symlinkSync('missing-target.mjs', join(dir, 'src.mjs'))
+
+  const scratch = tempDir(t, 'humanlike-red-proof-probe-unlink-preload-')
+  const preload = join(scratch, 'deny-unlink.cjs').replaceAll('\\', '/')
+  const markerFile = join(scratch, 'unlink.json')
+  writeFileSync(
+    preload,
+    [
+      "const fs = require('node:fs')",
+      'const realUnlink = fs.unlinkSync',
+      'fs.unlinkSync = function (path) {',
+      "  if (String(path).includes('.gate-red-proof-probe-')) {",
+      '    fs.writeFileSync(process.env.UNLINK_MARKER, JSON.stringify({ path }))',
+      "    const error = new Error('EPERM: operation not permitted, unlink')",
+      "    error.code = 'EPERM'",
+      '    throw error',
+      '  }',
+      '  return realUnlink.apply(this, arguments)',
+      '}',
+      "require('node:module').syncBuiltinESMExports()",
+      '',
+    ].join('\n'),
+  )
+  const quoted = /\s/.test(preload) ? `"${preload}"` : preload
+  const env = { ...cleanEnv, NODE_OPTIONS: `--require ${quoted}`, UNLINK_MARKER: markerFile }
+  const statusBefore = git(dir, 'status', '--porcelain')
+  const stageBefore = git(dir, 'ls-files', '--stage', '--', 'src.mjs')
+
+  const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'], env)
+  assert.equal(result.status, 2, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: FAIL 无法创建符号链接/)
+  assert.match(result.stdout, /删除探针符号链接失败/)
+  assert.equal(existsSync(markerFile), true, 'unlink 注入必须执行')
+  const denied = JSON.parse(readFileSync(markerFile, 'utf8')) as { path: string }
+  assert.match(denied.path.replaceAll('\\', '/'), /\/\.gate-red-proof-probe-[0-9a-f-]+$/)
+  assert.ok(result.stdout.includes(`残留 ${denied.path}`), result.stdout)
+  // 注入绕过不了同一 unlink。残留必须被如实报告，随后由用户手动删除。
+  assert.equal(lstatSync(denied.path).isSymbolicLink(), true)
+  rmSync(denied.path, { force: true })
+  assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith('.gate-red-proof-probe-')), [])
+  assert.equal(lstatSync(join(dir, 'src.mjs')).isSymbolicLink(), true, result.stdout)
+  assert.equal(readlinkSync(join(dir, 'src.mjs')), 'missing-target.mjs')
+  assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
+  assert.equal(git(dir, 'ls-files', '--stage', '--', 'src.mjs'), stageBefore)
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+})
+
+test('red-proof 无法安全快照时在改动仓库前中止', (t) => {
+  const dir = proofRepo(t)
+  rmSync(join(dir, 'src.mjs'))
+  write(dir, 'src.mjs/inner.txt', 'keep\n')
+  const statusBefore = git(dir, 'status', '--porcelain')
+  const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'])
+  assert.equal(result.status, 2, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: FAIL 无法安全快照/)
+  assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
+  assert.equal(git(dir, 'show', ':src.mjs'), 'export const value = 2\n')
+  assert.equal(readFileSync(join(dir, 'src.mjs', 'inner.txt'), 'utf8'), 'keep\n')
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+})
+
 test('red-proof 恢复半暂存索引与无关暂存', (t) => {
   const dir = proofRepo(t)
   assert.match(git(dir, 'status', '--porcelain'), /^MM src\.mjs$/m)
@@ -158,7 +946,7 @@ test('red-proof 只恢复自己的改动并保留测试期间的外部 stash', (
   assert.equal(git(dir, 'show', 'stash^3:external.txt'), 'outside')
 })
 
-test('red-proof 在定位与清理之间插入外部 stash push 和 drop 时保留用户 stash', (t) => {
+test('red-proof 恢复时遇到并发 stash push 和 drop 仍保留用户 stash', (t) => {
   const dir = proofRepo(t)
   write(dir, 'test/red.test.mjs', [
     "import { execFileSync } from 'node:child_process'",
@@ -173,6 +961,9 @@ test('red-proof 在定位与清理之间插入外部 stash push 和 drop 时保�
 
   const scratch = tempDir(t, 'humanlike concurrent-stash-')
   const preload = join(scratch, 'concurrent.cjs').replaceAll('\\', '/')
+  const markerFile = join(scratch, 'injected.json')
+  // 注入发生在 gate 调用 git stash apply 之前。此时栈里只有用户 stash。
+  // push 后 stash@{0} 是这次注入的并发 stash。
   writeFileSync(
     preload,
     [
@@ -180,28 +971,33 @@ test('red-proof 在定位与清理之间插入外部 stash push 和 drop 时保�
       "const fs = require('node:fs')",
       "const path = require('node:path')",
       'const real = cp.spawnSync',
-      "const locate = ['stash', 'list', '--format=%H']",
       'cp.spawnSync = function (command, args, options) {',
-      '  const result = real.apply(this, arguments)',
-      "  if (command === 'git' && Array.isArray(args) && args.length === locate.length && locate.every((part, index) => args[index] === part)) {",
+      "  if (command === 'git' && Array.isArray(args) && args[0] === 'stash' && args[1] === 'apply') {",
       '    const cwd = options && options.cwd',
       '    if (cwd) {',
       "      const run = (gitArgs) => real('git', gitArgs, { cwd, env: process.env, encoding: 'utf8' })",
       "      fs.writeFileSync(path.join(cwd, 'concurrent.txt'), 'from-concurrent\\n')",
-      "      run(['stash', 'push', '-u', '-m', 'concurrent-push', '--', 'concurrent.txt'])",
-      "      run(['stash', 'drop', '-q', 'stash@{2}'])",
+      "      const push = run(['stash', 'push', '-u', '-m', 'concurrent-push', '--', 'concurrent.txt'])",
+      "      const drop = run(['stash', 'drop', '-q', 'stash@{0}'])",
+      "      fs.writeFileSync(process.env.INJECT_MARKER, JSON.stringify({ push: push.status, drop: drop.status, args }))",
       '    }',
       '  }',
-      '  return result',
+      '  return real.apply(this, arguments)',
       '}',
       '',
     ].join('\n'),
   )
   const quoted = /\s/.test(preload) ? `"${preload}"` : preload
-  const env = { ...cleanEnv, NODE_OPTIONS: `--require ${quoted}` }
+  const env = { ...cleanEnv, NODE_OPTIONS: `--require ${quoted}`, INJECT_MARKER: markerFile }
   const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'], env)
   assert.equal(result.status, 0, result.stdout + result.stderr)
   assert.match(result.stdout, /red-proof: PASS/)
+  assert.equal(existsSync(markerFile), true, '并发注入必须执行')
+  const injected = JSON.parse(readFileSync(markerFile, 'utf8')) as { push: number; drop: number; args: string[] }
+  assert.equal(injected.push, 0, JSON.stringify(injected))
+  assert.equal(injected.drop, 0, JSON.stringify(injected))
+  assert.deepEqual(injected.args.slice(0, 3), ['stash', 'apply', '-q'])
+  assert.match(injected.args[3] ?? '', /^[0-9a-f]{40}$/)
   assert.equal(git(dir, 'stash', 'list', '--format=%s').trim(), 'On main: user-keep')
   assert.equal(git(dir, 'show', 'stash^3:user.txt'), 'keep-me\n')
   assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
@@ -226,7 +1022,8 @@ test('red-proof 恢复冲突后仍保留暂存删除', (t) => {
   const ref = /refs\/gate-red-proof\/[A-Za-z0-9-]+/.exec(result.stdout)?.[0]
   assert.ok(ref, result.stdout + result.stderr)
   assert.equal(git(dir, 'rev-parse', '--verify', ref).trim().length, 40)
-  assert.equal(git(dir, 'show', `${ref}^3:src.mjs`), 'export const value = 3\n')
+  // 暂存删除的路径仍在 HEAD。它进入主 stash 树，不进入 untracked 第三父提交。
+  assert.equal(git(dir, 'show', `${ref}:src.mjs`), 'export const value = 3\n')
   assert.equal(git(dir, 'stash', 'list').trim(), '')
 })
 
@@ -289,6 +1086,18 @@ test('SIGINT 中断 red-proof 时恢复暂存改动并结束子进程', (t) => {
 
 test('SIGTERM 中断 red-proof 时恢复暂存改动并结束子进程', (t) => {
   signalProof(t, 'SIGTERM', 143)
+})
+
+test('decodeGitPath 解码 git 的八进制转义路径', async () => {
+  const gateUrl = pathToFileURL(join(repoRoot, 'scripts', 'gate.mjs')).href
+  const gate = (await import(gateUrl)) as { decodeGitPath?: (raw: string) => string }
+  const decode = gate.decodeGitPath
+  assert.equal(typeof decode, 'function')
+  assert.ok(decode)
+  assert.equal(decode('src.mjs'), 'src.mjs')
+  assert.equal(decode('"a\\tb"'), 'a\tb')
+  assert.equal(decode('"a\\344\\270\\255b"'), 'a中b')
+  assert.equal(decode('"a\\\\b\\"c"'), 'a\\b"c')
 })
 
 for (const state of ['staged', 'committed']) {
