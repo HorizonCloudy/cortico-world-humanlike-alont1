@@ -57,5 +57,7 @@ CI 跑 `--changed`。仓里既有文档的存量 error 不拦新改动，但仍�
 
 ## 回归断言
 
-断言全在 `test/check-public-text.test.ts`，随 `pnpm test` 跑。用例以 `test/check-public-text.test.ts` 为准。
-建造期的对抗核实夹具是会话临时产物，不在仓库里，别依赖它们。
+判定规则的断言在 `test/check-public-text.test.ts`，用例以它为准，随 `pnpm test` 跑。
+建造期的其余对抗核实夹具仍是会话临时产物，不在仓库里，别依赖它们。
+
+「已知限制」第 1 到 8 条的行为由 `test/fixtures/public-text/scan-cases.jsonl` 逐条固定，`test/public-text-scan-fixture.test.ts` 读它比对，随 `pnpm test` 跑。改判定规则时先改实现，再更新夹具。夹具是 `.jsonl`，不在扫描范围内。夹具里的合成账号名是 `placeholder-user`：它不在占位词白名单里，所以按真实账号报 error，但它不是任何真实账号。
