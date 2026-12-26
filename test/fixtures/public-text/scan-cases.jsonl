@@ -1,0 +1,14 @@
+{"id":"limit1-html-root-relative-route","input":"<a href=\"/users/alice/x\">","expect":"error","rule":"user-dir","src":"docs/agents/public-text-gate.md 已知限制 1"}
+{"id":"limit2-json-escaped-slashes","input":"{\"path\":\"\\/users\\/alice\"}","expect":"error","rule":"user-dir","src":"docs/agents/public-text-gate.md 已知限制 2"}
+{"id":"limit3-dot-segments","input":"C:\\Users\\Public\\..\\placeholder-user\\x","expect":"warn","rule":"drive-path","src":"docs/agents/public-text-gate.md 已知限制 3"}
+{"id":"limit4-public-ipv6-host","input":"https://[2001:db8::1]/docs","expect":"none","src":"docs/agents/public-text-gate.md 已知限制 4；扫描器没有 IPv6 规则"}
+{"id":"limit5-forward-slash-unc-plain","input":"//server/share/docs/x.md","expect":"none","src":"docs/agents/public-text-gate.md 已知限制 5"}
+{"id":"limit5-forward-slash-unc-with-account","input":"//server/share/Users/placeholder-user","expect":"error","rule":"user-dir","absentRule":"unc-path","src":"docs/agents/public-text-gate.md 已知限制 5；起作用的是账号目录规则，不是 UNC 规则"}
+{"id":"limit5-backslash-unc-control","input":"\\\\server\\share\\Users\\placeholder-user\\x","expect":"error","rule":"unc-path","src":"对照行：双反斜杠的 UNC 由 unc-path 报 error"}
+{"id":"limit6-five-part-numbers","input":"1.8.8.8.8:port","expect":"none","src":"docs/agents/public-text-gate.md 已知限制 6"}
+{"id":"limit7-bare-appdata-temp","input":"AppData\\Local\\Temp","expect":"none","src":"docs/agents/public-text-gate.md 已知限制 7"}
+{"id":"limit7-appdata-temp-subdir","input":"AppData\\Local\\Temp\\build","expect":"warn","rule":"deploy-dir","src":"docs/agents/public-text-gate.md 已知限制 7；带子目录时才由 deploy-dir 报 warn"}
+{"id":"limit8-ipv4-outside-address-position","input":"HOST=8.8.8.8","expect":"warn","rule":"ipv4","src":"docs/agents/public-text-gate.md 已知限制 8"}
+{"id":"limit8-ssh-target","input":"ssh deploy@8.8.8.8","expect":"warn","rule":"ipv4","src":"docs/agents/public-text-gate.md 已知限制 8"}
+{"id":"limit1-markdown-root-relative-route","input":"[doc](/home/alice/x)","expect":"error","rule":"user-dir","src":"docs/agents/public-text-gate.md 已知限制 1"}
+{"id":"limit1-json-root-relative-route","input":"{\"redirect\":\"/home/alice/x\"}","expect":"error","rule":"user-dir","src":"docs/agents/public-text-gate.md 已知限制 1"}
