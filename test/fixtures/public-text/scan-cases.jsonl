@@ -12,3 +12,6 @@
 {"id":"limit8-ssh-target","input":"ssh deploy@8.8.8.8","expect":"warn","rule":"ipv4","src":"docs/agents/public-text-gate.md 已知限制 8"}
 {"id":"limit1-markdown-root-relative-route","input":"[doc](/home/alice/x)","expect":"error","rule":"user-dir","src":"docs/agents/public-text-gate.md 已知限制 1"}
 {"id":"limit1-json-root-relative-route","input":"{\"redirect\":\"/home/alice/x\"}","expect":"error","rule":"user-dir","src":"docs/agents/public-text-gate.md 已知限制 1"}
+{"id":"limit1-html-src-root-relative-route","input":"<img src=\"/users/alice/x.png\">","expect":"error","rule":"user-dir","src":"docs/agents/public-text-gate.md 已知限制 1；同一限制里的 src 属性"}
+{"id":"limit7-userprofile-appdata-temp","input":"%USERPROFILE%\\AppData\\Local\\Temp","expect":"none","src":"docs/agents/public-text-gate.md 已知限制 7；带 %USERPROFILE% 前缀同样零命中"}
+{"id":"limit7-appdata-programs-subdir","input":"AppData\\Local\\Programs\\x","expect":"warn","rule":"deploy-dir","src":"docs/agents/public-text-gate.md 已知限制 7；Programs 子目录与 Temp 子目录一样由 deploy-dir 报 warn"}
