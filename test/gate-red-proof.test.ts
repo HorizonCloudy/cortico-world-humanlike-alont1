@@ -701,6 +701,50 @@ test('red-proof 匹配八进制转义的索引路径', (t) => {
   assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
 })
 
+test('red-proof 匹配 emoji 加制表符的索引路径且不混淆同前缀兄弟', (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Windows 文件名不允许制表符，跳过此用例。')
+    return
+  }
+  const src = 'src😀\t.mjs'
+  const sibling = 'src😁\t.mjs'
+  const dir = tempDir(t, 'humanlike-red-proof-emoji-tab-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, src, 'export const value = 1\n')
+  write(dir, sibling, 'export const value = 1\n')
+  write(dir, 'test/red.test.mjs', [
+    "import assert from 'node:assert/strict'",
+    "import test from 'node:test'",
+    "test('expects two', async () => {",
+    `  const url = new URL('../' + encodeURIComponent(${JSON.stringify(src)}), import.meta.url)`,
+    '  const { value } = await import(url)',
+    '  assert.equal(value, 2)',
+    '})',
+    '',
+  ].join('\n'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  // git 因制表符给路径加引号。core.quotePath=false 保留 emoji 的原始字节。
+  const staged = git(dir, '-c', 'core.quotePath=false', 'ls-files', '--stage', '--', src)
+  assert.ok(staged.includes('"src😀\\t.mjs"'), staged)
+  assert.ok(!staged.includes('\\360'), staged)
+  write(dir, src, 'export const value = 2\n')
+  git(dir, 'add', '--', src)
+  write(dir, src, 'export const value = 3\n')
+  write(dir, sibling, 'export const value = 4\n')
+
+  const result = runGate(dir, ['--red-proof', src, 'test/red.test.mjs'])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: PASS/)
+  assert.equal(git(dir, 'show', `:${src}`), 'export const value = 2\n')
+  assert.equal(readFileSync(join(dir, src), 'utf8'), 'export const value = 3\n')
+  assert.equal(git(dir, 'show', `:${sibling}`), 'export const value = 1\n')
+  assert.equal(readFileSync(join(dir, sibling), 'utf8'), 'export const value = 4\n')
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+})
+
 test('red-proof 拒绝 Windows junction 源文件', (t) => {
   const dir = tempDir(t, 'humanlike-red-proof-junction-')
   installGate(dir)
@@ -831,7 +875,8 @@ test('red-proof 在无法创建符号链接时于改动仓库前中止', (t) => 
   const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'], env)
   assert.equal(result.status, 2, result.stdout + result.stderr)
   assert.match(result.stdout, /red-proof: FAIL 无法创建符号链接/)
-  assert.match(result.stdout, /开发者模式|管理员/)
+  // 探针失败提示按平台分支。POSIX 输出写权限提示，Windows 输出开发者模式提示。
+  assert.match(result.stdout, process.platform === 'win32' ? /开发者模式|管理员/ : /请检查仓库目录的写权限/)
   assert.equal(existsSync(markerFile), true, '探针注入必须执行')
   const probed = JSON.parse(readFileSync(markerFile, 'utf8')) as { target: string; path: string; type: string | null }
   assert.match(probed.path.replaceAll('\\', '/'), /\/\.gate-red-proof-probe-[0-9a-f-]+$/)
@@ -859,19 +904,32 @@ test('red-proof 探针 unlink 失败时报告残留路径并中止', (t) => {
   const scratch = tempDir(t, 'humanlike-red-proof-probe-unlink-preload-')
   const preload = join(scratch, 'deny-unlink.cjs').replaceAll('\\', '/')
   const markerFile = join(scratch, 'unlink.json')
+  // PROBE_WARM_RIMRAF=1 预先加载 rimraf，模拟 rmSync 能删除探针的 Node 版本。
   writeFileSync(
     preload,
     [
       "const fs = require('node:fs')",
       'const realUnlink = fs.unlinkSync',
+      'const realRm = fs.rmSync',
+      "if (process.env.PROBE_WARM_RIMRAF === '1') fs.rmSync('.gate-red-proof-rimraf-warmup', { force: true })",
+      'const record = (key, path) => {',
+      '  let seen = {}',
+      "  try { seen = JSON.parse(fs.readFileSync(process.env.UNLINK_MARKER, 'utf8')) } catch {}",
+      '  seen[key] = String(path)',
+      '  fs.writeFileSync(process.env.UNLINK_MARKER, JSON.stringify(seen))',
+      '}',
       'fs.unlinkSync = function (path) {',
       "  if (String(path).includes('.gate-red-proof-probe-')) {",
-      '    fs.writeFileSync(process.env.UNLINK_MARKER, JSON.stringify({ path }))',
+      "    record('unlink', path)",
       "    const error = new Error('EPERM: operation not permitted, unlink')",
       "    error.code = 'EPERM'",
       '    throw error',
       '  }',
       '  return realUnlink.apply(this, arguments)',
+      '}',
+      'fs.rmSync = function (path, options) {',
+      "  if (String(path).includes('.gate-red-proof-probe-')) record('rm', path)",
+      '  return realRm.apply(this, arguments)',
       '}',
       "require('node:module').syncBuiltinESMExports()",
       '',
@@ -883,22 +941,41 @@ test('red-proof 探针 unlink 失败时报告残留路径并中止', (t) => {
   const stageBefore = git(dir, 'ls-files', '--stage', '--', 'src.mjs')
 
   const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'], env)
-  assert.equal(result.status, 2, result.stdout + result.stderr)
-  assert.match(result.stdout, /red-proof: FAIL 无法创建符号链接/)
-  assert.match(result.stdout, /删除探针符号链接失败/)
-  assert.equal(existsSync(markerFile), true, 'unlink 注入必须执行')
-  const denied = JSON.parse(readFileSync(markerFile, 'utf8')) as { path: string }
-  assert.match(denied.path.replaceAll('\\', '/'), /\/\.gate-red-proof-probe-[0-9a-f-]+$/)
-  assert.ok(result.stdout.includes(`残留 ${denied.path}`), result.stdout)
-  // 注入绕过不了同一 unlink。残留必须被如实报告，随后由用户手动删除。
-  assert.equal(lstatSync(denied.path).isSymbolicLink(), true)
-  rmSync(denied.path, { force: true })
-  assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith('.gate-red-proof-probe-')), [])
+  assert.equal(existsSync(markerFile), true, 'unlink 与 rm 注入必须执行')
+  const denied = JSON.parse(readFileSync(markerFile, 'utf8')) as { unlink?: string; rm?: string }
+  assert.ok(denied.unlink, 'unlink 注入必须执行')
+  assert.match(denied.unlink.replaceAll('\\', '/'), /\/\.gate-red-proof-probe-[0-9a-f-]+$/)
+  // 兜底 rmSync 必须被调用，但不改变它在当前 Node 版本下的真实结果。
+  assert.equal(denied.rm, denied.unlink)
+  let residue = true
+  try {
+    lstatSync(denied.unlink)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') residue = false
+    else throw error
+  }
+  if (residue) {
+    // 清理失败分支：两处删除都失败。gate 报告残留并保持仓库原状。
+    assert.equal(result.status, 2, result.stdout + result.stderr)
+    assert.match(result.stdout, /red-proof: FAIL 无法创建符号链接/)
+    assert.match(result.stdout, /删除探针符号链接失败/)
+    assert.ok(result.stdout.includes(`残留 ${denied.unlink}`), result.stdout)
+    assert.equal(lstatSync(denied.unlink).isSymbolicLink(), true)
+    rmSync(denied.unlink, { force: true })
+  } else {
+    // 清理成功分支：rmSync 兜底删掉探针。gate 继续运行并完成 red-proof。
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    assert.match(result.stdout, /red-proof: PASS/)
+    assert.doesNotMatch(result.stdout, /删除探针符号链接失败/)
+    assert.doesNotMatch(result.stdout, /残留 /)
+  }
   assert.equal(lstatSync(join(dir, 'src.mjs')).isSymbolicLink(), true, result.stdout)
   assert.equal(readlinkSync(join(dir, 'src.mjs')), 'missing-target.mjs')
   assert.equal(git(dir, 'status', '--porcelain'), statusBefore)
   assert.equal(git(dir, 'ls-files', '--stage', '--', 'src.mjs'), stageBefore)
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
   assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+  assert.deepEqual(readdirSync(dir).filter((name) => name.startsWith('.gate-red-proof-probe-')), [])
 })
 
 test('red-proof 无法安全快照时在改动仓库前中止', (t) => {
@@ -1088,6 +1165,56 @@ test('SIGTERM 中断 red-proof 时恢复暂存改动并结束子进程', (t) => 
   signalProof(t, 'SIGTERM', 143)
 })
 
+test('SIGINT 落在重置窗口时恢复 stash 并结束进程', (t) => {
+  const dir = tempDir(t, 'humanlike-red-proof-reset-signal-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, 'other.txt', 'a\n')
+  write(dir, 'test/red.test.mjs', plainTest('../src.mjs'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  write(dir, 'src.mjs', 'export const value = 3\n')
+
+  const scratch = tempDir(t, 'humanlike-reset-signal-')
+  const preload = join(scratch, 'reset-interrupt.cjs').replaceAll('\\', '/')
+  const markerFile = join(scratch, 'reset.json')
+  // 未跟踪源的重置先删索引再删文件。在两个动作之间注入中断，留下半完成状态。
+  writeFileSync(
+    preload,
+    [
+      "const fs = require('node:fs')",
+      'const realRm = fs.rmSync',
+      'let fired = false',
+      'fs.rmSync = function (path, options) {',
+      "  if (!fired && String(path).endsWith('src.mjs')) {",
+      '    fired = true',
+      '    fs.writeFileSync(process.env.RESET_MARKER, JSON.stringify({ path: String(path) }))',
+      "    process.emit('SIGINT')",
+      '  }',
+      '  return realRm.apply(this, arguments)',
+      '}',
+      "require('node:module').syncBuiltinESMExports()",
+      '',
+    ].join('\n'),
+  )
+  const quoted = /\s/.test(preload) ? `"${preload}"` : preload
+  const env = { ...cleanEnv, NODE_OPTIONS: `--require ${quoted}`, RESET_MARKER: markerFile }
+
+  const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'], env)
+  assert.equal(result.status, 130, result.stdout + result.stderr)
+  assert.equal(existsSync(markerFile), true, '重置窗口注入必须执行')
+  const marker = JSON.parse(readFileSync(markerFile, 'utf8')) as { path: string }
+  assert.ok(marker.path.endsWith('src.mjs'), marker.path)
+  assert.doesNotMatch(result.stdout, /red-proof: 已暂存/)
+  assert.doesNotMatch(result.stdout, /red-proof: PASS/)
+  assert.match(result.stdout, /red-proof: 已恢复 src\.mjs/)
+  assert.equal(readFileSync(join(dir, 'src.mjs'), 'utf8'), 'export const value = 3\n')
+  assert.equal(git(dir, 'ls-files', '--stage', '--', 'src.mjs'), '')
+  assert.equal(git(dir, 'status', '--porcelain').trim(), '?? src.mjs')
+  assert.equal(git(dir, 'stash', 'list').trim(), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+})
+
 test('decodeGitPath 解码 git 的八进制转义路径', async () => {
   const gateUrl = pathToFileURL(join(repoRoot, 'scripts', 'gate.mjs')).href
   const gate = (await import(gateUrl)) as { decodeGitPath?: (raw: string) => string }
@@ -1098,6 +1225,22 @@ test('decodeGitPath 解码 git 的八进制转义路径', async () => {
   assert.equal(decode('"a\\tb"'), 'a\tb')
   assert.equal(decode('"a\\344\\270\\255b"'), 'a中b')
   assert.equal(decode('"a\\\\b\\"c"'), 'a\\b"c')
+  // core.quotePath=false 时 emoji 原样输出，制表符仍写成 \t。代理对不能拆开。
+  assert.equal(decode('"a😀\\tb"'), 'a😀\tb')
+  assert.equal(decode('"a\\360\\237\\230\\200\\tb"'), 'a😀\tb')
+  assert.notEqual(decode('"a😀\\tb"'), 'a\uFFFD\uFFFD\tb')
+  assert.notEqual(decode('"a😀\\tb"'), decode('"a😁\\tb"'))
+})
+
+test('两处 decodeGitPath 对 emoji 加制表符路径的解码一致', async () => {
+  const load = async (rel: string) =>
+    (await import(pathToFileURL(join(repoRoot, rel)).href)) as { decodeGitPath: (raw: string) => string }
+  const gate = await load('scripts/gate.mjs')
+  const publicText = await load('scripts/check-public-text.mjs')
+  for (const raw of ['"src😀\\t.mjs"', '"src\\360\\237\\230\\200\\t.mjs"', '"src😁\\t.mjs"']) {
+    assert.equal(gate.decodeGitPath(raw), publicText.decodeGitPath(raw))
+    assert.ok(!gate.decodeGitPath(raw).includes('\uFFFD'))
+  }
 })
 
 for (const state of ['staged', 'committed']) {

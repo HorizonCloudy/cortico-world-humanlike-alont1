@@ -345,14 +345,18 @@ function gitPath(file, raw = false) {
   return raw ? file : `:(literal)${file}`
 }
 
-// git 在 core.quotePath=false 时仍会 C 转义路径。按字节解码八进制转义后再比较。
+// git 在 core.quotePath=false 时仍会 C 转义路径。未转义段按码点保留 UTF-8，八进制转义按字节合并后再比较。
 export function decodeGitPath(raw) {
   if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) return raw
   const bytes = []
   for (let i = 1; i < raw.length - 1; i++) {
     const ch = raw[i]
     if (ch !== '\\') {
-      bytes.push(...Buffer.from(ch, 'utf8'))
+      // 代理对必须按一个码点编码，否则会拆成两个替换字符。
+      const codePoint = raw.codePointAt(i)
+      const text = String.fromCodePoint(codePoint)
+      bytes.push(...Buffer.from(text, 'utf8'))
+      if (codePoint > 0xffff) i++
       continue
     }
     const next = raw[++i]
@@ -595,11 +599,24 @@ function resetProofSource(srcRel, tracked) {
   }
   const result = git(['update-index', '--force-remove', '--', gitPath(srcRel, true)])
   if (result.status !== 0) return result.stderr.trim() || result.stdout.trim() || `git update-index exit ${result.status}`
-  rmSync(join(ROOT, srcRel), { force: true })
+  try {
+    rmSync(join(ROOT, srcRel), { force: true })
+  } catch (error) {
+    return `无法删除 ${srcRel}：${error instanceof Error ? error.message : String(error)}`
+  }
   return ''
 }
 
-function restoreProofStash(ref, sha, srcRel, entry, snapshot) {
+function restoreProofStash(ref, sha, srcRel, entry, snapshot, tracked, resetPending) {
+  // 中断可能落在重置窗口内。重置未完成时先幂等补完，避免 stash apply 撞上半完成状态。
+  if (resetPending) {
+    const resetError = resetProofSource(srcRel, tracked)
+    if (resetError) {
+      console.log(`red-proof: FAIL 无法为恢复重置 ${srcRel}，stash ${sha}。${resetError}`)
+      console.log(`red-proof: FAIL 保留 stash 引用 ${ref}。可用 git stash apply ${sha} 恢复。`)
+      return false
+    }
+  }
   const apply = git(['stash', 'apply', '-q', sha])
   // Git 在 core.symlinks=false 时把符号链接写成普通文件。恢复成功后按快照重建链接。
   const linkError = apply.status === 0 && snapshot.kind === 'symlink' ? restoreSymlink(srcRel, snapshot.target, snapshot.linkType) : ''
@@ -671,16 +688,10 @@ export async function redProof(src, testFile, options = {}) {
     return 2
   }
   const { sha, ref, tracked } = created
-  const resetError = resetProofSource(srcRel, tracked)
-  if (resetError) {
-    console.log(`red-proof: FAIL 重置源文件失败：${srcRel}，stash ${sha}。${resetError}`)
-    restoreProofStash(ref, sha, srcRel, savedIndex.entry, snapshot)
-    return 2
-  }
-  console.log(`red-proof: 已暂存 ${srcRel}`)
-
+  // 信号处理器必须在破坏性重置前注册。恢复函数在重置前就已可用。
+  let resetPending = true
   let restored
-  const restoreStash = () => restored ??= restoreProofStash(ref, sha, srcRel, savedIndex.entry, snapshot)
+  const restoreStash = () => restored ??= restoreProofStash(ref, sha, srcRel, savedIndex.entry, snapshot, tracked, resetPending)
 
   let activeChild = null
   const onSignal = (signal) => {
@@ -693,6 +704,13 @@ export async function redProof(src, testFile, options = {}) {
 
   let result = { ok: false, timedOut: false }
   try {
+    const resetError = resetProofSource(srcRel, tracked)
+    if (resetError) {
+      console.log(`red-proof: FAIL 重置源文件失败：${srcRel}，stash ${sha}。${resetError}`)
+      return 2
+    }
+    resetPending = false
+    console.log(`red-proof: 已暂存 ${srcRel}`)
     result = await runStep(run, 0, 1, {
       onChild: (child) => {
         activeChild = child
