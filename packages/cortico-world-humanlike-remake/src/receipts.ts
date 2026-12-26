@@ -103,6 +103,8 @@ export interface ReceiptBase {
   readonly operationId: string;
   /** 包 id + 版本 + 模块 + 工具 + 范围 + 参数的稳定摘要；同一 operationId 换了调用就冲突。 */
   readonly dedupeKey: string;
+  /** 只用于判断当前范围能否取回原文。旧档没有这个字段，仍参与去重。 */
+  readonly replayScope?: string;
   /** 换 keyed 摘要之前存下的裸散列：只用于比对，绝不落盘（否则原话验证器又回来了）。 */
   readonly legacyDedupeKey?: string;
   /** 包与工具身份；面板、去重与诊断共用同一组字段。 */
@@ -124,7 +126,7 @@ export interface Receipt extends ReceiptBase {
 }
 
 /** 面板列表里的一条：从 Receipt 派生，不含去重键、完整正文与错误细节。 */
-export type ReceiptView = Omit<Receipt, 'dedupeKey' | 'text' | 'error'>;
+export type ReceiptView = Omit<Receipt, 'dedupeKey' | 'legacyDedupeKey' | 'replayScope' | 'text' | 'error'>;
 
 /** 一次状态迁移：status 必填，正文缺省沿用上一条。 */
 export interface ReceiptPatch {
@@ -479,6 +481,10 @@ export class ReceiptStore {
     const sessionId = item['sessionId'];
     const operationId = item['operationId'];
     const dedupeKey = item['dedupeKey'];
+    const replayScope = version === 2 ? item['replayScope'] : undefined;
+    if (replayScope !== undefined && (typeof replayScope !== 'string' || replayScope.length !== 64)) {
+      return undefined;
+    }
     const text = item['text'];
     if (typeof sessionId !== 'string' || sessionId === '') return undefined;
     if (typeof operationId !== 'string' || operationId === '') return undefined;
@@ -507,6 +513,7 @@ export class ReceiptStore {
       sessionId,
       operationId,
       dedupeKey,
+      ...(replayScope === undefined ? {} : { replayScope }),
       tool,
       status,
       createdAt,
@@ -556,7 +563,10 @@ export class ReceiptStore {
 /* ── 面板 RPC ───────────────────────────────────────────────────── */
 
 const viewOf = (receipt: Receipt): ReceiptView => {
-  const { dedupeKey: _dedupeKey, text: _text, error: _error, ...view } = receipt;
+  const {
+    dedupeKey: _dedupeKey, legacyDedupeKey: _legacyDedupeKey, replayScope: _replayScope,
+    text: _text, error: _error, ...view
+  } = receipt;
   return view;
 };
 

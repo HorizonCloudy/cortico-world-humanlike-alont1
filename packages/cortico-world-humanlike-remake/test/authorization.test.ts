@@ -31,7 +31,7 @@ import { defaultModule, tempDir, writePack } from './helpers/pack.ts';
 import { makeFakeHost, type FakeHost } from './helpers/fake-host.ts';
 import { ManualClock } from './helpers/clock.ts';
 import { seedGrant, writeSettings, type GrantSeed } from './helpers/grants.ts';
-import { PACKAGE_DIR, callExec, callList, isFailed, pushIncoming, textOf } from './helpers/world.ts';
+import { PACKAGE_DIR, callExec, callList, drainStale, isFailed, pushIncoming, textOf } from './helpers/world.ts';
 import { PACK_UI_PANEL } from '../src/pack-ui.ts';
 import { enablementScope } from '../src/authorization/scope.ts';
 
@@ -153,6 +153,8 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
     cfg,
     remount: async () => {
       await world.stop();
+      // 真实宿主重启会丢弃旧队列。复用假宿主时先排掉旧世界的作废项，免得吞掉新一轮。
+      await drainStale(host);
       return mount();
     },
     invoke: async (method, ...args) => {

@@ -2368,3 +2368,195 @@ test('list 与 exec 都不忽略未知参数：拼错的键当场拒绝（审查
   assert.ok(isFailed(misspelled))
   assert.match(textOf(misspelled), /未知参数：arg/)
 })
+
+test('回执范围：同群换发言人，不共享在途结果，也不重新执行', async (t) => {
+  const gate = deferred<void>();
+  let runs = 0;
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    implementations: overrideImplementation(async () => {
+      runs += 1;
+      await gate.promise;
+      return { text: '甲的在途结果' };
+    }),
+  });
+  const send = async (senderId: string) => {
+    await pushIncoming(h.host, '蓝灯是什么意思？', {
+      senderKey: 'group:club', sessionKey: 'sess-1', meta: { senderId },
+    });
+    await h.host.renderNext();
+  };
+  const args = { ...baseExec, operationId: 'op-shared' };
+  await send('a');
+  const first = callExec(h.world, args);
+  await send('b');
+  const next = callExec(h.world, args);
+  gate.resolve();
+  const [a, b] = await Promise.all([first, next]);
+  assert.match(textOf(a), /甲的在途结果/);
+  assert.doesNotMatch(textOf(b), /甲的在途结果/);
+  assert.equal(isFailed(b), true);
+  assert.equal(runs, 1);
+});
+
+test('回执范围：结果未知时换群，隐藏旧摘要与原操作号，换号也不重试', async (t) => {
+  let runs = 0;
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    implementations: overrideImplementation(async () => {
+      runs += 1;
+      throw new Error('甲群详情');
+    }),
+  });
+  const send = async (senderKey: string) => {
+    await pushIncoming(h.host, '蓝灯是什么意思？', {
+      senderKey, sessionKey: 'sess-1', meta: { senderId: 'a' },
+    });
+    await h.host.renderNext();
+  };
+  const query = (operationId: string) => callExec(h.world, { ...baseExec, operationId });
+  await send('group:one');
+  assert.match(textOf(await query('op-private')), /结果未知/);
+  await send('group:two');
+  for (const id of ['op-new', 'op-private']) {
+    const result = await query(id);
+    assert.ok(isFailed(result));
+    assert.doesNotMatch(textOf(result), /甲群详情|op-private/);
+    assert.match(textOf(result), /人工核对/);
+  }
+  assert.equal(runs, 1);
+});
+
+test('回执范围：旧档没有范围标签，保留面板查询和去重，模型不取正文', async (t) => {
+  const h = await harness(t, { grants: [{ toolId: 'lookup_local' }], start: false });
+  const dedupeKey = createHash('sha256')
+    .update(stableJson(['test-pack', '0.1.0', 'lookup', 'lookup_local', 'sess-1', baseExec.args]))
+    .digest('hex');
+  writeFileSync(h.receiptsPath, JSON.stringify({
+    version: 1,
+    receipts: [{
+      sessionId: 'sess-1', operationId: 'op-old', dedupeKey, createdAt: '2026-01-01T00:00:00.000Z',
+      packId: 'test-pack', packVersion: '0.1.0', moduleId: 'lookup', toolId: 'lookup_local', text: '旧档私有结果',
+    }],
+  }));
+  await h.world.start(h.host);
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+  const reads = h.host.storeReads();
+  for (const operationId of ['op-old', 'op-again']) {
+    const result = await callExec(h.world, { ...baseExec, operationId });
+    assert.match(textOf(result), /作用域/);
+    assert.doesNotMatch(textOf(result), /旧档私有结果/);
+  }
+  assert.equal(h.host.storeReads(), reads);
+  const records = await h.world.webUi().invoke!(RECEIPTS_PANEL, 'get', ['op-old']);
+  assert.match(JSON.stringify(records), /旧档私有结果/);
+});
+
+test('回执范围：同一范围撤销授权后，再投递不能旁听在途结果', async (t) => {
+  const gate = deferred<void>();
+  let runs = 0;
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    implementations: overrideImplementation(async () => {
+      runs += 1;
+      await gate.promise;
+      return { text: '撤销前的结果' };
+    }),
+  });
+  await pushIncoming(h.host, '蓝灯是什么意思？', { senderKey: 'sess-1', sessionKey: 'sess-1' });
+  await h.host.renderNext();
+  const first = callExec(h.world, baseExec);
+  const invoke = h.world.webUi().invoke;
+  assert.ok(invoke);
+  const grants = (await invoke(AUTHORIZATION_PANEL, 'grants', [])) as Array<{ key: string }>;
+  assert.equal(grants.length, 1);
+  await invoke(AUTHORIZATION_PANEL, 'revoke', [grants[0]!.key]);
+  const again = callExec(h.world, baseExec);
+  gate.resolve();
+  const [a, b] = await Promise.all([first, again]);
+  assert.match(textOf(a), /撤销前的结果/);
+  assert.doesNotMatch(textOf(b), /撤销前的结果/);
+  assert.ok(isFailed(b));
+  assert.equal(runs, 1);
+});
+
+type ReceiptSender = readonly [senderKey: string, senderId?: string];
+
+/** 各批共用同一会话和参数，只改变来信。相同范围仍能复用，范围变化后原号和换号都要拒绝。 */
+async function checkReceiptBoundary(
+  t: TestContext,
+  initial: readonly ReceiptSender[],
+  changed: readonly ReceiptSender[],
+  intervening?: readonly ReceiptSender[],
+): Promise<void> {
+  let runs = 0;
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    implementations: overrideImplementation(async () => {
+      runs += 1;
+      return { text: '仅原范围可见的结果' };
+    }),
+  });
+  const deliver = async (batch: readonly ReceiptSender[]) => {
+    for (const [senderKey, senderId] of batch) {
+      await pushIncoming(h.host, '蓝灯是什么意思？', {
+        sessionKey: 'sess-1', senderKey,
+        ...(senderId === undefined ? {} : { meta: { senderId } }),
+      });
+    }
+    assert.notEqual(await h.host.renderNext(), undefined, '本批应有附注任务');
+  };
+  const query = (operationId: string) => callExec(h.world, { ...baseExec, operationId });
+
+  await deliver(initial);
+  const first = await query('op-original');
+  assert.equal(isFailed(first), false, textOf(first));
+  assert.match(textOf(first), /仅原范围可见的结果/);
+  await deliver(initial);
+  const same = await query('op-same');
+  assert.equal(isFailed(same), false, textOf(same));
+  assert.equal(textOf(same), textOf(first));
+  assert.equal(runs, 1, '同范围重投复用成功回执');
+
+  if (intervening !== undefined) await deliver(intervening);
+  await deliver(changed);
+  for (const id of ['op-original', 'op-new']) {
+    const result = await query(id);
+    assert.doesNotMatch(textOf(result), /仅原范围可见的结果|op-original/);
+    assert.ok(isFailed(result));
+    assert.match(textOf(result), /作用域/);
+  }
+  assert.equal(runs, 1, '拒绝回放不能放行重复执行');
+}
+
+test('回执范围：第二个私聊对象出现后，原对象也不能取回更早的结果', async (t) => {
+  const a: ReceiptSender = ['private:a', 'a'];
+  const b: ReceiptSender = ['private:b', 'b'];
+  await checkReceiptBoundary(t, [a], [a], [b]);
+  // 先混入群聊，令前后两次都只能定位到会话。最后来信和发言人相同，只有累计来源不同。
+  await checkReceiptBoundary(t, [['group:club', 'a'], a], [a], [b]);
+});
+
+test('回执范围：同批群聊与私聊次序互换，最后一封改为群聊时不回放', async (t) => {
+  const group: ReceiptSender = ['group:club', 'a'];
+  const direct: ReceiptSender = ['private:a', 'a'];
+  await checkReceiptBoundary(t, [group, direct], [direct, group]);
+});
+
+test('回执范围：同群发言人未知与多发言人互不取用', async (t) => {
+  const unknown: ReceiptSender = ['group:club'];
+  const several: ReceiptSender[] = [['group:club', 'a'], ['group:club', 'b']];
+  await checkReceiptBoundary(t, [unknown], several);
+  await checkReceiptBoundary(t, several, [unknown]);
+});
+
+test('回执范围：同群两个多人批次都没有唯一主体，仍要核对发言人集合', async (t) => {
+  const a: ReceiptSender = ['group:club', 'a'];
+  await checkReceiptBoundary(t, [['group:club', 'b'], a], [['group:club', 'c'], a]);
+});
+
+test('回执范围：同群已知发言人相同，混入缺少身份的来信时不回放', async (t) => {
+  const a: ReceiptSender = ['group:club', 'a'];
+  await checkReceiptBoundary(t, [a], [['group:club'], a]);
+});

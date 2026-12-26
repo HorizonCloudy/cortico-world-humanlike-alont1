@@ -180,7 +180,7 @@ import type {
   PackImportAuthorization,
   PackImportAuthorizationRequest,
 } from './packs/import.ts';
-import { conversationKeyOf, privateLeakOf } from './implementations/shared.ts';
+import { channelOfSenderKey, conversationKeyOf, privateLeakOf, sceneMatchOf, sceneOf } from './implementations/shared.ts';
 import type { ResolveHost } from './implementations/corpus/url.ts';
 import {
   RECEIPTS_PANEL,
@@ -193,6 +193,7 @@ import { OperationJournal, PartialExecutionError, execFailure, execRejection } f
 import {
   IMPLEMENTATIONS,
   MODULE_REGISTRY,
+  TOOL_NOTE_SCENE_KEYS,
   TURN_NOTE_MODULE_PROVIDERS,
   TURN_NOTE_PROVIDERS,
   type FetchPort,
@@ -1842,9 +1843,21 @@ export class HumanlikeRemakeWorld implements World {
         (module.tools.length === 0
           ? TURN_NOTE_MODULE_PROVIDERS.get(`${pack.playbook.id}/${module.id}`)
           : undefined);
+      // 仅有其他工具的授权时也要裁剪静态说明。读场景键不授予读取档案的权限。
+      const panel = this.modulePanelPort(pack, module);
+      const sceneKey = providerId === undefined
+        ? module.tools.map((tool) => isToolBinding(tool) ? TOOL_NOTE_SCENE_KEYS.get(tool.implementation) : undefined)
+            .find((key) => key !== undefined)
+        : TOOL_NOTE_SCENE_KEYS.get(providerId);
+      // 场景按最后来信，读取范围仍由整组 senderKeys 和数据面共同约束。
+      const scene = sceneKey === undefined ? undefined : sceneMatchOf(
+        sceneOf(panel(sceneKey)), channelOfSenderKey(current.latestSenderKey), noteFacts.work,
+      );
+      if (scene?.mismatch) continue;
       let suppressStatic = false;
       let dynamic: string | undefined;
-      const provider = providerId === undefined ? undefined : TURN_NOTE_PROVIDERS.get(providerId);
+      const provider = providerId === undefined || scene?.allows === false
+        ? undefined : TURN_NOTE_PROVIDERS.get(providerId);
       if (provider !== undefined) {
         const result = provider({
           sessionKey: current.sessionKey,
@@ -1866,7 +1879,7 @@ export class HumanlikeRemakeWorld implements World {
           ),
           now: this.clock.wallNow(),
           timezone: this.opts.timezone,
-          panel: this.modulePanelPort(pack, module),
+          panel,
           // 数据面：附注只读判定与抑制比对（渲染路径不写任何东西）。
           dataPlane: noteDataPlane,
           // 惰性端口：只有真的要分模型家族的实现才会读它（corpus 等不碰 modelFacts）。
@@ -2276,6 +2289,16 @@ export class HumanlikeRemakeWorld implements World {
       turn?.triggers ?? CONTEXT_FREE_TRIGGERS,
       session.id,
     );
+    // 当轮事实 → 作用域：位置只从发送者键推，session 是宿主会话键，主体只认唯一发言人。
+    // turn 缺失（工具入口没有当轮上下文）时按最严：没有位置、发言人未知。
+    const scopeFacts = conversationScopeFacts({
+      pack: pack.playbook.id,
+      sessionId: session.id,
+      senderKeys: turn?.senderKeys ?? new Set<string>(),
+      speakerIds: turn?.speakerIds ?? new Set<string>(),
+      triggers: turn?.triggers ?? new Set<string>(),
+    });
+
     // 去重键含会话、不含展示用文案：同一内容在任何时候都得到同一个键，
     // 面板文案改动也不会让旧回执失配。
     const dedupeBody = stableJson([
@@ -2299,18 +2322,33 @@ export class HumanlikeRemakeWorld implements World {
       return execRejection(`回执账本不可用，无法确认是否重复：${receiptError}`);
     }
 
+    // 去重保护副作用，范围只约束旧内容的可见性。不要把两者拼成一个键，
+    // 否则切换发言人或场景就会放行重复写。无法签出范围标签时只去重、不重放。
+    const replayScope = this.receiptDedupeKey === undefined ? undefined :
+      createHmac('sha256', this.receiptDedupeKey)
+        .update('humanlike-remake/receipt-scope/v1\0')
+        .update(stableJson({
+          dedupeKey,
+          scope: scopeFacts.scope,
+          work: scopeFacts.work,
+          scene: scopeFacts.scene,
+          plane: scopeFacts.plane,
+          speakers: [...scopeFacts.speakers].sort(),
+          // 归一化会把多种不确定的场合都收窄到会话，不能据此推断两轮相同。
+          senders: [...(turn?.senderKeys ?? [])].sort(),
+          latest: turn?.latestSenderKey ?? null,
+          unknown: turn?.triggers.has('speaker_unknown') ?? true,
+        }))
+        .digest('hex');
     const base: ReceiptBase = {
       sessionId: session.id,
       operationId,
       dedupeKey,
+      ...(replayScope === undefined ? {} : { replayScope }),
       // 升级前落的回执存的是裸散列：只拿它比对，不写进新回执。
       ...(dedupeKey === legacyDedupeKey ? {} : { legacyDedupeKey }),
       tool: makeToolRef({ id: pack.playbook.id, version: pack.playbook.version }, toolId, moduleId),
     };
-
-    // 并发重复投递：同一操作只执行一次；每个调用仍与自己的 signal 赛跑。
-    const joined = this.journal.join(base, ctx.signal);
-    if (joined !== undefined) return joined;
 
     // 上一次执行了、结果却没落账（回执也写不进去）：同一 operationId 只回人工核对。
     const unresolved = this.journal.unresolved(base);
@@ -2361,6 +2399,11 @@ export class HumanlikeRemakeWorld implements World {
     }
     const token = decision.token;
 
+    // 共享在途结果也是读旧内容，须先通过本次的挂载、参数、中止与授权检查。
+    // 并发重复投递：同一操作只执行一次；每个调用仍与自己的 signal 赛跑。
+    const joined = this.journal.join(base, ctx.signal);
+    if (joined !== undefined) return joined;
+
     // 授权通过后才重放旧回执：撤销授权或卸载之后不得再返回旧结果。
     const replay = this.journal.replay(base);
     if (replay !== undefined) return replay;
@@ -2376,16 +2419,6 @@ export class HumanlikeRemakeWorld implements World {
       pack,
       new Set(plan.mounted.map((item) => item.id)),
     );
-
-    // 当轮事实 → 作用域：位置只从发送者键推，session 是宿主会话键，主体只认唯一发言人。
-    // turn 缺失（工具入口没有当轮上下文）时按最严：没有位置、发言人未知。
-    const scopeFacts = conversationScopeFacts({
-      pack: pack.playbook.id,
-      sessionId: session.id,
-      senderKeys: turn?.senderKeys ?? new Set<string>(),
-      speakerIds: turn?.speakerIds ?? new Set<string>(),
-      triggers: turn?.triggers ?? new Set<string>(),
-    });
 
     const dataPlane = this.dataPlaneFor(scopeFacts, scopeFacts.scope.subject ?? 'system');
     const moduleState = new ModuleStateStore(
