@@ -1473,6 +1473,17 @@ test('decodeGitPath 解码 git 的八进制转义路径', async () => {
   assert.notEqual(decode('"a😀\\tb"'), decode('"a😁\\tb"'))
 })
 
+test('decodeGitPath 固定短八进制、未知转义与末尾反斜杠的现行结果', async () => {
+  const gateUrl = pathToFileURL(gateScript).href
+  const { decodeGitPath: decode } = await import(gateUrl) as { decodeGitPath: (raw: string) => string }
+  assert.equal(decode('"\\7x"'), '\x07x')
+  assert.equal(decode('"\\41"'), '!')
+  assert.equal(decode('"\\1417"'), 'a7')
+  assert.equal(decode('"a\\qb"'), 'aqb')
+  assert.equal(decode('"a\\"'), 'a"')
+  assert.equal(decode('a\\41\\q'), 'a\\41\\q')
+})
+
 test('两处 decodeGitPath 对 emoji 加制表符路径的解码一致', async () => {
   const load = async (rel: string) =>
     (await import(pathToFileURL(join(repoRoot, rel)).href)) as { decodeGitPath: (raw: string) => string }
