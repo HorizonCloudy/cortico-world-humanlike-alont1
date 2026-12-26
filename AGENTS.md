@@ -12,6 +12,7 @@
 - 打 triage 标签前读 docs/agents/triage-labels.md。
 - 探索代码库、写领域术语或 ADR 前读 docs/agents/domain.md。
 - 改公开文本或排查公开文本闸 error 前读 docs/agents/public-text-gate.md。
+- 用 pnpm gate --red-proof 或排查它的退出码前读 docs/agents/red-proof-gate.md。
 - 改正则、启发式、分类规则或做多镜头核实前读 CODING_STANDARDS.md。
 - 跑完一轮多代理核实后读 CODING_STANDARDS.md 的台账一节。
 - 报版本、重启或验收实例前读 docs/agents/instances.md。
