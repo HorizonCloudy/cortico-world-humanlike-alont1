@@ -2480,3 +2480,83 @@ test('回执范围：同一范围撤销授权后，再投递不能旁听在途�
   assert.ok(isFailed(b));
   assert.equal(runs, 1);
 });
+
+type ReceiptSender = readonly [senderKey: string, senderId?: string];
+
+/** 各批共用同一会话和参数，只改变来信。相同范围仍能复用，范围变化后原号和换号都要拒绝。 */
+async function checkReceiptBoundary(
+  t: TestContext,
+  initial: readonly ReceiptSender[],
+  changed: readonly ReceiptSender[],
+  intervening?: readonly ReceiptSender[],
+): Promise<void> {
+  let runs = 0;
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    implementations: overrideImplementation(async () => {
+      runs += 1;
+      return { text: '仅原范围可见的结果' };
+    }),
+  });
+  const deliver = async (batch: readonly ReceiptSender[]) => {
+    for (const [senderKey, senderId] of batch) {
+      await pushIncoming(h.host, '蓝灯是什么意思？', {
+        sessionKey: 'sess-1', senderKey,
+        ...(senderId === undefined ? {} : { meta: { senderId } }),
+      });
+    }
+    assert.notEqual(await h.host.renderNext(), undefined, '本批应有附注任务');
+  };
+  const query = (operationId: string) => callExec(h.world, { ...baseExec, operationId });
+
+  await deliver(initial);
+  const first = await query('op-original');
+  assert.equal(isFailed(first), false, textOf(first));
+  assert.match(textOf(first), /仅原范围可见的结果/);
+  await deliver(initial);
+  const same = await query('op-same');
+  assert.equal(isFailed(same), false, textOf(same));
+  assert.equal(textOf(same), textOf(first));
+  assert.equal(runs, 1, '同范围重投复用成功回执');
+
+  if (intervening !== undefined) await deliver(intervening);
+  await deliver(changed);
+  for (const id of ['op-original', 'op-new']) {
+    const result = await query(id);
+    assert.doesNotMatch(textOf(result), /仅原范围可见的结果|op-original/);
+    assert.ok(isFailed(result));
+    assert.match(textOf(result), /作用域/);
+  }
+  assert.equal(runs, 1, '拒绝回放不能放行重复执行');
+}
+
+test('回执范围：第二个私聊对象出现后，原对象也不能取回更早的结果', async (t) => {
+  const a: ReceiptSender = ['private:a', 'a'];
+  const b: ReceiptSender = ['private:b', 'b'];
+  await checkReceiptBoundary(t, [a], [a], [b]);
+  // 先混入群聊，令前后两次都只能定位到会话。最后来信和发言人相同，只有累计来源不同。
+  await checkReceiptBoundary(t, [['group:club', 'a'], a], [a], [b]);
+});
+
+test('回执范围：同批群聊与私聊次序互换，最后一封改为群聊时不回放', async (t) => {
+  const group: ReceiptSender = ['group:club', 'a'];
+  const direct: ReceiptSender = ['private:a', 'a'];
+  await checkReceiptBoundary(t, [group, direct], [direct, group]);
+});
+
+test('回执范围：同群发言人未知与多发言人互不取用', async (t) => {
+  const unknown: ReceiptSender = ['group:club'];
+  const several: ReceiptSender[] = [['group:club', 'a'], ['group:club', 'b']];
+  await checkReceiptBoundary(t, [unknown], several);
+  await checkReceiptBoundary(t, several, [unknown]);
+});
+
+test('回执范围：同群两个多人批次都没有唯一主体，仍要核对发言人集合', async (t) => {
+  const a: ReceiptSender = ['group:club', 'a'];
+  await checkReceiptBoundary(t, [['group:club', 'b'], a], [['group:club', 'c'], a]);
+});
+
+test('回执范围：同群已知发言人相同，混入缺少身份的来信时不回放', async (t) => {
+  const a: ReceiptSender = ['group:club', 'a'];
+  await checkReceiptBoundary(t, [a], [['group:club'], a]);
+});
