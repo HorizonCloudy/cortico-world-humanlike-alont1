@@ -14,11 +14,11 @@ import type { ModuleRegistration } from './types.ts';
 /** humanlike-memory 家族包的模块身份。 */
 export const MEMORY_PACK_ID = 'humanlike-memory';
 export const MEMORY_MODULE_ID = 'memory';
-export const MEMORY_MODULE_SWITCH_KEY = 'memory.enabled';
+const MEMORY_MODULE_SWITCH_KEY = 'memory.enabled';
 
 /** humanlike-default 默认包的 learn 模块身份。 */
-export const LEARN_MODULE_ID = 'learn';
-export const LEARN_MODULE_SWITCH_KEY = 'learn.enabled';
+const LEARN_MODULE_ID = 'learn';
+const LEARN_MODULE_SWITCH_KEY = 'learn.enabled';
 
 /**
  * 已迁入注册表的实现对象；registry.ts 用它汇总运行期实现表。
@@ -36,7 +36,7 @@ export const MODULE_IMPLEMENTATIONS: readonly RegisteredImplementation[] = [
  * humanlike-memory/memory：五个记忆工具，附注挂在标志性工具 memory_recall 上
  * （与检索管线同源，不按单个工具各写一份）；维护面板 id 与模块开关键也在这里。
  */
-export const MEMORY_MODULE_REGISTRATION: ModuleRegistration = {
+const MEMORY_MODULE_REGISTRATION: ModuleRegistration = {
   packId: MEMORY_PACK_ID,
   moduleId: MEMORY_MODULE_ID,
   implementationIds: MEMORY_IMPLEMENTATIONS.map((implementation) => implementation.id),
@@ -46,7 +46,7 @@ export const MEMORY_MODULE_REGISTRATION: ModuleRegistration = {
 };
 
 /** humanlike-default/learn：四个本地/联网工具，没有附注提供者，开关是 learn.enabled。 */
-export const LEARN_MODULE_REGISTRATION: ModuleRegistration = {
+const LEARN_MODULE_REGISTRATION: ModuleRegistration = {
   packId: DEFAULT_PACK_ID,
   moduleId: LEARN_MODULE_ID,
   implementationIds: [LEARN_RECALL.id, LEARN_NOTE.id, LEARN_FORGET.id, LEARN_QUERY.id],
@@ -59,7 +59,7 @@ export const LEARN_MODULE_REGISTRATION: ModuleRegistration = {
  * 这里的 packId / moduleId / 开关键 / moduleNote 是它在壳里唯一的身份登记，
  * 附注提供者表由此派生，不另写一份。
  */
-export const GROUP_MODULE_REGISTRATION: ModuleRegistration = {
+const GROUP_MODULE_REGISTRATION: ModuleRegistration = {
   packId: DEFAULT_PACK_ID,
   moduleId: 'group',
   implementationIds: [],

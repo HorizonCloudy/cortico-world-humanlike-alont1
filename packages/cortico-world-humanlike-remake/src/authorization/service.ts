@@ -70,13 +70,13 @@ export interface AuthorizationTarget {
  * - pending / denied：待确认队列里的请求。
  * - rejected：无法授权（台账坏、没有启用期、参数不合法等）。
  */
-export type AuthorizationDecision =
+type AuthorizationDecision =
   | { readonly state: 'authorized'; readonly level: AuthLevel; readonly token?: AuthorizationGrant }
   | { readonly state: 'pending'; readonly request: PendingRequest }
   | { readonly state: 'denied'; readonly request: PendingRequest }
   | { readonly state: 'rejected'; readonly reason: string };
 
-export interface AuthorizationServiceOptions {
+interface AuthorizationServiceOptions {
   readonly ledger: AuthorizationLedger;
   readonly pending: PendingStore;
   readonly clock: Clock;
@@ -88,13 +88,13 @@ export interface AuthorizationServiceOptions {
 /* ── 面板方法表 ─────────────────────────────────────────────────── */
 
 /** 面板操作的包集合：单个包（旧调用）或整个挂载集合（组合）。 */
-export type PackSet = PackIdentity | readonly PackIdentity[] | undefined;
+type PackSet = PackIdentity | readonly PackIdentity[] | undefined;
 
 const isPackArray = (value: PackIdentity | readonly PackIdentity[]): value is readonly PackIdentity[] =>
   Array.isArray(value);
 
 /** 归一化成数组：undefined 为空集合（没有挂载包）。 */
-export function packListOf(packs: PackSet): readonly PackIdentity[] {
+function packListOf(packs: PackSet): readonly PackIdentity[] {
   if (packs === undefined) return [];
   return isPackArray(packs) ? packs : [packs];
 }

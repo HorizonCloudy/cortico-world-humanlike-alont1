@@ -29,7 +29,7 @@ export interface ResolvedEntry {
   readonly kind: FileKind;
 }
 
-export type EntryResult =
+type EntryResult =
   | { readonly ok: true; readonly entry: ResolvedEntry }
   | { readonly ok: false; readonly reason: string };
 
@@ -293,12 +293,12 @@ const candidatesOf = (base: string): string[] => [
 ];
 
 /** 模块图里的一个文件：真实绝对路径 + 包内相对路径（/ 分隔，与清单同形）。 */
-export interface ModuleGraphFile {
+interface ModuleGraphFile {
   readonly real: string;
   readonly rel: string;
 }
 
-export type ModuleGraphResult =
+type ModuleGraphResult =
   | { readonly ok: true; readonly files: readonly ModuleGraphFile[] }
   | { readonly ok: false; readonly reason: string };
 

@@ -18,7 +18,7 @@ export type AuthLevel = 'A' | 'B' | 'C';
 export const isAuthLevel = (value: unknown): value is AuthLevel =>
   value === 'A' || value === 'B' || value === 'C';
 
-export interface LevelPolicy {
+interface LevelPolicy {
   readonly rank: number;
   readonly ttlMs: number;
   readonly pendingTtlMs: number;

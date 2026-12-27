@@ -69,10 +69,10 @@ export function humanizerModuleKey(packId: string = HUMANIZER_DESCRIPTOR.packId)
 }
 
 /** 维护时一个读取窗口最多多少条事件：长停用后不把整段历史一次拉进内存。 */
-export const HUMANIZER_SCAN_LIMIT = 400;
+const HUMANIZER_SCAN_LIMIT = 400;
 
 /** 一次维护最多读几个窗口（有界循环）：积压跨多次维护消化，不静默跳过。 */
-export const HUMANIZER_SCAN_WINDOWS = 8;
+const HUMANIZER_SCAN_WINDOWS = 8;
 
 /* ── 自己的回复：只认真正发出去的消息 ──────────────────────────── */
 
@@ -125,7 +125,7 @@ const MODEL_META_KEYS = ['model', 'modelName', 'model_id'] as const;
  * 一条事件对应的模型名：信封上写了就用它，否则用当前模型。
  * 家族因此不再整批取当前值：同一批里模型切换前后的样本各归各的家族。
  */
-export function modelOfEvent(event: EventEnvelope, fallback: string): string {
+function modelOfEvent(event: EventEnvelope, fallback: string): string {
   const meta = event.meta ?? {};
   for (const key of MODEL_META_KEYS) {
     const value = meta[key];
@@ -136,7 +136,7 @@ export function modelOfEvent(event: EventEnvelope, fallback: string): string {
 
 /* ── 维护：把新的自己回复折进档案 ─────────────────────────────── */
 
-export interface HumanizerMaintenanceContext {
+interface HumanizerMaintenanceContext {
   /** 只读事件库；维护不写事件。 */
   readonly store: EventStoreReader;
   readonly latestCursor: number;
@@ -151,7 +151,7 @@ export interface HumanizerMaintenanceContext {
   readonly scanWindows?: number;
 }
 
-export interface HumanizerMaintenanceResult {
+interface HumanizerMaintenanceResult {
   readonly folded: number;
   readonly cursor: number;
   /** 还没读到的积压条数（窗口上限到了）：下次维护继续，不丢。 */
@@ -257,7 +257,7 @@ export function maintainHumanizerProfile(
  * - 档案按谈话隔离：只读当前谈话，不借别的会话；
  * - 模型家族只由模型名推出，不调模型。
  */
-export const humanizerTurnNote: TurnNoteProvider = (
+const humanizerTurnNote: TurnNoteProvider = (
   ctx: TurnNoteContext,
 ): string | TurnNoteDecision | undefined => {
   // 场景和候选档案取最后一封来信，避免历史群键把后续私聊当成群聊。

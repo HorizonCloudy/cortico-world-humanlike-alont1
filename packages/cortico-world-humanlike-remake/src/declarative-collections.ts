@@ -71,13 +71,13 @@ import {
 export const COLLECTIONS_PANEL = 'collections'
 
 /** 索引格式版本。 */
-export const COLLECTION_INDEX_VERSION = 1
+const COLLECTION_INDEX_VERSION = 1
 
 /** 行载荷格式版本。 */
-export const COLLECTION_ROW_VERSION = 1
+const COLLECTION_ROW_VERSION = 1
 
 /** 行键哈希的长度（十六进制字符）。 */
-export const COLLECTION_KEY_HASH_LENGTH = 24
+const COLLECTION_KEY_HASH_LENGTH = 24
 
 /* ── 形状 ───────────────────────────────────────────────────────── */
 
@@ -88,7 +88,7 @@ export interface CollectionBinding {
 }
 
 /** 索引的一条：行键、行 id、原始作用域、写入时刻与字节数（不含行内容）。 */
-export interface CollectionIndexEntry {
+interface CollectionIndexEntry {
   readonly key: string
   readonly id: string
   readonly scope: ScopeDescriptor
@@ -97,7 +97,7 @@ export interface CollectionIndexEntry {
 }
 
 /** 面板 / 导出用的一行（值已过范围判定）。 */
-export interface CollectionRowView {
+interface CollectionRowView {
   readonly id: string
   readonly fields: CollectionRow
   readonly scope: ScopeDescriptor
@@ -106,13 +106,13 @@ export interface CollectionRowView {
 }
 
 /** 读一行的结果：区分「没有」与「有但不可见」，不可见不带字段。 */
-export type CollectionRowRead =
+type CollectionRowRead =
   | { readonly kind: 'missing'; readonly reason?: string }
   | { readonly kind: 'stored'; readonly visible: false; readonly at: number; readonly reason: string }
   | { readonly kind: 'stored'; readonly visible: true; readonly row: CollectionRowView }
 
 /** 一页：行、下一页游标（没有更多就不给）与本次检查过的索引条数。 */
-export interface CollectionPage {
+interface CollectionPage {
   readonly rows: readonly CollectionRowView[]
   readonly nextCursor?: string
   readonly scanned: number
@@ -126,24 +126,24 @@ export interface CollectionUsage {
 }
 
 /** 用量读取器：World 扫目录；单测给假计数。 */
-export type CollectionUsageReader = () => CollectionUsage
+type CollectionUsageReader = () => CollectionUsage
 
 /** 导出的一段：集合与它导出的行。 */
-export interface CollectionExportSection {
+interface CollectionExportSection {
   readonly module: string
   readonly collection: string
   readonly rows: readonly CollectionRowView[]
 }
 
 /** 导出结果：行、字节数与是否被导出上限截断。 */
-export interface CollectionExportResult {
+interface CollectionExportResult {
   readonly sections: readonly CollectionExportSection[]
   readonly bytes: number
   readonly truncated: boolean
   readonly reason?: string
 }
 
-export interface DeclarativeCollectionOptions {
+interface DeclarativeCollectionOptions {
   readonly packId: string
   readonly moduleId: string
   readonly declarations: readonly CollectionDeclaration[]
@@ -211,7 +211,7 @@ export function collectionValueName(collectionName: string, key: string): string
 }
 
 /** 墓碑用的稳定 id：包/模块/集合/行键，只进 HMAC，不落明文。 */
-export function collectionTombstoneId(
+function collectionTombstoneId(
   packId: string,
   moduleId: string,
   collectionName: string,
@@ -221,7 +221,7 @@ export function collectionTombstoneId(
 }
 
 /** 行 id：壳生成的 16 位十六进制。 */
-export function newCollectionRowId(): string {
+function newCollectionRowId(): string {
   return randomBytes(8).toString('hex')
 }
 
@@ -911,14 +911,14 @@ export class DeclarativeCollectionStore {
 /* ── 集合动作（#53 / #54） ─────────────────────────────────────── */
 
 /** 动作执行时的上下文：工具入参与当前状态快照。 */
-export interface CollectionActionContext {
+interface CollectionActionContext {
   readonly args?: Readonly<Record<string, unknown>>
   readonly states: Readonly<Record<string, unknown>>
   readonly stateDeclarations: ReadonlyMap<string, StateDeclaration>
 }
 
 /** 动作执行结果：成功带一行回执文本；失败给不泄露作用域 id 的原因。 */
-export type CollectionActionOutcome =
+type CollectionActionOutcome =
   | { readonly ok: true; readonly text: string }
   | { readonly ok: false; readonly reason: string }
 
@@ -928,9 +928,9 @@ export interface CollectionActionPort {
 }
 
 /** 单行回显的字符上限：回执里不塞整行大字段。 */
-export const COLLECTION_RECEIPT_ROW_MAX = 160
+const COLLECTION_RECEIPT_ROW_MAX = 160
 /** 一次 get / list 回显的最大行数。 */
-export const COLLECTION_RECEIPT_ROWS_MAX = 5
+const COLLECTION_RECEIPT_ROWS_MAX = 5
 
 const valueText = (value: unknown): string =>
   typeof value === 'string' ? value : JSON.stringify(value) ?? String(value)
@@ -941,7 +941,7 @@ function truncate(value: string, max: number): string {
 }
 
 /** 解析一个值规格：字面量原样；input / state / template 从上下文取。 */
-export function resolveCollectionValueSpec(
+function resolveCollectionValueSpec(
   spec: CollectionValueSpec,
   context: CollectionActionContext,
 ): unknown {
@@ -1062,7 +1062,7 @@ export function collectionActionPortOf(store: DeclarativeCollectionStore): Colle
 
 /* ── 面板 ───────────────────────────────────────────────────────── */
 
-export interface CollectionsPanelEnvironment {
+interface CollectionsPanelEnvironment {
   readonly packId: string
   readonly bindings: readonly CollectionBinding[]
   readonly now: () => number

@@ -49,7 +49,7 @@ import {
 } from './types.ts';
 
 /** 状态档不可用（版本不符、入口没有状态存储）：工具转成失败回执，不静默继续。 */
-export class CorpusStateError extends Error {
+class CorpusStateError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'CorpusStateError';
@@ -61,7 +61,7 @@ const clip = (value: string, max: number): string =>
 
 /* ── 读档 ────────────────────────────────────────────────────── */
 
-export interface CorpusArchive {
+interface CorpusArchive {
   readonly data: CorpusData;
   /** 旧档被丢弃的原因（版本不符等）；读路径据此在回执里说明，不静默。 */
   readonly discarded?: string;
@@ -233,7 +233,7 @@ export function sourceDataScopeOf(source: CorpusSource, pack: string): ScopeDesc
  * - 私聊位置隐含主体，shared 也绝不放宽到别人；
  * - 导出与删除永远用 shared=false（开关只作用于读，不放宽导出与删除）。
  */
-export function sourceReadScopeOf(source: CorpusSource, pack: string, shared = false): ScopeDescriptor {
+function sourceReadScopeOf(source: CorpusSource, pack: string, shared = false): ScopeDescriptor {
   const base = sourceDataScopeOf(source, pack);
   const owner = source.owner;
   if (shared) {
@@ -432,7 +432,7 @@ export function ownsSource(source: CorpusSource, owner: CorpusOwner): boolean {
   return source.owner.person === owner.person;
 }
 
-export type DeleteSourceOutcome =
+type DeleteSourceOutcome =
   | { readonly kind: 'missing' }
   | { readonly kind: 'denied' }
   | { readonly kind: 'deleted'; readonly paragraphs: number };
@@ -456,7 +456,7 @@ export function deleteSource(
   return { kind: 'deleted', paragraphs };
 }
 
-export interface DeleteAllReport {
+interface DeleteAllReport {
   readonly sources: number;
   readonly paragraphs: number;
   /** 是否连全库一起清掉（只写一条 all 墓碑）。 */
@@ -493,7 +493,7 @@ export function deleteAll(
 
 /* ── 召回与导出 ──────────────────────────────────────────────── */
 
-export interface RecallHit {
+interface RecallHit {
   readonly paragraph: CorpusParagraph;
   readonly score: number;
 }
@@ -514,7 +514,7 @@ export function recallOf(data: CorpusData, query: string, k: number): RecallHit[
     });
 }
 
-export interface CorpusExportBundle {
+interface CorpusExportBundle {
   readonly version: 1;
   readonly exportedAt: string;
   readonly source?: string;
@@ -522,7 +522,7 @@ export interface CorpusExportBundle {
   readonly paragraphs: readonly CorpusParagraph[];
 }
 
-export type ExportOutcome =
+type ExportOutcome =
   | { readonly kind: 'ok'; readonly bundle: CorpusExportBundle }
   | { readonly kind: 'missing' }
   | { readonly kind: 'denied' }

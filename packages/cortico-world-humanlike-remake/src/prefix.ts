@@ -13,7 +13,7 @@
 
 import type { LoadedPack, PackLoadResult } from './loader.ts'
 
-export interface PrefixSnapshot {
+interface PrefixSnapshot {
   readonly text: string
   readonly status: 'ok' | 'stale' | 'empty'
   readonly reason?: string

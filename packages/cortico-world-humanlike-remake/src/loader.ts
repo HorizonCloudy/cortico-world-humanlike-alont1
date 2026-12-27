@@ -33,7 +33,7 @@ const MAX_READ_BYTES = 512 * 1024;
 const MAX_WALK_ENTRIES = 1000;
 
 /** 内置包目录名（相对壳的安装目录）。world 与 PackManager 都从这里取，不各写一份。 */
-export const BUILTIN_PACKS_DIR = 'packs';
+const BUILTIN_PACKS_DIR = 'packs';
 
 /** 内置包根：随壳分发的只读包目录。 */
 export function builtinPacksRoot(packageDir: string): string {
@@ -54,7 +54,7 @@ export interface ShadowedPack {
 }
 
 /** 默认遮挡原因：同 id 冲突时内置包优先，替换只能走 PackManager。 */
-export const SHADOWED_BY_BUILTIN =
+const SHADOWED_BY_BUILTIN =
   '内置包优先，同 id 用户包未生效；替换请走 PackManager（plan(..., { replaceBuiltin: true }) 预览后 apply）';
 
 export interface LoadedPack {
@@ -73,7 +73,7 @@ export type PackLoadResult =
   | { readonly ok: true; readonly pack: LoadedPack }
   | { readonly ok: false; readonly reason: string; readonly issues: readonly ValidationIssue[] };
 
-export interface LoadPackOptions {
+interface LoadPackOptions {
   readonly dataDir: string;
   /** 配置里的包根；空 = 数据目录下的 humanlike-remake/packs。 */
   readonly packsRoot: string;

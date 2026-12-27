@@ -107,7 +107,7 @@ function entryInScope(entry: LexEntry, scope: SocialScope): boolean {
 
 /* ── 观察 ────────────────────────────────────────────────────── */
 
-export const SOCIAL_OBSERVE: RegisteredImplementation = {
+const SOCIAL_OBSERVE: RegisteredImplementation = {
   id: 'builtin.social_observe',
   description:
     '从当前会话的历史来信里统计人物/群画像、话题与梗候选。只读当前会话、只写本模块状态；零模型、零联网。候选先进审核队列，批准后才进提示词。',
@@ -162,7 +162,7 @@ export const SOCIAL_OBSERVE: RegisteredImplementation = {
 
 /* ── 画像 ────────────────────────────────────────────────────── */
 
-export const SOCIAL_PROFILE: RegisteredImplementation = {
+const SOCIAL_PROFILE: RegisteredImplementation = {
   id: 'builtin.social_profile',
   description:
     '看当前对象的社交印象：私聊只看本人，群聊只看群级摘要。返回的只是印象，不是事实；不带原始聊天记录。',
@@ -210,7 +210,7 @@ export const SOCIAL_PROFILE: RegisteredImplementation = {
 
 /* ── 回捞 ────────────────────────────────────────────────────── */
 
-export const SOCIAL_RECALL: RegisteredImplementation = {
+const SOCIAL_RECALL: RegisteredImplementation = {
   id: 'builtin.social_recall',
   description:
     '在当前作用域里按关键词/TF-IDF 检索已批准的梗、黑话、群气质与表达风格。不读未批准的候选，不跨人检索。',
@@ -258,7 +258,7 @@ export const SOCIAL_RECALL: RegisteredImplementation = {
 
 /* ── 审核 ────────────────────────────────────────────────────── */
 
-export const SOCIAL_REVIEW: RegisteredImplementation = {
+const SOCIAL_REVIEW: RegisteredImplementation = {
   id: 'builtin.social_review',
   description: '看待审的梗/黑话候选（当前作用域内）。候选在批准前不会进提示词。',
   permissions: permissionsOf('builtin.social_review'),
@@ -292,7 +292,7 @@ function pendingInScope(ctx: ImplementationContext, data: SocialData, id: string
   if (!visible) throw new ImplementationArgError(`候选 ${id} 不在当前会话的作用域里`);
 }
 
-export const SOCIAL_APPROVE: RegisteredImplementation = {
+const SOCIAL_APPROVE: RegisteredImplementation = {
   id: 'builtin.social_approve',
   description: '批准一条待审候选并写释义；批准后才进提示词。面板与工具走同一份审核逻辑。',
   permissions: permissionsOf('builtin.social_approve'),
@@ -311,7 +311,7 @@ export const SOCIAL_APPROVE: RegisteredImplementation = {
   },
 };
 
-export const SOCIAL_REJECT: RegisteredImplementation = {
+const SOCIAL_REJECT: RegisteredImplementation = {
   id: 'builtin.social_reject',
   description: '拒绝一条待审候选；拒绝的候选不会进提示词，同一个词不再重复提议。',
   permissions: permissionsOf('builtin.social_reject'),
@@ -329,7 +329,7 @@ export const SOCIAL_REJECT: RegisteredImplementation = {
 
 /* ── 删除与导出 ──────────────────────────────────────────────── */
 
-export const SOCIAL_FORGET: RegisteredImplementation = {
+const SOCIAL_FORGET: RegisteredImplementation = {
   id: 'builtin.social_forget',
   description:
     '删除社交数据（C 级，每次单独确认）：给 person 删这个人的全部数据（画像、风格卡、词条、审核、群统计贡献），all=true 清空全部。不可恢复。',
@@ -407,7 +407,7 @@ export const SOCIAL_FORGET: RegisteredImplementation = {
   },
 };
 
-export const SOCIAL_EXPORT: RegisteredImplementation = {
+const SOCIAL_EXPORT: RegisteredImplementation = {
   id: 'builtin.social_export',
   description: '按人导出社交数据（完整 JSON 文本，不截断）：画像、风格卡、词条、审核与群统计贡献。只导当前私聊对象。',
   permissions: permissionsOf('builtin.social_export'),
@@ -476,7 +476,7 @@ function scopedCounts(data: SocialData, scope: SocialScope): Record<string, numb
   };
 }
 
-export const SOCIAL_STATS: RegisteredImplementation = {
+const SOCIAL_STATS: RegisteredImplementation = {
   id: 'builtin.social_stats',
   description: '社交档案在当前作用域内的计数与状态（不返回任何人的原文，不报全局数）。',
   permissions: permissionsOf('builtin.social_stats'),

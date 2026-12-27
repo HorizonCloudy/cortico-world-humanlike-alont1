@@ -20,12 +20,12 @@ import type { LegacyWrittenRecord } from './types.ts';
 /* ── 快照形状 ──────────────────────────────────────────────────── */
 
 /** 面板键的导入前值：present=false 表示原本没有这个键（不是值为 null）。 */
-export interface SnapshotValue {
+interface SnapshotValue {
   readonly present: boolean;
   readonly value?: unknown;
 }
 
-export interface SnapshotPanelEntry {
+interface SnapshotPanelEntry {
   readonly key: string;
   readonly before: SnapshotValue;
   /** 导入写入的值：幂等判断用它核对「导入结果是否仍未被改动」。 */
@@ -33,13 +33,13 @@ export interface SnapshotPanelEntry {
 }
 
 /** 模块开关的导入前/后值：before 为 null 表示原本没有显式值。 */
-export interface SnapshotModuleEntry {
+interface SnapshotModuleEntry {
   readonly key: string;
   readonly before: boolean | null;
   readonly after: boolean;
 }
 
-export interface SnapshotFileEntry {
+interface SnapshotFileEntry {
   /** dataDir 相对路径，统一用 /。 */
   readonly rel: string;
   /** 写入前的原字节（base64）；null = 文件原本不存在。 */
@@ -66,7 +66,7 @@ export interface ImportSnapshot {
   readonly written: readonly LegacyWrittenRecord[];
 }
 
-export type SnapshotRead =
+type SnapshotRead =
   | { readonly kind: 'none' }
   | { readonly kind: 'ok'; readonly snapshot: ImportSnapshot }
   | { readonly kind: 'corrupt'; readonly reason: string };
@@ -106,7 +106,7 @@ function parseWrittenRecord(value: unknown): LegacyWrittenRecord | undefined {
   }
 }
 
-export function parseSnapshot(value: unknown): ImportSnapshot | undefined {
+function parseSnapshot(value: unknown): ImportSnapshot | undefined {
   if (!isRecord(value) || value['version'] !== 2) return undefined;
   const importId = nonEmptyString(value['importId']);
   const createdAt = nonEmptyString(value['createdAt']);
@@ -206,7 +206,7 @@ export const sameWrittenRecord = (a: LegacyWrittenRecord, b: LegacyWrittenRecord
   stableJson(a) === stableJson(b);
 
 /** 这份快照计划写入的全部记录（由快照内容推导，不另存一份）。 */
-export function plannedRecords(snapshot: ImportSnapshot): LegacyWrittenRecord[] {
+function plannedRecords(snapshot: ImportSnapshot): LegacyWrittenRecord[] {
   const planned: LegacyWrittenRecord[] = [];
   if (!snapshot.settings.existed && (snapshot.panel.length > 0 || snapshot.modules.length > 0)) {
     planned.push({ kind: 'settings-init' });

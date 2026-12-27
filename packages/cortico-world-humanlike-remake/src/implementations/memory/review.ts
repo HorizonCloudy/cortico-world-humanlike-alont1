@@ -20,14 +20,14 @@ import {
   type ReviewKind,
 } from './store.ts';
 
-export const REVIEW_TEXT_MAX = 160;
-export const REVIEW_CONTEXT_MAX = 120;
+const REVIEW_TEXT_MAX = 160;
+const REVIEW_CONTEXT_MAX = 120;
 /** 批准后进提示词的预算（字符）。 */
 export const REVIEW_PROMPT_BUDGET = 240;
 /** 队列总上限：超过先丢最老的 rejected，再丢最老的 pending。 */
 export const REVIEW_MAX = 1000;
 
-export interface ReviewInput {
+interface ReviewInput {
   readonly kind: ReviewKind;
   readonly key: string;
   readonly text: string;

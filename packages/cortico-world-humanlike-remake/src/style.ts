@@ -104,7 +104,7 @@ export function rpBoostEffect(
 }
 
 /** 静态前缀的三段固定内容；text 是三段的唯一拼接结果。 */
-export interface StaticPrefixParts {
+interface StaticPrefixParts {
   /** rpBoost 合成出的语感段。 */
   readonly style: string;
   /** always.md 的常驻硬规则。 */

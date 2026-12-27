@@ -30,7 +30,7 @@ import {
 import type { ToolRef } from './identity.ts';
 import { isRecord, messageOf } from './util.ts';
 
-export type PendingStatus = 'pending' | 'confirmed' | 'denied';
+type PendingStatus = 'pending' | 'confirmed' | 'denied';
 
 export interface PendingRequest {
   readonly id: string;
@@ -57,11 +57,11 @@ export interface PendingFile {
 }
 
 /** 写队列前的守卫：返回原因即拒写（写权不在本世界时由壳传入）。 */
-export type PendingWriteGuard = () => string | undefined;
+type PendingWriteGuard = () => string | undefined;
 
 const KEEP_LIMIT = 200;
 
-export interface PendingOptions {
+interface PendingOptions {
   /** @internal 测试缝：时间来源；缺省用系统时钟。 */
   readonly clock?: Clock;
   /** 当前启用期 id；B 请求与单调锚点只在同一启用期内有效。 */
@@ -72,7 +72,7 @@ export interface PendingOptions {
   readonly onWrite?: () => void;
 }
 
-export interface PendingCreateInput {
+interface PendingCreateInput {
   readonly tool: ToolRef;
   readonly scope: AuthorizationScope;
   readonly level: AuthLevel;

@@ -102,7 +102,7 @@ export interface ModuleEventEnv {
 }
 
 /** 一个模块声明的全部工具权限（实现绑定与声明式工具并集）。 */
-export function moduleToolPermissions(module: ModuleManifest): string[] {
+function moduleToolPermissions(module: ModuleManifest): string[] {
   const permissions: string[] = []
   for (const tool of module.tools) {
     for (const permission of tool.permissions) {

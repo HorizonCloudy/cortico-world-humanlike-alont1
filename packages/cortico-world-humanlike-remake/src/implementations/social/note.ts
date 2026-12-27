@@ -20,7 +20,7 @@ import {
 import { styleHintOf } from './text.ts';
 import { approvedForScope } from './review.ts';
 
-export interface SocialNoteOptions {
+interface SocialNoteOptions {
   readonly scene?: SceneName;
   /** 原始面板值；夹取只在本函数里做一次。 */
   readonly budget?: number;

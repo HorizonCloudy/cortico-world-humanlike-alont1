@@ -63,10 +63,10 @@ export const DEBUG_SUMMARY = '只读解释为何触发/未触发，并给解决�
 export const DEBUG_HISTORY_MAX = 20
 
 /** 作用域解释可显式指定的场景（与共享包的 ScopeScene 同一组词）。 */
-export const DEBUG_SCENES = ['default', 'group', 'private', 'quiet'] as const
+const DEBUG_SCENES = ['default', 'group', 'private', 'quiet'] as const
 
 /** 解释的类别；kind 省略时按 summary。 */
-export const DEBUG_KINDS = [
+const DEBUG_KINDS = [
   'summary',
   'plan',
   'when',
@@ -76,7 +76,7 @@ export const DEBUG_KINDS = [
   'authorization',
   'history',
 ] as const
-export type DebugKind = (typeof DEBUG_KINDS)[number]
+type DebugKind = (typeof DEBUG_KINDS)[number]
 
 export const DEBUG_TOOL_DESCRIPTION =
   '只读解释一次框架判定：模块为何挂载或跳过（逐原子触发树、依赖缺失、冲突组）、作用域判定的每一步、规则会命中哪些动作、时间规则是否到期、授权检查链。只展示框架的实际判定，不读模型思考、不调模型；不写状态、不 tick、不发事件、不登记授权。输出有字符上限并脱敏（不回显密钥、他人数据与事件正文）。'
@@ -124,7 +124,7 @@ export const DEBUG_TOOL_PARAMETERS: Record<string, unknown> = {
 /* ── 只读端口 ───────────────────────────────────────────────────── */
 
 /** 一个已挂载的包：调试只需要身份与模块清单。 */
-export interface DebugPack {
+interface DebugPack {
   readonly id: string
   readonly version: string
   readonly modules: readonly ModuleManifest[]
@@ -149,7 +149,7 @@ export interface DebugStateReadResult {
   readonly error?: string
 }
 
-export interface DebugOccurrenceRead {
+interface DebugOccurrenceRead {
   readonly occurrences: TimeOccurrences
   readonly error?: string
 }
@@ -203,7 +203,7 @@ export interface DebugPorts {
 
 /* ── 参数 ───────────────────────────────────────────────────────── */
 
-export interface DebugArgs {
+interface DebugArgs {
   readonly kind: DebugKind
   readonly moduleId?: string
   readonly packId?: string
@@ -216,7 +216,7 @@ export interface DebugArgs {
 const ARG_KEYS = ['kind', 'moduleId', 'packId', 'scope', 'scene', 'at', 'maxChars'] as const
 
 /** 读参数：未知键、类型不对、作用域不合法、时间解析不了都拒绝（fail-closed）。 */
-export function parseDebugArgs(
+function parseDebugArgs(
   raw: unknown,
 ): { readonly ok: true; readonly value: DebugArgs } | { readonly ok: false; readonly reason: string } {
   if (!isRecord(raw)) return { ok: false, reason: '参数必须是对象' }
@@ -275,7 +275,7 @@ export function parseDebugArgs(
 }
 
 /** 有效字符上限：硬上限、包降低后的值与调用方要求的最大值三者取小。 */
-export function effectiveDebugChars(
+function effectiveDebugChars(
   requested: number | undefined,
   ports: Pick<DebugPorts, 'maxChars'>,
 ): number {

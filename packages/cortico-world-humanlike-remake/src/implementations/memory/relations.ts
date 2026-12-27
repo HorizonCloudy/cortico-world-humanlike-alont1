@@ -65,7 +65,7 @@ export function isoWeekKey(at: number): string {
 }
 
 /** 周键的周一零点（UTC）；格式不合法返回 undefined。 */
-export function weekStartMs(week: string): number | undefined {
+function weekStartMs(week: string): number | undefined {
   const match = WEEK_PATTERN.exec(week);
   if (match === null) return undefined;
   const year = Number(match[1]);
@@ -77,14 +77,14 @@ export function weekStartMs(week: string): number | undefined {
   return jan4.getTime() - (weekday - 1) * DAY_MS + (index - 1) * 7 * DAY_MS;
 }
 
-export function previousWeek(week: string): string {
+function previousWeek(week: string): string {
   const start = weekStartMs(week);
   return isoWeekKey((start ?? 0) - 7 * DAY_MS);
 }
 
 /* ── 重建 ─────────────────────────────────────────────────────── */
 
-export interface RebuildReport {
+interface RebuildReport {
   readonly people: number;
   readonly edges: number;
   readonly snapshots: number;

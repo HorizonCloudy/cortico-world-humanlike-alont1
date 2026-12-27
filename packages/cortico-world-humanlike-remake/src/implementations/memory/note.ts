@@ -13,7 +13,7 @@ import { memoryScopeOf, type MemoryScope } from './scope.ts';
 import { MEMORY_SUMMARY_MAX, loadMemory, type MemoryData, type MemoryRecord } from './store.ts';
 
 /** 注入块的总预算（字符）：往事与已确认印象共用，不是两块各算各的。 */
-export const MEMORY_PROMPT_BUDGET = 480;
+const MEMORY_PROMPT_BUDGET = 480;
 
 /** 注入块里每条记忆的人物标签；图片在标签前再加一个图标记。 */
 export function whoTag(record: MemoryRecord): string {

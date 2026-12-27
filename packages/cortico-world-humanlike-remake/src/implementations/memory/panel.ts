@@ -59,7 +59,7 @@ export const MEMORY_PANEL_FACTS = {
   embedding: 'hash',
 } as const;
 
-export interface MemoryPanelEnvironment {
+interface MemoryPanelEnvironment {
   readonly state: ImplementationState;
   readonly now: () => number;
   /** 写权不在本世界时抛错。 */

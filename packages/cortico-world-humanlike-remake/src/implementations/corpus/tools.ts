@@ -133,7 +133,7 @@ function openForRead(
 }
 
 /** 旧档就地加标签前的备份名：只写一次，不覆盖更早的备份。 */
-export const CORPUS_LEGACY_BACKUP = 'index.pre-scope-backup';
+const CORPUS_LEGACY_BACKUP = 'index.pre-scope-backup';
 
 type WriteOpen =
   | { readonly ok: true; readonly data: CorpusData; readonly now: number; readonly scope: ModuleScope }
@@ -256,7 +256,7 @@ function formatOf(name: string): string {
   return 'text';
 }
 
-export const CORPUS_IMPORT_PASTE: RegisteredImplementation = {
+const CORPUS_IMPORT_PASTE: RegisteredImplementation = {
   id: 'builtin.corpus_import_paste',
   description:
     '把用户粘贴的文本导入本地语料库（B 级）。原文只写本机数据目录，不写安装目录；导入后可被 BM25 召回、统计与梗词挖掘。',
@@ -278,7 +278,7 @@ export const CORPUS_IMPORT_PASTE: RegisteredImplementation = {
   },
 };
 
-export const CORPUS_IMPORT_LOCAL: RegisteredImplementation = {
+const CORPUS_IMPORT_LOCAL: RegisteredImplementation = {
   id: 'builtin.corpus_import_local',
   description:
     '导入用户指定路径的本地文本文件（C 级）。只接受绝对路径与普通文件；相对路径、目录、二进制与超大文件一律拒绝。原文只写本机数据目录。',
@@ -307,7 +307,7 @@ export const CORPUS_IMPORT_LOCAL: RegisteredImplementation = {
   },
 };
 
-export const CORPUS_IMPORT_URL: RegisteredImplementation = {
+const CORPUS_IMPORT_URL: RegisteredImplementation = {
   id: 'builtin.corpus_import_url',
   description:
     '从 http/https 公网地址导入文本（B 级联网）。只用自己的网络端口；拒绝内网与 localhost，逐跳复核重定向，带超时与字节上限，不重试；绝不把当前会话的私人原话放进请求。',
@@ -351,7 +351,7 @@ export const CORPUS_IMPORT_URL: RegisteredImplementation = {
   },
 };
 
-export const CORPUS_IMPORT_FFA: RegisteredImplementation = {
+const CORPUS_IMPORT_FFA: RegisteredImplementation = {
   id: 'builtin.corpus_import_ffa',
   description:
     '导入 FFA 内容包（JSON 信封）：给本地文件路径、直接粘贴 JSON，或内容服务上的相对路径，三选一。只取文本内容；service 用已保存的 FFA 安装凭据请求配置的服务基址，凭据不进回执；信封带 SHA-256 时校验，不符就拒绝。',
@@ -435,7 +435,7 @@ function sourceLine(data: CorpusData): string {
   return data.sources.length === 0 ? '无' : data.sources.map((source) => source.id).join('、');
 }
 
-export const CORPUS_RECALL: RegisteredImplementation = {
+const CORPUS_RECALL: RegisteredImplementation = {
   id: 'builtin.corpus_recall',
   description:
     '在本地语料库里按关键词做 BM25 段落召回（A 级只读）。不联网、不调模型；返回命中片段与来源标题，最多 k 段。',
@@ -469,7 +469,7 @@ export const CORPUS_RECALL: RegisteredImplementation = {
   },
 };
 
-export const CORPUS_STATS: RegisteredImplementation = {
+const CORPUS_STATS: RegisteredImplementation = {
   id: 'builtin.corpus_stats',
   description:
     '语料库的口风派生统计（A 级只读）：句长、标点比例、句尾语气词、口头语、emoji 密度、用字多样度。只给数字，不返回原文。',
@@ -485,7 +485,7 @@ export const CORPUS_STATS: RegisteredImplementation = {
   },
 };
 
-export const CORPUS_TERMS: RegisteredImplementation = {
+const CORPUS_TERMS: RegisteredImplementation = {
   id: 'builtin.corpus_terms',
   description:
     '从语料里挖梗词候选（A 级只读）：中文 2–4 字 n-gram 与拉丁词，按频次、点互信息与左右邻字熵排序。只是候选，不是结论。',
@@ -509,7 +509,7 @@ export const CORPUS_TERMS: RegisteredImplementation = {
   },
 };
 
-export const CORPUS_EXPORT: RegisteredImplementation = {
+const CORPUS_EXPORT: RegisteredImplementation = {
   id: 'builtin.corpus_export',
   description:
     '导出本地语料库（A 级只读，含原文）为 JSON：可按来源导出或全部导出，只含自己导入的部分。只读本机数据目录，不联网。',
@@ -559,7 +559,7 @@ export const CORPUS_EXPORT: RegisteredImplementation = {
 
 /* ── 删除（C 级） ───────────────────────────────────────────── */
 
-export const CORPUS_FORGET: RegisteredImplementation = {
+const CORPUS_FORGET: RegisteredImplementation = {
   id: 'builtin.corpus_forget',
   description:
     '删除语料（C 级，每次单独确认）：按来源 source 删除，或 all 清空自己导入的全部。正文立即不可检索，只留墓碑。不可恢复。',

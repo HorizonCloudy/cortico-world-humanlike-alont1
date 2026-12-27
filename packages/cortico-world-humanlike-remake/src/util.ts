@@ -70,7 +70,7 @@ export const byCodePoints = (a: string, b: string): number => compareCodePoints(
  */
 export const isAborted = (signal: AbortSignal | undefined): boolean => signal?.aborted === true;
 
-export type AbortOutcome<T> =
+type AbortOutcome<T> =
   | { readonly aborted: true }
   | { readonly aborted: false; readonly value: T };
 

@@ -6,9 +6,9 @@
  */
 import type { ProactiveStatus } from './scheduler.ts';
 
-export type ProactiveViewState = 'error' | 'off' | 'quiet' | 'blocked' | 'ready';
+type ProactiveViewState = 'error' | 'off' | 'quiet' | 'blocked' | 'ready';
 
-export interface ProactiveView {
+interface ProactiveView {
   readonly state: ProactiveViewState;
   readonly hint: string;
   readonly badgeValue: string;

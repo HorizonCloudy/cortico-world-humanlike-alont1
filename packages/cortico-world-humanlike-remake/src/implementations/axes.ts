@@ -47,7 +47,7 @@ export const AXIS_BY_KEY: ReadonlyMap<string, AxisSpec> = new Map(
 );
 
 /** 已登记的规格：key 收窄成 AxisKey，索引轴表时不用再断言。 */
-export interface KnownAxisSpec extends AxisSpec {
+interface KnownAxisSpec extends AxisSpec {
   readonly key: AxisKey;
 }
 

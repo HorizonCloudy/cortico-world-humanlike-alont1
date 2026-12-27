@@ -35,19 +35,19 @@ function addressSetOf(addresses: readonly string[]): readonly string[] {
 }
 
 /** 两个解析结果是否指向同一组地址。 */
-export function sameAddresses(left: readonly string[], right: readonly string[]): boolean {
+function sameAddresses(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((address, index) => address === right[index]);
 }
 
 /** 地址守卫的失败工厂：每个调用方用自己的错误类型与稳定码。 */
-export interface GuardFailures {
+interface GuardFailures {
   readonly address: (message: string) => Error;
   readonly tooLarge: (message: string) => Error;
   readonly aborted: () => Error;
   readonly timeout: (milliseconds: number) => Error;
 }
 
-export interface UrlGuardOptions {
+interface UrlGuardOptions {
   readonly deny: (message: string) => Error;
   /** 精确主机允许清单；undefined 表示不限制主机（只要解析结果是公网）。 */
   readonly allowHosts?: readonly string[];
@@ -57,7 +57,7 @@ export interface UrlGuardOptions {
 }
 
 /** 地址守卫的结果：规范化 URL 与本次解析出的地址集合。 */
-export interface AddressCheckedUrl {
+interface AddressCheckedUrl {
   readonly url: URL;
   /** 本次解析出的地址（已排序去重）；IP 字面量就是它自己。 */
   readonly addresses: readonly string[];
@@ -67,7 +67,7 @@ export interface AddressCheckedUrl {
  * 地址守卫：协议、凭据、主机字面量与解析结果都要过，并返回解析出的地址集合。
  * 解析失败一律拒绝（fail-closed）：解析不了就不能证明它是公网地址。
  */
-export async function guardedUrlAddresses(
+async function guardedUrlAddresses(
   raw: string,
   options: UrlGuardOptions,
 ): Promise<AddressCheckedUrl> {
@@ -175,7 +175,7 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-export interface GuardedTextRequest {
+interface GuardedTextRequest {
   readonly fetch: FetchPort;
   readonly url: string;
   readonly failures: GuardFailures;
@@ -192,7 +192,7 @@ export interface GuardedTextRequest {
   readonly redirect: 'error' | 'manual';
 }
 
-export interface GuardedTextReply {
+interface GuardedTextReply {
   readonly status: number;
   readonly ok: boolean;
   readonly text: string;

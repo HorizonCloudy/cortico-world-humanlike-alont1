@@ -70,13 +70,13 @@ export interface ProactiveSchedulerOptions {
   readonly onWrite?: () => void;
 }
 
-export interface ProactiveQuotaView {
+interface ProactiveQuotaView {
   readonly day: string | null;
   readonly used: number;
   readonly limit: number | null;
 }
 
-export interface ProactiveIntervalView {
+interface ProactiveIntervalView {
   readonly baseMinutes: number | null;
   readonly backoffMinutes: number | null;
   readonly declines: number;

@@ -22,10 +22,10 @@ import type { RegisteredTurnNoteProvider, TurnNoteContext } from '../registry.ts
 import { channelOfSenderKey, type ChannelKind } from './shared.ts';
 
 /** 附注提供者 id：与共享附注表 BUILTIN_TURN_NOTE_PROVIDERS 里的键同名。 */
-export const GROUP_HINT_ID = 'builtin.group_hint';
+const GROUP_HINT_ID = 'builtin.group_hint';
 
 /** 一句建议只分三种：点到自己、公开求助、先旁听。 */
-export type GroupAdvice = 'addressed' | 'open' | 'listen';
+type GroupAdvice = 'addressed' | 'open' | 'listen';
 
 /** 判定用的当轮事实：全部来自最后一封来信与本批发言人，不回看历史。 */
 export interface GroupHintFacts {
@@ -81,7 +81,7 @@ export function groupAdviceOf(facts: GroupHintFacts): GroupAdvice | undefined {
 }
 
 /** 给人看的短句；只描述当轮，不替她做决定，也不阻断发送。 */
-export function groupHintTextOf(advice: GroupAdvice): string {
+function groupHintTextOf(advice: GroupAdvice): string {
   switch (advice) {
     case 'addressed':
       return '〔群聊〕这条在点你：接住它，就事论事回一句。';

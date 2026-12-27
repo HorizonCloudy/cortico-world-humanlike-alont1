@@ -55,7 +55,7 @@ export const SOCIAL_PANEL = 'social';
  * 面板自己管理的偏好键：setPanel 只接受这几个，不再用裸字符串。
  * 模块开关（social.enabled）不在这里：它属于 modules 段，必须走 setModule。
  */
-export const SOCIAL_PANEL_KEYS = [
+const SOCIAL_PANEL_KEYS = [
   'social.scene',
   'social.optOut',
   'social.retentionDays',
@@ -65,13 +65,13 @@ export type SocialPanelKey = (typeof SOCIAL_PANEL_KEYS)[number];
 export const SOCIAL_MODULE_SWITCH_KEY = 'social.enabled';
 
 /** 面板展示的后端事实：默认零模型、零联网、审核必过。 */
-export const SOCIAL_PANEL_FACTS = {
+const SOCIAL_PANEL_FACTS = {
   llm: 'off',
   network: 'off',
   reviewRequired: true,
 } as const;
 
-export interface SocialPanelEnvironment {
+interface SocialPanelEnvironment {
   readonly state: ImplementationState;
   readonly now: () => number;
   /** 写权不在本世界时抛错。 */

@@ -12,7 +12,7 @@ export const WORLD_ID = 'humanlike-remake';
 export const DATA_NAMESPACE = WORLD_ID;
 
 /** worlds.<id> 前缀。 */
-export const CONFIG_PREFIX = `worlds.${WORLD_ID}`;
+const CONFIG_PREFIX = `worlds.${WORLD_ID}`;
 
 /** worlds.<id>.<name> 形式的配置键。 */
 export function configKey(name: string): string {

@@ -20,7 +20,7 @@ import type { LegacyUnreadLocation } from './types.ts';
  * 旧合并版散落在数据目录根的模块文件名。
  * 与仓根 `src/migrate.ts` 的 `MODULE_FILES` 逐字同步；那边不由本包维护，改动时两边一起改。
  */
-export const LEGACY_ROOT_FILES = [
+const LEGACY_ROOT_FILES = [
   'affinity.json',
   'learn.json',
   'life.json',
@@ -32,11 +32,11 @@ export const LEGACY_ROOT_FILES = [
 ] as const;
 
 /** 更早的旧位置：本导入不读，只在预览里列出。 */
-export const LEGACY_UNREAD_DIRS = ['humanlike-lite', 'humanlike-legacy'] as const;
+const LEGACY_UNREAD_DIRS = ['humanlike-lite', 'humanlike-legacy'] as const;
 
 const UNREAD_REASON = '本导入不读：更早的旧位置；需要时先手工移到 humanlike/';
 
-export interface SourceEntry {
+interface SourceEntry {
   readonly name: string;
   readonly origin: string;
   readonly bytes: Buffer;
@@ -44,7 +44,7 @@ export interface SourceEntry {
 }
 
 /** 旧目录里不是普通文件的项（目录、链接等）：不跟、不读。 */
-export interface NonFileEntry {
+interface NonFileEntry {
   readonly name: string;
   readonly origin: string;
   readonly reason: string;
@@ -65,13 +65,13 @@ export interface LegacySource {
   readonly fingerprint: string;
 }
 
-export interface LegacySourceInput {
+interface LegacySourceInput {
   readonly botDir: string;
   readonly dataDir: string;
   readonly packId: string;
 }
 
-export type LegacySourceRead =
+type LegacySourceRead =
   | { readonly ok: true; readonly source: LegacySource }
   | { readonly ok: false; readonly error: string };
 
