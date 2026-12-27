@@ -53,7 +53,7 @@ export const BASELINE_ITEM_TITLES: Readonly<Record<BaselineItem, string>> = {
   packs: '已挂载包清单',
 };
 
-export const BASELINE_ITEM_HINTS: Readonly<Record<BaselineItem, string>> = {
+const BASELINE_ITEM_HINTS: Readonly<Record<BaselineItem, string>> = {
   config: '确认这次配置改动是你做的；若不是，先停用可疑 World，再在面板重建基线。',
   settings: '确认这次面板/授权改动是你做的；若不是，检查 settings.json 的来源后再重建基线。',
   pending: '确认队列改动是你处理的；若不是，拒绝可疑请求并检查 pending.json。',
@@ -105,7 +105,7 @@ export interface BaselineFile extends IntegrityMarker {
   mac: string;
 }
 
-export interface StartupBaselineOptions {
+interface StartupBaselineOptions {
   readonly path: string;
   readonly integrity: RecordIntegrity;
   /** 现场计算一项的哈希；必须确定性，且不写任何文件。 */

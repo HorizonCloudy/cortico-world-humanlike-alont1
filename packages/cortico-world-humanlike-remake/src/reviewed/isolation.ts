@@ -36,9 +36,9 @@ import { readJsonObject, writeJsonFile } from '../io.ts';
 import type { RecordIntegrity } from '../integrity.ts';
 import { walkModuleGraph, type ResolvedEntry } from './entry.ts';
 
-export const ISOLATION_FILE = 'isolation.json';
+const ISOLATION_FILE = 'isolation.json';
 
-export interface IsolationStoreOptions {
+interface IsolationStoreOptions {
   /** 记录完整性：给了就写签名，并在读取时核签。 */
   readonly integrity?: RecordIntegrity;
   /** 成功落盘后的通知（基线把 isolation.json 的新哈希记进去）。 */
@@ -142,7 +142,7 @@ export function sanitizedEnv(source: NodeJS.ProcessEnv = process.env): Record<st
   return out;
 }
 
-export interface RunReviewedOptions {
+interface RunReviewedOptions {
   readonly level: IsolationLevel;
   readonly entry: ResolvedEntry;
   readonly packDir: string;
@@ -157,7 +157,7 @@ export interface RunReviewedOptions {
   readonly timeoutMs?: number;
 }
 
-export type RunReviewedResult =
+type RunReviewedResult =
   | {
       readonly ran: false;
       readonly reason: string;

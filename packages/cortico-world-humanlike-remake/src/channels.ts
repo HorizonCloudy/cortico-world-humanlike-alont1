@@ -8,7 +8,7 @@ import { renderPanelTemplate } from 'humanlike-playbook-schema';
 import type { InjectionChannel, ModuleManifest, TurnPlan } from 'humanlike-playbook-schema';
 
 /** 模块提示词正文；空文件按「没有正文」处理，不注入空白段落。 */
-export function promptTextOf(
+function promptTextOf(
   files: ReadonlyMap<string, string>,
   prompt: string,
 ): string | undefined {

@@ -33,7 +33,7 @@ interface GuardFile {
   mac?: string;
 }
 
-export interface GuardCanaryOptions {
+interface GuardCanaryOptions {
   /** 记录完整性；生产传入。 */
   readonly integrity?: RecordIntegrity;
   /** 时间来源；缺省系统时间。 */

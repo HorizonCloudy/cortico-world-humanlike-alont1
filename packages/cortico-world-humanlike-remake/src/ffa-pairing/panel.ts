@@ -10,7 +10,7 @@ import type { FfaPairing } from './pairing.ts';
 import { FfaPairingError } from './types.ts';
 
 /** 面板侧端口：写权闸由 World 注入，面板本身不知道写权从哪来。 */
-export interface FfaPairingPanelPorts {
+interface FfaPairingPanelPorts {
   readonly assertWritable?: () => void;
 }
 

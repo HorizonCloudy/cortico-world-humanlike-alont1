@@ -12,9 +12,9 @@ import { round1, round2 } from '../shared.ts';
 /** 句尾语气词闭集：只数这些，不猜。 */
 export const TAIL_WORDS = ['吧', '呀', '啊', '哈', '呢', '哦', '啦', '呗', '哒', '嘛', '喽', '哇', '诶', '欸'] as const;
 /** 口头语闭集：只数这些（多字词按子串出现计）。 */
-export const FILLER_WORDS = ['嗯', '呃', '那个', '就是', '其实', '反正', '然后', '嘛', '呗', '大概', '可能', '觉得'] as const;
+const FILLER_WORDS = ['嗯', '呃', '那个', '就是', '其实', '反正', '然后', '嘛', '呗', '大概', '可能', '觉得'] as const;
 
-export interface CorpusStyleStats {
+interface CorpusStyleStats {
   readonly docs: number;
   readonly chars: number;
   readonly sentences: number;

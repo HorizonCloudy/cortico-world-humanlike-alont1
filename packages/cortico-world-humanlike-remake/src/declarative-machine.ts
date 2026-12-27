@@ -44,7 +44,7 @@ import type { ImplementationState } from './state.ts'
 import { isRecord, messageOf } from './util.ts'
 
 /** 一步迁移的回执。 */
-export interface MachineTransitionReceipt {
+interface MachineTransitionReceipt {
   readonly transitionId: string
   readonly from: string
   readonly to: string

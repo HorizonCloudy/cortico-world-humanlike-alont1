@@ -26,7 +26,7 @@ import {
 
 export const MEMORY_STATE_NAME = 'index';
 /** 档案版本：墓碑带作用域字段（#16 审查）后升到 2；旧档整档丢弃并说明原因。 */
-export const MEMORY_STATE_VERSION = 2;
+const MEMORY_STATE_VERSION = 2;
 /** 单条正文上限（脱敏后）。 */
 export const MEMORY_TEXT_MAX = 400;
 /** 摘要上限：注入与列表都按它裁。 */
@@ -138,7 +138,7 @@ export interface PersonVector {
 }
 
 /** 关系边的证据种类：封闭集合，写进档案的只能是这几个。 */
-export const EDGE_KINDS = ['同群', '回复', '@', '共同梗'] as const;
+const EDGE_KINDS = ['同群', '回复', '@', '共同梗'] as const;
 export type EdgeKind = (typeof EDGE_KINDS)[number];
 
 /**
@@ -295,7 +295,7 @@ export function stringListOf(value: unknown, maxItems: number, maxItem: number):
 }
 
 /** 图片媒体清洗：mime 只留 image/*，标签限项限长；读档与导入共用。 */
-export function mediaOf(value: unknown): MemoryMedia | undefined {
+function mediaOf(value: unknown): MemoryMedia | undefined {
   if (!isRecord(value)) return undefined;
   const contentHash = shortOf(value['contentHash']);
   if (contentHash === undefined) return undefined;
@@ -368,7 +368,7 @@ function recordOf(value: unknown, dim: number): MemoryRecord | undefined {
 }
 
 /** 新记录的输入：只收已清洗的事实，缺省值由工厂统一补。 */
-export interface NewMemoryInput {
+interface NewMemoryInput {
   readonly id: string;
   readonly text: string;
   readonly at: number;
@@ -717,7 +717,7 @@ function decayScoreOf(
 }
 
 /** 写入结果：是否真的留下了（可能刚写入就被上限淘汰）。 */
-export interface RememberOutcome {
+interface RememberOutcome {
   readonly record: MemoryRecord;
   readonly evicted: string[];
   readonly kept: boolean;
@@ -803,7 +803,7 @@ export function recordTime(record: Pick<MemoryRecord, 'at' | 'lastRepeatAt'>): n
 }
 
 /** 保留期清理的分项结果：面板与回执要如实说明清了哪些段，不只报记录数。 */
-export interface RetentionReport {
+interface RetentionReport {
   readonly records: number;
   readonly review: number;
   readonly people: number;

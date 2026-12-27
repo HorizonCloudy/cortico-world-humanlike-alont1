@@ -144,7 +144,7 @@ export function stickerTokens(blobs: readonly unknown[] | undefined): string[] {
 }
 
 /** 把一组 token 折成计数表。 */
-export function countTokens(tokens: readonly string[]): Map<string, number> {
+function countTokens(tokens: readonly string[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const token of tokens) counts.set(token, (counts.get(token) ?? 0) + 1);
   return counts;

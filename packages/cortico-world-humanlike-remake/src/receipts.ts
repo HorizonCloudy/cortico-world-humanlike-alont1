@@ -28,7 +28,7 @@ export const sameDedupe = (base: ReceiptBase, key: string): boolean =>
   key === base.dedupeKey || (base.legacyDedupeKey !== undefined && key === base.legacyDedupeKey);
 
 /** 终态回执的保留上限；running/unknown 永不淘汰。 */
-export const RECEIPT_LIMIT = 500;
+const RECEIPT_LIMIT = 500;
 
 /** 回执面板 id：查询是只读，不经过写权闸。 */
 export const RECEIPTS_PANEL = 'receipts';
@@ -44,7 +44,7 @@ export type ReceiptStatus = 'running' | 'succeeded' | 'failed' | 'unknown';
 
 const RECEIPT_STATUSES: readonly string[] = ['running', 'succeeded', 'failed', 'unknown'];
 
-export const isReceiptStatus = (value: unknown): value is ReceiptStatus =>
+const isReceiptStatus = (value: unknown): value is ReceiptStatus =>
   typeof value === 'string' && RECEIPT_STATUSES.includes(value);
 
 /**

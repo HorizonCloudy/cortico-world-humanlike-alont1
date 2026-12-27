@@ -52,7 +52,7 @@ export interface ModuleScope {
   readonly notes: readonly string[];
 }
 
-export interface ModuleScopeInput {
+interface ModuleScopeInput {
   readonly pack?: string;
   /** 宿主会话键（ToolCallContext.role / TurnNoteContext.sessionKey）。 */
   readonly sessionId?: string;
@@ -93,7 +93,7 @@ export function moduleScopeOf(input: ModuleScopeInput): ModuleScope {
 }
 
 /** 宿主上下文里构造作用域需要的字段。sessionId 与 sessionKey 二选一。 */
-export interface ContextScopeInput {
+interface ContextScopeInput {
   readonly dataPlane?: DataPlanePort;
   readonly sessionId?: string;
   readonly sessionKey?: string;
@@ -119,7 +119,7 @@ export function moduleScopeFromContext(ctx: ContextScopeInput): ModuleScope {
 }
 
 /** 旧条目上能映射到五词的字段（各模块的档案字段名不同，调用方逐项给出）。 */
-export interface LegacyEntryFields {
+interface LegacyEntryFields {
   readonly sessionKey?: string;
   /** 谈话键的别名（emotion 的 channel、humanizer 的 conversation、corpus 的 owner.conversation）。 */
   readonly channel?: string;
@@ -165,7 +165,7 @@ export function parsedScopeAxes(value: unknown): ScopeAxes | undefined {
   return parsed.ok ? parsed.axes : undefined;
 }
 
-export interface DecideExtra {
+interface DecideExtra {
   readonly dataAt?: number;
   readonly retentionDays?: number;
   /** 给了就查抑制表：被压制的数据在判定第一步就拒绝。 */
@@ -206,7 +206,7 @@ export function decideEntry(
 }
 
 /** 导出过滤结果：放行的条目与因范围被拒的条数（回执要说清，不静默少给）。 */
-export interface ScopedFilter<T> {
+interface ScopedFilter<T> {
   readonly allowed: T[];
   readonly denied: number;
 }

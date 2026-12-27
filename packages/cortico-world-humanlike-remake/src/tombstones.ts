@@ -31,10 +31,10 @@ export const SUPPRESSION_FILE = 'suppression.json';
 export const TOMBSTONE_CAP = 50_000;
 
 /** 一条墓碑的格式版本。 */
-export const TOMBSTONE_VERSION = 1;
+const TOMBSTONE_VERSION = 1;
 
 /** 密钥来源：与完整性密钥同一份主密钥，域分离后使用。 */
-export type TombstoneKeySource = 'host-secret' | 'local-file' | 'absent';
+type TombstoneKeySource = 'host-secret' | 'local-file' | 'absent';
 
 export interface TombstoneKey {
   readonly key: Buffer | undefined;
@@ -102,7 +102,7 @@ export interface TombstoneStatus {
   readonly problem: string | null;
 }
 
-export interface TombstoneLedgerOptions {
+interface TombstoneLedgerOptions {
   readonly path: string;
   readonly key: TombstoneKey;
   /** 台账完整性：与其它台账同一套 HMAC；给了就签名并核签。 */

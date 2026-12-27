@@ -32,10 +32,10 @@ import { isRecord, issuesText, messageOf } from '../util.ts'
 import { realOrUndefined, realTargetInside } from '../loader.ts'
 
 /** 组合档的默认文件名（在壳的数据命名空间里）。 */
-export const COMPOSITION_FILE_NAME = 'composition.json'
+const COMPOSITION_FILE_NAME = 'composition.json'
 
 /** 组合从哪来：用户组合档、旧 activePack 迁移、还是坏档后的单包回退。 */
-export type CompositionSource = 'file' | 'legacy' | 'fallback'
+type CompositionSource = 'file' | 'legacy' | 'fallback'
 
 export interface ResolvedComposition {
   readonly document: CompositionDocument
@@ -50,7 +50,7 @@ export interface ResolvedComposition {
   readonly legacyActivePack: string
 }
 
-export interface CompositionInput {
+interface CompositionInput {
   readonly dataDir: string
   readonly activePack: string
   /** 配置段 compositionFile：空 = 默认位置；相对路径按数据目录解析。 */

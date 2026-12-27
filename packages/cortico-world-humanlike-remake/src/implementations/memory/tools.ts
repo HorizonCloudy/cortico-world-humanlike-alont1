@@ -195,7 +195,7 @@ function peopleArg(ctx: ImplementationContext, value: unknown, name: string): st
   return people;
 }
 
-export const MEMORY_REMEMBER: RegisteredImplementation = {
+const MEMORY_REMEMBER: RegisteredImplementation = {
   id: 'builtin.memory_remember',
   description:
     '记一条长期记忆。按当前谈话、人物或群归档；正文先脱敏再入库。已经记过的同一内容只累加重要度与重复次数。图片模式只做内容哈希与上下文标签，不做 OCR。',
@@ -344,7 +344,7 @@ export const MEMORY_REMEMBER: RegisteredImplementation = {
   },
 };
 
-export const MEMORY_RECALL: RegisteredImplementation = {
+const MEMORY_RECALL: RegisteredImplementation = {
   id: 'builtin.memory_recall',
   description:
     '按语义 + 关键词回捞当前作用域里的记忆（文本与图片同一索引）。只读本地索引：不联网、不调模型、不跨会话读他人记忆。',
@@ -373,7 +373,7 @@ export const MEMORY_RECALL: RegisteredImplementation = {
   },
 };
 
-export const MEMORY_INSPECT: RegisteredImplementation = {
+const MEMORY_INSPECT: RegisteredImplementation = {
   id: 'builtin.memory_inspect',
   description:
     '看一条记忆的正文（含图片标签），或按人列出/导出记忆。导出是 JSON（不含向量），带该人的图片记录、人物向量、关系边与审核候选；只限当前作用域可见的人与群。',
@@ -528,7 +528,7 @@ export const MEMORY_INSPECT: RegisteredImplementation = {
   },
 };
 
-export const MEMORY_STATS: RegisteredImplementation = {
+const MEMORY_STATS: RegisteredImplementation = {
   id: 'builtin.memory_stats',
   description:
     '看记忆索引的只读统计：嵌入后端与维度、当前作用域可见条数（文本/图片）、墓碑数、按人计数、关系边与审核队列、drift 提示。不读别人的档案，不删除、不重建（清理在写入与面板维护时进行）。',
@@ -596,7 +596,7 @@ export const MEMORY_STATS: RegisteredImplementation = {
   },
 };
 
-export const MEMORY_FORGET: RegisteredImplementation = {
+const MEMORY_FORGET: RegisteredImplementation = {
   id: 'builtin.memory_forget',
   description:
     '删除记忆：按 id、按人（跨会话，含图片、关系向量、关系边与审核候选）、按群或当前作用域全部；也可压缩墓碑。删除立即不可检索，墓碑只留标识。属于敏感操作，每次调用都要单独授权。',

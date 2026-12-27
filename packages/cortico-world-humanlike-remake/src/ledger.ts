@@ -36,7 +36,7 @@ import { isRecord } from './util.ts';
 import { toolIdProblem, type PackIdentity, type ToolRef } from './identity.ts';
 
 /** 一条授权记录的键组件。 */
-export interface GrantKeyParts {
+interface GrantKeyParts {
   readonly tool: ToolRef;
   readonly scope: AuthorizationScope;
   readonly level: AuthLevel;
@@ -115,7 +115,7 @@ export interface ShellSettingsFile {
 }
 
 /** settings.json 的完整性标记：marker 本身 + modules/panel 每项的 HMAC。 */
-export interface SettingsIntegrity extends IntegrityMarker {
+interface SettingsIntegrity extends IntegrityMarker {
   modules?: Record<string, string>;
   panel?: Record<string, Record<string, string>>;
 }
@@ -137,9 +137,9 @@ export function moduleSwitchKey(packId: string, panelKey: string): string {
 }
 
 /** 写台账前的守卫：返回原因即拒写（写权不在本世界时由壳传入）。 */
-export type LedgerWriteGuard = () => string | undefined;
+type LedgerWriteGuard = () => string | undefined;
 
-export interface LedgerOptions {
+interface LedgerOptions {
   /** @internal 测试缝：时间来源；缺省用系统时钟。 */
   readonly clock?: Clock;
   /** 当前启用期 id；B/C 记录只在这一启用期内有效。 */

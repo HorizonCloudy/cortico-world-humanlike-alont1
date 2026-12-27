@@ -142,7 +142,7 @@ export function regulate(values: ReadonlyMap<AxisKey, number>): Regulation {
   return { strategy: 'none', label: REGULATION_LABELS.none, intensity: 0, line: '' };
 }
 
-export interface EmotionNoteOptions {
+interface EmotionNoteOptions {
   readonly budget?: number;
   /** 本批最后一封来信的本人正文：情绪记忆检索的查询。 */
   readonly latestText?: string;

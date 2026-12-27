@@ -10,11 +10,11 @@ import { integrityError, type RecordIntegrity } from '../integrity.ts';
 import { isRecord } from '../util.ts';
 import { emptyProactiveState, parseProactiveState, type ProactiveState } from './state.ts';
 
-export type ProactiveLoad =
+type ProactiveLoad =
   | { readonly ok: true; readonly state: ProactiveState }
   | { readonly ok: false; readonly reason: string };
 
-export interface ProactiveLedgerOptions {
+interface ProactiveLedgerOptions {
   /** 记录完整性：给了就写签名，并在读取时核签。 */
   readonly integrity?: RecordIntegrity;
   /** 成功落盘后的通知（基线把 proactive.json 的新哈希记进去）。 */

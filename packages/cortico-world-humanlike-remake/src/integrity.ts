@@ -23,9 +23,9 @@ import { isRecord, stableJson } from './util.ts';
 export const INTEGRITY_SECRET_NAME = 'HUMANLIKE_INTEGRITY_KEY';
 
 /** 记录上的签名字段。 */
-export const INTEGRITY_FIELD = 'mac';
+const INTEGRITY_FIELD = 'mac';
 
-export const INTEGRITY_ALGORITHM = 'hmac-sha256';
+const INTEGRITY_ALGORITHM = 'hmac-sha256';
 
 /** 本地密钥文件名（只在拿不到宿主 secret 时创建）。 */
 export const INTEGRITY_KEY_FILE = 'integrity.key';

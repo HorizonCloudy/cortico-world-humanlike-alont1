@@ -49,7 +49,7 @@ export function sceneOf(value: unknown): SceneName {
 export type ChannelKind = 'private' | 'group' | 'unknown';
 
 /** 场景判定的完整结果：允不允许注入、以及是不是「场景本身就不对」。 */
-export interface SceneMatch {
+interface SceneMatch {
   readonly allows: boolean;
   /**
    * 场景与谈话种类不符（含 quiet）：调用方据此把模块的静态正文也收掉。
@@ -242,7 +242,7 @@ export function groupKeyOf(senderKeys: ReadonlySet<string>): string | undefined 
 }
 
 /** 唯一的私聊键：只有一个 private: 发送者时才是它；多个私聊键时不猜。 */
-export function privateKeyOf(senderKeys: ReadonlySet<string>): string | undefined {
+function privateKeyOf(senderKeys: ReadonlySet<string>): string | undefined {
   const keys = [...senderKeys].filter((key) => key.startsWith('private:')).sort();
   return keys.length === 1 ? keys[0] : undefined;
 }
@@ -282,7 +282,7 @@ export function conversationKeyOf(senderKeys: ReadonlySet<string>, fallback: str
  * 由当轮事实得到的最小作用域：谈话键、谈话种类、唯一发言人、当前群与工作场景。
  * emotion 与 social 在这份之上各自加自己的字段，不各写一遍推导。
  */
-export interface SpeakerScope {
+interface SpeakerScope {
   readonly conversationKey: string;
   readonly channel: ChannelKind;
   /** 唯一可确定的当前发言人；一批里有多个就不猜。 */
@@ -347,7 +347,7 @@ export function timezoneOf(timezone: string | undefined): string {
 }
 
 /** 宿主时区下的一份时间事实；日期、钟点、星期只解析一次。 */
-export interface LocalParts {
+interface LocalParts {
   /** YYYY-MM-DD。 */
   readonly date: string;
   /** 中文日期：12月18日。 */
@@ -400,7 +400,7 @@ export function localHour(now: Date, timezone: string): number {
 }
 
 /** 按会话读事件库的结果：要么是窗口内的事件，要么是拒绝读取的原因。 */
-export type SessionScan =
+type SessionScan =
   | { readonly ok: true; readonly events: readonly EventEnvelope[] }
   | { readonly ok: false; readonly reason: string };
 

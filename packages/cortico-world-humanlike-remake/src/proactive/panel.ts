@@ -15,7 +15,7 @@ import type { ProactiveScheduler } from './scheduler.ts';
 /** 面板 id；world.ts 的 webUi 声明与 webui/client.js 共用。 */
 export const PROACTIVE_PANEL = 'proactive';
 
-export interface ProactivePanelEnvironment {
+interface ProactivePanelEnvironment {
   /** 写权不在本世界时抛错。 */
   assertWritable(): void;
 }

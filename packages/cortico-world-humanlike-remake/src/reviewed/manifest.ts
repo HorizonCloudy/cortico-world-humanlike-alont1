@@ -50,9 +50,9 @@ export const REVIEW_ERROR_CODES = {
   FILE_TYPE: 'E_REVIEW_FILE_TYPE',
 } as const;
 
-export type ReviewErrorCode = (typeof REVIEW_ERROR_CODES)[keyof typeof REVIEW_ERROR_CODES];
+type ReviewErrorCode = (typeof REVIEW_ERROR_CODES)[keyof typeof REVIEW_ERROR_CODES];
 
-export interface ReviewFailure {
+interface ReviewFailure {
   readonly ok: false;
   readonly code: ReviewErrorCode;
   readonly reason: string;
@@ -84,7 +84,7 @@ export interface ReviewedContent {
   readonly signatureText?: string;
 }
 
-export type ReviewResult =
+type ReviewResult =
   | { readonly ok: true; readonly reviewed: ReviewedContent }
   | ReviewFailure;
 

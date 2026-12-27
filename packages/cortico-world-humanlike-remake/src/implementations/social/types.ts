@@ -133,7 +133,7 @@ export interface TopicWeight {
 }
 
 /** 关系标量：全部是可解释的 0~1 值，不存分数档位。 */
-export interface StanceView {
+interface StanceView {
   role: string;
   /** 0~1。 */
   intimacy: number;
@@ -143,12 +143,12 @@ export interface StanceView {
   conflict: number;
 }
 
-export interface WordCount {
+interface WordCount {
   word: string;
   count: number;
 }
 
-export interface EmojiCount {
+interface EmojiCount {
   emoji: string;
   count: number;
 }
@@ -317,7 +317,7 @@ export interface ReviewItem {
 }
 
 /** 删除墓碑：只留标识与时间，统计与保留期不会把它当成有效数据。 */
-export interface SocialTombstone {
+interface SocialTombstone {
   at: number;
   personId?: string;
   groupId?: string;

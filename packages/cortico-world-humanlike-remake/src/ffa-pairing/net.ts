@@ -40,7 +40,7 @@ export async function assertAllowedTarget(
   });
 }
 
-export interface GuardedRequestOptions {
+interface GuardedRequestOptions {
   readonly fetch: FetchPort;
   readonly url: string;
   /** 精确主机允许清单；调用方只放配置里登记的主机与 issuer 身份主机。 */
@@ -61,7 +61,7 @@ export interface GuardedRequestOptions {
   readonly failOnHttpError?: boolean;
 }
 
-export interface GuardedReply {
+interface GuardedReply {
   readonly status: number;
   readonly text: string;
 }

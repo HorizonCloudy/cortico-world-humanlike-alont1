@@ -48,23 +48,23 @@ import {
 export const HUMANIZER_PANEL = 'humanizer';
 
 /** 面板事实：零模型调用、零联网（面板只读本机档案）。 */
-export const HUMANIZER_PANEL_FACTS = { llm: 'off', network: 'off' } as const;
+const HUMANIZER_PANEL_FACTS = { llm: 'off', network: 'off' } as const;
 
 /** 面板自己管理的偏好键：模块开关 humanizer.enabled 必须走 setModule。 */
-export const HUMANIZER_PANEL_KEYS = [
+const HUMANIZER_PANEL_KEYS = [
   'humanizer.scene',
   'humanizer.retentionDays',
   'humanizer.minSamples',
   'humanizer.maxTells',
   'humanizer.promptBudget',
 ] as const;
-export type HumanizerPanelKey = (typeof HUMANIZER_PANEL_KEYS)[number];
+type HumanizerPanelKey = (typeof HUMANIZER_PANEL_KEYS)[number];
 
 /** 模块开关键：不属于面板偏好。 */
 export const HUMANIZER_MODULE_SWITCH_KEY = 'humanizer.enabled';
 
 /** 面板默认值：面板快照与浏览器端「恢复默认」共用，不各抄一份。 */
-export const HUMANIZER_PANEL_DEFAULTS = {
+const HUMANIZER_PANEL_DEFAULTS = {
   scene: 'default',
   retentionDays: HUMANIZER_RETENTION_DAYS,
   minSamples: HUMANIZER_MIN_SAMPLES,
@@ -78,7 +78,7 @@ export const HUMANIZER_PANEL_DEFAULTS = {
   promptBudget: number;
 };
 
-export interface HumanizerPanelEnvironment {
+interface HumanizerPanelEnvironment {
   readonly state: ImplementationState;
   readonly now: () => number;
   /** 写权不在本世界时抛错。 */
@@ -97,7 +97,7 @@ interface Method {
 }
 
 /** 面板快照里的档案摘要；测试与面板共用，不手抄一份形状。 */
-export function panelProfiles(
+function panelProfiles(
   data: HumanizerData,
   view: { readonly now: number; readonly retentionDays: number },
 ): Array<{
@@ -128,7 +128,7 @@ export function panelProfiles(
 }
 
 /** 超期条数：读路径只过滤，不返回、也不顺手写回。 */
-export function expiredCountOf(data: HumanizerData, now: number, retentionDays: number): number {
+function expiredCountOf(data: HumanizerData, now: number, retentionDays: number): number {
   const cutoff = cutoffOf(now, retentionDays);
   return Object.values(data.profiles).filter((profile) => profile.at < cutoff).length;
 }

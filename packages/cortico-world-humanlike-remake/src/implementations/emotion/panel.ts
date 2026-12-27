@@ -38,18 +38,18 @@ import {
 export const EMOTION_PANEL = 'emotion';
 
 /** 面板自己管理的偏好键：模块开关 emotion.enabled 必须走 setModule。 */
-export const EMOTION_PANEL_KEYS = [
+const EMOTION_PANEL_KEYS = [
   'emotion.scene',
   'emotion.retentionDays',
   'emotion.promptBudget',
 ] as const;
-export type EmotionPanelKey = (typeof EMOTION_PANEL_KEYS)[number];
+type EmotionPanelKey = (typeof EMOTION_PANEL_KEYS)[number];
 export const EMOTION_MODULE_SWITCH_KEY = 'emotion.enabled';
 
 /** 面板展示的后端事实：默认零模型、零联网。 */
-export const EMOTION_PANEL_FACTS = { llm: 'off', network: 'off' } as const;
+const EMOTION_PANEL_FACTS = { llm: 'off', network: 'off' } as const;
 
-export interface EmotionPanelEnvironment {
+interface EmotionPanelEnvironment {
   readonly state: ImplementationState;
   readonly now: () => number;
   /** 写权不在本世界时抛错。 */

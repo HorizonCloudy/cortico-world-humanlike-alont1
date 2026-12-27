@@ -57,13 +57,13 @@ import {
 export const STATE_PANEL = 'state'
 
 /** 索引格式版本。 */
-export const STATE_INDEX_VERSION = 1
+const STATE_INDEX_VERSION = 1
 
 /** 值载荷格式版本。 */
-export const STATE_PAYLOAD_VERSION = 1
+const STATE_PAYLOAD_VERSION = 1
 
 /** 作用域哈希的长度（十六进制字符）：文件名短，又有 96 位抗碰撞余量。 */
-export const STATE_SCOPE_HASH_LENGTH = 24
+const STATE_SCOPE_HASH_LENGTH = 24
 
 /** 一条声明绑定到它的模块：状态名只在模块命名空间内唯一。 */
 export interface StateBinding {
@@ -74,7 +74,7 @@ export interface StateBinding {
 }
 
 /** 机器状态的归属信息：面板只做判据，不做机器判定。 */
-export interface MachineStateOwner {
+interface MachineStateOwner {
   readonly id: string
   readonly initial: string
   readonly states: readonly string[]
@@ -102,14 +102,14 @@ export type StateArchiveRead =
     }
 
 /** 索引的一条：作用域键（哈希）与它的原始作用域、写入时刻。 */
-export interface StateIndexEntry {
+interface StateIndexEntry {
   readonly key: string
   readonly scope: ScopeDescriptor
   readonly at: number
 }
 
 /** 面板 / 导出用的一条已存状态（值已过范围判定）。 */
-export interface StateStoredEntry {
+interface StateStoredEntry {
   readonly module: string
   readonly name: string
   readonly scope: ScopeDescriptor
@@ -121,7 +121,7 @@ export interface StateStoredEntry {
 }
 
 /** 读一条状态的结果：值、是否用默认值、是否可见与原因。 */
-export interface StateReadResult {
+interface StateReadResult {
   readonly value: unknown
   readonly usedDefault: boolean
   readonly visible: boolean
@@ -147,7 +147,7 @@ export interface StateWriteNotice {
 
 export type StateWriteObserver = (notice: StateWriteNotice) => void
 
-export interface DeclarativeStateOptions {
+interface DeclarativeStateOptions {
   readonly packId: string
   readonly moduleId: string
   readonly declarations: readonly StateDeclaration[]
@@ -197,7 +197,7 @@ export function stateValueName(declarationName: string, key: string): string {
 }
 
 /** 墓碑用的稳定 id：包/模块/声明/作用域键，只进 HMAC，不落明文。 */
-export function stateTombstoneId(
+function stateTombstoneId(
   packId: string,
   moduleId: string,
   declarationName: string,

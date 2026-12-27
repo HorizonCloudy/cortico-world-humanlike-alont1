@@ -25,7 +25,7 @@ export interface ProactiveConfig {
 }
 
 /** 一周的分钟数：间隔、退避与它们的上限都用这一份，不写三个 10080。 */
-export const WEEK_MINUTES = 7 * 24 * 60;
+const WEEK_MINUTES = 7 * 24 * 60;
 
 /** 配置组与运行期校验共用的上下限；只有一份。 */
 export const PROACTIVE_LIMITS = {
@@ -45,7 +45,7 @@ export const PROACTIVE_DEFAULTS: ProactiveConfig = Object.freeze({
 });
 
 /** 间隔的绝对上限（7 天）：退避再多也不会无限拉长。 */
-export const MAX_EFFECTIVE_INTERVAL_MINUTES = WEEK_MINUTES;
+const MAX_EFFECTIVE_INTERVAL_MINUTES = WEEK_MINUTES;
 
 /** 有效间隔：基础间隔 + 每次婉拒的退避，封顶 7 天。 */
 export function effectiveIntervalMinutes(cfg: ProactiveConfig, declines: number): number {

@@ -21,7 +21,7 @@ export interface LocalRead {
  * 相对路径不按进程工作目录解析：那里是安装目录，`../` 能读到包内文件。
  * 不限制具体目录（用户显式给出的路径由 C 级授权逐次确认），但只读普通文件。
  */
-export function guardLocalPath(raw: unknown): string {
+function guardLocalPath(raw: unknown): string {
   const path = argText(raw);
   if (path === '') throw new ImplementationArgError('path 不能为空');
   if (/[\u0000-\u001f]/.test(path)) throw new ImplementationArgError('path 不能含控制字符');

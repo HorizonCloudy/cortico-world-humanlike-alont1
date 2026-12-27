@@ -37,9 +37,9 @@ import {
 
 /** 面板 id；world.ts 的 webUi 声明与 webui/client.js 共用。 */
 export const CORPUS_PANEL = 'corpus';
-export const CORPUS_PANEL_FACTS = { llm: 'off', network: 'off' } as const;
+const CORPUS_PANEL_FACTS = { llm: 'off', network: 'off' } as const;
 
-export interface CorpusPanelEnvironment {
+interface CorpusPanelEnvironment {
   readonly state: ImplementationState;
   readonly now: () => number;
   /** 写权不在本世界时抛错。 */

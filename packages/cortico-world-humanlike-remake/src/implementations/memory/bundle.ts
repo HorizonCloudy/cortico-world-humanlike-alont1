@@ -31,14 +31,14 @@ import {
   type ReviewCandidate,
 } from './store.ts';
 
-export const MEMORY_BUNDLE_FORMAT = 'humanlike-memory-bundle';
-export const MEMORY_BUNDLE_VERSION = 1;
+const MEMORY_BUNDLE_FORMAT = 'humanlike-memory-bundle';
+const MEMORY_BUNDLE_VERSION = 1;
 
 /** 导出里的记录：不带向量（导入时按正文重算，跨档也不会混用旧向量）。 */
-export type BundleRecord = Omit<MemoryRecord, 'vector'>;
+type BundleRecord = Omit<MemoryRecord, 'vector'>;
 
 /** 人物元数据：只有计数、面名与 drift，没有 384 维向量。 */
-export type BundlePerson = ReturnType<typeof personMetaOf>;
+type BundlePerson = ReturnType<typeof personMetaOf>;
 
 /**
  * 唯一导出格式。派生索引 (people/edges) 只用于对账与展示：
@@ -65,7 +65,7 @@ export interface MemoryBundle {
   readonly manifest?: ScopeExportManifest;
 }
 
-export interface BundleOptions {
+interface BundleOptions {
   readonly now: number;
   /** 只导出这个人的记录、边、审核与墓碑。 */
   readonly person?: string;
@@ -134,7 +134,7 @@ export function buildMemoryBundle(data: MemoryData, options: BundleOptions): Mem
 
 export type ImportMode = 'merge' | 'replace';
 
-export interface ImportOptions {
+interface ImportOptions {
   /** 当前包 id：墓碑比对与范围映射都要它。 */
   readonly pack?: string;
   /**
@@ -147,7 +147,7 @@ export interface ImportOptions {
   };
 }
 
-export interface ImportReport {
+interface ImportReport {
   readonly mode: ImportMode;
   readonly imported: number;
   readonly skipped: number;

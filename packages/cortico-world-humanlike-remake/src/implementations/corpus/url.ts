@@ -45,7 +45,7 @@ export interface FetchedText {
   readonly bytes: number;
 }
 
-export interface FetchCorpusOptions {
+interface FetchCorpusOptions {
   readonly port: FetchPort;
   readonly signal?: AbortSignal;
   readonly resolve?: ResolveHost;

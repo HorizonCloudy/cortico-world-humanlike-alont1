@@ -109,7 +109,7 @@ export function normalizePreset(value: unknown): PresetName {
 }
 
 /** 预设选中的模块集合；custom 返回 null（调用方按独立开关判定）。 */
-export function presetModules(preset: PresetName): ReadonlySet<string> | null {
+function presetModules(preset: PresetName): ReadonlySet<string> | null {
   const list = PRESET_MODULES[preset];
   return list === null ? null : new Set(list);
 }
@@ -117,7 +117,7 @@ export function presetModules(preset: PresetName): ReadonlySet<string> | null {
 export type ModuleSelection = Readonly<Record<string, boolean>>;
 
 /** 判定豁免所需的最小模块形状：id 与工具数。 */
-export interface ModuleToolsShape {
+interface ModuleToolsShape {
   readonly id: string;
   readonly tools: readonly unknown[];
 }

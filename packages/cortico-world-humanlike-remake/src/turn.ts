@@ -133,7 +133,7 @@ export function quotedTextOf(meta: Record<string, unknown> | undefined): string 
 }
 
 /** 本人正文的判定结果：剥离引用后剩下的正文，以及引用是否可可靠剥离。 */
-export interface OwnBody {
+interface OwnBody {
   /** 去掉引用后的本人正文；无法可靠判断时为空串。 */
   readonly text: string;
   /** 信封里出现过引用原话。 */

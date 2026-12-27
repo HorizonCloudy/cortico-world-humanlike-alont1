@@ -84,7 +84,7 @@ const SETTINGS_NAME = 'settings.json';
 
 /* ── 选项与令牌 ─────────────────────────────────────────────────── */
 
-export interface LegacyImporterOptions {
+interface LegacyImporterOptions {
   readonly botDir: string;
   readonly dataDir: string;
   /** 面板设置写入的包 id；随挂载包变化，用函数取。 */

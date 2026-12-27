@@ -41,7 +41,7 @@ const RECORD_OUTCOMES: readonly ProactiveRecordOutcome[] = [
   'declined',
 ];
 
-export const isProactiveRecordOutcome = (value: unknown): value is ProactiveRecordOutcome =>
+const isProactiveRecordOutcome = (value: unknown): value is ProactiveRecordOutcome =>
   typeof value === 'string' && (RECORD_OUTCOMES as readonly string[]).includes(value);
 
 /** 发送历史的一条：去重、面板展示与「结果未知不重发」都靠它。 */

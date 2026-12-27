@@ -34,7 +34,7 @@ export const REDACTED_MARKER = '[已删除：正文已脱敏]';
 
 export type { DeletedRecord, DeletionPreview, DeletionReport, DeletionRequest };
 
-export interface DeletionCascadeOptions {
+interface DeletionCascadeOptions {
   readonly tombstones: TombstoneLedger;
   readonly receipts: ReceiptStore;
   readonly proactive: ProactiveScheduler;

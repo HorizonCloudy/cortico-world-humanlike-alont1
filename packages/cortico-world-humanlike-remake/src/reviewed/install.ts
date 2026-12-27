@@ -15,7 +15,7 @@ import type {
   IsolationLookup,
 } from 'humanlike-playbook-schema';
 
-export interface InstallPreviewInput {
+interface InstallPreviewInput {
   readonly packId: string;
   readonly version: string;
   readonly author?: string;
@@ -29,7 +29,7 @@ export interface InstallPreviewInput {
   readonly isolation: IsolationLookup;
 }
 
-export interface InstallPreview {
+interface InstallPreview {
   readonly packId: string;
   readonly version: string;
   readonly author?: string;

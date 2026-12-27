@@ -434,7 +434,7 @@ export function readSocialArchive(raw: unknown): SocialArchive {
   return { data };
 }
 
-export function loadSocial(state: Pick<ImplementationState, 'read'> | undefined): SocialArchive {
+function loadSocial(state: Pick<ImplementationState, 'read'> | undefined): SocialArchive {
   return readSocialArchive(state?.read(SOCIAL_STATE_NAME));
 }
 
@@ -513,7 +513,7 @@ function dropGroup(data: SocialData, groupId: string): void {
 }
 
 /** 删一个人的全部数据（不加墓碑）：画像、风格卡、按他归属的词条/审核、群成员与词统计。 */
-export function deletePersonData(data: SocialData, personId: string): SocialDeleteReport {
+function deletePersonData(data: SocialData, personId: string): SocialDeleteReport {
   const report: SocialDeleteReport = {
     person: data.people[personId] !== undefined,
     styleCard: data.styleCards[`person:${personId}`] !== undefined,

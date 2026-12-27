@@ -117,7 +117,7 @@ export interface PackCurrent extends PackCandidate {
  * 受审代码预览：签名/信任状态、代码文件、隔离级别选择。
  * 只是给人看的决定材料；真正的判定在 reviewBundle 与 apply 的复核里。
  */
-export interface PackReviewSummary {
+interface PackReviewSummary {
   readonly signature: 'valid' | 'not_required';
   readonly trust: 'new' | 'trusted' | 'not_required';
   /** 只在有签名时出现。 */
@@ -238,7 +238,7 @@ export interface PackPlanOptions {
 }
 
 /** apply 的附加确认：隔离级别是安装弹窗里的选择（默认阻断）。 */
-export interface PackApplyOptions {
+interface PackApplyOptions {
   /**
    * 用户在弹窗里选的隔离级别。省略时用保存过的选择；没有保存过则按默认阻断
    * （弹窗的默认项）。选择按「包 id + 内容哈希」保存，包内容一变就重新询问。
