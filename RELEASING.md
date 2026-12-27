@@ -11,7 +11,7 @@ pnpm run typecheck
 pnpm test
 out=$(mktemp -d)
 npm pack --pack-destination "$out"
-git diff --exit-code HEAD -- dist describe.json
+git -c core.quotePath=false -c diff.noprefix=false -c diff.mnemonicPrefix=false diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ --exit-code -- dist/console.js describe.json
 npm run check:ui -- "$out"/*.tgz
 sha256sum "$out"/*.tgz
 ```

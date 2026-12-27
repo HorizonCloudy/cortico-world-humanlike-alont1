@@ -46,7 +46,7 @@ function defaultGh(args) {
   return execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 }
 
-export function parseUpstreamTree(raw, label = '上游') {
+function parseUpstreamTree(raw, label = '上游') {
   let tree
   try {
     tree = JSON.parse(raw)
@@ -59,7 +59,7 @@ export function parseUpstreamTree(raw, label = '上游') {
   return new Map(blobs.map((entry) => [entry.path, entry.sha]))
 }
 
-export function fetchUpstreamTree(ownerRepo, sha, runGh = defaultGh) {
+function fetchUpstreamTree(ownerRepo, sha, runGh = defaultGh) {
   const label = `上游 ${ownerRepo}@${sha}`
   let raw
   try {
