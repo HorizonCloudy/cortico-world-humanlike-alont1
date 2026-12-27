@@ -20,6 +20,7 @@ import type { Logger, ToolDef, World, WorldWebUiDecl, WorldHost } from 'cortico/
 import type { Language } from 'cortico/core/language.ts'
 import { nowIso } from 'cortico/core/util.ts'
 import { REAL_CONFIG_GROUP, REAL_DEFAULTS, type RealConfigSection } from './config.ts'
+import { zonedWallTimeToUtcMs } from '../../time-util.ts'
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url))
 
@@ -52,41 +53,6 @@ interface CmdResult {
   code: number | null
   errorCode?: string
   timedOut?: boolean
-}
-
-/** 把指定时区的墙钟日期与时间反推为 UTC 毫秒时间戳（纯 Intl，不依赖进程本地时区）。 */
-function zonedWallTimeToUtcMs(
-  timezone: string,
-  year: number,
-  month: number,
-  day: number,
-  hour = 0,
-  minute = 0,
-  second = 0,
-): number {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  })
-  const targetAsUtc = Date.UTC(year, month - 1, day, hour, minute, second)
-  let guess = targetAsUtc
-  for (let i = 0; i < 3; i++) {
-    const parts = fmt.formatToParts(new Date(guess))
-    const get = (type: Intl.DateTimeFormatPartTypes): number =>
-      Number(parts.find((p) => p.type === type)?.value ?? 0)
-    const h = get('hour') % 24
-    const shownAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), h, get('minute'), get('second'))
-    const diff = targetAsUtc - shownAsUtc
-    if (diff === 0) break
-    guess += diff
-  }
-  return guess
 }
 
 const MAC_PERMISSION_HINT = '请前往「系统设置 → 隐私与安全性 → 辅助功能 / 自动化」允许运行宿主的程序（如终端 / node / pm2）。'
