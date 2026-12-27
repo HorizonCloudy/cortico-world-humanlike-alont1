@@ -34,6 +34,7 @@ test('auditPromptHealth 检出强硬禁令堆叠、方括号模板与 real+clock
   })
   assert.equal(warnings.length, 3)
   assert.ok(warnings.some((w) => w.includes('强硬禁令')))
+  assert.ok(warnings.some((w) => w.includes('OutputTap')))
   assert.ok(warnings.some((w) => w.includes('方括号分段模板')))
   assert.ok(warnings.some((w) => w.includes('real 与 clock')))
 })

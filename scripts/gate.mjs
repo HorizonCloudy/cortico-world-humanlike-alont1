@@ -12,6 +12,8 @@ import { insideRepo } from './repo-paths.mjs'
 
 const ROOT = resolve(fileURLToPath(new URL('../', import.meta.url)))
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000
+// 查日历炸弹时先跑 pnpm check:calendar，不要先派 workflow。
+// 190 天大于源码最长的 180 天保留期，fake-date.cjs 会在四包测试里钉住时钟。
 const DEFAULT_OFFSET_DAYS = 190
 const FAKE_DATE = join(ROOT, 'test', 'helpers', 'fake-date.cjs')
 const PACKAGES = [
@@ -51,7 +53,7 @@ function validCommit(ref) {
   return result.status === 0 && result.stdout.trim() ? result.stdout.trim() : null
 }
 
-export function resolveBase(explicit) {
+function resolveBase(explicit) {
   const raw = explicit ?? process.env.BASE_REF
   if (raw !== undefined) {
     const sha = validCommit(raw)
@@ -209,7 +211,6 @@ export function planGate(options = {}) {
   } else {
     suites = affectedSuites(listChangedFiles(base))
   }
-  if (suites.size === 0) suites = new Set()
 
   const steps = fullSuiteSteps(suites)
   steps.push(step('check:public-text --changed', process.execPath, ['scripts/check-public-text.mjs', '--changed', base]))
@@ -223,7 +224,7 @@ export function planGate(options = {}) {
   return { mode: 'full', days, base, suites: [...suites], steps, tmpDir }
 }
 
-export function planQuick(file, options = {}) {
+function planQuick(file, options = {}) {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const { rel, step: run } = testStep(file)
   const base = resolveBase(options.base)
@@ -262,7 +263,7 @@ function appendLimited(current, chunk) {
   return next.length > OUTPUT_LIMIT ? next.slice(-OUTPUT_LIMIT) : next
 }
 
-export function runStep(step, index, total, hooks = {}) {
+function runStep(step, index, total, hooks = {}) {
   return new Promise((resolveStep) => {
     const started = Date.now()
     const timeoutMs = step.timeoutMs ?? DEFAULT_TIMEOUT_MS
@@ -307,7 +308,7 @@ export function runStep(step, index, total, hooks = {}) {
   })
 }
 
-export async function runSteps(steps) {
+async function runSteps(steps) {
   const started = Date.now()
   for (let i = 0; i < steps.length; i++) {
     const result = await runStep(steps[i], i, steps.length)
@@ -320,7 +321,7 @@ export async function runSteps(steps) {
   return true
 }
 
-export async function runGate(options = {}) {
+async function runGate(options = {}) {
   const plan = planGate(options)
   try {
     if (plan.mode === 'offset') {
@@ -335,7 +336,7 @@ export async function runGate(options = {}) {
   }
 }
 
-export async function runOffset(days = DEFAULT_OFFSET_DAYS, options = {}) {
+async function runOffset(days = DEFAULT_OFFSET_DAYS, options = {}) {
   return runGate({ ...options, offset: days })
 }
 
@@ -650,7 +651,7 @@ function ranTestFailure(stdout, stderr) {
   return Boolean(tests && fail && Number(tests[1]) > 0 && Number(fail[1]) > 0)
 }
 
-export async function redProof(src, testFile, options = {}) {
+async function redProof(src, testFile, options = {}) {
   const srcAbs = resolve(ROOT, src)
   const srcRel = relative(ROOT, srcAbs).split(sep).join('/')
   if (!insideRepo(ROOT, srcAbs)) {
