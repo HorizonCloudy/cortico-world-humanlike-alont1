@@ -47,8 +47,11 @@ import { styleStatsOf } from '../src/implementations/corpus/style.ts';
 import { isPrivateAddress } from '../src/net/address.ts';
 import {
   CORPUS_GROUP_SESSION,
+  CORPUS_MODULE_ID,
   CORPUS_PACK_DIR,
   CORPUS_PACK_ID,
+  CORPUS_PACK_VERSION,
+  CORPUS_SENDER_A,
   CORPUS_SESSION_A,
   corpusAsk,
   corpusAskGroup,
@@ -62,6 +65,7 @@ import {
   type CorpusHarness,
 } from './helpers/corpus-pack.ts';
 import { isFailed, textOf, PACKAGE_DIR } from './helpers/world.ts';
+import { stableJson } from '../src/util.ts';
 
 const statePath = (h: CorpusHarness): string =>
   join(h.stateRoot, CORPUS_PACK_ID, 'corpus', 'index.json');
@@ -657,6 +661,46 @@ test('导入者作用域：导出/删除/召回都只作用于自己导入的部
   const aForget = await corpusAuthorizeAndExec(h, 'corpus_forget', { all: true }, { session: 'sess-a' });
   assert.match(aForget.after, /已清空自己导入的语料/);
   assert.equal(stored(h).sources.length, 0);
+});
+
+test('回执范围：导出换范围放行重跑，审计台账恰好多一条且属于当前范围', async (t) => {
+  const h = await corpusHarness(t, { start: false });
+  // 旧档：没有范围标签的导出成功回执（version 1 缺 status 视为成功），去重键同一公式。
+  const dedupeKey = createHash('sha256')
+    .update(stableJson([CORPUS_PACK_ID, CORPUS_PACK_VERSION, CORPUS_MODULE_ID, 'corpus_export', CORPUS_SESSION_A, {}]))
+    .digest('hex');
+  writeFileSync(join(h.dataDir, 'humanlike-remake', 'receipts.json'), JSON.stringify({
+    version: 1,
+    receipts: [{
+      sessionId: CORPUS_SESSION_A, operationId: 'op-export-0', dedupeKey, createdAt: '2026-01-01T00:00:00.000Z',
+      packId: CORPUS_PACK_ID, packVersion: CORPUS_PACK_VERSION, moduleId: CORPUS_MODULE_ID, toolId: 'corpus_export',
+      text: '旧档导出的正文',
+    }],
+  }));
+  await h.world.start(h.host);
+  await corpusAskPrivate(h, '在吗');
+  await corpusAuthorizeAndExec(h, 'corpus_import_paste', { text: '放行重跑也要留审计的语料。' });
+  const auditPath = join(h.dataDir, 'humanlike-remake', 'export-audit.json');
+  const entriesOf = (): Array<{ scope?: { session?: string; subject?: string }; records?: number }> =>
+    existsSync(auditPath)
+      ? (JSON.parse(readFileSync(auditPath, 'utf8')) as { entries: Array<{ scope?: { session?: string; subject?: string }; records?: number }> }).entries
+      : [];
+
+  // 旧档回执范围对不上：只读导出换新操作号放行重新执行，审计恰好多一条且
+  // 属于当前范围——放行重跑绕不过审计，回放与拒绝也都不记审计。
+  const fresh = await corpusExec(h, 'corpus_export', {}, { operationId: 'op-export-1' });
+  assert.equal(isFailed(fresh), false, textOf(fresh));
+  assert.doesNotMatch(textOf(fresh), /旧档导出的正文/, '放行后返回的是这次算出的导出结果');
+  assert.equal(entriesOf().length, 1, '放行重跑后审计恰好一条：重跑不会被去重绕过');
+  const entry = entriesOf()[entriesOf().length - 1];
+  assert.equal(entry?.scope?.session, CORPUS_SESSION_A, '审计条目属于当前范围');
+  assert.equal(entry?.scope?.subject, 'u-a');
+
+  // 旧档操作号跨范围：照旧拒绝，也不再多记审计。
+  const original = await corpusExec(h, 'corpus_export', {}, { operationId: 'op-export-0' });
+  assert.equal(isFailed(original), true, textOf(original));
+  assert.match(textOf(original), /作用域/);
+  assert.equal(entriesOf().length, 1, '被拒的投递不执行也不记审计');
 });
 
 test('同包共享开关：只放宽不带主体的群级语料，不放宽导出与删除', () => {

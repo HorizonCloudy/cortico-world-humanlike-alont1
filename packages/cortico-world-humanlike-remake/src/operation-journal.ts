@@ -218,21 +218,43 @@ export class OperationJournal {
 
   /**
    * 同一去重键的另一次投递（operationId 不同）：
-   * 同范围成功才返回结果；未完成/未知拒绝并让人工核对；只有全是确定失败才放行重试。
+   * 先在所有同范围回执里按原规则选中——同范围成功回执照旧返回原文，同范围未完成
+   * 回执照旧回人工核对；同范围没有可用回执时才看范围外的：只读工具（readonly）换新
+   * 操作号放行重新执行（返回 undefined，由调用方正常执行并落一条当前范围的新回执），
+   * 会写入的工具照旧拒绝。同范围优先是因为 findByDedupeKey 新的在前：乙放行重跑之后
+   * 最新成功回执是乙的，甲再调必须选中自己的同范围回执回放，而不是再放行第三次执行。
    */
-  duplicate(base: ReceiptBase): ToolOutcome | undefined {
+  duplicate(base: ReceiptBase, options?: { readonly?: boolean }): ToolOutcome | undefined {
     const priors = this.deps.receipts.findByDedupeKey(base.dedupeKey, base.legacyDedupeKey);
     if (priors.length === 0) return undefined;
-    const succeeded = priors.find((item) => item.status === 'succeeded');
+    const sameScope = priors.filter((item) => canReplay(base, item));
+    const succeeded = sameScope.find((item) => item.status === 'succeeded');
     if (succeeded !== undefined) return this.replayReceipt(succeeded, base);
-    const unresolved = priors.find(
+    const unresolved = sameScope.find(
       (item) => item.status === 'unknown' || item.status === 'running',
     );
-    if (unresolved === undefined) return undefined;
-    if (!canReplay(base, unresolved)) return outsideScope(unresolved.status);
-    return execFailure(
-      `${replayText(unresolved)} 这次投递的 operationId 是 ${base.operationId}，已有记录是 ${unresolved.operationId}；同一内容不会重新执行。`,
+    if (unresolved !== undefined) {
+      return execFailure(
+        `${replayText(unresolved)} 这次投递的 operationId 是 ${base.operationId}，已有记录是 ${unresolved.operationId}；同一内容不会重新执行。`,
+      );
+    }
+    // 同范围没有可用回执：剩下的只能是范围外的（或全是确定失败，此时直接放行重试，
+    // 与原行为一致）。只读工具重新执行没有副作用，结果只属于当前范围，旧回执原样留存；
+    // 会写入的工具照旧拒绝，不返回旧内容也不重发副作用。
+    const readonlyCall = options?.readonly === true;
+    const outsideSucceeded = priors.find((item) => item.status === 'succeeded');
+    if (outsideSucceeded !== undefined) {
+      if (readonlyCall) return undefined;
+      return this.replayReceipt(outsideSucceeded, base);
+    }
+    const outsideUnresolved = priors.find(
+      (item) => item.status === 'unknown' || item.status === 'running',
     );
+    if (outsideUnresolved !== undefined) {
+      if (readonlyCall) return undefined;
+      return outsideScope(outsideUnresolved.status);
+    }
+    return undefined;
   }
 
   /** 执行并在内存里登记在途；结束（含失败）后撤销登记。 */

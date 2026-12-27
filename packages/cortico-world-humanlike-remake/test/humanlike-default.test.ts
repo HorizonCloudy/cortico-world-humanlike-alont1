@@ -11,6 +11,7 @@
  * #13 的其余五个模块（voice、feeling、clock、learn、real）见 humanlike-default-rest.test.ts。
  */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -19,6 +20,7 @@ import type { ToolOutcome } from 'cortico/core/types.ts';
 import { AuthorizationLedger, HumanlikeRemakeWorld, loadPack, moduleSwitchKey, sessionScope } from '../src/index.ts';
 import { readPackDirectory } from '../src/loader.ts';
 import { IMPLEMENTATION_INFOS, IMPLEMENTATIONS } from '../src/registry.ts';
+import { stableJson } from '../src/util.ts';
 import { ManualClock } from './helpers/clock.ts';
 import { makeFakeHost } from './helpers/fake-host.ts';
 import { seedGrant } from './helpers/grants.ts';
@@ -708,7 +710,7 @@ test('作息：主动联系只登记意图，发送由壳调度', async (t) => {
   assert.equal(h.host.pushed.length, 1, '登记不发消息：只有来信本身落库');
 });
 
-test('回执范围：从私聊切到工作场景，不重放上次查到的私人交情', async (t) => {
+test('回执范围：从私聊切到工作场景，只读换号重跑不带走私人交情，原号照旧拒绝', async (t) => {
   const h = await harness(t);
   await askPrivate(h, '在吗');
   const target = { person: 'u-a' };
@@ -717,12 +719,92 @@ test('回执范围：从私聊切到工作场景，不重放上次查到的私�
   assert.match(textOf(await lookup('private-read')), /蓝叶标记/);
 
   await askPrivate(h, '请检查单元测试');
-  for (const id of ['work-read', 'private-read']) {
-    const restricted = await lookup(id);
-    assert.doesNotMatch(textOf(restricted), /蓝叶标记/);
-    assert.equal(isFailed(restricted), true);
-    assert.match(textOf(restricted), /作用域/);
-  }
+  // 只读工具换新操作号：放行重新执行。工作场景下按人档案不可读，
+  // 新算的结果不含上一次查到的私人交情。
+  const workRead = await lookup('work-read');
+  assert.equal(isFailed(workRead), false, textOf(workRead));
+  assert.match(textOf(workRead), /不在当前作用域/);
+  assert.doesNotMatch(textOf(workRead), /蓝叶标记/);
+  // 同一操作号跨范围：照旧拒绝，不回放旧正文也不执行。
+  const restricted = await lookup('private-read');
+  assert.doesNotMatch(textOf(restricted), /蓝叶标记/);
+  assert.equal(isFailed(restricted), true);
+  assert.match(textOf(restricted), /作用域/);
   await askPrivate(h, '回来啦');
   assert.match(textOf(await lookup('private-read')), /蓝叶标记/, '相同范围仍可取回原结果');
+});
+
+test('回执范围：会写入的工具换新操作号跨范围仍被拒，存下的交情不被覆盖', async (t) => {
+  const h = await harness(t);
+  await askPrivate(h, '在吗');
+  const target = { person: 'u-a' };
+  const update = await authorizeAndExec(h, 'affinity', 'affinity_update', { ...target, note: '蓝叶标记' });
+  assert.match(update.after, /记下了/);
+
+  await askPrivate(h, '请检查单元测试');
+  // 会写入的工具换新操作号、同样参数（去重键相同）跨范围：照旧拒绝
+  // （文案含「作用域」），不重发写副作用。
+  const retry = await exec(h, 'affinity', 'affinity_update', { ...target, note: '蓝叶标记' }, { operationId: 'op-work-update' });
+  assert.equal(isFailed(retry), true, textOf(retry));
+  assert.match(textOf(retry), /作用域/);
+  assert.doesNotMatch(textOf(retry), /记下了/);
+  // 同一操作号、同样参数跨范围：照旧拒绝，不回放旧正文也不执行。
+  const sameOp = await exec(h, 'affinity', 'affinity_update', { ...target, note: '蓝叶标记' }, { operationId: 'op-affinity-do' });
+  assert.equal(isFailed(sameOp), true, textOf(sameOp));
+  assert.match(textOf(sameOp), /作用域/);
+  assert.doesNotMatch(textOf(sameOp), /记下了/);
+
+  await askPrivate(h, '回来啦');
+  const readBack = await exec(h, 'affinity', 'affinity_lookup', target, { operationId: 'op-read-back' });
+  assert.equal(isFailed(readBack), false, textOf(readBack));
+  assert.match(textOf(readBack), /蓝叶标记/);
+
+  // 拒绝的投递没有执行：账本里没有它的回执，档案也没有第二次写入。
+  const receiptsPath = join(h.dataDir, 'humanlike-remake', 'receipts.json');
+  const receipts = JSON.parse(readFileSync(receiptsPath, 'utf8')) as {
+    receipts: Array<{ operationId: string; status: string }>;
+  };
+  assert.ok(
+    receipts.receipts.some((item) => item.operationId === 'op-affinity-do' && item.status === 'succeeded'),
+    '首次写入留有成功回执',
+  );
+  assert.equal(
+    receipts.receipts.some((item) => item.operationId === 'op-work-update'),
+    false,
+    '范围外重投没有执行，也没有留下新回执',
+  );
+  const bonds = JSON.parse(
+    readFileSync(join(h.stateRoot, DEFAULT_PACK_ID, 'affinity', 'bonds.json'), 'utf8'),
+  ) as { people: Record<string, { note?: string }> };
+  assert.equal(bonds.people?.['u-a']?.note, '蓝叶标记', '存下的交情没有被第二次写覆盖');
+});
+
+test('回执范围：旧档没有范围标签，会写入的工具换新操作号照旧被拒', async (t) => {
+  const h = await harness(t, { start: false });
+  const legacyArgs = { person: 'u-a', note: '旧档标记' };
+  const dedupeKey = createHash('sha256')
+    .update(stableJson(['humanlike-default', DEFAULT_PACK_VERSION, 'affinity', 'affinity_update', SESSION_A, legacyArgs]))
+    .digest('hex');
+  writeFileSync(join(h.dataDir, 'humanlike-remake', 'receipts.json'), JSON.stringify({
+    version: 1,
+    receipts: [{
+      sessionId: SESSION_A, operationId: 'op-old-update', dedupeKey, createdAt: '2026-01-01T00:00:00.000Z',
+      packId: DEFAULT_PACK_ID, packVersion: DEFAULT_PACK_VERSION, moduleId: 'affinity', toolId: 'affinity_update',
+      text: '记下了：旧档的结果',
+    }],
+  }));
+  await h.world.start(h.host);
+  await askPrivate(h, '在吗');
+  // 走一次真实的 B 级确认流程拿到授权；确认之后，同一内容的重写仍被旧档回执挡住。
+  const legacy = await authorizeAndExec(h, 'affinity', 'affinity_update', legacyArgs, { operationId: 'op-legacy' });
+  assert.match(legacy.after, /作用域/);
+  assert.doesNotMatch(legacy.after, /记下了/);
+  // 同一操作号：同样被拒。
+  const original = await exec(h, 'affinity', 'affinity_update', legacyArgs, { operationId: 'op-legacy-do' });
+  assert.equal(isFailed(original), true, textOf(original));
+  assert.match(textOf(original), /作用域/);
+  // 旧档的「成功」没有落进档案：本地没有这次写入的数据，也不返回旧档正文。
+  const readBack = await exec(h, 'affinity', 'affinity_lookup', { person: 'u-a' }, { operationId: 'op-legacy-read' });
+  assert.match(textOf(readBack), /还没有 u-a 的交情记录/);
+  assert.doesNotMatch(textOf(readBack), /旧档标记/);
 });
