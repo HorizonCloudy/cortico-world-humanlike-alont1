@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, sep } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { pathToFileURL } from 'node:url'
@@ -576,6 +576,312 @@ test('red-proof 索引异常：字段残缺、路径不匹配和重复条目各�
   }
 })
 
+// 观察器测试文件。red-proof 运行期间私有引用还没删，测试进程先记下保存点的父提交数
+// 写到仓库外的文件，再故意失败让证明变红，走到完整的恢复路径。
+function parentCountObserver(): string {
+  return [
+    "import { spawnSync } from 'node:child_process'",
+    "import { writeFileSync } from 'node:fs'",
+    "import assert from 'node:assert/strict'",
+    "import test from 'node:test'",
+    "test('observer records save point parents', () => {",
+    "  const refs = spawnSync('git', ['for-each-ref', '--format=%(refname)', 'refs/gate-red-proof'], { encoding: 'utf8' })",
+    "  const lines = refs.stdout.split('\\n').filter(Boolean).map((line) => line.trim())",
+    "  const out = lines.map((line) => {",
+    "    const parents = spawnSync('git', ['rev-list', '--parents', '-n', '1', line], { encoding: 'utf8' })",
+    "    return line + ' parents=' + (parents.stdout.trim().split(' ').length - 1)",
+    '  })',
+    "  writeFileSync(process.env.PARENT_OUT, out.join('\\n'))",
+    "  assert.fail('observer always fails so the proof turns red')",
+    '})',
+    '',
+  ].join('\n')
+}
+
+test('red-proof 攻击核实：未跟踪判定五种状态的恢复与保存点父提交数', (t) => {
+  const dir = tempDir(t, 'humanlike-red-proof-untracked-kinds-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, 'src.mjs', 'export const value = 1\n')
+  write(dir, 'other.txt', 'a\n')
+  write(dir, 'test/red.test.mjs', parentCountObserver())
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+
+  // 标记文件放在仓库外，不进 git status。
+  const scratch = tempDir(t, 'humanlike-red-proof-untracked-kinds-observer-')
+  const marker = join(scratch, 'parents.txt')
+
+  const runRound = (src: string, expectedParents: number) => {
+    const before = proofState(dir)
+    rmSync(marker, { force: true })
+    const result = runGate(dir, ['--red-proof', src, 'test/red.test.mjs'], { ...cleanEnv, PARENT_OUT: marker })
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    assert.match(result.stdout, /red-proof: PASS/)
+    assert.equal(existsSync(marker), true, '观察器必须在私有引用存活期间写出父提交数')
+    const observed = readFileSync(marker, 'utf8')
+    assert.equal(observed.split('\n').length, 1, observed)
+    const match = /^refs\/gate-red-proof\/\S+ parents=(\d+)$/m.exec(observed)
+    assert.ok(match, observed)
+    assert.equal(Number(match[1]), expectedParents, observed)
+    assert.deepEqual(proofState(dir), before, src)
+    assert.deepEqual(probeEntries(dir), [])
+  }
+
+  // 真正未跟踪（??）：文件存在，且 HEAD 与索引都没有该路径的条目 → 带第三父提交的保存点。
+  write(dir, 'new.mjs', 'working\n')
+  assert.equal(git(dir, 'status', '--porcelain'), '?? new.mjs\n')
+  runRound('new.mjs', 3)
+  assert.equal(git(dir, 'status', '--porcelain'), '?? new.mjs\n')
+  assert.equal(readFileSync(join(dir, 'new.mjs'), 'utf8'), 'working\n')
+  assert.equal(git(dir, 'ls-files', '--stage', '--', 'new.mjs'), '')
+
+  // 新增已暂存（A）：内容由索引树承载 → 两个父提交。
+  git(dir, 'add', '--', 'new.mjs')
+  assert.equal(git(dir, 'status', '--porcelain'), 'A  new.mjs\n')
+  runRound('new.mjs', 2)
+  assert.equal(git(dir, 'status', '--porcelain'), 'A  new.mjs\n')
+  assert.equal(git(dir, 'show', ':new.mjs'), 'working\n')
+  assert.equal(readFileSync(join(dir, 'new.mjs'), 'utf8'), 'working\n')
+
+  // 新增暂存后再改（AM）：索引条目与工作区改动分别由索引树与 stash 树承载 → 两个父提交。
+  write(dir, 'new.mjs', 'working2\n')
+  assert.equal(git(dir, 'status', '--porcelain'), 'AM new.mjs\n')
+  runRound('new.mjs', 2)
+  assert.equal(git(dir, 'status', '--porcelain'), 'AM new.mjs\n')
+  assert.equal(git(dir, 'show', ':new.mjs'), 'working\n')
+  assert.equal(readFileSync(join(dir, 'new.mjs'), 'utf8'), 'working2\n')
+
+  // 新增暂存后从工作区删除（AD）：文件不存在且索引有条目 → 两个父提交。
+  rmSync(join(dir, 'new.mjs'))
+  assert.equal(git(dir, 'status', '--porcelain'), 'AD new.mjs\n')
+  runRound('new.mjs', 2)
+  assert.equal(git(dir, 'status', '--porcelain'), 'AD new.mjs\n')
+  assert.equal(git(dir, 'show', ':new.mjs'), 'working\n')
+  assert.equal(existsSync(join(dir, 'new.mjs')), false)
+  // 清掉暂存条目，让下一个状态从干净基线开始。
+  git(dir, 'update-index', '--force-remove', '--', 'new.mjs')
+
+  // 已跟踪但工作区缺失（" D"）：HEAD 有条目，路径按 tracked 恢复 → 两个父提交。
+  rmSync(join(dir, 'src.mjs'))
+  assert.equal(git(dir, 'status', '--porcelain'), ' D src.mjs\n')
+  runRound('src.mjs', 2)
+  assert.equal(git(dir, 'status', '--porcelain'), ' D src.mjs\n')
+  assert.equal(git(dir, 'show', ':src.mjs'), 'export const value = 1\n')
+  assert.equal(existsSync(join(dir, 'src.mjs')), false)
+})
+
+// 与 gate 的 symlinkType 同款：PowerShell 读链接类型。用来断言 junction 没有被降级成别的形态。
+function readLinkType(abs: string): string {
+  const probe = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    '[Console]::Out.Write((Get-Item -LiteralPath $env:GATE_LINK_PATH -Force).LinkType)'],
+  { encoding: 'utf8', env: { ...cleanEnv, GATE_LINK_PATH: abs } })
+  assert.equal(probe.status, 0, (probe.stderr || '') + (probe.stdout || ''))
+  return probe.stdout.trim()
+}
+
+test('red-proof 攻击核实：Windows 自环符号链接能安全快照并完成证明', (t) => {
+  if (process.platform !== 'win32') return t.skip('POSIX 的自环拒收分支已有用例；这条补 Windows 上可安全快照的分支')
+  const dir = proofRepo(t)
+  if (!canCreateSymlink(t, dir, 'file')) return
+  const src = join(dir, 'src.mjs')
+  unlinkSync(src)
+  symlinkSync('src.mjs', src, 'file')
+  checkProof(dir, 'src.mjs', 0, 'red-proof: PASS')
+  assert.equal(lstatSync(src).isSymbolicLink(), true, '自环必须以符号链接原样恢复')
+  assert.equal(readlinkSync(src), 'src.mjs')
+  assert.deepEqual(probeEntries(dir), [])
+})
+
+test('red-proof 攻击核实：Windows 大写路径打小写索引条目按没有改动拒收', (t) => {
+  if (process.platform !== 'win32') return t.skip('此分支针对大小写不敏感文件系统上的 Windows 行为')
+  const dir = proofRepo(t)
+  // NTFS 不区分大小写：SRC.MJS 在工作区能解析到 src.mjs，但 git 索引与 status 里没有这个条目。
+  if (!existsSync(join(dir, 'SRC.MJS'))) return t.skip('此用例要求文件系统不区分大小写')
+  assert.equal(git(dir, 'ls-files', '--stage', '--', 'SRC.MJS'), '')
+  checkProof(dir, 'SRC.MJS', 2, 'SRC.MJS 没有改动')
+  assertHalfStagedRestored(dir)
+})
+
+test('red-proof 攻击核实：Windows 子目录 junction 源文件在改动仓库前拒收', (t) => {
+  const dir = tempDir(t, 'humanlike-red-proof-subdir-junction-')
+  if (!canCreateJunction(t, dir)) return
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, 'other.txt', 'a\n')
+  write(dir, 'test/red.test.mjs', plainTest('../src.mjs'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  const target = tempDir(t, 'humanlike-red-proof-subdir-junction-target-')
+  write(target, 'value.mjs', 'export const value = 2\n')
+  mkdirSync(join(dir, 'sub'), { recursive: true })
+  const link = join(dir, 'sub', 'link')
+  const created = createJunction(link, target)
+  assert.equal(created.status, 0, created.stderr + created.stdout)
+  const linkText = readlinkSync(link)
+  checkProof(dir, 'sub/link', 2, 'sub/link 是 Windows junction')
+  assert.match(readLinkType(link), /Junction/, 'junction 不能被降级')
+  assert.equal(readlinkSync(link), linkText)
+  assert.equal(readFileSync(join(target, 'value.mjs'), 'utf8'), 'export const value = 2\n')
+  assert.deepEqual(probeEntries(dir), [])
+})
+
+test('red-proof 攻击核实：Windows 符号链接指向 junction 时完成证明且两者原样', (t) => {
+  if (process.platform !== 'win32') return t.skip('junction 与目录型符号链接的组合只在 Windows 上成立')
+  const dir = tempDir(t, 'humanlike-red-proof-link-to-junction-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, 'other.txt', 'a\n')
+  write(dir, 'test/red.test.mjs', [
+    "import assert from 'node:assert/strict'",
+    "import test from 'node:test'",
+    "test('expects two', async () => {",
+    "  const { value } = await import('../src.mjs/value.mjs')",
+    '  assert.equal(value, 2)',
+    '})',
+    '',
+  ].join('\n'))
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  if (!canCreateJunction(t, dir)) return
+  if (!canCreateSymlink(t, dir, 'dir')) return
+  const target = tempDir(t, 'humanlike-red-proof-link-to-junction-target-')
+  write(target, 'value.mjs', 'export const value = 2\n')
+  const junctionHome = tempDir(t, 'humanlike-red-proof-link-to-junction-home-')
+  const junction = join(junctionHome, 'junction')
+  const created = createJunction(junction, target)
+  assert.equal(created.status, 0, created.stderr + created.stdout)
+  // 源文件是目录型符号链接，指向仓库外的 junction。
+  symlinkSync(junction, join(dir, 'src.mjs'), 'dir')
+  checkProof(dir, 'src.mjs', 0, 'red-proof: PASS')
+  assert.equal(lstatSync(join(dir, 'src.mjs')).isSymbolicLink(), true, '链接必须原样恢复')
+  assert.equal(readlinkSync(join(dir, 'src.mjs')), junction)
+  assert.equal(readFileSync(join(dir, 'src.mjs', 'value.mjs'), 'utf8'), 'export const value = 2\n')
+  assert.equal(readLinkType(junction), 'Junction', 'junction 不能被降级')
+  assert.equal(readFileSync(join(target, 'value.mjs'), 'utf8'), 'export const value = 2\n')
+  assert.deepEqual(probeEntries(dir), [])
+})
+
+test('red-proof 攻击核实：Windows 无关 junction 在证明后保持原样', (t) => {
+  if (process.platform !== 'win32') return t.skip('junction 仅在 Windows 有意义')
+  const dir = proofRepo(t)
+  if (!canCreateJunction(t, dir)) return
+  const target = tempDir(t, 'humanlike-red-proof-unrelated-junction-target-')
+  write(target, 'note.txt', 'keep\n')
+  const link = join(dir, 'docs-link')
+  const created = createJunction(link, target)
+  assert.equal(created.status, 0, created.stderr + created.stdout)
+  const linkText = readlinkSync(link)
+  checkProof(dir, 'src.mjs', 0, 'red-proof: PASS')
+  assert.equal(lstatSync(link).isSymbolicLink(), true)
+  assert.equal(readlinkSync(link), linkText)
+  assert.equal(readLinkType(link), 'Junction')
+  assert.equal(readFileSync(join(link, 'note.txt'), 'utf8'), 'keep\n')
+  assert.deepEqual(probeEntries(dir), [])
+})
+
+test('red-proof 攻击核实：Windows 目录型链接的已跟踪与暂存删除变体', (t) => {
+  if (process.platform !== 'win32') return t.skip('目录型符号链接的恢复分支（按链接类型重建）只在 Windows 上有平台差异')
+  // 已跟踪变体：半暂存源文件被替换成目录型悬空链接，证明后链接与索引都原样。
+  const dir = proofRepo(t)
+  if (!canCreateSymlink(t, dir, 'dir')) return
+  rmSync(join(dir, 'src.mjs'))
+  symlinkSync('future-dir', join(dir, 'src.mjs'), 'dir')
+  checkProof(dir, 'src.mjs', 0, 'red-proof: PASS')
+  assert.equal(lstatSync(join(dir, 'src.mjs')).isSymbolicLink(), true)
+  assert.equal(readlinkSync(join(dir, 'src.mjs')), 'future-dir')
+  assert.equal(git(dir, 'show', ':src.mjs'), 'export const value = 2\n')
+  // 目标在证明后才出现。目录型链接必须能穿透到目录，文件型链接做不到。
+  write(dir, 'future-dir/value.mjs', 'export const value = 2\n')
+  assert.equal(statSync(join(dir, 'src.mjs')).isDirectory(), true)
+  assert.deepEqual(probeEntries(dir), [])
+
+  // 暂存删除变体：索引条目被删后路径重建成目录型悬空链接，两种状态都要原样恢复。
+  const dir2 = tempDir(t, 'humanlike-red-proof-dir-link-staged-delete-')
+  installGate(dir2)
+  git(dir2, 'init', '-q', '-b', 'main')
+  write(dir2, 'src.mjs', 'export const value = 1\n')
+  write(dir2, 'other.txt', 'a\n')
+  write(dir2, 'test/red.test.mjs', plainTest('../src.mjs'))
+  git(dir2, 'add', '-A')
+  git(dir2, 'commit', '-q', '-m', 'base')
+  git(dir2, 'rm', '--cached', '-q', '-f', '--', 'src.mjs')
+  rmSync(join(dir2, 'src.mjs'), { force: true })
+  symlinkSync('future-dir', join(dir2, 'src.mjs'), 'dir')
+  const statusBefore = git(dir2, 'status', '--porcelain')
+  assert.match(statusBefore, /^D  src\.mjs$/m)
+  assert.match(statusBefore, /^\?\? src\.mjs$/m)
+  const result = runGate(dir2, ['--red-proof', 'src.mjs', 'test/red.test.mjs'])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /red-proof: PASS/)
+  assert.equal(lstatSync(join(dir2, 'src.mjs')).isSymbolicLink(), true)
+  assert.equal(readlinkSync(join(dir2, 'src.mjs')), 'future-dir')
+  assert.equal(git(dir2, 'status', '--porcelain'), statusBefore)
+  assert.equal(git(dir2, 'ls-files', '--stage', '--', 'src.mjs'), '')
+  write(dir2, 'future-dir/value.mjs', 'export const value = 2\n')
+  assert.equal(statSync(join(dir2, 'src.mjs')).isDirectory(), true)
+  assert.equal(git(dir2, 'stash', 'list').trim(), '')
+  assert.equal(git(dir2, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+  assert.deepEqual(probeEntries(dir2), [])
+})
+
+test('red-proof 攻击核实：Windows 目录型探针清理失败时拒收并报告残留', (t) => {
+  if (process.platform !== 'win32') return t.skip('目录型探针由链接类型决定，非 Windows 的探针都是文件型')
+  const run = probeDeletionProof(t, 'deny', 'dir')
+  if (!run) return
+  assert.equal(run.probeType, 'dir', '目录型探针必须按目录类型创建')
+  assertProbeDeletionDenied(run)
+})
+
+test('red-proof 攻击核实：Windows PowerShell 读不到链接类型时在改动仓库前拒收', (t) => {
+  if (process.platform !== 'win32') return t.skip('只有 Windows 用 PowerShell 读链接类型')
+  const dir = proofRepo(t)
+  if (!canCreateSymlink(t, dir, 'file')) return
+  const src = join(dir, 'src.mjs')
+  unlinkSync(src)
+  symlinkSync('missing-target.mjs', src, 'file')
+
+  const scratch = tempDir(t, 'humanlike-red-proof-powershell-reject-')
+  const preload = join(scratch, 'powershell.cjs').replaceAll('\\', '/')
+  const marker = join(scratch, 'injected.json')
+  // 包装 spawnSync：只拦截 gate 调 powershell.exe 的那一次，其余调用走原始实现。
+  writeFileSync(preload, [
+    "const cp = require('node:child_process')",
+    "const fs = require('node:fs')",
+    'const real = cp.spawnSync',
+    'cp.spawnSync = function (command, args, options) {',
+    "  if (command === 'powershell.exe') {",
+    "    fs.writeFileSync(process.env.PS_MARKER, JSON.stringify({ command, args: (args || []).slice(0, 2) }))",
+    "    if (process.env.PS_MODE === 'fail') return { status: 1, stderr: '注入的 PowerShell 失败', stdout: '', error: null }",
+    "    return { status: 0, stdout: process.env.PS_GARBAGE, stderr: '', error: null }",
+    '  }',
+    '  return real.apply(this, arguments)',
+    '}',
+    '',
+  ].join('\n'))
+  const quoted = /\s/.test(preload) ? `"${preload}"` : preload
+  for (const [mode, reason] of [
+    ['fail', '注入的 PowerShell 失败'],
+    ['garbage', '无法解析 PowerShell 输出'],
+  ] as const) {
+    rmSync(marker, { force: true })
+    const before = proofState(dir)
+    const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'], {
+      ...cleanEnv, NODE_OPTIONS: `--require ${quoted}`, PS_MARKER: marker, PS_MODE: mode, PS_GARBAGE: 'not-json',
+    })
+    assert.equal(existsSync(marker), true, 'PowerShell 注入必须执行')
+    assert.equal(result.status, 2, result.stdout + result.stderr)
+    assert.match(result.stdout, /red-proof: FAIL 无法安全快照/)
+    assert.ok(result.stdout.includes(reason), result.stdout + result.stderr)
+    assert.equal(lstatSync(src).isSymbolicLink(), true, result.stdout)
+    assert.equal(readlinkSync(src), 'missing-target.mjs')
+    assert.deepEqual(proofState(dir), before, mode)
+    assert.equal(git(dir, 'stash', 'list').trim(), '')
+    assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+    assert.deepEqual(probeEntries(dir), [])
+  }
+})
+
 test('red-proof 不把兄弟文件改动误报为方括号名源文件的改动', (t) => {
   const cleanDir = tempDir(t, 'humanlike-red-proof-bracket-clean-')
   installGate(cleanDir)
@@ -1080,6 +1386,7 @@ type ProbeDeletionRun = {
   dir: string
   result: ReturnType<typeof runGate>
   probe: string
+  probeType?: string
   statusBefore: string
   stageBefore: string
 }
@@ -1100,13 +1407,19 @@ function lstatExists(path: string): boolean {
 }
 
 // 未跟踪悬空符号链接源文件的仓库。preload 只拦截探针路径，其余调用走原始实现。
-// 两种注入都把命中路径记进标记文件。
-function probeDeletionProof(t: TestContext, mode: ProbeDeletion): ProbeDeletionRun | null {
+// 两种注入都把命中路径记进标记文件。linkType 决定源文件与探针是文件型还是目录型。
+function probeDeletionProof(t: TestContext, mode: ProbeDeletion, linkType: 'file' | 'dir' = 'file'): ProbeDeletionRun | null {
   let dir = ''
   // t.after 按注册顺序执行。这条先于 tempDir 的目录清理运行。
-  // unlinkSync 不经 rimraf，任何 Node 版本都能删符号链接。
+  // unlinkSync 不经 rimraf，任何 Node 版本都能删符号链接。Windows 的目录型链接删不动时用 rmdir 删链接本身。
   t.after(() => {
-    for (const name of probeEntries(dir)) unlinkSync(join(dir, name))
+    for (const name of probeEntries(dir)) {
+      try {
+        unlinkSync(join(dir, name))
+      } catch {
+        rmdirSync(join(dir, name))
+      }
+    }
     assert.deepEqual(probeEntries(dir), [], '探针必须清干净')
   })
   dir = tempDir(t, `humanlike-red-proof-probe-${mode}-`)
@@ -1117,8 +1430,9 @@ function probeDeletionProof(t: TestContext, mode: ProbeDeletion): ProbeDeletionR
   write(dir, 'test/red.test.mjs', plainTest('../src.mjs'))
   git(dir, 'add', '-A')
   git(dir, 'commit', '-q', '-m', 'base')
-  if (!canCreateSymlink(t, dir)) return null
-  symlinkSync('missing-target.mjs', join(dir, 'src.mjs'))
+  if (!canCreateSymlink(t, dir, linkType === 'dir' ? 'dir' : undefined)) return null
+  if (linkType === 'dir') symlinkSync('missing-target.mjs', join(dir, 'src.mjs'), 'dir')
+  else symlinkSync('missing-target.mjs', join(dir, 'src.mjs'))
 
   const scratch = tempDir(t, `humanlike-red-proof-probe-${mode}-preload-`)
   const preload = join(scratch, 'probe-deletion.cjs').replaceAll('\\', '/')
@@ -1135,14 +1449,19 @@ function probeDeletionProof(t: TestContext, mode: ProbeDeletion): ProbeDeletionR
     preload,
     [
       "const fs = require('node:fs')",
+      'const realSymlink = fs.symlinkSync',
       'const realUnlink = fs.unlinkSync',
       'const realRm = fs.rmSync',
       "const isProbe = (path) => String(path).includes('.gate-red-proof-probe-')",
-      'const record = (key, path) => {',
+      'const record = (key, value) => {',
       '  let seen = {}',
       "  try { seen = JSON.parse(fs.readFileSync(process.env.UNLINK_MARKER, 'utf8')) } catch {}",
-      '  seen[key] = String(path)',
+      '  seen[key] = String(value)',
       '  fs.writeFileSync(process.env.UNLINK_MARKER, JSON.stringify(seen))',
+      '}',
+      'fs.symlinkSync = function (target, path, type) {',
+      "  if (isProbe(path) && type !== undefined) record('probeType', type)",
+      '  return realSymlink.apply(this, arguments)',
       '}',
       'fs.unlinkSync = function (path) {',
       '  if (isProbe(path)) {',
@@ -1170,17 +1489,15 @@ function probeDeletionProof(t: TestContext, mode: ProbeDeletion): ProbeDeletionR
 
   const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'], env)
   assert.equal(existsSync(markerFile), true, 'unlink 与 rm 注入必须执行')
-  const hits = JSON.parse(readFileSync(markerFile, 'utf8')) as { unlink?: string; rm?: string }
+  const hits = JSON.parse(readFileSync(markerFile, 'utf8')) as { probeType?: string; unlink?: string; rm?: string }
   assert.ok(hits.unlink, 'unlink 注入必须执行')
   assert.match(hits.unlink.replaceAll('\\', '/'), /\/\.gate-red-proof-probe-[0-9a-f-]+$/)
   // 兜底 rmSync 必须被调用，且命中的是同一个探针。
   assert.equal(hits.rm, hits.unlink)
-  return { dir, result, probe: hits.unlink, statusBefore, stageBefore }
+  return { dir, result, probe: hits.unlink, probeType: hits.probeType, statusBefore, stageBefore }
 }
 
-test('red-proof 探针 unlink 与 rmSync 都失败时报告残留路径并中止', (t) => {
-  const run = probeDeletionProof(t, 'deny')
-  if (!run) return
+function assertProbeDeletionDenied(run: ProbeDeletionRun): void {
   const { dir, result, probe, statusBefore, stageBefore } = run
   // 两种删除都失败。gate 报告残留，并在改动仓库前中止。
   assert.equal(result.status, 2, result.stdout + result.stderr)
@@ -1198,6 +1515,12 @@ test('red-proof 探针 unlink 与 rmSync 都失败时报告残留路径并中止
   assert.equal(git(dir, 'ls-files', '--stage', '--', 'src.mjs'), stageBefore)
   assert.equal(git(dir, 'stash', 'list').trim(), '')
   assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+}
+
+test('red-proof 探针 unlink 与 rmSync 都失败时报告残留路径并中止', (t) => {
+  const run = probeDeletionProof(t, 'deny')
+  if (!run) return
+  assertProbeDeletionDenied(run)
 })
 
 // 包装用原始 unlink 删探针，是在模拟「rmSync 兜底删除成功」这个结果，不是在测 Node 的 rmSync 实现。
