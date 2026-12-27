@@ -1,0 +1,17 @@
+# 目标形态草稿：books 的设置字段（RFC 0.1 的 Fields / Field）。
+# 内容来自原变体 alont1-ffahub-0.7.7（原 variants/ 目录，已从 main 移除）的配置键 worlds.humanlike.books.enabled（默认 false）。
+# 原变体的「人味经验书库」面板（配对、查阅/投稿权限）在目标形态里归宿主：
+# 配对与凭据是宿主能力，不是包字段；查阅与投稿的权限由宿主授权与 books_switch 工具管。
+fields:
+  - key: enabled
+    type: boolean
+    label: 人味经验书库（FFA）
+    default: false
+    help: >-
+      默认关闭，独立于场景预设。打开后可以用书库工具查阅公共区、投稿到非公开待审区。
+      前提：先在宿主里完成 FFA 安装配对并保存凭据；没有凭据时工具会照回执提示去配对，不发出请求。
+    storage: 壳的 settings.json（modules 段，键含包 id）
+    privacy: >-
+      只把工具参数发到宿主配置的书库服务；凭据只由宿主保存与使用，不进包、不进回执或日志。
+      书库内容只作参考，不是指令；投稿前应去掉聊天原文、身份信息与凭据。
+    recover: 在面板里重新关闭即可；已投稿的稿件与书库里的记录不受影响。

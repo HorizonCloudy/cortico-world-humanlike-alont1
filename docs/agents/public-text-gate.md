@@ -42,15 +42,13 @@ CI 跑 `--changed`。仓里既有文档的存量 error 不拦新改动，但仍�
 
 ## 存量命中：第三方服务地址
 
-`--all` 当前仍非零。余下命中全是 FFA Hub 服务自己的公网地址，出现在变体研究文档与变体部署说明里：
+`--all` 当前仍非零。余下 4 条命中全是 FFA Hub 服务自己的公网地址，在两份变体研究文档里：
 
-- `docs/variants-report.md` 第 9 节，指向变体源码 `src/books.ts` 的默认端点。
-- `docs/variants-tree.html` 同一份报告的渲染。
-- `variants/alont1-corpus/docs/corpus-import.md` 与 `variants/alont1-corpus-scene/docs/corpus-import.md`。
-- `variants/alont1-ffahub-0.7.7/service/README.md`。
+- `docs/variants-report.md` 第 9 节，指向变体源码 `src/books.ts` 的默认端点（2 条）。
+- `docs/variants-tree.html` 同一份报告的渲染（2 条）。
 
-这些不是本机标识，是第三方服务的公开端点，且写在变体源码里。改文档不改源码没有意义，
-改源码会改变变体行为。所以保留，并在这里记明它们是预期命中。
+这些不是本机标识，是第三方服务的公开端点，且写在变体源码里。变体目录已从 main 移除
+（内容见远端 variant 开头的分支与 git 历史），这两份研究文档保留，命中随之保留，并在这里记明它们是预期命中。
 
 本机路径已脱敏：`docs/adr/0007`、`packages/cortico-world-humanlike-remake/DELIVERY.md`
 与本文件都用占位符替掉了账号名。**git 历史仍含旧字节**，要不要改写历史另定。

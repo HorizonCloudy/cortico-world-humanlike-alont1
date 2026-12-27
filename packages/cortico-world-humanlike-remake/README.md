@@ -212,6 +212,10 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 - **附注提供者不是工具**：`builtin.humanizer_calibrate` 登记在共享包的 `BUILTIN_TURN_NOTE_PROVIDERS`（不是 `BUILTIN_IMPLEMENTATIONS`），没有 `run`，工坊无法把它绑成工具。模块级附注只在模块零工具时生效；启用模块就是这类只读附注的同意方式。
 - **隐私**：零模型调用（只读模型名）、零联网。档案含谈话键、模型名与统计值，不含原文；面板可查看、设置、按谈话/家族删除、按保留期清理，写方法都过写权闸。
 
+## 目标形态草稿包：humanlike-unified
+
+内置目录 `packs/humanlike-unified/` 是把原 `variants/`（已移除）的五个家族与经验书库按第 69 号决策图的目标形态合成的**草稿**。它不是今天能加载的包：清单按目标形态的清单格式第 2 版写（单包、实例数组、`callers`、`flows` 字段），今天的校验器只认第 1 版，对它校验报 3 条错（`E_VERSION_SCHEMA`、`E_VERSION_HOST`、`E_ROOT_FIELD`）。实测输出、原变体到本包的对照表、每处字段等哪张票定案，见 `packs/humanlike-unified/README.md`。上面五个家族包与它并存，仍是今天能用的版本。
+
 ## 授权（#8）
 
 三级授权，级别由宿主按预审实现的权限核定（包自报的权限不作数；未知权限一律最严 C）。

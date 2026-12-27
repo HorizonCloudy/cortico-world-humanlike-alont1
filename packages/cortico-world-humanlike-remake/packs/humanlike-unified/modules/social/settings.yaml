@@ -1,0 +1,69 @@
+# 目标形态草稿：social 的设置字段（RFC 0.1 的 Fields / Field）。
+# 内容来自现行 humanlike-social 的面板字段；键名改成 RFC 写法：
+# key 用本地名，description → help，values → options，dependsOn → enabledWhen（写完整引用「实例id.字段key」）。
+# storage / privacy / recover 沿用现行面板字段（RFC 的 Field 没列它们）。
+# 原来的 -scene 面板版在这里并成 scene 字段（四档场景预设），不另做包。
+fields:
+  - key: enabled
+    type: boolean
+    label: 社交画像
+    default: true
+    help: >-
+      从聊天里统计人物/群画像、话题、梗与黑话，并在当轮附注里注入已批准的印象。默认零模型调用、零联网。
+      关闭后不挂载社交模块，工具也不可用；已积累的档案不删。
+    storage: 壳的 settings.json（modules 段，键含包 id）
+    privacy: >-
+      只读写壳自己的状态目录（state/humanlike-unified/social）。私聊画像只在本人私聊里使用，
+      群聊只给群级摘要；工作场景只给群级；黑名单里的人/群不分析。不联网、不调模型、不读本机。
+      画像只是印象，标注「可能不准」。
+    recover: 在面板里重新打开即可；已有档案、审核队列与授权不受影响。
+  - key: scene
+    type: enum
+    label: 场景预设
+    default: default
+    options: [default, group, private, quiet]
+    enabledWhen: social.enabled
+    help: >-
+      同包内的面板预设（原 -scene 版并进这里）：default 私聊与群聊都注入；group 只在群聊；
+      private 只在私聊；quiet 完全不注入。只影响注入，不影响统计、审核与工具。
+      工作场景无论哪个预设都只给群级摘要。
+    storage: 壳的 settings.json（panel 段，键含包 id）
+    privacy: 只决定注入哪些已批准的印象；不改变分析范围，不联网、不采集。
+    recover: 选回 default 即可。
+  - key: optOut
+    type: string
+    label: 不分析的人 / 群
+    default: ''
+    enabledWhen: social.enabled
+    help: >-
+      竖线（或逗号、顿号）分隔的账号或群 id，例如 `12345|67890|group:123`。命中的个人或群
+      在观察入口直接跳过：不建画像、不记词条、不进审核。已有档案不会自动删除：要在面板里按人删除。
+    storage: 壳的 settings.json（panel 段，键含包 id）
+    privacy: 只用于跳过分析；不联网、不上报。清空即恢复分析（不回填被跳过的内容）。
+    recover: 清空文本并保存。
+  - key: retentionDays
+    type: number
+    label: 保留天数
+    default: 180
+    min: 7
+    max: 3650
+    enabledWhen: social.enabled
+    help: >-
+      超过这些天没有活动的人、群、词条、话题与审核项，在下次观察或面板维护时清理。墓碑只留标识与时间，
+      同样超期清理。
+    storage: 壳的 settings.json（panel 段，键含包 id）
+    privacy: 保留期越长，本机上留的画像越多；数据从不离开本机。
+    recover: 改回 180 并保存；已清理的数据不会回来。
+  - key: promptBudget
+    type: number
+    label: 注入预算（字）
+    default: 400
+    min: 80
+    max: 2000
+    enabledWhen: social.enabled
+    help: >-
+      当轮附注的硬上限；场景预设只在自己的上限内生效（group/private 最多 500，quiet 为 0）。
+      超出按行截断，不拆行。
+    storage: 壳的 settings.json（panel 段，键含包 id）
+    privacy: 只限制注入长度，不改变读取范围。
+    recover: 改回 400 并保存。

@@ -1,0 +1,113 @@
+# 目标形态草稿：memory 模块定义。
+# 结构按 RFC 0.1 §2 的 ModuleDef；when / unless / inject / priority / reads / enabledBy
+# 沿用现行第 1 版 module.yaml 的字段与语义；callers 按第 74 号与 ADR 0008（缺省 model）。
+# 提示不在模块里声明：见 playbook.yaml 的 prompts 挂载（owner: memory）。
+# 状态命名空间：humanlike-unified/memory（按人按会话分作用域；卸载不删档）。
+# 旧包 humanlike-memory/memory 的档按第 70 号「旧状态键读旧兜底、迁移一次、保留不删」处理。
+id: memory
+version: '0.1.0'
+name: 记忆与向量
+description: >-
+  文本与图片记忆：记住、召回、查看、统计、删除。按人和会话分作用域，
+  默认 hash 嵌入，零模型调用、零联网。
+
+when: [speaker_known]
+unless: []
+inject: [turn_event, tool_receipt]
+priority: 60
+enabledBy: memory.enabled
+settings: settings.yaml
+
+tools:
+  - id: memory_remember
+    implementation: builtin.memory_remember
+    description: 记一条记忆：文本，或图片的内容哈希与上下文标签（不做 OCR、不描述画面）。
+    callers: [model]
+    permissions: [state.write.memory]
+    input:
+      type: object
+      properties:
+        text: {type: string}
+        person:
+          type: string
+          description: 当前会话里实际发言人的稳定 id；私聊不填时默认就是对方，群聊不填按群级记
+        importance:
+          type: number
+          description: 0~1；不填时按启发式估算
+        image:
+          type: boolean
+          description: 图片模式：只做内容哈希与上下文标签，不做 OCR/视觉描述
+        tags:
+          type: array
+          items: {type: string}
+          description: 图片的上下文标签（表情、贴纸、旁边文字），最多 16 项；只在 image true 时可用
+        nearbyText:
+          type: string
+          description: 图片旁边的文字；只用于抽标签，不当成图片内容；只在 image true 时可用
+        mentions:
+          type: array
+          items: {type: string}
+          description: 这条记录 @ 到的当前会话发言人 id，最多 8 人
+        replyTo:
+          type: string
+          description: 这条记录回复的当前会话发言人 id（回复链）
+        handle:
+          type: string
+          description: 可选附件句柄（log:/mem:）；只在 image true 时可用，有字节时按字节哈希，没有就退回上下文哈希
+        mime:
+          type: string
+          description: 可选的图片 MIME（只接受 image/*）；只在 image true 时可用，非图片类型直接拒绝
+      additionalProperties: false
+    output: {text: string}
+  - id: memory_recall
+    implementation: builtin.memory_recall
+    description: 按问题找回相关的往事（私聊按人，群聊只用群级与当前发言人）。
+    callers: [model]
+    permissions: [session.read.memory]
+    input:
+      type: object
+      properties:
+        query: {type: string}
+        k: {type: integer}
+      required: [query]
+      additionalProperties: false
+    output: {text: string}
+  - id: memory_inspect
+    implementation: builtin.memory_inspect
+    description: '看记忆的细节，或按人导出（export: true）。'
+    callers: [model]
+    permissions: [session.read.memory]
+    input:
+      type: object
+      properties:
+        id: {type: string}
+        person: {type: string}
+        export: {type: boolean}
+        limit: {type: integer}
+      additionalProperties: false
+    output: {text: string}
+  - id: memory_stats
+    implementation: builtin.memory_stats
+    description: 看记忆的条数、保留期与维护状态。
+    callers: [model]
+    permissions: [session.read.memory]
+    input:
+      type: object
+      properties: {}
+      additionalProperties: false
+    output: {text: string}
+  - id: memory_forget
+    implementation: builtin.memory_forget
+    description: 删除记忆：按 id、按人、按群或全部；敏感操作（C 级），需要用户单独确认。
+    callers: [model]
+    permissions: [data.delete.memory]
+    input:
+      type: object
+      properties:
+        id: {type: string}
+        person: {type: string}
+        group: {type: string}
+        all: {type: boolean}
+        compact: {type: boolean}
+      additionalProperties: false
+    output: {text: string}
