@@ -82,7 +82,9 @@ async function stop() {
   if (!desktop) return
   const child = desktop
   desktop = undefined
-  if (child.exitCode !== null || child.signalCode) throw Error('Coopanion 提前退出')
+  if (child.exitCode !== null || child.signalCode) {
+    throw Error(`Coopanion 提前退出 (${child.exitCode ?? child.signalCode})\n${readFileSync('/tmp/host.log', 'utf8').slice(-1200)}`)
+  }
   const done = once(child, 'exit')
   const timer = setTimeout(() => child.kill('SIGKILL'), 18000)
   try {

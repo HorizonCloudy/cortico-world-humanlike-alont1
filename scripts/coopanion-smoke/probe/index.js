@@ -27,7 +27,18 @@ export default {
       webUi: () => ({
         panels: [{ id: 'test', title: '验收' }],
         async invoke(panel, method, [source, tag]) {
-          if (!host || panel !== 'test' || method !== 'send' || !Object.hasOwn(sources, source)) throw Error('未知测试')
+          if (!host || panel !== 'test') throw Error('未启用测试面板')
+          if (method === 'samples') {
+            for (const subject of ['种花', '看书']) {
+              await host.pushEvent({
+                type: id + '.message', ts: new Date().toISOString(), source: id, origin: 'external',
+                text: `总的来说，${subject}很有趣。值得注意的是，先准备好。总而言之，希望对你有帮助！`,
+                senderKey: 'test-bot', meta: { direction: 'outbound', conv: { kind: 'private', id: 'member-a' } },
+              }, { trigger: 'piggyback' })
+            }
+            return true
+          }
+          if (method !== 'send' || !Object.hasOwn(sources, source)) throw Error('未知测试')
           const [senderKey, senderId, text] = sources[source]
           await host.pushEvent({
             type: id + '.message', ts: new Date().toISOString(), source: id, origin: 'external',

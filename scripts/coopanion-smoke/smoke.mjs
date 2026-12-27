@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { api, call, close, restart, setup } from './host.mjs'
-import { auth, authorize, execute, recent, request, state } from './checks.mjs'
+import { auth, authorize, execute, recent, requestsFor, state } from './checks.mjs'
 import { checkScopes } from './scopes.mjs'
 
 const paths = { 'humanlike-remake': '/lab/remake', 'humanlike-workshop': '/lab/workshop' }
@@ -38,12 +38,13 @@ async function install() {
 async function checkDefault() {
   const schema = await call('workshop_schema', {})
   assert.ok(schema.output.includes('World API') && schema.output.includes('static_prefix'))
+  const life = await requestsFor('humanlike-default', 'life')
   const list = await call('humanlike_list', {})
-  assert.ok(list.output.includes('humanlike-default@0.1.0') && list.output.includes('life_update'))
+  assert.ok(list.output.includes('humanlike-default@') && list.output.includes('life_update'))
   console.log('控制台来信触发人味工坊与壳的工具')
 
   const activity = '照顾窗台的薄荷'
-  const write = request('life', 'write', 'life_update', { activity })
+  const write = life('write', 'life_update', { activity })
   await authorize(write, 'B')
   const saved = await execute(write)
   assert.ok(saved.output.includes(activity))
@@ -56,7 +57,7 @@ async function checkDefault() {
   assert.deepEqual(state(), files)
   console.log('重新调用才写入，相同操作号再投仍只有一条回执')
 
-  const read = request('life', 'read', 'life_now', {})
+  const read = life('read', 'life_now', {})
   await authorize(read, 'A')
   assert.ok((await execute(read)).output.includes(activity))
   console.log('已通过 life_now 读回本次写入')
@@ -65,7 +66,7 @@ async function checkDefault() {
   assert.deepEqual(state(), files)
   assert.ok(!(await auth('grants')).some(item => item.tool.toolId === 'life_update'))
   console.log('重启保留状态，B 级授权失效')
-  await authorize(request('life', 'denied', 'life_update', { activity: '不应写入' }), 'B', undefined, 'deny')
+  await authorize(life('denied', 'life_update', { activity: '不应写入' }), 'B', undefined, 'deny')
   assert.deepEqual(state(), files)
 }
 
@@ -97,7 +98,10 @@ try {
   if (mode === 'default') await checkDefault()
   else await checkScopes()
   await uninstall()
-} finally {
-  await close()
+} catch (error) {
+  // 桌面进程已经退出时，清理错误不能盖掉最先失败的断言或启动诊断。
+  await close().catch(cleanup => console.error(cleanup.message))
+  throw error
 }
+await close()
 console.log(mode + ' OK')

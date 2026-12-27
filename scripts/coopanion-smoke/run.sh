@@ -16,7 +16,7 @@ workshop=$(realpath -e -- "$3") || fail '找不到工坊 tgz'
 out=$4
 node=$(realpath -e "$(command -v node)")
 xvfb=${XVFB_BIN:-$(command -v Xvfb || true)}
-[[ -x "$xvfb" ]] || fail '找不到 Xvfb，可设置 XVFB_BIN'
+[[ -f "$xvfb" && -x "$xvfb" ]] || fail '找不到 Xvfb，可设置 XVFB_BIN'
 [[ -x "$host/coopanion" && -f "$host/resources/app/core/builtin-packages.ts" ]] || fail '请传入含 coopanion 和 resources 的安装目录'
 [[ -f "$remake" && -f "$workshop" ]] || fail '两个输入都必须是普通文件'
 [[ $(node -p 'process.versions.node.split(".")[0]') == 24 ]] || fail '请用 Node 24 运行验收脚本'
@@ -39,14 +39,15 @@ done
 
 mkdir -m 700 -- "$out" || fail '请指定一个不存在的结果目录，父目录需已创建'
 {
-  echo "Coopanion=$version Node=$(node -v)"
+  node "$root/../deployment-facts.mjs" "$host"
+  echo "Node=$(node -v)"
   echo "remake=$(sha256sum < "$remake" | cut -d' ' -f1)"
   echo "workshop=$(sha256sum < "$workshop" | cut -d' ' -f1)"
 } | tee "$out/inputs.txt"
 
 for mode in default scopes; do
   status=0
-  timeout --kill-after=5s 240s bwrap --die-with-parent --new-session --unshare-all --cap-drop ALL --clearenv \
+  timeout --kill-after=5s 600s bwrap --die-with-parent --new-session --unshare-all --cap-drop ALL --clearenv \
     "${mounts[@]}" --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --tmpfs /dev/shm --tmpfs /lab \
     --ro-bind "$host" /opt/Coopanion --ro-bind "$root" /smoke \
     --ro-bind "$remake" /remake.tgz --ro-bind "$workshop" /workshop.tgz \

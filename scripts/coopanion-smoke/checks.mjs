@@ -7,8 +7,11 @@ export const auth = (method, ...args) => desk('authorization', method, ...args)
 export const recent = () => desk('receipts', 'recent', 30)
 export const execute = (request, source) => call('humanlike_exec', request, source)
 
-export function request(moduleId, operationId, toolId, args, packId = 'humanlike-default') {
-  return { packId, packVersion: '0.1.0', moduleId, operationId, toolId, args }
+export async function requestsFor(packId, moduleId) {
+  const { pack } = await auth('state')
+  assert.equal(pack?.id, packId)
+  assert.ok(pack.version)
+  return (operationId, toolId, args) => ({ packId, packVersion: pack.version, moduleId, operationId, toolId, args })
 }
 
 // 卸载后面板不再可用。对照临时档案的全部状态文件，不解析内部格式。
@@ -36,8 +39,17 @@ export async function authorize(tool, level, source, action = 'confirm') {
   const snapshot = await panel('humanlike-remake', 'desk', 'snapshot')
   assert.ok(snapshot.waiting.some(item => item.panel === 'authorization' && item.confirmArgs[0] === pending.id))
   assert.deepEqual(state(), before, '未授权时改动了状态')
-  await auth(action, pending.id)
-  const granted = (await auth('grants')).some(item => item.tool.toolId === tool.toolId)
+  const result = await auth(action, pending.id)
+  const { pending: requests, grants } = await auth('state')
+  const resolved = requests.find(item => item.id === pending.id)
+  if (action === 'deny') {
+    assert.equal(result.denied, pending.id)
+    assert.equal(resolved?.status, 'denied')
+  } else {
+    assert.equal(result.confirmed, pending.id)
+    assert.equal(resolved, undefined)
+  }
+  const granted = grants.some(item => item.tool.toolId === tool.toolId && item.tool.pack.id === tool.packId)
   assert.equal(granted, action === 'confirm')
   assert.deepEqual(state(), before, '面板确认或拒绝时执行了工具')
   console.log(`${tool.toolId} · ${level} 级${granted ? '确认' : '拒绝'}，状态未变`)
