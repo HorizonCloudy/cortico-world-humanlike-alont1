@@ -576,6 +576,100 @@ test('red-proof 索引异常：字段残缺、路径不匹配和重复条目各�
   }
 })
 
+// 观察器测试文件。red-proof 运行期间私有引用还没删，测试进程先记下保存点的父提交数
+// 写到仓库外的文件，再故意失败让证明变红，走到完整的恢复路径。
+function parentCountObserver(): string {
+  return [
+    "import { spawnSync } from 'node:child_process'",
+    "import { writeFileSync } from 'node:fs'",
+    "import assert from 'node:assert/strict'",
+    "import test from 'node:test'",
+    "test('observer records save point parents', () => {",
+    "  const refs = spawnSync('git', ['for-each-ref', '--format=%(refname)', 'refs/gate-red-proof'], { encoding: 'utf8' })",
+    "  const lines = refs.stdout.split('\\n').filter(Boolean).map((line) => line.trim())",
+    "  const out = lines.map((line) => {",
+    "    const parents = spawnSync('git', ['rev-list', '--parents', '-n', '1', line], { encoding: 'utf8' })",
+    "    return line + ' parents=' + (parents.stdout.trim().split(' ').length - 1)",
+    '  })',
+    "  writeFileSync(process.env.PARENT_OUT, out.join('\\n'))",
+    "  assert.fail('observer always fails so the proof turns red')",
+    '})',
+    '',
+  ].join('\n')
+}
+
+test('red-proof 攻击核实：未跟踪判定五种状态的恢复与保存点父提交数', (t) => {
+  const dir = tempDir(t, 'humanlike-red-proof-untracked-kinds-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, 'src.mjs', 'export const value = 1\n')
+  write(dir, 'other.txt', 'a\n')
+  write(dir, 'test/red.test.mjs', parentCountObserver())
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+
+  // 标记文件放在仓库外，不进 git status。
+  const scratch = tempDir(t, 'humanlike-red-proof-untracked-kinds-observer-')
+  const marker = join(scratch, 'parents.txt')
+
+  const runRound = (src: string, expectedParents: number) => {
+    const before = proofState(dir)
+    rmSync(marker, { force: true })
+    const result = runGate(dir, ['--red-proof', src, 'test/red.test.mjs'], { ...cleanEnv, PARENT_OUT: marker })
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    assert.match(result.stdout, /red-proof: PASS/)
+    assert.equal(existsSync(marker), true, '观察器必须在私有引用存活期间写出父提交数')
+    const observed = readFileSync(marker, 'utf8').trim()
+    const match = /^refs\/gate-red-proof\/\S+ parents=(\d+)$/m.exec(observed)
+    assert.ok(match, observed)
+    assert.equal(Number(match[1]), expectedParents, observed)
+    assert.deepEqual(proofState(dir), before, src)
+    assert.deepEqual(probeEntries(dir), [])
+  }
+
+  // 真正未跟踪（??）：文件存在，且 HEAD 与索引都没有该路径的条目 → 带第三父提交的保存点。
+  write(dir, 'new.mjs', 'working\n')
+  assert.equal(git(dir, 'status', '--porcelain'), '?? new.mjs\n')
+  runRound('new.mjs', 3)
+  assert.equal(git(dir, 'status', '--porcelain'), '?? new.mjs\n')
+  assert.equal(readFileSync(join(dir, 'new.mjs'), 'utf8'), 'working\n')
+  assert.equal(git(dir, 'ls-files', '--stage', '--', 'new.mjs'), '')
+
+  // 新增已暂存（A）：内容由索引树承载 → 两个父提交。
+  git(dir, 'add', '--', 'new.mjs')
+  assert.equal(git(dir, 'status', '--porcelain'), 'A  new.mjs\n')
+  runRound('new.mjs', 2)
+  assert.equal(git(dir, 'status', '--porcelain'), 'A  new.mjs\n')
+  assert.equal(git(dir, 'show', ':new.mjs'), 'working\n')
+  assert.equal(readFileSync(join(dir, 'new.mjs'), 'utf8'), 'working\n')
+
+  // 新增暂存后再改（AM）：索引条目与工作区改动分别由索引树与 stash 树承载 → 两个父提交。
+  write(dir, 'new.mjs', 'working2\n')
+  assert.equal(git(dir, 'status', '--porcelain'), 'AM new.mjs\n')
+  runRound('new.mjs', 2)
+  assert.equal(git(dir, 'status', '--porcelain'), 'AM new.mjs\n')
+  assert.equal(git(dir, 'show', ':new.mjs'), 'working\n')
+  assert.equal(readFileSync(join(dir, 'new.mjs'), 'utf8'), 'working2\n')
+
+  // 新增暂存后从工作区删除（AD）：文件不存在且索引有条目 → 两个父提交。
+  rmSync(join(dir, 'new.mjs'))
+  assert.equal(git(dir, 'status', '--porcelain'), 'AD new.mjs\n')
+  runRound('new.mjs', 2)
+  assert.equal(git(dir, 'status', '--porcelain'), 'AD new.mjs\n')
+  assert.equal(git(dir, 'show', ':new.mjs'), 'working\n')
+  assert.equal(existsSync(join(dir, 'new.mjs')), false)
+  // 清掉暂存条目，让下一个状态从干净基线开始。
+  git(dir, 'update-index', '--force-remove', '--', 'new.mjs')
+
+  // 已跟踪但工作区缺失（" D"）：HEAD 有条目，路径按 tracked 恢复 → 两个父提交。
+  rmSync(join(dir, 'src.mjs'))
+  assert.equal(git(dir, 'status', '--porcelain'), ' D src.mjs\n')
+  runRound('src.mjs', 2)
+  assert.equal(git(dir, 'status', '--porcelain'), ' D src.mjs\n')
+  assert.equal(git(dir, 'show', ':src.mjs'), 'export const value = 1\n')
+  assert.equal(existsSync(join(dir, 'src.mjs')), false)
+})
+
 test('red-proof 不把兄弟文件改动误报为方括号名源文件的改动', (t) => {
   const cleanDir = tempDir(t, 'humanlike-red-proof-bracket-clean-')
   installGate(cleanDir)
