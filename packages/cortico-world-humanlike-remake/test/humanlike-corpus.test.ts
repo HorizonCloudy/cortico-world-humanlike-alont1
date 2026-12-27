@@ -663,7 +663,7 @@ test('导入者作用域：导出/删除/召回都只作用于自己导入的部
   assert.equal(stored(h).sources.length, 0);
 });
 
-test('回执范围：导出换范围放行重跑，审计台账恰好多一条且属于当前范围', async (t) => {
+test('回执范围：旧档缺范围标签时换号重新导出语料，审计只新增一条当前范围的记录', async (t) => {
   const h = await corpusHarness(t, { start: false });
   // 旧档：没有范围标签的导出成功回执（version 1 缺 status 视为成功），去重键同一公式。
   const dedupeKey = createHash('sha256')

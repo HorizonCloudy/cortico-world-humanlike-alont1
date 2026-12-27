@@ -2435,6 +2435,13 @@ test('list 与 exec 都不忽略未知参数：拼错的键当场拒绝（审查
   assert.match(textOf(misspelled), /未知参数：arg/)
 })
 
+async function sendLookupInGroup(h: Harness, senderId: string) {
+  await pushIncoming(h.host, '蓝灯是什么意思？', {
+    senderKey: 'group:club', sessionKey: 'sess-1', meta: { senderId },
+  });
+  await h.host.renderNext();
+}
+
 test('回执范围：同群换发言人，不共享在途结果，也不重新执行', async (t) => {
   const gate = deferred<void>();
   let runs = 0;
@@ -2446,16 +2453,10 @@ test('回执范围：同群换发言人，不共享在途结果，也不重新�
       return { text: '甲的在途结果' };
     }),
   });
-  const send = async (senderId: string) => {
-    await pushIncoming(h.host, '蓝灯是什么意思？', {
-      senderKey: 'group:club', sessionKey: 'sess-1', meta: { senderId },
-    });
-    await h.host.renderNext();
-  };
   const args = { ...baseExec, operationId: 'op-shared' };
-  await send('a');
+  await sendLookupInGroup(h, 'a');
   const first = callExec(h.world, args);
-  await send('b');
+  await sendLookupInGroup(h, 'b');
   const next = callExec(h.world, args);
   gate.resolve();
   const [a, b] = await Promise.all([first, next]);
@@ -2664,17 +2665,11 @@ test('回执范围：群聊换人只读换号重跑各拿各的结果，原发�
       return { text: `第${runs}次给${speaker}的结果` };
     }),
   });
-  const send = async (senderId: string) => {
-    await pushIncoming(h.host, '蓝灯是什么意思？', {
-      senderKey: 'group:club', sessionKey: 'sess-1', meta: { senderId },
-    });
-    await h.host.renderNext();
-  };
   const query = (operationId: string) => callExec(h.world, { ...baseExec, operationId });
 
-  await send('a');
+  await sendLookupInGroup(h, 'a');
   assert.match(textOf(await query('op-a')), /第1次给a的结果/);
-  await send('b');
+  await sendLookupInGroup(h, 'b');
   // 乙用同样参数、新操作号：放行重跑，拿到乙这一次算出的结果，不含甲那一次的正文。
   const b = await query('op-b');
   assert.equal(isFailed(b), false, textOf(b));
@@ -2683,12 +2678,58 @@ test('回执范围：群聊换人只读换号重跑各拿各的结果，原发�
   assert.equal(runs, 2, '只读换号恰好重跑一次');
   // 甲再来一封信后用新操作号：发言人集合回到只有甲，同范围，照旧回放甲自己的
   // 成功回执（它比乙的回执旧，但同范围优先），不重跑第三次。
-  await send('a');
+  await sendLookupInGroup(h, 'a');
   const a = await query('op-a2');
   assert.equal(isFailed(a), false, textOf(a));
   assert.match(textOf(a), /第1次给a的结果/);
   assert.doesNotMatch(textOf(a), /第2次/);
   assert.equal(runs, 2, '甲的同范围新号复用原文，不重跑');
+});
+
+test('回执范围：甲的记录未完成或结果未知时，乙较新的成功回执不能遮住甲的记录', async (t) => {
+  const started = deferred<void>();
+  const finish = deferred<void>();
+  let runs = 0;
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    implementations: overrideImplementation(async (_args, ctx) => {
+      runs += 1;
+      if (runs === 1) {
+        started.resolve();
+        await finish.promise;
+        throw new Error('甲的核对标记');
+      }
+      return { text: `本次查询给 ${[...ctx.speakerIds].join('、')}` };
+    }),
+  });
+  const query = (operationId: string) => callExec(h.world, { ...baseExec, operationId });
+  const expectManualCheck = async (operationId: string, status: RegExp) => {
+    const retry = await query(operationId);
+    assert.equal(isFailed(retry), true, textOf(retry));
+    assert.match(textOf(retry), status);
+    assert.match(textOf(retry), /人工核对/);
+    assert.match(textOf(retry), /op-first-a/);
+    assert.doesNotMatch(textOf(retry), /本次查询给 b|op-success-b/);
+    assert.equal(runs, 2, '甲的同范围未决记录仍挡住重新执行');
+  };
+
+  await sendLookupInGroup(h, 'a');
+  const first = query('op-first-a');
+  try {
+    await Promise.race([started.promise, first.then((reply) => assert.fail(textOf(reply)))]);
+    await sendLookupInGroup(h, 'b');
+    const other = await query('op-success-b');
+    assert.equal(isFailed(other), false, textOf(other));
+    assert.match(textOf(other), /本次查询给 b/);
+    assert.doesNotMatch(textOf(other), /甲的核对标记|op-first-a/);
+
+    await sendLookupInGroup(h, 'a');
+    await expectManualCheck('op-running-a', /未完成/);
+  } finally {
+    finish.resolve();
+  }
+  assert.match(textOf(await first), /结果未知/);
+  await expectManualCheck('op-unknown-a', /结果未知/);
 });
 
 async function checkRestartedLookup(t: TestContext, scenario: 'no-mail' | 'same-speaker') {
