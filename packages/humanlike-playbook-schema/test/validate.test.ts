@@ -544,3 +544,35 @@ test('number 面板字段拒绝 .nan / .inf：夹取不会把合法存量算成 
   const result = run(ok)
   assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
 })
+
+test('第 1 版拒绝根清单和模块清单的 flows，空值也不能静默略过', () => {
+  for (const [path, code] of [
+    ['playbook.yaml', ERROR_CODES.ROOT_FIELD],
+    ['modules/lookup/module.yaml', ERROR_CODES.MODULE_FIELD],
+  ] as const) {
+    for (const value of ['[]', 'null', '[{id: nightly}]']) {
+      const files = edit(base(), path, 'id:', 'flows: ' + value + '\nid:')
+      const result = run(files)
+      assert.equal(result.ok, false, path + ' ' + value)
+      if (result.ok) continue
+      const issue = result.issues.find((item) => item.file === path && item.field === 'flows')
+      assert.equal(issue?.code, code)
+      assert.ok(issue.message.includes('第 1 版'))
+    }
+  }
+})
+
+test('更高版本沿用版本错误，不把流程或调用方当作第 1 版声明', () => {
+  const root = edit(base(), 'playbook.yaml', 'schemaVersion: 1', 'schemaVersion: 9\nflows: []')
+  const module = edit(root, 'modules/lookup/module.yaml', 'id:', 'flows: []\nid:')
+  const result = run(edit(module, 'modules/lookup/module.yaml', '    implementation:', '    callers: [flow]\n    implementation:'))
+  assert.deepEqual(codes(result), [ERROR_CODES.VERSION_SCHEMA])
+})
+
+test('顶层扩展与工具输入的同名数据仍可用', () => {
+  const root = edit(base(), 'playbook.yaml', 'id:', 'x-note: {flows: []}\nid:')
+  const module = edit(root, 'modules/lookup/module.yaml', 'id:', 'x-note: {callers: []}\nid:')
+  const result = run(edit(module, 'modules/lookup/module.yaml', 'input: {term: string}',
+    'input: {term: string, callers: string}'))
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
+})

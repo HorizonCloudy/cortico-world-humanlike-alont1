@@ -52,7 +52,7 @@ export async function run(context) {
 
 `runState` 只允许出现在第 2 版的 `implementation: pack.run` 实现绑定上。形状严格为 `{name: string, access: "read" | "update"}`，每个工具最多绑定同模块一个已声明的状态。实现绑定继续拒绝声明式工具的 `actions`、`result` 和 `description`，也不借既有 `output` 反推写权限。已有 `output` 与 `runState` 同时声明时拒绝，避免两套输出约定。
 
-**第 1 版兼容**　当前校验器对 `flows`、`callers` 和 `runState` 没有专门的处理。按[流程触发与执行 #73](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/73)和[调用方与工具可见性 #74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74)的裁决，第 1 版将显式拒绝 `flows` 和 `callers`，尚未实现。本提案建议第 1 版也显式拒绝 `runState`，待 #75 确认。
+**第 1 版兼容**　按[流程触发与执行 #73](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/73)和[调用方与工具可见性 #74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74)的裁决，第 1 版校验器拒绝根清单或模块清单的 `flows` 和工具声明里的 `callers`。扩展数据里的同名键不作声明处理。工具实现绑定的 `runState` 仍无专门处理，本提案建议第 1 版也显式拒绝它，待 #75 确认。
 
 ## 字段与能力
 
