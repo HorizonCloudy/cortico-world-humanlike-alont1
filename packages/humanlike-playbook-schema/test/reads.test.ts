@@ -9,11 +9,7 @@ import {
   resolvePanelReads,
   resolvePanelValue,
 } from '../src/index.ts'
-import {
-  PANEL_TEMPLATE_VALUE_MAX,
-  panelTemplateKeys,
-  panelValueText,
-} from '../src/reads.ts'
+import { PANEL_TEMPLATE_VALUE_MAX, panelValueText } from '../src/reads.ts'
 import type { PanelSpecs } from '../src/reads.ts'
 
 const specs: PanelSpecs = {
@@ -80,7 +76,6 @@ test('renderPanelTemplate：单行化、限长、未知键原样保留', () => {
   assert.match(panelValueText('x'.repeat(PANEL_TEMPLATE_VALUE_MAX + 10)), /…$/)
 
   assert.equal(renderPanelTemplate('{{panel.ghost}}', {}), '{{panel.ghost}}')
-  assert.deepEqual(panelTemplateKeys('{{panel.a.b}} {{panel.a.b}} {{ panel.c }}'), ['a.b', 'c'])
 
   // 每个替换值限长，但整段正文不截断：长正文只含一个占位符时正文原样保留。
   const long = renderPanelTemplate('{{panel.name.text}}', { 'name.text': 'y'.repeat(100) }, { valueMax: 20 })

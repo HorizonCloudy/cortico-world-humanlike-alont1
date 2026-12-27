@@ -21,8 +21,9 @@
  * 纯函数：不读环境、不写盘、不依赖宿主；执行由调用方注入的回调完成。
  */
 import { ERROR_CODES } from './constants.ts'
-import { isRecord } from './guards.ts'
-import { utf8Length } from './measure.ts'
+import { isRecord, readDeclaredLimits } from './guards.ts'
+import { codePointLength, utf8Length } from './measure.ts'
+export { codePointLength }
 import {
   expressionStateRefs,
   readRuleActions,
@@ -191,35 +192,15 @@ export function readEventLimits(
   raw: unknown,
   field: string,
 ): { limits?: EventLimits; problems: RuleProblem[] } {
-  if (raw === undefined) return { problems: [] }
-  const problems: RuleProblem[] = []
-  if (!isRecord(raw)) {
-    return { problems: [{ code: ERROR_CODES.EVENT_LIMIT, message: 'eventLimits 必须是对象', field }] }
-  }
-  for (const key of Object.keys(raw).sort()) {
-    if (!(EVENT_LIMIT_KEYS as readonly string[]).includes(key)) {
-      problems.push({ code: ERROR_CODES.EVENT_LIMIT, message: `eventLimits 不支持字段 ${key}`, field })
-    }
-  }
-  const limits: Record<EventLimitKey, number> = { ...EVENT_HARD_LIMITS }
-  for (const key of EVENT_LIMIT_KEYS) {
-    if (!Object.hasOwn(raw, key)) continue
-    const value = raw[key]
-    if (
-      !Number.isInteger(value) ||
-      (value as number) < 1 ||
-      (value as number) > EVENT_HARD_LIMITS[key]
-    ) {
-      problems.push({
-        code: ERROR_CODES.EVENT_LIMIT,
-        message: `${key} 必须是 1–${EVENT_HARD_LIMITS[key]} 的整数（包只能降低壳的硬上限）`,
-        field,
-      })
-    } else {
-      limits[key] = value as number
-    }
-  }
-  return problems.length === 0 ? { limits, problems } : { problems }
+  return readDeclaredLimits(raw, {
+    field,
+    code: ERROR_CODES.EVENT_LIMIT,
+    keys: EVENT_LIMIT_KEYS,
+    hardLimits: EVENT_HARD_LIMITS,
+    objectMessage: 'eventLimits 必须是对象',
+    unknownMessage: (key) => `eventLimits 不支持字段 ${key}`,
+    mode: 'full',
+  })
 }
 
 /**
@@ -366,9 +347,6 @@ export function readEventEmit(
 
 const isFiniteNumber = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value)
-
-/** 码点数：上限按人看到的字符算，不按 UTF-16 单元。 */
-export const codePointLength = (text: string): number => [...text].length
 
 /** 读一个负载字段声明；类型相关的键逐项校验，未知键拒绝。 */
 function readEventField(

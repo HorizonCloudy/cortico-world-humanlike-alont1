@@ -28,7 +28,7 @@
  *   不立即补发，也不无限等待（错过的一次不再补）。
  */
 import { ERROR_CODES, type ErrorCode } from './constants.ts'
-import { isRecord } from './guards.ts'
+import { isRecord, readDeclaredLimits } from './guards.ts'
 import type { StateDeclaration } from './state.ts'
 
 /* ── 常量与上限 ─────────────────────────────────────────────────── */
@@ -372,36 +372,16 @@ export function readTimeLimits(
   raw: unknown,
   field: string,
 ): { limits?: Partial<TimeLimits>; problems: TimeProblem[] } {
-  if (raw === undefined) return { problems: [] }
-  const problems: TimeProblem[] = []
-  if (!isRecord(raw)) {
-    return {
-      problems: [{ code: ERROR_CODES.TIME_LIMIT, message: 'timeLimits 必须是对象', field }],
-    }
-  }
-  const limits: Partial<Record<TimeLimitKey, number>> = {}
-  for (const key of Object.keys(raw).sort()) {
-    if (!(TIME_LIMIT_KEYS as readonly string[]).includes(key)) {
-      problems.push({
-        code: ERROR_CODES.TIME_LIMIT,
-        message: `timeLimits 含未知项 ${key}（可用：${TIME_LIMIT_KEYS.join('、')}）`,
-        field,
-      })
-      continue
-    }
-    const value = raw[key]
-    const max = TIME_HARD_LIMITS[key as TimeLimitKey]
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > max) {
-      problems.push({
-        code: ERROR_CODES.TIME_LIMIT,
-        message: `${key} 必须是 1–${max} 的整数（包只能降低壳的硬上限）`,
-        field,
-      })
-      continue
-    }
-    limits[key as TimeLimitKey] = value
-  }
-  return problems.length === 0 ? { limits, problems } : { problems }
+  return readDeclaredLimits(raw, {
+    field,
+    code: ERROR_CODES.TIME_LIMIT,
+    keys: TIME_LIMIT_KEYS,
+    hardLimits: TIME_HARD_LIMITS,
+    objectMessage: 'timeLimits 必须是对象',
+    unknownMessage: (key) => `timeLimits 含未知项 ${key}（可用：${TIME_LIMIT_KEYS.join('、')}）`,
+    mode: 'partial',
+    sorted: true,
+  })
 }
 
 /**

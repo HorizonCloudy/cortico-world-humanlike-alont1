@@ -1,5 +1,5 @@
 /** 共享类型：清单、模块、面板、测试用例与校验结果。 */
-import type { ErrorCode, InjectionChannel, PanelFieldType } from './constants.ts'
+import type { ErrorCode, InjectionChannel } from './constants.ts'
 import type { CollectionDeclaration } from './collections.ts'
 import type { DerivationRecord } from './derivation.ts'
 import type { EventLimits, ModuleEvents } from './events.ts'
@@ -208,21 +208,6 @@ export interface ModuleManifest {
   uiLimits?: UiLimits
   /** 工具条目：实现绑定或声明式工具，共用 pack 级 id 集合。 */
   tools: readonly ModuleTool[]
-}
-
-/** 面板字段。校验器强制 label/description/storage/privacy/recover/default 都在。 */
-export interface PanelField {
-  type: PanelFieldType
-  default: unknown
-  label: string
-  description: string
-  storage: string
-  privacy: string
-  recover: string
-  min?: number
-  max?: number
-  values?: readonly string[]
-  dependsOn?: readonly string[]
 }
 
 /** 一个包文件：相对包根的路径与原文。 */

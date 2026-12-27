@@ -10,6 +10,7 @@
  * 这里不写任何制作者名字：固定致谢（HorizonCloudy、ALonT1）属于本项目，留在工坊。
  */
 import { compareCodePoints } from './hash.ts'
+import { codePointLength } from './measure.ts'
 
 /** author / credits 的取值：单个字符串或字符串数组。 */
 export type PackMetaField = string | readonly string[]
@@ -52,9 +53,7 @@ export const PACK_META_FIELDS: readonly PackMetaFieldSpec[] = [
 export const PACK_META_KEYS: readonly (keyof PackMeta)[] = PACK_META_FIELDS.map((field) => field.key)
 
 /** 字符串按码点计长：代理对算一个字，与文件字节上限无关。 */
-export function metaTextLength(value: string): number {
-  return [...value].length
-}
+export const metaTextLength = codePointLength
 
 /** 去空白、去空串、去重保序。 */
 export function dedupeStrings(values: readonly string[]): string[] {

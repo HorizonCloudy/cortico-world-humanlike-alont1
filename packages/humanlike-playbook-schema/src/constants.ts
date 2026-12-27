@@ -82,12 +82,6 @@ export const BINARY_FILE_EXTENSIONS: readonly string[] = [
   '.sqlite',
 ]
 
-/**
- * 旧的「只允许数据类文件」清单。
- * 保留导出给只关心数据文件的调用方；校验器已按 FILE_KINDS 分类。
- */
-export const ALLOWED_FILE_EXTENSIONS: readonly string[] = DATA_FILE_EXTENSIONS
-
 /** 触发词表：封闭枚举。包只能引用这里列出的词。 */
 export const TRIGGER_VOCABULARY: readonly string[] = [
   'always',

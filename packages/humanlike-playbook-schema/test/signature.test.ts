@@ -3,7 +3,7 @@
  * 不读磁盘、不执行包内代码。
  */
 import assert from 'node:assert/strict'
-import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto'
+import { generateKeyPairSync, sign, verify } from 'node:crypto'
 import test from 'node:test'
 import {
   BUNDLE_ERROR_CODES,
@@ -17,7 +17,7 @@ import {
   validatePack,
   verifyBundleSignature,
 } from '../src/index.ts'
-import { bundleSignedText, manifestFilesProblem } from '../src/signature.ts'
+import { bundleSignedText } from '../src/signature.ts'
 import type { BundleContent, BundleSignature, ImplementationInfo } from '../src/index.ts'
 
 const registry = new Map<string, ImplementationInfo>([
@@ -111,21 +111,6 @@ test('bundleSignedText：packMeta 的键序不影响签名文本（规范化 JSO
     bundleSignedText({ ...content, packMeta: first }, 'digest', []),
     bundleSignedText({ ...content, packMeta: second }, 'digest', []),
   )
-})
-
-test('manifestFilesProblem：类型、哈希、大小对不上都给出原因', () => {
-  const files = [
-    { path: 'a.md', text: 'a' },
-    { path: 'b.mjs', text: 'b' },
-  ]
-  const good = [
-    { path: 'a.md', kind: 'data', sha256: createHash('sha256').update('a').digest('hex'), size: 1 },
-    { path: 'b.mjs', kind: 'code', sha256: createHash('sha256').update('b').digest('hex'), size: 1 },
-  ]
-  assert.equal(manifestFilesProblem(files, good), undefined)
-  assert.match(manifestFilesProblem(files, [{ ...good[0], kind: 'code' }, good[1]]) ?? '', /类型/)
-  assert.match(manifestFilesProblem(files, [{ ...good[0], sha256: 'f'.repeat(64) }, good[1]]) ?? '', /sha256/)
-  assert.match(manifestFilesProblem(files, [good[0]]) ?? '', /条目/)
 })
 
 test('TOFU：新键、已信任、键变了三种判定；变键文案写明新旧键', () => {

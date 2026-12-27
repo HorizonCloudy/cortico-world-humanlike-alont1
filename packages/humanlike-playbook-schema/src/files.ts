@@ -57,11 +57,6 @@ export function isPackFileKind(kind: FileKind): boolean {
   return PACK_FILE_KINDS.includes(kind)
 }
 
-/** 需要隔离级别弹窗的内容（代码、脚本；UI 走 iframe 沙箱另算）。 */
-export function needsIsolationPrompt(kind: FileKind): boolean {
-  return kind === 'code' || kind === 'script'
-}
-
 /**
  * 文件清单：按路径码点排序，每项记类型、sha256 与 UTF-8 字节数。
  * 输入与 bundle 的文件形状一致，导出 / 导入 / 安装预览共用。
