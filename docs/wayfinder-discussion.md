@@ -20,6 +20,8 @@
 
 [#96 的合一草稿](../packages/cortico-world-humanlike-remake/packs/humanlike-unified/playbook.yaml)已写了六个不同的 `source`，全部是可选启动，强弱依赖列表都为空。这份草稿还不能加载，也没覆盖共享依赖的例子。
 
+草稿包内的[说明](../packages/cortico-world-humanlike-remake/packs/humanlike-unified/README.md)记录起草时的进度。该草稿没有包代码，表中「等 #75」已由[维护者的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)更新。隔离默认阻断已生效，自动流程的事前明示尚未实现。
+
 **建议把开关和本轮挂载分开判断。** 保留第 1 版行为。第 2 版中，`required` 表示必启，`optional` 接受用户开、关、跟随默认三种意愿。`enabledBy` 指向用户操作的面板键，`startup.defaultEnabled` 给出默认值。若面板重复声明了相反的默认值，在工坊指出两处位置。必启项显示原因，不能单关。必启也要过授权、隔离与本轮触发检查。
 
 1. 校验硬依赖 `requires` 的目标和环。同启停组共用一份意愿，要求默认值和启动模式一致。先检查原图，再把每组缩成一个点，去掉组内边，复查组间环。组内互斥、强制同时挂载的链上互斥都要指出冲突双方。`conflictGroup` 仍负责每轮选谁挂载，不用它表示同启停。
