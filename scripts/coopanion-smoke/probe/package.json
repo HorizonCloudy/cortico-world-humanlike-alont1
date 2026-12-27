@@ -1,0 +1,9 @@
+{
+  "name": "cortico-world-humanlike-scope-probe",
+  "private": true,
+  "type": "module",
+  "version": "0.0.1",
+  "main": "./index.js",
+  "description": "隔离验收专用的合成来信",
+  "cortico": { "kind": "world", "api": 6, "displayName": "隔离来信" }
+}
