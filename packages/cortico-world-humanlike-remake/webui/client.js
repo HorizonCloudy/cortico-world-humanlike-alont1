@@ -21,6 +21,8 @@
  */
 
 const PANEL = 'authorization';
+const MODULE_LOCATION = '请到「内容」里的「模块开关」启用或停用模块。';
+const FAMILY_SETTINGS_HINT = '保存后立即生效。' + MODULE_LOCATION;
 const RECEIPTS = 'receipts';
 const PROACTIVE = 'proactive';
 const PACK_UI = 'pack-ui';
@@ -217,7 +219,7 @@ function mount(ctx) {
 
   const modulesSection = ui.section(
     '模块开关',
-    '逐项停用后该模块不再挂载、不注入提示词；重新启用不需要重新授权（授权记录保留）。',
+    '停用后不再挂载模块，保留档案和授权记录。若显示「预设未选」，可到「设置」里的「场景与面板」切换预设。',
   );
   const modulesList = ui.h('div');
   modulesSection.append(modulesList);
@@ -225,9 +227,11 @@ function mount(ctx) {
   // #14：八预设与面板偏好。预设只改有效选择，切换前先预览，确认后可撤销。
   const scenesSection = ui.section(
     '场景与面板',
-    '预设只改变有效选择，不写回下面的模块开关；切回自定义即恢复。切换前先预览，确认后可撤销。',
+    '在这里调整语感和面板偏好。' + MODULE_LOCATION,
   );
   const scenesBody = ui.h('div');
+  const presetStatus = ui.msgline();
+  const presetKit = panelKit(ctx, presetStatus);
   scenesSection.append(scenesBody);
 
   // #15：旧配置与旧档一次性导入。预览只读，导入带令牌，回滚撤销上一次导入。
@@ -265,6 +269,32 @@ function mount(ctx) {
   let formState = { toolId: '', packId: '', sessionId: '', ttlMs: 60 * 60 * 1000 };
   let panelState = null;
   let presetPreview = null;
+  let previewRequest = 0;
+  function discardPresetPreview() {
+    previewRequest += 1;
+    presetPreview = null;
+    presetKit.showOk('');
+  }
+
+  function presetAction(button, method, args, onSuccess) {
+    return presetKit.act(button, async () => {
+      discardPresetPreview();
+      const request = previewRequest;
+      try {
+        const result = await call(method, args);
+        if (request === previewRequest) onSuccess(result);
+      } catch (error) {
+        if (request !== previewRequest) return;
+        const message = String(error?.message ?? error);
+        presetKit.showError(message.startsWith('Error: ') ? message.slice(7) : message);
+      } finally {
+        // 失败的旧令牌也不再展示。新的选择不受迟到的请求影响。
+        if (request === previewRequest) renderScenes();
+        if (method !== 'previewPreset') await load();
+      }
+    });
+  }
+
   // 预览结果连同一次性令牌留在内存里：导入必须带同一个令牌，刷新页面即作废。
   let legacyPreview = null;
   // 用户在下拉里选了但还没确认的预设：刷新面板时不能把它重置回当前值。
@@ -560,31 +590,33 @@ function mount(ctx) {
   function renderScenes() {
     scenesBody.replaceChildren();
     if (!panelState || typeof panelState !== 'object' || panelState.pack === null || panelState.settings === undefined) {
-      scenesBody.append(ui.placeholder('没有挂载包：预设与面板偏好在挂载默认包后可用。'));
+      scenesBody.append(ui.placeholder('请先挂载一个包。默认包还支持切换预设。'));
       return;
     }
     const settings = panelState.settings;
     // 预设矩阵只属于默认包：壳在非默认包上隐藏它并拒绝相关 RPC，这里保持一致。
     const presetEditable = panelState.presetEditable !== false;
     if (presetEditable) {
+      scenesBody.append(ui.placeholder('切换预设前先预览，确认后可撤销。切换会保留各模块的开关设置，切回「自定义」时按这些开关生效。'));
+      const titleOf = (name) => panelState.presets.find((item) => item.name === name)?.title ?? name;
       const presetSelect = ui.select({
         value: wantedPreset,
         options: panelState.presets.map((item) => ({ value: item.name, label: item.title })),
         onChange: (value) => {
           wantedPreset = value;
           wantedDirty = true;
-          // 选择变了，旧预览的差异与一次性令牌都作废。
-          presetPreview = null;
+          // 选择变了，旧预览的差异与尚未返回的请求都作废。
+          discardPresetPreview();
           renderScenes();
         },
       });
       const previewButton = ui.button('预览切换', {
         size: 'sm',
         onClick: () =>
-          act(previewButton, async () => {
-            presetPreview = await call('previewPreset', [wantedPreset]);
-            renderScenes();
-            showOk(`已生成「${wantedPreset}」的预览：确认后才保存。`);
+          presetAction(previewButton, 'previewPreset', [wantedPreset], (next) => {
+            if (next.preset !== wantedPreset) return;
+            presetPreview = next;
+            presetKit.showOk('已生成「' + titleOf(next.preset) + '」的预览，确认后才保存。');
           }),
       });
       const presetRow = ui.rowbar();
@@ -594,21 +626,19 @@ function mount(ctx) {
           variant: 'danger',
           size: 'sm',
           onClick: () =>
-            act(undo, async () => {
-              await call('undoPreset');
+            presetAction(undo, 'undoPreset', [], () => {
               wantedDirty = false;
-              showOk('已撤销上一次预设切换。');
-              await load();
+              presetKit.showOk('已撤销上一次预设切换。');
             }),
         });
         presetRow.append(undo);
       }
-      scenesBody.append(presetRow);
+      scenesBody.append(presetRow, presetStatus);
 
       if (presetPreview) {
         const p = presetPreview;
         const lines = [
-          `从「${p.from}」切到「${p.to}」`,
+          `从「${titleOf(p.from)}」切到「${titleOf(p.to)}」`,
           `新挂载：${p.enabled.length === 0 ? '无' : p.enabled.join('、')}`,
           `不再挂载：${p.disabled.length === 0 ? '无' : p.disabled.join('、')}`,
           `工具新增：${p.toolsAdded.length === 0 ? '无' : p.toolsAdded.join('、')}`,
@@ -621,19 +651,18 @@ function mount(ctx) {
         const confirm = ui.button('确认切换', {
           variant: 'primary',
           size: 'sm',
-          onClick: () =>
-            act(confirm, async () => {
-              await call('applyPreset', [p.preset, p.token]);
-              presetPreview = null;
+          onClick: () => {
+            if (p !== presetPreview) return;
+            return presetAction(confirm, 'applyPreset', [p.preset, p.token], () => {
               wantedDirty = false;
-              showOk(`已切换到「${p.preset}」，可撤销。`);
-              await load();
-            }),
+              presetKit.showOk('已切换到「' + titleOf(p.preset) + '」，可撤销。');
+            });
+          },
         });
         const cancel = ui.button('取消', {
           size: 'sm',
           onClick: () => {
-            presetPreview = null;
+            discardPresetPreview();
             renderScenes();
           },
         });
@@ -642,7 +671,7 @@ function mount(ctx) {
         scenesBody.append(row);
       }
     } else {
-      scenesBody.append(ui.placeholder('这个包没有预设矩阵：预设与撤销不可用；模块开关与下面的语感偏好仍可调。'));
+      scenesBody.append(ui.placeholder('这个包不支持预设切换和撤销。'));
     }
 
     const rpSelect = ui.select({
@@ -1308,7 +1337,7 @@ function mountMemory(ctx) {
   maintenanceBody.append(maintenanceRow, importBox);
   maintenanceSection.append(maintenanceBody);
 
-  const settingsSection = ui.section('设置镜像', '显示壳当前有效值（只读）；要改请到授权面板。');
+  const settingsSection = ui.section('设置镜像', '这里仅显示当前值。面板偏好可在「场景与面板」里调整。' + MODULE_LOCATION);
   const settingsBody = ui.h('div');
   settingsSection.append(settingsBody);
 
@@ -1640,7 +1669,7 @@ function mountSocial(ctx) {
   const reviewBody = ui.h('div');
   reviewSection.append(reviewBody);
 
-  const settingsSection = ui.section('场景、隐私与预算', '保存后立即生效；模块开关请到授权面板。');
+  const settingsSection = ui.section('场景、隐私与预算', FAMILY_SETTINGS_HINT);
   const settingsBody = ui.h('div');
   settingsSection.append(settingsBody);
 
@@ -1908,7 +1937,7 @@ function mountEmotion(ctx) {
   searchRow.append(ui.field('查询', queryInput), searchButton);
   memoriesSection.append(searchRow, memoriesBody);
 
-  const settingsSection = ui.section('场景、保留期与预算', '保存后立即生效；模块开关请到授权面板。');
+  const settingsSection = ui.section('场景、保留期与预算', FAMILY_SETTINGS_HINT);
   const settingsBody = ui.h('div');
   settingsSection.append(settingsBody);
 
@@ -2068,7 +2097,7 @@ function mountCorpus(ctx) {
   const sourcesBody = ui.h('div');
   sourcesSection.append(sourcesBody);
 
-  const settingsSection = ui.section('场景、保留期与预算', '保存后立即生效；模块开关请到授权面板。');
+  const settingsSection = ui.section('场景、保留期与预算', FAMILY_SETTINGS_HINT);
   const settingsBody = ui.h('div');
   settingsSection.append(settingsBody);
 
@@ -2164,7 +2193,7 @@ function mountHumanizer(ctx) {
   const statusBody = ui.h('div');
   statusSection.append(statusBody);
 
-  const settingsSection = ui.section('场景与限制', '保存后立即生效；模块开关请到授权面板。');
+  const settingsSection = ui.section('场景与限制', FAMILY_SETTINGS_HINT);
   const settingsBody = ui.h('div');
   settingsSection.append(settingsBody);
 

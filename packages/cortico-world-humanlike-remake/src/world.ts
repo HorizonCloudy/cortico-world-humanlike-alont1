@@ -594,6 +594,7 @@ export class HumanlikeRemakeWorld implements World {
         /** 预览时的当前预设与包内容指纹：任一变了，这份差异与撤销目标就不再成立。 */
         readonly from: PresetName;
         readonly hash: string;
+        readonly effectsHash: string;
         readonly token: string;
         readonly expiresAt: number;
       }
@@ -4407,28 +4408,39 @@ export class HumanlikeRemakeWorld implements World {
     this.requireLedgerReadable();
     const requested = args[0];
     if (!isPresetName(requested)) throw new Error(`未知预设：${JSON.stringify(requested)}`);
-    const from = this.presetOf(pack);
-    const defaults = panelDefaults(pack.files, pack.playbook.panel);
-    const preview: PresetPreview = previewPreset(
-      { modules: pack.modules },
-      from,
-      requested,
-      this.moduleExplicitOf(pack),
-      this.moduleDefaultOf(defaults),
-    );
-    const token = this.issuePreviewToken(pack, requested, from);
-    const settings = this.panelSettings(pack);
+    const preview = this.presetEffects(pack, requested);
+    const token = this.issuePreviewToken(pack, preview);
     return {
       ...preview,
       preset: requested,
       token,
       expiresAt: new Date(this.presetPreview?.expiresAt ?? 0).toISOString(),
-      rpBoostEffect: rpBoostEffect(settings.rpBoost, requested, settings.customPrompt),
       note: '确认后只保存预设选择；独立开关一个都不改，切回自定义即恢复。',
     };
   }
 
-  private issuePreviewToken(pack: LoadedPack, preset: PresetName, from: PresetName): string {
+  /** 预览与确认共用同一份差异。成本显示等无关偏好不影响这次确认。 */
+  private presetEffects(pack: LoadedPack, requested: PresetName) {
+    const settings = this.panelSettings(pack);
+    const defaults = panelDefaults(pack.files, pack.playbook.panel);
+    const preview: PresetPreview = previewPreset(
+      { modules: pack.modules },
+      settings.preset,
+      requested,
+      this.moduleExplicitOf(pack),
+      this.moduleDefaultOf(defaults),
+    );
+    return {
+      ...preview,
+      rpBoostEffect: rpBoostEffect(settings.rpBoost, requested, settings.customPrompt),
+    };
+  }
+
+  private issuePreviewToken(
+    pack: LoadedPack,
+    preview: PresetPreview & { rpBoostEffect: ReturnType<typeof rpBoostEffect> },
+  ): string {
+    const preset = preview.to;
     this.panelSeq += 1;
     const token = createHash('sha256')
       .update(JSON.stringify([pack.playbook.id, pack.playbook.version, preset, this.panelSeq, this.clock.wallNow().toISOString()]))
@@ -4438,8 +4450,9 @@ export class HumanlikeRemakeWorld implements World {
       packId: pack.playbook.id,
       packVersion: pack.playbook.version,
       preset,
-      from,
+      from: preview.from,
       hash: this.packContentHash(pack),
+      effectsHash: sha256(stableJson(preview)),
       token,
       expiresAt: this.clock.wallNow().getTime() + PREVIEW_TTL_MS,
     };
@@ -4466,17 +4479,19 @@ export class HumanlikeRemakeWorld implements World {
       ) {
         throw new Error('预览令牌不匹配（或已用过、包已升级）：请重新预览这个预设');
       }
-      // 预览算的是「从 from 切到 requested」的差异：当前预设或包内容变了就得重算。
+      this.presetPreview = undefined;
+      // 当前预设或包内容变了就得重算。
       if (this.presetOf(pack) !== preview.from || this.packContentHash(pack) !== preview.hash) {
-        this.presetPreview = undefined;
         throw new Error('预览之后预设或包内容已经变了：请重新预览这个预设');
       }
-      if (this.clock.wallNow().getTime() > preview.expiresAt) {
-        this.presetPreview = undefined;
+      if (this.clock.wallNow().getTime() >= preview.expiresAt) {
         throw new Error('预览已过期：请重新预览');
       }
-      this.presetPreview = undefined;
-      const before = this.presetOf(pack);
+      const current = this.presetEffects(pack, requested);
+      if (sha256(stableJson(current)) !== preview.effectsHash) {
+        throw new Error('模块开关或语感设置改变了切换效果，请重新预览这个预设');
+      }
+      const before = current.from;
       this.ledger.setPanelValues(pack.playbook.id, { preset: requested }, this.clock.wallNow());
       this.presetUndo = {
         packId: pack.playbook.id,

@@ -241,6 +241,8 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 
 ## 授权面板
 
+在装订台打开「内容」里的「模块开关」就能逐项启停。要预览和切换预设，打开「设置」里的「场景与面板」。预设保留各模块的开关设置，切回「自定义」时按这些开关生效。
+
 `webui/client.js` 是预构建的浏览器端产物（无 import，`cortico.webUiClient` 指向它，`files` 带上 `webui`）。面板 id 为 `authorization`，提供：
 
 - 待确认列表：确认 / 拒绝；
@@ -449,7 +451,7 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 - **显式关闭永远优先**：预设矩阵选中的模块，只要被明确关过就不挂载；显式开启也不能把矩阵之外的模块加回来（light_chat 的矩阵因此保持为空；零工具的豁免模块不占名额，见上）。
 - **旧预设映射**：旧档的 custom/companion/group/strong_model 原名保留；旧 `rpBoost` 按旧世界的最终语义映射（`resolveRpBoost` + `custom.json` 的 `rpBoostMode`，见 #15 节），不是简单的 true→use/false→off；未知预设按 custom，显式模块开关（含 false）原样保留。
 - **首次明确启用且无旧配置**：preset=custom、rpBoost=use、compactTools=true、migrateLegacyData=false、customPrompt 为空。
-- **切换前预览**：`previewPreset` 列出模块与工具的增减、数据留存（不删任何档案）、网络与后台行为变化，并发出 5 分钟内有效的一次性令牌；`applyPreset` 带令牌才保存，只写 preset；`undoPreset` 回到上一次预设（撤销在本次启用期内有效，重启后不可用）。
+- **切换前预览**：`previewPreset` 列出模块与工具的增减、数据留存（不删任何档案）、网络与后台行为变化，并发出 5 分钟内有效的一次性令牌；`applyPreset` 带令牌才保存，只写 preset。包、当前预设或预览展示的切换效果发生变化时，必须重新预览。无关的显示偏好不会使预览失效。`undoPreset` 回到上一次预设（撤销在本次启用期内有效，重启后不可用）。
 - **面板字段**：preset、各模块 `enabled`、rpBoost（use/append/replace/off）、customPrompt（≤3000 字）、migrateLegacyData（只记录选择，导入流程另行）、compactTools（旧配置兼容，不增加顶层工具）、costPreview（成本预览开关；预览本身按有效选择估算模块/工具/前缀 token）。每项在 `panel/fields.yaml` 写明类型、默认、范围/枚举、说明、依赖、保存位置、隐私影响与恢复办法；`resetPanelValue` 逐项恢复默认。
 - **新预设的隐私策略**：light_chat/roleplay/daily/autonomous 不提供联网查词（network.search）、本机观察（local.*）与口风采集（state.write.voice）；light_chat/roleplay/daily 还不提供主动联系与闲置唤醒（proactive.contact）。被拦下的工具不出现在 `list` 与授权面板，也不登记待确认；安静预设下已登记的主动联系意图不再发送。旧预设与 custom 不额外收紧。
 - **rpBoost 与基础语感**：包根 `style` 指向 `style/base.md`。use 只用内置语感；append 内置 + 自定义；replace 有自定义时只用自定义；off 不用内置、只留自定义。strong_model 强制关闭内置语感。用户完全替代内置语感时，always.md 的提醒仍保留（它只放硬规则）。旧布尔 `rpBoost=true` 在有自定义提示词时映射成 append（不静默丢弃它），没有时才是 use；未知值一律 off。面板与切换预览会显示当前模式会不会真的用上自定义提示词。

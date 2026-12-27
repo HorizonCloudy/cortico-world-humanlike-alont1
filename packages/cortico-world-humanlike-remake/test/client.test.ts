@@ -220,7 +220,7 @@ test('场景面板：未确认的预设选择不被刷新重置；选择变化�
       buttons.set(label, options ?? {});
       return taggedNode('button');
     },
-    msgline: () => taggedNode(),
+    msgline: () => taggedNode('status'),
     pill: () => taggedNode(),
     placeholder: () => taggedNode(),
     input: () => taggedNode(),
@@ -258,15 +258,22 @@ test('场景面板：未确认的预设选择不被刷新重置；选择变化�
     cost: null,
     undoAvailable: false,
   };
+  let previewWait: Promise<void> | undefined;
   const ctx = {
     ui,
     root: taggedNode(),
     invoke: async (method: string) => {
       if (method === 'panel') return panelReply;
+      if (method === 'applyPreset') {
+        const error = new Error('Error: 模块开关改变，请重新预览');
+        error.name = 'WebUiInvokeError';
+        throw error;
+      }
       if (method === 'state') {
         return { pack: { id: 'p', version: '1.0.0' }, enablement: 'e', clock: 'c', ledgerError: null, pendingError: null };
       }
       if (method === 'previewPreset') {
+        await previewWait;
         return {
           from: 'custom',
           to: 'daily',
@@ -307,6 +314,29 @@ test('场景面板：未确认的预设选择不被刷新重置；选择变化�
   assert.ok(containsTag(scenes!, 'pre'), '预览行已渲染');
   presetSelect()?.options.onChange?.('roleplay');
   assert.ok(!containsTag(scenes!, 'pre'), '改变选择后旧预览不再显示');
+
+  // 请求发出后切到另一个选项，再让旧请求返回。
+  presetSelect()?.options.onChange?.('daily');
+  let release!: () => void;
+  previewWait = new Promise<void>((resolve) => { release = resolve; });
+  const pending = buttons.get('预览切换')?.onClick?.();
+  presetSelect()?.options.onChange?.('roleplay');
+  release();
+  await pending;
+  assert.equal(presetSelect()?.options.value, 'roleplay');
+  assert.ok(!containsTag(scenes!, 'pre'), '迟到的 daily 预览不能在 roleplay 下重新出现');
+
+  presetSelect()?.options.onChange?.('daily');
+  await buttons.get('预览切换')?.onClick?.();
+  const statusText = (node: TaggedNode): string =>
+    node.tag === 'status' ? node.textContent : node.children.map(statusText).join('');
+  assert.match(statusText(scenes), /日常陪伴/);
+  await buttons.get('取消')?.onClick?.();
+  assert.doesNotMatch(statusText(scenes), /已生成/);
+  await buttons.get('预览切换')?.onClick?.();
+  await buttons.get('确认切换')?.onClick?.();
+  assert.ok(!containsTag(scenes, 'pre'), '失败后不能继续点原来的一次性确认');
+  assert.equal(statusText(scenes), '模块开关改变，请重新预览', '场景面板只显示原因与补救办法');
 });
 
 test('旧档导入控件：预览 → 带令牌导入 → 回滚，都调已有的 RPC', async () => {

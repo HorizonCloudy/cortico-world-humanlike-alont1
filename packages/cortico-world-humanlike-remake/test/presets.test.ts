@@ -328,6 +328,58 @@ async function importLegacyPreset(h: DefaultHarness, preset: PresetName): Promis
   assert.equal(settingsJson(h).panel[DEFAULT_PACK_ID].preset, preset);
 }
 
+test('预设差异依赖模块开关，预览后关闭目标模块会拒绝旧确认，重读后可保存和撤销', async (t) => {
+  const h = await harness(t, { readTools: ALL_READ_TOOLS });
+  const read = () => invokePanel(h, 'previewPreset', ['daily']) as Promise<{
+    enabled: string[]; toolsAdded: string[]; token: string;
+  }>;
+  const shown = await read();
+  assert.ok(shown.enabled.includes('feeling'));
+  assert.ok(shown.toolsAdded.includes('feeling_now'));
+  await invokePanel(h, 'setModule', [{ key: 'feeling.enabled', enabled: false }]);
+  const before = readFileSync(h.settingsPath, 'utf8');
+  const stale = () => invokePanel(h, 'applyPreset', ['daily', shown.token]);
+  await assert.rejects(stale, /重新预览/);
+  assert.equal(readFileSync(h.settingsPath, 'utf8'), before);
+  await invokePanel(h, 'setModule', [{ key: 'feeling.enabled', enabled: true }]);
+  await assert.rejects(stale, /令牌不匹配/);
+  await invokePanel(h, 'setModule', [{ key: 'feeling.enabled', enabled: false }]);
+  const current = await read();
+  assert.ok(!current.enabled.includes('feeling'));
+  assert.ok(!current.toolsAdded.includes('feeling_now'));
+  await invokePanel(h, 'applyPreset', ['daily', current.token]);
+  assert.equal(settingsJson(h).panel[DEFAULT_PACK_ID].preset, 'daily');
+  await invokePanel(h, 'undoPreset');
+  const modules = await invokePanel(h, 'modules') as Array<{ key: string; enabled: boolean }>;
+  assert.equal(modules.find((m) => m.key === 'feeling.enabled')?.enabled, false);
+});
+
+test('预设预览的语感说明变化要重读，不影响预览的成本开关无需重读', async (t) => {
+  const h = await harness(t);
+  const read = () => invokePanel(h, 'previewPreset', ['daily']) as Promise<{ token: string }>;
+  const old = await read();
+  await invokePanel(h, 'setPanelValue', [{ key: 'rpBoost', value: 'append' }]);
+  await assert.rejects(() => invokePanel(h, 'applyPreset', ['daily', old.token]), /重新预览/);
+  const next = await read();
+  await invokePanel(h, 'setPanelValue', [{ key: 'customPrompt', value: '说一句就好' }]);
+  await assert.rejects(() => invokePanel(h, 'applyPreset', ['daily', next.token]), /重新预览/);
+  const same = await read();
+  await invokePanel(h, 'setPanelValue', [{ key: 'costPreview', value: false }]);
+  await invokePanel(h, 'applyPreset', ['daily', same.token]);
+  const saved = settingsJson(h).panel[DEFAULT_PACK_ID];
+  assert.equal(saved.preset, 'daily');
+  assert.equal(saved.costPreview, false);
+  assert.equal(saved.customPrompt, '说一句就好');
+});
+
+test('预设预览恰好满五分钟时不能再保存', async (t) => {
+  const clock = new ManualClock();
+  const h = await harness(t, { clock });
+  const { token } = await invokePanel(h, 'previewPreset', ['daily']) as { token: string };
+  clock.advance(5 * 60_000);
+  await assert.rejects(() => invokePanel(h, 'applyPreset', ['daily', token]), /已过期/);
+});
+
 test('预览之后预设被别的操作改过：旧令牌算不出这次的差异，必须重新预览', async (t) => {
   const h = await harness(t, { readTools: ALL_READ_TOOLS });
   const daily = (await invokePanel(h, 'previewPreset', ['daily'])) as Record<string, any>;
