@@ -241,6 +241,8 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 
 ## 授权面板
 
+在装订台打开「内容」里的「模块开关」就能逐项启停。要预览和切换预设，打开「设置」里的「场景与面板」。预设保留各模块的开关设置，切回「自定义」时按这些开关生效。
+
 `webui/client.js` 是预构建的浏览器端产物（无 import，`cortico.webUiClient` 指向它，`files` 带上 `webui`）。面板 id 为 `authorization`，提供：
 
 - 待确认列表：确认 / 拒绝；

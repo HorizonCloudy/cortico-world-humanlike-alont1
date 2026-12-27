@@ -503,7 +503,18 @@ test('原分区按内容地图进抽屉：授权的安全去设置、待确认�
     doc,
   });
   const root = doc.getElementById('root') as HTMLElement;
-  const snapshot = deskSnapshot({ ...CALM, pack: { id: 'p', version: '1.0.0' } }, EMPTY);
+  const facts = {
+    ...CALM,
+    pack: { id: 'p', version: '1.0.0' },
+    families: {
+      memory: 'p@1.0.0/memory',
+      social: 'p@1.0.0/social',
+      emotion: 'p@1.0.0/emotion',
+      corpus: 'p@1.0.0/corpus',
+      humanizer: 'p@1.0.0/humanizer',
+    },
+  };
+  const snapshot = deskSnapshot(facts, EMPTY);
   const ctx = {
     ui,
     root,
@@ -543,6 +554,18 @@ test('原分区按内容地图进抽屉：授权的安全去设置、待确认�
   assert.deepEqual(homeOf('待确认'), ['waiting'], '待确认去等你');
   assert.deepEqual(homeOf('已授权'), ['records'], '已授权去记录');
   assert.deepEqual(homeOf('模块开关'), ['content'], '模块开关去内容');
+  assert.deepEqual(homeOf('场景与面板'), ['settings']);
+  const contentTitle = DESK_HANDLE_SPECS.find((item) => item.id === 'content')?.title;
+  assert.ok(contentTitle);
+  for (const title of ['场景与面板', '设置镜像', '场景、隐私与预算', '场景、保留期与预算', '场景与限制']) {
+    const heads = [...root.querySelectorAll('.bd-drawer--settings .sectionhead')]
+      .filter((head) => head.querySelector('h4')?.textContent === title);
+    assert.equal(heads.length, title === '场景、保留期与预算' ? 2 : 1, title);
+    for (const head of heads) {
+      const hint = head.querySelector('.sectiondesc')?.textContent ?? '';
+      assert.ok(hint.includes('「' + contentTitle + '」') && hint.includes('模块开关'), title + '：' + hint);
+    }
+  }
   assert.deepEqual(homeOf('旧档导入'), ['waiting'], '旧档导入去等你');
   assert.deepEqual(homeOf('授予 A 级授权'), ['waiting'], '授予 A 级授权去等你');
   assert.deepEqual(homeOf('已安装包'), ['content'], '已安装包去内容');
