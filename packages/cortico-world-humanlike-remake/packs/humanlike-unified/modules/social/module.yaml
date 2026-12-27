@@ -1,0 +1,132 @@
+# 目标形态草稿：social 模块定义（RFC 0.1 的 ModuleDef + 现行第 1 版的挂载字段）。
+# callers 按第 74 号与 ADR 0008（缺省 model）。提示见 playbook.yaml 的 prompts 挂载（owner: social）。
+# 状态命名空间：humanlike-unified/social（按人按群分作用域；卸载不删档）。
+# 旧包 humanlike-social/social 的档按第 70 号「旧状态键读旧兜底、迁移一次、保留不删」处理。
+id: social
+version: '0.1.0'
+name: 社交画像
+description: >-
+  从聊天里统计人物与群的画像、话题、梗与黑话，审核批准后把印象注入当轮附注。
+  默认零模型调用、零联网。
+
+when: [speaker_known]
+unless: []
+inject: [turn_event, tool_receipt]
+priority: 55
+enabledBy: social.enabled
+reads: [social.scene, social.optOut, social.retentionDays, social.promptBudget]
+settings: settings.yaml
+
+tools:
+  - id: social_observe
+    implementation: builtin.social_observe
+    description: 统计当前会话的历史来信（零模型、零联网），积累人物与群的画像、话题与梗候选。
+    callers: [model]
+    permissions: [state.write.social]
+    input:
+      type: object
+      properties:
+        limit:
+          type: integer
+          description: 最多读多少条历史来信（1~2000，默认 500）；只读当前会话、当轮之前的来信
+      additionalProperties: false
+    output: {text: string}
+  - id: social_profile
+    implementation: builtin.social_profile
+    description: 看当前对话对象的画像；群聊只看群级摘要。
+    callers: [model]
+    permissions: [session.read.social]
+    input:
+      type: object
+      properties:
+        person:
+          type: string
+          description: 当前会话里实际发言人的稳定 id；不填时私聊默认对方、群聊只看群级
+      additionalProperties: false
+    output: {text: string}
+  - id: social_recall
+    implementation: builtin.social_recall
+    description: 按问题检索已经批准的印象与词条。
+    callers: [model]
+    permissions: [session.read.social]
+    input:
+      type: object
+      properties:
+        query: {type: string}
+        k: {type: integer}
+      required: [query]
+      additionalProperties: false
+    output: {text: string}
+  - id: social_review
+    implementation: builtin.social_review
+    description: 看等待批准的梗、黑话候选队列。
+    callers: [model]
+    permissions: [session.read.social]
+    input:
+      type: object
+      properties:
+        k: {type: integer}
+      additionalProperties: false
+    output: {text: string}
+  - id: social_approve
+    implementation: builtin.social_approve
+    description: 批准一条候选词条（可补释义 meaning）；批准后才进提示词。
+    callers: [model]
+    permissions: [state.write.social]
+    input:
+      type: object
+      properties:
+        id: {type: string}
+        meaning: {type: string}
+      required: [id]
+      additionalProperties: false
+    output: {text: string}
+  - id: social_reject
+    implementation: builtin.social_reject
+    description: 拒绝一条候选词条；同一个词不再提议。
+    callers: [model]
+    permissions: [state.write.social]
+    input:
+      type: object
+      properties:
+        id: {type: string}
+      required: [id]
+      additionalProperties: false
+    output: {text: string}
+  - id: social_forget
+    implementation: builtin.social_forget
+    description: '删除社交档案：按人删除，或 all: true 清空全部（不可恢复）。'
+    callers: [model]
+    permissions: [data.delete.social]
+    input:
+      type: object
+      properties:
+        person:
+          type: string
+          description: 当前私聊对话对象的稳定 id；群聊里必须显式指出当前发言人
+        all:
+          type: boolean
+          description: true 时清空全部社交档案（不可恢复）
+      additionalProperties: false
+    output: {text: string}
+  - id: social_export
+    implementation: builtin.social_export
+    description: 导出当前私聊对象的社交档案。
+    callers: [model]
+    permissions: [session.read.social]
+    input:
+      type: object
+      properties:
+        person: {type: string}
+      additionalProperties: false
+    output: {text: string}
+  - id: social_stats
+    implementation: builtin.social_stats
+    description: 看社交档案的统计信息。
+    callers: [model]
+    permissions: [session.read.social]
+    input:
+      type: object
+      properties: {}
+      additionalProperties: false
+    output: {text: string}

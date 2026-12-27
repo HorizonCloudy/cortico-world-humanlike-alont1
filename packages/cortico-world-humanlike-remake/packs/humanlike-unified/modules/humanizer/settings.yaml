@@ -1,0 +1,82 @@
+# 目标形态草稿：humanizer 的设置字段（RFC 0.1 的 Fields / Field）。
+# 内容来自现行 humanlike-humanizer 的面板字段；键名改成 RFC 写法（description → help、
+# values → options、dependsOn → enabledWhen）。storage / privacy / recover 沿用。
+fields:
+  - key: enabled
+    type: boolean
+    label: 口风校准
+    default: false
+    help: >-
+      统计你自己最近回复里的 16 类 AI 腔特征，生成一行校准提示，随当轮附注注入。
+      纯提示词模块：零工具、零模型调用、零联网。启用模块即同意它读取本会话档案生成附注
+      （只读附注没有工具可授权，模块开关就是同意方式）。
+      默认关闭；关闭后不统计、不注入，已有档案不删。
+    storage: 壳的 settings.json（modules 段，键含包 id）
+    privacy: >-
+      维护时读事件库里的新事件，但只取自己发出的回复（qq.self、qq.sent+outbound、主动联系）；
+      他人的来信正文从不进入统计。档案按谈话键与模型家族保存计数、权重、样本数、模型名与时间，
+      不含原文，写在壳自己的状态目录（state/humanlike-unified/humanizer）；
+      每轮附注只读当前谈话的那一份。不调模型、不联网、不读本机。
+    recover: 在面板里重新打开即可；已有档案与面板值不受影响。
+  - key: scene
+    type: enum
+    label: 场景预设
+    default: default
+    options: [default, group, private, quiet]
+    enabledWhen: humanizer.enabled
+    help: >-
+      同包内的面板预设（原 -scene 版并进这里）：default 私聊与群聊都注入；group 只在群聊；private 只在私聊；
+      quiet 完全不注入。场景与谈话种类不符（或 quiet）时，模块的静态说明与这一行校准一起收掉。
+      只影响注入，不影响统计与档案。
+    storage: 壳的 settings.json（panel 段，键含包 id）
+    privacy: 只决定注入哪些内容；不改变读取范围，不联网、不采集。
+    recover: 选回 default 即可。
+  - key: retentionDays
+    type: number
+    label: 保留天数
+    default: 180
+    min: 7
+    max: 3650
+    enabledWhen: humanizer.enabled
+    help: >-
+      超过这些天没有更新的按谈话档案，在下次统计或面板操作时清理；读路径只过滤，
+      不返回超期内容。清理后不可检索，也不可恢复。
+    storage: 壳的 settings.json（panel 段，键含包 id）
+    privacy: 保留期越长，本机上留的统计档案越多；数据从不离开本机。
+    recover: 改回 180 并保存；已清理的档案不会回来。
+  - key: minSamples
+    type: number
+    label: 多少条回复后才提示
+    default: 2
+    min: 1
+    max: 20
+    enabledWhen: humanizer.enabled
+    help: >-
+      样本太少时不写提示，避免一条误判影响口气。只统计已归档的自己回复。
+    storage: 壳的 settings.json（panel 段，键含包 id）
+    privacy: 只决定何时显示提示，不改变读取范围。
+    recover: 改回 2 并保存。
+  - key: maxTells
+    type: number
+    label: 一行里最多列几条
+    default: 3
+    min: 1
+    max: 6
+    enabledWhen: humanizer.enabled
+    help: >-
+      校准提示最多列几种最明显的 AI 腔特征；越少越聚焦，越多越像检查清单。
+    storage: 壳的 settings.json（panel 段，键含包 id）
+    privacy: 只限制提示内容，不改变读取范围。
+    recover: 改回 3 并保存。
+  - key: promptBudget
+    type: number
+    label: 提示预算（字）
+    default: 120
+    min: 40
+    max: 240
+    enabledWhen: humanizer.enabled
+    help: >-
+      一行校准提示的硬上限（含标点）；超出直接截断，不拆成多行。
+    storage: 壳的 settings.json（panel 段，键含包 id）
+    privacy: 只限制注入长度，不改变读取范围。
+    recover: 改回 120 并保存。
