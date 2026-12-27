@@ -28,7 +28,7 @@ import {
   ruleStateRefs,
   ruleTriggerTokens,
 } from '../src/rules.ts'
-import type { RuleAction, RuleDeclaration, RuleLimits, RuleProblem } from '../src/rules.ts'
+import type { RuleDeclaration, RuleLimits, RuleProblem } from '../src/rules.ts'
 import { readStateDeclaration } from '../src/state.ts'
 import type { StateDeclaration } from '../src/state.ts'
 
@@ -63,12 +63,6 @@ const readRule = (
   map: ReadonlyMap<string, StateDeclaration> = declarationsOf(energy, mood, notes, awake),
   ids: Set<string> = new Set(),
 ) => readRuleDeclaration(raw, ids, map, 'rules[0]')
-
-const action = (raw: unknown): RuleAction => {
-  const result = readRule({ id: 'r1', actions: [raw] })
-  assert.equal(result.problems.length, 0, JSON.stringify(result.problems))
-  return result.rule!.actions[0]!
-}
 
 const rule = (raw: Record<string, unknown>): RuleDeclaration => {
   const result = readRule({ id: 'r1', ...raw })

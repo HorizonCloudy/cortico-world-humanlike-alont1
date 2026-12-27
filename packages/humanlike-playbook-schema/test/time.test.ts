@@ -26,8 +26,6 @@ import {
   type ValidationResult,
 } from '../src/index.ts'
 
-const MINUTE = 60_000
-
 const mood: StateDeclaration = {
   name: 'mood',
   type: 'enum',

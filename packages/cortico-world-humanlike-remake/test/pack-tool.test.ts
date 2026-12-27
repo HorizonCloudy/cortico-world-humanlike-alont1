@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { PACK_IMPLEMENTATION, REVIEWED_TOOL_CONTEXT_KEYS, TOOL_HARD_LIMITS } from 'humanlike-playbook-schema';
-import { AUTHORIZATION_PANEL, readPackDirectory } from '../src/index.ts';
+import { readPackDirectory } from '../src/index.ts';
 import { reviewedContext } from '../src/reviewed/entry.ts';
 import { IsolationStore } from '../src/reviewed/isolation.ts';
 import { contentHashOf } from '../src/reviewed/manifest.ts';
