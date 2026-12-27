@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { validatePack } from 'humanlike-playbook-schema';
 import type { ToolOutcome } from 'cortico/core/types.ts';
 import { AuthorizationLedger, HumanlikeRemakeWorld, loadPack, moduleSwitchKey, sessionScope } from '../src/index.ts';
@@ -28,6 +28,7 @@ import {
   DEFAULT_PACK_DIR,
   DEFAULT_PACK_ID,
   DEFAULT_PACK_VERSION,
+  GROUP_SENDER,
   GROUP_SESSION,
   MODULE_MARKERS,
   READ_TOOLS,
@@ -734,7 +735,42 @@ test('回执范围：从私聊切到工作场景，只读换号重跑不带走�
   assert.match(textOf(await lookup('private-read')), /蓝叶标记/, '相同范围仍可取回原结果');
 });
 
+/** 保留真实的授权和写入路径，只统计交情更新实现实际收到几次调用。 */
+function countAffinityUpdates(t: TestContext): () => number {
+  const update = IMPLEMENTATIONS.get('builtin.affinity_update');
+  assert.ok(update);
+  const run = t.mock.method(update, 'run');
+  return () => run.mock.callCount();
+}
+
+test('回执范围：同群换人，原号和新号都不能重复写入群印象', async (t) => {
+  const runs = countAffinityUpdates(t);
+  const h = await harness(t, { scopes: [GROUP_SESSION] });
+  const session = GROUP_SESSION;
+  const args = { group: GROUP_SENDER, groupNote: '群印象标记' };
+  await askGroup(h, '大家好');
+  const first = await authorizeAndExec(h, 'affinity', 'affinity_update', args, {
+    session, operationId: 'op-group',
+  });
+  assert.match(first.after, /记下了群.*群印象标记/);
+  assert.equal(runs(), 1);
+
+  // 仍是同一个群，同一份参数对第二人也有效，只有发言人改变。
+  await pushIncoming(h.host, '我也来啦', {
+    senderKey: GROUP_SENDER, sessionKey: session, meta: { sender: { openid: 'u-c' } },
+  });
+  await h.host.renderNext();
+  for (const operationId of ['op-group-do', 'op-group-next']) {
+    const retry = await exec(h, 'affinity', 'affinity_update', args, { session, operationId });
+    assert.equal(isFailed(retry), true, textOf(retry));
+    assert.match(textOf(retry), /作用域/);
+    assert.doesNotMatch(textOf(retry), /记下了|群印象标记|op-group-do/);
+    assert.equal(runs(), 1, '换人重投没有再次调用写入实现');
+  }
+});
+
 test('回执范围：会写入的工具换新操作号跨范围仍被拒，存下的交情不被覆盖', async (t) => {
+  const runs = countAffinityUpdates(t);
   const h = await harness(t);
   await askPrivate(h, '在吗');
   const target = { person: 'u-a' };
@@ -759,6 +795,7 @@ test('回执范围：会写入的工具换新操作号跨范围仍被拒，存�
   assert.equal(isFailed(readBack), false, textOf(readBack));
   assert.match(textOf(readBack), /蓝叶标记/);
 
+  assert.equal(runs(), 1);
   // 拒绝的投递没有执行：账本里没有它的回执，档案也没有第二次写入。
   const receiptsPath = join(h.dataDir, 'humanlike-remake', 'receipts.json');
   const receipts = JSON.parse(readFileSync(receiptsPath, 'utf8')) as {
@@ -781,6 +818,7 @@ test('回执范围：会写入的工具换新操作号跨范围仍被拒，存�
 
 test('回执范围：旧档没有范围标签，会写入的工具换新操作号照旧被拒', async (t) => {
   const h = await harness(t, { start: false });
+  const runs = countAffinityUpdates(t);
   const legacyArgs = { person: 'u-a', note: '旧档标记' };
   const dedupeKey = createHash('sha256')
     .update(stableJson(['humanlike-default', DEFAULT_PACK_VERSION, 'affinity', 'affinity_update', SESSION_A, legacyArgs]))
@@ -798,11 +836,14 @@ test('回执范围：旧档没有范围标签，会写入的工具换新操作�
   // 走一次真实的 B 级确认流程拿到授权；确认之后，同一内容的重写仍被旧档回执挡住。
   const legacy = await authorizeAndExec(h, 'affinity', 'affinity_update', legacyArgs, { operationId: 'op-legacy' });
   assert.match(legacy.after, /作用域/);
-  assert.doesNotMatch(legacy.after, /记下了/);
+  assert.doesNotMatch(legacy.after, /记下了|旧档的结果|op-old-update/);
+  assert.equal(runs(), 0);
   // 同一操作号：同样被拒。
-  const original = await exec(h, 'affinity', 'affinity_update', legacyArgs, { operationId: 'op-legacy-do' });
+  const original = await exec(h, 'affinity', 'affinity_update', legacyArgs, { operationId: 'op-old-update' });
   assert.equal(isFailed(original), true, textOf(original));
   assert.match(textOf(original), /作用域/);
+  assert.doesNotMatch(textOf(original), /记下了|旧档的结果/);
+  assert.equal(runs(), 0);
   // 旧档的「成功」没有落进档案：本地没有这次写入的数据，也不返回旧档正文。
   const readBack = await exec(h, 'affinity', 'affinity_lookup', { person: 'u-a' }, { operationId: 'op-legacy-read' });
   assert.match(textOf(readBack), /还没有 u-a 的交情记录/);

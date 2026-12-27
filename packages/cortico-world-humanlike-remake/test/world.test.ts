@@ -2691,25 +2691,29 @@ test('回执范围：群聊换人只读换号重跑各拿各的结果，原发�
   assert.equal(runs, 2, '甲的同范围新号复用原文，不重跑');
 });
 
-test('回执范围：重启后只读换新操作号重新执行，原操作号照旧拒绝', async (t) => {
-  let runs = 0;
-  const implementations = overrideImplementation(async () => {
-    runs += 1;
-    return { text: `第${runs}次执行的结果` };
+async function checkRestartedLookup(t: TestContext, scenario: 'no-mail' | 'same-speaker') {
+  const calls: string[][] = [];
+  const implementations = overrideImplementation(async (_args, ctx) => {
+    calls.push([...ctx.speakerIds]);
+    return { text: `第${calls.length}次执行的结果` };
   });
   const h = await harness(t, { grants: [{ toolId: 'lookup_local' }], implementations });
-  await pushIncoming(h.host, '蓝灯是什么意思？', {
-    senderKey: 'private:a', sessionKey: 'sess-1', meta: { senderId: 'a' },
-  });
-  await h.host.renderNext();
-  assert.match(textOf(await callExec(h.world, { ...baseExec, operationId: 'op-restart-a' })), /第1次执行的结果/);
-  // 会话里混入第二个私聊对象，之后重启：内存里的累计来源清空。
-  await pushIncoming(h.host, '蓝灯是什么意思？', {
-    senderKey: 'private:b', sessionKey: 'sess-1', meta: { senderId: 'b' },
-  });
-  await h.host.renderNext();
+  const send = async (host: FakeHost, senderId: string) => {
+    await pushIncoming(host, '蓝灯是什么意思？', {
+      senderKey: `private:${senderId}`, sessionKey: 'sess-1', meta: { senderId },
+    });
+    await host.renderNext();
+  };
+  const query = (world: HumanlikeRemakeWorld, operationId: string) =>
+    callExec(world, { ...baseExec, operationId });
+
+  // 先收到乙的信再由甲查询，重启后甲仍是发言人，但累计来源从乙和甲变成了只有甲。
+  if (scenario === 'same-speaker') await send(h.host, 'b');
+  await send(h.host, 'a');
+  assert.match(textOf(await query(h.world, 'op-restart-a')), /第1次执行的结果/);
+  assert.deepEqual(calls, [['a']]);
+  if (scenario === 'no-mail') await send(h.host, 'b');
   await h.world.stop();
-  // 模拟重启：同一 dataDir 与 botDir 先后 start 两个实例；重启后不再有新来信。
   const second = new HumanlikeRemakeWorld({
     cfg: h.cfg,
     botDir: h.botDir,
@@ -2719,25 +2723,33 @@ test('回执范围：重启后只读换新操作号重新执行，原操作号�
     implementations,
   });
   t.after(async () => second.stop());
-  await second.start(h.host);
-  const query = (world: HumanlikeRemakeWorld, operationId: string) =>
-    callExec(world, { ...baseExec, operationId });
+  const host = makeFakeHost();
+  await second.start(host);
+  if (scenario === 'same-speaker') await send(host, 'a');
 
   // 只读工具换新操作号：放行重新执行，拿到的是重启后这一次算出的结果。
   const fresh = await query(second, 'op-restart-b');
   assert.equal(isFailed(fresh), false, textOf(fresh));
   assert.match(textOf(fresh), /第2次执行的结果/);
   assert.doesNotMatch(textOf(fresh), /第1次执行的结果|op-restart-a/);
-  assert.equal(runs, 2, '只读换号恰好重跑一次');
+  assert.deepEqual(calls, [['a'], scenario === 'same-speaker' ? ['a'] : []]);
   // 同一操作号跨重启：照旧拒绝，不回放旧正文也不执行。
   const original = await query(second, 'op-restart-a');
   assert.doesNotMatch(textOf(original), /第1次执行的结果|op-restart-a/);
   assert.ok(isFailed(original));
   assert.match(textOf(original), /作用域/);
-  assert.equal(runs, 2);
+  assert.equal(calls.length, 2);
   // 重跑留下的回执属于重启后的范围：同范围再投新操作号复用它，不再执行。
   const again = await query(second, 'op-restart-c');
   assert.equal(isFailed(again), false, textOf(again));
   assert.equal(textOf(again), textOf(fresh), '重启后范围的成功回执照常复用');
-  assert.equal(runs, 2);
+  assert.equal(calls.length, 2);
+}
+
+test('回执范围：重启后尚无来信，只读换新操作号重新执行，原操作号照旧拒绝', async (t) => {
+  await checkRestartedLookup(t, 'no-mail');
+});
+
+test('回执范围：重启后原发言人再来信，来源范围变化时只读换号重新执行', async (t) => {
+  await checkRestartedLookup(t, 'same-speaker');
 });
