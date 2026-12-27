@@ -16,6 +16,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import type { PackFile, ScopeDescriptor } from 'humanlike-playbook-schema';
 import { validatePack } from 'humanlike-playbook-schema';
+import { parse } from 'yaml';
 import {
   TOOL_EXPORT,
   TOOL_IMPORT,
@@ -212,6 +213,49 @@ const PACK = {
   modules: ['modules/lookup/module.yaml'],
 };
 
+test('第 1 版编辑、保存、导出再安装保留扩展数据，不把数据里的 flows 或 callers 当声明', async (t) => {
+  const shellApi = await loadShell(t);
+  if (shellApi === undefined) return;
+  const shop = await harness(t);
+  const shell = shellHarness(t, shellApi);
+  const file = 'modules/lookup/module.yaml';
+  const extra = 'x-note: {flows: example, callers: [sample]}';
+  const source = templateFiles('minimal').map((item) =>
+    item.path === file || item.path === 'playbook.yaml'
+      ? { ...item, text: item.text + extra + '\n' }
+      : item,
+  );
+  writeDraft(shop.draftsRoot, 'legacy', source);
+  const panel = shop.world.webUi();
+  assert.ok(panel.invoke);
+  const read = await panel.invoke('editor', 'read', [{ name: 'legacy' }]) as { hash: string };
+  const saved = await panel.invoke('editor', 'save', [{
+    name: 'legacy', expectedHash: read.hash,
+    edits: [
+      { file: 'playbook.yaml', key: 'version', value: '0.2.0' },
+      { file, key: 'priority', value: 15 },
+    ],
+  }]) as { ok: boolean };
+  assert.equal(saved.ok, true, JSON.stringify(saved));
+
+  const exported = await call(shop.world, TOOL_EXPORT, { draft: 'legacy', out: 'legacy.bundle.json' });
+  assert.equal(isFailed(exported), false, textOf(exported));
+  const imported = await call(shop.world, TOOL_IMPORT, { bundle: 'legacy.bundle.json', name: 'restored' });
+  assert.equal(isFailed(imported), false, textOf(imported));
+  const plan = shell.manager.plan(join(shop.draftsRoot, 'restored'));
+  assert.ok(plan.ok, plan.ok ? '' : plan.reason);
+  const result = shell.manager.apply(plan.proposal, plan.proposal.confirmToken);
+  assert.ok(result.ok, result.reason);
+  const installed = shellApi.readPackDirectory(join(shell.userRoot, 'idiom-local'));
+  for (const path of ['playbook.yaml', file]) {
+    const text = installed.find((item) => item.path === path)?.text;
+    assert.ok(text, path);
+    const doc = parse(text);
+    assert.deepEqual(doc['x-note'], { flows: 'example', callers: ['sample'] }, path);
+    assert.equal(path === file ? doc.priority : doc.version, path === file ? 15 : '0.2.0');
+  }
+});
+
 interface BadCase {
   readonly label: string;
   readonly files: PackFile[];
@@ -226,6 +270,20 @@ function badCases(): BadCase[] {
     {
       label: 'schema-version',
       files: edit('playbook.yaml', (text) => text.replace('schemaVersion: 1', 'schemaVersion: 9')),
+    },
+    {
+      label: 'root-flows',
+      files: edit('playbook.yaml', (text) => text + 'flows: []\n'),
+    },
+    {
+      label: 'module-flows',
+      files: edit('modules/lookup/module.yaml', (text) => text + 'flows: null\n'),
+    },
+    {
+      label: 'tool-callers',
+      files: edit('modules/lookup/module.yaml', (text) => text.replace(
+        '    implementation:', '    callers: [flow]\n    implementation:',
+      )),
     },
     {
       label: 'host-api',

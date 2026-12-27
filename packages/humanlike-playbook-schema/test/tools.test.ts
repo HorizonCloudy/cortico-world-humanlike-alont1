@@ -332,6 +332,28 @@ const declarativeLines = [
   "    result: '精力 {{state.energy}} / {{input.amount}}'",
 ]
 
+test('第 1 版两种工具写 callers 都定位到相应条目，不把仅流程工具误当成模型工具', () => {
+  const implementations = new Map([['builtin.local_dictionary', { permissions: [] }]])
+  for (const value of ['[flow]', '[model]', '[]', 'null']) {
+    const files = packWith([
+      ...declarativeLines,
+      '    callers: ' + value,
+      '  - id: lookup_local',
+      '    implementation: builtin.local_dictionary',
+      '    permissions: []',
+      '    callers: ' + value,
+    ])
+    const result = validatePack({ files }, { implementations })
+    assert.equal(result.ok, false)
+    if (result.ok) continue
+    assert.deepEqual(result.issues.map((issue) => [issue.code, issue.file, issue.field]), [
+      [ERROR_CODES.TOOL_SHAPE, 'modules/m1/module.yaml', 'tools[0].callers'],
+      [ERROR_CODES.TOOL_SHAPE, 'modules/m1/module.yaml', 'tools[1].callers'],
+    ])
+    assert.ok(result.issues.every((issue) => issue.message.includes('第 1 版')))
+  }
+})
+
 test('包校验：只有声明式工具的模块仍算「有工具」（回执注入与规则载体都认）', () => {
   const ok = validatePack(
     { files: packWith([...declarativeLines, 'rules:', '  - id: r1', '    when: always', '    actions:', '      - {type: set, state: energy, value: 60}']) },

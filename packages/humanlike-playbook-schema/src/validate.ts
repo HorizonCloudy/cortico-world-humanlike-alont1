@@ -542,6 +542,7 @@ function validateTestCases(
 function validateTools(
   value: unknown,
   file: string,
+  schemaVersion: number,
   toolIds: Set<string>,
   implementations: ReadonlyMap<string, ImplementationInfo>,
   moduleCode: string | undefined,
@@ -566,10 +567,22 @@ function validateTools(
       'tools',
     )
   }
-  for (const raw of list) {
-    if (!isRecord(raw)) {
+  for (const [index, entry] of list.entries()) {
+    if (!isRecord(entry)) {
       ctx.add(ERROR_CODES.TOOL_SHAPE, '工具条目必须是对象', file, 'tools')
       continue
+    }
+    let raw = entry
+    if (schemaVersion === 1 && Object.hasOwn(entry, 'callers')) {
+      ctx.add(
+        ERROR_CODES.TOOL_SHAPE,
+        '清单格式第 1 版不支持 callers，无法按调用方限制工具。请使用不依赖调用方限制的包。',
+        file,
+        `tools[${index}].callers`,
+      )
+      // 整包已拒绝。继续校验其余字段，避免声明式工具再报一次未知键或误报没有工具。
+      raw = { ...entry }
+      delete raw.callers
     }
     const hasImplementation = Object.hasOwn(raw, 'implementation')
     if (hasImplementation) {
@@ -659,13 +672,11 @@ function validateTools(
 
 function validateModules(
   files: Map<string, string>,
-  paths: readonly string[],
-  panelKeys: ReadonlySet<string>,
-  codeFiles: ReadonlySet<string>,
-  uiFiles: ReadonlySet<string>,
+  root: RootInfo,
   implementations: ReadonlyMap<string, ImplementationInfo>,
   ctx: Ctx,
 ): ModuleManifest[] {
+  const { modulePaths: paths, panelKeys, codeFiles, uiFiles } = root
   const modules: ModuleManifest[] = []
   const moduleIds = new Set<string>()
   const toolIds = new Set<string>()
@@ -683,6 +694,10 @@ function validateModules(
     if (!isRecord(doc)) {
       ctx.add(ERROR_CODES.MODULE_SHAPE, '模块声明必须是对象', path)
       continue
+    }
+
+    if (root.playbook.schemaVersion === 1 && Object.hasOwn(doc, 'flows')) {
+      ctx.add(ERROR_CODES.MODULE_FIELD, V1_FLOWS_MESSAGE, path, 'flows')
     }
 
     let moduleId = ''
@@ -830,6 +845,7 @@ function validateModules(
     const tools = validateTools(
       doc.tools,
       path,
+      root.playbook.schemaVersion,
       toolIds,
       implementations,
       moduleCode,
@@ -1704,6 +1720,9 @@ function readRootDerivation(root: Record<string, unknown>, ctx: Ctx): Derivation
   return read.record
 }
 
+// #73：旧壳若静默略过流程，包就会在缺失预期行为时仍然通过校验。
+const V1_FLOWS_MESSAGE = '清单格式第 1 版不支持 flows，无法执行自动流程。请使用不依赖流程的包。'
+
 function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefined {
   if (!files.has(ROOT_FILE)) {
     ctx.add(ERROR_CODES.ROOT_MISSING, `包根必须有 ${ROOT_FILE}`, ROOT_FILE)
@@ -1726,6 +1745,9 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
   const versionLabel = version || '未知版本'
 
   const schemaVersion = root.schemaVersion
+  if (schemaVersion === 1 && Object.hasOwn(root, 'flows')) {
+    ctx.add(ERROR_CODES.ROOT_FIELD, V1_FLOWS_MESSAGE, ROOT_FILE, 'flows')
+  }
   if (typeof schemaVersion !== 'number' || !Number.isInteger(schemaVersion) || schemaVersion < 1) {
     ctx.add(ERROR_CODES.ROOT_FIELD, 'schemaVersion 必须是正整数', ROOT_FILE, 'schemaVersion')
   } else if (schemaVersion !== SCHEMA_VERSION) {
@@ -1856,15 +1878,7 @@ export function validatePack(source: PackSource, options: ValidateOptions): Vali
       )
     }
   }
-  const modules = validateModules(
-    files,
-    root.modulePaths,
-    root.panelKeys,
-    root.codeFiles,
-    root.uiFiles,
-    options.implementations,
-    ctx,
-  )
+  const modules = validateModules(files, root, options.implementations, ctx)
   if (ctx.issues.length > 0) {
     return { ok: false, issues: ctx.issues }
   }
