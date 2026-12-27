@@ -87,17 +87,6 @@ export interface DebouncedJsonWriter {
 }
 
 /**
- * 进程内 writer 注册表：只供故障面板诊断各 writer 的 pending 状态。
- * 纯内存态，读它不会写任何磁盘文件。
- */
-const writerRegistry: Array<{ filePath: string; writer: DebouncedJsonWriter }> = []
-
-/** 返回所有已注册 writer 的 pending 快照（只读内存态，不产生状态文件）。 */
-export function pendingWriters(): ReadonlyArray<{ filePath: string; pending: boolean }> {
-  return writerRegistry.map(({ filePath, writer }) => ({ filePath, pending: writer.pending }))
-}
-
-/**
  * Shared debounced JSON persistence. The latest scheduled snapshot is written atomically;
  * timers are unref'ed and flush() cancels the timer and writes immediately.
  */
@@ -137,7 +126,6 @@ export function createDebouncedJsonWriter(filePath: string, delayMs = 300, inden
     flush,
     get pending() { return hasPending },
   }
-  writerRegistry.push({ filePath, writer })
   return writer
 }
 

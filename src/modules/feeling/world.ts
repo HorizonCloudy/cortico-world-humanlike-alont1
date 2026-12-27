@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts'
 import type { Language } from 'cortico/core/language.ts'
 import { FeelingWorld, feelingToolSpecs } from './inner/world.ts'
+import { NEGATIVE_KEYS } from './inner/config.ts'
 import { writeJsonAtomic } from '../../store-util.ts'
 import { assertFeelingConfig, innerConfigOf, type FeelingModuleConfig } from './config.ts'
 import { FeelingLinkLog, type FeelingLinkEntry } from './links.ts'
@@ -108,7 +109,6 @@ function tonePolarity(word: string | null): 'pos' | 'neg' | 'neu' {
   return 'neu'
 }
 
-const NEGATIVE_AXES = new Set(['fear', 'sadness', 'disgust', 'anger'])
 const SNAPSHOT_TTL_MS = 5_000
 
 function clamp(value: number, min: number, max: number): number {
@@ -485,7 +485,7 @@ export class FeelingModule implements World {
   private rhythmOf(snap: PanelSnapshot | null): { factor: number; lowMood: boolean; rumination: boolean } {
     if (!snap) return { factor: 1, lowMood: false, rumination: false }
     const worst = snap.axes
-      .filter((axis) => NEGATIVE_AXES.has(axis.k))
+      .filter((axis) => NEGATIVE_KEYS.has(axis.k))
       .reduce((max, axis) => Math.max(max, axis.dev), 0)
     const rumination = !!snap.rum?.on
     const lowMood = worst >= 0.25

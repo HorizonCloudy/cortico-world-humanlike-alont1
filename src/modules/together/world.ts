@@ -350,7 +350,6 @@ export class TogetherWorld implements World {
     if (this.flushTimer) clearTimeout(this.flushTimer)
     this.flushTimer = null
     this.flush()
-    this.host = null
   }
 
   // ── 工具 ────────────────────────────────────────────────────────────────

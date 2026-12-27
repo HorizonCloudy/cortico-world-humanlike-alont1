@@ -135,7 +135,7 @@ export function freshLearnState(): LearnState {
   return { basis: 'message-text', nextId: 1, scenes: {}, last: {}, received: {}, skipped: {} }
 }
 
-function normalizeText(s: string): string {
+export function normalizeText(s: string): string {
   return s.replace(/\s+/g, ' ').trim()
 }
 
