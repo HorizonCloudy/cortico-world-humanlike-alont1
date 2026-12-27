@@ -20,7 +20,7 @@
 - 安装：在宿主的扩展工作区安装 tarball，重启 Cortico，再到 World 页启用。
 
   ```sh
-  pnpm add ./cortico-world-humanlike-workshop-0.1.0.tgz
+  pnpm add ./cortico-world-humanlike-workshop-0.2.1.tgz
   ```
 
 - 干净环境自检：`pnpm verify:install`（打包 → 解包到空临时目录 → 只靠 tarball import → `dryMountWorld` 干装载）。不联网、不依赖克隆仓库。
@@ -290,8 +290,8 @@ FFA 另外需要 `FFA_CLIENT_SECRET`：只经 `WorldContext.secret()` 读取（�
 
 ## 安全边界
 
-- 草稿只当数据读：只读取数据类扩展名（`.md`、`.markdown`、`.txt`、`.yaml`、`.yml`、`.json`），
-  其余文件以空文本交给校验器报 `E_FILE_TYPE`。
+- 草稿只当数据读：按共享分类表，data、code、script、ui 四类文件都读真实正文。
+  二进制与未知扩展名的文件以空文本交给校验器报 `E_FILE_TYPE`。
 - 绝不 `import` / `eval` / `vm` 包内文件。
 - 相对草稿根的名字走两段路径守卫：先词法前缀（拒 `..`），再 realpath 前缀（拒符号链接越界）。
 - 用户明确给定的绝对目录以自身为根，内部每个条目仍逐个走 realpath 前缀守卫；

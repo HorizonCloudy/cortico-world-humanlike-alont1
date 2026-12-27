@@ -10,7 +10,7 @@
  */
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, verify } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
@@ -27,12 +27,11 @@ import { reviewedContext } from '../../cortico-world-humanlike-remake/src/review
 import { DESK_PANEL_ID } from '../src/desk.ts'
 import { prepareBundle } from '../src/bundle-pipeline.ts'
 import { SIGNING_SECRET_NAME, templateFiles } from '../src/index.ts'
-import type { DeveloperSecrets, HumanlikeWorkshopWorld } from '../src/index.ts'
+import type { DeveloperSecrets } from '../src/index.ts'
 import { harness } from './helpers/harness.ts'
 import type { Harness } from './helpers/harness.ts'
 import { writeDraft } from './helpers/draft.ts'
-
-type Rpc = (method: string, args?: unknown[]) => Promise<unknown>
+import { rootText, rpc } from './helpers/common.ts'
 
 interface RpcFailure {
   ok: false
@@ -40,16 +39,6 @@ interface RpcFailure {
   reason: string
   problems?: Array<{ code: string; reason: string; line?: number }>
 }
-
-const rpc = (world: HumanlikeWorkshopWorld): Rpc => {
-  const decl = world.webUi()
-  const invoke = decl.invoke
-  assert.ok(invoke, 'webUi 必须声明 invoke')
-  return (method, args = []) => invoke.call(decl, 'developer', method, args)
-}
-
-const rootText = (h: Harness, name: string): string =>
-  readFileSync(join(h.draftsRoot, name, 'playbook.yaml'), 'utf8')
 
 interface FakeSecrets {
   readonly store: Map<string, string>
@@ -86,7 +75,7 @@ async function seeded(t: TestContext, options: Parameters<typeof harness>[1] = {
 
 test('工坊未启用：开发者模式的所有入口一律拒绝并提示', async (t) => {
   const h = await harness(t, { enabled: false })
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'developer')
   for (const method of ['drafts', 'sdk', 'source', 'reviewed', 'logs', 'tests', 'signing', 'review']) {
     const result = (await call(method, method === 'drafts' || method === 'sdk' || method === 'logs' || method === 'signing' ? [] : [{ name: 'x' }])) as RpcFailure
     assert.equal(result.ok, false, method)
@@ -105,7 +94,7 @@ test('装订台已声明，developer 经抽屉转发，id 只用 [a-z0-9-]', asy
   assert.ok(invoke)
   assert.deepEqual(
     await invoke.call(decl, DESK_PANEL_ID, 'call', ['developer', 'sdk', []]),
-    await rpc(h.world)('sdk', []),
+    await rpc(h.world, 'developer')('sdk', []),
   )
 })
 
@@ -113,7 +102,7 @@ test('装订台已声明，developer 经抽屉转发，id 只用 [a-z0-9-]', asy
 
 test('源码读取：原文、大纲与内容哈希；问题带行号', async (t) => {
   const h = await seeded(t)
-  const result = (await rpc(h.world)('source', [{ name: 'alpha' }])) as {
+  const result = (await rpc(h.world, 'developer')('source', [{ name: 'alpha' }])) as {
     ok: true
     hash: string
     files: Array<{ file: string; text: string; outline: { nodes: unknown[]; problem?: { line?: number } } }>
@@ -129,7 +118,7 @@ test('源码读取：原文、大纲与内容哈希；问题带行号', async (t
 
 test('原文保存：逐字保留注释与未知字段；旧哈希不覆盖；坏 YAML 带行号拒绝', async (t) => {
   const h = await seeded(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'developer')
   const read = (await call('source', [{ name: 'alpha' }])) as { hash: string }
   const before = rootText(h, 'alpha')
   const edited = `${before}\n# 开发者加的注释\nx-dev: kept\n`
@@ -158,7 +147,7 @@ test('原文保存：逐字保留注释与未知字段；旧哈希不覆盖；�
 
 test('结构化写回：Document API 只动一条路径，注释、键序与未知字段保留', async (t) => {
   const h = await seeded(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'developer')
   const read = (await call('source', [{ name: 'alpha' }])) as { hash: string }
   const before = rootText(h, 'alpha')
   const saved = (await call('sourceSave', [
@@ -200,7 +189,7 @@ test('结构化写回：Document API 只动一条路径，注释、键序与未�
 
 test('SDK 上下文与壳的 reviewedContext 逐键一致：只有 panel', async (t) => {
   const h = await harness(t)
-  const result = (await rpc(h.world)('sdk')) as {
+  const result = (await rpc(h.world, 'developer')('sdk')) as {
     ok: true
     contextKeys: string[]
     unavailable: string[]
@@ -219,7 +208,7 @@ test('SDK 上下文与壳的 reviewedContext 逐键一致：只有 panel', async
 
 test('SDK 的工具调用上下文与壳逐键一致：panel 加 tool 与 args', async (t) => {
   const h = await harness(t)
-  const result = (await rpc(h.world)('sdk')) as { ok: true; toolContextKeys: string[]; text: string }
+  const result = (await rpc(h.world, 'developer')('sdk')) as { ok: true; toolContextKeys: string[]; text: string }
   const call = reviewedContext({ 'a.b': 1 }, { tool: 'double', args: { amount: 7 } })
   assert.deepEqual(result.toolContextKeys, Object.keys(call))
   assert.deepEqual(result.toolContextKeys, ['panel', 'tool', 'args'])
@@ -256,7 +245,7 @@ test('受审代码清单：分类、sha256、大小与声明核对', async (t) =
   const h = await harness(t)
   const marker = join(h.dataDir, 'executed.marker')
   writeDraft(h.draftsRoot, 'code', codeDraftFiles(marker))
-  const result = (await rpc(h.world)('reviewed', [{ name: 'code' }])) as {
+  const result = (await rpc(h.world, 'developer')('reviewed', [{ name: 'code' }])) as {
     ok: true
     files: Array<{ path: string; kind: string; sha256: string; size: number; declaredAs: string[] }>
     counts: Record<string, number>
@@ -282,7 +271,7 @@ test('受审代码入口不执行包内代码：清单、测试、审核准备�
   const h = await harness(t, { secrets: secrets.port })
   const marker = join(h.dataDir, 'executed.marker')
   writeDraft(h.draftsRoot, 'code', codeDraftFiles(marker))
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'developer')
   await call('reviewed', [{ name: 'code' }])
   await call('tests', [{ name: 'code' }])
   await call('review', [{ name: 'code' }])
@@ -313,7 +302,7 @@ test('源码级无执行断言：开发者模块与浏览器产物没有 import/
 
 test('日志：默认只有工坊自己的记录；外部日志要显式 allowedRoots，只回 basename 与错误码', async (t) => {
   const h = await seeded(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'developer')
   await call('sdk')
   await call('reviewed', [{ name: 'alpha' }])
 
@@ -363,7 +352,7 @@ test('日志：默认只有工坊自己的记录；外部日志要显式 allowed
 
 test('日志：.env 永不当普通文件读；显式 root 之外拒绝', async (t) => {
   const h = await seeded(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'developer')
   const envPath = join(h.dataDir, '.env')
   writeFileSync(envPath, 'HUMANLIKE_SECRET=top-secret-value\n', 'utf8')
 
@@ -405,7 +394,7 @@ test('测试入口复用静态子集解释器：运行时键继续跳过，不�
     },
   ]
   writeDraft(h.draftsRoot, 'cases', files)
-  const result = (await rpc(h.world)('tests', [{ name: 'cases' }])) as {
+  const result = (await rpc(h.world, 'developer')('tests', [{ name: 'cases' }])) as {
     ok: true
     passed: boolean
     summary: { total: number; passed: number; skipped: number }
@@ -424,19 +413,19 @@ test('测试入口复用静态子集解释器：运行时键继续跳过，不�
 
 test('没有密钥：明确拒绝并给配置办法，不生成默认密钥', async (t) => {
   const h = await seeded(t)
-  const result = (await rpc(h.world)('signing')) as RpcFailure
+  const result = (await rpc(h.world, 'developer')('signing')) as RpcFailure
   assert.equal(result.ok, false)
   assert.equal(result.code, 'E_DEV_KEY_MISSING')
   assert.match(result.reason, new RegExp(SIGNING_SECRET_NAME))
   assert.match(result.reason, /配置办法/)
-  const signResult = (await rpc(h.world)('sign', [{ name: 'alpha' }])) as RpcFailure
+  const signResult = (await rpc(h.world, 'developer')('sign', [{ name: 'alpha' }])) as RpcFailure
   assert.equal(signResult.code, 'E_DEV_KEY_MISSING')
 })
 
 test('保存密钥只经宿主 storeSecret：回执只有公钥与指纹，私钥不回传', async (t) => {
   const secrets = fakeSecrets()
   const h = await seeded(t, { secrets: secrets.port })
-  const saved = (await rpc(h.world)('key', [{ value: PRIVATE_PEM }])) as {
+  const saved = (await rpc(h.world, 'developer')('key', [{ value: PRIVATE_PEM }])) as {
     ok: true
     publicKey: string
     fingerprint: string
@@ -450,19 +439,19 @@ test('保存密钥只经宿主 storeSecret：回执只有公钥与指纹，私�
   const stored = secrets.writes[0]?.value ?? ''
   assert.doesNotMatch(stored, /\s/, '密钥必须是单行编码')
   assert.doesNotMatch(stored, /PRIVATE KEY/, '存的是编码，不是明文 PEM')
-  for (const result of [saved, await rpc(h.world)('signing'), await rpc(h.world)('logs')]) {
+  for (const result of [saved, await rpc(h.world, 'developer')('signing'), await rpc(h.world, 'developer')('logs')]) {
     const text = JSON.stringify(result)
     assert.equal(text.includes('PRIVATE KEY'), false)
     assert.equal(text.includes(stored), false)
   }
-  const status = (await rpc(h.world)('signing')) as { ok: true; fingerprint: string }
+  const status = (await rpc(h.world, 'developer')('signing')) as { ok: true; fingerprint: string }
   assert.equal(status.fingerprint, saved.fingerprint)
 })
 
 test('签名：与普通模式同一份 bundle 格式，签名可验；篡改后审核入口报 invalid', async (t) => {
   const secrets = fakeSecrets({ [SIGNING_SECRET_NAME]: PRIVATE_PEM })
   const h = await seeded(t, { secrets: secrets.port })
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'developer')
   const signed = (await call('sign', [{ name: 'alpha' }])) as {
     ok: true
     id: string
@@ -537,7 +526,7 @@ test('签名：与普通模式同一份 bundle 格式，签名可验；篡改后
 test('签名导出：写到工坊导出目录，文件可再解析且签名有效', async (t) => {
   const secrets = fakeSecrets({ [SIGNING_SECRET_NAME]: PRIVATE_PEM })
   const h = await seeded(t, { secrets: secrets.port })
-  const result = (await rpc(h.world)('sign', [{ name: 'alpha', out: 'alpha-signed.json' }])) as {
+  const result = (await rpc(h.world, 'developer')('sign', [{ name: 'alpha', out: 'alpha-signed.json' }])) as {
     ok: true
     out: string
     text?: string
@@ -557,7 +546,7 @@ test('签名导出：写到工坊导出目录，文件可再解析且签名有�
 
 test('审核准备：隔离文案取共享原文，明确不批准，不写信任锚或隔离选择', async (t) => {
   const h = await seeded(t)
-  const result = (await rpc(h.world)('review', [{ name: 'alpha' }])) as {
+  const result = (await rpc(h.world, 'developer')('review', [{ name: 'alpha' }])) as {
     ok: true
     can: string[]
     cannot: string[]
@@ -577,7 +566,7 @@ test('审核准备：隔离文案取共享原文，明确不批准，不写信�
 
 test('日志：allowedRoot 内指向 .env 的符号链接也拒绝', async (t) => {
   const h = await seeded(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'developer')
   writeFileSync(join(h.dataDir, '.env'), 'HUMANLIKE_SECRET=top-secret-value\n', 'utf8')
   const link = join(h.dataDir, 'audit.log')
   const { symlinkSync } = await import('node:fs')

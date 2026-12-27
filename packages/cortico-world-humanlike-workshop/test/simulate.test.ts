@@ -5,10 +5,9 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { validatePack } from 'humanlike-playbook-schema'
-import type { ModuleManifest, PackFile } from 'humanlike-playbook-schema'
-import { WORKSHOP_IMPLEMENTATIONS } from '../src/implementations.ts'
+import type { PackFile } from 'humanlike-playbook-schema'
 import { renderSimulation, simulateConversation } from '../src/simulate.ts'
+import { modulesOf } from './helpers/common.ts'
 
 const files = (): PackFile[] => [
   {
@@ -68,17 +67,11 @@ const files = (): PackFile[] => [
   { path: 'modules/m1/prompt.md', text: '模拟模块。\n' },
 ]
 
-function modulesOf(): ModuleManifest[] {
-  const result = validatePack({ files: files() }, { implementations: WORKSHOP_IMPLEMENTATIONS })
-  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
-  return [...result.modules]
-}
-
 const permissions = { m1: ['session.read.clock', 'state.write.m1', 'prompt.inject.m1'] }
 
 test('模拟：命中规则、执行动作、生成表达', () => {
   const turns = simulateConversation({
-    modules: modulesOf(),
+    modules: modulesOf(files()),
     turns: [{ triggers: ['direct_request'] }],
     permissions,
   })
@@ -101,7 +94,7 @@ test('模拟：命中规则、执行动作、生成表达', () => {
 
 test('模拟：权限未覆盖时跳过，并显示需要的权限', () => {
   const turns = simulateConversation({
-    modules: modulesOf(),
+    modules: modulesOf(files()),
     turns: [{ triggers: ['direct_request'] }],
     permissions: { m1: ['session.read.clock'] },
   })
@@ -115,7 +108,7 @@ test('模拟：权限未覆盖时跳过，并显示需要的权限', () => {
 
 test('模拟：多轮状态延续，停用模块不执行', () => {
   const turns = simulateConversation({
-    modules: modulesOf(),
+    modules: modulesOf(files()),
     turns: [
       { triggers: ['direct_request'] },
       { triggers: ['direct_request'] },
@@ -131,7 +124,7 @@ test('模拟：多轮状态延续，停用模块不执行', () => {
 })
 
 test('模拟：结果确定，报告含命中与终态', () => {
-  const options = { modules: modulesOf(), turns: [{ triggers: ['direct_request'] }], permissions }
+  const options = { modules: modulesOf(files()), turns: [{ triggers: ['direct_request'] }], permissions }
   assert.deepEqual(simulateConversation(options), simulateConversation(options))
   const text = renderSimulation(simulateConversation(options))
   assert.ok(text.includes('模拟对话（1 轮）'))
@@ -143,7 +136,7 @@ test('模拟：结果确定，报告含命中与终态', () => {
 
 test('模拟：初始状态来自调用方，缺省按声明默认值', () => {
   const turns = simulateConversation({
-    modules: modulesOf(),
+    modules: modulesOf(files()),
     turns: [{ triggers: [] }],
     state: { m1: { mood: 'tired', energy: 10 } },
     permissions,

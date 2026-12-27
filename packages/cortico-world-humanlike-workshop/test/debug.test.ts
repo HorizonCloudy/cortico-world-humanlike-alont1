@@ -11,14 +11,12 @@ import {
   DEBUG_REDACTION_OPEN,
   deriveStateScope,
   resolveStateValue,
-  validatePack,
-  type ModuleManifest,
   type PackFile,
 } from 'humanlike-playbook-schema'
 import { debugWorkshopPack } from '../src/debug.ts'
-import { WORKSHOP_IMPLEMENTATIONS } from '../src/implementations.ts'
 import { TOOL_DEBUG, HUMANLIKE_WORKSHOP } from '../src/world.ts'
 import { runDebug, type DebugPorts } from '../../cortico-world-humanlike-remake/src/debug.ts'
+import { modulesOf } from './helpers/common.ts'
 import { call, callContext, harness, textOf } from './helpers/harness.ts'
 
 const PACK = 'debug-parity'
@@ -92,12 +90,6 @@ const files = (): PackFile[] => [
   { path: 'modules/m1/prompt.md', text: '模块一。\n' },
   { path: 'modules/m2/prompt.md', text: '模块二。\n' },
 ]
-
-function modulesOf(): ModuleManifest[] {
-  const result = validatePack({ files: files() }, { implementations: WORKSHOP_IMPLEMENTATIONS })
-  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
-  return [...result.modules]
-}
 
 /** 从文本里取一节（到下一个 `## ` 为止），用来逐节比对壳与工坊。 */
 function sectionOf(text: string, title: string): string {
@@ -180,7 +172,7 @@ test('工坊调试：工具已登记，参数面只读且能跑通', async (t) =
 })
 
 test('跨包往返：同一份输入，壳与工坊得到逐字相同的共享分节', () => {
-  const modules = modulesOf()
+  const modules = modulesOf(files())
   const triggers = new Set(['direct_request'])
   const values: Record<string, unknown> = { energy: 80, note: 'calm' }
   const declarations = modules.find((module) => module.id === 'm1')?.state ?? []

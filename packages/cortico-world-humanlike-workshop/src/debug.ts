@@ -2,8 +2,8 @@
  * 行为调试器在工坊侧的回放（#56）：同一份共享解释器 + 注入时钟的内存回放。
  *
  * 边界：
- * - 只调共享包的纯函数（validatePack、planTurn、evaluateWhen、decideScope、
- *   evaluateRules、evaluateTimeRules 与 debug.ts 的渲染），加一份内存状态表；
+ * - 只调共享包的纯函数（validatePack、explainPlan、explainWhen、explainScope、
+ *   explainRules、explainTime 与 renderDebug 等），加一份内存状态表；
  * - 不 import / eval 包内代码，不读写文件与网络，不读真实部署数据；
  * - 时钟由调用方注入（at），本地时间按注入的 IANA 时区算；
  * - 与壳同输入同输出：渲染走同一份 renderDebug，差别只在脱敏口径（草稿是作者自己的数据）。

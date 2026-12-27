@@ -9,11 +9,11 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { validatePack, type ModuleManifest, type PackFile, type ScopeDescriptor } from 'humanlike-playbook-schema'
-import { WORKSHOP_IMPLEMENTATIONS } from '../src/implementations.ts'
+import { type PackFile, type ScopeDescriptor } from 'humanlike-playbook-schema'
 import { previewPack } from '../src/preview.ts'
 import { renderPreview } from '../src/preview-render.ts'
 import { simulateEventChain } from '../src/events.ts'
+import { modulesOf } from './helpers/common.ts'
 
 const REQUEST: ScopeDescriptor = {
   pack: 'event-pack',
@@ -56,12 +56,6 @@ function packFiles(modules: Readonly<Record<string, readonly string[]>>): PackFi
     ...ids.map((id) => moduleFile(id, modules[id] ?? [])),
     ...ids.map((id) => file(`modules/${id}/prompt.md`, `模块 ${id} 的提示词。\n`)),
   ]
-}
-
-function modulesOf(files: readonly PackFile[]): readonly ModuleManifest[] {
-  const result = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS })
-  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
-  return result.ok ? result.modules : []
 }
 
 const deliveryPack = (): PackFile[] =>

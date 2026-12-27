@@ -231,6 +231,116 @@ export const EXPORT_TOOL_DESCRIPTION =
 export const IMPORT_TOOL_DESCRIPTION =
   '读入一个单文件包并写入草稿目录（不直接写壳的 packs/）：来源是本地文件、粘贴文本、FFA 内容包信封或网址（网址在共享守卫落地前明确返回「尚未支持」，不发请求）。核验格式版本、清单哈希、包内容与包元信息，并显示包作者与许可。目标草稿已存在时必须显式确认覆盖；包外路径一律拒绝。';
 
+/** 工具规格：实例 tools() 与 describe 共用的唯一来源，顺序与字段顺序都按这里。 */
+interface WorkshopToolSpec {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: Record<string, unknown>;
+  readonly tags: ToolDef['tags'];
+  readonly summary: string;
+}
+
+const TOOL_SPECS: readonly WorkshopToolSpec[] = [
+  {
+    name: TOOL_SCHEMA,
+    description: SCHEMA_TOOL_DESCRIPTION,
+    parameters: SCHEMA_TOOL_PARAMETERS,
+    tags: ['read'],
+    summary: '查看 schema 版本、词表与错误码',
+  },
+  {
+    name: TOOL_TEMPLATE,
+    description: TEMPLATE_TOOL_DESCRIPTION,
+    parameters: TEMPLATE_TOOL_PARAMETERS,
+    tags: ['read'],
+    summary: '生成可校验的包骨架',
+  },
+  {
+    name: TOOL_VALIDATE,
+    description: VALIDATE_TOOL_DESCRIPTION,
+    parameters: VALIDATE_TOOL_PARAMETERS,
+    tags: ['read'],
+    summary: '静态校验草稿或文件集合',
+  },
+  {
+    name: TOOL_PREVIEW,
+    description: PREVIEW_TOOL_DESCRIPTION,
+    parameters: PREVIEW_TOOL_PARAMETERS,
+    tags: ['read'],
+    summary: '预览触发、注入与成本',
+  },
+  {
+    name: TOOL_TEST,
+    description: TEST_TOOL_DESCRIPTION,
+    parameters: TEST_TOOL_PARAMETERS,
+    tags: ['read'],
+    summary: '跑静态用例与工坊反例集',
+  },
+  {
+    name: TOOL_SIMULATE,
+    description: SIMULATE_TOOL_DESCRIPTION,
+    parameters: SIMULATE_TOOL_PARAMETERS,
+    tags: ['read'],
+    summary: '模拟对话并显示命中规则与状态变化',
+  },
+  {
+    name: TOOL_DEBUG,
+    description: DEBUG_TOOL_DESCRIPTION,
+    parameters: DEBUG_TOOL_PARAMETERS,
+    tags: ['read'],
+    summary: '解释为何触发/未触发：挂载、依赖、作用域、规则、时间',
+  },
+  {
+    name: TOOL_DERIVE,
+    description: DERIVE_TOOL_DESCRIPTION,
+    parameters: DERIVE_TOOL_PARAMETERS,
+    tags: ['write'],
+    summary: '从父包生成派生草稿并记录父包身份',
+  },
+  {
+    name: TOOL_DIFF,
+    description: DIFF_TOOL_DESCRIPTION,
+    parameters: DIFF_TOOL_PARAMETERS,
+    tags: ['read'],
+    summary: '与父包逐文件对比并标出冲突',
+  },
+  {
+    name: TOOL_UPDATE,
+    description: UPDATE_TOOL_DESCRIPTION,
+    parameters: UPDATE_TOOL_PARAMETERS,
+    tags: ['write'],
+    summary: '三方合并上游更新，冲突不自动覆盖',
+  },
+  {
+    name: TOOL_EXPAND,
+    description: EXPAND_TOOL_DESCRIPTION,
+    parameters: EXPAND_TOOL_PARAMETERS,
+    tags: ['write'],
+    summary: '展开为独立成品包（纯数据，不签名）',
+  },
+  {
+    name: TOOL_PACK,
+    description: PACK_TOOL_DESCRIPTION,
+    parameters: PACK_TOOL_PARAMETERS,
+    tags: ['write'],
+    summary: '分发命名打包并列未绑定能力',
+  },
+  {
+    name: TOOL_EXPORT,
+    description: EXPORT_TOOL_DESCRIPTION,
+    parameters: EXPORT_TOOL_PARAMETERS,
+    tags: ['write'],
+    summary: '校验后导出为单文件包',
+  },
+  {
+    name: TOOL_IMPORT,
+    description: IMPORT_TOOL_DESCRIPTION,
+    parameters: IMPORT_TOOL_PARAMETERS,
+    tags: ['write'],
+    summary: '核验后导入到草稿目录',
+  },
+];
+
 /** 组合问题的逐条文案：code + 字段 + 原因，与壳的面板同一口径。 */
 const compositionIssueText = (issues: readonly CompositionIssue[]): string =>
   issues
@@ -388,111 +498,38 @@ export class HumanlikeWorkshopWorld implements World {
   }
 
   tools(): ToolDef[] {
-    return [
-      {
-        name: TOOL_SCHEMA,
-        description: SCHEMA_TOOL_DESCRIPTION,
-        parameters: SCHEMA_TOOL_PARAMETERS,
-        tags: ['read'],
-        handler: async (args) => {
-          const extra = unknownArgs(args, []);
-          return extra === undefined
-            ? ok(schemaText())
-            : failed(`未知参数：${extra}；${TOOL_SCHEMA} 不接受参数`);
-        },
+    const handlers: Record<string, ToolDef['handler']> = {
+      [TOOL_SCHEMA]: async (args) => {
+        const extra = unknownArgs(args, []);
+        return extra === undefined
+          ? ok(schemaText())
+          : failed(`未知参数：${extra}；${TOOL_SCHEMA} 不接受参数`);
       },
-      {
-        name: TOOL_TEMPLATE,
-        description: TEMPLATE_TOOL_DESCRIPTION,
-        parameters: TEMPLATE_TOOL_PARAMETERS,
-        tags: ['read'],
-        handler: async (args) => this.template(args),
-      },
-      {
-        name: TOOL_VALIDATE,
-        description: VALIDATE_TOOL_DESCRIPTION,
-        parameters: VALIDATE_TOOL_PARAMETERS,
-        tags: ['read'],
-        handler: async (args, ctx) => this.validate(args, ctx),
-      },
-      {
-        name: TOOL_PREVIEW,
-        description: PREVIEW_TOOL_DESCRIPTION,
-        parameters: PREVIEW_TOOL_PARAMETERS,
-        tags: ['read'],
-        handler: async (args, ctx) => this.preview(args, ctx),
-      },
-      {
-        name: TOOL_TEST,
-        description: TEST_TOOL_DESCRIPTION,
-        parameters: TEST_TOOL_PARAMETERS,
-        tags: ['read'],
-        handler: async (args, ctx) => this.test(args, ctx),
-      },
-      {
-        name: TOOL_SIMULATE,
-        description: SIMULATE_TOOL_DESCRIPTION,
-        parameters: SIMULATE_TOOL_PARAMETERS,
-        tags: ['read'],
-        handler: async (args, ctx) => this.simulate(args, ctx),
-      },
-      {
-        name: TOOL_DEBUG,
-        description: DEBUG_TOOL_DESCRIPTION,
-        parameters: DEBUG_TOOL_PARAMETERS,
-        tags: ['read'],
-        handler: async (args, ctx) => this.debug(args, ctx),
-      },
-      {
-        name: TOOL_DERIVE,
-        description: DERIVE_TOOL_DESCRIPTION,
-        parameters: DERIVE_TOOL_PARAMETERS,
-        tags: ['write'],
-        handler: async (args, ctx) => this.derive(args, ctx),
-      },
-      {
-        name: TOOL_DIFF,
-        description: DIFF_TOOL_DESCRIPTION,
-        parameters: DIFF_TOOL_PARAMETERS,
-        tags: ['read'],
-        handler: async (args, ctx) => this.diff(args, ctx),
-      },
-      {
-        name: TOOL_UPDATE,
-        description: UPDATE_TOOL_DESCRIPTION,
-        parameters: UPDATE_TOOL_PARAMETERS,
-        tags: ['write'],
-        handler: async (args, ctx) => this.update(args, ctx),
-      },
-      {
-        name: TOOL_EXPAND,
-        description: EXPAND_TOOL_DESCRIPTION,
-        parameters: EXPAND_TOOL_PARAMETERS,
-        tags: ['write'],
-        handler: async (args, ctx) => this.expand(args, ctx),
-      },
-      {
-        name: TOOL_PACK,
-        description: PACK_TOOL_DESCRIPTION,
-        parameters: PACK_TOOL_PARAMETERS,
-        tags: ['write'],
-        handler: async (args, ctx) => this.pack(args, ctx),
-      },
-      {
-        name: TOOL_EXPORT,
-        description: EXPORT_TOOL_DESCRIPTION,
-        parameters: EXPORT_TOOL_PARAMETERS,
-        tags: ['write'],
-        handler: async (args, ctx) => this.export(args, ctx),
-      },
-      {
-        name: TOOL_IMPORT,
-        description: IMPORT_TOOL_DESCRIPTION,
-        parameters: IMPORT_TOOL_PARAMETERS,
-        tags: ['write'],
-        handler: async (args, ctx) => this.import(args, ctx),
-      },
-    ];
+      [TOOL_TEMPLATE]: async (args) => this.template(args),
+      [TOOL_VALIDATE]: async (args, ctx) => this.validate(args, ctx),
+      [TOOL_PREVIEW]: async (args, ctx) => this.preview(args, ctx),
+      [TOOL_TEST]: async (args, ctx) => this.test(args, ctx),
+      [TOOL_SIMULATE]: async (args, ctx) => this.simulate(args, ctx),
+      [TOOL_DEBUG]: async (args, ctx) => this.debug(args, ctx),
+      [TOOL_DERIVE]: async (args, ctx) => this.derive(args, ctx),
+      [TOOL_DIFF]: async (args, ctx) => this.diff(args, ctx),
+      [TOOL_UPDATE]: async (args, ctx) => this.update(args, ctx),
+      [TOOL_EXPAND]: async (args, ctx) => this.expand(args, ctx),
+      [TOOL_PACK]: async (args, ctx) => this.pack(args, ctx),
+      [TOOL_EXPORT]: async (args, ctx) => this.export(args, ctx),
+      [TOOL_IMPORT]: async (args, ctx) => this.import(args, ctx),
+    };
+    return TOOL_SPECS.map((spec) => {
+      const handler = handlers[spec.name];
+      if (handler === undefined) throw new Error(`缺少工具处理函数：${spec.name}`);
+      return {
+        name: spec.name,
+        description: spec.description,
+        parameters: spec.parameters,
+        tags: spec.tags,
+        handler,
+      };
+    });
   }
 
   private template(args: Record<string, unknown>): ToolOutcome {
@@ -1727,106 +1764,13 @@ export const HUMANLIKE_WORKSHOP: WorldDefinition<HumanlikeWorkshopSection> = {
     }),
   // 实例的 tools() 与这里一一对应；本票不推出事件。
   describe: {
-    tools: [
-      {
-        name: TOOL_SCHEMA,
-        description: SCHEMA_TOOL_DESCRIPTION,
-        parameters: SCHEMA_TOOL_PARAMETERS,
-        tags: ['read'],
-        summary: '查看 schema 版本、词表与错误码',
-      },
-      {
-        name: TOOL_TEMPLATE,
-        description: TEMPLATE_TOOL_DESCRIPTION,
-        parameters: TEMPLATE_TOOL_PARAMETERS,
-        tags: ['read'],
-        summary: '生成可校验的包骨架',
-      },
-      {
-        name: TOOL_VALIDATE,
-        description: VALIDATE_TOOL_DESCRIPTION,
-        parameters: VALIDATE_TOOL_PARAMETERS,
-        tags: ['read'],
-        summary: '静态校验草稿或文件集合',
-      },
-      {
-        name: TOOL_PREVIEW,
-        description: PREVIEW_TOOL_DESCRIPTION,
-        parameters: PREVIEW_TOOL_PARAMETERS,
-        tags: ['read'],
-        summary: '预览触发、注入与成本',
-      },
-      {
-        name: TOOL_TEST,
-        description: TEST_TOOL_DESCRIPTION,
-        parameters: TEST_TOOL_PARAMETERS,
-        tags: ['read'],
-        summary: '跑静态用例与工坊反例集',
-      },
-      {
-        name: TOOL_SIMULATE,
-        description: SIMULATE_TOOL_DESCRIPTION,
-        parameters: SIMULATE_TOOL_PARAMETERS,
-        tags: ['read'],
-        summary: '模拟对话并显示命中规则与状态变化',
-      },
-      {
-        name: TOOL_DEBUG,
-        description: DEBUG_TOOL_DESCRIPTION,
-        parameters: DEBUG_TOOL_PARAMETERS,
-        tags: ['read'],
-        summary: '解释为何触发/未触发：挂载、依赖、作用域、规则、时间',
-      },
-      {
-        name: TOOL_DERIVE,
-        description: DERIVE_TOOL_DESCRIPTION,
-        parameters: DERIVE_TOOL_PARAMETERS,
-        tags: ['write'],
-        summary: '从父包生成派生草稿并记录父包身份',
-      },
-      {
-        name: TOOL_DIFF,
-        description: DIFF_TOOL_DESCRIPTION,
-        parameters: DIFF_TOOL_PARAMETERS,
-        tags: ['read'],
-        summary: '与父包逐文件对比并标出冲突',
-      },
-      {
-        name: TOOL_UPDATE,
-        description: UPDATE_TOOL_DESCRIPTION,
-        parameters: UPDATE_TOOL_PARAMETERS,
-        tags: ['write'],
-        summary: '三方合并上游更新，冲突不自动覆盖',
-      },
-      {
-        name: TOOL_EXPAND,
-        description: EXPAND_TOOL_DESCRIPTION,
-        parameters: EXPAND_TOOL_PARAMETERS,
-        tags: ['write'],
-        summary: '展开为独立成品包（纯数据，不签名）',
-      },
-      {
-        name: TOOL_PACK,
-        description: PACK_TOOL_DESCRIPTION,
-        parameters: PACK_TOOL_PARAMETERS,
-        tags: ['write'],
-        summary: '分发命名打包并列未绑定能力',
-      },
-      {
-        name: TOOL_EXPORT,
-        description: EXPORT_TOOL_DESCRIPTION,
-        parameters: EXPORT_TOOL_PARAMETERS,
-        tags: ['write'],
-        summary: '校验后导出为单文件包',
-      },
-      {
-        name: TOOL_IMPORT,
-        description: IMPORT_TOOL_DESCRIPTION,
-        parameters: IMPORT_TOOL_PARAMETERS,
-        tags: ['write'],
-        summary: '核验后导入到草稿目录',
-      },
-    ],
+    tools: TOOL_SPECS.map(({ name, description, parameters, tags, summary }) => ({
+      name,
+      description,
+      parameters,
+      tags,
+      summary,
+    })),
     events: [],
   },
 };
