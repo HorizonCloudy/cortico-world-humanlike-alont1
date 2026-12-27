@@ -114,6 +114,8 @@ test('0.8.1 AgencyEngine 分享口袋产生 desireToSpeak 表达欲', (t) => {
   let now = Date.parse('2026-12-06T22:00:00+08:00')
   const agency = new AgencyEngine(dir, () => now, 'Asia/Shanghai')
 
+  assert.equal(agency.desireToSpeak().boost, 0, '空库时表达欲为 0')
+
   // 只有未探索念头时，表达欲为 0。
   agency.addIdea('捏捏库架构', '群里刚聊到')
   assert.equal(agency.desireToSpeak().boost, 0)
