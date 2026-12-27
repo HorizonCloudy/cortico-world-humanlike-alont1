@@ -2413,8 +2413,11 @@ export class HumanlikeRemakeWorld implements World {
     // 授权通过后才重放旧回执：撤销授权或卸载之后不得再返回旧结果。
     const replay = this.journal.replay(base);
     if (replay !== undefined) return replay;
-    // 同一内容换了新 operationId：成功直接复用，未完成/未知拒绝，不重发副作用。
-    const duplicate = this.journal.duplicate(base);
+    // 同一内容换了新 operationId：同范围成功直接复用，未完成/未知拒绝，不重发副作用；
+    // 范围对不上时只读工具（A 级）放行重新执行，会写入的工具照旧拒绝。
+    const duplicate = this.journal.duplicate(base, {
+      readonly: this.levelOf(availability.binding) === 'A',
+    });
     if (duplicate !== undefined) return duplicate;
 
     const detail = availability.module.inject.includes('tool_receipt')
