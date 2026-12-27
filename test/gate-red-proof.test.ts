@@ -1552,6 +1552,33 @@ for (const state of ['staged', 'committed']) {
   })
 }
 
+test('只改共享安装验证脚本时，默认门禁仍检查根包和两个 World', (t) => {
+  const dir = tempDir(t, 'humanlike-verify-install-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, 'package.json', '{"name":"probe","version":"1.0.0"}\n')
+  write(dir, 'scripts/verify-install.ts', 'export {}\n')
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  write(dir, 'scripts/verify-install.ts', 'export {}\n// change\n')
+
+  // 不继承调用方的 Git 环境。打包计划的临时目录随夹具一起清理。
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', [
+    "import { planGate } from './scripts/gate.mjs'",
+    "const plan = planGate({ base: 'HEAD' })",
+    "process.stdout.write(JSON.stringify(plan.steps.map(step => step.label)))",
+  ].join('\n')], {
+    cwd: dir,
+    encoding: 'utf8',
+    env: { ...cleanEnv, TMPDIR: dir, TEMP: dir, TMP: dir },
+  })
+  assert.equal(result.status, 0, result.stderr)
+  const labels = JSON.parse(result.stdout) as string[]
+  for (const label of ['remake verify:install', 'workshop verify:install', 'remake test', 'root typecheck']) {
+    assert.ok(labels.includes(label), label + ' 缺失，实际步骤为 ' + labels.join(', '))
+  }
+})
+
 test('tracked build diff 在本地配置 textconv 时仍检出产物漂移', async (t) => {
   const dir = tempDir(t, 'humanlike-build-diff-')
   installGate(dir)

@@ -11,10 +11,12 @@ pnpm run typecheck
 pnpm test
 out=$(mktemp -d)
 npm pack --pack-destination "$out"
-git -c core.quotePath=false -c diff.noprefix=false -c diff.mnemonicPrefix=false diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ --exit-code -- dist/console.js describe.json
+git -c core.quotePath=false -c diff.noprefix=false -c diff.mnemonicPrefix=false diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ --exit-code HEAD -- dist describe.json
 npm run check:ui -- "$out"/*.tgz
 sha256sum "$out"/*.tgz
 ```
+
+出包后把浏览器产物和工具描述与当前提交（`HEAD`）比较。即使改动已经暂存，也要先核对差异，再从对应的提交重新出包。
 
 常规 `npm pack` 会在构建后执行界面检查，失败时停止打包。`check:ui` 接受一个本项目构建的可信安装包，在临时目录解包，使用包中的界面入口和 World 跑交互测试，并比较浏览器文件。带包检查需要系统的 `tar`。直接上传已有压缩包时，当次不会重新触发源码仓库的 `prepack`。
 

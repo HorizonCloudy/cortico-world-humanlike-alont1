@@ -20,5 +20,8 @@ export function utf8Length(text: string): number {
 
 /** 码点数：上限按人看到的字符算，不按 UTF-16 单元。 */
 export function codePointLength(text: string): number {
-  return [...text].length
+  // 校验上限前，避免为整段输入创建数组。
+  let count = 0
+  for (const _ of text) count += 1
+  return count
 }
