@@ -568,7 +568,227 @@ export class AffinityWorld implements World {
   }
 
   tools(): ToolDef[] {
-    return [this.getTool(), this.adjustTool(), this.listTool(), this.groupVibeTool()];
+    const [getDecl, adjustDecl, listDecl, groupVibeDecl] = affinityToolDecls(this.opts.cfg, this.opts.cfg.favoredId);
+    return [
+      {
+        ...getDecl,
+        handler: async (args) => {
+          const id = personId(args.account ?? args.qq);
+          if (id === null) return '[bad input] 请填对方个人账号（account 或正整数 qq），群号请填 groupId';
+          const rec = this.ensure(id);
+          await this.syncMessages(id, rec);
+          const text = this.describe(id, rec);
+          const groupHint = this.formatGroupHint(args.groupId);
+          const recent = this.recentReads.get(id);
+          if (recent && Date.now() - recent.at < 5 * 60_000 && recent.text === text) {
+            const tier = tierOf(this.scoreOf(id, rec), this.tiers());
+            return `账号 ${id}：刚查过，没有变化。${this.isFavored(id) ? `固定 ${this.opts.cfg.favoredScore} 分；态度：${this.opts.cfg.favoredSay}` : `${rec.score} 分，${tier.name}；态度：${tier.say}`}。${groupHint}`;
+          }
+          this.recentReads.set(id, { at: Date.now(), text });
+          this.save();
+          return text + groupHint;
+        },
+      },
+      {
+        ...adjustDecl,
+        handler: async (args) => {
+          const cfg = this.opts.cfg;
+          const id = personId(args.account ?? args.qq);
+          const delta = this.num(args.delta);
+          const reason = String(args.reason ?? '').trim();
+          const addTag = typeof args.addTag === 'string' ? args.addTag.replace(/\s+/g, ' ').trim().slice(0, 12) : '';
+          const removeTag = typeof args.removeTag === 'string' ? args.removeTag.replace(/\s+/g, ' ').trim().slice(0, 12) : '';
+          const hasCallAs = typeof args.callAs === 'string';
+          const callAs = hasCallAs ? String(args.callAs).replace(/\s+/g, ' ').trim().slice(0, 12) : '';
+          const hasAvoid = typeof args.avoid === 'string';
+          const avoid = hasAvoid ? String(args.avoid).replace(/\s+/g, ' ').trim().slice(0, 24) : '';
+          const hasProfileOp = !!(addTag || removeTag || hasCallAs || hasAvoid);
+          if (id === null) return '[bad input] 请填对方个人账号（account 或正整数 qq），群号请填 groupId';
+          if (delta === null || (delta === 0 && !hasProfileOp)) return '[bad input] delta 要是非零数字';
+          if (Math.abs(delta) > 3) return '[bad input] 一次最多 ±3，要更多就分几次';
+          if (this.isFavored(id) && delta !== 0) {
+            return `这个人的分数固定在 ${cfg.favoredScore}，不进涨跌。`;
+          }
+
+          const rec = this.ensure(id);
+          if (hasProfileOp) {
+            if (addTag || removeTag) {
+              const set = new Set(rec.tags ?? []);
+              if (removeTag) set.delete(removeTag);
+              if (addTag) {
+                set.delete(addTag);
+                set.add(addTag);
+              }
+              rec.tags = [...set].slice(-6);
+            }
+            if (hasCallAs) {
+              if (callAs) rec.callAs = callAs;
+              else delete rec.callAs;
+            }
+            if (hasAvoid) {
+              if (avoid) rec.avoid = avoid;
+              else delete rec.avoid;
+            }
+            if (delta === 0) {
+              this.recentReads.delete(id);
+              this.save();
+              const parts: string[] = [];
+              if (rec.callAs) parts.push(`称呼「${rec.callAs}」`);
+              if (rec.tags?.length) parts.push(`标签：${rec.tags.join('、')}`);
+              if (rec.avoid) parts.push(`雷点：${rec.avoid}`);
+              return `已更新账号 ${id} 印象档案：${parts.length ? parts.join('；') : '（已清空）'}。`;
+            }
+          }
+          await this.syncMessages(id, rec);
+          const before = rec.score;
+          // 她此刻的情绪会放大或收敛这次加减分；同账号 10 分钟内只取一次权重，防双向联动正反馈自激。
+          let weight = 1;
+          const nowWeightAt = Date.now();
+          const prevWeightAt = this.lastWeightAt.get(id) ?? 0;
+          if (delta !== 0 && this.opts.scoreWeight && nowWeightAt - prevWeightAt >= 10 * 60_000) {
+            try {
+              const raw = await this.opts.scoreWeight(delta);
+              if (Number.isFinite(raw) && raw > 0) {
+                weight = Math.max(0.5, Math.min(1.5, raw));
+                this.lastWeightAt.set(id, nowWeightAt);
+              }
+            } catch {
+              weight = 1;
+            }
+          }
+          const effective = delta * weight;
+          let next = before + effective;
+
+          if (effective > 0) {
+            // 每日加分上限
+            const today = nowIso(this.opts.timezone).slice(0, 10);
+            if (rec.day !== today) { rec.day = today; rec.gainedToday = 0; }
+            const room = Math.max(0, cfg.dailyGainCap - (rec.gainedToday ?? 0));
+            const applied = Math.min(effective, room);
+            next = before + applied;
+          }
+
+          // 朋友保底：到过 friendFloor 就一直保底
+          if (rec.best >= cfg.friendFloor && next < cfg.friendFloor) next = cfg.friendFloor;
+          next = Math.min(cfg.maxScore, Math.max(cfg.minScore, next));
+
+          rec.score = round1(next);
+          rec.best = Math.max(rec.best, rec.score);
+          const appliedDelta = round1(rec.score - before);
+          if (appliedDelta > 0) rec.gainedToday = round1((rec.gainedToday ?? 0) + appliedDelta);
+          if (appliedDelta !== 0) {
+            if (reason) rec.note = `${appliedDelta > 0 ? '+' : ''}${appliedDelta} ${reason}`;
+            this.recordEmotion(rec, appliedDelta, reason);
+            if (Math.abs(appliedDelta) >= 1.2) {
+              this.opts.onMoodImpact?.(appliedDelta, reason || (appliedDelta > 0 ? '被人哄开心了' : '有点闹心'), this.isFavored(id));
+            }
+          }
+          this.recentReads.delete(id);
+          this.save();
+
+          if (appliedDelta === 0) return `${rec.score} → ${rec.score}\n分数未变：已达${delta > 0 ? '每日加分上限或分数上限' : '分数下限或朋友保底'}。`;
+
+          const tiers = this.tiers();
+          const from = tierOf(before, tiers).name;
+          const to = tierOf(rec.score, tiers).name;
+          const bumped = from !== to ? `（${from} → **${to}**）` : '';
+          const feel = appliedDelta < 0 ? '你现在还有点气，别装作没事' : '你现在心情不错，这股劲会持续一阵';
+          return `${round1(before)} → ${rec.score}${bumped}\n现在：${tierOf(rec.score, tiers).say}\n（${feel}）`;
+        },
+      },
+      {
+        ...listDecl,
+        handler: async () => {
+          const rows = Object.entries(this.data.people)
+            .map(([id, rec]) => ({ id, rec, score: this.scoreOf(id, rec) }))
+            .sort((a, b) => b.score - a.score);
+          if (!rows.length) return '还没有记下任何人。';
+          const top = rows.slice(0, 25);
+          const lines = top.map(({ id, rec, score }, i) => {
+            // 固定的那个人没有档位
+            const label = this.isFavored(id) ? '固定' : tierOf(score, this.tiers()).name;
+            const tagPart = rec.tags?.length ? ` · [${rec.tags.join('/')}]` : '';
+            return `${i + 1}. ${id} — ${round1(score)} 分 · ${label} · 聊过 ${rec.msgs} 句${tagPart}`;
+          });
+          if (rows.length > top.length) lines.push(`…另外还有 ${rows.length - top.length} 个人`);
+          return lines.join('\n');
+        },
+      },
+      {
+        ...groupVibeDecl,
+        handler: async (args) => {
+          const action = String(args.action ?? '').trim();
+          const groups = (this.data.groups ??= {});
+          if (action === 'list') {
+            const entries = Object.entries(groups).slice(0, 15);
+            if (!entries.length) return '还没有记过任何群的氛围卡。';
+            return entries.map(([gid, g], i) => {
+              const title = g.name ? `${g.name}(${gid})` : gid;
+              return `${i + 1}. ${title} — ${g.vibe || '未写画风'}${g.notes ? ` · ${g.notes}` : ''}`;
+            }).join('\n');
+          }
+          const gid = normalizeAccountId(args.groupId);
+          if (!gid) return '[bad input] 请提供有效的 groupId（群号或频道 ID）';
+          if (action === 'get') {
+            const g = groups[gid];
+            if (!g) return `群 ${gid} 还没记过氛围卡，先观察聊两句再记。`;
+            const parts = [`群 ${g.name ? `${g.name}(${gid})` : gid}`];
+            if (g.vibe) parts.push(`画风：${g.vibe}`);
+            if (g.notes) parts.push(`梗与雷区：${g.notes}`);
+            const roleLine = formatGroupRoles(g.roles);
+            if (roleLine) parts.push(`群内角色：${roleLine}`);
+            return parts.join('\n');
+          }
+          if (action === 'set') {
+            const cur: GroupVibe = groups[gid] ?? { updatedAt: nowIso(this.opts.timezone) };
+            if (typeof args.name === 'string') {
+              const v = args.name.replace(/\s+/g, ' ').trim().slice(0, 24);
+              if (v) cur.name = v; else delete cur.name;
+            }
+            if (typeof args.vibe === 'string') {
+              const v = args.vibe.replace(/\s+/g, ' ').trim().slice(0, 40);
+              if (v) cur.vibe = v; else delete cur.vibe;
+            }
+            if (typeof args.notes === 'string') {
+              const v = args.notes.replace(/\s+/g, ' ').trim().slice(0, 60);
+              if (v) cur.notes = v; else delete cur.notes;
+            }
+            if (typeof args.mood === 'string') {
+              const v = args.mood.replace(/\s+/g, ' ').trim().slice(0, 20);
+              if (v) { cur.mood = v; cur.moodAt = nowIso(this.opts.timezone); }
+              else { delete cur.mood; delete cur.moodAt; }
+            }
+            if (typeof args.roleMember === 'string') {
+              const member = args.roleMember.replace(/\s+/g, ' ').trim().slice(0, 16);
+              if (member) {
+                const roles = { ...(cur.roles ?? {}) };
+                const label = typeof args.roleLabel === 'string' ? args.roleLabel.replace(/\s+/g, ' ').trim().slice(0, 20) : '';
+                if (label) {
+                  roles[member] = label;
+                  const keys = Object.keys(roles);
+                  if (keys.length > 8) delete roles[keys[0]!];
+                } else {
+                  delete roles[member];
+                }
+                if (Object.keys(roles).length) cur.roles = roles;
+                else delete cur.roles;
+              }
+            }
+            cur.updatedAt = nowIso(this.opts.timezone);
+            if (!cur.name && !cur.vibe && !cur.notes && !cur.roles && !cur.mood) {
+              delete groups[gid];
+              this.save();
+              return `已清空群 ${gid} 的氛围卡。`;
+            }
+            groups[gid] = cur;
+            this.save();
+            const roleSummary = formatGroupRoles(cur.roles);
+            return `已更新群 ${cur.name ? `${cur.name}(${gid})` : gid} 氛围卡：${cur.vibe || '（无画风）'}${cur.notes ? `；${cur.notes}` : ''}${roleSummary ? `；角色：${roleSummary}` : ''}。`;
+          }
+          return '[bad input] action 只支持 get、set、list';
+        },
+      },
+    ];
   }
 
   webUi(_language: Language = 'zh'): WorldWebUiDecl {
@@ -862,275 +1082,6 @@ export class AffinityWorld implements World {
     if (!g) return '';
     const title = g.name ? `${g.name}(${gid})` : gid;
     return `\n所在群氛围（${title}）：${g.vibe || '未写画风'}${g.notes ? `；${g.notes}` : ''}。`;
-  }
-
-  private getTool(): ToolDef {
-    return {
-      name: 'humanlike_affinity_get',
-      description:
-        '查某个账号跟你的交情：多少分、什么档位、该用什么态度对他；若传了 groupId 还会顺带返回该群的氛围卡。'
-        + '这段上下文里查过的人不用再查，分数变了以 adjust 的返回为准。同步新消息的普通互动加分，重复查询不加分。'
-        + '支持任意平台账号标识（如 QQ 号、Discord/Telegram/微信/飞书 ID、console 等），一般显示在消息发送者括号或元数据里。',
-      tags: ['write', 'snapshot'],
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          account: { type: 'string', description: `对方的账号标识（支持各平台 ID、QQ 号等）。${this.favoredHint()}` },
-          qq: { type: 'integer', description: `${QQ_PARAM_DESC}${this.favoredHint()}` },
-          groupId: { type: 'string', description: '可选：当前所在群号或频道 ID，填了会一并带上该群的氛围卡，省一次工具调用。' },
-        },
-      },
-      handler: async (args) => {
-        const id = personId(args.account ?? args.qq);
-        if (id === null) return '[bad input] 请填对方个人账号（account 或正整数 qq），群号请填 groupId';
-        const rec = this.ensure(id);
-        await this.syncMessages(id, rec);
-        const text = this.describe(id, rec);
-        const groupHint = this.formatGroupHint(args.groupId);
-        const recent = this.recentReads.get(id);
-        if (recent && Date.now() - recent.at < 5 * 60_000 && recent.text === text) {
-          const tier = tierOf(this.scoreOf(id, rec), this.tiers());
-          return `账号 ${id}：刚查过，没有变化。${this.isFavored(id) ? `固定 ${this.opts.cfg.favoredScore} 分；态度：${this.opts.cfg.favoredSay}` : `${rec.score} 分，${tier.name}；态度：${tier.say}`}。${groupHint}`;
-        }
-        this.recentReads.set(id, { at: Date.now(), text });
-        this.save();
-        return text + groupHint;
-      },
-    };
-  }
-
-  private adjustTool(): ToolDef {
-    const cfg = this.opts.cfg;
-    return {
-      name: 'humanlike_affinity_adjust',
-      description:
-        '记一笔交情的变化。他做了让你高兴或生气的事，就调一下他的分数，并写一句为什么。'
-        + `普通搭话已由事件库自动记分，不要再手动加；每日加分上限 ${cfg.dailyGainCap}。参考：夸你／说好话 +${cfg.gainPraise}；`
-        + `跟你分享他自己的事 +${cfg.gainShare}；骂你（笨／傻／滚）-${cfg.lossInsult}；`
-        + `**${cfg.lossHarshNote} -${cfg.lossHarsh}**；命令式使唤 -${cfg.lossCommand}。`
-        + '别为了讨好谁乱加分——你现在怎么记的，以后就怎么对他。',
-      tags: ['write'],
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          account: { type: 'string', description: '对方的账号标识（支持各平台 ID、QQ 号等）。' },
-          qq: { type: 'integer', description: QQ_PARAM_DESC },
-          delta: { type: 'number', description: '变化量，正数涨、负数跌。一次不要超过 ±3；仅改印象标签时可填 0。' },
-          reason: { type: 'string', description: '为什么变。一句话。他看不到，是给你自己以后看的。' },
-          addTag: { type: 'string', description: '可选：给对方加一个简短印象/圈子标签（如：爱钓鱼、打瓦搭子、夜猫子，最多 12 字）。' },
-          removeTag: { type: 'string', description: '可选：移除一个已有印象标签。' },
-          callAs: { type: 'string', description: '可选：记住平时怎么称呼对方（如：哥、老王，最多 12 字；传空串可清除）。' },
-          avoid: { type: 'string', description: '可选：记住对方的雷点或别提的事（如：讨厌香菜，最多 24 字；传空串可清除）。' },
-        },
-        required: ['delta'],
-      },
-      handler: async (args) => {
-        const id = personId(args.account ?? args.qq);
-        const delta = this.num(args.delta);
-        const reason = String(args.reason ?? '').trim();
-        const addTag = typeof args.addTag === 'string' ? args.addTag.replace(/\s+/g, ' ').trim().slice(0, 12) : '';
-        const removeTag = typeof args.removeTag === 'string' ? args.removeTag.replace(/\s+/g, ' ').trim().slice(0, 12) : '';
-        const hasCallAs = typeof args.callAs === 'string';
-        const callAs = hasCallAs ? String(args.callAs).replace(/\s+/g, ' ').trim().slice(0, 12) : '';
-        const hasAvoid = typeof args.avoid === 'string';
-        const avoid = hasAvoid ? String(args.avoid).replace(/\s+/g, ' ').trim().slice(0, 24) : '';
-        const hasProfileOp = !!(addTag || removeTag || hasCallAs || hasAvoid);
-        if (id === null) return '[bad input] 请填对方个人账号（account 或正整数 qq），群号请填 groupId';
-        if (delta === null || (delta === 0 && !hasProfileOp)) return '[bad input] delta 要是非零数字';
-        if (Math.abs(delta) > 3) return '[bad input] 一次最多 ±3，要更多就分几次';
-        if (this.isFavored(id) && delta !== 0) {
-          return `这个人的分数固定在 ${cfg.favoredScore}，不进涨跌。`;
-        }
-
-        const rec = this.ensure(id);
-        if (hasProfileOp) {
-          if (addTag || removeTag) {
-            const set = new Set(rec.tags ?? []);
-            if (removeTag) set.delete(removeTag);
-            if (addTag) {
-              set.delete(addTag);
-              set.add(addTag);
-            }
-            rec.tags = [...set].slice(-6);
-          }
-          if (hasCallAs) {
-            if (callAs) rec.callAs = callAs;
-            else delete rec.callAs;
-          }
-          if (hasAvoid) {
-            if (avoid) rec.avoid = avoid;
-            else delete rec.avoid;
-          }
-          if (delta === 0) {
-            this.recentReads.delete(id);
-            this.save();
-            const parts: string[] = [];
-            if (rec.callAs) parts.push(`称呼「${rec.callAs}」`);
-            if (rec.tags?.length) parts.push(`标签：${rec.tags.join('、')}`);
-            if (rec.avoid) parts.push(`雷点：${rec.avoid}`);
-            return `已更新账号 ${id} 印象档案：${parts.length ? parts.join('；') : '（已清空）'}。`;
-          }
-        }
-        await this.syncMessages(id, rec);
-        const before = rec.score;
-        // 她此刻的情绪会放大或收敛这次加减分；同账号 10 分钟内只取一次权重，防双向联动正反馈自激。
-        let weight = 1;
-        const nowWeightAt = Date.now();
-        const prevWeightAt = this.lastWeightAt.get(id) ?? 0;
-        if (delta !== 0 && this.opts.scoreWeight && nowWeightAt - prevWeightAt >= 10 * 60_000) {
-          try {
-            const raw = await this.opts.scoreWeight(delta);
-            if (Number.isFinite(raw) && raw > 0) {
-              weight = Math.max(0.5, Math.min(1.5, raw));
-              this.lastWeightAt.set(id, nowWeightAt);
-            }
-          } catch {
-            weight = 1;
-          }
-        }
-        const effective = delta * weight;
-        let next = before + effective;
-
-        if (effective > 0) {
-          // 每日加分上限
-          const today = nowIso(this.opts.timezone).slice(0, 10);
-          if (rec.day !== today) { rec.day = today; rec.gainedToday = 0; }
-          const room = Math.max(0, cfg.dailyGainCap - (rec.gainedToday ?? 0));
-          const applied = Math.min(effective, room);
-          next = before + applied;
-        }
-
-        // 朋友保底：到过 friendFloor 就一直保底
-        if (rec.best >= cfg.friendFloor && next < cfg.friendFloor) next = cfg.friendFloor;
-        next = Math.min(cfg.maxScore, Math.max(cfg.minScore, next));
-
-        rec.score = round1(next);
-        rec.best = Math.max(rec.best, rec.score);
-        const appliedDelta = round1(rec.score - before);
-        if (appliedDelta > 0) rec.gainedToday = round1((rec.gainedToday ?? 0) + appliedDelta);
-        if (appliedDelta !== 0) {
-          if (reason) rec.note = `${appliedDelta > 0 ? '+' : ''}${appliedDelta} ${reason}`;
-          this.recordEmotion(rec, appliedDelta, reason);
-          if (Math.abs(appliedDelta) >= 1.2) {
-            this.opts.onMoodImpact?.(appliedDelta, reason || (appliedDelta > 0 ? '被人哄开心了' : '有点闹心'), this.isFavored(id));
-          }
-        }
-        this.recentReads.delete(id);
-        this.save();
-
-        if (appliedDelta === 0) return `${rec.score} → ${rec.score}\n分数未变：已达${delta > 0 ? '每日加分上限或分数上限' : '分数下限或朋友保底'}。`;
-
-        const tiers = this.tiers();
-        const from = tierOf(before, tiers).name;
-        const to = tierOf(rec.score, tiers).name;
-        const bumped = from !== to ? `（${from} → **${to}**）` : '';
-        const feel = appliedDelta < 0 ? '你现在还有点气，别装作没事' : '你现在心情不错，这股劲会持续一阵';
-        return `${round1(before)} → ${rec.score}${bumped}\n现在：${tierOf(rec.score, tiers).say}\n（${feel}）`;
-      },
-    };
-  }
-
-  private listTool(): ToolDef {
-    return {
-      name: 'humanlike_affinity_list',
-      description: '看看你心里排前面的几个人。想知道"我跟他熟不熟"的全局时用。',
-      tags: ['read'],
-      parameters: { type: 'object', additionalProperties: false, properties: {} },
-      handler: async () => {
-        const rows = Object.entries(this.data.people)
-          .map(([id, rec]) => ({ id, rec, score: this.scoreOf(id, rec) }))
-          .sort((a, b) => b.score - a.score);
-        if (!rows.length) return '还没有记下任何人。';
-        const top = rows.slice(0, 25);
-        const lines = top.map(({ id, rec, score }, i) => {
-          // 固定的那个人没有档位
-          const label = this.isFavored(id) ? '固定' : tierOf(score, this.tiers()).name;
-          const tagPart = rec.tags?.length ? ` · [${rec.tags.join('/')}]` : '';
-          return `${i + 1}. ${id} — ${round1(score)} 分 · ${label} · 聊过 ${rec.msgs} 句${tagPart}`;
-        });
-        if (rows.length > top.length) lines.push(`…另外还有 ${rows.length - top.length} 个人`);
-        return lines.join('\n');
-      },
-    };
-  }
-
-  private groupVibeTool(): ToolDef {
-    return {
-      ...GROUP_VIBE_DECL,
-      handler: async (args) => {
-        const action = String(args.action ?? '').trim();
-        const groups = (this.data.groups ??= {});
-        if (action === 'list') {
-          const entries = Object.entries(groups).slice(0, 15);
-          if (!entries.length) return '还没有记过任何群的氛围卡。';
-          return entries.map(([gid, g], i) => {
-            const title = g.name ? `${g.name}(${gid})` : gid;
-            return `${i + 1}. ${title} — ${g.vibe || '未写画风'}${g.notes ? ` · ${g.notes}` : ''}`;
-          }).join('\n');
-        }
-        const gid = normalizeAccountId(args.groupId);
-        if (!gid) return '[bad input] 请提供有效的 groupId（群号或频道 ID）';
-        if (action === 'get') {
-          const g = groups[gid];
-          if (!g) return `群 ${gid} 还没记过氛围卡，先观察聊两句再记。`;
-          const parts = [`群 ${g.name ? `${g.name}(${gid})` : gid}`];
-          if (g.vibe) parts.push(`画风：${g.vibe}`);
-          if (g.notes) parts.push(`梗与雷区：${g.notes}`);
-          const roleLine = formatGroupRoles(g.roles);
-          if (roleLine) parts.push(`群内角色：${roleLine}`);
-          return parts.join('\n');
-        }
-        if (action === 'set') {
-          const cur: GroupVibe = groups[gid] ?? { updatedAt: nowIso(this.opts.timezone) };
-          if (typeof args.name === 'string') {
-            const v = args.name.replace(/\s+/g, ' ').trim().slice(0, 24);
-            if (v) cur.name = v; else delete cur.name;
-          }
-          if (typeof args.vibe === 'string') {
-            const v = args.vibe.replace(/\s+/g, ' ').trim().slice(0, 40);
-            if (v) cur.vibe = v; else delete cur.vibe;
-          }
-          if (typeof args.notes === 'string') {
-            const v = args.notes.replace(/\s+/g, ' ').trim().slice(0, 60);
-            if (v) cur.notes = v; else delete cur.notes;
-          }
-          if (typeof args.mood === 'string') {
-            const v = args.mood.replace(/\s+/g, ' ').trim().slice(0, 20);
-            if (v) { cur.mood = v; cur.moodAt = nowIso(this.opts.timezone); }
-            else { delete cur.mood; delete cur.moodAt; }
-          }
-          if (typeof args.roleMember === 'string') {
-            const member = args.roleMember.replace(/\s+/g, ' ').trim().slice(0, 16);
-            if (member) {
-              const roles = { ...(cur.roles ?? {}) };
-              const label = typeof args.roleLabel === 'string' ? args.roleLabel.replace(/\s+/g, ' ').trim().slice(0, 20) : '';
-              if (label) {
-                roles[member] = label;
-                const keys = Object.keys(roles);
-                if (keys.length > 8) delete roles[keys[0]!];
-              } else {
-                delete roles[member];
-              }
-              if (Object.keys(roles).length) cur.roles = roles;
-              else delete cur.roles;
-            }
-          }
-          cur.updatedAt = nowIso(this.opts.timezone);
-          if (!cur.name && !cur.vibe && !cur.notes && !cur.roles && !cur.mood) {
-            delete groups[gid];
-            this.save();
-            return `已清空群 ${gid} 的氛围卡。`;
-          }
-          groups[gid] = cur;
-          this.save();
-          const roleSummary = formatGroupRoles(cur.roles);
-          return `已更新群 ${cur.name ? `${cur.name}(${gid})` : gid} 氛围卡：${cur.vibe || '（无画风）'}${cur.notes ? `；${cur.notes}` : ''}${roleSummary ? `；角色：${roleSummary}` : ''}。`;
-        }
-        return '[bad input] action 只支持 get、set、list';
-      },
-    };
   }
 
   /** 返回指定群聊的极简角色关系网一行（未记过返回空串，零 token 占用）。 */

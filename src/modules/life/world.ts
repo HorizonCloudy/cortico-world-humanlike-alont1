@@ -413,50 +413,99 @@ export class LifeWorld implements World {
   }
 
   tools(): ToolDef[] {
-    return [this.nowTool(), this.setTool(), this.addEventTool(), this.tickTool(), this.reachTool(), this.utilityTool()];
-  }
-
-  /** 只读诊断，解释由头和打扰成本，不单独触发推送。 */
-  private utilityTool(): ToolDef {
-    return {
-      ...LIFE_UTILITY_DECL,
-      handler: async (args) => {
-        const s = this.state;
-        const source = String(args.source ?? 'contact').trim() || 'contact';
-        const rawSalience = Number(args.salience);
-        const salience = Number.isFinite(rawSalience) ? Math.min(1, Math.max(0, rawSalience)) : 0.5;
-
-        let minutesSinceUser: number | null = null;
-        if (typeof args.minutesSinceUser === 'number' && Number.isFinite(args.minutesSinceUser)) {
-          minutesSinceUser = Math.max(0, args.minutesSinceUser);
-        } else {
-          const favoredAt = this.lastFavoredHeardAt ?? 0;
-          let anyAt = favoredAt;
-          for (const bySource of this.privateTurns.values()) {
-            for (const { at } of bySource.values()) anyAt = Math.max(anyAt, at);
-          }
-          if (anyAt > 0) minutesSinceUser = Math.max(0, (Date.now() - anyAt) / 60_000);
-        }
-        const hoursSinceProactive = this.lastReachAt
-          ? Math.max(0, (Date.now() - this.lastReachAt) / 3_600_000) : null;
-
-        const result = computeUtility({
-          source,
-          salience,
-          minutesSinceUser,
-          hoursSinceProactive,
-          busy: args.busy === true,
-          sleeping: /睡死|已睡|睡着了|入眠/.test(s.activity),
-          quiet: this.rhythm?.status().quietNow ?? false,
-          unanswered: typeof args.unanswered === 'number' && Number.isFinite(args.unanswered)
-            ? Math.max(0, Math.floor(args.unanswered)) : 0,
-          bypassRecentChat: /^(thread|memory|promise)$/.test(source),
-        });
-        const lines = result.terms.map((t) => `  · ${t.label} ${t.value >= 0 ? '+' : ''}${t.value.toFixed(2)}`);
-        return `${result.reason}\n结论：${result.ok ? '值得开口' : `先别开口（${result.code}）`}。\n逐项：\n${lines.join('\n')}\n`
-          + '这只是解释，不会真的发消息；发不发仍由你的作息、静默和频率闸门决定。';
+    const [reachDecl, nowDecl, setDecl, eventDecl, tickDecl, utilityDecl] = LIFE_TOOL_DECLS;
+    return [
+      {
+        ...nowDecl,
+        handler: async () => this.snapshotText(),
       },
-    };
+      {
+        ...setDecl,
+        handler: async (args) => {
+          const a = String(args.activity ?? '').trim();
+          if (!a) return '[bad input] activity 不能为空';
+          const s = this.state;
+          s.activity = a.slice(0, 60);
+          s.activityUntil = Date.now() + minutes(this.randInterval('activity'));
+          this.markDirty();
+          return `好，你现在：${s.activity}`;
+        },
+      },
+      {
+        ...eventDecl,
+        handler: async (args) => {
+          const t = String(args.text ?? '').trim();
+          if (!t) return '[bad input] text 不能为空';
+          const ok = this.addEvent(t.slice(0, 80));
+          return ok ? `已存进今天的小事里：${t.slice(0, 80)}` : '这件已经存过了。';
+        },
+      },
+      {
+        ...tickDecl,
+        handler: async () => {
+          this.state.activityUntil = 0;
+          this.state.moodUntil = 0;
+          const s = this.tick();
+          return `换好了。\n这会儿：${s.activity}\n心情：${s.mood}`;
+        },
+      },
+      /** 手动起个念（也用来自查：忽然想找谁说句话）。 */
+      {
+        ...reachDecl,
+        handler: async () => {
+          if (!await this.refreshHeardAt()) return '本次无法确认最近的交流时间，请稍后再查。';
+          const t = this.pickReachTarget();
+          if (t) {
+            const hours = t.silentHours < 24
+              ? `${Math.round(t.silentHours)} 小时`
+              : `${Math.round(t.silentHours / 24)} 天`;
+            return `可选对象 ${t.qq}：${this.relationship(t)}；${Number.isFinite(t.silentHours) ? `距记录中的上次交流 ${hours}` : '未记录上次交流时间'}。\n`
+              + `要说就${this.reachSendHint(t.qq)}。没话想说就跳过，别编造经历。`;
+          }
+          return '没有符合当前交情和交流间隔条件的对象。';
+        },
+      },
+      /** 只读诊断，解释由头和打扰成本，不单独触发推送。 */
+      {
+        ...utilityDecl,
+        handler: async (args) => {
+          const s = this.state;
+          const source = String(args.source ?? 'contact').trim() || 'contact';
+          const rawSalience = Number(args.salience);
+          const salience = Number.isFinite(rawSalience) ? Math.min(1, Math.max(0, rawSalience)) : 0.5;
+
+          let minutesSinceUser: number | null = null;
+          if (typeof args.minutesSinceUser === 'number' && Number.isFinite(args.minutesSinceUser)) {
+            minutesSinceUser = Math.max(0, args.minutesSinceUser);
+          } else {
+            const favoredAt = this.lastFavoredHeardAt ?? 0;
+            let anyAt = favoredAt;
+            for (const bySource of this.privateTurns.values()) {
+              for (const { at } of bySource.values()) anyAt = Math.max(anyAt, at);
+            }
+            if (anyAt > 0) minutesSinceUser = Math.max(0, (Date.now() - anyAt) / 60_000);
+          }
+          const hoursSinceProactive = this.lastReachAt
+            ? Math.max(0, (Date.now() - this.lastReachAt) / 3_600_000) : null;
+
+          const result = computeUtility({
+            source,
+            salience,
+            minutesSinceUser,
+            hoursSinceProactive,
+            busy: args.busy === true,
+            sleeping: /睡死|已睡|睡着了|入眠/.test(s.activity),
+            quiet: this.rhythm?.status().quietNow ?? false,
+            unanswered: typeof args.unanswered === 'number' && Number.isFinite(args.unanswered)
+              ? Math.max(0, Math.floor(args.unanswered)) : 0,
+            bypassRecentChat: /^(thread|memory|promise)$/.test(source),
+          });
+          const lines = result.terms.map((t) => `  · ${t.label} ${t.value >= 0 ? '+' : ''}${t.value.toFixed(2)}`);
+          return `${result.reason}\n结论：${result.ok ? '值得开口' : `先别开口（${result.code}）`}。\n逐项：\n${lines.join('\n')}\n`
+            + '这只是解释，不会真的发消息；发不发仍由你的作息、静默和频率闸门决定。';
+        },
+      },
+    ];
   }
 
   private reachSendHint(id: string): string {
@@ -464,30 +513,6 @@ export class LifeWorld implements World {
     if (src === 'qq') return `使用已启用的 QQ 工具私聊 private:${id}（不可用就略过，不要改发到群里或其他平台）`;
     if (src) return `使用当前 ${src} 渠道的发送工具联系 ${id}`;
     return `在确认私聊对象和渠道后联系 ${id}，不确定就略过`;
-  }
-
-  /** 手动起个念（也用来自查：忽然想找谁说句话）。 */
-  private reachTool(): ToolDef {
-    return {
-      name: 'humanlike_life_reach',
-      description:
-        '忽然想找某个人说句话。想不起该找谁时用它，它会按交情和"多久没聊"给你一个对象。'
-        + '真有具体的事才联系，没话想说就跳过，别编造经历。',
-      tags: ['read'],
-      parameters: { type: 'object', additionalProperties: false, properties: {} },
-      handler: async () => {
-        if (!await this.refreshHeardAt()) return '本次无法确认最近的交流时间，请稍后再查。';
-        const t = this.pickReachTarget();
-        if (t) {
-          const hours = t.silentHours < 24
-            ? `${Math.round(t.silentHours)} 小时`
-            : `${Math.round(t.silentHours / 24)} 天`;
-          return `可选对象 ${t.qq}：${this.relationship(t)}；${Number.isFinite(t.silentHours) ? `距记录中的上次交流 ${hours}` : '未记录上次交流时间'}。\n`
-            + `要说就${this.reachSendHint(t.qq)}。没话想说就跳过，别编造经历。`;
-        }
-        return '没有符合当前交情和交流间隔条件的对象。';
-      },
-    };
   }
 
   webUi(_language: Language = 'zh'): WorldWebUiDecl {
@@ -824,76 +849,6 @@ export class LifeWorld implements World {
       lines.push('今天：还没什么特别的事');
     }
     return lines.join('\n');
-  }
-
-  private nowTool(): ToolDef {
-    return {
-      name: 'humanlike_life_now',
-      description: '看看自己现在是什么状态：在干嘛、心情、精力、今天遇到的事。想不起来自己在做什么的时候用。',
-      tags: ['read'],
-      parameters: { type: 'object', additionalProperties: false, properties: {} },
-      handler: async () => this.snapshotText(),
-    };
-  }
-
-  private setTool(): ToolDef {
-    return {
-      name: 'humanlike_life_set',
-      description:
-        '改自己「正在做的事」。你刚去睡了、出门了、开始干别的了，就用它记一下，'
-        + '这样下次别人问起时你答得上。只写一句话，别写成日记。',
-      tags: ['write'],
-      parameters: {
-        type: 'object', additionalProperties: false,
-        properties: { activity: { type: 'string', description: '一句话，例如「在煮东西，快好了」。' } },
-        required: ['activity'],
-      },
-      handler: async (args) => {
-        const a = String(args.activity ?? '').trim();
-        if (!a) return '[bad input] activity 不能为空';
-        const s = this.state;
-        s.activity = a.slice(0, 60);
-        s.activityUntil = Date.now() + minutes(this.randInterval('activity'));
-        this.markDirty();
-        return `好，你现在：${s.activity}`;
-      },
-    };
-  }
-
-  private addEventTool(): ToolDef {
-    return {
-      name: 'humanlike_life_event',
-      description:
-        '记一件今天发生的小事。日常的、具体的、有点小情绪的都可以，但别戏剧化。'
-        + '记下来的会被你想起来，成为搭话的素材。',
-      tags: ['write'],
-      parameters: {
-        type: 'object', additionalProperties: false,
-        properties: { text: { type: 'string', description: '一句话，例如「今天做菜失手了」。' } },
-        required: ['text'],
-      },
-      handler: async (args) => {
-        const t = String(args.text ?? '').trim();
-        if (!t) return '[bad input] text 不能为空';
-        const ok = this.addEvent(t.slice(0, 80));
-        return ok ? `已存进今天的小事里：${t.slice(0, 80)}` : '这件已经存过了。';
-      },
-    };
-  }
-
-  private tickTool(): ToolDef {
-    return {
-      name: 'humanlike_life_tick',
-      description: '让时间往前走一下。想换个状态、或者觉得「这会儿该干点别的了」的时候用。',
-      tags: ['write'],
-      parameters: { type: 'object', additionalProperties: false, properties: {} },
-      handler: async () => {
-        this.state.activityUntil = 0;
-        this.state.moodUntil = 0;
-        const s = this.tick();
-        return `换好了。\n这会儿：${s.activity}\n心情：${s.mood}`;
-      },
-    };
   }
 }
 
