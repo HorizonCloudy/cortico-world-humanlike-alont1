@@ -263,7 +263,6 @@ export class LearnWorld implements World {
   async stop(): Promise<void> {
     this.host = null;
     this.save();
-    this.host = null;
   }
 
   // ── 工具 ────────────────────────────────────────────────────────────────

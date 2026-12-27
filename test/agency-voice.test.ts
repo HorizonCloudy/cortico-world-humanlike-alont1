@@ -109,20 +109,16 @@ test('0.8.0 VoiceWorld 分群独立口风卡优先于通用 group 卡并平滑�
   assert.ok(v2['voice.summary']?.includes('[group 口风卡'))
 })
 
-test('0.8.1 AgencyEngine freeTimeSuggestion 与 desireToSpeak 自主闭环', (t) => {
+test('0.8.1 AgencyEngine 分享口袋产生 desireToSpeak 表达欲', (t) => {
   const dir = scratch(t)
   let now = Date.parse('2026-12-06T22:00:00+08:00')
   const agency = new AgencyEngine(dir, () => now, 'Asia/Shanghai')
 
-  // 无念头时给出短碎碎念建议，表达欲为 0
-  assert.ok(agency.freeTimeSuggestion().includes('短碎碎念'))
+  // 只有未探索念头时，表达欲为 0。
+  agency.addIdea('捏捏库架构', '群里刚聊到')
   assert.equal(agency.desireToSpeak().boost, 0)
 
-  // 有未探索念头时，自由时间优先引导去查并存口袋
-  agency.addIdea('捏捏库架构', '群里刚聊到')
-  assert.ok(agency.freeTimeSuggestion().includes('捏捏库架构'))
-
-  // 存进分享口袋后，产生 0.25 表达欲与具体由头
+  // 存进分享口袋后，产生 0.25 表达欲与具体由头。
   agency.addPocket('捏捏库架构', '发现它把总线拆得很干净')
   const d1 = agency.desireToSpeak()
   assert.equal(d1.boost, 0.25)
@@ -136,7 +132,6 @@ test('0.9.0 AgencyEngine 每周偏好蒸馏、跨渠道行为足迹与 OutputTap
   agency.recordTopicFeedback('独立游戏开发', true)
   const prefs = agency.tidyAndDistillPreferences(Date.now(), true)
   assert.ok(prefs.includes('独立游戏开发'))
-  assert.ok(agency.freeTimeSuggestion().includes('独立游戏开发'))
 
   agency.recordFootprint('qzone', '刚发了一条 QQ 空间说说')
   const sec = agency.toPromptSection()

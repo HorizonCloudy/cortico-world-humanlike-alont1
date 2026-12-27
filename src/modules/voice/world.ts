@@ -12,7 +12,7 @@ import { FREQUENCY_WORDS, frequencyReport, formatFrequencyReport } from './frequ
 import { VOICE_DEFAULTS, type VoiceConfigSection } from './config.ts'
 import {
   adaptEvent, checkLearnGate, formatReviewLine, freshLearnCounts, freshLearnState, ingestMessages,
-  renderLearnLine, stripVoiceCandidates, trimReviewLog,
+  normalizeText, renderLearnLine, stripVoiceCandidates, trimReviewLog,
   type LearnState,
 } from './learn.ts'
 
@@ -135,10 +135,6 @@ function sanitizeLearn(raw: {
     for (const [source, n] of Object.entries(map)) if (typeof n === 'number' && Number.isFinite(n)) out[key][source] = n
   }
   return out
-}
-
-function normalizeText(s: string): string {
-  return s.replace(/\s+/g, ' ').trim()
 }
 
 function parseIds(raw: unknown): string[] {
@@ -529,6 +525,16 @@ export class VoiceWorld implements World {
     return { 'voice.summary': this.formatPack(primary.scene, !hasDefault) }
   }
 
+  private learnRenderOpts() {
+    return {
+      halfLifeDays: Math.max(1, Math.min(365, this.cfg.learn.halfLifeDays)),
+      keepDays: Math.max(7, Math.min(365, this.cfg.learn.keepDays)),
+      minMessages: Math.max(5, Math.min(5000, this.cfg.learn.minMessages)),
+      timezone: this.timezone,
+      now: this.now(),
+    }
+  }
+
   /**
    * C4：Cortico 的 loop.ts 已对每个 World 的 onTurnEnded 做 try/catch，
    * 真正没有逐模块隔离的是总装层的 envPromptVars/formatPack；这里抛错会卸载整个人味 World，
@@ -538,13 +544,7 @@ export class VoiceWorld implements World {
     try {
       if (!this.cfg.learn.enabled) return this.legacyEnvPromptVars()
       const scenes = pipeList(this.cfg.promptScenes || 'default').map((s) => s.slice(0, 20))
-      const opts = {
-        halfLifeDays: Math.max(1, Math.min(365, this.cfg.learn.halfLifeDays)),
-        keepDays: Math.max(7, Math.min(365, this.cfg.learn.keepDays)),
-        minMessages: Math.max(5, Math.min(5000, this.cfg.learn.minMessages)),
-        timezone: this.timezone,
-        now: this.now(),
-      }
+      const opts = this.learnRenderOpts()
       const activeGroupMatch = this.activeChannel?.().match(/(?:^|[.:])(?:group|channel)[.:]([^.:]+)/)
       const activeGroupScene = activeGroupMatch?.[1] ? `group:${activeGroupMatch[1].slice(0, 24)}` : ''
       const lines: string[] = []
@@ -695,13 +695,7 @@ export class VoiceWorld implements World {
   /** 提供给 Studio 控制台状态页的口风与自动学话快照。 */
   studioSnapshot() {
     const learn = this.data.learn
-    const opts = {
-      halfLifeDays: Math.max(1, Math.min(365, this.cfg.learn.halfLifeDays)),
-      keepDays: Math.max(7, Math.min(365, this.cfg.learn.keepDays)),
-      minMessages: Math.max(5, Math.min(5000, this.cfg.learn.minMessages)),
-      timezone: this.timezone,
-      now: this.now(),
-    }
+    const opts = this.learnRenderOpts()
     const allScenes = [...new Set([
       ...Object.keys(this.data.scenes),
       ...Object.keys(learn?.scenes ?? {}),

@@ -318,7 +318,7 @@ export const MOODS: readonly Weighted[] = [
 
 /**
  * 今天遇到的小事。**每条是一段链**：先发生种子，之后可能引出后续。
- * `follow` 的 key 是心情倾向，值是候选后续；`chance` 是引出的概率。
+ * `follow` 的 key 是心情倾向，值是候选后续。
  */
 export interface EventLink {
   /** 后续文案 */
@@ -329,8 +329,6 @@ export interface EventLink {
 export interface EventChain {
   /** 种子事件 */
   seed: string;
-  /** 引出后续的概率（默认 0.6） */
-  chance?: number;
   /** 后续候选；留空表示这件小事就到此为止 */
   follow?: readonly EventLink[];
 }

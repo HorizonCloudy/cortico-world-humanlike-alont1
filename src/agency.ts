@@ -1,4 +1,4 @@
-import { chooseIdea, comparable, type AgencyIdea, type InterestCard } from './interests.ts'
+import { comparable, type AgencyIdea, type InterestCard } from './interests.ts'
 import { InterestBook, loadInterestState, privatePocketAccount, type InterestState, type SharePocketItem } from './interest-book.ts'
 export { privatePocketAccount, type SharePocketItem } from './interest-book.ts'
 export type { AgencyIdea } from './interests.ts'
@@ -187,7 +187,6 @@ export class AgencyEngine {
     return this.book.freeTimePlan(seed || this.data.preferences?.[0], now)
   }
   settleFreeTime(key: string, now = this.now()) { this.book.settleFreeTime(key, now) }
-  pickIdeaForFreeTime() { return this.book.pickIdeaForFreeTime() }
   pauseInterest(id: string, paused: boolean) { return this.book.pauseInterest(id, paused) }
   recordProgress(id: string, input: Record<string, unknown>, target?: string) {
     return this.book.recordProgress(id, input, target)
@@ -450,22 +449,6 @@ export class AgencyEngine {
     this.data.lastTidyAt = now
     this.save()
     return this.data.preferences ?? []
-  }
-
-  /** 自由时间自主行动建议：有未探索念头就去查并存口袋，否则围绕长期偏好自找乐子或记短碎碎念。 */
-  freeTimeSuggestion(now = this.now(), pulseRef: string | null = 'humanlike_pulse(action="note")'): string {
-    this.prune(now)
-    const idea = chooseIdea(this.data.ideas, now)
-    if (idea) {
-      if (this.book.isPrivateTopic(idea.topic)) return this.book.freeTimePlan(undefined, now).hint
-      return `又想起「${idea.topic}」。有值得聊的发现，可以用 humanlike_agency(action="pocket") 留着。`
-    }
-    const pref = (this.data.preferences ?? [])[0]
-    const note = pulseRef ? `（${pulseRef}）` : ''
-    if (pref) {
-      return `也可以围绕你最近偏爱的「${pref}」随便翻点新东西，或把今天印象最深的小事记成一句短碎碎念${note}。`
-    }
-    return `也可以把今天印象最深的一件小事记成一句短碎碎念${note}，或者什么都不做直接发呆。`
   }
 
   /** 只有可供当前对象分享的内容才提供开口由头。 */
