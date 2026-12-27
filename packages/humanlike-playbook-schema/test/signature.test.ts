@@ -103,6 +103,45 @@ test('bundle 清单：manifest.files 进 bundle 且被逐项核对；旧 bundle 
   assert.equal(parseBundle(JSON.stringify(legacy)).ok, true)
 })
 
+test('bundle 清单：条目类型与内容不符时以 HASH 拒绝', () => {
+  const bundle = fixtureBundle()
+  const entries = bundle.manifest.files
+  assert.ok(entries !== undefined)
+  const first = entries[0]
+  assert.ok(first !== undefined)
+  const wrongKind = first.kind === 'code' ? 'data' : 'code'
+  const lied = {
+    ...bundle,
+    manifest: {
+      ...bundle.manifest,
+      files: [{ ...first, kind: wrongKind }, ...entries.slice(1)],
+    },
+  }
+  const rejected = parseBundle(JSON.stringify(lied))
+  assert.equal(rejected.ok, false)
+  if (!rejected.ok) {
+    assert.equal(rejected.code, BUNDLE_ERROR_CODES.HASH)
+    assert.match(rejected.reason, /类型是/)
+  }
+})
+
+test('bundle 清单：条目数与内容不符时以 HASH 拒绝', () => {
+  const bundle = fixtureBundle()
+  const entries = bundle.manifest.files
+  assert.ok(entries !== undefined)
+  assert.ok(entries.length > 1)
+  const lied = {
+    ...bundle,
+    manifest: { ...bundle.manifest, files: entries.slice(0, -1) },
+  }
+  const rejected = parseBundle(JSON.stringify(lied))
+  assert.equal(rejected.ok, false)
+  if (!rejected.ok) {
+    assert.equal(rejected.code, BUNDLE_ERROR_CODES.HASH)
+    assert.match(rejected.reason, /个文件条目，内容有/)
+  }
+})
+
 test('bundleSignedText：packMeta 的键序不影响签名文本（规范化 JSON）', () => {
   const content = fixtureBundle()
   const first = { author: '甲', credits: ['乙'] }

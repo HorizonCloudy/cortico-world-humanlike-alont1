@@ -20,10 +20,10 @@
  */
 import { MAX_FILES, MAX_FILE_BYTES, ROOT_FILE, SCHEMA_VERSION, WORLD_API } from './constants.ts'
 import { fileManifest, type FileManifestEntry } from './files.ts'
-import { DIGEST_PATTERN, isNonEmptyString, isRecord, unknownKeys } from './guards.ts'
+import { DIGEST_PATTERN, isNonEmptyString, isRecord, signatureProblem, unknownKeys } from './guards.ts'
 import { compareCodePoints, sha256Hex, sortBundleFiles } from './hash.ts'
 export { compareCodePoints, sha256Hex, sortBundleFiles } from './hash.ts'
-import { signatureProblem, type BundleSignature } from './signature.ts'
+import type { BundleSignature } from './signature.ts'
 export type { BundleSignature } from './signature.ts'
 import {
   PACK_META_FIELDS,
@@ -170,8 +170,8 @@ export interface BundleContent {
   readonly packMeta?: PackMeta
 }
 
-/** 清单使用的签名算法（ADR 0006：Ed25519）；类型与形状判定在 signature.ts。 */
-export { SIGNATURE_ALGORITHM as BUNDLE_SIGNATURE_ALGORITHM } from './signature.ts'
+/** 清单使用的签名算法（ADR 0006：Ed25519）；常量与形状判定在 guards.ts，类型在 signature.ts。 */
+export { SIGNATURE_ALGORITHM as BUNDLE_SIGNATURE_ALGORITHM } from './guards.ts'
 
 export interface BundleManifest {
   readonly algorithm: typeof BUNDLE_MANIFEST_ALGORITHM

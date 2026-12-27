@@ -48,6 +48,37 @@ export function pemPublicKeyProblem(value: unknown): string | undefined {
   return undefined
 }
 
+/** 支持的签名算法。 */
+export const SIGNATURE_ALGORITHM = 'ed25519' as const
+
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/
+
+/** 签名对象形状：算法固定、公钥像 PEM、签名像 base64。manifest 形态还拒绝未知键。 */
+export function signatureProblem(value: unknown, scope?: 'manifest'): string | undefined {
+  if (!isRecord(value)) return scope === 'manifest' ? 'manifest.signature 必须是对象' : '签名必须是对象'
+  if (scope === 'manifest') {
+    const extra = unknownKeys(value, ['algorithm', 'publicKey', 'signature'])
+    if (extra.length > 0) return `manifest.signature 有未知字段：${extra.join('、')}`
+  }
+  if (value['algorithm'] !== SIGNATURE_ALGORITHM) {
+    return scope === 'manifest'
+      ? `manifest.signature.algorithm 必须是 ${SIGNATURE_ALGORITHM}`
+      : `签名算法必须是 ${SIGNATURE_ALGORITHM}`
+  }
+  const keyProblem = pemPublicKeyProblem(value['publicKey'])
+  if (keyProblem !== undefined) {
+    return scope === 'manifest'
+      ? `manifest.signature.publicKey 不合法：${keyProblem}`
+      : `签名公钥不合法：${keyProblem}`
+  }
+  if (typeof value['signature'] !== 'string' || !BASE64.test(value['signature'])) {
+    return scope === 'manifest'
+      ? 'manifest.signature.signature 必须是 base64 文本'
+      : '签名必须是 base64 文本'
+  }
+  return undefined
+}
+
 /** 声明里的一个问题：错误码、原因与字段。 */
 export interface LimitProblem {
   readonly code: ErrorCode

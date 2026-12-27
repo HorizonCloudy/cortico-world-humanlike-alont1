@@ -275,12 +275,6 @@ export class AffinityWorld implements World {
     return Array.isArray(t) && t.length > 0 ? t : DEFAULT_TIERS;
   }
 
-  /** 工具参数描述里提示一下那个人是谁；没设就什么都不说。 */
-  private favoredHint(): string {
-    const id = normalizeAccountId(this.opts.cfg.favoredId);
-    return id === null ? '' : `分数固定的那个人是 ${id}。`;
-  }
-
   // ── 读写一个人的记录 ────────────────────────────────────────────────────
 
   private isFavored(id: string): boolean {
