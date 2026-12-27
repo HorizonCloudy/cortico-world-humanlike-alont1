@@ -24,6 +24,7 @@ import {
   type Receipt,
   type ReceiptBase,
   type ReceiptStore,
+  type ReceiptStatus,
 } from './receipts.ts';
 import { ImplementationArgError } from './implementations/shared.ts';
 import {
@@ -136,13 +137,25 @@ export interface OperationJournalDeps {
   readonly write: (what: string, phase: WritePhase, body: () => void) => void;
 }
 
+/** 旧档、无密钥或范围变化时，不能向模型返回正文、失败摘要或别的操作号。 */
+function canReplay(base: ReceiptBase, prior: { readonly replayScope?: string }): boolean {
+  return base.replayScope !== undefined && base.replayScope === prior.replayScope;
+}
+
+function outsideScope(status: ReceiptStatus): ToolOutcome {
+  if (status === 'running' || status === 'unknown') {
+    return execFailure('上一次调用结果未知，无法核对作用域，不返回旧详情，也不会重新执行。请在面板「回执」中人工核对。');
+  }
+  return execRejection('无法确认旧回执属于当前作用域，本次未执行，也未返回旧内容。请在面板「回执」中人工核对。');
+}
+
 export class OperationJournal {
   /** 已执行但结果没落账的操作：键是「会话 + operationId」，值是去重键。 */
   private readonly unresolvedOperations = new Map<string, string>();
   /** 正在执行的 operationId → 去重键与同一个结果。 */
   private readonly inflight = new Map<
     string,
-    { readonly dedupeKey: string; readonly promise: Promise<ToolOutcome> }
+    { readonly base: ReceiptBase; readonly promise: Promise<ToolOutcome> }
   >();
   private readonly deps: OperationJournalDeps;
 
@@ -157,11 +170,12 @@ export class OperationJournal {
   join(base: ReceiptBase, signal: AbortSignal | undefined): Promise<ToolOutcome> | undefined {
     const entry = this.inflight.get(receiptKey(base.sessionId, base.operationId));
     if (entry === undefined) return undefined;
-    if (!sameDedupe(base, entry.dedupeKey)) {
+    if (!sameDedupe(base, entry.base.dedupeKey)) {
       return Promise.resolve(
         execRejection(`operationId ${base.operationId} 已用于另一次调用（去重键不同），拒绝执行`),
       );
     }
+    if (!canReplay(base, entry.base)) return Promise.resolve(outsideScope('running'));
     return this.waitFor(entry.promise, signal);
   }
 
@@ -197,23 +211,25 @@ export class OperationJournal {
         `operationId ${receipt.operationId} 已用于另一次调用（去重键不同），拒绝执行`,
       );
     }
+    if (!canReplay(base, receipt)) return outsideScope(receipt.status);
     if (receipt.status === 'succeeded') return { text: receipt.text };
     return execFailure(replayText(receipt));
   }
 
   /**
    * 同一去重键的另一次投递（operationId 不同）：
-   * 成功直接返回结果；未完成/未知拒绝并让人工核对；只有全是确定失败才放行重试。
+   * 同范围成功才返回结果；未完成/未知拒绝并让人工核对；只有全是确定失败才放行重试。
    */
   duplicate(base: ReceiptBase): ToolOutcome | undefined {
     const priors = this.deps.receipts.findByDedupeKey(base.dedupeKey, base.legacyDedupeKey);
     if (priors.length === 0) return undefined;
     const succeeded = priors.find((item) => item.status === 'succeeded');
-    if (succeeded !== undefined) return { text: succeeded.text };
+    if (succeeded !== undefined) return this.replayReceipt(succeeded, base);
     const unresolved = priors.find(
       (item) => item.status === 'unknown' || item.status === 'running',
     );
     if (unresolved === undefined) return undefined;
+    if (!canReplay(base, unresolved)) return outsideScope(unresolved.status);
     return execFailure(
       `${replayText(unresolved)} 这次投递的 operationId 是 ${base.operationId}，已有记录是 ${unresolved.operationId}；同一内容不会重新执行。`,
     );
@@ -223,7 +239,7 @@ export class OperationJournal {
   async execute(context: OperationContext): Promise<ToolOutcome> {
     const key = receiptKey(context.base.sessionId, context.base.operationId);
     const promise = this.run(context);
-    this.inflight.set(key, { dedupeKey: context.base.dedupeKey, promise });
+    this.inflight.set(key, { base: context.base, promise });
     try {
       return await promise;
     } finally {

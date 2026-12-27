@@ -322,15 +322,18 @@ export interface RegisteredTurnNoteProvider {
 }
 
 /**
- * 还没迁入子模块注册表的工具附注提供者：实现 id → 渲染函数
- * （工具本身仍由授权服务判定）。social / emotion / corpus 保持旧路径；
- * memory 已由 MODULE_REGISTRY 登记，不在这里手写。
+ * 还没迁入子模块注册表的工具附注。场景约束整段当轮附注，不能依赖召回工具已获授权。
+ * 只登记键名，取值仍走声明过 reads 的模块面板端口。
  */
-const LEGACY_TOOL_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
-  ['builtin.social_recall', SOCIAL_TURN_NOTE],
-  ['builtin.emotion_recall', EMOTION_TURN_NOTE],
-  ['builtin.corpus_recall', CORPUS_TURN_NOTE],
-]);
+const LEGACY_TOOL_NOTES = [
+  ['builtin.social_recall', SOCIAL_TURN_NOTE, 'social.scene'],
+  ['builtin.emotion_recall', EMOTION_TURN_NOTE, 'emotion.scene'],
+  ['builtin.corpus_recall', CORPUS_TURN_NOTE, 'corpus.scene'],
+] as const;
+
+export const TOOL_NOTE_SCENE_KEYS: ReadonlyMap<string, string> = new Map(
+  LEGACY_TOOL_NOTES.map(([id, , key]) => [id, key] as const),
+);
 
 const ALL: readonly RegisteredImplementation[] = [
   LOCAL_DICTIONARY,
@@ -418,7 +421,7 @@ export const TURN_NOTE_MODULE_PROVIDERS: ReadonlyMap<string, string> = new Map(
  */
 const TOOL_NOTE_PROVIDERS: ReadonlyMap<string, TurnNoteProvider> = new Map([
   ...MODULE_REGISTRY.toolNotes(),
-  ...LEGACY_TOOL_NOTE_PROVIDERS,
+  ...LEGACY_TOOL_NOTES.map(([id, provide]) => [id, provide] as const),
 ]);
 
 /**

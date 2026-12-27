@@ -1,41 +1,12 @@
-/**
- * 当轮附注提供者：按场景裁剪，只读档案，BM25 召回最近来信相关的段落。
- *
- * 场景判定只调 sceneMatchOf 一次：允不允许、要不要连静态正文一起收掉都由它给出，
- * 这里不重判。
- * 零模型、零网络、零写入。
- */
-import type { TurnNoteContext, TurnNoteDecision } from '../../registry.ts';
-import {
-  clampText,
-  groupKeyOf,
-  privateKeyOf,
-  sceneMatchOf,
-  sceneOf,
-  truncateByLines,
-  type ChannelKind,
-} from '../shared.ts';
+/** 当轮附注。壳先按最后一封来信裁剪场景，实际检索仍按完整作用域。 */
+import type { TurnNoteContext } from '../../registry.ts';
+import { clampText, truncateByLines } from '../shared.ts';
 import { corpusInScope, loadCorpus, recallOf, scanWindowOf } from './store.ts';
 import { budgetOf, retentionOf, sharedOf } from './settings.ts';
 import { moduleScopeOf } from '../scope-bridge.ts';
 import { RECALL_K, RECALL_SCAN_DOCS, SNIPPET_MAX, retentionWindow } from './types.ts';
 
-function channelOf(senderKeys: ReadonlySet<string>): ChannelKind {
-  if (groupKeyOf(senderKeys) !== undefined) return 'group';
-  return privateKeyOf(senderKeys) !== undefined ? 'private' : 'unknown';
-}
-
-/**
- * 附注提供者：按场景裁剪，只读档案，BM25 召回最近来信相关的段落。
- * 场景与谈话种类不符（或 quiet）时连模块静态正文一起收掉；工作场景只收私人内容。
- */
-export function corpusTurnNote(ctx: TurnNoteContext): string | TurnNoteDecision | undefined {
-  const match = sceneMatchOf(
-    sceneOf(ctx.panel?.('corpus.scene')),
-    channelOf(ctx.senderKeys),
-    ctx.triggers.has('scene_work'),
-  );
-  if (!match.allows) return match.mismatch ? { suppressStatic: true } : undefined;
+export function corpusTurnNote(ctx: TurnNoteContext): string | undefined {
   const query = ctx.latestText.trim();
   if (query === '') return undefined;
   const window = retentionWindow(ctx.now.getTime(), retentionOf(ctx.panel));

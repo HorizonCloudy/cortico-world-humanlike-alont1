@@ -16,7 +16,6 @@ import type {
   ImplementationResult,
   RegisteredImplementation,
   TurnNoteContext,
-  TurnNoteDecision,
 } from '../../registry.ts';
 import { activeAxes, axisSpecOf, band, decayedValue, snapshotAxes } from '../axes.ts';
 import { messageOf } from '../../util.ts';
@@ -31,7 +30,6 @@ import {
   currentPersonOf,
   nowOf,
   permissionsOf,
-  sceneAllows,
   sceneOf,
 } from '../shared.ts';
 import { regulate, renderEmotionNote, emotionScopeOf } from './note.ts';
@@ -469,12 +467,11 @@ export const EMOTION_IMPLEMENTATIONS: readonly RegisteredImplementation[] = [
  * 附注提供者：只读档案，按场景与作用域裁剪。
  *
  * 附注是旁路：坏档时跳过并标记（不打断当轮），工具路径仍由 requireEmotion 明确报错。
- * 场景与谈话种类不符（或 quiet）时连模块静态正文一起收掉；工作场景只收私人内容，
- * 静态的情绪说明保留。
+ * 壳在调用前按最后来信裁剪整段附注，读取情绪档案仍用完整作用域。
  */
 export function emotionTurnNote(
   ctx: TurnNoteContext,
-): string | TurnNoteDecision | undefined {
+): string | undefined {
   const scene = sceneOf(ctx.panel?.('emotion.scene'));
   const scope = emotionScopeOf(
     ctx.senderKeys,
@@ -488,13 +485,6 @@ export function emotionTurnNote(
       retentionDays: retentionDaysOf(ctx.panel?.('emotion.retentionDays')),
     },
   );
-  if (!sceneAllows(scene, scope.channel, scope.work)) {
-    const mismatched =
-      scene === 'quiet' ||
-      (scene === 'group' && scope.channel !== 'group') ||
-      (scene === 'private' && scope.channel !== 'private');
-    return mismatched ? { suppressStatic: true } : undefined;
-  }
   const archive = loadEmotion(ctx.state);
   if (archive.discarded !== undefined) {
     return `（情绪附注已跳过：${archive.discarded}）`;

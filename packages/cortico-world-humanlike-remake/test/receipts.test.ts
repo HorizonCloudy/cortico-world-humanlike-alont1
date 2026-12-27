@@ -306,3 +306,15 @@ test('状态策略表是重放文案的唯一来源：确定失败可重试，�
     assert.match(text, /人工核对/);
   }
 });
+
+test('回执范围：重开仍能核对范围，但列表和详情都不展示标签', (t) => {
+  const { store, path } = tempStore(t);
+  const replayScope = 'a'.repeat(64);
+  store.transition(base({ replayScope }), { status: 'running', summary: '执行中' });
+  store.transition(base({ replayScope }), { status: 'succeeded', summary: '成功', text: '已保存' });
+  const reopened = new ReceiptStore(path);
+  assert.equal(reopened.get('s1', 'op-1')?.replayScope, replayScope);
+  for (const view of [invokeReceipts(reopened, 'recent', []), invokeReceipts(reopened, 'get', ['op-1'])]) {
+    assert.doesNotMatch(JSON.stringify(view), /replayScope|dedupeKey|legacyDedupeKey/);
+  }
+});
