@@ -619,7 +619,8 @@ test('red-proof 攻击核实：未跟踪判定五种状态的恢复与保存点�
     assert.equal(result.status, 0, result.stdout + result.stderr)
     assert.match(result.stdout, /red-proof: PASS/)
     assert.equal(existsSync(marker), true, '观察器必须在私有引用存活期间写出父提交数')
-    const observed = readFileSync(marker, 'utf8').trim()
+    const observed = readFileSync(marker, 'utf8')
+    assert.equal(observed.split('\n').length, 1, observed)
     const match = /^refs\/gate-red-proof\/\S+ parents=(\d+)$/m.exec(observed)
     assert.ok(match, observed)
     assert.equal(Number(match[1]), expectedParents, observed)
@@ -704,13 +705,13 @@ test('red-proof 攻击核实：Windows 大写路径打小写索引条目按没�
 
 test('red-proof 攻击核实：Windows 子目录 junction 源文件在改动仓库前拒收', (t) => {
   const dir = tempDir(t, 'humanlike-red-proof-subdir-junction-')
+  if (!canCreateJunction(t, dir)) return
   installGate(dir)
   git(dir, 'init', '-q', '-b', 'main')
   write(dir, 'other.txt', 'a\n')
   write(dir, 'test/red.test.mjs', plainTest('../src.mjs'))
   git(dir, 'add', '-A')
   git(dir, 'commit', '-q', '-m', 'base')
-  if (!canCreateJunction(t, dir)) return
   const target = tempDir(t, 'humanlike-red-proof-subdir-junction-target-')
   write(target, 'value.mjs', 'export const value = 2\n')
   mkdirSync(join(dir, 'sub'), { recursive: true })
@@ -828,23 +829,8 @@ test('red-proof 攻击核实：Windows 目录型探针清理失败时拒收并�
   if (process.platform !== 'win32') return t.skip('目录型探针由链接类型决定，非 Windows 的探针都是文件型')
   const run = probeDeletionProof(t, 'deny', 'dir')
   if (!run) return
-  const { dir, result, probe, statusBefore, stageBefore } = run
-  // 两种删除都失败。gate 报告残留，并在改动仓库前中止。
-  assert.equal(result.status, 2, result.stdout + result.stderr)
-  assert.match(result.stdout, /red-proof: FAIL 无法创建符号链接/)
-  assert.match(result.stdout, /删除探针符号链接失败/)
-  assert.ok(result.stdout.includes(`残留 ${probe}`), result.stdout)
-  assert.equal(lstatSync(probe).isSymbolicLink(), true)
-  assert.equal(lstatSync(join(dir, 'src.mjs')).isSymbolicLink(), true, result.stdout)
-  assert.equal(readlinkSync(join(dir, 'src.mjs')), 'missing-target.mjs')
-  // 残留的探针自己是一条未跟踪项。去掉它那一行后，status 必须与运行前一致。
-  const statusWithoutProbe = git(dir, 'status', '--porcelain')
-    .split('\n')
-    .filter((line) => !line.includes('.gate-red-proof-probe-'))
-  assert.equal(statusWithoutProbe.join('\n'), statusBefore)
-  assert.equal(git(dir, 'ls-files', '--stage', '--', 'src.mjs'), stageBefore)
-  assert.equal(git(dir, 'stash', 'list').trim(), '')
-  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+  assert.equal(run.probeType, 'dir', '目录型探针必须按目录类型创建')
+  assertProbeDeletionDenied(run)
 })
 
 test('red-proof 攻击核实：Windows PowerShell 读不到链接类型时在改动仓库前拒收', (t) => {
@@ -874,14 +860,14 @@ test('red-proof 攻击核实：Windows PowerShell 读不到链接类型时在改
     '',
   ].join('\n'))
   const quoted = /\s/.test(preload) ? `"${preload}"` : preload
-  for (const [mode, extra, reason] of [
-    ['fail', { PS_MODE: 'fail' }, '注入的 PowerShell 失败'],
-    ['garbage', { PS_GARBAGE: 'not-json' }, '无法解析 PowerShell 输出'],
+  for (const [mode, reason] of [
+    ['fail', '注入的 PowerShell 失败'],
+    ['garbage', '无法解析 PowerShell 输出'],
   ] as const) {
     rmSync(marker, { force: true })
     const before = proofState(dir)
     const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'], {
-      ...cleanEnv, NODE_OPTIONS: `--require ${quoted}`, PS_MARKER: marker, ...extra,
+      ...cleanEnv, NODE_OPTIONS: `--require ${quoted}`, PS_MARKER: marker, PS_MODE: mode, PS_GARBAGE: 'not-json',
     })
     assert.equal(existsSync(marker), true, 'PowerShell 注入必须执行')
     assert.equal(result.status, 2, result.stdout + result.stderr)
@@ -1400,6 +1386,7 @@ type ProbeDeletionRun = {
   dir: string
   result: ReturnType<typeof runGate>
   probe: string
+  probeType?: string
   statusBefore: string
   stageBefore: string
 }
@@ -1462,14 +1449,19 @@ function probeDeletionProof(t: TestContext, mode: ProbeDeletion, linkType: 'file
     preload,
     [
       "const fs = require('node:fs')",
+      'const realSymlink = fs.symlinkSync',
       'const realUnlink = fs.unlinkSync',
       'const realRm = fs.rmSync',
       "const isProbe = (path) => String(path).includes('.gate-red-proof-probe-')",
-      'const record = (key, path) => {',
+      'const record = (key, value) => {',
       '  let seen = {}',
       "  try { seen = JSON.parse(fs.readFileSync(process.env.UNLINK_MARKER, 'utf8')) } catch {}",
-      '  seen[key] = String(path)',
+      '  seen[key] = String(value)',
       '  fs.writeFileSync(process.env.UNLINK_MARKER, JSON.stringify(seen))',
+      '}',
+      'fs.symlinkSync = function (target, path, type) {',
+      "  if (isProbe(path) && type !== undefined) record('probeType', type)",
+      '  return realSymlink.apply(this, arguments)',
       '}',
       'fs.unlinkSync = function (path) {',
       '  if (isProbe(path)) {',
@@ -1497,17 +1489,15 @@ function probeDeletionProof(t: TestContext, mode: ProbeDeletion, linkType: 'file
 
   const result = runGate(dir, ['--red-proof', 'src.mjs', 'test/red.test.mjs'], env)
   assert.equal(existsSync(markerFile), true, 'unlink 与 rm 注入必须执行')
-  const hits = JSON.parse(readFileSync(markerFile, 'utf8')) as { unlink?: string; rm?: string }
+  const hits = JSON.parse(readFileSync(markerFile, 'utf8')) as { probeType?: string; unlink?: string; rm?: string }
   assert.ok(hits.unlink, 'unlink 注入必须执行')
   assert.match(hits.unlink.replaceAll('\\', '/'), /\/\.gate-red-proof-probe-[0-9a-f-]+$/)
   // 兜底 rmSync 必须被调用，且命中的是同一个探针。
   assert.equal(hits.rm, hits.unlink)
-  return { dir, result, probe: hits.unlink, statusBefore, stageBefore }
+  return { dir, result, probe: hits.unlink, probeType: hits.probeType, statusBefore, stageBefore }
 }
 
-test('red-proof 探针 unlink 与 rmSync 都失败时报告残留路径并中止', (t) => {
-  const run = probeDeletionProof(t, 'deny')
-  if (!run) return
+function assertProbeDeletionDenied(run: ProbeDeletionRun): void {
   const { dir, result, probe, statusBefore, stageBefore } = run
   // 两种删除都失败。gate 报告残留，并在改动仓库前中止。
   assert.equal(result.status, 2, result.stdout + result.stderr)
@@ -1525,6 +1515,12 @@ test('red-proof 探针 unlink 与 rmSync 都失败时报告残留路径并中止
   assert.equal(git(dir, 'ls-files', '--stage', '--', 'src.mjs'), stageBefore)
   assert.equal(git(dir, 'stash', 'list').trim(), '')
   assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
+}
+
+test('red-proof 探针 unlink 与 rmSync 都失败时报告残留路径并中止', (t) => {
+  const run = probeDeletionProof(t, 'deny')
+  if (!run) return
+  assertProbeDeletionDenied(run)
 })
 
 // 包装用原始 unlink 删探针，是在模拟「rmSync 兜底删除成功」这个结果，不是在测 Node 的 rmSync 实现。
