@@ -24,7 +24,7 @@
 - 安装：在宿主的扩展工作区安装 tarball，重启 Cortico，再到 World 页启用。
 
   ```sh
-  pnpm add ./cortico-world-humanlike-remake-0.1.0.tgz
+  pnpm add ./cortico-world-humanlike-remake-0.2.1.tgz
   ```
 
 - 干净环境自检：`pnpm verify:install`（打包 → 解包到空临时目录 → 只靠 tarball import → `dryMountWorld` 干装载）。不联网、不依赖克隆仓库。
