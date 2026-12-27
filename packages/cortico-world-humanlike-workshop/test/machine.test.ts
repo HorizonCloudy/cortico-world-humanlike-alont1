@@ -9,12 +9,11 @@ import {
   evaluateMachine,
   machineStateDeclaration,
   resolveStateValue,
-  validatePack,
 } from 'humanlike-playbook-schema'
-import type { ModuleManifest, PackFile } from 'humanlike-playbook-schema'
-import { WORKSHOP_IMPLEMENTATIONS } from '../src/implementations.ts'
+import type { PackFile } from 'humanlike-playbook-schema'
 import { previewPack } from '../src/preview.ts'
 import { simulateConversation } from '../src/simulate.ts'
+import { modulesOf } from './helpers/common.ts'
 
 const files = (): PackFile[] => [
   {
@@ -66,12 +65,6 @@ const files = (): PackFile[] => [
   { path: 'modules/m1/prompt.md', text: '状态机模块。\n' },
 ]
 
-function modulesOf(): ModuleManifest[] {
-  const result = validatePack({ files: files() }, { implementations: WORKSHOP_IMPLEMENTATIONS })
-  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
-  return [...result.modules]
-}
-
 const permissions = { m1: ['session.read.clock', 'state.write.m1', 'prompt.inject.m1'] }
 
 test('预览：机器声明、保留状态名与共享解释器的示例计划都在', () => {
@@ -95,7 +88,7 @@ test('预览：机器声明、保留状态名与共享解释器的示例计划�
   assert.equal(row.panel, false)
 
   // 同一输入同一结果：预览的计划就是直接调用共享解释器的结果。
-  const module = modulesOf()[0]!
+  const module = modulesOf(files())[0]!
   const values: Record<string, unknown> = {}
   for (const declaration of module.state ?? []) {
     values[declaration.name] = resolveStateValue(declaration, undefined).value
@@ -113,7 +106,7 @@ test('预览：机器声明、保留状态名与共享解释器的示例计划�
 
 test('模拟：迁移按权限回放，机器状态写进同一份模拟状态', () => {
   const turns = simulateConversation({
-    modules: modulesOf(),
+    modules: modulesOf(files()),
     turns: [{ triggers: ['always'] }],
     permissions,
   })
@@ -129,7 +122,7 @@ test('模拟：迁移按权限回放，机器状态写进同一份模拟状态',
 
 test('模拟：没有 state.write 权限时迁移被跳过并给原因', () => {
   const turns = simulateConversation({
-    modules: modulesOf(),
+    modules: modulesOf(files()),
     turns: [{ triggers: ['always'] }],
     permissions: { m1: ['session.read.clock'] },
   })
@@ -140,7 +133,7 @@ test('模拟：没有 state.write 权限时迁移被跳过并给原因', () => {
 })
 
 test('同输入同结果：解释器是纯函数，重复求值不共享可变状态', () => {
-  const module = modulesOf()[0]!
+  const module = modulesOf(files())[0]!
   const input = {
     machine: module.machine!,
     declarations: module.state ?? [],

@@ -78,8 +78,6 @@ export interface EditorFailure {
   readonly problems?: readonly EditorProblem[]
 }
 
-export type EditorResult<T> = T | EditorFailure
-
 /** 草稿根下一个可编辑草稿。 */
 export interface DraftEntry {
   readonly name: string

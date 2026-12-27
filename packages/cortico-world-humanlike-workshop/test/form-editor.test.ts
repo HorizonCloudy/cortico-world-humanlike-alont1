@@ -7,19 +7,17 @@
  * - 草稿读写限 drafts root；工坊未启用时拒绝并提示。
  */
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { packContentHash } from 'humanlike-playbook-schema'
 import type { PackFile } from 'humanlike-playbook-schema'
 import { templateFiles } from '../src/index.ts'
-import type { HumanlikeWorkshopWorld } from '../src/index.ts'
 import { harness } from './helpers/harness.ts'
 import type { Harness } from './helpers/harness.ts'
 import { writeDraft } from './helpers/draft.ts'
-
-type Rpc = (method: string, args?: unknown[]) => Promise<unknown>
+import { filesIn, rootText, rpc } from './helpers/common.ts'
 
 interface RpcFailure {
   ok: false
@@ -28,28 +26,6 @@ interface RpcFailure {
   currentHash?: string
   issues?: Array<{ code: string; message: string }>
 }
-
-const rpc = (world: HumanlikeWorkshopWorld): Rpc => {
-  const decl = world.webUi()
-  const invoke = decl.invoke
-  assert.ok(invoke, 'webUi 必须声明 invoke')
-  return (method, args = []) => invoke.call(decl, 'editor', method, args)
-}
-
-/** 递归读目录里的全部文件，路径用 / 分隔。 */
-function filesIn(dir: string, prefix = ''): PackFile[] {
-  const out: PackFile[] = []
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`
-    const full = join(dir, entry.name)
-    if (entry.isDirectory()) out.push(...filesIn(full, rel))
-    else out.push({ path: rel, text: readFileSync(full, 'utf8') })
-  }
-  return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-}
-
-const rootText = (h: Harness, name: string): string =>
-  readFileSync(join(h.draftsRoot, name, 'playbook.yaml'), 'utf8')
 
 async function seeded(t: TestContext): Promise<Harness> {
   const h = await harness(t)
@@ -62,7 +38,7 @@ async function seeded(t: TestContext): Promise<Harness> {
 
 test('工坊未启用：草稿读写一律拒绝并提示', async (t) => {
   const h = await harness(t, { enabled: false })
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'editor')
   for (const method of ['drafts', 'read', 'model', 'preview']) {
     const result = (await call(method, method === 'drafts' ? [] : [{ name: 'x' }])) as RpcFailure
     assert.equal(result.ok, false, method)
@@ -76,7 +52,7 @@ test('工坊未启用：草稿读写一律拒绝并提示', async (t) => {
 
 test('列草稿与读草稿：模型分节、哈希、文件清单', async (t) => {
   const h = await seeded(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'editor')
 
   const list = (await call('drafts')) as {
     ok: true
@@ -114,7 +90,7 @@ test('列草稿与读草稿：模型分节、哈希、文件清单', async (t) =
 
 test('读不存在的草稿：结构化错误码，不抛异常', async (t) => {
   const h = await harness(t)
-  const result = (await rpc(h.world)('read', [{ name: 'missing' }])) as RpcFailure
+  const result = (await rpc(h.world, 'editor')('read', [{ name: 'missing' }])) as RpcFailure
   assert.equal(result.ok, false)
   assert.equal(result.code, 'E_DRAFT_NOT_FOUND')
 })
@@ -123,7 +99,7 @@ test('读不存在的草稿：结构化错误码，不抛异常', async (t) => {
 
 test('字段校验：字段表错误与共享校验器的新问题都带码返回', async (t) => {
   const h = await seeded(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'editor')
 
   const badEnum = (await call('validateField', [
     { name: 'alpha', file: 'modules/lookup/module.yaml', key: 'when', value: ['bogus'] },
@@ -153,7 +129,7 @@ test('字段校验：字段表错误与共享校验器的新问题都带码返�
 
 test('预览：返回改动与校验结果，磁盘一字不动', async (t) => {
   const h = await seeded(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'editor')
   const before = filesIn(h.draftsRoot)
 
   const preview = (await call('preview', [
@@ -178,7 +154,7 @@ test('预览：返回改动与校验结果，磁盘一字不动', async (t) => {
 
 test('保存：原子写入，保留注释与未知字段，哈希与磁盘一致', async (t) => {
   const h = await seeded(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'editor')
 
   // 加注释与未知字段，证明保存只改被编辑的节点。
   const original = rootText(h, 'alpha')
@@ -214,7 +190,7 @@ test('保存：原子写入，保留注释与未知字段，哈希与磁盘一�
 
 test('保存：共享校验器不通过就整批拒绝，磁盘不动', async (t) => {
   const h = await seeded(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'editor')
   const read = (await call('read', [{ name: 'alpha' }])) as { ok: true; hash: string }
   const before = filesIn(h.draftsRoot)
 
@@ -244,7 +220,7 @@ test('保存：共享校验器不通过就整批拒绝，磁盘不动', async (t
 
 test('并发保存：旧哈希的第二次保存冲突，不覆盖第一次的结果', async (t) => {
   const h = await seeded(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'editor')
   const read = (await call('read', [{ name: 'alpha' }])) as { ok: true; hash: string }
 
   // 同一读时哈希并行提交两次：同步的读-核-换入保证恰好一个成功。
@@ -280,7 +256,7 @@ test('并发保存：旧哈希的第二次保存冲突，不覆盖第一次的�
 
 test('草稿读写限 drafts root：越界名带 E_DRAFT_PATH', async (t) => {
   const h = await harness(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'editor')
   const read = (await call('read', [{ name: '../outside' }])) as RpcFailure
   assert.equal(read.ok, false)
   assert.equal(read.code, 'E_DRAFT_PATH')
@@ -293,7 +269,7 @@ test('草稿读写限 drafts root：越界名带 E_DRAFT_PATH', async (t) => {
 
 test('面板 RPC 自设上限：改动条数、单值与参数形状', async (t) => {
   const h = await seeded(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'editor')
   const read = (await call('read', [{ name: 'alpha' }])) as { ok: true; hash: string }
 
   const tooMany = (await call('save', [
@@ -329,13 +305,13 @@ test('面板 RPC 自设上限：改动条数、单值与参数形状', async (t)
 
 test('未知面板方法：显式抛错（不是静默返回）', async (t) => {
   const h = await harness(t)
-  await assert.rejects(() => rpc(h.world)('nope'), /未知方法：nope/)
+  await assert.rejects(() => rpc(h.world, 'editor')('nope'), /未知方法：nope/)
 })
 
 
 test('草稿名不接受绝对路径与 UNC：面板读不到草稿根之外的目录（审查 H33）', async (t) => {
   const h = await harness(t)
-  const call = rpc(h.world)
+  const call = rpc(h.world, 'editor')
   const outside = join(h.dataDir, '..', 'outside-draft')
   for (const name of [outside, '\\\\host\\share\\pack', '/etc/passwd']) {
     const read = (await call('read', [{ name }])) as RpcFailure

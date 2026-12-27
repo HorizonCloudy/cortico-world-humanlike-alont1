@@ -13,7 +13,6 @@
 import { parse } from 'yaml';
 import {
   DERIVATION_LIMITS,
-  derivationParentLabel,
   listOf,
   readDerivation,
   type DerivationRecord,
@@ -156,6 +155,3 @@ export function licenseWarnings(meta: PackMeta): string[] {
   if (homepage !== undefined) lines.push(`主页：${homepage}`);
   return lines;
 }
-
-/** 父包身份串：错误与回执统一用这一个写法。 */
-export { derivationParentLabel };
