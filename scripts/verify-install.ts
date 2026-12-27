@@ -9,13 +9,15 @@
  * - 干装载用宿主同一份 cortico/extensions/dry-mount.ts（绝对路径传给子进程）。
  *
  * 失败信息写清是哪一步、哪个路径：读的人不需要再猜。
+ *
+ * 用法：tsx scripts/verify-install.ts <包目录>。
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 
 interface PackedManifest {
@@ -30,12 +32,14 @@ interface PackedManifest {
   cortico?: { kind?: string; api?: number; describe?: string; webUiClient?: string; webUiStyle?: string };
 }
 
-const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const work = mkdtempSync(join(tmpdir(), 'humanlike-verify-install-'));
-
 function fail(message: string): never {
   throw new Error(`verify:install 失败：${message}`);
 }
+
+const packageArg = process.argv[2];
+if (packageArg === undefined) fail('缺少包目录参数。用法：tsx scripts/verify-install.ts <包目录>');
+const root = resolve(packageArg);
+const work = mkdtempSync(join(tmpdir(), 'humanlike-verify-install-'));
 
 /** 跑 pnpm；优先用当前 pnpm 进程的可执行入口，避免 Windows 上再找一个 .cmd。 */
 function runPack(packDir: string): void {
