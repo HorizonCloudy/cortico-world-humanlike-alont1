@@ -56,15 +56,20 @@
 ## 平台、版本与测试跳过
 
 - CI 在 ubuntu-latest 上使用 Node 22 与 Node 24 运行 `pnpm gate --all`（常驻自动化覆盖）。
-- Windows 加 Node 22 在本机验证过（仅人工验证）。
-- macOS 与 Windows 加 Node 24 没有运行记录（未运行）。
-- 测试文件共 71 条用例。跳过条件如下：
-  - 创建符号链接的探针报 EPERM、EACCES、UNKNOWN 或 ENOSYS 时，`canCreateSymlink` 跳过 31 条用例。
-  - `canCreateJunction` 在非 Windows 或 `mklink /J` 失败时，跳过 7 条 junction 用例。
-  - Windows 文件名不允许制表符、星号、问号与冒号，emoji 加制表符用例与星号问号冒号 pathspec 用例在 Windows 跳过 2 条。
-  - POSIX 自环拒收断言针对 POSIX 的 stat 行为，在 Windows 跳过 1 条，由 Windows 自环用例补充；两条大小写用例要求工作区区分文件名大小写，在 Windows 跳过，Windows 的形态由 Windows 大写路径用例补充。
-- 平台差异：Windows 上自环符号链接（`src → src`）能安全快照并完成证明；POSIX 上在快照时按无法安全快照拒收。大小写不敏感的文件系统上（Windows），大写路径打小写索引条目按「没有改动」拒收，不会动到小写条目的文件。
-- Windows 实测（Node 22，可创建符号链接与 junction 的机器）：71 条里跳过 5 条、通过 66 条。Linux 取不到实测，按 PR #94 的正文（当时 61 条里跳过 4 条 junction 用例）、#105 新增的 1 条不限平台用例，加本 PR 新增的 9 条（8 条带 win32 或 junction 条件、在非 Windows 跳过，第 6 组的五种状态用例不限平台）推算：71 条里跳过 12 条、通过 59 条。
+- 这份测试共 71 条。31 条依赖符号链接，7 条依赖 Windows 目录联接（junction）。其中 1 条需要两者。平台限制可能先让用例跳过，各条件的数量不能直接相加。
+  - 创建符号链接的探针报 `EPERM`、`EACCES`、`UNKNOWN` 或 `ENOSYS` 时，`canCreateSymlink` 跳过当前用例。
+  - 非 Windows 平台跳过所有 junction 用例。Windows 上若 `mklink /J` 失败，`canCreateJunction` 跳过当前用例。
+  - Windows 文件名不允许制表符、星号、问号和冒号，涉及这些字符的 2 条用例会跳过。
+  - 自环符号链接在 POSIX 上无法安全快照，在 Windows 上可完成证明。两条用例各自只在对应平台运行。
+  - 两条大小写用例要求工作区区分文件名大小写。另有一条要求 Windows 工作区不区分大小写，验证用大写路径访问小写索引条目时按「没有改动」拒收，原文件不变。
+
+| 实测环境 | 通过 | 跳过 | 跳过原因 |
+| --- | --- | --- | --- |
+| Linux，Node 22 和 24，区分大小写，可创建符号链接 | 59 | 12 | 7 条 junction 用例，另有 5 条仅适用于 Windows |
+| 同一 Linux 环境，仅模拟符号链接权限探针返回 `EPERM` | 33 | 38 | 上述 12 条已跳过，另有 26 条因权限探针失败跳过 |
+| Windows，Node 22，不区分大小写，可创建符号链接和 junction（#107 的 `5475918`） | 66 | 5 | 2 条文件名用例、1 条 POSIX 自环用例、2 条区分大小写的用例 |
+
+Linux 上把同一探针的错误换成 `EACCES`、`UNKNOWN` 或 `ENOSYS`，结果也都是 33 条通过、38 条跳过。Windows 数据来自维护者在 #107 的实测，macOS 和 Windows 加 Node 24 暂无运行记录。
 
 跳过的用例没有运行，不能当成通过。在不能创建符号链接的机器上，权限预检与探针清理用例本身会跳过。
 可创建链接的机器通过 preload 注入 EPERM 覆盖这些失败路径。CI 的 Ubuntu 作业跳过 junction 用例，所以 junction 拒收没有 CI 覆盖。
