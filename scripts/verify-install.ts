@@ -227,7 +227,8 @@ try {
     fail(`入口还有未内联的裸导入：${[...new Set(bare)].join(', ')}。共享 schema / yaml 必须打进产物。`);
   }
 
-  const dryMount = createRequire(import.meta.url).resolve('cortico/extensions/dry-mount.ts');
+  // 从被测包目录解析依赖，保持合并前两个包各自脚本的解析基准。
+  const dryMount = createRequire(join(root, 'package.json')).resolve('cortico/extensions/dry-mount.ts');
   const probe = join(work, 'probe.mjs');
   writeFileSync(probe, PROBE, 'utf8');
   const child = spawnSync(
