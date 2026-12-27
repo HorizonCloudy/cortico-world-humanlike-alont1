@@ -284,6 +284,20 @@ function mount(ctx) {
 
   let isolationState = null;
   let isolationChoice = null;
+  let isolationRequest = 0;
+
+  // 读取、改选、再保存都使之前的响应失效，旧成功和旧错误都不能覆盖新提示。
+  function isolationCall(button, method, args, render) {
+    const request = ++isolationRequest;
+    return isolationKit.act(button, async () => {
+      try {
+        const result = await call(method, args);
+        if (request === isolationRequest) render(result);
+      } catch (error) {
+        if (request === isolationRequest) throw error;
+      }
+    });
+  }
 
   /**
    * 隔离级别的读取与保存：懒加载，不打扰首屏。
@@ -294,9 +308,9 @@ function mount(ctx) {
     const loadButton = ui.button('读取隔离级别', {
       size: 'sm',
       onClick: () =>
-        isolationKit.act(loadButton, async () => {
+        isolationCall(loadButton, 'isolation', [], (result) => {
           isolationKit.showOk('');
-          isolationState = await call('isolation');
+          isolationState = result;
           isolationChoice =
             isolationState?.pack == null ? null : isolationState.choice.level;
           renderIsolation();
@@ -333,6 +347,7 @@ function mount(ctx) {
       value: isolationChoice ?? choice.level,
       options: isolationOptions(isolationState.options),
       onChange: (value) => {
+        isolationRequest += 1;
         isolationChoice = value;
         isolationKit.showOk('选择尚未保存。');
         renderIsolation();
@@ -342,11 +357,9 @@ function mount(ctx) {
       size: 'sm',
       variant: 'danger',
       onClick: () =>
-        isolationKit.act(save, async () => {
-          const result = await call('setIsolation', [{
-            packId: snapshot.pack.id, hash: snapshot.pack.hash, level: isolationChoice,
-          }]);
-          if (isolationState !== snapshot) return;
+        isolationCall(save, 'setIsolation', [{
+          packId: snapshot.pack.id, hash: snapshot.pack.hash, level: isolationChoice,
+        }], (result) => {
           isolationState = {
             ...isolationState,
             choice: result.choice,
@@ -3335,7 +3348,7 @@ function mountPackUi(ctx) {
   let disposed = false;
   let listId = 0;
 
-  const frameKey = (entry) => `${entry.packId}@${entry.version}/${entry.moduleId}/${entry.scriptHash ?? 'static'}`;
+  const frameKey = (entry) => `${entry.packId}@${entry.version}/${entry.moduleId}/${entry.packContentHash ?? 'static'}`;
 
   // 同一个包卸下再装，键可以一样。迟到的 RPC 只能更新发起请求的那一行。
   const isCurrent = (item) => !disposed && !ctx.signal?.aborted && items.get(frameKey(item.entry)) === item;
@@ -3397,7 +3410,7 @@ function mountPackUi(ctx) {
         loaded.packId !== entry.packId ||
         loaded.version !== entry.version ||
         loaded.moduleId !== entry.moduleId ||
-        loaded.scriptHash !== entry.scriptHash
+        loaded.packContentHash !== entry.packContentHash
       ) {
         throw new Error('包界面身份不匹配：拒绝挂载');
       }
@@ -3418,7 +3431,7 @@ function mountPackUi(ctx) {
                 packId: entry.packId,
                 version: entry.version,
                 moduleId: entry.moduleId,
-                scriptHash: loaded.scriptHash,
+                packContentHash: loaded.packContentHash,
                 action: request.action,
                 args: request.args,
               },

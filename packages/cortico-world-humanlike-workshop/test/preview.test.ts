@@ -600,7 +600,7 @@ test('声明式界面：工坊预览与壳 pack-ui 的 view 是同一个渲染�
         files: texts,
       }),
       moduleBlocked: () => undefined,
-      uiScriptHash: undefined,
+      approvedPackHash: undefined,
       panelValue: (_module, key) => resolvePanelValue(key, specs[key], {}).value,
       stateValue: (_module, declaration) => ({
         value: simulated.get(declaration.name),

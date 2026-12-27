@@ -57,7 +57,7 @@ function fakeEnv(options: { pack?: LoadedPack | undefined; blocked?: string | un
   const pack = 'pack' in options ? options.pack : fakePack();
   return {
     pack: () => pack,
-    uiScriptHash: 'verified',
+    approvedPackHash: 'verified',
     moduleBlocked: () => options.blocked,
     panelValue: (_module: ModuleManifest, key: string) =>
       key === 'card.scene' ? 'daily' : undefined,
@@ -138,8 +138,8 @@ test('load：旧包版本、旧模块 id、停用模块与没有 UI 的模块都
 });
 
 test('旧脚本同名同版本也不能读新内容，移除 uiScript 后不给动作', () => {
-  const action = { ...identity, action: 'module.info', scriptHash: 'verified' };
-  assert.throws(() => call(fakeEnv(), 'action', [{ ...action, scriptHash: 'old' }]), /内容已变化/);
+  const action = { ...identity, action: 'module.info', packContentHash: 'verified' };
+  assert.throws(() => call(fakeEnv(), 'action', [{ ...action, packContentHash: 'old' }]), /内容已变化/);
   assert.throws(() => call(fakeEnv(), 'action', [{ ...identity, action: 'module.info' }]), /内容已变化/);
   const { uiScript: _removed, ...staticCard } = cardModule;
   const env = fakeEnv({ pack: fakePack({ modules: [staticCard] }) });
@@ -151,7 +151,7 @@ test('旧脚本同名同版本也不能读新内容，移除 uiScript 后不给�
 
 test('action：身份、停用、白名单逐项复核；旧帧请求不会执行', () => {
   const env = fakeEnv();
-  const frame = { ...identity, scriptHash: 'verified' };
+  const frame = { ...identity, packContentHash: 'verified' };
   assert.deepEqual(call(env, 'action', [{ ...frame, action: 'panel.read', args: ['card.scene'] }]), {
     key: 'card.scene',
     value: 'daily',
@@ -181,7 +181,7 @@ test('action：身份、停用、白名单逐项复核；旧帧请求不会执�
 
 test('授权类动作经桥发来也不转发：confirm/deny/grant 等硬拒', () => {
   const env = fakeEnv();
-  const frame = { ...identity, scriptHash: 'verified' };
+  const frame = { ...identity, packContentHash: 'verified' };
   for (const action of PACK_UI_FORBIDDEN_ACTIONS) {
     const problem = packUiActionProblem(action);
     assert.ok(problem?.includes('授权入口'), action);

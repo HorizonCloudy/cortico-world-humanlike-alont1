@@ -133,6 +133,7 @@ export class StartupBaseline {
   private readonly canWrite: () => string | undefined;
   private readonly priorState: (() => string | undefined) | undefined;
   private readonly now: () => Date;
+  private pendingWrites: Set<BaselineItem> | undefined;
   private current: BaselineSnapshot = { state: 'unchecked', reason: '尚未检查启动基线' };
 
   constructor(options: StartupBaselineOptions) {
@@ -264,6 +265,21 @@ export class StartupBaseline {
     return this.current;
   }
 
+  /** 同步事务里只收集实际写过的项目。回滚或抛错时丢弃，成功才一次性更新基线。 */
+  recordOnSuccess<T extends { readonly ok: boolean }>(commit: () => T): T {
+    const previous = this.pendingWrites;
+    const writes = new Set<BaselineItem>();
+    this.pendingWrites = writes;
+    let result: T;
+    try {
+      result = commit();
+    } finally {
+      this.pendingWrites = previous;
+    }
+    if (result.ok) this.noteWrite([...writes]);
+    return result;
+  }
+
   /**
    * 本面板刚写完一项：把该项的新哈希记进基线。
    * 只在基线状态为 ok 时更新：异常期间不洗掉差异，先让人看见。
@@ -272,6 +288,10 @@ export class StartupBaseline {
    */
   noteWrite(items: readonly BaselineItem[]): void {
     if (items.length === 0) return;
+    if (this.pendingWrites !== undefined) {
+      for (const item of items) this.pendingWrites.add(item);
+      return;
+    }
     if (this.current.state !== 'ok') return;
     const previous = this.readValid();
     if (previous === undefined) return;

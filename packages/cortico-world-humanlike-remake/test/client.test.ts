@@ -894,7 +894,7 @@ test('包界面面板：真的挂 iframe；帧内动作由父页补齐 pack id +
     packId: 'demo',
     version: '1.0.0',
     moduleId: 'card',
-    scriptHash: 'verified',
+    packContentHash: 'verified',
     title: 'card',
     enabled: true,
     disabledReason: null,
@@ -939,7 +939,7 @@ test('包界面面板：真的挂 iframe；帧内动作由父页补齐 pack id +
           packId: 'demo',
           version: '1.0.0',
           moduleId: 'card',
-          scriptHash: 'verified',
+          packContentHash: 'verified',
           title: 'card',
           html: '<button>go</button>',
           script: 'window.humanlike.action("module.info")',
@@ -977,7 +977,7 @@ test('包界面面板：真的挂 iframe；帧内动作由父页补齐 pack id +
     packId: 'demo',
     version: '1.0.0',
     moduleId: 'card',
-    scriptHash: 'verified',
+    packContentHash: 'verified',
     action: 'module.info',
     args: [],
   });
@@ -1913,4 +1913,35 @@ test('组合变更作废预览，旧表单不能提交', async () => {
   assert.ok(stub.calls.some(({ method }) => method === 'previewComposition'));
   assert.ok(!stub.calls.some(({ method }) => method === 'saveComposition'));
   assert.match(stub.status.textContent, /先预览组合/);
+});
+
+test('保存隔离级别期间重新选档，旧响应不抹掉未保存提示或最新回执', async () => {
+  const responses: Record<string, unknown> = {
+    isolation: {
+      pack: { id: 'p', version: '1.0.0', hash: 'hash' },
+      choice: { level: 'block', needsPrompt: false, changed: false }, options: ISOLATION_OPTIONS,
+    },
+  };
+  const stub = panelStub(responses);
+  await client.panels[AUTHORIZATION_PANEL]?.mount(stub.ctx);
+  await flush();
+  await stub.buttons.get('读取隔离级别')!.onClick!();
+  const choose = (level: IsolationLevel) => stub.selects.at(-1)!.onChange!(level);
+  const save = () => stub.buttons.get('保存隔离级别')!.onClick!();
+  const reply = (level: IsolationLevel) => ({ choice: { level, needsPrompt: false, changed: false } });
+  choose('worker');
+  responses.setIsolation = reply('worker');
+  const first = save();
+  choose('block');
+  await first;
+  assert.match(stub.status.textContent, /尚未保存/);
+
+  responses.setIsolation = reply('block');
+  const second = save();
+  choose('worker');
+  responses.setIsolation = reply('worker');
+  const last = save();
+  await Promise.all([second, last]);
+  assert.match(stub.status.textContent, /已保存.*worker/);
+  assert.equal(stub.selects.at(-1)?.value, 'worker');
 });

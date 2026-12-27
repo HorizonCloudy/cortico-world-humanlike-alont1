@@ -376,10 +376,10 @@ test('包 UI 面板：文本经 invoke 回传；停用后旧按钮动作被服�
     ['module.info', 'panel.read'],
   );
 
-  const frame = { ...identity, scriptHash: loaded['scriptHash'] };
-  assert.equal(frame.scriptHash, pack.hash);
+  const frame = { ...identity, packContentHash: loaded['packContentHash'] };
+  assert.equal(frame.packContentHash, pack.hash);
   await assert.rejects(
-    invoke(PACK_UI_PANEL, 'action', [{ ...identity, scriptHash: 'old', action: 'module.info' }]),
+    invoke(PACK_UI_PANEL, 'action', [{ ...identity, packContentHash: 'old', action: 'module.info' }]),
     /内容已变化/,
   );
 

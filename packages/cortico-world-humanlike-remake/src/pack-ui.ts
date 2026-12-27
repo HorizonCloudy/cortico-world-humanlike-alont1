@@ -81,7 +81,7 @@ export interface PackUiEnvironment {
   /** 与挂载计划同一份停用判据；台账读不了时也必须返回原因（fail-closed）。 */
   readonly moduleBlocked: (module: ModuleManifest) => string | undefined;
   /** 当前包和内容哈希已确认允许执行代码。界面脚本仍只交给沙箱。 */
-  readonly uiScriptHash: string | undefined;
+  readonly approvedPackHash: string | undefined;
   /** 模块 reads 声明过的面板键的只读端口。 */
   readonly panelValue: (module: ModuleManifest, key: string) => unknown;
   /** 模块声明的状态：按包级管理范围读取（可见性由 decideScope 判定）。 */
@@ -203,8 +203,8 @@ export function invokePackUi(env: PackUiEnvironment, method: string, args: unkno
   throw new Error(`未知的包 UI 方法：${method}`);
 }
 
-function scriptHashOf(env: PackUiEnvironment, module: ModuleManifest): string | undefined {
-  return module.uiScript === undefined ? undefined : env.uiScriptHash;
+function approvedHashOf(env: PackUiEnvironment, module: ModuleManifest): string | undefined {
+  return module.uiScript === undefined ? undefined : env.approvedPackHash;
 }
 
 /** 当前包与每个带 UI 的模块的元信息；停用的模块也列出，并带原因。 */
@@ -215,21 +215,21 @@ export function packUiList(env: PackUiEnvironment): unknown {
     .filter((module) => module.ui !== undefined || module.uiView !== undefined)
     .map((module) => {
       const blocked = env.moduleBlocked(module);
-      const scriptHash = scriptHashOf(env, module);
+      const packContentHash = approvedHashOf(env, module);
       return {
         packId: pack.playbook.id,
         version: pack.playbook.version,
         moduleId: module.id,
         title: module.id,
         uiPath: module.ui ?? null,
-        scriptPath: scriptHash === undefined ? null : module.uiScript,
-        scriptHash,
-        scriptBlocked: module.uiScript !== undefined && scriptHash === undefined,
+        scriptPath: packContentHash === undefined ? null : module.uiScript,
+        packContentHash,
+        scriptBlocked: module.uiScript !== undefined && packContentHash === undefined,
         // 声明式界面与沙箱帧是两条路径：有哪个就挂哪个。
         hasView: module.uiView !== undefined,
         enabled: blocked === undefined,
         disabledReason: blocked ?? null,
-        actions: blocked === undefined && scriptHash !== undefined ? packUiActionsOf(module) : [],
+        actions: blocked === undefined && packContentHash !== undefined ? packUiActionsOf(module) : [],
       };
     });
   return { pack: { id: pack.playbook.id, version: pack.playbook.version }, entries };
@@ -245,8 +245,8 @@ export function packUiLoad(env: PackUiEnvironment, args: unknown[]): unknown {
   const uiPath = module.ui;
   const text = textOf(pack, uiPath);
   const extension = extensionOf(uiPath);
-  const scriptHash = scriptHashOf(env, module);
-  const script = module.uiScript === undefined || scriptHash === undefined ? undefined : textOf(pack, module.uiScript);
+  const packContentHash = approvedHashOf(env, module);
+  const script = module.uiScript === undefined || packContentHash === undefined ? undefined : textOf(pack, module.uiScript);
   return {
     packId: pack.playbook.id,
     version: pack.playbook.version,
@@ -256,8 +256,8 @@ export function packUiLoad(env: PackUiEnvironment, args: unknown[]): unknown {
     html: extension === '.html' ? text : undefined,
     svg: extension === '.svg' ? text : undefined,
     script,
-    scriptHash,
-    actions: scriptHash === undefined ? [] : packUiActionsOf(module),
+    packContentHash,
+    actions: packContentHash === undefined ? [] : packUiActionsOf(module),
   };
 }
 
@@ -265,16 +265,16 @@ export function packUiLoad(env: PackUiEnvironment, args: unknown[]): unknown {
 export function packUiAction(env: PackUiEnvironment, args: unknown[]): unknown {
   const input = singleObject(
     args,
-    ['packId', 'version', 'moduleId', 'scriptHash', 'action', 'args'],
+    ['packId', 'version', 'moduleId', 'packContentHash', 'action', 'args'],
     'action',
   );
   const problem = packUiActionProblem(input['action']);
   if (problem !== undefined) throw new Error(problem);
   const action = input['action'] as PackUiAction;
   const { module } = requireCurrent(env, input);
-  const scriptHash = scriptHashOf(env, module);
-  if (scriptHash === undefined) throw new Error('当前模块或隔离级别不允许包界面脚本调用动作');
-  if (input['scriptHash'] !== scriptHash) throw new Error('包内容已变化，请重新加载包界面');
+  const packContentHash = approvedHashOf(env, module);
+  if (packContentHash === undefined) throw new Error('当前模块或隔离级别不允许包界面脚本调用动作');
+  if (input['packContentHash'] !== packContentHash) throw new Error('包内容已变化，请重新加载包界面');
   if (!packUiActionsOf(module).some((item) => item.name === action)) {
     throw new Error(`动作 ${action} 不在模块 ${module.id} 的白名单里`);
   }

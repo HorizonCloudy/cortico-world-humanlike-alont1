@@ -670,11 +670,15 @@ export class HumanlikeRemakeWorld implements World {
       fetch: this.fetchPort,
       authorizeImport: (request) => this.authorizePackImport(request),
       privateLeakCheck: (text) => this.privateLeakCheckForPanel(text),
-      // 安装中的公钥和隔离选择都可能回滚，只在包目录提交成功后一起记入基线。
-      trust: new TrustStore(opts.dataDir, { integrity }),
-      isolation: new IsolationStore(opts.dataDir, { integrity }),
-      onInstalled: (wroteOverrides, reviewed) =>
-        this.baseline.noteWrite(wroteOverrides ? ['packs', 'overrides', ...reviewed] : ['packs', ...reviewed]),
+      // 安装会同时改授权、待确认、公钥和隔离表。成功才把实际写过的项目一起记入基线。
+      recordOnSuccess: (commit) => this.baseline.recordOnSuccess(commit),
+      trust: new TrustStore(opts.dataDir, {
+        integrity,
+        onWrite: () => this.baseline.noteWrite(['trust']),
+      }),
+      isolation: this.isolationStore(),
+      onInstalled: (wroteOverrides) =>
+        this.baseline.noteWrite(wroteOverrides ? ['packs', 'overrides'] : ['packs']),
       ...(opts.resolveHost === undefined ? {} : { resolveHost: opts.resolveHost }),
     });
     this.packsPanel = new PacksPanel({
@@ -3221,7 +3225,7 @@ export class HumanlikeRemakeWorld implements World {
       return invokePackUi(
         {
           pack: () => pack,
-          uiScriptHash: isolation?.needsPrompt === false && isolation.level !== 'block' ? hash : undefined,
+          approvedPackHash: isolation?.needsPrompt === false && isolation.level !== 'block' ? hash : undefined,
           moduleBlocked: (module) =>
             pack === undefined ? '当前没有挂载包' : this.moduleDisabledReason(pack, module),
           panelValue: (module, key) =>

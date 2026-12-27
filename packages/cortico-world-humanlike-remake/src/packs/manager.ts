@@ -287,10 +287,12 @@ export interface PackManagerOptions {
   /** 隔离级别选择；缺省用 <dataDir>/humanlike-remake/isolation.json。 */
   readonly isolation?: IsolationStore;
   /**
-   * 安装成功后通知入口：包目录、替换台账与受审记录一起记进启动基线。
+   * 安装成功后通知入口：包目录和替换台账记进启动基线。
    * 不接这个端口，面板装完包重启就会被守卫判成异常并转只读。
    */
-  readonly onInstalled?: (wroteOverrides: boolean, reviewed: readonly ('trust' | 'isolation')[]) => void;
+  readonly onInstalled?: (wroteOverrides: boolean) => void;
+  /** 同步包裹整次提交，给入口延迟基线写入，失败时不把中途状态记成新基线。 */
+  readonly recordOnSuccess?: (commit: () => PackApplyResult) => PackApplyResult;
 }
 
 /* ── 动作语义表 ─────────────────────────────────────────────────── */
@@ -436,6 +438,7 @@ export class PackManager {
   private readonly privateLeakCheck: ((text: string) => string | undefined) | undefined;
   private readonly resolveHost: ResolveHost | undefined;
   private readonly onInstalled: PackManagerOptions['onInstalled'];
+  private readonly recordOnSuccess: NonNullable<PackManagerOptions['recordOnSuccess']>;
   private readonly trust: TrustStore;
   private readonly isolation: IsolationStore;
   /** 一次性确认令牌：plan 放、apply 取走；只在本进程内存里。 */
@@ -460,6 +463,7 @@ export class PackManager {
     this.privateLeakCheck = options.privateLeakCheck;
     this.resolveHost = options.resolveHost;
     this.onInstalled = options.onInstalled;
+    this.recordOnSuccess = options.recordOnSuccess ?? ((commit) => commit());
     this.trust = options.trust ?? new TrustStore(options.dataDir);
     this.isolation = options.isolation ?? new IsolationStore(options.dataDir);
   }
@@ -940,14 +944,9 @@ export class PackManager {
       return reject(staged.reason);
     }
 
-    const result = this.commit(proposal, {
-      options,
-      staging,
-      userRootReal,
-      overrides,
-      shouldWriteOverride,
-      builtinStamp,
-    });
+    const result = this.recordOnSuccess(() =>
+      this.commit(proposal, { options, staging, userRootReal, overrides, shouldWriteOverride, builtinStamp }),
+    );
     if (!result.ok && !rootExisted) {
       try {
         rmdirSync(packsRoot);
@@ -1206,7 +1205,6 @@ export class PackManager {
     }
 
     // 4. 先保存本次确认，再让包可见。不能让保存失败的「阻断」退回同哈希的旧运行许可。
-    const reviewed: ('trust' | 'isolation')[] = [];
     if (trustBackup !== undefined && publicKey !== undefined) {
       const blocked = this.writeBlocked('固定作者公钥');
       if (blocked !== undefined) return fail(blocked);
@@ -1214,7 +1212,6 @@ export class PackManager {
       try {
         const pinned = this.trust.pin(proposal.id, publicKey);
         if (!pinned.ok) return fail('作者公钥未能固定：' + pinned.reason);
-        reviewed.push('trust');
       } catch (error) {
         return fail('作者公钥未能固定：' + messageOf(error));
       }
@@ -1225,7 +1222,6 @@ export class PackManager {
       wrote.push(isolationBackup);
       try {
         this.isolation.choose(proposal.id, contentHashOf(proposal.incoming.files), level);
-        reviewed.push('isolation');
       } catch (error) {
         return fail('隔离级别未能保存：' + messageOf(error));
       }
@@ -1263,7 +1259,7 @@ export class PackManager {
     }
 
     // 包目录已经换好：立刻记进基线，别等下次启动把自家写入当异常。
-    this.onInstalled?.(shouldWriteOverride, reviewed);
+    this.onInstalled?.(shouldWriteOverride);
 
     return {
       ok: true,
