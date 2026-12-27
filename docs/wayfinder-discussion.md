@@ -12,7 +12,7 @@
 | [#83](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/83) | 只想用包的人，要不要一起装制作工具？ | 保留独立工坊，两个 World 一起发版，允许分开安装。 |
 | [#86](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/86) | 昨天说了先别提，今天重启会不会又来提醒？ | 保留话题暂停。恢复后等下一次合适的投递，同一次约定最多提示一次。 |
 
-[#75](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75) 的输入已有[作者 SDK 提案](author-sdk.md)和 [ADR 0011 提案](adr/0011-author-sdk-state.md)。末尾只为依赖 #76 的 #77、依赖 #75 的 #79 准备材料。这里沿用 [#70](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/70) 的单包迁移方案、[#73](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/73) 的流程分工与 [#74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74) 的调用方限制。
+[#75](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634) 已确定[作者 SDK 的能力范围](author-sdk.md)。末尾为 #77 和 #79 准备讨论材料。这里沿用 [#70](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/70) 的单包迁移方案、[#73](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/73) 的流程分工与 [#74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74) 的调用方限制。
 
 ## #76　关掉一个模块时，谁还需要它
 
@@ -82,7 +82,7 @@
 
 **验收草案。** 周一约周二再聊，周二暂停后重启两次，主动提示为零。周三改约周四，周二的旧定时器失效。恢复话题也不能提前发。周四仍处于宿主暂停时继续等，恢复后两次并发投递最多一条。换发言人不得看到这条约定。若周三已取消或结束流程，周四为零。建议在增加持久字段前另记 ADR，明确壳与 Persona 交接、迁移和回退。
 
-## 两张被阻塞的票
+## 实例与混搭
 
 ### [#77](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77)　等 #76 确认启动单位
 
@@ -96,7 +96,9 @@
 | 工具与授权台账 | 目标工具标识要唯一，原授权不能自动复制给第二个实例。 |
 | 事件信封、家族面板 | 指向具体实例，连同 `包@版本/模块` 的选择键一起换。旧事件无法唯一定位时拒绝分派。 |
 
-### [#79](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/79)　等 #75 确认包代码能做什么
+### [#79](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/79)　含包代码的混搭包如何导出
+
+**已定的边界。** #75 允许包经授权使用宿主配置的模型。这项许可只适用于包代码。工坊如何比较和生成候选、谁给混搭包签名，仍由 #79 决定。
 
 **现有两个入口。** [展开](../packages/cortico-world-humanlike-workshop/src/derive.ts)只为纯数据派生包去掉派生记录，遇到 `code`、`scripts`、`ui` 就拒绝。[开发者签名](../packages/cortico-world-humanlike-workshop/src/world.ts)可经宿主密钥签名打包，保留原草稿里的派生记录。因此签名成功也不能证明已经独立展开。
 

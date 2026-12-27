@@ -1,6 +1,6 @@
 # 包代码按次计算，由壳核对和保存结果
 
-- 状态：提案（待 [#75](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75)，未采纳）
+- 状态：历史提案。维护者在 [#75](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634) 保留了受控状态替换，另允许包内档案、常驻和可选的联网与模型能力。完整范围见[作者 SDK 裁决摘要](../author-sdk.md)。下文保留原提案，未整体采纳。
 
 作者希望根据设置和当前数值计算下一份状态。提议沿用一次性 `run(context)`。仅当第 2 版的 `pack.run` 工具显式绑定本模块的一个声明式状态时，壳才交给包代码该状态的当前值，接收替换建议。壳在写入前复核范围、权限和状态版本，保存成功后才回报已写入。
 
@@ -14,4 +14,4 @@
 
 一次调用最多建议替换一个值。包代码没有常驻进程、任意工具调用、模型或网络接口。壳负责拒绝越权或过期的建议，并保证重复投递不重复写入。
 
-适用版本、错误处理和验收见[作者 SDK 参考](../author-sdk.md)。本提案沿用[包自带代码在流程里的事前明示](0009-pack-code-in-flows-prior-consent.md)和[隔离默认阻断](0010-isolation-default-to-block.md)的裁决。
+本提案的示例、错误处理和验收见[作者 SDK 参考](../author-sdk.md)。本提案沿用[包自带代码在流程里的事前明示](0009-pack-code-in-flows-prior-consent.md)和[隔离默认阻断](0010-isolation-default-to-block.md)的裁决。

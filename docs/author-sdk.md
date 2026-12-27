@@ -1,8 +1,25 @@
 # 作者 SDK 参考 · 第 2 版设计
 
-**状态**　本文和 [ADR 0011](adr/0011-author-sdk-state.md) 均为提案，待维护者在[作者 SDK 的能力边界 #75](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75)逐项确认，尚未采纳。合入文档只为讨论留底。
+**维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。第 2 版 SDK 尚未实现，字段名仍可能调整。写现行包请看[共享 SDK](../packages/humanlike-playbook-schema/src/sdk.ts)。启用检查只拿到 `panel`，工具调用另有 `tool` 和 `args`。现行执行器默认限时 10 秒，尚未计入宿主剩余时间。[隔离默认阻断](adr/0010-isolation-default-to-block.md)已生效。
 
-**阅读范围**　基线为 `21aa6b7`，壳与工坊为 0.2.1，共享 schema 为 0.1.0。下文描述第 2 版的候选设计，另行标明现有行为和已经决定但尚未实现的规则。现行包请参看文末「当前版本与后续交接」，勿依赖 `runState`、`callers`、流程或警示面板。
+## 已定的能力与限制
+
+| 用途 | 谁能做什么 | 失败时怎么办 |
+| --- | --- | --- |
+| 更新一个数值，例如好感值 | 第 2 版的 `pack.run` 工具可用 `runState` 绑定本模块一个声明式状态。读取 `context.state.value` 需 `session.read.<模块>`，只读时只能返回 `keep`。要返回 `replace`，还需 `update` 和 `state.write.<模块>` | 读取失败不能当成初值。壳复核范围、授权、写权和旧值版本，任何一项不符都不提交 |
+| 长期保存档案 | `context.data` 的 `get`、`set`、`list`、`delete` 管理 JSON 或文本档案。每包独立，包内模块可互读，每份档案记写入模块。壳按 `pack`、`group`、`private`、`session`、`person` 隔离并按工作场景裁剪。读用 `session.read.<模块>`（A 级），写用 `state.write.<模块>`（B 级），删除或清空用 `data.delete.<模块>`（C 级，每次确认） | 条数或字节超限就拒绝。写入失败按结果未知处理，不重试 |
+| 读取设置和凭据 | `context.panel` 只给本模块声明读取的设置。凭据存宿主密钥，只给声明模块，需 B 级授权，用户在面板确认一次，本次启用期内有效。不得回显或写入提示词、回执、日志、导出。壳负责审计，不提供 `context.log` | 没声明设置时给 `{}`，解析失败且无合法默认值则不启动。凭据授权撤销即失效 |
+| 联网或调用模型 | 两项均可选，默认阻断，须用户明示允许。联网走壳的网络守卫，逐个声明主机和用途并征得同意。模型只用宿主配置，限制次数和字数，记录回执与用量 | 未授权、主机不在允许清单、命中阻止名单或超限都拒绝。只允许 HTTPS，限 10 秒、64 KiB，禁私网、回环和重定向。失败不重试 |
+| 一次性或常驻执行 | 入口仍为 `run(context)`。作者可声明 `once` 或 `resident`，未声明时按是否使用常驻能力判断。常驻计时器由壳管理，可跨重启 | 停用、换包或崩溃时销毁常驻实例。重启后重新建立，仍须满足隔离与授权条件 |
+| 超时与取消 | 默认取宿主剩余时间和 10 秒中的较短者。用户可调，安装时显示作者推荐值。包只能缩短自身时限。壳管理取消，不向包传递取消或计时器句柄 | 启动前已取消就不调用。超时、取消、停用或撤销时终止执行，丢弃迟到结果 |
+
+安装预览和授权面板由壳列出全部风险操作，警示不能由作者改写。类型限制不能充当沙箱。没有可靠隔离时只允许静态预览。[#74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74#issuecomment-8086104982) 的分档规则不变。聊天时用户主动选 worker，仍按 worker 运行，模型调用仍须逐次确认。自动流程沿用[事前明示](adr/0009-pack-code-in-flows-prior-consent.md)，worker 档跳过该步骤并回执。
+
+执行前被拒为确定失败，改正条件后可重新调用。启动后抛错、超时、中止或输出非法，结果未知，先人工核对，不自动重试。字段名、推荐超时上限、模型配额和阻止名单的来源与更新方式留给规范阶段。「实现」和「实例」等 [#77](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77) 决定后再补入词表。
+
+## 原提案的阅读范围
+
+下文保留 [#93](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/pull/93) 与 [ADR 0011](adr/0011-author-sdk-state.md) 的讨论底稿，基线为 `21aa6b7`。其中只支持一次性运行、不给数据端口、凭据、联网或模型的限制已由上表取代。示例字段、面板文案与验收步骤仍供讨论。
 
 ## 一个例子
 
@@ -39,9 +56,9 @@ export async function run(context) {
 
 例如，初值 41 时，确认并成功保存后的值是 43。同一操作重复投递后仍为 43。换发言人、转入群聊、进入工作场景或撤销授权后，旧结果不能作为新一轮的回复。作者拿不到目标人物 ID、存档路径、会话凭据或通用写入函数。
 
-## 入口与兼容
+## 原提案的入口与兼容
 
-同一个模块只导出 `run(context)`。同步结果与 Promise 均可。一次调用新建一次执行环境，结束、超时、撤销或停用后回收。没有 `handler(ctx, input)` 别名，没有常驻对象、定时器、订阅、跨次内存、后台队列或停用回调。跨次只认壳已提交的数据。停用不删档。
+原提案中，每个模块只导出 `run(context)`。同步结果与 Promise 均可。一次调用新建一次执行环境，结束、超时、撤销或停用后回收。没有 `handler(ctx, input)` 别名，没有常驻对象、定时器、订阅、跨次内存、后台队列或停用回调。跨次只认壳已提交的数据。停用不删档。
 
 | 触发 | 交给作者 | 如何处理返回值 |
 | --- | --- | --- |
@@ -52,9 +69,11 @@ export async function run(context) {
 
 `runState` 只允许出现在第 2 版的 `implementation: pack.run` 实现绑定上。形状严格为 `{name: string, access: "read" | "update"}`，每个工具最多绑定同模块一个已声明的状态。实现绑定继续拒绝声明式工具的 `actions`、`result` 和 `description`，也不借既有 `output` 反推写权限。已有 `output` 与 `runState` 同时声明时拒绝，避免两套输出约定。
 
-**第 1 版兼容**　按[流程触发与执行 #73](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/73)和[调用方与工具可见性 #74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74)的裁决，第 1 版校验器拒绝根清单或模块清单的 `flows` 和工具声明里的 `callers`。扩展数据里的同名键不作声明处理。工具实现绑定的 `runState` 仍无专门处理，本提案建议第 1 版也显式拒绝它，待 #75 确认。
+**第 1 版兼容**　按[流程触发与执行 #73](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/73)和[调用方与工具可见性 #74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74)的裁决，第 1 版校验器拒绝根清单或模块清单的 `flows` 和工具声明里的 `callers`。扩展数据里的同名键不作声明处理。基线对工具实现绑定的 `runState` 无专门处理。第 1 版显式拒绝它是原提案的建议。
 
-## 字段与能力
+## 原提案的字段与能力
+
+下表记录当时的设想。设置、存储、联网和模型等能力以[维护者的裁决](#已定的能力与限制)为准。
 
 | 字段或动作 | 来源和签名 | 范围与授权 | 不可用时 |
 | --- | --- | --- | --- |
@@ -69,11 +88,11 @@ export async function run(context) {
 
 `Scalar` 仅包含布尔值、有限数字和字符串。所有输入均为与宿主脱离的 JSON 副本。接收端在结构化克隆或 JSON 解析**之后**递归冻结，再交给 `run`。只读类型和冻结只能防误改，无法承担进程隔离。保留工具参数硬上限 4,096 字节、回执 8,192 字符、执行输出合计 1 MiB。
 
-当前执行器默认限时 10 秒（`DEFAULT_TIMEOUT_MS`），未计入宿主剩余时间。第 2 版拟取宿主剩余时间与 10 秒中较短者。包只可缩小限额。先完整解析和校验结构化结果，再按文本回执上限处理展示，不从截断的 JSON 中提取写入建议。
+基线和当前执行器都默认限时 10 秒（`DEFAULT_TIMEOUT_MS`），未计入宿主剩余时间。第 2 版拟取宿主剩余时间与 10 秒中较短者。包只可缩小限额。先完整解析和校验结构化结果，再按文本回执上限处理展示，不从截断的 JSON 中提取写入建议。
 
 ## 写入与重放
 
-以下为候选步骤。调用方判定按 #74 的决定编写，尚未实现。隔离检查与流程事前明示的先后顺序待 #75 确认。
+以下为候选步骤。调用方判定按 #74 的决定编写，尚未实现。隔离检查与流程事前明示的先后顺序仍属提案。
 
 1. **先校验声明和身份。** `callers` 缺省仅模型，流程必须显式列出。模型不可见的工具不能通过 `humanlike_exec` 绕过目录，拒绝前不登记授权、回执或事件。入口不接受作者传来的身份。壳或 Persona 从可信来源绑定包、模块、调用方、操作号和当前上下文。
 2. **先过隔离和受审代码检查。** 检查人工审核、签名与首次信任记录、清单、内容哈希、用户隔离选择和可执行环境。对同一份经核对的包再核授权。模型仍需 C 级逐次确认。流程的事前明示只解决代码能否执行，状态读写分别核对对应作用域内覆盖 A、B 的有效授权。没有合法的授权载体就跳过，不能以代码确认代替数据许可。
@@ -94,9 +113,9 @@ export async function run(context) {
 
 「不隔离密钥」指不可把同进程或可访问文件中的凭据视为已隔绝。当前引导代码会按白名单传环境，剔除常见密钥类变量，且上下文不提供 `secret`。这两件事没有消除同进程和可读文件的风险。签名校验只能确认来源及内容一致性。
 
-### 待 #75 确认的候选方案
+### 面板与检查顺序的候选方案
 
-面板入口与文案、隔离检查与明示的先后、清单是否增加作者撰写的风险说明，均由维护者在 #75 逐项确认。以下是供讨论的一种做法。
+以下面板入口、具体文案、检查顺序及是否增设作者填写的通用风险说明字段仍是候选方案。联网时必须声明主机与用途，不能靠包说明代替。
 
 **风险说明**　建议不在清单新增风险说明字段。作者可在包说明里补充背景。壳的警示仍由壳提供，作者不能改写或隐藏。
 
@@ -123,16 +142,16 @@ export async function run(context) {
 
 落地测试至少覆盖旧字符串与形似动作的 JSON、启用检查不写状态、两种传输后的深冻结、绑定不存在或越权、缺主体及跨群、两次并发替换、撤销和迟到完成、重复操作、崩溃重启、代际切换、阻断、Worker、子进程无明示、子进程有明示以及明示被撤销。工坊静态校验与壳运行期都要有拒绝用例。流程和模型按相同规则验证，不能把当前冒烟脚本的成功当作新版协议已经通过。
 
-## 当前版本与后续交接
+## 原提案的基线与后续交接
 
 这里的路径相对仓库，`R` 为 `packages/cortico-world-humanlike-remake`，`S` 为 `packages/humanlike-playbook-schema`。
 
-| 基线证据 | 当前事实 |
+| 基线证据 | `21aa6b7` 时的行为 |
 | --- | --- |
 | `S/src/sdk.ts:16–53`，`R/src/world.ts:4033–4040,4554–4639,4654–4671` | 启用和工具各有一次性入口。面板值来自 `reads`。没有作者状态、日志、撤销或模型端口 |
 | `R/src/reviewed/entry.ts:394–420`，`R/src/reviewed/isolation.ts:90–141,243–263,331–348` | 构造时深冻结，传输接收端未重冻。子进程从参数取上下文。新状态快照不得放进命令行，使用受控的单次消息通道 |
 | `R/src/reviewed/pack-tool.ts:39–95`，`R/src/operation-journal.ts:239–365`，`S/src/tools.ts:80–98` | 当前结果只转工具回执。已有开始前失败、开始后结果未知及大小限制。外层中止不等于已终止实际执行环境 |
 | `S/src/types.ts:84–126`，`S/src/validate.ts:574–644`，`S/src/state.ts:1–33` | 旧实现绑定有 `input/output`，没有 `runState`。现有声明式状态提供类型、范围和读写规则 |
-| `S/src/isolation.ts:19,45–66,99–104` 与 `R/src/reviewed/isolation.ts:174–187` | 代码仍标 Worker 默认且推荐。未确认选择会阻止执行。默认改阻断已有决策，仍待实现 |
+| `S/src/isolation.ts:19,45–66,99–104` 与 `R/src/reviewed/isolation.ts:174–187` | 当时标 Worker 默认且推荐，未确认选择会阻止执行。[#98](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/pull/98) 已将默认和推荐改为阻断 |
 
 [实例与实现分离](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77)尚未决定，暂沿用包和模块身份，不提前写入新术语或更改存储键。[Profile 与 revision](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/78)需覆盖内容变化和明示失效。[未知字段](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/80)需接收显式拒绝新键的用例。流程读取哪份挂载视图仍留给规范阶段。

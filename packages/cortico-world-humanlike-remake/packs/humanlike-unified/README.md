@@ -24,7 +24,7 @@
     五个家族包以后并入默认包、删目录，旧状态键读旧兜底、迁移一次、保留不删。
   - 第 73 号：flows 是第四套，只在第 2 版存在；v1 显式拒 `flows` 键。
   - 第 74 号：工具按调用方分层，新增 `callers`，缺省 `model`；v1 显式拒该键。
-  - ADR 0008（callers）、0009（流程里跑包代码要事前明示）、0010（隔离默认阻断）、0011（作者 SDK 状态，**提案**，待 #75）。
+  - ADR 0008（callers）、0009（流程里跑包代码要事前明示）、0010（隔离默认阻断）、0011（作者 SDK 状态，原提案，能力范围见 [#75](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)）。
   - 第 69 号已定前提：作用域五词保留代码里的 `pack / group / private / session / person`，不改名。
 - 术语：`GLOSSARY.md`。现行第 1 版的字段与校验：`packages/humanlike-playbook-schema/src/`。
 - 内容底本：现行五个家族包（它们是原变体的逻辑移植）与 `docs/variants-report.md`（原变体的差异报告，
@@ -189,8 +189,8 @@ humanlike-unified/
 | `storage` / `privacy` / `recover` | 现行第 1 版面板字段（RFC 的 Field 没列） | 沿用 |
 | `prompts` 挂载（`owner` / `order` / `needsTools`） | RFC 0.1 §2 的 PromptMount | `order` 沿用现行 `priority` |
 | 未知字段的前向兼容 | — | **等 #80** |
-| 作者 SDK（`runState` 等） | ADR 0011、`docs/author-sdk.md`（提案） | **等 #75**；本包没有包内代码，不涉及 |
-| 隔离默认阻断、流程里跑包代码要事前明示 | ADR 0009、0010 | 已定，未实现；本包没有包内代码，不涉及 |
+| 作者 SDK（`runState` 等） | #75、`docs/author-sdk.md` | 能力范围已定，新增能力未实现。本包没有包内代码 |
+| 隔离默认阻断、流程里跑包代码要事前明示 | ADR 0009、0010 | 默认阻断已生效，流程事前明示尚未实现。本包没有包内代码 |
 | `books` 的实现 id `builtin.books_*` 与权限名 | 本稿新拟 | 待预审实现目录登记 |
 | 状态命名空间 `<包>/<模块>` | 现在就是 `state/<包 id>/<模块>`；换包后是 `state/humanlike-unified/<模块>` | 旧档按 #70 迁移 |
 
@@ -253,7 +253,7 @@ loadPack ok=false
 
 ## 下一步
 
-1. 等 #69 图上剩下的票（#75、#76、#77、#78、#79、#80、#83、#86）定案，把上表「待定」的写法改成定稿。
+1. 等 #69 图上剩下的票（#76、#77、#78、#79、#80、#83、#86）定案，把上表「待定」的写法改成定稿。
 2. #70、#73、#74 与 ADR 0008–0010 的实现落地后（校验器认第 2 版、接受 `callers` / `flows` / Instance），
    把本包改到能过 `validatePack`，再在壳里加载验证；通过后按 #70 的方向把它并进单包运行时。
 3. 状态迁移：旧五个家族包的状态键（`state/humanlike-<家族>/<模块>`）按 #70 读旧兜底、迁移一次、保留不删。
