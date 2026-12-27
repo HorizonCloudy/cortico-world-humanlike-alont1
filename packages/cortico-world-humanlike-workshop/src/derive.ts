@@ -9,8 +9,7 @@
  * - expand：去掉派生记录、换成独立包 id，产出一个不依赖父包的成品单文件包。
  *
  * 许可与 credits 只记录事实：任何回执都不写「已获授权」。
- * 签名：工坊没有可用的密钥来源，所以 expand 只产出纯数据成品；含 code / scripts / ui
- * 的派生包会被明确拒绝（壳拒装未签名代码包，ADR 0006），不假装签过。
+ * expand 只产出纯数据成品。开发者模式可以给原草稿签名，展开工具不调用那个入口。
  */
 import { parse } from 'yaml'
 import { statSync } from 'node:fs'
@@ -137,7 +136,7 @@ function derivedRecordOf(parent: ParentCandidate): DerivationRecord {
 
 /** 未签名的纯数据成品说明：不冒充签过名。 */
 const UNSIGNED_NOTE =
-  '未签名：纯数据包不需要签名；工坊没有可用的签名密钥来源，所以不产出签名，也不写任何密钥。'
+  '纯数据成品未签名。展开不读取签名密钥，也不修改开发者模式的签名设置。'
 
 /* ── derive ───────────────────────────────────────────────────── */
 
@@ -765,7 +764,7 @@ export type ExpandResult = ExpandSuccess | BundleFailure
 /**
  * 展开成独立成品：删掉派生记录、确认包 id 独立，再走导出管线落盘。
  * 运行时不读父包：记录只是数据，删掉后连来源引用都没有；provenance 仍留在 credits。
- * 含 code / scripts / ui 时拒绝：没有签名密钥，壳会拒装未签名代码包。
+ * 即使开发者模式已配置密钥，展开也拒绝含 code / scripts / ui 的派生包。
  */
 export function expandPack(options: ExpandOptions): ExpandResult {
   const context = options.context
@@ -794,8 +793,8 @@ export function expandPack(options: ExpandOptions): ExpandResult {
   if (declared.length > 0) {
     return bundleFailure(
       BUNDLE_ERROR_CODES.UNSUPPORTED,
-      `含受审代码 / 脚本 / UI（${declared.join('、')}）：工坊没有可用的签名密钥来源，只能产出纯数据成品包；` +
-        '未签名代码包会被壳拒装（ADR 0006）。请移除这些文件，或改用壳的受审代码流程。',
+      `含受审代码 / 脚本 / UI（${declared.join('、')}）。展开只处理纯数据包，不读取签名密钥（ADR 0006）。` +
+        '如需签署原草稿，请在开发者模式选择「签名并打包」。这会保留派生记录，不会展开成独立包。',
     )
   }
 

@@ -6,12 +6,14 @@
  * 全部走假宿主上的真实 World 工具，不执行任何包内代码。
  */
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { parseBundle, validatePack, type PackFile } from 'humanlike-playbook-schema';
 import {
+  SIGNING_SECRET_NAME,
   TOOL_DERIVE,
   TOOL_DIFF,
   TOOL_EXPAND,
@@ -394,6 +396,8 @@ test('展开：成品独立（父包目录删掉也能展开），换独立 id�
   const outcome = await call(h.world, TOOL_EXPAND, { draft: 'idiom-local-derived' });
   assert.equal(isFailed(outcome), false, textOf(outcome));
   assert.match(textOf(outcome), /未签名/);
+  assert.ok(textOf(outcome).includes('展开不读取签名密钥'));
+  assert.ok(!textOf(outcome).includes('没有可用的签名密钥来源'));
 
   const out = join(exportsDir(h.dataDir), 'idiom-local-derived-0.1.0.humanlike.json');
   assert.equal(existsSync(out), true);
@@ -412,21 +416,59 @@ test('展开：成品独立（父包目录删掉也能展开），换独立 id�
   assert.equal(fileText(parsed.bundle.files, 'modules/lookup/prompt.md'), '只属于父包的内容\n');
 });
 
-test('展开：含 code / scripts / ui 时拒绝（工坊没有密钥来源，不产出未签名代码包）', async (t) => {
-  const { h } = await harnessWithParents(
-    t,
-    parentFiles({
-      rootExtra: ['code: [run.js]'],
-      extra: [{ path: 'run.js', text: 'export const x = 1\n' }],
-    }),
-  );
-  await derive(h, { parent: 'idiom-local' });
-  const outcome = await call(h.world, TOOL_EXPAND, { draft: 'idiom-local-derived' });
-  assert.equal(isFailed(outcome), true);
-  assert.match(textOf(outcome), /未签名/);
-  assert.match(textOf(outcome), /ADR 0006/);
-  assert.equal(existsSync(join(exportsDir(h.dataDir), 'idiom-local-derived-0.1.0.humanlike.json')), false);
-});
+for (const [key, path, text] of [
+  ['code', 'run.js', 'export const x = 1\n'],
+  ['scripts', 'run.sh', 'echo sample\n'],
+  ['ui', 'card.html', '<p>sample</p>\n'],
+] as const) {
+  test('展开：即使开发者模式已配密钥也拒绝 ' + key + '，不读密钥、不写成品', async (t) => {
+    const root = tempDir('workshop-parent-');
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeParent(root, parentFiles({ rootExtra: [key + ': [' + path + ']'], extra: [{ path, text }] }));
+    const keyPair = generateKeyPairSync('ed25519');
+    const pem = keyPair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    let reads = 0;
+    const h = await harness(t, {
+      allowedRoots: [root],
+      secrets: {
+        secret: (name) => {
+          if (name !== SIGNING_SECRET_NAME) return '';
+          reads += 1;
+          return pem;
+        },
+        storeSecret: () => assert.fail('不应写密钥'),
+      },
+    });
+    const draft = await derive(h, { parent: 'idiom-local' });
+    const before = draftFiles(h, draft);
+    const outcome = await call(h.world, TOOL_EXPAND, { draft });
+    assert.equal(isFailed(outcome), true);
+    assert.equal(reads, 0);
+    assert.equal(existsSync(join(exportsDir(h.dataDir), 'idiom-local-derived-0.1.0.humanlike.json')), false);
+    assert.deepEqual(draftFiles(h, draft), before);
+
+    // 同一草稿仍可手动签名。签名覆盖原草稿，不会代替展开删除派生记录。
+    const ui = h.world.webUi();
+    assert.ok(ui.invoke);
+    const signed = await ui.invoke('developer', 'sign', [{ name: draft }]) as {
+      ok: boolean; text: string; reason?: string;
+    };
+    assert.equal(signed.ok, true, signed.reason);
+    assert.ok(reads > 0);
+    const parsed = parseBundle(signed.text);
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    assert.ok(parsed.bundle.manifest.signature);
+    assert.ok(rootRecord(parsed.bundle.files));
+    assert.equal(fileText(parsed.bundle.files, path), text);
+    const message = textOf(outcome);
+    assert.ok(message.includes(path));
+    assert.ok(message.includes('ADR 0006'));
+    assert.ok(message.includes('签名并打包'));
+    assert.ok(message.includes('保留派生记录'));
+    assert.ok(!message.includes('没有可用的签名密钥来源'));
+  });
+}
 
 /* ── 工坊往返 ─────────────────────────────────────────────────── */
 
