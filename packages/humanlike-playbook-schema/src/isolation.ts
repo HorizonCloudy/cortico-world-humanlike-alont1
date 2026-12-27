@@ -1,12 +1,12 @@
 /**
- * 脚本包的隔离级别（ADR 0006 / 契约硬约束二、三）。
+ * 脚本包的隔离级别（ADR 0006、0010 / 契约硬约束二、三）。
  *
  * 三级：
- * - worker（默认，b）：与壳同进程的 worker 线程。它**不是安全边界**：文件、网络与
+ * - worker（b）：与壳同进程的 worker 线程。它**不是安全边界**：文件、网络与
  *   密钥都不隔离，只是故障隔离与取消方便。
  * - subprocess（c）：子进程加 Node 权限模型。只宣称它实际挡住的：越界文件读写、
  *   再起子进程与 worker；**不挡网络**，环境变量按白名单清洗后传入。
- * - block（d）：不运行包内代码，只用数据与提示词。
+ * - block（默认，d）：不运行包内代码，只用数据与提示词。
  *
  * 选择按「包 id + 内容哈希」保存：包内容一变，旧选择作废，必须重新询问。
  * 本文件是纯逻辑，存哪里由壳决定。
@@ -16,7 +16,7 @@ export const ISOLATION_LEVELS = ['worker', 'subprocess', 'block'] as const
 export type IsolationLevel = (typeof ISOLATION_LEVELS)[number]
 
 /** 没有保存过选择时的默认项（仍然要弹窗确认）。 */
-export const DEFAULT_ISOLATION_LEVEL: IsolationLevel = 'worker'
+export const DEFAULT_ISOLATION_LEVEL: IsolationLevel = 'block'
 
 export function isIsolationLevel(value: unknown): value is IsolationLevel {
   return typeof value === 'string' && (ISOLATION_LEVELS as readonly string[]).includes(value)
@@ -46,9 +46,9 @@ export const ISOLATION_OPTIONS: readonly IsolationOption[] = [
   {
     level: 'worker',
     letter: 'b',
-    title: 'worker（默认）',
+    title: 'worker',
     notice: WORKER_ISOLATION_NOTICE,
-    recommended: true,
+    recommended: false,
   },
   {
     level: 'subprocess',
@@ -60,9 +60,9 @@ export const ISOLATION_OPTIONS: readonly IsolationOption[] = [
   {
     level: 'block',
     letter: 'd',
-    title: '阻断代码',
+    title: '阻断代码（默认）',
     notice: BLOCK_ISOLATION_NOTICE,
-    recommended: false,
+    recommended: true,
   },
 ]
 
@@ -92,9 +92,9 @@ export interface IsolationLookup {
 
 /**
  * 查一个包当前该用哪级：
- * - 没有记录：默认 worker，仍要询问；
+ * - 没有记录：默认阻断，仍要询问；
  * - 哈希一致：沿用保存的选择，不再询问；
- * - 哈希不同：默认 worker，重新询问（旧的确认不能代表新内容）。
+ * - 哈希不同：默认阻断，重新询问（旧的确认不能代表新内容）。
  */
 export function isolationFor(book: IsolationBook, packId: string, hash: string): IsolationLookup {
   // 包 id 可以叫 constructor：只看自有键，否则空表会查到原型上的函数。

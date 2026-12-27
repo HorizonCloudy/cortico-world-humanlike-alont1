@@ -107,7 +107,7 @@ export function installPreview(input: InstallPreviewInput): InstallPreview {
     runnable.length === 0
       ? '隔离级别：不需要（没有代码或脚本）。'
       : [
-          `隔离级别（当前：${input.isolation.level}${input.isolation.needsPrompt ? '，需要你选择' : '，沿用上次选择'}）：`,
+          `预览时的隔离级别（${input.isolation.level}${input.isolation.needsPrompt ? '，安装时可选择' : '，沿用上次选择'}）：`,
           ...ISOLATION_OPTIONS.map(
             (option) =>
               `- ${option.letter}. ${option.title}：${isolationNotice(option.level)}`,

@@ -604,12 +604,14 @@ test('隔离级别 RPC：只读查询带内容哈希；没有代码的包拒绝�
   const h = await harness(t);
   const snapshot = (await invokePanel(h, 'isolation')) as {
     pack: { id: string; version: string; hash: string };
+    runnable: boolean;
     choice: { level: string; needsPrompt: boolean; changed: boolean };
     options: Array<{ level: string; letter: string }>;
   };
   assert.equal(snapshot.pack.id, DEFAULT_PACK_ID);
   assert.match(snapshot.pack.hash, /^[0-9a-f]{64}$/);
-  assert.deepEqual(snapshot.choice, { level: 'worker', needsPrompt: true, changed: false });
+  assert.equal(snapshot.runnable, false);
+  assert.deepEqual(snapshot.choice, { level: 'block', needsPrompt: false, changed: false });
   assert.deepEqual(snapshot.options.map((option) => option.level), ['worker', 'subprocess', 'block']);
   assert.deepEqual(snapshot.options.map((option) => option.letter), ['b', 'c', 'd']);
 

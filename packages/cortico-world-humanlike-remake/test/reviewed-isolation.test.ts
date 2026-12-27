@@ -52,10 +52,10 @@ test('IsolationStore：按包 id + 哈希保存；换版本重新询问', (t) =>
   const dir = tempDir('isolation-store-');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new IsolationStore(dir);
-  assert.deepEqual(store.lookup('pack-a', 'h1'), { level: 'worker', needsPrompt: true, changed: false });
+  assert.deepEqual(store.lookup('pack-a', 'h1'), { level: 'block', needsPrompt: true, changed: false });
   store.choose('pack-a', 'h1', 'subprocess');
   assert.deepEqual(store.lookup('pack-a', 'h1'), { level: 'subprocess', needsPrompt: false, changed: false });
-  assert.deepEqual(store.lookup('pack-a', 'h2'), { level: 'worker', needsPrompt: true, changed: true });
+  assert.deepEqual(store.lookup('pack-a', 'h2'), { level: 'block', needsPrompt: true, changed: true });
   assert.throws(() => store.choose('pack-a', 'h1', 'root' as never), /未知隔离级别/);
 });
 
@@ -74,7 +74,7 @@ test('IsolationStore：签名不符时当作没选过（重新询问）', (t) =>
   file['pack-a'].level = 'worker';
   writeFileSync(store.path, JSON.stringify(file));
   assert.deepEqual(store.lookup('pack-a', 'h1'), {
-    level: 'worker',
+    level: 'block',
     needsPrompt: true,
     changed: false,
   });

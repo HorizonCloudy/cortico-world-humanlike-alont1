@@ -18,6 +18,8 @@ import {
 } from '../src/index.ts';
 import { makeFakeHost, type FakeHost } from './helpers/fake-host.ts';
 import { defaultModule, tempDir, writePack } from './helpers/pack.ts';
+import { IsolationStore } from '../src/reviewed/isolation.ts';
+import { signedCodePack } from './helpers/signed-pack.ts';
 import { writeSettings } from './helpers/grants.ts';
 import { PACKAGE_DIR, callExec, isFailed, pushIncoming, textOf } from './helpers/world.ts';
 
@@ -438,4 +440,39 @@ test('建立基线也过写权闸：start 之后写权翻转就不落 baseline.j
   });
   await assert.rejects(world.start(s.host), /建立启动基线被拒/);
   assert.equal(existsSync(join(s.dataDir, 'humanlike-remake', 'baseline.json')), false, '写权不在本世界时不落基线');
+});
+
+test('带旧授权升级时隔离选择写失败，回滚后基线原样保留且重启可写', async (t) => {
+  const s = space(t);
+  const first = await mount(t, s);
+  const rpc = first.webUi().invoke;
+  assert.ok(rpc);
+  const { text } = signedCodePack(t, 'test-pack', '0.2.0');
+  const plan = await rpc(PACKS_PANEL, 'importPlan', [
+    { source: { kind: 'paste', text }, acceptNewKey: true },
+  ]) as { ok: boolean; reason?: string; preview: { token: string } };
+  assert.equal(plan.ok, true, plan.reason);
+  const dir = join(s.dataDir, 'humanlike-remake');
+  const read = (file: string) => readFileSync(join(dir, file), 'utf8');
+  const settings = read('settings.json');
+  const baseline = read('baseline.json');
+  let changed = false;
+  const fail = t.mock.method(IsolationStore.prototype, 'choose', () => {
+    changed = read('settings.json') !== settings;
+    throw new Error('模拟隔离表写入失败');
+  });
+  const result = await rpc(PACKS_PANEL, 'importApply', [
+    { packId: 'test-pack', token: plan.preview.token, isolation: 'block' },
+  ]) as { ok: boolean; reason: string };
+  fail.mock.restore();
+  assert.ok(changed, '升级已处理旧授权，随后才发生隔离表写入失败');
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /模拟隔离表写入失败.*已恢复/);
+  assert.equal(read('settings.json'), settings);
+  const restored = read('baseline.json') === baseline;
+  await first.stop();
+  const second = await mount(t, s);
+  const after = await invoke(second, 'baseline') as { snapshot: { state: string } };
+  assert.equal(after.snapshot.state, 'ok');
+  assert.ok(restored, '失败事务不得改写基线');
 });

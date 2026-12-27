@@ -334,7 +334,7 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 - `requires: [moduleId]`：依赖必须先挂载。依赖缺失、停用、未授权或因冲突落选时本模块不加载（`requires_unmet`）；成环是校验错误。`list`、授权面板与工坊预览都用同一句「暂时无法加载」并给出解决办法（启用并授权依赖，或停用本模块）。
   判定顺序是固定的：先冲突组，再按 `requires` 摘除；**摘除不补位**——被摘的模块不会让同冲突组的落选者重新挂上，该组本轮保持空缺。
 
-包内可以有代码（`.js/.mjs`）、脚本（`.sh/.ps1/.py` 等）与沙箱 UI（`.html/.svg`），但必须在根清单 `code` / `scripts` / `ui` 里显式声明；二进制与程序一律拒绝。单文件包的 `manifest.files` 记录每个文件的类型、sha256 与大小，代码包还要求作者 Ed25519 签名与 TOFU 公钥信任锚；脚本包安装时选隔离级别（worker 默认 / 子进程 + 权限模型 / 阻断），选择按「包 id + 内容哈希」保存。完整边界与逐字措辞见 [`docs/security/reviewed-code.md`](docs/security/reviewed-code.md)。
+包内可以有代码（`.js/.mjs`）、脚本（`.sh/.ps1/.py` 等）与沙箱 UI（`.html/.svg`），但必须在根清单 `code` / `scripts` / `ui` 里显式声明；二进制与程序一律拒绝。单文件包的 `manifest.files` 记录每个文件的类型、sha256 与大小，代码包还要求作者 Ed25519 签名与 TOFU 公钥信任锚；脚本包安装时选隔离级别（worker / 子进程 + 权限模型 / 阻断代码（默认）），选择按「包 id + 内容哈希」保存。完整边界与逐字措辞见 [`docs/security/reviewed-code.md`](docs/security/reviewed-code.md)。
 
 壳内另有一层**子模块注册表**（`src/modules/`），把「一个模块是谁」收在一处：
 

@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
+import { ISOLATION_OPTIONS, type IsolationLevel } from 'humanlike-playbook-schema';
 import {
   SANDBOX_FORBIDDEN_ACTIONS,
   SANDBOX_FORBIDDEN_TOKENS,
@@ -923,6 +924,7 @@ test('包界面面板：真的挂 iframe；帧内动作由父页补齐 pack id +
     packId: 'demo',
     version: '1.0.0',
     moduleId: 'card',
+    packContentHash: 'verified',
     title: 'card',
     enabled: true,
     disabledReason: null,
@@ -967,6 +969,7 @@ test('包界面面板：真的挂 iframe；帧内动作由父页补齐 pack id +
           packId: 'demo',
           version: '1.0.0',
           moduleId: 'card',
+          packContentHash: 'verified',
           title: 'card',
           html: '<button>go</button>',
           script: 'window.humanlike.action("module.info")',
@@ -1004,6 +1007,7 @@ test('包界面面板：真的挂 iframe；帧内动作由父页补齐 pack id +
     packId: 'demo',
     version: '1.0.0',
     moduleId: 'card',
+    packContentHash: 'verified',
     action: 'module.info',
     args: [],
   });
@@ -1502,18 +1506,32 @@ test('解除配对调用失败时短码还在：浏览器端不许先清态（�
   assert.equal(stub.texts.includes('没有进行中的配对。'), false, '解除失败不该清掉短码');
 });
 
+test('纯数据包的隔离设置无需选择，不显示无效的保存按钮', async () => {
+  const stub = panelStub({
+    isolation: {
+      pack: { id: 'example', version: '1.0.0', hash: 'hash' }, runnable: false,
+      choice: { level: 'block', needsPrompt: false, changed: false }, options: ISOLATION_OPTIONS,
+    },
+  });
+  await client.panels[AUTHORIZATION_PANEL]?.mount(stub.ctx);
+  await flush();
+  await stub.buttons.get('读取隔离级别')!.onClick!();
+  assert.ok(stub.texts.some((text) => text.includes('没有代码或脚本')));
+  assert.ok(!stub.buttons.has('保存隔离级别'));
+});
+
 test('隔离级别保存后渲染壳回报的 codeRuns：没跑要说没跑（审查 M74）', async () => {
   const responses: Record<string, unknown> = {
     state: { pack: null, enablement: null, clock: 'now', ledgerError: null, pendingError: null },
     panel: { risks: [], modules: [], preset: 'daily' },
     isolation: {
       pack: { id: 'p', version: '1.0.0', hash: 'a'.repeat(64) },
-      choice: { level: 'B', needsPrompt: false, changed: false },
-      options: [{ level: 'B', letter: 'B', title: '只读', notice: '不跑代码' }],
+      choice: { level: 'block', needsPrompt: false, changed: false },
+      options: ISOLATION_OPTIONS,
       codeRuns: [{ moduleId: 'm1', ran: false, reason: '这个级别不跑代码' }],
     },
     setIsolation: {
-      choice: { level: 'B', needsPrompt: false, changed: false },
+      choice: { level: 'worker', needsPrompt: false, changed: false },
       codeRuns: [{ moduleId: 'm1', ran: true, output: '跑了 1 段' }],
     },
   };
@@ -1524,8 +1542,12 @@ test('隔离级别保存后渲染壳回报的 codeRuns：没跑要说没跑（�
   await flush();
   assert.match(stub.texts.join('\n'), /未执行（这个级别不跑代码）/);
   stub.texts.length = 0;
+  stub.selects.find((select) => select.value === 'block')!.onChange!('worker');
   await stub.buttons.get('保存隔离级别')?.onClick?.();
   await flush();
+  assert.deepEqual(stub.calls.find((call) => call.method === 'setIsolation')?.args, [
+    { level: 'worker', packId: 'p', hash: 'a'.repeat(64) },
+  ]);
   const text = stub.texts.join('\n');
   assert.match(text, /已执行已审代码/, text);
   assert.match(text, /跑了 1 段/, text);
@@ -1819,6 +1841,81 @@ test('卸载预览晚于下一次输入返回时不复活旧令牌', async () =>
   assert.ok(!stub.calls.some(({ method }) => method === 'uninstallApply'));
 });
 
+function importPlanFor(token: string, level: IsolationLevel | null) {
+  return {
+    ok: true,
+    preview: {
+      id: 'test-pack', token, current: null, meta: null, lines: [],
+      permissionDiff: { added: [], removed: [], broadened: [], narrowed: [], toolsAdded: [], toolsRemoved: [] },
+      grantMigration: { lines: [] },
+      review: {
+        codeFiles: level === null ? [] : ['run.mjs'], publicKey: null,
+        isolation: level === null ? null : { level, needsPrompt: level === 'block', options: ISOLATION_OPTIONS },
+      },
+    },
+  };
+}
+
+test('导入只提交当次预览的隔离选择，取消、旧控件或改包都不能把选择带到下一次', async () => {
+  const responses = { importPlan: importPlanFor('a', 'subprocess'), importApply: { ok: true } };
+  const stub = panelStub(responses);
+  await client.panels[PACKS_PANEL]?.mount(stub.ctx);
+  await flush();
+  const click = (label: string) => stub.buttons.get(label)!.onClick!();
+  const submitted = () => stub.calls.filter((c) => c.method === 'importApply').map((c) => c.args[0]);
+  await click('预览导入');
+  const prior = stub.selects.at(-1)!;
+  assert.equal(prior.value, 'subprocess', '沿用相同内容已保存的级别');
+  prior.onChange!('worker');
+  await click('取消预览');
+  await click('确认安装');
+  assert.deepEqual(submitted(), []);
+
+  responses.importPlan = importPlanFor('b', 'block');
+  await click('预览导入');
+  assert.equal(stub.selects.at(-1)?.value, 'block');
+  prior.onChange!('worker');
+  await click('确认安装');
+  assert.deepEqual(submitted(), [{ token: 'b', packId: 'test-pack', isolation: 'block' }]);
+
+  responses.importPlan = importPlanFor('c', 'block');
+  await click('预览导入');
+  stub.selects.at(-1)!.onChange!('worker');
+  await click('确认安装');
+  assert.deepEqual(submitted()[1], { token: 'c', packId: 'test-pack', isolation: 'worker' });
+
+  responses.importPlan = importPlanFor('d', null);
+  const before = stub.selects.length;
+  await click('预览导入');
+  assert.equal(stub.selects.length, before, '纯数据包不问隔离级别');
+  await click('确认安装');
+  assert.deepEqual(submitted()[2], { token: 'd', packId: 'test-pack' });
+});
+
+test('更换来源、取消和确认安装后都不沿用首次公钥与替换确认', async () => {
+  const stub = panelStub({ importPlan: importPlanFor('only', 'block'), importApply: { ok: true } });
+  await client.panels[PACKS_PANEL]?.mount(stub.ctx);
+  await flush();
+  const select = () => stub.checkboxes.forEach((box) => box.setChecked(true));
+  const preview = async () => {
+    await stub.buttons.get('预览导入')!.onClick!();
+    const arg = stub.calls.filter((c) => c.method === 'importPlan').at(-1)!.args[0] as {
+      acceptNewKey: boolean; replaceBuiltin: boolean;
+    };
+    return [arg.acceptNewKey, arg.replaceBuiltin];
+  };
+  select();
+  assert.deepEqual(await preview(), [true, true]);
+  stub.selects.find((control) => control.value === 'paste')!.onChange!('local');
+  assert.deepEqual(await preview(), [false, false]);
+  for (const label of ['取消预览', '确认安装']) {
+    select();
+    assert.deepEqual(await preview(), [true, true]);
+    await stub.buttons.get(label)!.onClick!();
+    assert.deepEqual(await preview(), [false, false]);
+  }
+});
+
 test('取消仍在请求的导入预览，迟到结果只触发取消，不触发安装', async () => {
   let complete!: (value: unknown) => void;
   const delayed = new Promise((resolve) => { complete = resolve; });
@@ -1846,4 +1943,35 @@ test('组合变更作废预览，旧表单不能提交', async () => {
   assert.ok(stub.calls.some(({ method }) => method === 'previewComposition'));
   assert.ok(!stub.calls.some(({ method }) => method === 'saveComposition'));
   assert.match(stub.status.textContent, /先预览组合/);
+});
+
+test('保存隔离级别期间重新选档，旧响应不抹掉未保存提示或最新回执', async () => {
+  const responses: Record<string, unknown> = {
+    isolation: {
+      pack: { id: 'p', version: '1.0.0', hash: 'hash' },
+      choice: { level: 'block', needsPrompt: false, changed: false }, options: ISOLATION_OPTIONS,
+    },
+  };
+  const stub = panelStub(responses);
+  await client.panels[AUTHORIZATION_PANEL]?.mount(stub.ctx);
+  await flush();
+  await stub.buttons.get('读取隔离级别')!.onClick!();
+  const choose = (level: IsolationLevel) => stub.selects.at(-1)!.onChange!(level);
+  const save = () => stub.buttons.get('保存隔离级别')!.onClick!();
+  const reply = (level: IsolationLevel) => ({ choice: { level, needsPrompt: false, changed: false } });
+  choose('worker');
+  responses.setIsolation = reply('worker');
+  const first = save();
+  choose('block');
+  await first;
+  assert.match(stub.status.textContent, /尚未保存/);
+
+  responses.setIsolation = reply('block');
+  const second = save();
+  choose('worker');
+  responses.setIsolation = reply('worker');
+  const last = save();
+  await Promise.all([second, last]);
+  assert.match(stub.status.textContent, /已保存.*worker/);
+  assert.equal(stub.selects.at(-1)?.value, 'worker');
 });

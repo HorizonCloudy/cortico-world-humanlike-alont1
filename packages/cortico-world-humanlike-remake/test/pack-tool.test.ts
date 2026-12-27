@@ -9,7 +9,7 @@
  * - 声明式规则叠在这份实现之后，写状态仍走壳的那一条路径。
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
@@ -103,6 +103,31 @@ function chooseLevel(h: PackHarness, level: 'worker' | 'subprocess' | 'block'): 
   const packDir = join(h.dataDir, 'humanlike-remake', 'packs', PACK);
   new IsolationStore(h.dataDir).choose(PACK, contentHashOf(readPackDirectory(packDir)), level);
 }
+
+test('旧面板不能把隔离选择保存给内容变更后的同名包', async (t) => {
+  const h = await codeHarness(t);
+  const read = () => invokePanel(h, 'isolation') as Promise<{
+    pack: { id: string; hash: string };
+    choice: { level: string; needsPrompt: boolean };
+    codeRuns: { ran: boolean }[];
+  }>;
+  const before = await read();
+  writeFileSync(join(h.dataDir, 'humanlike-remake', 'packs', PACK, CODE_FILE), CODE + '\n');
+  h.world.refresh();
+  const after = await read();
+  assert.notEqual(after.pack.hash, before.pack.hash);
+  for (const identity of [
+    { packId: PACK, hash: before.pack.hash },
+    { packId: 'another', hash: after.pack.hash },
+    {},
+  ]) {
+    await assert.rejects(invokePanel(h, 'setIsolation', [{ ...identity, level: 'worker' }]), /重新读取隔离级别/);
+  }
+  const unchanged = await read();
+  assert.equal(unchanged.choice.needsPrompt, true);
+  assert.equal(unchanged.choice.level, 'block');
+  assert.equal(unchanged.codeRuns.some((entry) => entry.ran), false);
+});
 
 test('exec 派发包自带工具：真实 worker 跑出结果，上下文只有 panel / tool / args', async (t) => {
   const h = await codeHarness(t);

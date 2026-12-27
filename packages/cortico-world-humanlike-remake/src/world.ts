@@ -40,6 +40,7 @@ import type {
 import {
   SKIP_REASON_TEXT,
   BYTES_PER_TOKEN,
+  DEFAULT_ISOLATION_LEVEL,
   ISOLATION_OPTIONS,
   PACK_ID_PATTERN,
   PACK_IMPLEMENTATION,
@@ -531,7 +532,7 @@ export class HumanlikeRemakeWorld implements World {
   /** 包内容哈希缓存：同一份文件集合只算一次，isolation 查询与保存共用。 */
   private readonly contentHashCache = new WeakMap<object, string>();
   /** 最近一次模块代码运行记录：block 不加载，未确认隔离级别也不加载。 */
-  private codeRuns: ModuleCodeRun[] = [];
+  private codeBatch: { hash: string; runs: ModuleCodeRun[] } | undefined;
   private host: WorldHost | undefined;
   private packState: PackLoadResult;
   /** 组合档的解析结果：来源、回退原因与旧 activePack（回滚路径）。 */
@@ -670,7 +671,8 @@ export class HumanlikeRemakeWorld implements World {
       fetch: this.fetchPort,
       authorizeImport: (request) => this.authorizePackImport(request),
       privateLeakCheck: (text) => this.privateLeakCheckForPanel(text),
-      // 信任锚与隔离表也带基线钩子：包管理自己写的每一笔都当场记进基线。
+      // 安装会同时改授权、待确认、公钥和隔离表。成功才把实际写过的项目一起记入基线。
+      recordOnSuccess: (commit) => this.baseline.recordOnSuccess(commit),
       trust: new TrustStore(opts.dataDir, {
         integrity,
         onWrite: () => this.baseline.noteWrite(['trust']),
@@ -1011,6 +1013,9 @@ export class HumanlikeRemakeWorld implements World {
     }
     this.mounts = next;
     this.packState = next.primaryResult();
+    if (this.codeBatch && (!this.packState.ok || this.codeBatch.hash !== this.packContentHash(this.packState.pack))) {
+      this.codeBatch = undefined;
+    }
   }
 
   /** 定时与启动时重读；配置热改后下一轮生效。挂载集合变化时只清受影响包。 */
@@ -3214,9 +3219,14 @@ export class HumanlikeRemakeWorld implements World {
     // 动作用 runPackUiRuleAction（授权、写权、停用与 decideScope 都在那里判定）。
     if (panel === PACK_UI_PANEL) {
       const pack = this.packState.ok ? this.packState.pack : undefined;
+      const hash = pack?.modules.some((module) => module.uiScript !== undefined)
+        ? this.packContentHash(pack)
+        : undefined;
+      const isolation = pack && hash !== undefined ? this.isolationStore().lookup(pack.playbook.id, hash) : undefined;
       return invokePackUi(
         {
           pack: () => pack,
+          approvedPackHash: isolation?.needsPrompt === false && isolation.level !== 'block' ? hash : undefined,
           moduleBlocked: (module) =>
             pack === undefined ? '当前没有挂载包' : this.moduleDisabledReason(pack, module),
           panelValue: (module, key) =>
@@ -4585,17 +4595,20 @@ export class HumanlikeRemakeWorld implements World {
    * 脚本包隔离级别：当前包的内容哈希、保存过的选择与三级选项。
    * 只读；没有任何包时 pack 为 null。
    */
-  private isolationSnapshotRpc(): unknown {
+  private isolationSnapshotRpc() {
     const pack = this.packState.ok ? this.packState.pack : undefined;
     if (pack === undefined) return { pack: null, options: ISOLATION_OPTIONS };
     const hash = this.packContentHash(pack);
-    const store = this.isolationStore();
+    const runnable = this.hasPackCode(pack);
     return {
       pack: { id: pack.playbook.id, version: pack.playbook.version, hash },
-      choice: store.lookup(pack.playbook.id, hash),
+      runnable,
+      choice: runnable
+        ? this.isolationStore().lookup(pack.playbook.id, hash)
+        : { level: DEFAULT_ISOLATION_LEVEL, needsPrompt: false, changed: false },
       options: ISOLATION_OPTIONS,
       // 最近一次模块代码运行记录：block 不加载，未确认级别也不加载。
-      codeRuns: this.codeRuns,
+      codeRuns: this.codeBatch?.runs ?? [],
     };
   }
 
@@ -4612,24 +4625,24 @@ export class HumanlikeRemakeWorld implements World {
    * 再跑一次（见 setIsolationRpc）。
    */
   private async runPackModuleCode(): Promise<void> {
+    this.codeBatch = undefined;
     const pack = this.packState.ok ? this.packState.pack : undefined;
-    if (pack === undefined) {
-      this.codeRuns = [];
-      return;
-    }
+    if (pack === undefined) return;
     const withCode = pack.modules.filter((module) => module.code !== undefined);
-    if (withCode.length === 0) {
-      this.codeRuns = [];
-      return;
-    }
+    if (withCode.length === 0) return;
 
     const hash = this.packContentHash(pack);
-    const lookup = this.isolationStore().lookup(pack.playbook.id, hash);
+    const batch = { hash, runs: [] as ModuleCodeRun[] };
+    this.codeBatch = batch;
+    const store = this.isolationStore();
     const files = manifestEntriesOf([...pack.files].map(([path, text]) => ({ path, text })));
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
     const preset = this.presetOf(pack);
     const runs: ModuleCodeRun[] = [];
     for (const module of withCode) {
+      // 上一次 await 期间用户可能已经换包、停用或重选级别。旧批次不再启动下一个模块。
+      if (batch !== this.codeBatch) return;
+      const lookup = store.lookup(pack.playbook.id, hash);
       const file = module.code ?? '';
       // 与挂载计划同一个启用判据：停用（或台账不可读）就不进入加载流程。
       const disabled = this.moduleDisabledReason(pack, module, defaults, preset);
@@ -4684,7 +4697,7 @@ export class HumanlikeRemakeWorld implements World {
         ...(result.ran ? { output: result.output } : {}),
       });
     }
-    this.codeRuns = runs;
+    batch.runs = runs;
   }
 
   /**
@@ -4719,6 +4732,10 @@ export class HumanlikeRemakeWorld implements World {
     });
   }
 
+  private hasPackCode(pack: LoadedPack): boolean {
+    return [...pack.files].some(([path, text]) => ['code', 'script'].includes(classifyFile(path, text)));
+  }
+
   /**
    * 用户选择隔离级别：按包 id + 内容哈希保存。
    * 包内容一变，旧选择不再匹配，下次打开会重新询问（不继承旧确认）。
@@ -4731,22 +4748,24 @@ export class HumanlikeRemakeWorld implements World {
     if (!isIsolationLevel(level)) throw new Error('隔离级别只能是 worker / subprocess / block');
     const pack = this.packState.ok ? this.packState.pack : undefined;
     if (pack === undefined) throw new Error('没有启用的包，无法保存隔离级别');
-    const files = [...pack.files].map(([path, text]) => ({ path, text }));
-    if (!files.some((file) => ['code', 'script'].includes(classifyFile(file.path, file.text)))) {
+    if (!this.hasPackCode(pack)) {
       throw new Error('这个包没有代码或脚本，不需要隔离级别');
     }
     const blocked = this.writerBlocked('panel');
     if (blocked !== undefined) throw new Error(`隔离级别保存被拒：${blocked}`);
     const hash = this.packContentHash(pack);
+    // 保存会立即尝试运行模块代码，必须确认用户看到的就是这一份包。
+    if (input['packId'] !== pack.playbook.id || input['hash'] !== hash) {
+      throw new Error('无法确认当前包与面板显示的内容一致，请重新读取隔离级别后再保存');
+    }
     const store = this.isolationStore();
     store.choose(pack.playbook.id, hash, level);
     await this.runPackModuleCode();
-    return {
-      pack: { id: pack.playbook.id, version: pack.playbook.version, hash },
-      choice: store.lookup(pack.playbook.id, hash),
-      saved: true,
-      codeRuns: this.codeRuns,
-    };
+    const current = this.isolationSnapshotRpc();
+    if (current.pack?.hash !== hash || current.choice?.level !== level || current.choice.needsPrompt) {
+      throw new Error('包或选择已变化，请重新读取隔离级别');
+    }
+    return { ...current, saved: true };
   }
 
   /**
@@ -5096,6 +5115,7 @@ export class HumanlikeRemakeWorld implements World {
 
   async stop(): Promise<void> {
     this.startGeneration += 1;
+    this.codeBatch = undefined;
     this.ticker.stop();
     // 配对的中止与内存清理不依赖宿主：先做，避免在途请求带着凭据继续。
     this.pairing.stop();

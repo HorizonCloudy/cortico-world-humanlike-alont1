@@ -57,6 +57,7 @@ function fakeEnv(options: { pack?: LoadedPack | undefined; blocked?: string | un
   const pack = 'pack' in options ? options.pack : fakePack();
   return {
     pack: () => pack,
+    approvedPackHash: 'verified',
     moduleBlocked: () => options.blocked,
     panelValue: (_module: ModuleManifest, key: string) =>
       key === 'card.scene' ? 'daily' : undefined,
@@ -136,13 +137,26 @@ test('load：旧包版本、旧模块 id、停用模块与没有 UI 的模块都
   assert.throws(() => call(fakeEnv({ pack: undefined }), 'load', [identity]), /没有挂载包/);
 });
 
+test('旧脚本同名同版本也不能读新内容，移除 uiScript 后不给动作', () => {
+  const action = { ...identity, action: 'module.info', packContentHash: 'verified' };
+  assert.throws(() => call(fakeEnv(), 'action', [{ ...action, packContentHash: 'old' }]), /内容已变化/);
+  assert.throws(() => call(fakeEnv(), 'action', [{ ...identity, action: 'module.info' }]), /内容已变化/);
+  const { uiScript: _removed, ...staticCard } = cardModule;
+  const env = fakeEnv({ pack: fakePack({ modules: [staticCard] }) });
+  assert.throws(() => call(env, 'action', [action]), /界面脚本/);
+  assert.deepEqual((call(env, 'load', [identity]) as Record<string, unknown>)['actions'], []);
+  const list = call(env, 'list') as { entries: Array<Record<string, unknown>> };
+  assert.deepEqual(list.entries[0]?.['actions'], []);
+});
+
 test('action：身份、停用、白名单逐项复核；旧帧请求不会执行', () => {
   const env = fakeEnv();
-  assert.deepEqual(call(env, 'action', [{ ...identity, action: 'panel.read', args: ['card.scene'] }]), {
+  const frame = { ...identity, packContentHash: 'verified' };
+  assert.deepEqual(call(env, 'action', [{ ...frame, action: 'panel.read', args: ['card.scene'] }]), {
     key: 'card.scene',
     value: 'daily',
   });
-  const info = call(env, 'action', [{ ...identity, action: 'module.info' }]) as Record<string, unknown>;
+  const info = call(env, 'action', [{ ...frame, action: 'module.info' }]) as Record<string, unknown>;
   assert.equal(info['moduleId'], 'card');
   assert.equal(info['enabledBy'], 'card.enabled');
   assert.deepEqual(info['reads'], ['card.scene']);
@@ -151,27 +165,28 @@ test('action：身份、停用、白名单逐项复核；旧帧请求不会执�
   assert.throws(() => call(env, 'action', [{ ...identity, version: '0.0.1', action: 'module.info' }]), /包已切换或升级/);
   assert.throws(() => call(env, 'action', [{ ...identity, moduleId: 'ghost', action: 'module.info' }]), /不在当前包/);
   assert.throws(
-    () => call(fakeEnv({ blocked: '模块 card 已停用' }), 'action', [{ ...identity, action: 'module.info' }]),
+    () => call(fakeEnv({ blocked: '模块 card 已停用' }), 'action', [{ ...frame, action: 'module.info' }]),
     /模块动作被拒绝/,
   );
 
   // 未声明的面板键、未知动作、多余字段都拒绝。
-  assert.throws(() => call(env, 'action', [{ ...identity, action: 'panel.read', args: ['card.other'] }]), /reads 声明/);
-  assert.throws(() => call(env, 'action', [{ ...identity, action: 'panel.write' }]), /不在模块 card 的白名单/);
+  assert.throws(() => call(env, 'action', [{ ...frame, action: 'panel.read', args: ['card.other'] }]), /reads 声明/);
+  assert.throws(() => call(env, 'action', [{ ...frame, action: 'panel.write' }]), /不在模块 card 的白名单/);
   assert.throws(
-    () => call(env, 'action', [{ ...identity, action: 'module.info', extra: 1 }]),
+    () => call(env, 'action', [{ ...frame, action: 'module.info', extra: 1 }]),
     /不接受字段/,
   );
-  assert.throws(() => call(env, 'action', [{ ...identity, action: 'module.info', args: 'x' }]), /args 必须是数组/);
+  assert.throws(() => call(env, 'action', [{ ...frame, action: 'module.info', args: 'x' }]), /args 必须是数组/);
 });
 
 test('授权类动作经桥发来也不转发：confirm/deny/grant 等硬拒', () => {
   const env = fakeEnv();
+  const frame = { ...identity, packContentHash: 'verified' };
   for (const action of PACK_UI_FORBIDDEN_ACTIONS) {
     const problem = packUiActionProblem(action);
     assert.ok(problem?.includes('授权入口'), action);
     assert.throws(
-      () => call(env, 'action', [{ ...identity, action }]),
+      () => call(env, 'action', [{ ...frame, action }]),
       /授权入口/,
       action,
     );
