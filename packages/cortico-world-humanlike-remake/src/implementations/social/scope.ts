@@ -9,7 +9,7 @@
  *   私聊里不注入任何私人画像。
  * - 黑名单（人/群）在分析入口就跳过：不建画像、不记词条、不进审核。
  */
-import { personVisibleIn, sceneAllows, sceneOf, speakerScopeOf } from '../shared.ts';
+import { personVisibleIn, speakerScopeOf } from '../shared.ts';
 import { decideEntry, moduleScopeOf, type ModuleScope } from '../scope-bridge.ts';
 import type { DataPlanePort } from '../../data-plane.ts';
 import type { ScopeDescriptor } from 'humanlike-playbook-schema';

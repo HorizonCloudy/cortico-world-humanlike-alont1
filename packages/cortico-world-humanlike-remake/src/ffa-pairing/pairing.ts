@@ -13,7 +13,7 @@
  */
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import type { FetchPort } from '../registry.ts';
-import { messageOf } from '../util.ts';
+import { isRecord, messageOf } from '../util.ts';
 import {
   guardedRequest,
   hubResult,
@@ -128,9 +128,6 @@ export interface CredentialPort {
   readonly credential: () => FfaInstallationCredential | undefined;
   readonly config: () => FfaPairingConfig;
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 const isPositiveInteger = (value: unknown): value is number =>
   typeof value === 'number' && Number.isInteger(value) && value > 0;

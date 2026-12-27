@@ -143,6 +143,10 @@ export function round1(value: number): number {
   return Math.round(value * 10) / 10;
 }
 
+export function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
 export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
@@ -324,7 +328,7 @@ export function currentGroupOf(senderKeys: ReadonlySet<string>, raw: unknown): s
 }
 
 /** 一天的毫秒数：保留期、周快照与半衰期共用这一份，不各写一个魔法数。 */
-export const DAY_MS = 86_400_000;
+export { DAY_MS } from '../util.ts';
 
 /** 入口没有模块状态存储时的统一文案：失败要说得出口，各家族包不各写一句。 */
 export const NO_MODULE_STATE_MESSAGE = '当前入口没有模块状态存储';

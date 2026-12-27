@@ -26,13 +26,6 @@ export interface ExportAuditEntry {
   readonly confirmedPack: boolean;
 }
 
-interface AuditFile {
-  version: 1;
-  entries: ExportAuditEntry[];
-  integrity?: { version: 1; algorithm: 'hmac-sha256' };
-  mac?: string;
-}
-
 export interface ExportAuditStoreOptions {
   readonly path: string;
   readonly integrity?: RecordIntegrity;

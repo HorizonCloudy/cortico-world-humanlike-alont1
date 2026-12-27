@@ -18,7 +18,6 @@ import {
   clampRetentionDays,
   recordOf,
   saveState,
-  sceneOf,
   type SceneName,
 } from '../shared.ts';
 import {
@@ -32,10 +31,8 @@ import {
 } from '../scope-bridge.ts';
 import {
   AXIS_KEYS,
-  activeAxes,
   axisMapOf,
   band,
-  decayedValue,
   snapshotAxes,
   type ActiveAxis,
   type AxisKey,
@@ -326,15 +323,6 @@ export function memoryDataScopeOf(memory: EmotionMemory, pack: string): ScopeDes
  */
 export function personDataScopeOf(person: Pick<PersonEmotion, 'id' | 'scope'>, pack: string): ScopeDescriptor {
   return entryScopeOf(pack, person, { sessionKey: `private:${person.id}`, personId: person.id });
-}
-
-/** 墓碑的范围：与记忆同口径，只用于统计。 */
-export function tombstoneDataScopeOf(tombstone: EmotionTombstone, pack: string): ScopeDescriptor {
-  return entryScopeOf(pack, tombstone, {
-    ...(tombstone.channel === undefined ? {} : { channel: tombstone.channel }),
-    ...(tombstone.personId === undefined ? {} : { personId: tombstone.personId }),
-    ...(tombstone.groupId === undefined ? {} : { groupId: tombstone.groupId }),
-  });
 }
 
 /** 情绪记忆在当前作用域是否可见（保留期与墓碑由同一判定处理）。 */

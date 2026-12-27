@@ -11,7 +11,7 @@
 import type { PanelPort } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
 import { compareCodePoints } from 'humanlike-playbook-schema';
-import { intArg, noArgs } from '../panel-args.ts';
+import { archiveDataOf, intArg, noArgs, saveArchiveData, sceneArg } from '../panel-args.ts';
 import { SCENE_NAMES, sceneOf, type SceneName } from '../shared.ts';
 import {
   HUMANIZER_DEFAULT_BUDGET,
@@ -134,22 +134,11 @@ export function expiredCountOf(data: HumanizerData, now: number, retentionDays: 
 }
 
 function readData(env: HumanizerPanelEnvironment): HumanizerData {
-  const archive = loadHumanizerArchive(env.state);
-  if (archive.discarded !== undefined) throw new Error(`口风档案不可用：${archive.discarded}`);
-  return archive.data;
+  return archiveDataOf(loadHumanizerArchive(env.state), (discarded) => `口风档案不可用：${discarded}`);
 }
 
 function writeData(env: HumanizerPanelEnvironment, data: HumanizerData): void {
-  env.assertWritable();
-  saveHumanizerArchive(env.state, data);
-}
-
-function sceneArg(value: unknown): SceneName {
-  const scene = SCENE_NAMES.find((name) => name === value);
-  if (scene === undefined) {
-    throw new Error(`未知场景预设：${JSON.stringify(value)}（可用：${SCENE_NAMES.join('、')}）`);
-  }
-  return scene;
+  saveArchiveData(env, () => saveHumanizerArchive(env.state, data));
 }
 
 /** 删除范围：必须明确给一个，不接受空对象（那等于全删）。 */

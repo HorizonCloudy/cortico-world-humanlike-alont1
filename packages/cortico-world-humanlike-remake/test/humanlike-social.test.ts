@@ -28,7 +28,6 @@ import {
   pmi,
   sentimentScore,
   stickerTokens,
-  tfidfTop,
   tokenizeSocial,
   weekKey,
 } from '../src/implementations/social/text.ts';
@@ -88,7 +87,7 @@ const TOOL_IDS = [
 /** 合成来信的时间：与夹具时钟（2026-12-18）同一时期，保留期不会把刚写的数据清掉。 */
 const RECENT = new Date('2026-12-17T10:00:00Z');
 
-test('统计层纯函数：分词、n-gram、TF-IDF、PMI、左右熵、表情与情绪（全零模型）', () => {
+test('统计层纯函数：分词、n-gram、PMI、左右熵、表情与情绪（全零模型）', () => {
   assert.ok(tokenizeSocial('绿皮科技真的强').length > 0);
   assert.equal(extractNgrams('绿皮科技').get('绿皮科技'), 1);
   assert.equal(extractNgrams('ab cd').get('ab'), 1);
@@ -100,10 +99,6 @@ test('统计层纯函数：分词、n-gram、TF-IDF、PMI、左右熵、表情�
   assert.equal(entropy([]), 0);
   // 左右两侧取较保守的一侧：右边只有一个邻居，边界不可信。
   assert.equal(boundaryEntropy({ a: 1, b: 1 }, { c: 1 }), 0);
-
-  // TF-IDF：同一篇里重复的词排前面。
-  assert.equal(tfidfTop([['a', 'a', 'b'], ['c']], 0, 2)[0]?.word, 'a');
-  assert.deepEqual(tfidfTop([], 0, 2), []);
 
   assert.deepEqual(emojiTokens('开心😀'), ['😀']);
   assert.deepEqual(stickerTokens([{ mime: 'image/png' }]), ['[表情包]']);

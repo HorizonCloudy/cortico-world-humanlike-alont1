@@ -449,10 +449,6 @@ export function saveSocial(ctx: ImplementationContext, data: SocialData): void {
   saveState(ctx, SOCIAL_STATE_NAME, data);
 }
 
-export function saveSocialState(state: ImplementationState, data: SocialData): void {
-  state.write(SOCIAL_STATE_NAME, data);
-}
-
 /* ── 词条统计的聚合（正本是 byPerson） ───────────────────────── */
 
 export function termCount(stat: TermStat): number {

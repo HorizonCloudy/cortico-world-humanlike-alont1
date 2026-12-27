@@ -18,10 +18,9 @@
  * - 组合档坏了时：退回 activePack 的单包（空串仍表示不挂载任何包）。
  */
 import { isAbsolute, join, relative, resolve } from 'node:path'
-import type { CompositionDocument, CompositionIssue } from 'humanlike-playbook-schema'
+import type { CompositionDocument } from 'humanlike-playbook-schema'
 import {
   COMPOSITION_FORMAT_VERSION,
-  compositionPackIds,
   legacyComposition,
   parseComposition,
 } from 'humanlike-playbook-schema'
@@ -29,7 +28,7 @@ import { DATA_NAMESPACE } from '../identity.ts'
 import type { RecordIntegrity } from '../integrity.ts'
 import { integrityError } from '../integrity.ts'
 import { readJsonFile, writeJsonFile } from '../io.ts'
-import { isRecord, messageOf } from '../util.ts'
+import { isRecord, issuesText, messageOf } from '../util.ts'
 import { realOrUndefined, realTargetInside } from '../loader.ts'
 
 /** 组合档的默认文件名（在壳的数据命名空间里）。 */
@@ -77,9 +76,6 @@ function pathProblem(dataDir: string, path: string): string | undefined {
   }
   return undefined
 }
-
-const issuesText = (issues: readonly CompositionIssue[]): string =>
-  issues.map((issue) => `${issue.code}${issue.field === undefined ? '' : ` ${issue.field}`}：${issue.message}`).join('；')
 
 /** 坏档时的统一建议：两条路都写清（修好，或显式回退单包）。 */
 function adviceFor(dataDir: string, path: string): string {
@@ -179,9 +175,4 @@ export function writeComposition(
     throw new Error(`组合档写入失败：${messageOf(error)}`)
   }
   return path
-}
-
-/** 组合档里声明的包 id（诊断与面板用）。 */
-export function declaredPackIds(document: CompositionDocument): string[] {
-  return compositionPackIds(document)
 }

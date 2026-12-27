@@ -5,6 +5,7 @@
  * 不回传任何原文。梗词挖掘在 terms.ts，两者分开。
  */
 import type { TermCount } from './terms.ts';
+import { round1, round2 } from '../shared.ts';
 
 /* ── 口风统计 ────────────────────────────────────────────────── */
 
@@ -60,8 +61,6 @@ function sentencesOf(text: string): Sentence[] {
 }
 
 const codePoints = (text: string): number => [...text].length;
-const round1 = (value: number): number => Math.round(value * 10) / 10;
-const round2 = (value: number): number => Math.round(value * 100) / 100;
 const ratio = (part: number, whole: number): number => (whole === 0 ? 0 : round2(part / whole));
 
 function median(values: readonly number[]): number {

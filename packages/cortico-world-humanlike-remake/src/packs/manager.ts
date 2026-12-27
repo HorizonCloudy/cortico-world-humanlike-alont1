@@ -72,7 +72,7 @@ import type { FetchPort } from '../registry.ts';
 import { IMPLEMENTATION_INFOS } from '../registry.ts';
 import type { ResolveHost } from '../implementations/corpus/url.ts';
 import { compareCodePoints } from 'humanlike-playbook-schema';
-import { messageOf } from '../util.ts';
+import { TOKEN_TTL_MS, messageOf } from '../util.ts';
 import { diffLines, diffPacks, summarizePack } from './diff.ts';
 import type { PackPermissionDiff, PackSummary } from './diff.ts';
 import { fingerprintFiles, sameStamp } from './fingerprint.ts';
@@ -332,12 +332,6 @@ const PACK_ACTIONS: Readonly<Record<PackAction, PackActionSpec>> = {
 };
 
 /* ── 确认令牌 ───────────────────────────────────────────────────── */
-
-/**
- * 一次性确认令牌的寿命。过期后必须重新 plan：提案里的包与台账可能已经变了。
- * 令牌只存在本进程内存里，重启即失效。
- */
-const CONFIRM_TTL_MS = 5 * 60 * 1000;
 
 interface Confirmation {
   readonly binding: string;
@@ -779,7 +773,7 @@ export class PackManager {
         },
         overridesDigest(overrides),
       ),
-      expiresAt: this.clock.wallNow().getTime() + CONFIRM_TTL_MS,
+      expiresAt: this.clock.wallNow().getTime() + TOKEN_TTL_MS,
     });
 
     return {

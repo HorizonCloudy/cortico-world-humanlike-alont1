@@ -39,7 +39,7 @@ import {
   stringField,
   versionedRecord,
 } from './shared.ts';
-import { decideEntry, moduleScopeOf, parsedScopeAxes, type ModuleScope } from './scope-bridge.ts';
+import { decideEntry, moduleScopeFromContext, parsedScopeAxes, type ModuleScope } from './scope-bridge.ts';
 import type { ScopeAxes, ScopeDescriptor } from 'humanlike-playbook-schema';
 
 const STATE_NAME = 'bonds';
@@ -137,14 +137,7 @@ function load(ctx: ImplementationContext): AffinityData {
 
 /** 当前调用的五词作用域：面板/管理面由调用方显式给 plane。 */
 function affinityScopeOf(ctx: ImplementationContext): ModuleScope {
-  return moduleScopeOf({
-    ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
-    sessionId: ctx.sessionId,
-    senderKeys: ctx.senderKeys,
-    speakerIds: ctx.speakerIds,
-    triggers: ctx.triggers,
-    now: nowOf(ctx.now).getTime(),
-  });
+  return moduleScopeFromContext(ctx);
 }
 
 /**
