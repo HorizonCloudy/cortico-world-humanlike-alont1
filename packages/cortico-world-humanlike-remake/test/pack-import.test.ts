@@ -51,6 +51,8 @@ interface Harness {
 }
 
 interface HarnessOptions {
+  readonly isolation?: IsolationStore;
+  readonly trust?: TrustStore;
   readonly fetch?: FetchPort;
   readonly authorizeImport?: (request: { kind: 'url'; url: string }) => PackImportAuthorization;
   readonly privateLeakCheck?: (text: string) => string | undefined;
@@ -65,6 +67,8 @@ const managerWith = (base: Harness, options: HarnessOptions): PackManager =>
     pending: base.pending,
     clock: base.clock,
     assertWritable: () => undefined,
+    ...(options.isolation === undefined ? {} : { isolation: options.isolation }),
+    ...(options.trust === undefined ? {} : { trust: options.trust }),
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     ...(options.authorizeImport === undefined ? {} : { authorizeImport: options.authorizeImport }),
     ...(options.privateLeakCheck === undefined
@@ -535,4 +539,79 @@ test('bundle 里的非规范路径在预览就拒：不等到安装复核才对�
     assert.equal(plan.code, 'invalid-bundle');
     assert.match(plan.reason, /不是规范形式/);
   }
+});
+
+for (const failure of ['公钥', '隔离'] as const) {
+  test('代码包：' + failure + '写入失败时撤回安装、首次信任与隔离选择', async (t) => {
+    const h = harness(t);
+    const id = 'code-pack';
+    const keys = generateKeyPairSync('ed25519');
+    const pem = keys.publicKey.export({ format: 'pem', type: 'spki' }).toString();
+    const files = codePackFiles(t, id);
+    const hash = contentHashOf(files);
+    const previous = new IsolationStore(h.dataDir);
+    previous.choose(id, hash, 'worker');
+    const diskError = { onWrite: () => { throw new Error('模拟写入失败'); } };
+    const manager = managerWith(h, failure === '隔离'
+      ? { isolation: new IsolationStore(h.dataDir, diskError) }
+      : { trust: new TrustStore(h.dataDir, diskError) });
+    const plan = await manager.planImport(
+      { kind: 'paste', text: signedBundleText(files, keys, pem) },
+      { acceptNewKey: true },
+    );
+    assert.equal(plan.ok, true);
+    if (!plan.ok) return;
+    assert.equal(plan.proposal.review?.isolation?.level, 'worker');
+    const result = manager.apply(plan.proposal, plan.proposal.confirmToken, { isolation: 'block' });
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.ok(result.reason.includes(failure));
+    assert.match(result.reason, /模拟写入失败.*已恢复/);
+    assert.equal(existsSync(join(h.userRoot, id)), false);
+    assert.deepEqual(new TrustStore(h.dataDir).anchors(), {});
+    assert.equal(previous.lookup(id, hash).level, 'worker');
+  });
+}
+
+test('代码包：预览后改成阻断，旧预览不能重新放开代码', async (t) => {
+  const h = harness(t);
+  const id = 'code-pack';
+  const keys = generateKeyPairSync('ed25519');
+  const pem = keys.publicKey.export({ format: 'pem', type: 'spki' }).toString();
+  const files = codePackFiles(t, id);
+  const hash = contentHashOf(files);
+  const choices = new IsolationStore(h.dataDir);
+  choices.choose(id, hash, 'worker');
+  const plan = await h.manager.planImport(
+    { kind: 'paste', text: signedBundleText(files, keys, pem) },
+    { acceptNewKey: true },
+  );
+  assert.equal(plan.ok, true);
+  if (!plan.ok) return;
+  choices.choose(id, hash, 'block');
+  const result = h.manager.apply(plan.proposal, plan.proposal.confirmToken, { isolation: 'worker' });
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.match(result.reason, /隔离.*重新预览/);
+  assert.equal(existsSync(join(h.userRoot, id)), false);
+  assert.equal(choices.lookup(id, hash).level, 'block');
+});
+
+test('代码包：预览后固定的公钥变化，不能沿用旧信任安装', async (t) => {
+  const h = harness(t);
+  const id = 'code-pack';
+  const keys = generateKeyPairSync('ed25519');
+  const pem = keys.publicKey.export({ format: 'pem', type: 'spki' }).toString();
+  const trust = new TrustStore(h.dataDir);
+  const text = signedBundleText(codePackFiles(t, id), keys, pem);
+  assert.equal(trust.pin(id, pem).ok, true);
+  const plan = await h.manager.planImport({ kind: 'paste', text });
+  assert.equal(plan.ok, true);
+  if (!plan.ok) return;
+  const next = generateKeyPairSync('ed25519').publicKey.export({ format: 'pem', type: 'spki' }).toString();
+  assert.equal(trust.pin(id, next, { replace: true }).ok, true);
+  const result = h.manager.apply(plan.proposal, plan.proposal.confirmToken);
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.match(result.reason, /公钥.*重新预览/);
+  assert.equal(existsSync(join(h.userRoot, id)), false);
+  assert.deepEqual(trust.anchors(), { [id]: next });
 });

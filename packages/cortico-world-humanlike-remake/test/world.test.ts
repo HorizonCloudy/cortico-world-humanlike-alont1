@@ -24,7 +24,7 @@ import {
   sessionScope,
 } from '../src/index.ts';
 import type { LegacyGate } from '../src/index.ts';
-import { DESK_HANDLE_SPECS } from 'humanlike-playbook-schema';
+import { DESK_HANDLE_SPECS, type IsolationLevel } from 'humanlike-playbook-schema';
 import { MEMORY_PANEL } from '../src/implementations/memory.ts';
 import { SOCIAL_PANEL } from '../src/implementations/social.ts';
 import { EMOTION_PANEL } from '../src/implementations/emotion.ts';
@@ -364,7 +364,7 @@ test('包 UI 面板：文本经 invoke 回传；停用后旧按钮动作被服�
   assert.deepEqual(initial['actions'], []);
   assert.deepEqual(list.entries[0]?.actions, []);
   const { pack } = await invoke(AUTHORIZATION_PANEL, 'isolation', []) as { pack: { id: string; hash: string } };
-  const choose = (level: string) => invoke(AUTHORIZATION_PANEL, 'setIsolation', [
+  const choose = (level: IsolationLevel) => invoke(AUTHORIZATION_PANEL, 'setIsolation', [
     { packId: pack.id, hash: pack.hash, level },
   ]);
   await choose('subprocess');
@@ -376,8 +376,15 @@ test('包 UI 面板：文本经 invoke 回传；停用后旧按钮动作被服�
     ['module.info', 'panel.read'],
   );
 
+  const frame = { ...identity, scriptHash: loaded['scriptHash'] };
+  assert.equal(frame.scriptHash, pack.hash);
+  await assert.rejects(
+    invoke(PACK_UI_PANEL, 'action', [{ ...identity, scriptHash: 'old', action: 'module.info' }]),
+    /内容已变化/,
+  );
+
   // 当前包、当前模块：动作执行。
-  const info = (await invoke(PACK_UI_PANEL, 'action', [{ ...identity, action: 'module.info' }])) as Record<
+  const info = (await invoke(PACK_UI_PANEL, 'action', [{ ...frame, action: 'module.info' }])) as Record<
     string,
     unknown
   >;
@@ -404,12 +411,12 @@ test('包 UI 面板：文本经 invoke 回传；停用后旧按钮动作被服�
   const blocked = await readCard();
   assert.equal(blocked['script'], undefined);
   assert.equal(blocked['html'], initial['html']);
-  await assert.rejects(invoke(PACK_UI_PANEL, 'action', [{ ...identity, action: 'module.info' }]), /隔离级别/);
+  await assert.rejects(invoke(PACK_UI_PANEL, 'action', [{ ...frame, action: 'module.info' }]), /隔离级别/);
 
   // 页面开着时停用模块：旧帧的同一个动作被 #50 的停用判据拒绝。
   await invoke(AUTHORIZATION_PANEL, 'setModule', [{ key: 'card.enabled', enabled: false }]);
   await assert.rejects(
-    invoke(PACK_UI_PANEL, 'action', [{ ...identity, action: 'module.info' }]),
+    invoke(PACK_UI_PANEL, 'action', [{ ...frame, action: 'module.info' }]),
     /模块动作被拒绝：模块 card 已停用/,
   );
   await assert.rejects(invoke(PACK_UI_PANEL, 'load', [identity]), /模块动作被拒绝/);
@@ -2349,6 +2356,45 @@ test('受审代码：停用不加载；重新启用不自动加载，保存隔�
   await invoke(AUTHORIZATION_PANEL, 'setIsolation', [{ level: 'worker', packId: pack.id, hash: pack.hash }]);
   assert.equal((await runsOf())[0]?.ran, true);
   assert.equal(existsSync(marker), true, '保存隔离级别后代码运行');
+});
+
+test('一批模块运行中改选阻断，不再启动后续模块，也不拿旧回执覆盖新选择', async (t) => {
+  const dir = tempDir('isolation-revoke-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const marker = join(dir, 'second.txt');
+  const h = await harness(t, {
+    modules: ['first', 'second'].map((id) => defaultModule({
+      id, inject: ['static_prefix'], code: 'modules/' + id + '/run.mjs', tools: [],
+    })),
+    code: {
+      'modules/first/run.mjs': 'export function run() { return "first"; }',
+      'modules/second/run.mjs':
+        "import { writeFileSync } from 'node:fs';" +
+        `export function run() { writeFileSync(${JSON.stringify(marker)}, 'second'); }`,
+    },
+  });
+  const invoke = h.world.webUi().invoke!;
+  const read = () => invoke(AUTHORIZATION_PANEL, 'isolation', []) as Promise<{
+    pack: { id: string; hash: string };
+    choice: { level: string };
+    codeRuns: { ran: boolean; level: string }[];
+  }>;
+  const { pack } = await read();
+  const choice = { packId: pack.id, hash: pack.hash };
+  const earlier = invoke(AUTHORIZATION_PANEL, 'setIsolation', [{ ...choice, level: 'worker' }]);
+  await invoke(AUTHORIZATION_PANEL, 'setIsolation', [{ ...choice, level: 'block' }]);
+  await assert.rejects(earlier, /重新读取隔离级别/);
+  const saved = await read();
+  assert.equal(saved.choice.level, 'block');
+  assert.equal(existsSync(marker), false);
+  assert.deepEqual(saved.codeRuns.map((run) => [run.level, run.ran]), [['block', false], ['block', false]]);
+
+  h.cfg.activePack = 'other';
+  writePack(join(h.dataDir, 'humanlike-remake', 'packs'), { id: 'other' });
+  h.world.refresh();
+  const next = await read();
+  assert.equal(next.pack.id, 'other');
+  assert.deepEqual(next.codeRuns, []);
 });
 
 test('台账损坏 fail-closed：exec、附注与静态前缀都按停用处理', async (t) => {

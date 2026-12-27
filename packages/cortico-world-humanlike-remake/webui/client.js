@@ -157,6 +157,13 @@ function panelKit(ctx, status) {
   return { showError, showOk, call, act };
 }
 
+function isolationOptions(options) {
+  return options.map((option) => ({
+    value: option.level,
+    label: `${option.letter}. ${option.title}`,
+  }));
+}
+
 /**
  * 可展开的正文块：默认收起，长结果不占满面板。
  * textContent 渲染，不拼 HTML。
@@ -301,6 +308,10 @@ function mount(ctx) {
       isolationBody.append(ui.placeholder('没有启用的包。'));
       return;
     }
+    if (isolationState.runnable === false) {
+      isolationBody.append(ui.placeholder(`包 ${isolationState.pack.id} 没有代码或脚本，无需设置隔离级别。`));
+      return;
+    }
     const snapshot = isolationState;
     const choice = snapshot.choice;
     isolationBody.append(
@@ -320,10 +331,7 @@ function mount(ctx) {
     }
     const select = ui.select({
       value: isolationChoice ?? choice.level,
-      options: isolationState.options.map((option) => ({
-        value: option.level,
-        label: `${option.letter}. ${option.title}`,
-      })),
+      options: isolationOptions(isolationState.options),
       onChange: (value) => {
         isolationChoice = value;
         isolationKit.showOk('选择尚未保存。');
@@ -3327,7 +3335,7 @@ function mountPackUi(ctx) {
   let disposed = false;
   let listId = 0;
 
-  const frameKey = (entry) => `${entry.packId}@${entry.version}/${entry.moduleId}/${entry.scriptBlocked ? 'static' : 'full'}`;
+  const frameKey = (entry) => `${entry.packId}@${entry.version}/${entry.moduleId}/${entry.scriptHash ?? 'static'}`;
 
   // 同一个包卸下再装，键可以一样。迟到的 RPC 只能更新发起请求的那一行。
   const isCurrent = (item) => !disposed && !ctx.signal?.aborted && items.get(frameKey(item.entry)) === item;
@@ -3388,7 +3396,8 @@ function mountPackUi(ctx) {
       if (
         loaded.packId !== entry.packId ||
         loaded.version !== entry.version ||
-        loaded.moduleId !== entry.moduleId
+        loaded.moduleId !== entry.moduleId ||
+        loaded.scriptHash !== entry.scriptHash
       ) {
         throw new Error('包界面身份不匹配：拒绝挂载');
       }
@@ -3409,6 +3418,7 @@ function mountPackUi(ctx) {
                 packId: entry.packId,
                 version: entry.version,
                 moduleId: entry.moduleId,
+                scriptHash: loaded.scriptHash,
                 action: request.action,
                 args: request.args,
               },
@@ -3854,7 +3864,8 @@ function mountPacks(ctx) {
         }
         importKit.showOk(
           `已${result.action === 'install' ? '安装' : result.action === 'replace-builtin' ? '替换内置包并安装' : result.action} ` +
-            `${result.id}@${result.version}；旧授权迁移 ${result.migratedGrants} 条、作废 ${result.revokedGrants} 条。`,
+            `${result.id}@${result.version}；旧授权迁移 ${result.migratedGrants} 条、作废 ${result.revokedGrants} 条。` +
+            (result.warnings?.length ? result.warnings.join('；') : ''),
         );
         await loadList();
       }).finally(importing.sync),
@@ -4057,7 +4068,7 @@ function mountPacks(ctx) {
         };
         const select = ui.select({
           value: choice.level,
-          options: choice.options.map((option) => ({ value: option.level, label: `${option.letter}. ${option.title}` })),
+          options: isolationOptions(choice.options),
           onChange: (value) => {
             if (importing.current() !== preview) return;
             choice.level = value;

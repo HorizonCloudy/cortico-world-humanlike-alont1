@@ -11,7 +11,7 @@
  * 重算或伪造的令牌不在表里，一律拒绝；过期或失败的提案都要重新 plan。
  *
  * apply 的提交顺序可回滚：先写完整副本并复核，再备份要改的文件，然后按
- * 「旧授权/待确认 → 替换台账 → 包目录 → 清理」提交；任一步失败就按相反顺序恢复。
+ * 「旧授权/待确认 → 替换台账 → 公钥与隔离选择 → 包目录」提交；失败时按相反顺序恢复。
  * `ok:false` 且没有 `partial` 时保证没有任何文件被改动；回滚本身失败才返回 `partial`，
  * 并给出人工恢复步骤。
  *
@@ -287,10 +287,10 @@ export interface PackManagerOptions {
   /** 隔离级别选择；缺省用 <dataDir>/humanlike-remake/isolation.json。 */
   readonly isolation?: IsolationStore;
   /**
-   * 安装成功后通知入口：包目录（以及替换台账）变了，启动基线要跟着记一笔。
+   * 安装成功后通知入口：包目录、替换台账与受审记录一起记进启动基线。
    * 不接这个端口，面板装完包重启就会被守卫判成异常并转只读。
    */
-  readonly onInstalled?: (wroteOverrides: boolean) => void;
+  readonly onInstalled?: (wroteOverrides: boolean, reviewed: readonly ('trust' | 'isolation')[]) => void;
 }
 
 /* ── 动作语义表 ─────────────────────────────────────────────────── */
@@ -435,7 +435,7 @@ export class PackManager {
   private readonly authorizeImport: PackImportAuthorizer | undefined;
   private readonly privateLeakCheck: ((text: string) => string | undefined) | undefined;
   private readonly resolveHost: ResolveHost | undefined;
-  private readonly onInstalled: ((wroteOverrides: boolean) => void) | undefined;
+  private readonly onInstalled: PackManagerOptions['onInstalled'];
   private readonly trust: TrustStore;
   private readonly isolation: IsolationStore;
   /** 一次性确认令牌：plan 放、apply 取走；只在本进程内存里。 */
@@ -941,6 +941,7 @@ export class PackManager {
     }
 
     const result = this.commit(proposal, {
+      options,
       staging,
       userRootReal,
       overrides,
@@ -954,15 +955,9 @@ export class PackManager {
         // 回滚后应为空；非空说明还留着东西（partial 会在 reason 里说明）。
       }
     }
-    if (!result.ok) return result;
-    // 新包已经装好：固定信任锚、保存隔离选择。失败只作警告，不回滚已装好的包。
-    const finalizeWarnings = this.finalizeReviewed(proposal, options);
-    return finalizeWarnings.length === 0
-      ? result
-      : { ...result, warnings: [...(result.warnings ?? []), ...finalizeWarnings] };
+    return result;
   }
 
-  /** 写盘前重验：当前文件清单仍是签名覆盖的那份，且签名仍然有效。 */
   private recheckReviewed(proposal: PackProposal, reviewed: ReviewedContent): string | undefined {
     const current = fileManifestText(manifestEntriesOf(proposal.incoming.files));
     if (current !== fileManifestText(reviewed.files)) {
@@ -977,38 +972,22 @@ export class PackManager {
       ) {
         return '作者签名在预览后重验失败';
       }
+      if (this.trust.decide(proposal.id, reviewed.publicKey).kind !== reviewed.trust) {
+        return '作者公钥的信任记录已变化，请重新预览';
+      }
+    }
+    if (reviewed.codeFiles.length > 0 || reviewed.scriptFiles.length > 0) {
+      const shown = proposal.review?.isolation;
+      const currentChoice = this.isolation.lookup(proposal.id, contentHashOf(proposal.incoming.files));
+      if (
+        shown?.level !== currentChoice.level ||
+        shown.needsPrompt !== currentChoice.needsPrompt ||
+        shown.changed !== currentChoice.changed
+      ) {
+        return '隔离选择在预览后已变化，请重新预览';
+      }
     }
     return undefined;
-  }
-
-  /**
-   * 安装成功后的收尾：首次公钥固定（TOFU）与隔离级别保存。
-   * 两者都是「按包 id + 内容哈希」的确认；失败不影响已装好的包，只回报警告。
-   */
-  private finalizeReviewed(proposal: PackProposal, options: PackApplyOptions): string[] {
-    const reviewed = proposal.reviewed;
-    if (reviewed === undefined) return [];
-    const warnings: string[] = [];
-
-    if (reviewed.trust === 'new' && reviewed.publicKey !== undefined) {
-      const pinned = this.trust.pin(proposal.id, reviewed.publicKey);
-      if (!pinned.ok) {
-        warnings.push(`作者公钥未能固定：${pinned.reason ?? '未知原因'}；下次导入会重新询问`);
-      }
-    }
-
-    const runnable = [...reviewed.codeFiles, ...reviewed.scriptFiles];
-    if (runnable.length > 0) {
-      const hash = contentHashOf(proposal.incoming.files);
-      const lookup = this.isolation.lookup(proposal.id, hash);
-      const level = options.isolation ?? lookup.level;
-      try {
-        this.isolation.choose(proposal.id, hash, level);
-      } catch (error) {
-        warnings.push(`隔离级别未能保存：${messageOf(error)}；下次导入会重新询问`);
-      }
-    }
-    return warnings;
   }
 
   /** 把提案的包文件写进 staging 并逐项复核；失败时清掉 staging，不动别的。 */
@@ -1063,6 +1042,7 @@ export class PackManager {
   private commit(
     proposal: PackProposal,
     context: {
+      readonly options: PackApplyOptions;
       readonly staging: string;
       readonly userRootReal: string;
       readonly overrides: OverridesSnapshot;
@@ -1078,10 +1058,18 @@ export class PackManager {
     let settingsBackup: FileBackup;
     let pendingBackup: FileBackup;
     let overridesBackup: FileBackup | undefined;
+    const publicKey = proposal.reviewed?.trust === 'new' ? proposal.reviewed.publicKey : undefined;
+    const level = proposal.review?.isolation === undefined
+      ? undefined
+      : context.options.isolation ?? proposal.review.isolation.level;
+    let trustBackup: FileBackup | undefined;
+    let isolationBackup: FileBackup | undefined;
     try {
       settingsBackup = backupFile(this.ledger.path);
       pendingBackup = backupFile(this.pending.path);
       if (shouldWriteOverride) overridesBackup = backupFile(overridesPath(this.dataDir));
+      if (publicKey !== undefined) trustBackup = backupFile(this.trust.path);
+      if (level !== undefined) isolationBackup = backupFile(this.isolation.path);
     } catch (error) {
       try {
         rmSync(staging, { recursive: true, force: true });
@@ -1217,7 +1205,33 @@ export class PackManager {
       }
     }
 
-    // 4. 包目录：旧目录先挪到备份，再把 staging 换进来。
+    // 4. 先保存本次确认，再让包可见。不能让保存失败的「阻断」退回同哈希的旧运行许可。
+    const reviewed: ('trust' | 'isolation')[] = [];
+    if (trustBackup !== undefined && publicKey !== undefined) {
+      const blocked = this.writeBlocked('固定作者公钥');
+      if (blocked !== undefined) return fail(blocked);
+      wrote.push(trustBackup);
+      try {
+        const pinned = this.trust.pin(proposal.id, publicKey);
+        if (!pinned.ok) return fail('作者公钥未能固定：' + pinned.reason);
+        reviewed.push('trust');
+      } catch (error) {
+        return fail('作者公钥未能固定：' + messageOf(error));
+      }
+    }
+    if (isolationBackup !== undefined && level !== undefined) {
+      const blocked = this.writeBlocked('保存隔离级别');
+      if (blocked !== undefined) return fail(blocked);
+      wrote.push(isolationBackup);
+      try {
+        this.isolation.choose(proposal.id, contentHashOf(proposal.incoming.files), level);
+        reviewed.push('isolation');
+      } catch (error) {
+        return fail('隔离级别未能保存：' + messageOf(error));
+      }
+    }
+
+    // 5. 包目录：旧目录先挪到备份，再把 staging 换进来。
     {
       const blocked = this.writeBlocked('替换包目录');
       if (blocked !== undefined) return fail(blocked);
@@ -1233,7 +1247,7 @@ export class PackManager {
       }
     }
 
-    // 5. 清理：失败只算警告，新包已经装好。
+    // 6. 清理：失败只算警告，新包已经装好。
     const warnings: string[] = [];
     if (movedOld) {
       const blocked = this.writeBlocked('清理旧包目录');
@@ -1249,7 +1263,7 @@ export class PackManager {
     }
 
     // 包目录已经换好：立刻记进基线，别等下次启动把自家写入当异常。
-    this.onInstalled?.(shouldWriteOverride);
+    this.onInstalled?.(shouldWriteOverride, reviewed);
 
     return {
       ok: true,

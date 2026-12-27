@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
-import { ISOLATION_OPTIONS } from 'humanlike-playbook-schema';
+import { ISOLATION_OPTIONS, type IsolationLevel } from 'humanlike-playbook-schema';
 import {
   SANDBOX_FORBIDDEN_ACTIONS,
   SANDBOX_FORBIDDEN_TOKENS,
@@ -894,6 +894,7 @@ test('包界面面板：真的挂 iframe；帧内动作由父页补齐 pack id +
     packId: 'demo',
     version: '1.0.0',
     moduleId: 'card',
+    scriptHash: 'verified',
     title: 'card',
     enabled: true,
     disabledReason: null,
@@ -938,6 +939,7 @@ test('包界面面板：真的挂 iframe；帧内动作由父页补齐 pack id +
           packId: 'demo',
           version: '1.0.0',
           moduleId: 'card',
+          scriptHash: 'verified',
           title: 'card',
           html: '<button>go</button>',
           script: 'window.humanlike.action("module.info")',
@@ -975,6 +977,7 @@ test('包界面面板：真的挂 iframe；帧内动作由父页补齐 pack id +
     packId: 'demo',
     version: '1.0.0',
     moduleId: 'card',
+    scriptHash: 'verified',
     action: 'module.info',
     args: [],
   });
@@ -1473,6 +1476,20 @@ test('解除配对调用失败时短码还在：浏览器端不许先清态（�
   assert.equal(stub.texts.includes('没有进行中的配对。'), false, '解除失败不该清掉短码');
 });
 
+test('纯数据包的隔离设置无需选择，不显示无效的保存按钮', async () => {
+  const stub = panelStub({
+    isolation: {
+      pack: { id: 'example', version: '1.0.0', hash: 'hash' }, runnable: false,
+      choice: { level: 'block', needsPrompt: false, changed: false }, options: ISOLATION_OPTIONS,
+    },
+  });
+  await client.panels[AUTHORIZATION_PANEL]?.mount(stub.ctx);
+  await flush();
+  await stub.buttons.get('读取隔离级别')!.onClick!();
+  assert.ok(stub.texts.some((text) => text.includes('没有代码或脚本')));
+  assert.ok(!stub.buttons.has('保存隔离级别'));
+});
+
 test('隔离级别保存后渲染壳回报的 codeRuns：没跑要说没跑（审查 M74）', async () => {
   const responses: Record<string, unknown> = {
     state: { pack: null, enablement: null, clock: 'now', ledgerError: null, pendingError: null },
@@ -1794,7 +1811,7 @@ test('卸载预览晚于下一次输入返回时不复活旧令牌', async () =>
   assert.ok(!stub.calls.some(({ method }) => method === 'uninstallApply'));
 });
 
-function importPlanFor(token: string, level: 'worker' | 'subprocess' | 'block' | null) {
+function importPlanFor(token: string, level: IsolationLevel | null) {
   return {
     ok: true,
     preview: {
