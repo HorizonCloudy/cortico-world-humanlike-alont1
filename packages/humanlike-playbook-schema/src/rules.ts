@@ -36,7 +36,7 @@ import {
   type CollectionProblem,
   type CollectionValueSpec,
 } from './collections.ts'
-import { isRecord } from './guards.ts'
+import { isRecord, readDeclaredLimits } from './guards.ts'
 import { coerceStateValue, resolveStateValue, type StateDeclaration } from './state.ts'
 
 /* ── 常量与上限 ─────────────────────────────────────────────────── */
@@ -992,31 +992,15 @@ export function readRuleLimits(
   field: string,
   code: ErrorCode = ERROR_CODES.RULE_LIMIT,
 ): { limits?: RuleLimits; problems: RuleProblem[] } {
-  if (raw === undefined) return { problems: [] }
-  const problems: RuleProblem[] = []
-  if (!isRecord(raw)) {
-    return { problems: [{ code, message: `${field} 必须是对象`, field }] }
-  }
-  for (const key of Object.keys(raw).sort()) {
-    if (!(RULE_LIMIT_KEYS as readonly string[]).includes(key)) {
-      problems.push({ code, message: `${field} 不支持字段 ${key}`, field })
-    }
-  }
-  const limits: Record<RuleLimitKey, number> = { ...RULE_HARD_LIMITS }
-  for (const key of RULE_LIMIT_KEYS) {
-    if (!Object.hasOwn(raw, key)) continue
-    const value = raw[key]
-    if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > RULE_HARD_LIMITS[key]) {
-      problems.push({
-        code,
-        message: `${key} 必须是 1–${RULE_HARD_LIMITS[key]} 的整数（包只能降低壳的硬上限）`,
-        field,
-      })
-    } else {
-      limits[key] = value as number
-    }
-  }
-  return problems.length === 0 ? { limits, problems } : { problems }
+  return readDeclaredLimits(raw, {
+    field,
+    code,
+    keys: RULE_LIMIT_KEYS,
+    hardLimits: RULE_HARD_LIMITS,
+    objectMessage: `${field} 必须是对象`,
+    unknownMessage: (key) => `${field} 不支持字段 ${key}`,
+    mode: 'full',
+  })
 }
 
 /* ── 解释器（纯函数） ───────────────────────────────────────────── */

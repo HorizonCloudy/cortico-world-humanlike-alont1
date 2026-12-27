@@ -20,9 +20,11 @@
  */
 import { MAX_FILES, MAX_FILE_BYTES, ROOT_FILE, SCHEMA_VERSION, WORLD_API } from './constants.ts'
 import { fileManifest, type FileManifestEntry } from './files.ts'
-import { isNonEmptyString, isRecord, pemPublicKeyProblem } from './guards.ts'
+import { DIGEST_PATTERN, isNonEmptyString, isRecord, unknownKeys } from './guards.ts'
 import { compareCodePoints, sha256Hex, sortBundleFiles } from './hash.ts'
 export { compareCodePoints, sha256Hex, sortBundleFiles } from './hash.ts'
+import { signatureProblem, type BundleSignature } from './signature.ts'
+export type { BundleSignature } from './signature.ts'
 import {
   PACK_META_FIELDS,
   PACK_META_KEYS,
@@ -168,18 +170,8 @@ export interface BundleContent {
   readonly packMeta?: PackMeta
 }
 
-/** 清单使用的签名算法（ADR 0006：Ed25519）。 */
-export const BUNDLE_SIGNATURE_ALGORITHM = 'ed25519' as const
-
-/**
- * bundle 里的作者签名（可选）：publicKey 是 PEM（SPKI），signature 是 base64。
- * 私钥绝不进包、仓库或日志。验签需要调用方注入端口（见 signature.ts）。
- */
-export interface BundleSignature {
-  readonly algorithm: typeof BUNDLE_SIGNATURE_ALGORITHM
-  readonly publicKey: string
-  readonly signature: string
-}
+/** 清单使用的签名算法（ADR 0006：Ed25519）；类型与形状判定在 signature.ts。 */
+export { SIGNATURE_ALGORITHM as BUNDLE_SIGNATURE_ALGORITHM } from './signature.ts'
 
 export interface BundleManifest {
   readonly algorithm: typeof BUNDLE_MANIFEST_ALGORITHM
@@ -297,28 +289,6 @@ export function bundleText(bundle: Bundle): string {
 
 const isNumber = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value)
-
-const DIGEST_PATTERN = /^[0-9a-f]{64}$/
-
-function unknownKeys(record: Record<string, unknown>, allowed: readonly string[]): string[] {
-  return Object.keys(record).filter((key) => !allowed.includes(key))
-}
-
-/** 签名对象的形状：算法固定、公钥像 PEM、签名像 base64（不在这里验签）。 */
-function signatureShapeProblem(value: unknown): string | undefined {
-  if (!isRecord(value)) return 'manifest.signature 必须是对象'
-  const extra = unknownKeys(value, ['algorithm', 'publicKey', 'signature'])
-  if (extra.length > 0) return `manifest.signature 有未知字段：${extra.join('、')}`
-  if (value['algorithm'] !== BUNDLE_SIGNATURE_ALGORITHM) {
-    return `manifest.signature.algorithm 必须是 ${BUNDLE_SIGNATURE_ALGORITHM}`
-  }
-  const keyProblem = pemPublicKeyProblem(value['publicKey'])
-  if (keyProblem !== undefined) return `manifest.signature.publicKey 不合法：${keyProblem}`
-  if (typeof value['signature'] !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(value['signature'])) {
-    return 'manifest.signature.signature 必须是 base64 文本'
-  }
-  return undefined
-}
 
 /**
  * 核对清单的文件条目：形状正确，且路径、类型、哈希、大小与内容逐项一致。
@@ -557,7 +527,7 @@ export function verifyBundle(raw: unknown): Verified {
 
   let signature: BundleSignature | undefined
   if (Object.hasOwn(manifest, 'signature')) {
-    const problem = signatureShapeProblem(manifest['signature'])
+    const problem = signatureProblem(manifest['signature'], 'manifest')
     if (problem !== undefined) return bundleFailure(BUNDLE_ERROR_CODES.SHAPE, problem)
     signature = manifest['signature'] as BundleSignature
   }

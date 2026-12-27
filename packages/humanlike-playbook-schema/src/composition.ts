@@ -14,6 +14,7 @@
 
 import { PACK_ID_PATTERN, SEMVER_PATTERN } from './constants.ts'
 import { EVENT_HARD_LIMITS } from './events.ts'
+import { isRecord } from './guards.ts'
 
 /* ── 上限 ───────────────────────────────────────────────────────── */
 
@@ -223,9 +224,6 @@ export interface CompositionIssue {
 export type CompositionCheck =
   | { readonly ok: true; readonly composition: CompositionDocument }
   | { readonly ok: false; readonly issues: readonly CompositionIssue[] }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
 
 const isPackId = (value: unknown): value is string =>
   typeof value === 'string' && PACK_ID_PATTERN.test(value)

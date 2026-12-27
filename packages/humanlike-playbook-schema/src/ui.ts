@@ -16,7 +16,7 @@
  * 壳的浏览器端产物按模型渲染（只进文本节点），工坊用同一份模型做预览。
  */
 import { ERROR_CODES, PANEL_KEY_PATTERN, type ErrorCode } from './constants.ts'
-import { isRecord } from './guards.ts'
+import { isRecord, readDeclaredLimits } from './guards.ts'
 import { utf8Length } from './measure.ts'
 import { RULE_ID_PATTERN } from './rules.ts'
 import { STATE_NAME_PATTERN, type StateDeclaration } from './state.ts'
@@ -1002,32 +1002,15 @@ export function readUiView(
 
 /** uiLimits：包只能把硬上限降低。省略的键取硬常量；未知键、超限、非正整数都报错。 */
 export function readUiLimits(raw: unknown, field = 'uiLimits'): { limits?: UiLimits; problems: UiProblem[] } {
-  if (raw === undefined) return { problems: [] }
-  if (!isRecord(raw)) {
-    return { problems: [{ code: ERROR_CODES.UI_LIMIT, message: 'uiLimits 必须是对象', field }] }
-  }
-  const problems: UiProblem[] = []
-  for (const key of Object.keys(raw).sort()) {
-    if (!(UI_LIMIT_KEYS as readonly string[]).includes(key)) {
-      problems.push({ code: ERROR_CODES.UI_LIMIT, message: `uiLimits 不支持字段 ${key}`, field })
-    }
-  }
-  const limits: Record<UiLimitKey, number> = { ...UI_HARD_LIMITS }
-  for (const key of UI_LIMIT_KEYS) {
-    if (!Object.hasOwn(raw, key)) continue
-    const value = raw[key]
-    const hard = UI_HARD_LIMITS[key]
-    if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > hard) {
-      problems.push({
-        code: ERROR_CODES.UI_LIMIT,
-        message: `${key} 必须是 1–${hard} 的整数（包只能降低壳的硬上限）`,
-        field,
-      })
-    } else {
-      limits[key] = value as number
-    }
-  }
-  return problems.length === 0 ? { limits, problems } : { problems }
+  return readDeclaredLimits(raw, {
+    field,
+    code: ERROR_CODES.UI_LIMIT,
+    keys: UI_LIMIT_KEYS,
+    hardLimits: UI_HARD_LIMITS,
+    objectMessage: 'uiLimits 必须是对象',
+    unknownMessage: (key) => `uiLimits 不支持字段 ${key}`,
+    mode: 'full',
+  })
 }
 
 /* ── 渲染模型 ─────────────────────────────────────────────────── */

@@ -8,7 +8,7 @@ import {
   isPackFileKind,
   undeclaredPackFiles,
 } from '../src/index.ts'
-import { fileManifest, needsIsolationPrompt } from '../src/files.ts'
+import { fileManifest } from '../src/files.ts'
 import type { ModuleManifest, Playbook } from '../src/index.ts'
 
 test('classifyFile：数据、代码、脚本、UI、二进制与未知各归各类', () => {
@@ -27,8 +27,6 @@ test('classifyFile：数据、代码、脚本、UI、二进制与未知各归各
   assert.equal(classifyFile('sneaky.js', 'a\u0000b'), 'binary')
   assert.equal(isPackFileKind('code'), true)
   assert.equal(isPackFileKind('binary'), false)
-  assert.equal(needsIsolationPrompt('script'), true)
-  assert.equal(needsIsolationPrompt('ui'), false)
 })
 
 test('fileManifest：按路径排序，sha256/大小与 node:crypto 独立对照', () => {

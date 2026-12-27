@@ -132,20 +132,11 @@ export const TEST_CASE_SECTION_SPECS: Readonly<
   forbid: TEST_CASE_ASSERT_SPECS,
 }
 
-/** 段 → 允许的键名（从完整键表派生，不另抄一份）。 */
-export const TEST_CASE_SECTION_KEYS: Readonly<Record<TestCaseSection, readonly string[]>> = {
-  input: TEST_CASE_INPUT_SPECS.map((spec) => spec.key),
-  fixture: TEST_CASE_FIXTURE_SPECS.map((spec) => spec.key),
-  expect: TEST_CASE_ASSERT_SPECS.map((spec) => spec.key),
-  forbid: TEST_CASE_ASSERT_SPECS.map((spec) => spec.key),
-}
-
 /**
  * 用例顶层除 id 与四个段之外的键：壳运行时的前置与场景。
  * 工坊不看它们的值（壳自己解释），只把整条用例标成需要壳运行时。
  */
 export const TEST_CASE_TOP_RUNTIME_KEYS = ['settings', 'grants', 'restart', 'uninstall'] as const
-export type TestCaseTopRuntimeKey = (typeof TEST_CASE_TOP_RUNTIME_KEYS)[number]
 
 /** 断言键里需要规划结果的那些：工坊据此决定要不要跑 planTurn。 */
 export const TEST_CASE_PLAN_KEYS = [
@@ -155,11 +146,6 @@ export const TEST_CASE_PLAN_KEYS = [
   'injected',
   'injectedText',
 ] as const
-
-/** 静态断言键：工坊能复算的键（含只对照错误码的 validationCodes）。 */
-export const TEST_CASE_STATIC_ASSERT_KEYS: readonly string[] = TEST_CASE_ASSERT_SPECS.filter(
-  (spec) => spec.kind === 'static',
-).map((spec) => spec.key)
 
 /** `input` 的静态部分，喂给共享 planTurn。 */
 export interface StaticInput {

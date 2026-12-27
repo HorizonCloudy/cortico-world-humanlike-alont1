@@ -17,3 +17,8 @@ export function utf8Length(text: string): number {
   }
   return bytes
 }
+
+/** 码点数：上限按人看到的字符算，不按 UTF-16 单元。 */
+export function codePointLength(text: string): number {
+  return [...text].length
+}

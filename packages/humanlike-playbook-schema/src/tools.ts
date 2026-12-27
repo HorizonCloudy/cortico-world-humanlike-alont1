@@ -19,7 +19,7 @@
  */
 import { ERROR_CODES, type ErrorCode } from './constants.ts'
 import type { CollectionDeclaration } from './collections.ts'
-import { isRecord, isUnsafePanelKey } from './guards.ts'
+import { isRecord, isUnsafePanelKey, readDeclaredLimits } from './guards.ts'
 import { utf8Length } from './measure.ts'
 import {
   permissionCovered,
@@ -129,32 +129,15 @@ export function readToolLimits(
   raw: unknown,
   field = 'toolLimits',
 ): { limits?: ToolLimits; problems: ToolProblem[] } {
-  if (raw === undefined) return { problems: [] }
-  if (!isRecord(raw)) {
-    return { problems: [{ code: ERROR_CODES.TOOL_LIMIT, message: 'toolLimits 必须是对象', field }] }
-  }
-  const problems: ToolProblem[] = []
-  for (const key of Object.keys(raw).sort()) {
-    if (!(TOOL_LIMIT_KEYS as readonly string[]).includes(key)) {
-      problems.push({ code: ERROR_CODES.TOOL_LIMIT, message: `toolLimits 不支持字段 ${key}`, field })
-    }
-  }
-  const limits: Record<ToolLimitKey, number> = { ...TOOL_HARD_LIMITS }
-  for (const key of TOOL_LIMIT_KEYS) {
-    if (!Object.hasOwn(raw, key)) continue
-    const value = raw[key]
-    const hard = TOOL_HARD_LIMITS[key]
-    if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > hard) {
-      problems.push({
-        code: ERROR_CODES.TOOL_LIMIT,
-        message: `${key} 必须是 1–${hard} 的整数（包只能降低壳的硬上限）`,
-        field,
-      })
-    } else {
-      limits[key] = value as number
-    }
-  }
-  return problems.length === 0 ? { limits, problems } : { problems }
+  return readDeclaredLimits(raw, {
+    field,
+    code: ERROR_CODES.TOOL_LIMIT,
+    keys: TOOL_LIMIT_KEYS,
+    hardLimits: TOOL_HARD_LIMITS,
+    objectMessage: 'toolLimits 必须是对象',
+    unknownMessage: (key) => `toolLimits 不支持字段 ${key}`,
+    mode: 'full',
+  })
 }
 
 /** 包声明的上限与硬常量合并：没有声明就是硬常量。 */

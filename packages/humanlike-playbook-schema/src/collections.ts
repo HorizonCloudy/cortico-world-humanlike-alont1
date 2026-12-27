@@ -17,8 +17,8 @@
  * 墓碑与导出审计由壳负责；模型入口只经声明式工具 / 动作（#53 / #54）。
  */
 import { ERROR_CODES, type ErrorCode } from './constants.ts'
-import { isRecord } from './guards.ts'
-import { utf8Length } from './measure.ts'
+import { isRecord, readDeclaredLimits } from './guards.ts'
+import { codePointLength, utf8Length } from './measure.ts'
 
 /* ── 常量与上限 ─────────────────────────────────────────────────── */
 
@@ -146,11 +146,7 @@ const isFiniteNumber = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value)
 
 /** 字符数（码点），不是 UTF-16 码元数。 */
-export function codePointLengthOf(value: string): number {
-  let count = 0
-  for (const _ of value) count += 1
-  return count
-}
+export const codePointLengthOf = codePointLength
 
 /**
  * limits：包只能把六项上限降到硬常量以下。
@@ -160,32 +156,15 @@ export function readCollectionLimits(
   raw: unknown,
   field: string,
 ): { limits?: Partial<CollectionLimits>; problems: CollectionProblem[] } {
-  if (raw === undefined) return { problems: [] }
-  if (!isRecord(raw)) {
-    return { problems: [{ code: ERROR_CODES.COLLECTION_LIMIT, message: 'limits 必须是对象', field }] }
-  }
-  const problems: CollectionProblem[] = []
-  for (const key of Object.keys(raw).sort()) {
-    if (!(COLLECTION_LIMIT_KEYS as readonly string[]).includes(key)) {
-      problems.push({ code: ERROR_CODES.COLLECTION_LIMIT, message: `limits 不支持字段 ${key}`, field })
-    }
-  }
-  const limits: Partial<Record<CollectionLimitKey, number>> = {}
-  for (const key of COLLECTION_LIMIT_KEYS) {
-    if (!Object.hasOwn(raw, key)) continue
-    const value = raw[key]
-    const max = COLLECTION_HARD_LIMITS[key]
-    if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > max) {
-      problems.push({
-        code: ERROR_CODES.COLLECTION_LIMIT,
-        message: `${key} 必须是 1–${max} 的整数（包只能降低壳的硬上限）`,
-        field,
-      })
-    } else {
-      limits[key] = value as number
-    }
-  }
-  return problems.length === 0 ? { limits, problems } : { problems }
+  return readDeclaredLimits(raw, {
+    field,
+    code: ERROR_CODES.COLLECTION_LIMIT,
+    keys: COLLECTION_LIMIT_KEYS,
+    hardLimits: COLLECTION_HARD_LIMITS,
+    objectMessage: 'limits 必须是对象',
+    unknownMessage: (key) => `limits 不支持字段 ${key}`,
+    mode: 'partial',
+  })
 }
 
 /** 一条声明的有效上限：硬上限与包声明取逐项更小值（包只能降低）。 */
