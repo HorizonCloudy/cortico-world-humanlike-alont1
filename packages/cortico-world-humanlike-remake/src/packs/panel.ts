@@ -25,7 +25,6 @@ import {
   parseTemplateRef,
   validatePack,
   type CompositionDocument,
-  type CompositionIssue,
   type ImplementationInfo,
   type IsolationLevel,
   type ModuleManifest,
@@ -35,7 +34,8 @@ import type { Clock } from '../clock.ts';
 import { SYSTEM_CLOCK } from '../clock.ts';
 import { grantMigrationLines } from '../authorization/migration.ts';
 import { MODULE_REGISTRY, IMPLEMENTATION_INFOS } from '../registry.ts';
-import { byCodePoints, isRecord, messageOf } from '../util.ts';
+import { TOKEN_TTL_MS, byCodePoints, isRecord, issuesText, messageOf } from '../util.ts';
+import { noArgs } from '../implementations/panel-args.ts';
 import { DATA_NAMESPACE } from '../identity.ts';
 import {
   builtinPacksRoot,
@@ -72,9 +72,6 @@ import type { ResolvedComposition } from './composition.ts';
 
 /** 包管理面板 id；world.ts 的面板声明与浏览器端产物共用。 */
 export const PACKS_PANEL = 'packs';
-
-/** 预览令牌寿命：与 PackManager 的确认令牌同量级，过期必须重新预览。 */
-const PREVIEW_TTL_MS = 5 * 60 * 1000;
 
 const DEFAULT_LIST_LIMIT = 20;
 const MAX_LIST_LIMIT = 100;
@@ -165,18 +162,6 @@ function singleObject(
   if (extra.length > 0) throw new Error(`${method} 不接受字段：${extra.join('、')}`);
   return input;
 }
-
-function noArgs(args: readonly unknown[], method: string): void {
-  if (args.length !== 0) throw new Error(`${method} 不接受参数`);
-}
-
-const issuesText = (issues: readonly CompositionIssue[]): string =>
-  issues
-    .map(
-      (issue) =>
-        `${issue.code}${issue.field === undefined ? '' : ` ${issue.field}`}：${issue.message}`,
-    )
-    .join('；');
 
 const digestOf = (text: string): string => createHash('sha256').update(text).digest('hex');
 
@@ -846,7 +831,7 @@ export class PacksPanel {
     );
     this.prune();
     const token = randomBytes(24).toString('hex');
-    const expiresAt = this.now() + PREVIEW_TTL_MS;
+    const expiresAt = this.now() + TOKEN_TTL_MS;
     this.compositionPreviews.set(token, { binding, expiresAt });
     const blocked = this.ports.writeBlocked();
     return {
@@ -928,7 +913,7 @@ export class PacksPanel {
     }
     const proposal = plan.proposal;
     this.prune();
-    const expiresAt = this.now() + PREVIEW_TTL_MS;
+    const expiresAt = this.now() + TOKEN_TTL_MS;
     this.proposals.set(proposal.confirmToken, { proposal, expiresAt });
     return { ok: true, preview: this.proposalView(proposal, expiresAt) };
   }
@@ -1286,7 +1271,7 @@ export class PacksPanel {
 
     this.prune();
     const token = randomBytes(24).toString('hex');
-    const expiresAt = this.now() + PREVIEW_TTL_MS;
+    const expiresAt = this.now() + TOKEN_TTL_MS;
     this.uninstallPreviews.set(token, {
       expiresAt,
       packId,

@@ -39,8 +39,6 @@ import {
   collectionLimitsOf,
   collectionRowBytes,
   decideScope,
-  formatScope,
-  parseScope,
   parseScopeObject,
   resolveStateValue,
   scopeLabel,
@@ -58,7 +56,16 @@ import {
 import { deletionRefusals, type DataPlanePort } from './data-plane.ts'
 import { integrityError, type RecordIntegrity } from './integrity.ts'
 import type { ImplementationState } from './state.ts'
-import { isRecord, stableJson } from './util.ts'
+import { DAY_MS, isRecord, stableJson } from './util.ts'
+import {
+  isPackLevelScope,
+  objectArg,
+  rejectUnknownKeys,
+  requireWritable,
+  requiredText,
+  sameScope,
+  scopeArg,
+} from './implementations/panel-args.ts'
 
 /** 面板 id；webUi 声明与 webui/client.js 共用。 */
 export const COLLECTIONS_PANEL = 'collections'
@@ -71,8 +78,6 @@ export const COLLECTION_ROW_VERSION = 1
 
 /** 行键哈希的长度（十六进制字符）。 */
 export const COLLECTION_KEY_HASH_LENGTH = 24
-
-const DAY_MS = 86_400_000
 
 /* ── 形状 ───────────────────────────────────────────────────────── */
 
@@ -179,12 +184,6 @@ interface CollectionRowFile {
 }
 
 const badArchive = (reason: string): Error => new Error(`集合存档不可用：${reason}`)
-
-const sameScope = (a: ScopeDescriptor, b: ScopeDescriptor): boolean =>
-  formatScope(a) === formatScope(b)
-
-const isPackLevelScope = (scope: ScopeDescriptor): boolean =>
-  scope.location === undefined && scope.session === undefined && scope.subject === undefined
 
 /** 拒绝原因只带规则名，不回显作用域里的任何 id。 */
 function safeReason(decision: ScopeDecision): string {
@@ -1082,42 +1081,6 @@ export interface CollectionsPanelEnvironment {
   readonly usage: CollectionUsageReader
 }
 
-function requireWritable(env: CollectionsPanelEnvironment, moduleId: string): void {
-  const blocked = env.writeBlocked()
-  if (blocked !== undefined) throw new Error(`集合操作被拒：${blocked}`)
-  const disabled = env.moduleBlocked(moduleId)
-  if (disabled !== undefined) {
-    throw new Error(`集合操作被拒：${disabled}。停用期间只保留只读查询，重新启用后再操作。`)
-  }
-}
-
-function scopeArg(raw: unknown, packId: string): ScopeDescriptor {
-  if (raw === undefined) return { pack: packId }
-  const parsed = parseScope(raw)
-  if (!parsed.ok) throw new Error(`作用域不合法：${parsed.reason}`)
-  if (parsed.scope.pack !== packId) {
-    throw new Error(`作用域属于包 ${parsed.scope.pack}，当前是 ${packId}：不跨包`)
-  }
-  return parsed.scope
-}
-
-function objectArg(value: unknown, method: string): Record<string, unknown> {
-  if (!isRecord(value)) throw new Error(`${method} 需要一个参数对象`)
-  return value
-}
-
-function rejectUnknownKeys(record: Record<string, unknown>, allowed: readonly string[], method: string): void {
-  for (const key of Object.keys(record).sort()) {
-    if (!allowed.includes(key)) throw new Error(`${method} 不认识参数：${key}`)
-  }
-}
-
-function requiredText(record: Record<string, unknown>, key: string): string {
-  const value = record[key]
-  if (typeof value !== 'string' || value.trim() === '') throw new Error(`${key} 必须是非空字符串`)
-  return value.trim()
-}
-
 function bindingOf(
   env: CollectionsPanelEnvironment,
   moduleId: string,
@@ -1284,7 +1247,7 @@ export function invokeCollectionsPanel(
     const record = objectArg(arg, method)
     rejectUnknownKeys(record, ['module', 'collection', 'value', 'scope', 'confirmPack'], method)
     const binding = bindingOf(env, requiredText(record, 'module'), requiredText(record, 'collection'))
-    requireWritable(env, binding.moduleId)
+    requireWritable(env, binding.moduleId, '集合')
     const request = scopeArg(record['scope'], env.packId)
     if (isPackLevelScope(request) && record['confirmPack'] !== true) {
       throw new Error('包级范围只读：请给出更窄的 scope（位置/会话/主体），或显式 confirmPack')
@@ -1298,7 +1261,7 @@ export function invokeCollectionsPanel(
     const record = objectArg(arg, method)
     rejectUnknownKeys(record, ['module', 'collection', 'id', 'value', 'scope', 'confirmPack'], method)
     const binding = bindingOf(env, requiredText(record, 'module'), requiredText(record, 'collection'))
-    requireWritable(env, binding.moduleId)
+    requireWritable(env, binding.moduleId, '集合')
     const request = scopeArg(record['scope'], env.packId)
     if (isPackLevelScope(request) && record['confirmPack'] !== true) {
       throw new Error('包级范围只读：请给出更窄的 scope（位置/会话/主体），或显式 confirmPack')
@@ -1312,7 +1275,7 @@ export function invokeCollectionsPanel(
     const record = objectArg(arg, method)
     rejectUnknownKeys(record, ['module', 'collection', 'id', 'scope', 'confirmPack'], method)
     const binding = bindingOf(env, requiredText(record, 'module'), requiredText(record, 'collection'))
-    requireWritable(env, binding.moduleId)
+    requireWritable(env, binding.moduleId, '集合')
     const request = scopeArg(record['scope'], env.packId)
     if (isPackLevelScope(request) && record['confirmPack'] !== true) {
       throw new Error('包级范围只读：请给出更窄的 scope（位置/会话/主体），或显式 confirmPack')
@@ -1340,7 +1303,7 @@ export function invokeCollectionsPanel(
     let deleted = 0
     const refused: string[] = []
     for (const binding of bindings) {
-      requireWritable(env, binding.moduleId)
+      requireWritable(env, binding.moduleId, '集合')
       const store = storeOf(env, binding, request, record['confirmPack'] === true)
       for (const entry of store.readIndex(binding.declaration)) {
         if (exactScope !== undefined && !sameScope(entry.scope, exactScope)) continue
@@ -1417,7 +1380,7 @@ export function invokeCollectionsPanel(
     let removed = 0
     // 清理不看 panel：面板隐藏的集合也有保留期，否则旧行永远占着条数与字节上限。
     for (const binding of env.bindings) {
-      requireWritable(env, binding.moduleId)
+      requireWritable(env, binding.moduleId, '集合')
       const store = storeOf(env, binding, request, record['confirmPack'] === true)
       removed += store.sweep()
     }

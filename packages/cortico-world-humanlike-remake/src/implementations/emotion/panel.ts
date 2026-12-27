@@ -12,9 +12,9 @@ import type { PanelPort } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
 import { deletionRefusals, type DataPlanePort } from '../../data-plane.ts';
 import type { ScopeDescriptor } from 'humanlike-playbook-schema';
-import { intArg, noArgs, textArg } from '../panel-args.ts';
+import { archiveDataOf, intArg, noArgs, saveArchiveData, sceneArg, textArg } from '../panel-args.ts';
 import { activeAxes, band, snapshotAxes } from '../axes.ts';
-import { DAY_MS, sceneOf, SCENE_NAMES, type SceneName } from '../shared.ts';
+import { DAY_MS, sceneOf, SCENE_NAMES } from '../shared.ts';
 import { DEFAULT_MODULE_PACK, type ModuleScope } from '../scope-bridge.ts';
 import {
   EMOTION_MAX_BUDGET,
@@ -70,22 +70,14 @@ interface Method {
 }
 
 function readData(env: EmotionPanelEnvironment): EmotionData {
-  const archive = readEmotionArchive(env.state.read(EMOTION_STATE_NAME));
-  if (archive.discarded !== undefined) throw new Error(`情绪档案不可用：${archive.discarded}`);
-  return archive.data;
+  return archiveDataOf(
+    readEmotionArchive(env.state.read(EMOTION_STATE_NAME)),
+    (discarded) => `情绪档案不可用：${discarded}`,
+  );
 }
 
 function writeData(env: EmotionPanelEnvironment, data: EmotionData): void {
-  env.assertWritable();
-  env.state.write(EMOTION_STATE_NAME, data);
-}
-
-function sceneArg(value: unknown): SceneName {
-  const scene = SCENE_NAMES.find((name) => name === value);
-  if (scene === undefined) {
-    throw new Error(`未知场景预设：${JSON.stringify(value)}（可用：${SCENE_NAMES.join('、')}）`);
-  }
-  return scene;
+  saveArchiveData(env, () => env.state.write(EMOTION_STATE_NAME, data));
 }
 
 function budgetOfPanel(env: EmotionPanelEnvironment): number {

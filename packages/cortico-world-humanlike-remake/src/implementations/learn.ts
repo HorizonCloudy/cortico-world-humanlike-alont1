@@ -33,7 +33,7 @@ import { guardedText } from '../net/guarded.ts';
 import {
   decideEntry,
   entryScopeOf,
-  moduleScopeOf,
+  moduleScopeFromContext,
   parsedScopeAxes,
   type ModuleScope,
 } from './scope-bridge.ts';
@@ -166,14 +166,7 @@ function load(ctx: ImplementationContext): LearnData {
 
 /** 当轮的五词作用域：位置来自发送者键，主体只认唯一发言人。 */
 function scopeOf(ctx: ImplementationContext): ModuleScope {
-  return moduleScopeOf({
-    ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
-    sessionId: ctx.sessionId,
-    senderKeys: ctx.senderKeys,
-    speakerIds: ctx.speakerIds,
-    triggers: ctx.triggers,
-    now: nowOf(ctx.now).getTime(),
-  });
+  return moduleScopeFromContext(ctx);
 }
 
 /**

@@ -17,14 +17,13 @@
  */
 import {
   decideScope,
-  formatScope,
   scopeWithPack,
   type ScopeDecision,
   type ScopeDescriptor,
   type ScopeScene,
 } from 'humanlike-playbook-schema';
 import type { DataPlanePort, SuppressionTarget } from '../../data-plane.ts';
-import { conversationScopeFacts, legacyScopeOf, scopeKeyOf } from '../../scope.ts';
+import { conversationScopeFacts, legacyScopeOf } from '../../scope.ts';
 
 import { MEMORY_DIM, compareId, l2Normalize } from './embedding.ts';
 import {
@@ -234,16 +233,6 @@ export function personCentroid(data: MemoryData, scope: MemoryScope, now: number
     for (let i = 0; i < MEMORY_DIM; i += 1) sum[i] += vector[i]!;
   }
   return l2Normalize(sum);
-}
-
-/** 记录范围的正规键：派生索引与审计共用，不含正文。 */
-export function recordScopeKey(record: MemoryRecord, pack: string): string {
-  return scopeKeyOf(recordScopeOf(record, pack));
-}
-
-/** 一条记录的完整范围标签（给人看）：用于回执与导出清单，不含正文。 */
-export function recordScopeLabel(record: MemoryRecord, pack: string): string {
-  return formatScope(recordScopeOf(record, pack));
 }
 
 /**

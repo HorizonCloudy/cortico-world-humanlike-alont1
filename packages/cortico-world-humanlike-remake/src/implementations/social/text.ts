@@ -1,5 +1,5 @@
 /**
- * 社交画像的纯函数层：分词、n-gram、TF-IDF、PMI、左右熵、表情 token、情绪与风格指纹。
+ * 社交画像的纯函数层：分词、n-gram、PMI、左右熵、表情 token、情绪与风格指纹。
  *
  * 全部零模型调用、零网络、零依赖：
  * - 分词优先 Intl.Segmenter（Node 自带），没有就按标点切；
@@ -148,32 +148,6 @@ export function countTokens(tokens: readonly string[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const token of tokens) counts.set(token, (counts.get(token) ?? 0) + 1);
   return counts;
-}
-
-/**
- * TF-IDF：给每个文档一组 token，返回每篇文档的 top 词。
- * 只用本地计数，不调模型；同分按码点排序，结果确定。
- */
-export function tfidfTop(
-  docs: ReadonlyArray<readonly string[]>,
-  index: number,
-  k: number,
-): Array<{ word: string; score: number }> {
-  const target = docs[index];
-  if (target === undefined) return [];
-  const df = new Map<string, number>();
-  for (const doc of docs) {
-    for (const word of new Set(doc)) df.set(word, (df.get(word) ?? 0) + 1);
-  }
-  const tf = countTokens(target);
-  const total = Math.max(1, target.length);
-  const scored: Array<{ word: string; score: number }> = [];
-  for (const [word, count] of tf) {
-    const idf = Math.log2((docs.length + 1) / ((df.get(word) ?? 0) + 1)) + 1;
-    scored.push({ word, score: (count / total) * idf });
-  }
-  scored.sort((a, b) => b.score - a.score || (a.word < b.word ? -1 : a.word > b.word ? 1 : 0));
-  return scored.slice(0, k);
 }
 
 /**

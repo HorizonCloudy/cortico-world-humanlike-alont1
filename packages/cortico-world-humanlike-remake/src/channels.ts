@@ -50,19 +50,3 @@ export function mountedModulesOfChannel(
   }
   return out;
 }
-
-/** 某一注入通道的正文集合，按计划里的挂载顺序用空行拼接。 */
-export function channelTexts(
-  modules: readonly ModuleManifest[],
-  files: ReadonlyMap<string, string>,
-  plan: TurnPlan,
-  channel: InjectionChannel,
-  panelOf?: (module: ModuleManifest) => Readonly<Record<string, unknown>> | undefined,
-): string | undefined {
-  const parts: string[] = [];
-  for (const module of mountedModulesOfChannel(modules, plan, channel)) {
-    const text = modulePromptText(module, files, panelOf);
-    if (text !== undefined) parts.push(text);
-  }
-  return parts.length === 0 ? undefined : parts.join('\n\n');
-}

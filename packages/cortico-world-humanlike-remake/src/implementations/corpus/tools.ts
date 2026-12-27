@@ -51,7 +51,7 @@ import {
   type ImportOutcome,
   type PruneReport,
 } from './store.ts';
-import { auditExport, decideEntry, manifestOf, moduleScopeOf, type ModuleScope } from '../scope-bridge.ts';
+import { auditExport, decideEntry, manifestOf, moduleScopeFromContext, type ModuleScope } from '../scope-bridge.ts';
 import { renderStats, styleStatsOf } from './style.ts';
 import { mineTerms, renderTerms } from './terms.ts';
 import { retentionOf, sharedOf as sharedFrom } from './settings.ts';
@@ -91,14 +91,7 @@ const windowOf = (ctx: ImplementationContext) =>
 
 /** 当轮的五词作用域：位置来自发送者键，主体只认唯一发言人。 */
 function scopeOf(ctx: ImplementationContext): ModuleScope {
-  return moduleScopeOf({
-    ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
-    sessionId: ctx.sessionId,
-    senderKeys: ctx.senderKeys,
-    speakerIds: ctx.speakerIds,
-    triggers: ctx.triggers,
-    now: nowOf(ctx.now).getTime(),
-  });
+  return moduleScopeFromContext(ctx);
 }
 
 /** 同包共享开关：数据层的显式开关，缺省关。 */

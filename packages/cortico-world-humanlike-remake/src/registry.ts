@@ -27,7 +27,6 @@ import {
   HUMANIZER_CALIBRATE,
   humanizerModuleKey,
 } from './implementations/humanizer.ts';
-import { GROUP_HINT } from './implementations/group.ts';
 import { MODULE_IMPLEMENTATIONS, MODULE_REGISTRATIONS } from './modules/registrations.ts';
 import { createModuleRegistry } from './modules/registry.ts';
 import { moduleKeyOf } from './modules/types.ts';

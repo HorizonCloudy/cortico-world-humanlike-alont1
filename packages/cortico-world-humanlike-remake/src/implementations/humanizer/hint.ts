@@ -6,7 +6,7 @@
  * - 一行：压掉换行，再按预算截断。
  */
 import { compareCodePoints } from 'humanlike-playbook-schema';
-import { clamp, clampBudgetValue, clampText } from '../shared.ts';
+import { clamp, clampBudgetValue, clampText, round2 } from '../shared.ts';
 import {
   HUMANIZER_DEFAULT_BUDGET,
   HUMANIZER_MAX_BUDGET,
@@ -49,8 +49,6 @@ export interface FoldInput {
   readonly text: string;
   readonly at: number;
 }
-
-const round2 = (value: number): number => Math.round(value * 100) / 100;
 
 /** 整数夹取：非数字用 fallback；数字夹到 [min,max]。上下限由调用方给常量。 */
 function intIn(value: unknown, min: number, max: number, fallback: number): number {

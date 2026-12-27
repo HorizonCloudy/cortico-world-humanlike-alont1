@@ -29,6 +29,7 @@ import {
 } from 'humanlike-playbook-schema';
 import { levelOfPermission, maxLevel } from './authorization/levels.ts';
 import type { LoadedPack } from './loader.ts';
+import { isRecord } from './util.ts';
 
 /** 包 UI 面板 id；world.ts 的面板声明与浏览器端产物共用。 */
 export const PACK_UI_PANEL = 'pack-ui';
@@ -87,9 +88,6 @@ export interface PackUiEnvironment {
   /** 执行界面按钮引用的声明动作：授权、写权、停用与作用域判定都在壳里。 */
   readonly runRuleAction: (module: ModuleManifest, ruleId: string) => PackUiRuleOutcome;
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** 沙箱桥的动作名：小写字母开头，只含小写字母、数字、点、下划线、连字符。 */
 const ACTION_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;

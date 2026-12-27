@@ -15,7 +15,7 @@ import { buildScopeExportManifest, type ScopeDescriptor } from 'humanlike-playbo
 import { isRecord } from '../../util.ts';
 import { managementScopeOf } from '../../scope.ts';
 import { groupDataScopeOf, personDataScopeOf } from './scope.ts';
-import { enumArg, intArg, noArgs, textArg } from '../panel-args.ts';
+import { archiveDataOf, enumArg, intArg, noArgs, saveArchiveData, sceneArg, textArg } from '../panel-args.ts';
 import { refreshGroupSummary } from './group.ts';
 import { summarizePerson } from './analyze.ts';
 import { redactSocialText } from './text.ts';
@@ -37,7 +37,6 @@ import {
   SCENE_NAMES,
   type LexEntry,
   type ReviewItem,
-  type SceneName,
   type SocialData,
 } from './types.ts';
 import {
@@ -122,20 +121,14 @@ function setPanelValue(env: SocialPanelEnvironment, key: SocialPanelKey, value: 
 }
 
 function readData(env: SocialPanelEnvironment): SocialData {
-  const archive = readSocialArchive(env.state.read(SOCIAL_STATE_NAME));
-  if (archive.discarded !== undefined) throw new Error(`社交档案不可用：${archive.discarded}`);
-  return archive.data;
+  return archiveDataOf(
+    readSocialArchive(env.state.read(SOCIAL_STATE_NAME)),
+    (discarded) => `社交档案不可用：${discarded}`,
+  );
 }
 
 function writeData(env: SocialPanelEnvironment, data: SocialData): void {
-  env.assertWritable();
-  env.state.write(SOCIAL_STATE_NAME, data);
-}
-
-function sceneArg(value: unknown): SceneName {
-  const scene = SCENE_NAMES.find((name) => name === value);
-  if (scene === undefined) throw new Error(`未知场景预设：${JSON.stringify(value)}（可用：${SCENE_NAMES.join('、')}）`);
-  return scene;
+  saveArchiveData(env, () => env.state.write(SOCIAL_STATE_NAME, data));
 }
 
 function budgetOfPanel(env: SocialPanelEnvironment): number {

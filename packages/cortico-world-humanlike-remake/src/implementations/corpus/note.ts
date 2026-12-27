@@ -3,7 +3,7 @@ import type { TurnNoteContext } from '../../registry.ts';
 import { clampText, truncateByLines } from '../shared.ts';
 import { corpusInScope, loadCorpus, recallOf, scanWindowOf } from './store.ts';
 import { budgetOf, retentionOf, sharedOf } from './settings.ts';
-import { moduleScopeOf } from '../scope-bridge.ts';
+import { moduleScopeFromContext } from '../scope-bridge.ts';
 import { RECALL_K, RECALL_SCAN_DOCS, SNIPPET_MAX, retentionWindow } from './types.ts';
 
 export function corpusTurnNote(ctx: TurnNoteContext): string | undefined {
@@ -11,14 +11,7 @@ export function corpusTurnNote(ctx: TurnNoteContext): string | undefined {
   if (query === '') return undefined;
   const window = retentionWindow(ctx.now.getTime(), retentionOf(ctx.panel));
   // 召回与工具同一套作用域：私聊导入的资料不能进群，也不能进别人的私聊。
-  const module = moduleScopeOf({
-    ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
-    sessionId: ctx.sessionKey,
-    senderKeys: ctx.senderKeys,
-    speakerIds: ctx.speakerIds,
-    triggers: ctx.triggers,
-    now: ctx.now.getTime(),
-  });
+  const module = moduleScopeFromContext(ctx);
   const data = scanWindowOf(
     corpusInScope(loadCorpus(ctx.state), module, sharedOf(ctx.panel)),
     window,

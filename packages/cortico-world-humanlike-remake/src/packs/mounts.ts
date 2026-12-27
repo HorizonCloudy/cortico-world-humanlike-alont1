@@ -20,7 +20,6 @@ import type {
   CompositionModuleVerdict,
   CompositionResolution,
   ImplementationInfo,
-  ModuleClaims,
   ModuleManifest,
   PackClaims,
 } from 'humanlike-playbook-schema'

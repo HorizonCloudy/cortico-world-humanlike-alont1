@@ -41,7 +41,7 @@ import { DeclarativeStateStore, type StateArchiveRead, type StateWriteObserver }
 import type { DataPlanePort } from './data-plane.ts'
 import type { RecordIntegrity } from './integrity.ts'
 import type { ImplementationState } from './state.ts'
-import { isRecord } from './util.ts'
+import { isRecord, messageOf } from './util.ts'
 
 /** 一步迁移的回执。 */
 export interface MachineTransitionReceipt {
@@ -106,9 +106,6 @@ export interface MachineExecutionEnv {
   readonly stateObserver?: StateWriteObserver
   readonly heading?: string
 }
-
-const messageOf = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error)
 
 /** 旧存档格式（v0）：{ state: '<状态>' }。只认这一个形状，其余都算坏档。 */
 function legacyStateOf(value: unknown): string | undefined {

@@ -32,7 +32,7 @@ import { DATA_NAMESPACE } from './identity.ts';
 import { readBytesOrNull, writeJsonFile } from './io.ts';
 import type { AuthorizationLedger } from './ledger.ts';
 import { MODULE_IDS } from './presets.ts';
-import { messageOf, sha256, stableJson } from './util.ts';
+import { TOKEN_TTL_MS, messageOf, sha256, stableJson } from './util.ts';
 import { buildLegacyPlan, type LegacyPlan } from './legacy/mapping.ts';
 import { readLegacySource } from './legacy/source.ts';
 import {
@@ -75,9 +75,6 @@ export type {
 } from './legacy/types.ts';
 
 /* ── 常量 ───────────────────────────────────────────────────────── */
-
-/** 预览令牌的寿命：确认前可改主意，过期必须重新预览。 */
-const PREVIEW_TTL_MS = 5 * 60 * 1000;
 
 /** 新命名空间里放导入件与快照的子目录。 */
 const IMPORT_DIR = 'import';
@@ -215,7 +212,7 @@ export class LegacyImporter {
       const plan = built.plan;
       this.pruneTokens();
       const token = randomBytes(24).toString('hex');
-      const expiresAt = this.clock.wallNow().getTime() + PREVIEW_TTL_MS;
+      const expiresAt = this.clock.wallNow().getTime() + TOKEN_TTL_MS;
       this.tokens.set(token, {
         fingerprint: plan.fingerprint,
         packId: this.packId(),

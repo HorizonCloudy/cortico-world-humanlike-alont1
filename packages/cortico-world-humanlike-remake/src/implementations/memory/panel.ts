@@ -101,6 +101,26 @@ function requirePlane(env: MemoryPanelEnvironment, request: ScopeDescriptor): Da
   return env.dataPlane(request);
 }
 
+/** 面板删除后的级联：档案已落盘，再记墓碑并脱敏回执与主动联系历史。失败只报告，不回滚。 */
+function cascadePanel(env: MemoryPanelEnvironment, records: readonly MemoryRecord[]): string | undefined {
+  if (records.length === 0) return undefined;
+  const pack = packIdOf(env);
+  const request = managementScopeOf(pack, undefined);
+  try {
+    const report = requirePlane(env, request).deletion?.onDelete({
+      records: records.map((record) => ({
+        id: record.id,
+        text: record.text,
+        scope: recordScopeOf(record, pack),
+      })),
+      scope: request,
+    });
+    return deletionRefusals(report);
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
 /** 一条记录的墓碑比对目标：正文只用于 HMAC。 */
 function targetOf(record: MemoryRecord, pack: string): { id: string; text: string; scope: ScopeDescriptor } {
   const scope = recordScopeOf(record, pack);
@@ -551,18 +571,7 @@ const METHODS: Readonly<Record<string, Method>> = {
       rebuildDerived(data, env.now());
       save(env, data);
       // 档案落盘之后再做墓碑与级联脱敏：级联失败不回滚删除。
-      const pack = packIdOf(env);
-      const request = managementScopeOf(pack, undefined);
-      let cascadeError: string | undefined;
-      try {
-        const report = requirePlane(env, request).deletion?.onDelete({
-          records: [{ id: record.id, text: record.text, scope: recordScopeOf(record, pack) }],
-          scope: request,
-        });
-        cascadeError = deletionRefusals(report);
-      } catch (error) {
-        cascadeError = error instanceof Error ? error.message : String(error);
-      }
+      const cascadeError = cascadePanel(env, [record]);
       return { removed: id, ...(cascadeError === undefined ? {} : { cascadeError }) };
     },
   },
@@ -611,18 +620,7 @@ const METHODS: Readonly<Record<string, Method>> = {
       rebuildDerived(data, env.now());
       save(env, data);
       // 合并删掉了来源：与 remove 同一条级联，记墓碑并脱敏回执/主动联系里的副本。
-      const pack = packIdOf(env);
-      const request = managementScopeOf(pack, undefined);
-      let cascadeError: string | undefined;
-      try {
-        const report = requirePlane(env, request).deletion?.onDelete({
-          records: [{ id: source.id, text: source.text, scope: recordScopeOf(source, pack) }],
-          scope: request,
-        });
-        cascadeError = deletionRefusals(report);
-      } catch (error) {
-        cascadeError = error instanceof Error ? error.message : String(error);
-      }
+      const cascadeError = cascadePanel(env, [source]);
       return {
         into: intoId,
         mergedFrom: fromId,
@@ -895,24 +893,7 @@ const METHODS: Readonly<Record<string, Method>> = {
       if (target === 'records') rebuildDerived(data, env.now());
       save(env, data);
       // 档案已落盘，再做墓碑与级联脱敏；失败只报告，不回滚。
-      const pack = packIdOf(env);
-      const request = managementScopeOf(pack, undefined);
-      let cascadeError: string | undefined;
-      if (doomed.length > 0) {
-        try {
-          const report = requirePlane(env, request).deletion?.onDelete({
-            records: doomed.map((record) => ({
-              id: record.id,
-              text: record.text,
-              scope: recordScopeOf(record, pack),
-            })),
-            scope: request,
-          });
-          cascadeError = deletionRefusals(report);
-        } catch (error) {
-          cascadeError = error instanceof Error ? error.message : String(error);
-        }
-      }
+      const cascadeError = cascadePanel(env, doomed);
       return { cleared: target, before, ...(cascadeError === undefined ? {} : { cascadeError }) };
     },
   },

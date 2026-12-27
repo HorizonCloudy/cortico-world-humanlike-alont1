@@ -27,7 +27,7 @@ import type {
 } from '../registry.ts';
 import type { ImplementationState } from '../state.ts';
 import { conversationKeyOf, sceneMatchOf, sceneOf, speakerScopeOf } from './shared.ts';
-import { moduleScopeOf } from './scope-bridge.ts';
+import { moduleScopeFromContext } from './scope-bridge.ts';
 import { TURN_NOTE_TYPE, isSelfAuthored, messageText, sessionAddressOf, sessionKeyOf } from '../turn.ts';
 import { isProactiveSent } from '../proactive/types.ts';
 import {
@@ -261,7 +261,7 @@ export const humanizerTurnNote: TurnNoteProvider = (
   ctx: TurnNoteContext,
 ): string | TurnNoteDecision | undefined => {
   // 场景和候选档案取最后一封来信，避免历史群键把后续私聊当成群聊。
-  // 下方 moduleScopeOf 仍核对完整的发送者集合，位置混杂时不放宽档案读取。
+  // 下方 moduleScopeFromContext 仍核对完整的发送者集合，位置混杂时不放宽档案读取。
   const scope = speakerScopeOf(new Set([ctx.latestSenderKey]), ctx.speakerIds, ctx.triggers, ctx.sessionKey);
   // 工作场景不注入：静态说明与校准一起收掉（旧变体的「工作语境不注入」）。
   if (scope.work) return { suppressStatic: true };
@@ -271,14 +271,9 @@ export const humanizerTurnNote: TurnNoteProvider = (
   if (archive.discarded !== undefined) return undefined;
   const family = modelFamilyOf(ctx.modelName?.() ?? '');
   const read = (key: string): unknown => ctx.panel?.(key);
-  const module = moduleScopeOf({
-    ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
-    sessionId: ctx.sessionKey,
-    senderKeys: ctx.senderKeys,
-    speakerIds: ctx.speakerIds,
-    triggers: ctx.triggers,
+  const module = moduleScopeFromContext({
+    ...ctx,
     scene: sceneOf(ctx.panel?.('humanizer.scene')),
-    now: ctx.now.getTime(),
   });
   return hintFor(archive.data, scope.conversationKey, family.id, {
     now: ctx.now.getTime(),

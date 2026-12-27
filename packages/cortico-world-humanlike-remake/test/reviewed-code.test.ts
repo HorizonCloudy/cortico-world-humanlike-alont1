@@ -22,16 +22,15 @@ import {
   REVIEW_ERROR_CODES,
   contentHashOf,
   ed25519Verifier,
-  recheckBundleFiles,
   reviewBundle,
 } from '../src/reviewed/manifest.ts';
 import {
   importSpecifiersOf,
-  moduleGraphProblem,
-  recheckEntry,
   resolveReviewedEntry,
   reviewedContext,
+  walkModuleGraph,
 } from '../src/reviewed/entry.ts';
+import { reviewedFilesProblem } from '../src/reviewed/isolation.ts';
 import { tempDir } from './helpers/pack.ts';
 
 const registry = new Map<string, ImplementationInfo>([
@@ -201,18 +200,32 @@ test('reviewBundle 与安装同一门禁：根清单未声明的代码文件被 
   if (!reviewed.ok) assert.equal(reviewed.code, REVIEW_ERROR_CODES.PACK);
 });
 
-test('recheckBundleFiles：验证后内容再变就拒绝（TOCTOU）', () => {
-  const bundle = signedBundle();
-  const entries = bundle.manifest.files ?? [];
-  const texts = new Map(bundle.files.map((file) => [file.path, file.text] as const));
-  assert.equal(recheckBundleFiles(entries, (path) => texts.get(path)), undefined);
-  const changed = new Map(texts);
-  const first = [...changed.keys()][0];
-  assert.ok(first !== undefined);
-  changed.set(first, `${changed.get(first) ?? ''}// 改过`);
-  const failure = recheckBundleFiles(entries, (path) => changed.get(path));
-  assert.equal(failure?.code, REVIEW_ERROR_CODES.HASH);
-  assert.equal(recheckBundleFiles(entries, () => undefined)?.code, REVIEW_ERROR_CODES.HASH);
+test('reviewedFilesProblem：验证后内容再变就拒绝（TOCTOU）', (t) => {
+  const dir = tempDir('reviewed-toctou-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const helper = 'export const x = 1\n';
+  const source = "import { x } from './helper.mjs'\nexport const y = x\n";
+  writeFileSync(join(dir, 'helper.mjs'), helper, 'utf8');
+  writeFileSync(join(dir, 'run.mjs'), source, 'utf8');
+  const files = manifestEntriesOf([
+    { path: 'run.mjs', text: source },
+    { path: 'helper.mjs', text: helper },
+  ]);
+  const resolved = resolveReviewedEntry(dir, 'run.mjs');
+  assert.equal(resolved.ok, true, resolved.ok ? '' : resolved.reason);
+  if (!resolved.ok) return;
+  const options = {
+    level: 'worker' as const,
+    entry: resolved.entry,
+    packDir: dir,
+    files,
+    context: reviewedContext({}),
+  };
+  assert.equal(reviewedFilesProblem(options), undefined);
+  writeFileSync(join(dir, 'helper.mjs'), `${helper}// 改过`, 'utf8');
+  assert.match(reviewedFilesProblem(options) ?? '', /在审查后被改过/);
+  rmSync(join(dir, 'helper.mjs'));
+  assert.match(reviewedFilesProblem(options) ?? '', /解析不到|读不到/);
 });
 
 test('contentHashOf：只含文件清单，与路径顺序无关', () => {
@@ -237,7 +250,17 @@ test('resolveReviewedEntry：包内普通代码文件通过；越界、符号链
   if (ok.ok) {
     assert.equal(ok.entry.rel, 'run.mjs');
     assert.equal(ok.entry.sha256, sha256);
-    assert.equal(recheckEntry(ok.entry), undefined);
+    const files = manifestEntriesOf([{ path: 'run.mjs', text: CODE }]);
+    assert.equal(
+      reviewedFilesProblem({
+        level: 'worker',
+        entry: ok.entry,
+        packDir: dir,
+        files,
+        context: reviewedContext({}),
+      }),
+      undefined,
+    );
   }
 
   assert.equal(resolveReviewedEntry(dir, '../run.mjs').ok, false);
@@ -269,14 +292,23 @@ test('resolveReviewedEntry：哈希复核能发现解析后被改的文件', (t)
   const dir = tempDir('reviewed-recheck-');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(join(dir, 'run.mjs'), CODE, 'utf8');
+  const files = manifestEntriesOf([{ path: 'run.mjs', text: CODE }]);
   const resolved = resolveReviewedEntry(dir, 'run.mjs');
   assert.equal(resolved.ok, true);
   if (!resolved.ok) return;
+  const options = {
+    level: 'worker' as const,
+    entry: resolved.entry,
+    packDir: dir,
+    files,
+    context: reviewedContext({}),
+  };
+  assert.equal(reviewedFilesProblem(options), undefined);
   writeFileSync(join(dir, 'run.mjs'), `${CODE}// 改过`, 'utf8');
-  assert.match(recheckEntry(resolved.entry) ?? '', /改过/);
+  assert.match(reviewedFilesProblem(options) ?? '', /改过/);
 });
 
-test('moduleGraphProblem：包内相对导入通过；裸包名、URL、越界都拒绝', (t) => {
+test('walkModuleGraph：包内相对导入通过；裸包名、URL、越界都拒绝', (t) => {
   const dir = tempDir('reviewed-graph-');
   const outside = tempDir('reviewed-graph-out-');
   t.after(() => {
@@ -288,7 +320,8 @@ test('moduleGraphProblem：包内相对导入通过；裸包名、URL、越界�
   const entry = resolveReviewedEntry(dir, 'run.mjs');
   assert.equal(entry.ok, true);
   if (!entry.ok) return;
-  assert.equal(moduleGraphProblem(entry.entry, dir), undefined);
+  const walked = walkModuleGraph(entry.entry, dir);
+  assert.equal(walked.ok, true, walked.ok ? '' : walked.reason);
 
   for (const [name, source] of [
     ['bare.mjs', "import _ from 'lodash'\n"],
@@ -299,14 +332,19 @@ test('moduleGraphProblem：包内相对导入通过；裸包名、URL、越界�
     const resolved = resolveReviewedEntry(dir, name);
     assert.equal(resolved.ok, true, name);
     if (!resolved.ok) continue;
-    assert.notEqual(moduleGraphProblem(resolved.entry, dir), undefined, name);
+    const result = walkModuleGraph(resolved.entry, dir);
+    assert.equal(result.ok, false, name);
   }
 
   writeFileSync(join(outside, 'evil.mjs'), 'export const z = 1\n', 'utf8');
   writeFileSync(join(dir, 'absolute.mjs'), `import '${join(outside, 'evil.mjs').replace(/\\/g, '/')}'\n`, 'utf8');
   const absolute = resolveReviewedEntry(dir, 'absolute.mjs');
   assert.equal(absolute.ok, true);
-  if (absolute.ok) assert.match(moduleGraphProblem(absolute.entry, dir) ?? '', /越出包目录/);
+  if (absolute.ok) {
+    const result = walkModuleGraph(absolute.entry, dir);
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.match(result.reason, /越出包目录/);
+  }
 });
 
 test('importSpecifiersOf：四种静态写法都收，动态拼接不收', () => {
@@ -347,7 +385,9 @@ test('模块图：注释夹在 import 与说明符之间也按越界拒绝', (t)
   const entry = resolveReviewedEntry(dir, 'run.mjs');
   assert.equal(entry.ok, true);
   if (!entry.ok) return;
-  assert.match(moduleGraphProblem(entry.entry, dir) ?? '', /越出包目录/);
+  const walked = walkModuleGraph(entry.entry, dir);
+  assert.equal(walked.ok, false);
+  if (!walked.ok) assert.match(walked.reason, /越出包目录/);
 });
 
 test('reviewedContext：只有 panel 一个键，深拷贝冻结，不含 env 或 secret', () => {

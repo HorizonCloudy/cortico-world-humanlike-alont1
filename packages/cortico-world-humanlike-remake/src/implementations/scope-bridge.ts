@@ -28,7 +28,7 @@ import {
   type ScopeScene,
 } from 'humanlike-playbook-schema';
 import type { DataPlanePort, SuppressionTarget } from '../data-plane.ts';
-import { conversationScopeFacts, legacyScopeOf, scopeKeyOf } from '../scope.ts';
+import { conversationScopeFacts, legacyScopeOf } from '../scope.ts';
 
 /** 没有包上下文时（直接单测实现）的身份标签；生产一律由 dataPlane.packId 给出。 */
 export const DEFAULT_MODULE_PACK = 'humanlike-remake';
@@ -92,6 +92,32 @@ export function moduleScopeOf(input: ModuleScopeInput): ModuleScope {
   };
 }
 
+/** 宿主上下文里构造作用域需要的字段。sessionId 与 sessionKey 二选一。 */
+export interface ContextScopeInput {
+  readonly dataPlane?: DataPlanePort;
+  readonly sessionId?: string;
+  readonly sessionKey?: string;
+  readonly senderKeys: ReadonlySet<string>;
+  readonly speakerIds: ReadonlySet<string>;
+  readonly triggers?: ReadonlySet<string>;
+  readonly scene?: ScopeScene;
+  readonly now?: Date | number;
+}
+
+/** 从宿主上下文构造模块作用域：默认包沿用 moduleScopeOf，未给时刻时取当前时间。 */
+export function moduleScopeFromContext(ctx: ContextScopeInput): ModuleScope {
+  const sessionId = ctx.sessionId ?? ctx.sessionKey;
+  return moduleScopeOf({
+    ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
+    ...(sessionId === undefined ? {} : { sessionId }),
+    senderKeys: ctx.senderKeys,
+    speakerIds: ctx.speakerIds,
+    ...(ctx.triggers === undefined ? {} : { triggers: ctx.triggers }),
+    ...(ctx.scene === undefined ? {} : { scene: ctx.scene }),
+    now: typeof ctx.now === 'number' ? ctx.now : ctx.now?.getTime() ?? Date.now(),
+  });
+}
+
 /** 旧条目上能映射到五词的字段（各模块的档案字段名不同，调用方逐项给出）。 */
 export interface LegacyEntryFields {
   readonly sessionKey?: string;
@@ -139,11 +165,6 @@ export function parsedScopeAxes(value: unknown): ScopeAxes | undefined {
   return parsed.ok ? parsed.axes : undefined;
 }
 
-/** 一条数据的稳定索引键（不含正文）。 */
-export function entryScopeKey(scope: ScopeDescriptor): string {
-  return scopeKeyOf(scope);
-}
-
 export interface DecideExtra {
   readonly dataAt?: number;
   readonly retentionDays?: number;
@@ -182,33 +203,6 @@ export function decideEntry(
     scene: scope.scene,
     plane: scope.plane,
   });
-}
-
-/** 读判定（只要布尔）。 */
-export function entryVisible(
-  scope: ModuleScope,
-  data: ScopeDescriptor,
-  extra: DecideExtra = {},
-): boolean {
-  return decideEntry(scope, data, 'read', extra).allowed;
-}
-
-/** 删除/改写判定：与读同一套范围，但动作区分（墓碑与保留期照常参与）。 */
-export function entryTouchable(
-  scope: ModuleScope,
-  data: ScopeDescriptor,
-  extra: DecideExtra = {},
-): boolean {
-  return decideEntry(scope, data, 'delete', extra).allowed;
-}
-
-/** 导出判定：与读同一套范围，场景按导出判。 */
-export function entryExportable(
-  scope: ModuleScope,
-  data: ScopeDescriptor,
-  extra: DecideExtra = {},
-): boolean {
-  return decideEntry(scope, data, 'export', extra).allowed;
 }
 
 /** 导出过滤结果：放行的条目与因范围被拒的条数（回执要说清，不静默少给）。 */
@@ -287,14 +281,7 @@ export function packLevelScopeOf(ctx: {
   readonly triggers: ReadonlySet<string>;
   readonly now?: Date;
 }): { readonly module: ModuleScope; readonly data: ScopeDescriptor } {
-  const module = moduleScopeOf({
-    ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
-    sessionId: ctx.sessionId,
-    senderKeys: ctx.senderKeys,
-    speakerIds: ctx.speakerIds,
-    triggers: ctx.triggers,
-    now: ctx.now?.getTime() ?? 0,
-  });
+  const module = moduleScopeFromContext({ ...ctx, now: ctx.now ?? 0 });
   // 判定请求收到包根：包级数据没有位置/会话/主体，拿谈话叶子去比只会得到「位置不一致」。
   return { module: { ...module, request: { pack: module.pack } }, data: { pack: module.pack } };
 }
