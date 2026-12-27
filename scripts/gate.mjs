@@ -112,6 +112,11 @@ export function affectedSuites(files) {
     } else if (file.startsWith('packages/cortico-world-humanlike-workshop/')) {
       suites.add('cortico-world-humanlike-workshop')
     } else {
+      // 两个 World 共用根目录的安装验证脚本，重制包还会直接测试它的装载探针。
+      if (file === 'scripts/verify-install.ts') {
+        suites.add(REMAKE)
+        suites.add(WORKSHOP)
+      }
       suites.add('root')
     }
   }

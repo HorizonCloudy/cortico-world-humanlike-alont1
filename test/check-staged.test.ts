@@ -4,7 +4,7 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { cleanEnv, git, repoRoot, tempDir, write } from './helpers/git-fixture.ts'
+import { cleanEnv, git, gitResult, repoRoot, tempDir, write } from './helpers/git-fixture.ts'
 
 const script = join(repoRoot, 'scripts', 'check-staged.mjs')
 const publicText = join(repoRoot, 'scripts', 'check-public-text.mjs')
@@ -199,6 +199,29 @@ test('结构断言跳过已删除脚本并识别现有脚本中的裸 diff', (t)
   rmSync(join(dir, 'scripts/missing.mjs'))
   write(dir, 'scripts/active.mjs', raw)
   assert.deepEqual(scanSources(dir).owners(literalDiff), ['scripts/active.mjs'])
+})
+
+test('发布手册的构建检查能发现已暂存但尚未提交的产物', (t) => {
+  const dir = tempDir(t, 'humanlike-release-build-')
+  git(dir, 'init', '-q', '-b', 'main')
+  write(dir, 'dist/console.js', "console.log('old')\n")
+  write(dir, 'describe.json', '{}\n')
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+
+  // 只用已知参数调用 git，不把手册正文交给 shell。
+  const args = [...shared.GIT_DIFF_GUARD_ARGS, '--exit-code', 'HEAD', '--', 'dist', 'describe.json']
+  const guide = readFileSync(join(repoRoot, 'RELEASING.md'), 'utf8')
+  assert.ok(guide.split('\n').some((line) => line.trim() === ['git', ...args].join(' ')), '发布时必须和当前提交比较')
+  assert.equal(gitResult(dir, args).status, 0)
+  for (const file of ['describe.json', 'dist/console.js']) {
+    write(dir, file, 'changed\n')
+    assert.equal(gitResult(dir, args).status, 1, file)
+    git(dir, 'add', '--', file)
+    assert.equal(gitResult(dir, args).status, 1, file + ' 已暂存')
+    git(dir, 'commit', '-q', '-m', file)
+    assert.equal(gitResult(dir, args).status, 0, file + ' 已提交')
+  }
 })
 
 test('结构断言：行号口径比较只有一处，git diff 参数统一走共享守卫', () => {
