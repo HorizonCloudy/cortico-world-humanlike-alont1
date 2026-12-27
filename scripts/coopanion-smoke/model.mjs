@@ -22,26 +22,29 @@ export async function dispatch(name, args, send) {
   }
 }
 
-function respond({ input, tools, instructions }, id) {
+// 调用工具前和回送工具结果时，模型各收到一份请求。两份都要检查，包括系统提示和工具描述。
+function collect(call, { input, instructions, tools }) {
+  const start = input.findLastIndex(item => item.type === 'message' && item.role === 'assistant') + 1
+  const turn = input.slice(start)
+  if (!call.current && !JSON.stringify(turn).includes(call.tag)) return false
+  const prefix = input.slice(0, start)
+  const system = item => item.role === 'system' || item.role === 'developer'
+  call.current = (call.current ?? '') + JSON.stringify([instructions, tools, ...prefix.filter(system), ...turn])
+  call.history = (call.history ?? '') + JSON.stringify(prefix.filter(item => !system(item)))
+  return true
+}
+
+function respond(body, id) {
   const call = pending
-  const last = input.at(-1)
+  const last = body.input.at(-1)
   if (call && last?.type === 'function_call_output' && last.call_id === call.callId) {
     assert.ok(call.current, '工具调用与回执顺序错误')
+    collect(call, body)
     call.resolve(last.output)
-  } else if (call && !call.current) {
-    const start = input.findLastIndex(item => item.type === 'message' && item.role === 'assistant') + 1
-    const current = JSON.stringify(input.slice(start))
-    // 启用、重启等也能唤醒模型。只响应带本次来信编号的轮次。
-    if (current.includes(call.tag)) {
-      assert.ok(tools.some(tool => tool.name === call.name), `宿主未提供工具 ${call.name}`)
-      // 系统提示可能随前缀刷新而变，即使排在最早一条对话前，也按本轮输入核对。
-      const prefix = input.slice(0, start)
-      const system = item => item.role === 'system' || item.role === 'developer'
-      call.current = JSON.stringify([instructions, ...prefix.filter(system), ...input.slice(start)])
-      call.history = JSON.stringify(prefix.filter(item => !system(item)))
-      return { type: 'function_call', id: `fc_${id}`, status: 'completed',
-        name: call.name, call_id: call.callId, arguments: JSON.stringify(call.args) }
-    }
+  } else if (call && !call.current && collect(call, body)) {
+    assert.ok(body.tools.some(tool => tool.name === call.name), `宿主未提供工具 ${call.name}`)
+    return { type: 'function_call', id: `fc_${id}`, status: 'completed',
+      name: call.name, call_id: call.callId, arguments: JSON.stringify(call.args) }
   }
   return { type: 'message', id: `msg_${id}`, status: 'completed', role: 'assistant',
     content: [{ type: 'output_text', text: '本地验收结束。', annotations: [] }] }
