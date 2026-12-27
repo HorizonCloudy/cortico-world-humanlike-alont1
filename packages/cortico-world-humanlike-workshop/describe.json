@@ -549,7 +549,7 @@
     },
     {
       "name": "workshop_expand",
-      "description": "把派生包展开成独立可安装的成品单文件包：删掉派生记录、确认包 id 与父包不同、重新校验后按导出管线落盘（默认导出目录下的 <id>-<version>.humanlike.json）。成品运行时不读父包，provenance 留在 credits。工坊没有可用的签名密钥来源，所以只产出纯数据成品：含 code / scripts / ui 的派生包会被明确拒绝（未签名代码包会被壳拒装），不假装签过名。",
+      "description": "把派生包展开成独立可安装的成品单文件包：删掉派生记录、确认包 id 与父包不同、重新校验后按导出管线落盘（默认导出目录下的 <id>-<version>.humanlike.json）。成品运行时不读父包，provenance 留在 credits。展开只产出未签名的纯数据包，不读取签名密钥。即使开发者模式已配置密钥，也拒绝含 code / scripts / ui 的派生包。开发者模式的「签名并打包」会保留派生记录。",
       "parameters": {
         "type": "object",
         "properties": {

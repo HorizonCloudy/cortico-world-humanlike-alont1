@@ -220,7 +220,7 @@ export const UPDATE_TOOL_DESCRIPTION =
   '对比上游更新并三方合并：派生包没改的文件采用父包更新，父包没改的文件保留派生包改动，两边改成同一份内容也算一致；同文件冲突必须显式报告，绝不自动覆盖。apply=false（默认）只给合并计划；apply=true 且没有冲突时写回 draft。合并后刷新派生记录的父包身份与 credits（只追加去重）。'
 
 export const EXPAND_TOOL_DESCRIPTION =
-  '把派生包展开成独立可安装的成品单文件包：删掉派生记录、确认包 id 与父包不同、重新校验后按导出管线落盘（默认导出目录下的 <id>-<version>.humanlike.json）。成品运行时不读父包，provenance 留在 credits。工坊没有可用的签名密钥来源，所以只产出纯数据成品：含 code / scripts / ui 的派生包会被明确拒绝（未签名代码包会被壳拒装），不假装签过名。'
+  '把派生包展开成独立可安装的成品单文件包：删掉派生记录、确认包 id 与父包不同、重新校验后按导出管线落盘（默认导出目录下的 <id>-<version>.humanlike.json）。成品运行时不读父包，provenance 留在 credits。展开只产出未签名的纯数据包，不读取签名密钥。即使开发者模式已配置密钥，也拒绝含 code / scripts / ui 的派生包。开发者模式的「签名并打包」会保留派生记录。'
 
 export const PACK_TOOL_DESCRIPTION =
   '先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。';
