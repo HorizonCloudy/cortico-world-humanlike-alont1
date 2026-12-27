@@ -10,6 +10,7 @@ import type { Language } from 'cortico/core/language.ts'
 import { nowIso } from 'cortico/core/util.ts'
 import { MIND_CONFIG_GROUP, MIND_DEFAULTS, type MindConfigSection } from './config.ts'
 import { createDebouncedJsonWriter, readJsonSafe, type DebouncedJsonWriter } from '../../store-util.ts'
+import { zonedWallTimeToUtcMs } from '../../time-util.ts'
 import { classifyRetry } from '../../safety/retry-policy.ts'
 import { chatText } from '../../chat-events.ts'
 import { isInboundChatMessage } from '../affinity/world.ts'
@@ -65,41 +66,6 @@ const ABOUT_MAX = 40
 /** 素材片段的总字数上限：材料是给她起个话头的，不是让她读全日志。 */
 const MATERIAL_MAX = 2200
 const MAX_PUSH_RETRIES = 3
-
-/** 把指定时区的墙钟日期与时间反推为 UTC 毫秒时间戳（纯 Intl，不依赖进程本地时区）。 */
-function zonedWallTimeToUtcMs(
-  timezone: string,
-  year: number,
-  month: number,
-  day: number,
-  hour = 0,
-  minute = 0,
-  second = 0,
-): number {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  })
-  const targetAsUtc = Date.UTC(year, month - 1, day, hour, minute, second)
-  let guess = targetAsUtc
-  for (let i = 0; i < 3; i++) {
-    const parts = fmt.formatToParts(new Date(guess))
-    const get = (type: Intl.DateTimeFormatPartTypes): number =>
-      Number(parts.find((p) => p.type === type)?.value ?? 0)
-    const h = get('hour') % 24
-    const shownAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), h, get('minute'), get('second'))
-    const diff = targetAsUtc - shownAsUtc
-    if (diff === 0) break
-    guess += diff
-  }
-  return guess
-}
 
 function freshData(): MindData {
   return {
