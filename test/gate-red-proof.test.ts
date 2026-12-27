@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { cleanEnv, git, gitResult, repoRoot, tempDir, write } from './helpers/git-fixture.ts'
@@ -392,6 +392,189 @@ for (const coreSymlinks of ['false', 'true'] as const) {
     assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof').trim(), '')
   })
 }
+
+// 一次证明前后的暂存区和工作区都要比。状态码相同仍可能把索引中的内容换掉。
+function proofState(dir: string) {
+  assert.equal(git(dir, 'stash', 'list'), '')
+  assert.equal(git(dir, 'for-each-ref', '--format=%(refname)', 'refs/gate-red-proof'), '')
+  return {
+    status: git(dir, 'status', '--porcelain', '-z'),
+    index: git(dir, 'ls-files', '--stage', '-z'),
+  }
+}
+
+function checkProof(
+  dir: string, src: string, expected: 0 | 2, message: string, env: NodeJS.ProcessEnv = cleanEnv,
+): void {
+  const before = proofState(dir)
+  const result = runGate(dir, ['--red-proof', src, 'test/red.test.mjs'], env)
+  assert.equal(result.status, expected, result.stdout + result.stderr)
+  assert.ok(result.stdout.includes(message), result.stdout + result.stderr)
+  assert.deepEqual(proofState(dir), before, src)
+}
+
+// 用文件内容做断言，文件名可以没有扩展名，在 POSIX 也可含字面反斜杠。
+function expectsSource(src: string): string {
+  return [
+    "import assert from 'node:assert/strict'",
+    "import { readFileSync } from 'node:fs'",
+    "import test from 'node:test'",
+    `test('requires working copy', () => assert.equal(readFileSync(${JSON.stringify(src)}, 'utf8'), 'working\\n'))`,
+    '',
+  ].join('\n')
+}
+
+function checkLiteralPaths(t: TestContext, pairs: readonly (readonly [string, string])[], absolute = false): void {
+  const dir = tempDir(t, 'humanlike-literal-')
+  installGate(dir)
+  git(dir, 'init', '-q', '-b', 'main')
+  for (const [src, sibling] of pairs) {
+    write(dir, src, 'base\n')
+    write(dir, sibling, 'sibling\n')
+  }
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'base')
+  for (const [src, sibling] of pairs) {
+    const path = join(dir, src)
+    const arg = !absolute ? src : process.platform === 'win32' && path[1] === ':'
+      ? path.slice(0, 1).toLowerCase() + path.slice(1) : path
+    write(dir, 'test/red.test.mjs', expectsSource(src))
+    write(dir, sibling, 'index sibling\n')
+    git(dir, 'add', '--', ':(literal)' + sibling.split(sep).join('/'))
+    write(dir, sibling, 'working sibling\n')
+    checkProof(dir, arg, 2, '没有改动，无法证明测试变红')
+    assert.equal(readFileSync(path, 'utf8'), 'base\n')
+    assert.equal(readFileSync(join(dir, sibling), 'utf8'), 'working sibling\n')
+    write(dir, src, 'index\n')
+    git(dir, 'add', '--', ':(literal)' + src.split(sep).join('/'))
+    write(dir, src, 'working\n')
+    checkProof(dir, arg, 0, 'red-proof: PASS')
+    assert.equal(readFileSync(path, 'utf8'), 'working\n')
+    assert.equal(readFileSync(join(dir, sibling), 'utf8'), 'working sibling\n')
+  }
+}
+
+test('red-proof 字面路径：花括号、感叹号与带方括号目录的反斜杠形式', (t) => {
+  checkLiteralPaths(t, [
+    ['be{1,2}', 'be1'], ['!src[1].mjs', '!src1.mjs'], ['dir[1]\\src.mjs', 'dir1\\src.mjs'],
+  ])
+})
+
+test('red-proof 字面路径：星号、问号和冒号开头的 pathspec', (t) => {
+  if (process.platform === 'win32') return t.skip('Windows 文件名不允许星号、问号或冒号')
+  checkLiteralPaths(t, [
+    ['src*', 'src-more'], ['src?', 'src0'], [':src', 'src'], [':(literal)x', 'x'],
+    [':(glob)x', 'x'], [':!x', 'x'],
+  ])
+})
+
+test('red-proof 字面路径：仓内绝对路径，Windows 盘符用小写', (t) => {
+  checkLiteralPaths(t, [['src[1].mjs', 'src1.mjs']], true)
+})
+
+test('red-proof 链接目标：两级链接、绝对路径和中文 emoji 不改写目标', (t) => {
+  const dir = proofRepo(t)
+  if (!canCreateSymlink(t, dir, 'file')) return
+  // Git 不负责恢复链接时也必须保留原始目标文本，不能把链展开成末端文件。
+  git(dir, 'config', 'core.symlinks', 'false')
+  const name = '测试🌱.mjs'
+  const src = join(dir, 'src.mjs')
+  write(dir, name, 'export const value = 2\n')
+  symlinkSync(name, join(dir, 'via.mjs'), 'file')
+  for (const target of ['via.mjs', join(dir, name), name]) {
+    unlinkSync(src)
+    symlinkSync(target, src, 'file')
+    const original = readlinkSync(src)
+    checkProof(dir, 'src.mjs', 0, 'red-proof: PASS')
+    assert.equal(lstatSync(src).isSymbolicLink(), true)
+    assert.equal(readlinkSync(src), original)
+    assert.equal(readlinkSync(join(dir, 'via.mjs')), name)
+    assert.equal(readFileSync(src, 'utf8'), 'export const value = 2\n')
+  }
+})
+
+test('red-proof 链接目标：POSIX 自环在快照时拒收，链接和索引不变', (t) => {
+  if (process.platform === 'win32') return t.skip('此断言针对 POSIX stat 返回的 ELOOP，Windows 用 PowerShell 读链接类型')
+  const dir = proofRepo(t)
+  if (!canCreateSymlink(t, dir, 'file')) return
+  const src = join(dir, 'src.mjs')
+  unlinkSync(src)
+  symlinkSync('src.mjs', src, 'file')
+  checkProof(dir, 'src.mjs', 2, '无法安全快照')
+  assert.equal(readlinkSync(src), 'src.mjs')
+  assert.deepEqual(probeEntries(dir), [])
+})
+
+test('red-proof 路径大小写：只有小写索引条目时大写路径不能取用它', (t) => {
+  const dir = proofRepo(t)
+  if (existsSync(join(dir, 'SRC.MJS'))) return t.skip('此用例要求工作区区分文件名大小写')
+  checkProof(dir, 'SRC.MJS', 2, 'SRC.MJS 没有改动')
+  assert.equal(existsSync(join(dir, 'SRC.MJS')), false)
+  assertHalfStagedRestored(dir)
+})
+
+test('red-proof 路径大小写：同目录大小写文件并存，互不重置', (t) => {
+  const probe = tempDir(t, 'humanlike-case-')
+  write(probe, 'src.mjs', 'lower\n')
+  if (existsSync(join(probe, 'SRC.MJS'))) return t.skip('此文件系统不支持两个仅大小写不同的文件并存')
+  checkLiteralPaths(t, [['SRC.MJS', 'src.mjs']])
+})
+
+test('red-proof 索引异常：真实未合并条目与单个非零阶段在保存前拒收', (t) => {
+  const dir = proofRepo(t)
+  const blobs = [
+    git(dir, 'rev-parse', 'HEAD:src.mjs').trim(),
+    git(dir, 'rev-parse', ':src.mjs').trim(),
+    git(dir, 'hash-object', '-w', 'src.mjs').trim(),
+  ]
+  const entries = blobs.map((sha, i) => `100644 ${sha} ${i + 1}\tsrc.mjs\n`)
+  for (const rows of [entries, entries.slice(1, 2)]) {
+    git(dir, 'update-index', '--force-remove', '--', 'src.mjs')
+    const result = spawnSync('git', ['update-index', '--index-info'], {
+      cwd: dir, encoding: 'utf8', env: cleanEnv, input: rows.join(''),
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(git(dir, 'ls-files', '--unmerged', '--', 'src.mjs'), rows.join(''))
+    const reason = rows.length === 1 ? '无法解析索引条目' : '索引有 3 个阶段'
+    checkProof(dir, 'src.mjs', 2, '读取索引状态失败：' + reason)
+    assert.equal(readFileSync(join(dir, 'src.mjs'), 'utf8'), 'export const value = 3\n')
+  }
+})
+
+test('red-proof 索引异常：字段残缺、路径不匹配和重复条目各有原因', (t) => {
+  const dir = proofRepo(t)
+  const scratch = tempDir(t, 'humanlike index-')
+  const preload = join(scratch, 'stage.cjs').replaceAll('\\', '/')
+  const marker = join(scratch, 'injected')
+  writeFileSync(preload, [
+    "const cp = require('node:child_process')",
+    "const fs = require('node:fs')",
+    'const run = cp.spawnSync',
+    'cp.spawnSync = function(command, args, options) {',
+    '  const result = run(command, args, options)',
+    "  if (command === 'git' && args.includes('ls-files') && args.includes('--stage') && result.status === 0) {",
+    '    fs.writeFileSync(process.env.STAGE_MARKER, result.stdout)',
+    '    result.stdout = process.env.STAGE_OUTPUT',
+    '  }',
+    '  return result',
+    '}',
+    "require('node:module').syncBuiltinESMExports()",
+  ].join('\n'))
+  const row = git(dir, 'ls-files', '--stage', '--', 'src.mjs')
+  for (const [output, reason] of [
+    ['no-tab\n', '无法解析索引条目'],
+    ['100644\tsrc.mjs\n', '无法解析索引条目'],
+    [row.replace('src.mjs', 'other.txt'), '索引路径与目标不一致'],
+    [row + row, '索引有 2 个阶段'],
+  ] as const) {
+    rmSync(marker, { force: true })
+    checkProof(dir, 'src.mjs', 2, '读取索引状态失败：' + reason, {
+      ...cleanEnv, NODE_OPTIONS: `--require ${JSON.stringify(preload)}`, STAGE_OUTPUT: output, STAGE_MARKER: marker,
+    })
+    assert.equal(readFileSync(marker, 'utf8'), row)
+    assertHalfStagedRestored(dir)
+  }
+})
 
 test('red-proof 不把兄弟文件改动误报为方括号名源文件的改动', (t) => {
   const cleanDir = tempDir(t, 'humanlike-red-proof-bracket-clean-')
@@ -1288,6 +1471,17 @@ test('decodeGitPath 解码 git 的八进制转义路径', async () => {
   assert.equal(decode('"a\\360\\237\\230\\200\\tb"'), 'a😀\tb')
   assert.notEqual(decode('"a😀\\tb"'), 'a\uFFFD\uFFFD\tb')
   assert.notEqual(decode('"a😀\\tb"'), decode('"a😁\\tb"'))
+})
+
+test('decodeGitPath 固定短八进制、未知转义与末尾反斜杠的现行结果', async () => {
+  const gateUrl = pathToFileURL(gateScript).href
+  const { decodeGitPath: decode } = await import(gateUrl) as { decodeGitPath: (raw: string) => string }
+  assert.equal(decode('"\\7x"'), '\x07x')
+  assert.equal(decode('"\\41"'), '!')
+  assert.equal(decode('"\\1417"'), 'a7')
+  assert.equal(decode('"a\\qb"'), 'aqb')
+  assert.equal(decode('"a\\"'), 'a"')
+  assert.equal(decode('a\\41\\q'), 'a\\41\\q')
 })
 
 test('两处 decodeGitPath 对 emoji 加制表符路径的解码一致', async () => {
