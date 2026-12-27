@@ -214,7 +214,7 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 
 ## 目标形态草稿包：humanlike-unified
 
-内置目录 `packs/humanlike-unified/` 是把 `variants/` 的五个家族与经验书库按第 69 号决策图的目标形态合成的**草稿**。它不是今天能加载的包：清单按目标形态的清单格式第 2 版写（单包、实例数组、`callers`、`flows` 字段），今天的校验器只认第 1 版，对它校验报 3 条错（`E_VERSION_SCHEMA`、`E_VERSION_HOST`、`E_ROOT_FIELD`）。实测输出、原变体到本包的对照表、每处字段等哪张票定案，见 `packs/humanlike-unified/README.md`。上面五个家族包与它并存，仍是今天能用的版本。
+内置目录 `packs/humanlike-unified/` 是把原 `variants/`（已移除）的五个家族与经验书库按第 69 号决策图的目标形态合成的**草稿**。它不是今天能加载的包：清单按目标形态的清单格式第 2 版写（单包、实例数组、`callers`、`flows` 字段），今天的校验器只认第 1 版，对它校验报 3 条错（`E_VERSION_SCHEMA`、`E_VERSION_HOST`、`E_ROOT_FIELD`）。实测输出、原变体到本包的对照表、每处字段等哪张票定案，见 `packs/humanlike-unified/README.md`。上面五个家族包与它并存，仍是今天能用的版本。
 
 ## 授权（#8）
 

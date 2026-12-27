@@ -1,5 +1,7 @@
 # 变体相关的思考
 
+> `variants/` 目录已从 main 移除：文中路径可在远端 `variant/` 开头的分支或 git 历史里查看。按目标形态合成的草稿包见 `packages/cortico-world-humanlike-remake/packs/humanlike-unified/`。
+>
 > 对 0.9.4 基线、10 个变体与 ffahub 书库包的整理。事实细节见 `variants-report.md`，家族图见 `.archify/tree-cortico-humanlike-variants-20261213-115547/`。
 
 ## 一句话

@@ -1,5 +1,5 @@
 # 目标形态草稿：books 模块定义（经验书库，另一条线并进本包）。
-# 内容来自原变体 variants/alont1-ffahub-0.7.7 的 src/books.ts：
+# 内容来自原变体 alont1-ffahub-0.7.7（原 variants/ 目录，已从 main 移除）的 src/books.ts：
 # 原变体是一个工具 humanlike_books 带六个 action（status | switch | search | read | publish | hide）；
 # 这里按五个家族包的做法拆成六个工具。callers 按第 74 号与 ADR 0008。
 # 本模块是新拟的：builtin.books_* 六个实现与权限名（session.read.books / state.write.books）还没在

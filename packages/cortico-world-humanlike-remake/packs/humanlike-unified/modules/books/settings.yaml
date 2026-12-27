@@ -1,5 +1,5 @@
 # 目标形态草稿：books 的设置字段（RFC 0.1 的 Fields / Field）。
-# 内容来自原变体 variants/alont1-ffahub-0.7.7 的配置键 worlds.humanlike.books.enabled（默认 false）。
+# 内容来自原变体 alont1-ffahub-0.7.7（原 variants/ 目录，已从 main 移除）的配置键 worlds.humanlike.books.enabled（默认 false）。
 # 原变体的「人味经验书库」面板（配对、查阅/投稿权限）在目标形态里归宿主：
 # 配对与凭据是宿主能力，不是包字段；查阅与投稿的权限由宿主授权与 books_switch 工具管。
 fields:

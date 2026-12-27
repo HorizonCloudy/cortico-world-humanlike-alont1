@@ -5,8 +5,9 @@
 > [「今天校验器的实测结果」](#今天校验器的实测结果)。等第 69 号图里的票定完、代码把第 2 版做出来之后，
 > 再按那份规范改到能过校验并启用。
 
-本目录把 `variants/` 里的 11 个历史包（五个家族各一个基础版与一个含情景面板版，再加一个经验书库包）
-合成**一个**目标形态的 Playbook 包。它与现有五个家族包（`humanlike-memory`、`humanlike-social`、
+本目录把原 `variants/` 目录（已从 main 移除，内容见 git 历史或远端 `variant/` 开头的分支）里的 11 个历史包
+（五个家族各一个基础版与一个含情景面板版，再加一个经验书库包）合成**一个**目标形态的 Playbook 包。
+它与现有五个家族包（`humanlike-memory`、`humanlike-social`、
 `humanlike-emotion`、`humanlike-corpus`、`humanlike-humanizer`）并存，不替代它们。
 
 ## 依据
@@ -69,8 +70,9 @@ humanlike-unified/
 
 ## 对照表：原变体 → 本包
 
-原变体见 `variants/` 与 `docs/variants-report.md`。现行五个家族包把原变体「按原逻辑移植」，
-本包沿用那份移植的口径（工具怎么拆、哪些不移植），只是把它们按目标形态合进一个包。
+原变体已从 main 移除：内容见 git 历史或远端 `variant/` 开头的分支，差异见 `docs/variants-report.md`。
+现行五个家族包把原变体「按原逻辑移植」，本包沿用那份移植的口径（工具怎么拆、哪些不移植），
+只是把它们按目标形态合进一个包。
 
 ### 记忆与向量（`alont1-memory` 0.10.0-memory.1、`alont1-memory-scene` 0.10.1-memory-scene.1）→ 实例 `memory`
 
@@ -157,8 +159,8 @@ humanlike-unified/
 
 ### 经验书库的审核服务（不是 playbook 内容）
 
-原变体 `variants/alont1-ffahub-0.7.7/service/` 另带一套独立审核服务，不进 World 安装包，也不是
-Playbook 能声明的部分。这里只记它的边界，供以后单独做：
+原变体 `alont1-ffahub-0.7.7`（已从 main 移除，见 git 历史或远端 `variant/ffahub-0.7.7`）的 `service/` 另带一套独立审核服务，
+不进 World 安装包，也不是 Playbook 能声明的部分。这里只记它的边界，供以后单独做：
 
 - 文件：`server.mjs`、`admin.mjs`、`admin-cli.mjs`、`integration.mjs`、`admin.test.mjs`。
 - 运行时：Node 24 + `node:sqlite`；数据库 `/var/lib/humanlike-world/books.sqlite`。
