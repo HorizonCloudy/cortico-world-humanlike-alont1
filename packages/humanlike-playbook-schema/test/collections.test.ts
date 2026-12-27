@@ -12,6 +12,7 @@ import {
   COLLECTION_LIMIT_KEYS,
   ERROR_CODES,
   checkCollectionRow,
+  collectionFieldValueProblem,
   collectionLimitsOf,
   collectionRowBytes,
   collectionTemplateRefs,
@@ -183,6 +184,13 @@ const field = (over: Record<string, unknown> = {}): CollectionFieldDeclaration =
   type: 'string',
   required: false,
   ...over,
+})
+
+test('行值：按码点计算字符串上限，超长时仍报告完整长度', () => {
+  const title = field({ maxLength: 5 })
+  const atLimit = '中文🙂e\u0301'
+  assert.equal(collectionFieldValueProblem(title, atLimit), undefined)
+  assert.equal(collectionFieldValueProblem(title, atLimit + '𠮷'.repeat(4096)), 'title 不能超过 5 字符（现在 4101）')
 })
 
 test('行值：合法行只保留声明字段，未知字段与类型错误逐项拒绝', () => {
