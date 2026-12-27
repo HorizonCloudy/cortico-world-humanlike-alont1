@@ -1,6 +1,19 @@
 /** 壳内共用的小判定与排序，不依赖宿主。 */
 import { createHash } from 'node:crypto';
-import { compareCodePoints } from 'humanlike-playbook-schema';
+import { compareCodePoints, type CompositionIssue } from 'humanlike-playbook-schema';
+
+/** 一天的毫秒数：保留期、周快照与半衰期共用这一份，不各写一个魔法数。 */
+export const DAY_MS = 86_400_000;
+
+/** 一次性预览与确认令牌的有效期（5 分钟）：过期后必须重新预览或确认。 */
+export const TOKEN_TTL_MS = 5 * 60 * 1000;
+
+/** 校验问题压成一行回执。 */
+export function issuesText(issues: readonly CompositionIssue[]): string {
+  return issues
+    .map((issue) => `${issue.code}${issue.field === undefined ? '' : ` ${issue.field}`}：${issue.message}`)
+    .join('；');
+}
 
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -57,7 +70,7 @@ export const byCodePoints = (a: string, b: string): number => compareCodePoints(
  */
 export const isAborted = (signal: AbortSignal | undefined): boolean => signal?.aborted === true;
 
-export type AbortOutcome<T> =
+type AbortOutcome<T> =
   | { readonly aborted: true }
   | { readonly aborted: false; readonly value: T };
 

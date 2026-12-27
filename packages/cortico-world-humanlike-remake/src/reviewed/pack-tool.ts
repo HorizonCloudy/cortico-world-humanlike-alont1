@@ -30,7 +30,7 @@ import { resolveReviewedEntry, reviewedContext } from './entry.ts';
 import { reviewedFilesProblem, runReviewed } from './isolation.ts';
 
 /** 构建包自带工具运行时所需的环境；由 World 注入。 */
-export interface PackCodeToolEnv {
+interface PackCodeToolEnv {
   /** 本次被调用的工具 id：包代码按它分派。 */
   readonly toolId: string;
   readonly description: string;

@@ -45,7 +45,7 @@ export function memoryHash(text: string): string {
  * - 拉丁/数字词：整词 1.5 + 3~5 字 n-gram（0.8）；
  * - 其它符号（含 emoji）：整段 0.6。
  */
-export function memoryFeatures(text: string): Array<[string, number]> {
+function memoryFeatures(text: string): Array<[string, number]> {
   const clean = text.toLowerCase().normalize('NFKC').replace(/\s+/g, ' ').trim();
   if (clean === '') return [];
   const out: Array<[string, number]> = [];

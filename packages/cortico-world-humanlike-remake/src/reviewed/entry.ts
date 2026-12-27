@@ -29,7 +29,7 @@ export interface ResolvedEntry {
   readonly kind: FileKind;
 }
 
-export type EntryResult =
+type EntryResult =
   | { readonly ok: true; readonly entry: ResolvedEntry }
   | { readonly ok: false; readonly reason: string };
 
@@ -90,24 +90,6 @@ export function resolveReviewedEntry(
     return { ok: false, reason: `入口哈希不符：清单 ${expected.sha256}，实际 ${sha256}` };
   }
   return { ok: true, entry: { path: real, rel: normalized.path, sha256, kind } };
-}
-
-/**
- * 每次 import 前的哈希复核：读当前字节重算，与解析时的值比较。
- * 返回错误原因即拒绝（不做「先加载再核对」）。
- */
-export function recheckEntry(entry: ResolvedEntry): string | undefined {
-  let bytes: Buffer;
-  try {
-    bytes = readFileSync(entry.path);
-  } catch (error) {
-    return `复核时读不到代码入口：${error instanceof Error ? error.message : String(error)}`;
-  }
-  const sha256 = sha256OfBytes(bytes);
-  if (sha256 !== entry.sha256) {
-    return `代码入口在审查后被改过（${entry.rel}）：清单 ${entry.sha256}，现在 ${sha256}。拒绝加载。`;
-  }
-  return undefined;
 }
 
 /** 词法记号：只区分标识符、字符串与标点；字符串的值不含引号。 */
@@ -311,12 +293,12 @@ const candidatesOf = (base: string): string[] => [
 ];
 
 /** 模块图里的一个文件：真实绝对路径 + 包内相对路径（/ 分隔，与清单同形）。 */
-export interface ModuleGraphFile {
+interface ModuleGraphFile {
   readonly real: string;
   readonly rel: string;
 }
 
-export type ModuleGraphResult =
+type ModuleGraphResult =
   | { readonly ok: true; readonly files: readonly ModuleGraphFile[] }
   | { readonly ok: false; readonly reason: string };
 
@@ -377,12 +359,6 @@ export function walkModuleGraph(entry: ResolvedEntry, packDir: string): ModuleGr
     }
   }
   return { ok: true, files };
-}
-
-/** 只要结论的旧入口：图守卫的第一个问题，或 undefined。 */
-export function moduleGraphProblem(entry: ResolvedEntry, packDir: string): string | undefined {
-  const walked = walkModuleGraph(entry, packDir);
-  return walked.ok ? undefined : walked.reason;
 }
 
 /**

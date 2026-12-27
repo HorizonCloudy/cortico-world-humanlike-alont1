@@ -31,7 +31,6 @@ import { RECEIPTS_PANEL } from '../src/receipts.ts';
 import { PROACTIVE_PANEL } from '../src/proactive/panel.ts';
 import { MEMORY_PANEL } from '../src/implementations/memory/panel.ts';
 import { SOCIAL_PANEL } from '../src/implementations/social/panel.ts';
-import { PACKS_PANEL } from '../src/packs/panel.ts';
 import client from '../webui/client.js';
 import type { TestContext } from 'node:test';
 import { PACKAGE_DIR } from './helpers/world.ts';

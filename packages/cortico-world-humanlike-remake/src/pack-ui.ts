@@ -29,13 +29,14 @@ import {
 } from 'humanlike-playbook-schema';
 import { levelOfPermission, maxLevel } from './authorization/levels.ts';
 import type { LoadedPack } from './loader.ts';
+import { isRecord } from './util.ts';
 
 /** 包 UI 面板 id；world.ts 的面板声明与浏览器端产物共用。 */
 export const PACK_UI_PANEL = 'pack-ui';
 
 /** 包 UI 可以请求的动作：只读，逐项复核。 */
 export const PACK_UI_ACTIONS = ['module.info', 'panel.read'] as const;
-export type PackUiAction = (typeof PACK_UI_ACTIONS)[number];
+type PackUiAction = (typeof PACK_UI_ACTIONS)[number];
 
 /**
  * 桥永不转发的动作（与共享 sandbox.ts 的 SANDBOX_FORBIDDEN_ACTIONS 同一口径；
@@ -52,7 +53,7 @@ export const PACK_UI_FORBIDDEN_ACTIONS = [
 ] as const;
 
 /** 单个 UI 文件与脚本的读取上限：与 loader 的包内文件上限同量级。 */
-export const MAX_PACK_UI_BYTES = 512 * 1024;
+const MAX_PACK_UI_BYTES = 512 * 1024;
 
 /** 包界面 RPC 的全部方法：沙箱路径（list / load / action）与声明式路径（view / uiAction）。 */
 export const PACK_UI_METHODS = ['list', 'load', 'action', 'view', 'uiAction'] as const;
@@ -89,9 +90,6 @@ export interface PackUiEnvironment {
   /** 执行界面按钮引用的声明动作：授权、写权、停用与作用域判定都在壳里。 */
   readonly runRuleAction: (module: ModuleManifest, ruleId: string) => PackUiRuleOutcome;
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** 沙箱桥的动作名：小写字母开头，只含小写字母、数字、点、下划线、连字符。 */
 const ACTION_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
@@ -208,7 +206,7 @@ function approvedHashOf(env: PackUiEnvironment, module: ModuleManifest): string 
 }
 
 /** 当前包与每个带 UI 的模块的元信息；停用的模块也列出，并带原因。 */
-export function packUiList(env: PackUiEnvironment): unknown {
+function packUiList(env: PackUiEnvironment): unknown {
   const pack = env.pack();
   if (pack === undefined) return { pack: null, entries: [] };
   const entries = pack.modules
@@ -236,7 +234,7 @@ export function packUiList(env: PackUiEnvironment): unknown {
 }
 
 /** 按当前包身份回传一个模块的 UI 文档与脚本正文（纯文本，不执行）。 */
-export function packUiLoad(env: PackUiEnvironment, args: unknown[]): unknown {
+function packUiLoad(env: PackUiEnvironment, args: unknown[]): unknown {
   const input = singleObject(args, ['packId', 'version', 'moduleId'], 'load');
   const { pack, module } = requireCurrent(env, input);
   if (module.ui === undefined) {
@@ -262,7 +260,7 @@ export function packUiLoad(env: PackUiEnvironment, args: unknown[]): unknown {
 }
 
 /** 帧内动作：身份、停用、白名单、动作参数逐项复核后执行。 */
-export function packUiAction(env: PackUiEnvironment, args: unknown[]): unknown {
+function packUiAction(env: PackUiEnvironment, args: unknown[]): unknown {
   const input = singleObject(
     args,
     ['packId', 'version', 'moduleId', 'packContentHash', 'action', 'args'],
@@ -310,7 +308,7 @@ export function packUiAction(env: PackUiEnvironment, args: unknown[]): unknown {
  * 界面动作的静态计划：规则、所需权限、所需级别与授权载体（覆盖全部权限的工具）。
  * 失败时带上已算出的部分，回执能说清缺什么。
  */
-export type PackUiRulePlanResult =
+type PackUiRulePlanResult =
   | {
       readonly ok: true;
       readonly rule: RuleDeclaration;
@@ -466,7 +464,7 @@ function formValuesProblem(
  * - 授权、写权与作用域由壳的 runRuleAction 判定：需要授权时只回结论，
  *   真正的确认由壳的授权面板绘制，包内容不能代替它。
  */
-export function packUiUiAction(env: PackUiEnvironment, args: unknown[]): unknown {
+function packUiUiAction(env: PackUiEnvironment, args: unknown[]): unknown {
   const input = singleObject(args, ['packId', 'version', 'moduleId', 'ruleId', 'values'], 'uiAction');
   const { pack, module } = requireCurrent(env, input);
   const view = requireView(module);

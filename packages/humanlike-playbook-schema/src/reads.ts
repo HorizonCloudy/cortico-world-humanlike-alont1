@@ -93,16 +93,6 @@ export function resolvePanelReads(
   return out
 }
 
-/** 提示词模板里的 `{{panel.key}}` 键（去重，按出现顺序）。 */
-export function panelTemplateKeys(template: string): string[] {
-  const keys: string[] = []
-  for (const match of template.matchAll(/\{\{\s*panel\.([A-Za-z0-9_.-]+)\s*\}\}/g)) {
-    const key = match[1] ?? ''
-    if (key !== '' && !keys.includes(key)) keys.push(key)
-  }
-  return keys
-}
-
 /** 单行化：所有空白折成一个空格并去首尾。 */
 export function singleLine(value: string): string {
   return value.replace(/\s+/g, ' ').trim()

@@ -27,7 +27,7 @@ import type {
 } from '../registry.ts';
 import type { ImplementationState } from '../state.ts';
 import { conversationKeyOf, sceneMatchOf, sceneOf, speakerScopeOf } from './shared.ts';
-import { moduleScopeOf } from './scope-bridge.ts';
+import { moduleScopeFromContext } from './scope-bridge.ts';
 import { TURN_NOTE_TYPE, isSelfAuthored, messageText, sessionAddressOf, sessionKeyOf } from '../turn.ts';
 import { isProactiveSent } from '../proactive/types.ts';
 import {
@@ -69,10 +69,10 @@ export function humanizerModuleKey(packId: string = HUMANIZER_DESCRIPTOR.packId)
 }
 
 /** 维护时一个读取窗口最多多少条事件：长停用后不把整段历史一次拉进内存。 */
-export const HUMANIZER_SCAN_LIMIT = 400;
+const HUMANIZER_SCAN_LIMIT = 400;
 
 /** 一次维护最多读几个窗口（有界循环）：积压跨多次维护消化，不静默跳过。 */
-export const HUMANIZER_SCAN_WINDOWS = 8;
+const HUMANIZER_SCAN_WINDOWS = 8;
 
 /* ── 自己的回复：只认真正发出去的消息 ──────────────────────────── */
 
@@ -125,7 +125,7 @@ const MODEL_META_KEYS = ['model', 'modelName', 'model_id'] as const;
  * 一条事件对应的模型名：信封上写了就用它，否则用当前模型。
  * 家族因此不再整批取当前值：同一批里模型切换前后的样本各归各的家族。
  */
-export function modelOfEvent(event: EventEnvelope, fallback: string): string {
+function modelOfEvent(event: EventEnvelope, fallback: string): string {
   const meta = event.meta ?? {};
   for (const key of MODEL_META_KEYS) {
     const value = meta[key];
@@ -136,7 +136,7 @@ export function modelOfEvent(event: EventEnvelope, fallback: string): string {
 
 /* ── 维护：把新的自己回复折进档案 ─────────────────────────────── */
 
-export interface HumanizerMaintenanceContext {
+interface HumanizerMaintenanceContext {
   /** 只读事件库；维护不写事件。 */
   readonly store: EventStoreReader;
   readonly latestCursor: number;
@@ -151,7 +151,7 @@ export interface HumanizerMaintenanceContext {
   readonly scanWindows?: number;
 }
 
-export interface HumanizerMaintenanceResult {
+interface HumanizerMaintenanceResult {
   readonly folded: number;
   readonly cursor: number;
   /** 还没读到的积压条数（窗口上限到了）：下次维护继续，不丢。 */
@@ -257,11 +257,11 @@ export function maintainHumanizerProfile(
  * - 档案按谈话隔离：只读当前谈话，不借别的会话；
  * - 模型家族只由模型名推出，不调模型。
  */
-export const humanizerTurnNote: TurnNoteProvider = (
+const humanizerTurnNote: TurnNoteProvider = (
   ctx: TurnNoteContext,
 ): string | TurnNoteDecision | undefined => {
   // 场景和候选档案取最后一封来信，避免历史群键把后续私聊当成群聊。
-  // 下方 moduleScopeOf 仍核对完整的发送者集合，位置混杂时不放宽档案读取。
+  // 下方 moduleScopeFromContext 仍核对完整的发送者集合，位置混杂时不放宽档案读取。
   const scope = speakerScopeOf(new Set([ctx.latestSenderKey]), ctx.speakerIds, ctx.triggers, ctx.sessionKey);
   // 工作场景不注入：静态说明与校准一起收掉（旧变体的「工作语境不注入」）。
   if (scope.work) return { suppressStatic: true };
@@ -271,14 +271,9 @@ export const humanizerTurnNote: TurnNoteProvider = (
   if (archive.discarded !== undefined) return undefined;
   const family = modelFamilyOf(ctx.modelName?.() ?? '');
   const read = (key: string): unknown => ctx.panel?.(key);
-  const module = moduleScopeOf({
-    ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
-    sessionId: ctx.sessionKey,
-    senderKeys: ctx.senderKeys,
-    speakerIds: ctx.speakerIds,
-    triggers: ctx.triggers,
+  const module = moduleScopeFromContext({
+    ...ctx,
     scene: sceneOf(ctx.panel?.('humanizer.scene')),
-    now: ctx.now.getTime(),
   });
   return hintFor(archive.data, scope.conversationKey, family.id, {
     now: ctx.now.getTime(),

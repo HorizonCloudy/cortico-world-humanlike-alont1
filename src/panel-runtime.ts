@@ -8,9 +8,6 @@ export interface PanelGuide {
   setup: string
   firstUse: string
   troubleshoot: string
-  fields?: Record<string, Partial<ConfigProperty>>
-  remount?: string[]
-  omit?: string[]
 }
 
 export function usageGroup(id: string, guide: PanelGuide): ConfigGroup {
@@ -21,29 +18,26 @@ export function usageGroup(id: string, guide: PanelGuide): ConfigGroup {
 }
 
 const privateField = (key: string) => /(?:^|\.)(?:token|password|apiKey|xhsCookie)$/i.test(key)
-const labels: Record<string, string> = { enabled: '启用', maxResults: '返回结果上限', maxChars: '文字长度上限', timeoutMs: '请求超时（毫秒）', timeoutSec: '超时（秒）', city: '默认城市', outDir: '输出目录', maxPerDay: '每日上限', dir: '扫描目录', scanSec: '扫描间隔（秒）', maxFiles: '文件数上限', maxFileMB: '单文件大小上限（MB）', consolePort: '控制台端口', logLines: '日志行数', httpUrl: '服务地址', maxBytes: '文件大小上限（字节）', modelUnet: '扩散模型文件', modelClip: '文本编码器文件', modelVae: 'VAE 模型文件', style: '默认画风', width: '图片宽度', height: '图片高度', steps: '采样步数', cfg: '提示词强度', shift: '偏移', textDevice: '文本编码器设备', tickSec: '检查间隔（秒）', minEventGapSec: '事件最小间隔（秒）', morningAt: '早安时间（HH:MM）', nightAt: '晚安时间（HH:MM）', mumuDir: 'MuMu 安装目录', vmIndex: '模拟器实例序号', bootTimeoutSec: '启动等待上限（秒）' }
 
 export function completeConfig(id: string, defaults: object, ui: WorldWebUiDecl, guide: PanelGuide): ConfigGroup[] {
   const prefix = `worlds.${id}.`
   const seen = new Set<string>(), manual: string[] = []
-  const config: ConfigGroup[] = (ui.config ?? []).filter(group => group.id !== `world:${id}.usage`).map(group => ({ ...group, schema: { ...group.schema, properties: Object.fromEntries(Object.entries(group.schema.properties).filter(([key]) => key !== prefix + 'enabled' && !guide.omit?.includes(key.slice(prefix.length)) && !privateField(key.slice(prefix.length))).map(([key, prop]) => {
+  const config: ConfigGroup[] = (ui.config ?? []).filter(group => group.id !== `world:${id}.usage`).map(group => ({ ...group, schema: { ...group.schema, properties: Object.fromEntries(Object.entries(group.schema.properties).filter(([key]) => key !== prefix + 'enabled' && !privateField(key.slice(prefix.length))).map(([key, prop]) => {
     seen.add(key)
-    const path = key.slice(prefix.length)
-    const leaf = path.split('.').at(-1)!
-    return [key, { 'x-hot': false, ...prop, ...(prop.title === leaf && labels[leaf] ? { title: labels[leaf] } : {}), ...guide.fields?.[path], ...(guide.remount?.includes(path) ? { 'x-hot': false, description: `${prop.description ?? ''} 保存后重新挂载本扩展生效。` } : {}) }]
+    return [key, { 'x-hot': false, ...prop }]
   })) } }))
   const additional: Record<string, ConfigProperty> = {}
   const visit = (value: object, base = '') => {
     for (const [key, item] of Object.entries(value)) {
       const path = base ? `${base}.${key}` : key, full = prefix + path
       // Root activation belongs to the host; a stale config form must never overwrite it.
-      if (path === 'enabled' || guide.omit?.includes(path)) continue
+      if (path === 'enabled') continue
       if (privateField(path)) { manual.push(`${path}（凭据仅在部署侧维护，面板不显示）`); continue }
       if (seen.has(full)) continue
       let type: ConfigProperty['type'] | undefined
       if (typeof item === 'string' || typeof item === 'boolean') type = typeof item as 'string' | 'boolean'
       else if (typeof item === 'number' && Number.isFinite(item)) type = 'number'
-      if (type) additional[full] = { type, title: labels[key] ?? key, 'x-hot': false, ...guide.fields?.[path] }
+      if (type) additional[full] = { type, title: key, 'x-hot': false }
       else if (item && typeof item === 'object' && !Array.isArray(item) && Object.keys(item).length) visit(item, path)
       else manual.push(path)
     }

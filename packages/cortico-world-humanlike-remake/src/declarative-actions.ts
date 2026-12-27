@@ -65,7 +65,7 @@ export interface RuleStepReceipt {
 }
 
 /** 一次规则执行的结论。 */
-export interface RuleExecutionResult {
+interface RuleExecutionResult {
   /**
    * clean：全部计划步骤都已执行（或没有命中）；
    * skipped：计划跑完，但有步骤被策略跳过或解释器触及上限；

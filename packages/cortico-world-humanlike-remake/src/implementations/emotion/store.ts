@@ -18,7 +18,6 @@ import {
   clampRetentionDays,
   recordOf,
   saveState,
-  sceneOf,
   type SceneName,
 } from '../shared.ts';
 import {
@@ -32,10 +31,8 @@ import {
 } from '../scope-bridge.ts';
 import {
   AXIS_KEYS,
-  activeAxes,
   axisMapOf,
   band,
-  decayedValue,
   snapshotAxes,
   type ActiveAxis,
   type AxisKey,
@@ -184,7 +181,7 @@ function regulationOf(value: unknown): RegulationLogEntry | undefined {
 }
 
 /** 读档结果：可用档案 + 被丢弃时的原因（工具回执要说明）。 */
-export interface EmotionArchive {
+interface EmotionArchive {
   readonly data: EmotionData;
   readonly discarded?: string;
 }
@@ -326,15 +323,6 @@ export function memoryDataScopeOf(memory: EmotionMemory, pack: string): ScopeDes
  */
 export function personDataScopeOf(person: Pick<PersonEmotion, 'id' | 'scope'>, pack: string): ScopeDescriptor {
   return entryScopeOf(pack, person, { sessionKey: `private:${person.id}`, personId: person.id });
-}
-
-/** 墓碑的范围：与记忆同口径，只用于统计。 */
-export function tombstoneDataScopeOf(tombstone: EmotionTombstone, pack: string): ScopeDescriptor {
-  return entryScopeOf(pack, tombstone, {
-    ...(tombstone.channel === undefined ? {} : { channel: tombstone.channel }),
-    ...(tombstone.personId === undefined ? {} : { personId: tombstone.personId }),
-    ...(tombstone.groupId === undefined ? {} : { groupId: tombstone.groupId }),
-  });
 }
 
 /** 情绪记忆在当前作用域是否可见（保留期与墓碑由同一判定处理）。 */
@@ -494,7 +482,7 @@ export function tokenizeEmotion(text: string): string[] {
  * 「先提哪件」，显著度只在同分时偏向当时起伏更大的事件；三者相加为 1，
  * 便于解释分数。查询有词而一个都没命中时直接 0：不允许不相干也凑够 k 条。
  */
-export function memoryScore(
+function memoryScore(
   memory: EmotionMemory,
   queryTokens: readonly string[],
   now: number,
@@ -509,7 +497,7 @@ export function memoryScore(
 }
 
 /** 检索的最低相关度：低于它不返回，也不在附注里说「想起」。 */
-export const EMOTION_RECALL_MIN_SCORE = 0.2;
+const EMOTION_RECALL_MIN_SCORE = 0.2;
 
 /**
  * 按相关度排序的记忆。没有可用查询词时返回空数组：
@@ -543,7 +531,7 @@ export function rankMemories(
 export const EMOTION_EXPORT_MAX = 200;
 
 /** 导出里的记忆：轴上保留三位小数（数据出口），检索与普通回执仍只给档位词。 */
-export interface EmotionExportMemory extends Omit<EmotionMemory, 'axes'> {
+interface EmotionExportMemory extends Omit<EmotionMemory, 'axes'> {
   readonly axes: Record<string, number>;
 }
 

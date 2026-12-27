@@ -28,7 +28,7 @@ import { isFingerprint } from './fingerprint.ts';
 import { isSemver } from './semver.ts';
 
 /** 版柜里的一块版。同一个版号可以有多块版，各按指纹区分。 */
-export interface TemplateVersion {
+interface TemplateVersion {
   readonly ref: string;
   readonly packId: string;
   readonly name: string;
@@ -46,7 +46,7 @@ export interface TemplateRegistry {
   readonly pins: Readonly<Record<string, string>>;
 }
 
-export interface TemplateRegistrySnapshot {
+interface TemplateRegistrySnapshot {
   readonly registry: TemplateRegistry;
   readonly error?: string;
 }
@@ -150,7 +150,7 @@ export function writeTemplateRegistry(dataDir: string, registry: TemplateRegistr
 /* ── 认版 ───────────────────────────────────────────────────────── */
 
 /** 同一块版 / 同名不同版 / 新的一块版。 */
-export type TemplateMatch = 'same' | 'conflict' | 'fresh';
+type TemplateMatch = 'same' | 'conflict' | 'fresh';
 
 export interface TemplateCandidate {
   readonly ref: string;
@@ -166,7 +166,7 @@ export interface TemplateCandidate {
 }
 
 /** 一个版号下的全部版，新的在前（登记时间倒序，同时间按指纹）。 */
-export function versionsOfRef(registry: TemplateRegistry, ref: string): TemplateVersion[] {
+function versionsOfRef(registry: TemplateRegistry, ref: string): TemplateVersion[] {
   return registry.versions
     .filter((item) => item.ref === ref)
     .sort((a, b) =>

@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { readJsonFile } from './io.ts';
 import { isRecord } from './util.ts';
 
-export interface RiskWorld {
+interface RiskWorld {
   readonly id: string;
   readonly title: string;
   readonly risk: string;

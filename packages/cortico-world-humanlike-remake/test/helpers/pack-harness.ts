@@ -309,6 +309,129 @@ export function familyInvokePanel(h: PackHarness, method: string, args: unknown[
   return invoke('authorization', method, args);
 }
 
+/** 家族夹具的差异面：包身份、模块 id、临时目录前缀与默认报错文案。 */
+export interface FamilyFixtureSpec extends FamilyPackSpec {
+  readonly moduleId: string;
+  readonly dataDirPrefix: string;
+  readonly botDirPrefix: string;
+  readonly fetchError: string;
+  readonly modelError: string;
+}
+
+export interface FamilyFixtureOptions extends FamilySettingsOptions {
+  readonly activePack?: string;
+  readonly clock?: Clock;
+  readonly start?: boolean;
+  readonly events?: Parameters<typeof makeFakeHost>[0];
+}
+
+export interface FamilyFixture {
+  readonly harness: (t: TestContext, options?: FamilyFixtureOptions) => Promise<FamilyHarness>;
+  readonly ask: (h: FamilyHarness, text: string, options: FamilyAskOptions) => Promise<string | null>;
+  readonly askPrivate: (h: FamilyHarness, text: string, at?: Date) => Promise<string | null>;
+  readonly askPrivateB: (h: FamilyHarness, text: string, at?: Date) => Promise<string | null>;
+  readonly askGroup: (
+    h: FamilyHarness,
+    text: string,
+    sender?: string,
+    at?: Date,
+  ) => Promise<string | null>;
+  readonly exec: (
+    h: FamilyHarness,
+    toolId: string,
+    args?: Record<string, unknown>,
+    overrides?: FamilyExecOverrides,
+  ) => Promise<string | ToolOutcome>;
+  readonly invokePanel: (h: FamilyHarness, method: string, args?: unknown[]) => Promise<unknown>;
+  readonly panel: (h: FamilyHarness, method: string, args?: unknown[]) => Promise<unknown>;
+  readonly authorizeAndExec: (
+    h: FamilyHarness,
+    toolId: string,
+    args: Record<string, unknown>,
+    overrides?: FamilyExecOverrides,
+  ) => Promise<{ readonly before: string; readonly after: string }>;
+}
+
+const FAMILY_SESSION_A = 'sess-a';
+const FAMILY_SESSION_B = 'sess-b';
+const FAMILY_GROUP_SESSION = 'sess-g';
+
+/** 家族包夹具的共用生成器；各家族只填差异面。 */
+export function createFamilyFixture(spec: FamilyFixtureSpec): FamilyFixture {
+  const packSpec: FamilyPackSpec = {
+    packId: spec.packId,
+    packVersion: spec.packVersion,
+    readTools: spec.readTools,
+    defaultScopes: spec.defaultScopes,
+  };
+  const harness = (t: TestContext, options: FamilyFixtureOptions = {}): Promise<FamilyHarness> =>
+    familyPackHarness(t, {
+      ...packSpec,
+      dataDirPrefix: spec.dataDirPrefix,
+      botDirPrefix: spec.botDirPrefix,
+      fetchError: spec.fetchError,
+      modelError: spec.modelError,
+      ...options,
+    });
+  const ask = (h: FamilyHarness, text: string, options: FamilyAskOptions): Promise<string | null> =>
+    familyAsk(h, text, options);
+  const askPrivate = (h: FamilyHarness, text: string, at?: Date): Promise<string | null> =>
+    ask(h, text, {
+      senderKey: 'private:u-a',
+      sessionKey: FAMILY_SESSION_A,
+      sender: 'u-a',
+      ...(at === undefined ? {} : { at }),
+    });
+  const askPrivateB = (h: FamilyHarness, text: string, at?: Date): Promise<string | null> =>
+    ask(h, text, {
+      senderKey: 'private:u-b',
+      sessionKey: FAMILY_SESSION_B,
+      sender: 'u-b',
+      ...(at === undefined ? {} : { at }),
+    });
+  const askGroup = (
+    h: FamilyHarness,
+    text: string,
+    sender = 'u-b',
+    at?: Date,
+  ): Promise<string | null> =>
+    ask(h, text, {
+      senderKey: 'group:g1',
+      sessionKey: FAMILY_GROUP_SESSION,
+      sender,
+      ...(at === undefined ? {} : { at }),
+    });
+  const exec = (
+    h: FamilyHarness,
+    toolId: string,
+    args: Record<string, unknown> = {},
+    overrides: FamilyExecOverrides = {},
+  ): Promise<string | ToolOutcome> =>
+    familyExec(h, packSpec, spec.moduleId, toolId, args, overrides);
+  return {
+    harness,
+    ask,
+    askPrivate,
+    askPrivateB,
+    askGroup,
+    exec,
+    invokePanel: (h, method, args = []) => familyInvokePanel(h, method, args),
+    panel: (h, method, args = []) => {
+      const invoke = h.world.webUi().invoke;
+      if (invoke === undefined) throw new Error('壳没有面板 RPC');
+      return invoke(spec.moduleId, method, args);
+    },
+    authorizeAndExec: (h, toolId, args, overrides = {}) =>
+      familyAuthorizeAndExec(
+        h,
+        (id, innerArgs, innerOverrides) => exec(h, id, innerArgs, innerOverrides),
+        toolId,
+        args,
+        overrides,
+      ),
+  };
+}
+
 /**
  * B/C 级工具的完整确认流程：先拿待确认请求，再经面板确认，最后换新 operationId 执行。
  * overrides.operationId 作为前缀，避开「operationId 已用于另一次调用」的去重拒绝。

@@ -13,7 +13,7 @@
  */
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import type { FetchPort } from '../registry.ts';
-import { messageOf } from '../util.ts';
+import { isRecord, messageOf } from '../util.ts';
 import {
   guardedRequest,
   hubResult,
@@ -40,7 +40,7 @@ import {
 } from './types.ts';
 
 /** 随机来源；测试注入固定值，生产用 node:crypto。 */
-export interface PairingEntropy {
+interface PairingEntropy {
   uuid(): string;
   bytes(length: number): Uint8Array;
 }
@@ -50,7 +50,7 @@ const SYSTEM_ENTROPY: PairingEntropy = {
   bytes: (length) => new Uint8Array(randomBytes(length)),
 };
 
-export interface FfaPairingOptions {
+interface FfaPairingOptions {
   /** 活配置：每次操作重新读取，热改立即生效。 */
   readonly config: () => Partial<FfaPairingConfig> | undefined;
   readonly fetch: FetchPort;
@@ -83,7 +83,7 @@ interface ConfirmedCandidate {
   readonly credential: FfaInstallationCredential;
 }
 
-export interface PairingBeginView {
+interface PairingBeginView {
   readonly status: 'waiting';
   readonly code: string;
   readonly url: string;
@@ -91,7 +91,7 @@ export interface PairingBeginView {
   readonly notice: string;
 }
 
-export interface PairingApprovedView {
+interface PairingApprovedView {
   readonly status: 'approved';
   readonly subject: string;
   readonly expiresAt: number;
@@ -99,7 +99,7 @@ export interface PairingApprovedView {
   readonly notice: string;
 }
 
-export interface PairingSavedView {
+interface PairingSavedView {
   readonly status: 'saved';
   readonly subject: string;
   readonly expiresAt: number;
@@ -107,7 +107,7 @@ export interface PairingSavedView {
   readonly notice: string;
 }
 
-export interface PairingStatusView {
+interface PairingStatusView {
   readonly paired: boolean;
   readonly expired: boolean;
   readonly subject?: string;
@@ -118,19 +118,16 @@ export interface PairingStatusView {
   readonly audienceMatches?: boolean;
 }
 
-export interface PairingReleaseView {
+interface PairingReleaseView {
   readonly status: 'released';
   readonly notice: string;
 }
 
 /** 只读端口：serviceFetch 用它，不接触 pollingSecret 或待确认的令牌。 */
-export interface CredentialPort {
+interface CredentialPort {
   readonly credential: () => FfaInstallationCredential | undefined;
   readonly config: () => FfaPairingConfig;
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 const isPositiveInteger = (value: unknown): value is number =>
   typeof value === 'number' && Number.isInteger(value) && value > 0;

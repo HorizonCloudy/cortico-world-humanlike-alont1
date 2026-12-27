@@ -214,11 +214,6 @@ export class InterestBook {
     this.save()
   }
 
-  pickIdeaForFreeTime(): AgencyIdea | null {
-    this.prune()
-    return chooseIdea(this.data.ideas, this.now()) ?? null
-  }
-
   pauseInterest(id: string, paused: boolean): boolean {
     const now = this.now()
     this.prune(now)

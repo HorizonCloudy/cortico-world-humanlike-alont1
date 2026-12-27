@@ -29,7 +29,7 @@ export interface PresetPreview {
 }
 
 /** 预览用的包形状：模块 id 与工具绑定都来自当前包。 */
-export interface PreviewPack {
+interface PreviewPack {
   readonly modules: readonly {
     readonly id: string;
     readonly tools: readonly PolicyTool[];

@@ -39,8 +39,6 @@ import {
   collectionLimitsOf,
   collectionRowBytes,
   decideScope,
-  formatScope,
-  parseScope,
   parseScopeObject,
   resolveStateValue,
   scopeLabel,
@@ -58,21 +56,28 @@ import {
 import { deletionRefusals, type DataPlanePort } from './data-plane.ts'
 import { integrityError, type RecordIntegrity } from './integrity.ts'
 import type { ImplementationState } from './state.ts'
-import { isRecord, stableJson } from './util.ts'
+import { DAY_MS, isRecord, stableJson } from './util.ts'
+import {
+  isPackLevelScope,
+  objectArg,
+  rejectUnknownKeys,
+  requireWritable,
+  requiredText,
+  sameScope,
+  scopeArg,
+} from './implementations/panel-args.ts'
 
 /** 面板 id；webUi 声明与 webui/client.js 共用。 */
 export const COLLECTIONS_PANEL = 'collections'
 
 /** 索引格式版本。 */
-export const COLLECTION_INDEX_VERSION = 1
+const COLLECTION_INDEX_VERSION = 1
 
 /** 行载荷格式版本。 */
-export const COLLECTION_ROW_VERSION = 1
+const COLLECTION_ROW_VERSION = 1
 
 /** 行键哈希的长度（十六进制字符）。 */
-export const COLLECTION_KEY_HASH_LENGTH = 24
-
-const DAY_MS = 86_400_000
+const COLLECTION_KEY_HASH_LENGTH = 24
 
 /* ── 形状 ───────────────────────────────────────────────────────── */
 
@@ -83,7 +88,7 @@ export interface CollectionBinding {
 }
 
 /** 索引的一条：行键、行 id、原始作用域、写入时刻与字节数（不含行内容）。 */
-export interface CollectionIndexEntry {
+interface CollectionIndexEntry {
   readonly key: string
   readonly id: string
   readonly scope: ScopeDescriptor
@@ -92,7 +97,7 @@ export interface CollectionIndexEntry {
 }
 
 /** 面板 / 导出用的一行（值已过范围判定）。 */
-export interface CollectionRowView {
+interface CollectionRowView {
   readonly id: string
   readonly fields: CollectionRow
   readonly scope: ScopeDescriptor
@@ -101,13 +106,13 @@ export interface CollectionRowView {
 }
 
 /** 读一行的结果：区分「没有」与「有但不可见」，不可见不带字段。 */
-export type CollectionRowRead =
+type CollectionRowRead =
   | { readonly kind: 'missing'; readonly reason?: string }
   | { readonly kind: 'stored'; readonly visible: false; readonly at: number; readonly reason: string }
   | { readonly kind: 'stored'; readonly visible: true; readonly row: CollectionRowView }
 
 /** 一页：行、下一页游标（没有更多就不给）与本次检查过的索引条数。 */
-export interface CollectionPage {
+interface CollectionPage {
   readonly rows: readonly CollectionRowView[]
   readonly nextCursor?: string
   readonly scanned: number
@@ -121,24 +126,24 @@ export interface CollectionUsage {
 }
 
 /** 用量读取器：World 扫目录；单测给假计数。 */
-export type CollectionUsageReader = () => CollectionUsage
+type CollectionUsageReader = () => CollectionUsage
 
 /** 导出的一段：集合与它导出的行。 */
-export interface CollectionExportSection {
+interface CollectionExportSection {
   readonly module: string
   readonly collection: string
   readonly rows: readonly CollectionRowView[]
 }
 
 /** 导出结果：行、字节数与是否被导出上限截断。 */
-export interface CollectionExportResult {
+interface CollectionExportResult {
   readonly sections: readonly CollectionExportSection[]
   readonly bytes: number
   readonly truncated: boolean
   readonly reason?: string
 }
 
-export interface DeclarativeCollectionOptions {
+interface DeclarativeCollectionOptions {
   readonly packId: string
   readonly moduleId: string
   readonly declarations: readonly CollectionDeclaration[]
@@ -180,12 +185,6 @@ interface CollectionRowFile {
 
 const badArchive = (reason: string): Error => new Error(`集合存档不可用：${reason}`)
 
-const sameScope = (a: ScopeDescriptor, b: ScopeDescriptor): boolean =>
-  formatScope(a) === formatScope(b)
-
-const isPackLevelScope = (scope: ScopeDescriptor): boolean =>
-  scope.location === undefined && scope.session === undefined && scope.subject === undefined
-
 /** 拒绝原因只带规则名，不回显作用域里的任何 id。 */
 function safeReason(decision: ScopeDecision): string {
   return decision.allowed ? '按作用域不可见' : `按作用域不可见（${decision.rule}）`
@@ -212,7 +211,7 @@ export function collectionValueName(collectionName: string, key: string): string
 }
 
 /** 墓碑用的稳定 id：包/模块/集合/行键，只进 HMAC，不落明文。 */
-export function collectionTombstoneId(
+function collectionTombstoneId(
   packId: string,
   moduleId: string,
   collectionName: string,
@@ -222,7 +221,7 @@ export function collectionTombstoneId(
 }
 
 /** 行 id：壳生成的 16 位十六进制。 */
-export function newCollectionRowId(): string {
+function newCollectionRowId(): string {
   return randomBytes(8).toString('hex')
 }
 
@@ -912,14 +911,14 @@ export class DeclarativeCollectionStore {
 /* ── 集合动作（#53 / #54） ─────────────────────────────────────── */
 
 /** 动作执行时的上下文：工具入参与当前状态快照。 */
-export interface CollectionActionContext {
+interface CollectionActionContext {
   readonly args?: Readonly<Record<string, unknown>>
   readonly states: Readonly<Record<string, unknown>>
   readonly stateDeclarations: ReadonlyMap<string, StateDeclaration>
 }
 
 /** 动作执行结果：成功带一行回执文本；失败给不泄露作用域 id 的原因。 */
-export type CollectionActionOutcome =
+type CollectionActionOutcome =
   | { readonly ok: true; readonly text: string }
   | { readonly ok: false; readonly reason: string }
 
@@ -929,9 +928,9 @@ export interface CollectionActionPort {
 }
 
 /** 单行回显的字符上限：回执里不塞整行大字段。 */
-export const COLLECTION_RECEIPT_ROW_MAX = 160
+const COLLECTION_RECEIPT_ROW_MAX = 160
 /** 一次 get / list 回显的最大行数。 */
-export const COLLECTION_RECEIPT_ROWS_MAX = 5
+const COLLECTION_RECEIPT_ROWS_MAX = 5
 
 const valueText = (value: unknown): string =>
   typeof value === 'string' ? value : JSON.stringify(value) ?? String(value)
@@ -942,7 +941,7 @@ function truncate(value: string, max: number): string {
 }
 
 /** 解析一个值规格：字面量原样；input / state / template 从上下文取。 */
-export function resolveCollectionValueSpec(
+function resolveCollectionValueSpec(
   spec: CollectionValueSpec,
   context: CollectionActionContext,
 ): unknown {
@@ -1063,7 +1062,7 @@ export function collectionActionPortOf(store: DeclarativeCollectionStore): Colle
 
 /* ── 面板 ───────────────────────────────────────────────────────── */
 
-export interface CollectionsPanelEnvironment {
+interface CollectionsPanelEnvironment {
   readonly packId: string
   readonly bindings: readonly CollectionBinding[]
   readonly now: () => number
@@ -1080,42 +1079,6 @@ export interface CollectionsPanelEnvironment {
   readonly retentionDays?: number
   /** 本包用量（行数上界与字节数）。 */
   readonly usage: CollectionUsageReader
-}
-
-function requireWritable(env: CollectionsPanelEnvironment, moduleId: string): void {
-  const blocked = env.writeBlocked()
-  if (blocked !== undefined) throw new Error(`集合操作被拒：${blocked}`)
-  const disabled = env.moduleBlocked(moduleId)
-  if (disabled !== undefined) {
-    throw new Error(`集合操作被拒：${disabled}。停用期间只保留只读查询，重新启用后再操作。`)
-  }
-}
-
-function scopeArg(raw: unknown, packId: string): ScopeDescriptor {
-  if (raw === undefined) return { pack: packId }
-  const parsed = parseScope(raw)
-  if (!parsed.ok) throw new Error(`作用域不合法：${parsed.reason}`)
-  if (parsed.scope.pack !== packId) {
-    throw new Error(`作用域属于包 ${parsed.scope.pack}，当前是 ${packId}：不跨包`)
-  }
-  return parsed.scope
-}
-
-function objectArg(value: unknown, method: string): Record<string, unknown> {
-  if (!isRecord(value)) throw new Error(`${method} 需要一个参数对象`)
-  return value
-}
-
-function rejectUnknownKeys(record: Record<string, unknown>, allowed: readonly string[], method: string): void {
-  for (const key of Object.keys(record).sort()) {
-    if (!allowed.includes(key)) throw new Error(`${method} 不认识参数：${key}`)
-  }
-}
-
-function requiredText(record: Record<string, unknown>, key: string): string {
-  const value = record[key]
-  if (typeof value !== 'string' || value.trim() === '') throw new Error(`${key} 必须是非空字符串`)
-  return value.trim()
 }
 
 function bindingOf(
@@ -1284,7 +1247,7 @@ export function invokeCollectionsPanel(
     const record = objectArg(arg, method)
     rejectUnknownKeys(record, ['module', 'collection', 'value', 'scope', 'confirmPack'], method)
     const binding = bindingOf(env, requiredText(record, 'module'), requiredText(record, 'collection'))
-    requireWritable(env, binding.moduleId)
+    requireWritable(env, binding.moduleId, '集合')
     const request = scopeArg(record['scope'], env.packId)
     if (isPackLevelScope(request) && record['confirmPack'] !== true) {
       throw new Error('包级范围只读：请给出更窄的 scope（位置/会话/主体），或显式 confirmPack')
@@ -1298,7 +1261,7 @@ export function invokeCollectionsPanel(
     const record = objectArg(arg, method)
     rejectUnknownKeys(record, ['module', 'collection', 'id', 'value', 'scope', 'confirmPack'], method)
     const binding = bindingOf(env, requiredText(record, 'module'), requiredText(record, 'collection'))
-    requireWritable(env, binding.moduleId)
+    requireWritable(env, binding.moduleId, '集合')
     const request = scopeArg(record['scope'], env.packId)
     if (isPackLevelScope(request) && record['confirmPack'] !== true) {
       throw new Error('包级范围只读：请给出更窄的 scope（位置/会话/主体），或显式 confirmPack')
@@ -1312,7 +1275,7 @@ export function invokeCollectionsPanel(
     const record = objectArg(arg, method)
     rejectUnknownKeys(record, ['module', 'collection', 'id', 'scope', 'confirmPack'], method)
     const binding = bindingOf(env, requiredText(record, 'module'), requiredText(record, 'collection'))
-    requireWritable(env, binding.moduleId)
+    requireWritable(env, binding.moduleId, '集合')
     const request = scopeArg(record['scope'], env.packId)
     if (isPackLevelScope(request) && record['confirmPack'] !== true) {
       throw new Error('包级范围只读：请给出更窄的 scope（位置/会话/主体），或显式 confirmPack')
@@ -1340,7 +1303,7 @@ export function invokeCollectionsPanel(
     let deleted = 0
     const refused: string[] = []
     for (const binding of bindings) {
-      requireWritable(env, binding.moduleId)
+      requireWritable(env, binding.moduleId, '集合')
       const store = storeOf(env, binding, request, record['confirmPack'] === true)
       for (const entry of store.readIndex(binding.declaration)) {
         if (exactScope !== undefined && !sameScope(entry.scope, exactScope)) continue
@@ -1417,7 +1380,7 @@ export function invokeCollectionsPanel(
     let removed = 0
     // 清理不看 panel：面板隐藏的集合也有保留期，否则旧行永远占着条数与字节上限。
     for (const binding of env.bindings) {
-      requireWritable(env, binding.moduleId)
+      requireWritable(env, binding.moduleId, '集合')
       const store = storeOf(env, binding, request, record['confirmPack'] === true)
       removed += store.sweep()
     }

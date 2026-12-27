@@ -84,7 +84,7 @@ const CUSTOM_STORE_KEY = 'data.custom.json';
 
 /* ── 计划形状 ──────────────────────────────────────────────────── */
 
-export interface PlannedFile extends LegacyDataFile {
+interface PlannedFile extends LegacyDataFile {
   readonly content: Buffer;
 }
 
@@ -106,7 +106,7 @@ export interface LegacyPlan {
   readonly summary: string;
 }
 
-export interface LegacyMappingInput {
+interface LegacyMappingInput {
   readonly source: LegacySource;
   readonly packId: string;
   readonly ledger: AuthorizationLedger;
@@ -119,7 +119,7 @@ export interface LegacyMappingInput {
   readonly now: Date;
 }
 
-export type LegacyPlanResult =
+type LegacyPlanResult =
   | { readonly ok: true; readonly plan: LegacyPlan }
   | { readonly ok: false; readonly error: string };
 

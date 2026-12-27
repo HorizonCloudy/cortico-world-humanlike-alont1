@@ -51,7 +51,7 @@ import type { ImplementationState } from './state.ts'
 import type { StateWriteObserver } from './declarative-state.ts'
 
 /** 构建声明式工具运行时所需的全部环境；由 World 注入。 */
-export interface DeclarativeToolEnv {
+interface DeclarativeToolEnv {
   readonly packId: string
   readonly moduleId: string
   readonly tool: DeclarativeTool
@@ -211,7 +211,7 @@ export function declarativeToolImplementation(env: DeclarativeToolEnv): Register
  * 回执正文：模板在前、逐步汇总在后，汇总永远不被模板吞掉。
  * 模板先按模板上限截断；整段再按回执上限截断时优先保住汇总。
  */
-export function composeReceipt(template: string, summary: string, limits: ToolLimits): string {
+function composeReceipt(template: string, summary: string, limits: ToolLimits): string {
   const summaryText = truncateText(summary, limits.maxReceiptChars)
   const room = Math.max(
     0,

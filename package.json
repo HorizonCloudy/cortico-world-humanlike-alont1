@@ -53,7 +53,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "demo": "tsx scripts/demo.ts",
-    "pretest": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify",
+    "pretest": "pnpm run build:console",
     "test": "tsx --test test/*.test.ts",
     "build:console": "esbuild src/console/client.ts --bundle --format=esm --outfile=dist/console.js --minify",
     "describe:local": "tsx scripts/describe.ts",
@@ -61,7 +61,7 @@
     "check:ui": "node scripts/check-ui.mjs",
     "check:layout": "node --import tsx scripts/check-layout.mjs",
     "check:public-text": "node scripts/check-public-text.mjs",
-    "check:calendar": "node scripts/check-calendar.mjs",
+    "check:calendar": "node scripts/gate.mjs --offset 190",
     "gate": "node scripts/gate.mjs",
     "pr:ready": "node scripts/pr-ready.mjs",
     "ledger": "node scripts/workflow-ledger.mjs",

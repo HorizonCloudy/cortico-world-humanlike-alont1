@@ -122,7 +122,7 @@ export function deskForward(args: readonly unknown[]): DeskForward {
 }
 
 /** 「等你」里的一张卡。壳给内容，浏览器只渲染。 */
-export interface DeskWaitingItem {
+interface DeskWaitingItem {
   /** 稳定键：同一件事刷新后还是同一张卡。 */
   readonly key: string;
   /** 决策卡 id（DESK_CARDS 里的一条）。 */

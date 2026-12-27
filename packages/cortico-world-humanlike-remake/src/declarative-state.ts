@@ -29,7 +29,6 @@ import {
   decideScope,
   deriveStateScope,
   formatScope,
-  parseScope,
   parseScopeObject,
   resolveStateValue,
   scopeLabel,
@@ -43,21 +42,28 @@ import { deletionRefusals, type DataPlanePort } from './data-plane.ts'
 import { integrityError, type RecordIntegrity } from './integrity.ts'
 import { ScopedState, SCOPED_STATE_VERSION } from './scoped-state.ts'
 import type { ImplementationState } from './state.ts'
-import { isRecord, stableJson } from './util.ts'
+import { DAY_MS, isRecord, stableJson } from './util.ts'
+import {
+  isPackLevelScope,
+  objectArg,
+  rejectUnknownKeys,
+  requireWritable,
+  requiredText,
+  sameScope,
+  scopeArg,
+} from './implementations/panel-args.ts'
 
 /** 面板 id；webUi 声明与 webui/client.js 共用。 */
 export const STATE_PANEL = 'state'
 
 /** 索引格式版本。 */
-export const STATE_INDEX_VERSION = 1
+const STATE_INDEX_VERSION = 1
 
 /** 值载荷格式版本。 */
-export const STATE_PAYLOAD_VERSION = 1
+const STATE_PAYLOAD_VERSION = 1
 
 /** 作用域哈希的长度（十六进制字符）：文件名短，又有 96 位抗碰撞余量。 */
-export const STATE_SCOPE_HASH_LENGTH = 24
-
-const DAY_MS = 86_400_000
+const STATE_SCOPE_HASH_LENGTH = 24
 
 /** 一条声明绑定到它的模块：状态名只在模块命名空间内唯一。 */
 export interface StateBinding {
@@ -68,7 +74,7 @@ export interface StateBinding {
 }
 
 /** 机器状态的归属信息：面板只做判据，不做机器判定。 */
-export interface MachineStateOwner {
+interface MachineStateOwner {
   readonly id: string
   readonly initial: string
   readonly states: readonly string[]
@@ -96,14 +102,14 @@ export type StateArchiveRead =
     }
 
 /** 索引的一条：作用域键（哈希）与它的原始作用域、写入时刻。 */
-export interface StateIndexEntry {
+interface StateIndexEntry {
   readonly key: string
   readonly scope: ScopeDescriptor
   readonly at: number
 }
 
 /** 面板 / 导出用的一条已存状态（值已过范围判定）。 */
-export interface StateStoredEntry {
+interface StateStoredEntry {
   readonly module: string
   readonly name: string
   readonly scope: ScopeDescriptor
@@ -115,7 +121,7 @@ export interface StateStoredEntry {
 }
 
 /** 读一条状态的结果：值、是否用默认值、是否可见与原因。 */
-export interface StateReadResult {
+interface StateReadResult {
   readonly value: unknown
   readonly usedDefault: boolean
   readonly visible: boolean
@@ -141,7 +147,7 @@ export interface StateWriteNotice {
 
 export type StateWriteObserver = (notice: StateWriteNotice) => void
 
-export interface DeclarativeStateOptions {
+interface DeclarativeStateOptions {
   readonly packId: string
   readonly moduleId: string
   readonly declarations: readonly StateDeclaration[]
@@ -191,7 +197,7 @@ export function stateValueName(declarationName: string, key: string): string {
 }
 
 /** 墓碑用的稳定 id：包/模块/声明/作用域键，只进 HMAC，不落明文。 */
-export function stateTombstoneId(
+function stateTombstoneId(
   packId: string,
   moduleId: string,
   declarationName: string,
@@ -204,11 +210,6 @@ export function stateTombstoneId(
 function payloadText(value: unknown): string {
   return stableJson(value)
 }
-
-const sameScope = (a: ScopeDescriptor, b: ScopeDescriptor): boolean => formatScope(a) === formatScope(b)
-
-const isPackLevelScope = (scope: ScopeDescriptor): boolean =>
-  scope.location === undefined && scope.session === undefined && scope.subject === undefined
 
 export class DeclarativeStateStore {
   private readonly options: DeclarativeStateOptions
@@ -814,46 +815,6 @@ export interface StatePanelEnvironment {
   readonly observer?: StateWriteObserver
 }
 
-function requireWritable(env: StatePanelEnvironment, moduleId: string): void {
-  const blocked = env.writeBlocked()
-  if (blocked !== undefined) throw new Error(`状态操作被拒：${blocked}`)
-  const disabled = env.moduleBlocked(moduleId)
-  if (disabled !== undefined) {
-    throw new Error(`状态操作被拒：${disabled}。停用期间只保留只读查询，重新启用后再操作。`)
-  }
-}
-
-function scopeArg(raw: unknown, packId: string): ScopeDescriptor {
-  if (raw === undefined) return { pack: packId }
-  const parsed = parseScope(raw)
-  if (!parsed.ok) throw new Error(`作用域不合法：${parsed.reason}`)
-  if (parsed.scope.pack !== packId) {
-    throw new Error(`作用域属于包 ${parsed.scope.pack}，当前是 ${packId}：不跨包`)
-  }
-  return parsed.scope
-}
-
-function objectArg(value: unknown, method: string): Record<string, unknown> {
-  if (!isRecord(value)) throw new Error(`${method} 需要一个参数对象`)
-  return value
-}
-
-function rejectUnknownKeys(
-  record: Record<string, unknown>,
-  allowed: readonly string[],
-  method: string,
-): void {
-  for (const key of Object.keys(record).sort()) {
-    if (!allowed.includes(key)) throw new Error(`${method} 不认识参数：${key}`)
-  }
-}
-
-function requiredText(record: Record<string, unknown>, key: string): string {
-  const value = record[key]
-  if (typeof value !== 'string' || value.trim() === '') throw new Error(`${key} 必须是非空字符串`)
-  return value.trim()
-}
-
 function bindingOf(env: StatePanelEnvironment, moduleId: string, name: string): StateBinding {
   const binding = env.bindings.find(
     (item) => item.moduleId === moduleId && item.declaration.name === name,
@@ -1049,7 +1010,7 @@ export function invokeStatePanel(
     if (binding.machine !== undefined) {
       throw new Error(`机器状态 ${moduleId}/${name} 只由机器解释器写：面板不能设置`)
     }
-    requireWritable(env, moduleId)
+    requireWritable(env, moduleId, '状态')
     if (!binding.declaration.panel) {
       throw new Error(`状态 ${moduleId}/${name} 不在面板显示，不能从面板调整`)
     }
@@ -1086,7 +1047,7 @@ export function invokeStatePanel(
         `机器状态 ${moduleId}/${name} 不能从面板重置：要永久删除请用 delete（会写墓碑，机器之后停在初始状态只读）`,
       )
     }
-    requireWritable(env, moduleId)
+    requireWritable(env, moduleId, '状态')
     const request = scopeArg(record['scope'], env.packId)
     const store = storeOf(env, moduleId, request)
     const derived = store.derive(binding.declaration)
@@ -1131,7 +1092,7 @@ export function invokeStatePanel(
         )
         continue
       }
-      requireWritable(env, binding.moduleId)
+      requireWritable(env, binding.moduleId, '状态')
       const store = storeOf(env, binding.moduleId, request)
       for (const entry of store.readIndex(binding.declaration)) {
         if (exactScope !== undefined && !sameScope(entry.scope, exactScope)) continue
@@ -1200,7 +1161,7 @@ export function invokeStatePanel(
     let removed = 0
     let machineRemoved = 0
     for (const [moduleId, moduleBindings] of groupByModule(env.bindings)) {
-      requireWritable(env, moduleId)
+      requireWritable(env, moduleId, '状态')
       const store = storeOf(env, moduleId, request, record['confirmPack'] === true)
       // 机器状态也受保留期约束：记下清理前的条数，回执里如实分开报。
       const machineBefore = moduleBindings

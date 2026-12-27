@@ -9,7 +9,7 @@
  *   私聊里不注入任何私人画像。
  * - 黑名单（人/群）在分析入口就跳过：不建画像、不记词条、不进审核。
  */
-import { personVisibleIn, sceneAllows, sceneOf, speakerScopeOf } from '../shared.ts';
+import { personVisibleIn, speakerScopeOf } from '../shared.ts';
 import { decideEntry, moduleScopeOf, type ModuleScope } from '../scope-bridge.ts';
 import type { DataPlanePort } from '../../data-plane.ts';
 import type { ScopeDescriptor } from 'humanlike-playbook-schema';
@@ -61,7 +61,7 @@ export interface SocialScope extends SocialScopeLike {
   readonly module: ModuleScope;
 }
 
-export interface SocialScopeOptions {
+interface SocialScopeOptions {
   readonly pack?: string;
   readonly now?: number;
   readonly dataPlane?: DataPlanePort;
@@ -149,7 +149,7 @@ export function canSeeGroupProfile(scope: SocialScope, groupId: string): boolean
 }
 
 /** 黑名单原文：竖线/逗号/顿号/分号分隔，去空白去重。 */
-export function optOutIds(raw: unknown): Set<string> {
+function optOutIds(raw: unknown): Set<string> {
   if (typeof raw !== 'string') return new Set();
   return new Set(
     raw

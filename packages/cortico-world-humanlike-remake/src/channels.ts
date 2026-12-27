@@ -8,7 +8,7 @@ import { renderPanelTemplate } from 'humanlike-playbook-schema';
 import type { InjectionChannel, ModuleManifest, TurnPlan } from 'humanlike-playbook-schema';
 
 /** 模块提示词正文；空文件按「没有正文」处理，不注入空白段落。 */
-export function promptTextOf(
+function promptTextOf(
   files: ReadonlyMap<string, string>,
   prompt: string,
 ): string | undefined {
@@ -49,20 +49,4 @@ export function mountedModulesOfChannel(
     if (module !== undefined) out.push(module);
   }
   return out;
-}
-
-/** 某一注入通道的正文集合，按计划里的挂载顺序用空行拼接。 */
-export function channelTexts(
-  modules: readonly ModuleManifest[],
-  files: ReadonlyMap<string, string>,
-  plan: TurnPlan,
-  channel: InjectionChannel,
-  panelOf?: (module: ModuleManifest) => Readonly<Record<string, unknown>> | undefined,
-): string | undefined {
-  const parts: string[] = [];
-  for (const module of mountedModulesOfChannel(modules, plan, channel)) {
-    const text = modulePromptText(module, files, panelOf);
-    if (text !== undefined) parts.push(text);
-  }
-  return parts.length === 0 ? undefined : parts.join('\n\n');
 }

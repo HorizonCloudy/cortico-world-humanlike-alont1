@@ -46,7 +46,7 @@ function isCodeRabbitCheck(check) {
   return /coderabbit/i.test([check.name, check.context, check.workflowName, check.detailsUrl].filter(Boolean).join(' '))
 }
 
-export function checkState(check) {
+function checkState(check) {
   if (check.__typename === 'StatusContext') {
     const state = String(check.state ?? '').toUpperCase()
     if (state === 'SUCCESS') return 'pass'

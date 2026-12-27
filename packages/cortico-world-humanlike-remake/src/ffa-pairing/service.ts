@@ -16,7 +16,7 @@ import {
   type FfaPairingConfig,
 } from './types.ts';
 
-export interface ServicePorts {
+interface ServicePorts {
   readonly config: () => FfaPairingConfig;
   readonly fetch: FetchPort;
   /** 已保存并核验过的安装凭据；没有或过期时返回 undefined 也行，这里再判一次。 */

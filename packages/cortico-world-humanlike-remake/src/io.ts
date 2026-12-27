@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { dirname } from 'node:path';
 import { messageOf } from './util.ts';
 
-export type JsonReadResult =
+type JsonReadResult =
   | { readonly ok: true; readonly value: unknown }
   | { readonly ok: false; readonly missing: boolean; readonly reason: string };
 

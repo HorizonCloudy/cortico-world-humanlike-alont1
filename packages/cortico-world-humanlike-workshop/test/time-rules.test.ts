@@ -6,9 +6,9 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { validatePack, type ModuleManifest, type PackFile } from 'humanlike-playbook-schema'
-import { WORKSHOP_IMPLEMENTATIONS } from '../src/implementations.ts'
+import type { PackFile } from 'humanlike-playbook-schema'
 import { localPartsOf, renderSimulation, simulateConversation } from '../src/simulate.ts'
+import { modulesOf } from './helpers/common.ts'
 
 function files(moduleYaml: string): PackFile[] {
   return [
@@ -48,16 +48,6 @@ const moduleYaml = (extra: string): string =>
     '',
   ].join('\n')
 
-function modulesOf(extra: string): ModuleManifest[] {
-  // 工坊用同一份校验器（WORKSHOP_IMPLEMENTATIONS 是共享内置实现表）。
-  const result = validatePack(
-    { files: files(moduleYaml(extra)) },
-    { implementations: WORKSHOP_IMPLEMENTATIONS },
-  )
-  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
-  return result.ok ? [...result.modules] : []
-}
-
 const DAILY = [
   'timeRules:',
   '  - id: morning',
@@ -80,7 +70,7 @@ const AFTER_STATE = [
 
 test('每天：注入时钟逐轮回放，到点只命中一次', () => {
   const turns = simulateConversation({
-    modules: modulesOf(DAILY),
+    modules: modulesOf(files(moduleYaml(DAILY))),
     timezone: 'UTC',
     turns: [
       { triggers: ['always'], at: '2026-01-05T08:59:00Z' },
@@ -100,7 +90,7 @@ test('每天：注入时钟逐轮回放，到点只命中一次', () => {
 
 test('时区用注入的本地部件：同一绝对时刻在 Asia/Shanghai 是 09:00', () => {
   const turns = simulateConversation({
-    modules: modulesOf(DAILY),
+    modules: modulesOf(files(moduleYaml(DAILY))),
     timezone: 'Asia/Shanghai',
     turns: [{ triggers: ['always'], at: '2026-01-05T01:00:00Z' }],
   })
@@ -109,7 +99,7 @@ test('时区用注入的本地部件：同一绝对时刻在 Asia/Shanghai 是 0
 
 test('after-state：状态在目标值时起算，满十分钟命中一次', () => {
   const turns = simulateConversation({
-    modules: modulesOf(AFTER_STATE),
+    modules: modulesOf(files(moduleYaml(AFTER_STATE))),
     timezone: 'UTC',
     state: { m1: { mood: 'close' } },
     turns: [
@@ -140,7 +130,7 @@ test('硬限制：maxIntentsPerTick 挡住第二条并给出原因', () => {
     '  maxIntentsPerTick: 1',
   ].join('\n')
   const turns = simulateConversation({
-    modules: modulesOf(rules),
+    modules: modulesOf(files(moduleYaml(rules))),
     timezone: 'UTC',
     turns: [{ triggers: ['always'], at: '2026-01-05T12:00:00Z' }],
   })
@@ -150,7 +140,7 @@ test('硬限制：maxIntentsPerTick 挡住第二条并给出原因', () => {
 
 test('时区不合法：fail-closed，显示被挡原因而不是编造命中', () => {
   const turns = simulateConversation({
-    modules: modulesOf(DAILY),
+    modules: modulesOf(files(moduleYaml(DAILY))),
     timezone: 'Not/AZone',
     turns: [{ triggers: ['always'], at: '2026-01-05T09:00:00Z' }],
   })
@@ -160,7 +150,7 @@ test('时区不合法：fail-closed，显示被挡原因而不是编造命中', 
 
 test('报告文本包含意图、被挡原因与 occurrence', () => {
   const turns = simulateConversation({
-    modules: modulesOf(DAILY),
+    modules: modulesOf(files(moduleYaml(DAILY))),
     timezone: 'UTC',
     turns: [{ triggers: ['always'], at: '2026-01-05T09:00:00Z' }],
   })
@@ -178,7 +168,7 @@ test('localPartsOf：合法时区给部件，非法时区 undefined', () => {
 
 test('时间回放用无上下文计划：at-only 轮也触发，direct_request 模块不被时间触发（审查 M52）', () => {
   // 壳的时间 tick 按 always / speaker_unknown 挂载，与当轮触发词无关。
-  const unknownModules = modulesOf(DAILY).map((module) => ({ ...module, when: ['speaker_unknown'] }))
+  const unknownModules = modulesOf(files(moduleYaml(DAILY))).map((module) => ({ ...module, when: ['speaker_unknown'] }))
   const atOnly = simulateConversation({
     modules: unknownModules,
     timezone: 'UTC',
@@ -186,7 +176,7 @@ test('时间回放用无上下文计划：at-only 轮也触发，direct_request 
   })
   assert.equal(atOnly[0]?.time?.intents.length, 1, '壳会触发它，模拟也要触发')
 
-  const requestModules = modulesOf(DAILY).map((module) => ({ ...module, when: ['direct_request'] }))
+  const requestModules = modulesOf(files(moduleYaml(DAILY))).map((module) => ({ ...module, when: ['direct_request'] }))
   const requested = simulateConversation({
     modules: requestModules,
     timezone: 'UTC',
@@ -198,7 +188,7 @@ test('时间回放用无上下文计划：at-only 轮也触发，direct_request 
 
 test('时钟回拨：这一轮不触发、状态不变，锚点不跟着退', () => {
   const turns = simulateConversation({
-    modules: modulesOf(DAILY),
+    modules: modulesOf(files(moduleYaml(DAILY))),
     timezone: 'UTC',
     turns: [
       { triggers: ['always'], at: '2026-01-06T09:00:00Z' },

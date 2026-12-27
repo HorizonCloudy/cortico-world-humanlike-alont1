@@ -72,7 +72,7 @@ import type { FetchPort } from '../registry.ts';
 import { IMPLEMENTATION_INFOS } from '../registry.ts';
 import type { ResolveHost } from '../implementations/corpus/url.ts';
 import { compareCodePoints } from 'humanlike-playbook-schema';
-import { messageOf } from '../util.ts';
+import { TOKEN_TTL_MS, messageOf } from '../util.ts';
 import { diffLines, diffPacks, summarizePack } from './diff.ts';
 import type { PackPermissionDiff, PackSummary } from './diff.ts';
 import { fingerprintFiles, sameStamp } from './fingerprint.ts';
@@ -117,7 +117,7 @@ export interface PackCurrent extends PackCandidate {
  * 受审代码预览：签名/信任状态、代码文件、隔离级别选择。
  * 只是给人看的决定材料；真正的判定在 reviewBundle 与 apply 的复核里。
  */
-export interface PackReviewSummary {
+interface PackReviewSummary {
   readonly signature: 'valid' | 'not_required';
   readonly trust: 'new' | 'trusted' | 'not_required';
   /** 只在有签名时出现。 */
@@ -238,7 +238,7 @@ export interface PackPlanOptions {
 }
 
 /** apply 的附加确认：隔离级别是安装弹窗里的选择（默认阻断）。 */
-export interface PackApplyOptions {
+interface PackApplyOptions {
   /**
    * 用户在弹窗里选的隔离级别。省略时用保存过的选择；没有保存过则按默认阻断
    * （弹窗的默认项）。选择按「包 id + 内容哈希」保存，包内容一变就重新询问。
@@ -332,12 +332,6 @@ const PACK_ACTIONS: Readonly<Record<PackAction, PackActionSpec>> = {
 };
 
 /* ── 确认令牌 ───────────────────────────────────────────────────── */
-
-/**
- * 一次性确认令牌的寿命。过期后必须重新 plan：提案里的包与台账可能已经变了。
- * 令牌只存在本进程内存里，重启即失效。
- */
-const CONFIRM_TTL_MS = 5 * 60 * 1000;
 
 interface Confirmation {
   readonly binding: string;
@@ -779,7 +773,7 @@ export class PackManager {
         },
         overridesDigest(overrides),
       ),
-      expiresAt: this.clock.wallNow().getTime() + CONFIRM_TTL_MS,
+      expiresAt: this.clock.wallNow().getTime() + TOKEN_TTL_MS,
     });
 
     return {

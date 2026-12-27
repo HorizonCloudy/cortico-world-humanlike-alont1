@@ -5,7 +5,7 @@
  * 1. parseBundle：格式、版本、摘要、manifest.files 与内容逐项一致；
  * 2. 有代码或脚本时必须有签名，且签名有效；
  * 3. 公钥必须已被 TOFU 固定（新键由调用方弹窗确认；变键一律拒绝，除非显式重确认）；
- * 4. 返回逐文件清单，调用方在真正导入/执行前用 recheckBundleFiles 再核一次哈希。
+ * 4. 返回逐文件清单，调用方在真正导入/执行前用 reviewedFilesProblem 再核一次哈希。
  *
  * 本文件不执行包内代码，也不读 process.env 或密钥。
  */
@@ -50,9 +50,9 @@ export const REVIEW_ERROR_CODES = {
   FILE_TYPE: 'E_REVIEW_FILE_TYPE',
 } as const;
 
-export type ReviewErrorCode = (typeof REVIEW_ERROR_CODES)[keyof typeof REVIEW_ERROR_CODES];
+type ReviewErrorCode = (typeof REVIEW_ERROR_CODES)[keyof typeof REVIEW_ERROR_CODES];
 
-export interface ReviewFailure {
+interface ReviewFailure {
   readonly ok: false;
   readonly code: ReviewErrorCode;
   readonly reason: string;
@@ -84,7 +84,7 @@ export interface ReviewedContent {
   readonly signatureText?: string;
 }
 
-export type ReviewResult =
+type ReviewResult =
   | { readonly ok: true; readonly reviewed: ReviewedContent }
   | ReviewFailure;
 
@@ -241,31 +241,6 @@ export function reviewBundle(
       signatureText: signature.signature,
     },
   };
-}
-
-/**
- * 验证后复核哈希（防 TOCTOU）：对磁盘上的同一份文件重新算 sha256 与大小。
- * files 的键是包内相对路径，textOf 返回磁盘上的当前原文（读不到返回 undefined）。
- */
-export function recheckBundleFiles(
-  entries: readonly FileManifestEntry[],
-  textOf: (path: string) => string | undefined,
-): ReviewFailure | undefined {
-  for (const entry of entries) {
-    const text = textOf(entry.path);
-    if (text === undefined) {
-      return { ok: false, code: REVIEW_ERROR_CODES.HASH, reason: `复核时读不到文件：${entry.path}` };
-    }
-    const sha256 = createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
-    if (sha256 !== entry.sha256 || Buffer.byteLength(text, 'utf8') !== entry.size) {
-      return {
-        ok: false,
-        code: REVIEW_ERROR_CODES.HASH,
-        reason: `文件在验证后又被改过：${entry.path}。拒绝安装，请重新导入。`,
-      };
-    }
-  }
-  return undefined;
 }
 
 /** 一个包内容的哈希（包 id + 内容哈希用于隔离选择）：只含文件清单，不含时间或路径。 */

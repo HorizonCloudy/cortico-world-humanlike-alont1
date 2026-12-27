@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { cleanEnv, git, tempDir, write } from './helpers/git-fixture.ts'
 
 interface Hit {
   rule: string
@@ -25,29 +24,8 @@ const { scanLine, scanText, parseAddedByFile } = (await import(pathToFileURL(scr
 const fakePort = String(Date.now()).slice(-5)
 const fullwidthPort = fakePort.replace(/\d/g, (digit) => String.fromCharCode(0xff10 + Number(digit)))
 
-const gitConfig = [
-  '-c',
-  'user.name=public-text-fixture',
-  '-c',
-  'user.email=fixture@example.invalid',
-  '-c',
-  'commit.gpgsign=false',
-  '-c',
-  'core.autocrlf=false',
-]
-
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', [...gitConfig, ...args], { cwd, encoding: 'utf8' })
-}
-
-function write(root: string, file: string, content: string | Buffer): void {
-  mkdirSync(dirname(join(root, file)), { recursive: true })
-  writeFileSync(join(root, file), content)
-}
-
 function fixture(t: TestContext, files: Record<string, string | Buffer>): string {
-  const root = mkdtempSync(join(tmpdir(), 'humanlike-public-text-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = tempDir(t, 'humanlike-public-text-')
   git(root, 'init', '-q')
   for (const [file, content] of Object.entries(files)) write(root, file, content)
   git(root, 'add', '-A')
@@ -56,7 +34,7 @@ function fixture(t: TestContext, files: Record<string, string | Buffer>): string
 }
 
 function check(root: string, ...args: string[]) {
-  return spawnSync(process.execPath, [script, '--root', root, ...args], { encoding: 'utf8' })
+  return spawnSync(process.execPath, [script, '--root', root, ...args], { encoding: 'utf8', env: cleanEnv })
 }
 
 function leaky(): string {
@@ -389,7 +367,7 @@ test('UTF-16 BOM 文件按 UTF-16 解码', (t) => {
   const root = fixture(t, { 'docs/u.md': '第一行\n' })
   const base = git(root, 'rev-parse', 'HEAD').trim()
   const text = '第一行\n' + String.raw`Q:\Users\placeholder-user\x` + '\n'
-  writeFileSync(join(root, 'docs/u.md'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]))
+  write(root, 'docs/u.md', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]))
   git(root, 'add', '-A')
   git(root, 'commit', '-q', '-m', 'utf16 content')
   assert.notEqual(check(root, '--changed', base).status, 0)

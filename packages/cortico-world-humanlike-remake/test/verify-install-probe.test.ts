@@ -9,18 +9,17 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const PACKAGE_DIR = fileURLToPath(new URL('../', import.meta.url));
-const WORKSHOP_SCRIPT = fileURLToPath(
-  new URL('../../cortico-world-humanlike-workshop/scripts/verify-install.ts', import.meta.url),
-);
+const PACKAGES_DIR = resolve(PACKAGE_DIR, '..');
+const SCRIPT = resolve(PACKAGE_DIR, '..', '..', 'scripts', 'verify-install.ts');
 
 /** 从脚本原文里取探针：测的就是它真正写进 probe.mjs 的那段代码。 */
 function probeSource(): string {
-  const script = readFileSync(join(PACKAGE_DIR, 'scripts', 'verify-install.ts'), 'utf8');
+  const script = readFileSync(SCRIPT, 'utf8');
   const head = 'const PROBE = String.raw`';
   const start = script.indexOf(head);
   assert.ok(start >= 0, '脚本里应有 PROBE 原文');
@@ -77,9 +76,15 @@ test('干装载零警告仍然退 0：门禁没有变成一律失败（审查 L3
   assert.match(run.stdout, /干装载通过：probe-world/);
 });
 
-test('两个包的 verify-install 脚本逐字相同：门禁不许只改一边（审查 L33）', () => {
-  assert.equal(
-    readFileSync(join(PACKAGE_DIR, 'scripts', 'verify-install.ts'), 'utf8'),
-    readFileSync(WORKSHOP_SCRIPT, 'utf8'),
-  );
+test('两个包的 verify:install 都调用根 scripts 的共享脚本并传入包根', () => {
+  for (const name of ['cortico-world-humanlike-remake', 'cortico-world-humanlike-workshop']) {
+    const dir = join(PACKAGES_DIR, name);
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+      scripts?: Record<string, string>;
+    };
+    const command = manifest.scripts?.['verify:install'] ?? '';
+    const match = /^tsx\s+(\S+)\s+\.$/.exec(command);
+    assert.ok(match, `${name} 的 verify:install 应调用共享脚本并传入包根：${command}`);
+    assert.equal(resolve(dir, match[1]!), SCRIPT);
+  }
 });

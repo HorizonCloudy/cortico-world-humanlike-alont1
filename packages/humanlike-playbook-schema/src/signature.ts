@@ -10,14 +10,12 @@
  * 公钥信任锚不在包内：TOFU 固定或独立通道导入。本文件只给「新键 / 已信任 / 键变了」
  * 的纯判定，存哪里由壳决定。
  */
-import { BUNDLE_FORMAT, bundleDigest, readManifestEntries, type BundleContent, type BundleFile } from './bundle.ts'
-import { PACK_ID_PATTERN, SEMVER_PATTERN } from './constants.ts'
+import { BUNDLE_FORMAT, bundleDigest, type BundleContent } from './bundle.ts'
 import { fileManifest, fileManifestText, type FileManifestEntry } from './files.ts'
-import { pemPublicKeyProblem } from './guards.ts'
+import { SIGNATURE_ALGORITHM, signatureProblem } from './guards.ts'
 import { stableJsonText } from './meta.ts'
 
-/** 支持的签名算法。 */
-export const SIGNATURE_ALGORITHM = 'ed25519' as const
+export { SIGNATURE_ALGORITHM, signatureProblem }
 
 /**
  * bundle 里的签名对象。publicKey 是 PEM（SPKI）文本，signature 是 base64。
@@ -35,23 +33,6 @@ export type SignatureVerifier = (
   signature: string,
   publicKey: string,
 ) => boolean
-
-const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/
-
-/** 签名对象形状：算法固定、公钥像 PEM、签名像 base64。 */
-export function signatureProblem(value: unknown): string | undefined {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return '签名必须是对象'
-  const record = value as Record<string, unknown>
-  if (record['algorithm'] !== SIGNATURE_ALGORITHM) {
-    return `签名算法必须是 ${SIGNATURE_ALGORITHM}`
-  }
-  const keyProblem = pemPublicKeyProblem(record['publicKey'])
-  if (keyProblem !== undefined) return `签名公钥不合法：${keyProblem}`
-  if (typeof record['signature'] !== 'string' || !BASE64.test(record['signature'])) {
-    return '签名必须是 base64 文本'
-  }
-  return undefined
-}
 
 /**
  * 规范化清单文本：逐行固定字段，不含自由文本。
@@ -80,15 +61,6 @@ export function bundleSignedText(
 export function bundleManifestText(content: BundleContent): string {
   const entries = fileManifest(content.files)
   return bundleSignedText(content, bundleDigest(content), entries)
-}
-
-/** 清单的文件条目是否与 files 逐项一致（路径、类型、哈希、大小）。 */
-export function manifestFilesProblem(
-  files: readonly BundleFile[],
-  entries: readonly unknown[],
-): string | undefined {
-  const read = readManifestEntries(entries, files)
-  return typeof read === 'string' ? read : undefined
 }
 
 /** 签名判定：没有签名、签名有效、签名无效（调用方按后者拒绝）。 */
@@ -145,11 +117,4 @@ export function changedKeyWarning(packId: string, previous: string, next: string
     '如果不是作者主动换钥，不要继续：这可能是有人在替换代码。' +
     '确认是作者换钥后，在设置里删除旧信任记录并重新固定新公钥。'
   )
-}
-
-/** 包身份的形状检查（签名清单里也有 id 与版本）。 */
-export function packIdentityProblem(id: string, version: string): string | undefined {
-  if (!PACK_ID_PATTERN.test(id)) return `包 id 不合法：${id}`
-  if (!SEMVER_PATTERN.test(version)) return `包版本不是 semver：${version}`
-  return undefined
 }

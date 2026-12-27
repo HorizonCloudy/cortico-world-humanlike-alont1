@@ -12,7 +12,7 @@
 import type { ImplementationState } from '../../state.ts';
 import { compareCodePoints, type ScopeAxes, type ScopeDescriptor } from 'humanlike-playbook-schema';
 import { isRecord, singleLine } from '../../util.ts';
-import { DAY_MS, NO_MODULE_STATE_MESSAGE, clampRetentionDays } from '../shared.ts';
+import { DAY_MS, NO_MODULE_STATE_MESSAGE, clampRetentionDays, round2 } from '../shared.ts';
 import { parsedScopeAxes } from '../scope-bridge.ts';
 import { legacyEntryScopeOf } from '../scope-bridge.ts';
 import { TELL_KEYS, type TellKey } from './tells.ts';
@@ -143,8 +143,6 @@ const countsOf = (value: unknown): Partial<Record<TellKey, number>> =>
   tellRecordOf(value, (amount) =>
     amount > 0 ? Math.min(TELL_COUNT_CAP, Math.floor(amount)) : undefined,
   );
-
-const round2 = (value: number): number => Math.round(value * 100) / 100;
 
 const weightsOf = (value: unknown): Partial<Record<TellKey, number>> =>
   tellRecordOf(value, (weight) => Math.max(0, Math.min(1, round2(weight))));

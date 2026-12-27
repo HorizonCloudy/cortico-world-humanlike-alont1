@@ -37,7 +37,7 @@ import { compareSemver } from '../packs/semver.ts';
 import { byCodePoints, messageOf } from '../util.ts';
 
 /** 一条授权在升级时的去向与原因；原因码是面板与预览的稳定标识。 */
-export type GrantMigrationReason =
+type GrantMigrationReason =
   | 'unchanged'
   | 'expired'
   | 'permissions-added'
@@ -58,7 +58,7 @@ interface GrantMigrationRecord {
 }
 
 /** 会保留的记录：原因只有 unchanged，模块身份取新包声明（必填）。 */
-export interface KeptGrantMigration extends GrantMigrationRecord {
+interface KeptGrantMigration extends GrantMigrationRecord {
   readonly outcome: 'keep';
   readonly reason: 'unchanged';
   /** 新包声明的模块 id；旧模块身份不带过去。 */
@@ -66,7 +66,7 @@ export interface KeptGrantMigration extends GrantMigrationRecord {
 }
 
 /** 会重问的记录：原因必不是 unchanged，且必须带一句人话说明。 */
-export interface ReaskedGrantMigration extends GrantMigrationRecord {
+interface ReaskedGrantMigration extends GrantMigrationRecord {
   readonly outcome: 'reask';
   readonly reason: Exclude<GrantMigrationReason, 'unchanged'>;
   /** 给人看的原因补充（权限名、级别变化、版本号）。 */
@@ -74,7 +74,7 @@ export interface ReaskedGrantMigration extends GrantMigrationRecord {
 }
 
 /** 判别联合：keep 只与 unchanged + moduleId 同在，reask 只与其它原因 + detail 同在。 */
-export type GrantMigrationItem = KeptGrantMigration | ReaskedGrantMigration;
+type GrantMigrationItem = KeptGrantMigration | ReaskedGrantMigration;
 
 /** 升级预览与执行共用的一份计划：kept 逐条迁移，reask 一律作废。 */
 export interface GrantMigrationPreview {
@@ -295,12 +295,12 @@ export function grantMigrationLines(preview: GrantMigrationPreview): string[] {
 /** 包来源；与 loader 的 PackOrigin 同一取值，但这里不依赖加载器。 */
 export type PackSource = 'builtin' | 'user';
 
-export interface PackState {
+interface PackState {
   readonly identity: PackIdentity;
   readonly origin: PackSource;
 }
 
-export interface PackChange {
+interface PackChange {
   /** 没有已安装包（全新安装）时省略。 */
   readonly from?: PackState;
   readonly to: PackState;
@@ -313,7 +313,7 @@ export interface PackChange {
  *   用户包退回内置包、或替换成更低版本，一律 void（降级不迁，ADR 0005）；
  * - 同一来源：版本升高 migrate；版本相同 none；版本降低 void。
  */
-export type GrantMigrationDecision = 'migrate' | 'void' | 'none';
+type GrantMigrationDecision = 'migrate' | 'void' | 'none';
 
 export function grantMigrationDecision(change: PackChange): GrantMigrationDecision {
   const { from, to } = change;
@@ -337,7 +337,7 @@ export function grantMigrationMoves(
 /* ── 运行中的迁移跟踪（world 只观察与调用） ─────────────────────── */
 
 /** 迁移需要的台账能力；world 传真的 AuthorizationLedger，测试可传最小桩。 */
-export interface GrantMigrationLedger {
+interface GrantMigrationLedger {
   list(): AuthorizationGrant[];
   migratePackGrants(
     request: GrantMigrationRequest,
@@ -346,7 +346,7 @@ export interface GrantMigrationLedger {
 }
 
 /** 一次真正执行过的迁移；失败时 preview 缺省，原因在 error。 */
-export interface GrantMigrationRun {
+interface GrantMigrationRun {
   readonly preview?: GrantMigrationPreview;
   readonly migrated: number;
   readonly revoked: number;
@@ -354,7 +354,7 @@ export interface GrantMigrationRun {
   readonly error?: string;
 }
 
-export interface PackObservation extends PackState {
+interface PackObservation extends PackState {
   readonly summary: PackSummary;
 }
 

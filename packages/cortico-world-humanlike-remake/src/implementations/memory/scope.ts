@@ -17,14 +17,13 @@
  */
 import {
   decideScope,
-  formatScope,
   scopeWithPack,
   type ScopeDecision,
   type ScopeDescriptor,
   type ScopeScene,
 } from 'humanlike-playbook-schema';
 import type { DataPlanePort, SuppressionTarget } from '../../data-plane.ts';
-import { conversationScopeFacts, legacyScopeOf, scopeKeyOf } from '../../scope.ts';
+import { conversationScopeFacts, legacyScopeOf } from '../../scope.ts';
 
 import { MEMORY_DIM, compareId, l2Normalize } from './embedding.ts';
 import {
@@ -40,7 +39,7 @@ import {
 import { personMetaInScope } from './relations.ts';
 
 /** 没有包上下文时（直接单测实现）用的身份标签；生产一律由 dataPlane.packId 给出。 */
-export const DEFAULT_MEMORY_PACK = 'humanlike-memory';
+const DEFAULT_MEMORY_PACK = 'humanlike-memory';
 
 /** 一次检索/操作的作用域：请求范围 + 活事实 + 抑制表入口。 */
 export interface MemoryScope {
@@ -60,7 +59,7 @@ export interface MemoryScope {
   readonly dataPlane?: DataPlanePort;
 }
 
-export interface MemoryScopeOptions {
+interface MemoryScopeOptions {
   readonly pack?: string;
   /** 宿主会话键（ToolCallContext.role / TurnNoteContext.sessionKey）。 */
   readonly sessionId?: string;
@@ -119,7 +118,7 @@ export function recordScopeOf(record: Pick<MemoryRecord, 'scope' | 'sessionKey' 
 }
 
 /** 一条旧墓碑的范围：墓碑只留作用域字段，映射规则与记录相同。 */
-export function tombstoneScopeOf(tombstone: MemoryTombstone, pack: string): ScopeDescriptor {
+function tombstoneScopeOf(tombstone: MemoryTombstone, pack: string): ScopeDescriptor {
   return legacyScopeOf({
     pack,
     ...(tombstone.sessionKey === undefined ? {} : { sessionKey: tombstone.sessionKey }),
@@ -129,7 +128,7 @@ export function tombstoneScopeOf(tombstone: MemoryTombstone, pack: string): Scop
 }
 
 /** 这条数据是否被抑制表压制；没有抑制表或比对不了时返回 false（导入另有恢复闸）。 */
-export function suppressedIn(scope: MemoryScope, target: SuppressionTarget): boolean {
+function suppressedIn(scope: MemoryScope, target: SuppressionTarget): boolean {
   return scope.dataPlane?.suppression?.isSuppressed(target) === true;
 }
 
@@ -193,7 +192,7 @@ export function canExport(record: MemoryRecord, scope: MemoryScope, now: number)
  * 墓碑是否属于当前作用域：墓碑带着删除时的作用域字段，统计不报全局数。
  * 规则与记录一致（群级按群、按人看发言人、工作场景只看群级）。
  */
-export function tombstoneInScope(tombstone: MemoryTombstone, scope: MemoryScope): boolean {
+function tombstoneInScope(tombstone: MemoryTombstone, scope: MemoryScope): boolean {
   const data = tombstoneScopeOf(tombstone, scope.pack);
   if (scope.dataPlane !== undefined) {
     return scope.dataPlane.decide(scope.request, data, 'read').allowed;
@@ -236,16 +235,6 @@ export function personCentroid(data: MemoryData, scope: MemoryScope, now: number
   return l2Normalize(sum);
 }
 
-/** 记录范围的正规键：派生索引与审计共用，不含正文。 */
-export function recordScopeKey(record: MemoryRecord, pack: string): string {
-  return scopeKeyOf(recordScopeOf(record, pack));
-}
-
-/** 一条记录的完整范围标签（给人看）：用于回执与导出清单，不含正文。 */
-export function recordScopeLabel(record: MemoryRecord, pack: string): string {
-  return formatScope(recordScopeOf(record, pack));
-}
-
 /**
  * 派生段（人物向量、关系边、审核候选、墓碑）按范围裁剪。
  *
@@ -253,7 +242,7 @@ export function recordScopeLabel(record: MemoryRecord, pack: string): string {
  * 关系边要求两端都允许；审核候选与墓碑按它们记录的范围字段映射。
  * allow 由调用方绑定当前请求（工具用 decideDataScope，面板用显式管理范围）。
  */
-export interface ScopedBundleSections {
+interface ScopedBundleSections {
   readonly people: Array<NonNullable<ReturnType<typeof personMetaInScope>>>;
   readonly edges: RelationEdge[];
   readonly review: ReviewCandidate[];

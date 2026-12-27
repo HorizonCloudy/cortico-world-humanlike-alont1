@@ -121,7 +121,7 @@ export const holderText = (holder: WriteHolder): string => HOLDER_TEXT[holder];
 export const LEGACY_HOLD_REASON = `旧世界人味正在运行（worlds.${LEGACY_WORLD_ID}.enabled=true），当前写权由旧世界持有，重制版只读。切换方式：先停用旧世界，再启用或重启重制版；重制版无权停用旧世界。`;
 
 /** 读不到启用位时的统一文案：解释为什么宁可不写。 */
-export function unknownWriteReason(reason: string): string {
+function unknownWriteReason(reason: string): string {
   return `${reason}，无法确认当前写权持有者。重制版不写（契约 fail-closed）：读不到就不写，避免两个世界同时改坏同一份数据；修好 config.json 后重启本世界。`;
 }
 

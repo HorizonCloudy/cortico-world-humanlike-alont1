@@ -163,7 +163,7 @@ const pathWindow = (line, start) => {
 // 否则 workspace:/ 与 file:/ 的尾字母会被当成盘符。
 const DRIVE = String.raw`(?:(?<![A-Za-z])[A-Za-z]|[A-Z]):[\\/]`
 
-export const RULES = [
+const RULES = [
   {
     id: 'drive-path',
     path: true,

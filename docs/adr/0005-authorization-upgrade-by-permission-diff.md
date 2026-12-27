@@ -6,6 +6,8 @@
 
 **Consequences**: 授权键仍含包版本，所以需要一条显式的迁移步骤把旧键写到新版本下；权限差异必须先算出来再迁移，不能先删后问。实现与测试在后续工单里做。
 
+**实现状态**: 已随第 32 号工单实现，见 `packages/cortico-world-humanlike-remake/src/authorization/migration.ts` 与 `packages/cortico-world-humanlike-remake/test/authorization-migration.test.ts`。
+
 ## 实现边界（#32 两轴审查后定稿）
 
 - **只迁当前已安装版本的键**：更旧版本的遗留授权一律作废，不参与净 diff。台账方法自己再核来源身份，调用方不能靠 `moves` 把旧版本授权复活到新版本下。

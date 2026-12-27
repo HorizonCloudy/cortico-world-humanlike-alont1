@@ -84,16 +84,6 @@ test('明确分享才进入六小时冷却，重载后仍只采纳对应私聊�
   assert.equal(a.pickShareable(now + TOPIC_REPEAT_MS, account)?.content, '记得包装')
 })
 
-test('自由时间只引用可用的碎碎念工具，念头存放使用 pocket 动作', (t) => {
-  const a = pocket(t)
-  assert.match(a.freeTimeSuggestion(), /humanlike_pulse\(action="note"\)/)
-  assert.match(a.freeTimeSuggestion(now, 'humanlike_inner_note'), /humanlike_inner_note/)
-  assert.doesNotMatch(a.freeTimeSuggestion(now, null), /humanlike_/)
-  a.addIdea('桥下的声音')
-  assert.match(a.freeTimeSuggestion(now, null), /humanlike_agency\(action="pocket"\)/)
-  assert.doesNotMatch(a.freeTimeSuggestion(), /stash/)
-})
-
 // 仅接收内部事件，测试宿主不提供任何发送工具。
 async function reach(t: TestContext, source: string) {
   const world = new HumanlikeWorld({

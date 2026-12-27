@@ -32,7 +32,7 @@ import type {
   RegisteredImplementation,
 } from '../registry.ts';
 import { messageOf } from '../util.ts';
-import { decideEntry, moduleScopeOf, parsedScopeAxes, type ModuleScope } from './scope-bridge.ts';
+import { decideEntry, moduleScopeFromContext, parsedScopeAxes, type ModuleScope } from './scope-bridge.ts';
 import type { ScopeAxes, ScopeDescriptor, ScopeLocation } from 'humanlike-playbook-schema';
 import { formatScope, intersectScopes, isScopeLocation } from 'humanlike-playbook-schema';
 import {
@@ -456,14 +456,7 @@ export const TOGETHER_RECALL: RegisteredImplementation = {
           ? [...ctx.speakerIds][0]!
           : '';
     const scope = scopeOf(ctx, speaker);
-    const module = moduleScopeOf({
-      ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
-      sessionId: ctx.sessionId,
-      senderKeys: ctx.senderKeys,
-      speakerIds: ctx.speakerIds,
-      triggers: ctx.triggers,
-      now: nowOf(ctx.now).getTime(),
-    });
+    const module = moduleScopeFromContext(ctx);
 
     // 跨会话只读聚合：显式开关、只读、不回写、范围取交集、只在群级请求或管理面。
     if (args['crossSession'] === true) {
@@ -627,14 +620,7 @@ export const TOGETHER_NOTE: RegisteredImplementation = {
     if (!loaded.ok) return { text: loaded.text, failed: true };
     const data = loaded.data;
     const scope = scopeOf(ctx, currentPersonOf(ctx.speakerIds, args['speaker'], 'speaker'));
-    const module = moduleScopeOf({
-      ...(ctx.dataPlane === undefined ? {} : { pack: ctx.dataPlane.packId, dataPlane: ctx.dataPlane }),
-      sessionId: ctx.sessionId,
-      senderKeys: ctx.senderKeys,
-      speakerIds: ctx.speakerIds,
-      triggers: ctx.triggers,
-      now: nowOf(ctx.now).getTime(),
-    });
+    const module = moduleScopeFromContext(ctx);
     const record = scopeRecord(data, scope, {
       ...(ctx.sessionId === '' ? {} : { session: ctx.sessionId }),
       ...(module.request.subject === undefined ? {} : { subject: module.request.subject }),

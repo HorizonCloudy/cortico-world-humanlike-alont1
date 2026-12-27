@@ -20,6 +20,7 @@ import type { Logger, ToolDef, World, WorldWebUiDecl, WorldHost } from 'cortico/
 import type { Language } from 'cortico/core/language.ts'
 import { nowIso } from 'cortico/core/util.ts'
 import { REAL_CONFIG_GROUP, REAL_DEFAULTS, type RealConfigSection } from './config.ts'
+import { zonedWallTimeToUtcMs } from '../../time-util.ts'
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url))
 
@@ -52,41 +53,6 @@ interface CmdResult {
   code: number | null
   errorCode?: string
   timedOut?: boolean
-}
-
-/** 把指定时区的墙钟日期与时间反推为 UTC 毫秒时间戳（纯 Intl，不依赖进程本地时区）。 */
-function zonedWallTimeToUtcMs(
-  timezone: string,
-  year: number,
-  month: number,
-  day: number,
-  hour = 0,
-  minute = 0,
-  second = 0,
-): number {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  })
-  const targetAsUtc = Date.UTC(year, month - 1, day, hour, minute, second)
-  let guess = targetAsUtc
-  for (let i = 0; i < 3; i++) {
-    const parts = fmt.formatToParts(new Date(guess))
-    const get = (type: Intl.DateTimeFormatPartTypes): number =>
-      Number(parts.find((p) => p.type === type)?.value ?? 0)
-    const h = get('hour') % 24
-    const shownAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), h, get('minute'), get('second'))
-    const diff = targetAsUtc - shownAsUtc
-    if (diff === 0) break
-    guess += diff
-  }
-  return guess
 }
 
 const MAC_PERMISSION_HINT = '请前往「系统设置 → 隐私与安全性 → 辅助功能 / 自动化」允许运行宿主的程序（如终端 / node / pm2）。'
@@ -125,7 +91,148 @@ export class RealWorld implements World {
   }
 
   tools(): ToolDef[] {
-    return [this.deskTool(), this.costTool(), this.prefixTool(), this.configTool()]
+    const [deskDecl, costDecl, prefixDecl, configDecl] = REAL_TOOL_DECLS
+    return [
+      {
+        ...deskDecl,
+        handler: async () => {
+          const gap = Math.max(0, this.cfg.deskGapSec) * 1000
+          if (this.lastDesk && Date.now() - this.deskAt < gap) {
+            return `（刚看过，${Math.round((Date.now() - this.deskAt) / 1000)} 秒前）`
+              + `前台是 ${this.lastDesk.process}：${this.lastDesk.title || '（没有标题）'}`
+          }
+          const res = await this.readForeground()
+          if (res.reason === 'no-permission') {
+            if (res.reading?.process) {
+              return `前台是 ${res.reading.process}（拿不到窗口标题：缺少 macOS 权限，${MAC_PERMISSION_HINT}）`
+            }
+            return `问不到：缺少 macOS 权限，${MAC_PERMISSION_HINT}`
+          }
+          if (res.reason === 'wayland') {
+            return '问不到：当前是 Linux Wayland 桌面环境，系统安全隔离限制外部程序读取前台窗口。'
+          }
+          if (res.reason === 'missing-tool') {
+            return `问不到：本机缺少查询工具${res.detail ? `（${res.detail}）` : ''}，安装后再试。`
+          }
+          if (res.reason === 'no-display') {
+            return '问不到：当前环境没有图形桌面（未检测到 DISPLAY）。'
+          }
+          if (res.reason === 'timeout') {
+            return '问不到：查询前台窗口超时，稍后再试。'
+          }
+          if (res.reason === 'unsupported') {
+            return `问不到：当前系统（${process.platform}）暂不支持读取前台窗口。`
+          }
+          const r = res.reading
+          if (!r) return '问不到：拿不到前台窗口（可能在锁屏，或当前没有聚焦窗口）。'
+          this.lastDesk = r
+          this.deskAt = Date.now()
+          const filter = this.cfg.deskProcessFilter.trim()
+          const hit = !filter || filter.split(/[,，\s]+/).filter(Boolean).some((k) => r.process.toLowerCase().includes(k.toLowerCase()))
+          return `前台是 ${r.process}：${r.title || '（没有标题）'}`
+            + (filter && !hit ? `\n（他设过"只关心 ${filter}"，这个不在里面——多半是后台杂项。）` : '')
+        },
+      },
+      {
+        ...costDecl,
+        handler: async (args) => {
+          const days = Math.max(1, Math.min(30, Number(args.days) || 1))
+          const now = Date.now()
+          const from = this.localDayStartMs(now, days - 1)
+          const formatLocal = (ts: number): string => nowIso(this.timezone, new Date(ts)).slice(0, 16).replace('T', ' ')
+          const rangeLabel = `${formatLocal(from)} ~ ${formatLocal(now)}（${this.timezone}）`
+          const periodLabel = days === 1 ? '今天' : `最近 ${days} 天`
+          const rows = this.readUsage(from)
+          if (!rows.length) return `${periodLabel}（${rangeLabel}）账本里没有记录。`
+          const table = this.priceTable()
+          let total = 0
+          const byModel = new Map<string, { yuan: number; turns: number; tokens: number }>()
+          for (const r of rows) {
+            const yuan = this.estimate(r, table)
+            total += yuan
+            const cur = byModel.get(r.model) ?? { yuan: 0, turns: 0, tokens: 0 }
+            cur.yuan += yuan
+            cur.turns += 1
+            cur.tokens += r.input + r.output
+            byModel.set(r.model, cur)
+          }
+          const lines = [...byModel.entries()]
+            .sort((a, b) => b[1].yuan - a[1].yuan)
+            .map(([model, v]) => `- ${model}：约 ¥${v.yuan.toFixed(2)}（${v.turns} 次请求，${(v.tokens / 1000).toFixed(0)}k tokens）`)
+          return `${periodLabel}（${rangeLabel}）：约 **¥${total.toFixed(2)}**（估算）\n${lines.join('\n')}`
+            + `\n（价目表：${Object.keys(table).join('、')}；高峰时段按 2 倍算，其余时段半价。）`
+        },
+      },
+      {
+        ...prefixDecl,
+        handler: async () => {
+          try {
+            const base = (this.cfg.consoleUrl.trim() || `http://127.0.0.1:${this.consolePort}`).replace(/\/+$/, '')
+            const res = await fetch(`${base}/api/prompts/prefix`, { signal: AbortSignal.timeout(8000) })
+            if (!res.ok) return `从控制台取前缀失败（HTTP ${res.status}）。`
+            const data = (await res.json()) as { segments?: Array<{ title?: string; text?: string; sourceKey?: string }> }
+            const segs = data.segments ?? []
+            if (!segs.length) return '控制台说当前没有可读的前缀分段。'
+            const lines = segs.map((s, i) => {
+              const head = String(s.text ?? '').replace(/\s+/g, ' ').slice(0, 100)
+              return `${i + 1}. ${s.title ?? '(无标题)'}　${String(s.text ?? '').length} 字`
+                + (s.sourceKey ? `　← ${s.sourceKey}` : '')
+                + (head ? `\n     ${head}…` : '')
+            })
+            return `你的系统前缀分 ${segs.length} 段（从上到下就是你在上下文里看到的顺序）：\n${lines.join('\n')}`
+          } catch (e) {
+            return `取前缀失败：${String(e)}`
+          }
+        },
+      },
+      {
+        ...configDecl,
+        handler: async () => {
+          const file = join(this.botDir, 'config.json')
+          try {
+            if (!existsSync(file)) return '读不到部署配置。'
+            const cfg = JSON.parse(readFileSync(file, 'utf8')) as Record<string, any>
+            const worlds = cfg.worlds ?? {}
+            const pick = (path: string[], label: string): string | null => {
+              let cur: any = cfg
+              for (const k of path) {
+                if (cur == null || typeof cur !== 'object') return null
+                cur = cur[k]
+              }
+              if (cur === undefined || cur === null) return null
+              const text = typeof cur === 'object' ? JSON.stringify(cur) : String(cur)
+              return `- ${label}：${text.length > 160 ? `${text.slice(0, 160)}…` : text}`
+            }
+            const lines = [
+              pick(['context', 'maxTokens'], '上下文窗口上限'),
+              pick(['rounds', 'soft'], '一批软轮数'),
+              pick(['rounds', 'hard'], '一批硬轮数'),
+              pick(['worlds', 'qqbot', 'groupProfiles'], '各群参与度'),
+              pick(['worlds', 'qqbot', 'proactive', 'minGapSec'], '主动消息全局最小间隔（秒）'),
+              pick(['worlds', 'qqbot', 'proactive', 'quietFrom'], '夜间静默开始（点）'),
+              pick(['worlds', 'qqbot', 'proactive', 'quietTo'], '夜间静默结束（点）'),
+              pick(['worlds', 'qqbot', 'proactive', 'dailyQuota'], '主动消息每天上限'),
+              pick(['worlds', 'qqbot', 'groupSpeak', 'maxPerWindow'], '群里一个窗口最多几条'),
+              pick(['worlds', 'qqbot', 'groupSpeak', 'windowSec'], '那个窗口多长（秒）'),
+              pick(['worlds', 'qqbot', 'antiLoop', 'enabled'], '防死循环是否开着'),
+              pick(['worlds', 'humanlike', 'mind', 'maxPending'], '惦记最多挂几件'),
+              pick(['worlds', 'humanlike', 'mind', 'pushGapSec'], '两次提醒最小间隔（秒）'),
+              pick(['worlds', 'humanlike', 'mind', 'dailyPushes'], '一天最多提醒几次'),
+              pick(['worlds', 'humanlike', 'mind', 'freeTimePerDay'], '一天几段自己的时间'),
+              pick(['worlds', 'humanlike', 'mind', 'digestAt'], '今日回顾钟点'),
+              pick(['worlds', 'qqbot', 'ownerQQ'], '对方的 QQ'),
+            ].filter((x): x is string => !!x)
+            const on = worlds.humanlike?.enabled === true
+              ? ['affinity', 'learn', 'life', 'clock', 'together', 'mind', 'real']
+              : []
+            return `正在约束你的配置（只读）：\n${lines.join('\n')}\n\n装着并开着的模块：${on.join('、') || '（总闸没开）'}\n`
+              + `\n（配置在部署目录里，只有他和写扩展的人能改。觉得哪条挡着你了，写进自己的笔记或者直接跟他说。）`
+          } catch (e) {
+            return `读配置失败：${String(e)}`
+          }
+        },
+      },
+    ]
   }
 
   webUi(_language: Language = 'zh'): WorldWebUiDecl {
@@ -148,54 +255,6 @@ export class RealWorld implements World {
   }
 
   // ── 他的桌面 ────────────────────────────────────────────────────────────
-
-  private deskTool(): ToolDef {
-    return {
-      name: 'humanlike_real_desk',
-      tags: ['read'],
-      description:
-        '看他现在桌面上开着什么：前台窗口的标题和进程名。**看不到屏幕内容**（没有截图），'
-        + '所以别描述画面，只说得出"他在用 XX 干 XX"。想知道他在不在，看这个。',
-      parameters: { type: 'object', additionalProperties: false, properties: {} },
-      handler: async () => {
-        const gap = Math.max(0, this.cfg.deskGapSec) * 1000
-        if (this.lastDesk && Date.now() - this.deskAt < gap) {
-          return `（刚看过，${Math.round((Date.now() - this.deskAt) / 1000)} 秒前）`
-            + `前台是 ${this.lastDesk.process}：${this.lastDesk.title || '（没有标题）'}`
-        }
-        const res = await this.readForeground()
-        if (res.reason === 'no-permission') {
-          if (res.reading?.process) {
-            return `前台是 ${res.reading.process}（拿不到窗口标题：缺少 macOS 权限，${MAC_PERMISSION_HINT}）`
-          }
-          return `问不到：缺少 macOS 权限，${MAC_PERMISSION_HINT}`
-        }
-        if (res.reason === 'wayland') {
-          return '问不到：当前是 Linux Wayland 桌面环境，系统安全隔离限制外部程序读取前台窗口。'
-        }
-        if (res.reason === 'missing-tool') {
-          return `问不到：本机缺少查询工具${res.detail ? `（${res.detail}）` : ''}，安装后再试。`
-        }
-        if (res.reason === 'no-display') {
-          return '问不到：当前环境没有图形桌面（未检测到 DISPLAY）。'
-        }
-        if (res.reason === 'timeout') {
-          return '问不到：查询前台窗口超时，稍后再试。'
-        }
-        if (res.reason === 'unsupported') {
-          return `问不到：当前系统（${process.platform}）暂不支持读取前台窗口。`
-        }
-        const r = res.reading
-        if (!r) return '问不到：拿不到前台窗口（可能在锁屏，或当前没有聚焦窗口）。'
-        this.lastDesk = r
-        this.deskAt = Date.now()
-        const filter = this.cfg.deskProcessFilter.trim()
-        const hit = !filter || filter.split(/[,，\s]+/).filter(Boolean).some((k) => r.process.toLowerCase().includes(k.toLowerCase()))
-        return `前台是 ${r.process}：${r.title || '（没有标题）'}`
-          + (filter && !hit ? `\n（他设过"只关心 ${filter}"，这个不在里面——多半是后台杂项。）` : '')
-      },
-    }
-  }
 
   /** 读前台窗口：跨平台只取进程名与标题，绝不截屏；并发调用复用同一 inflight Promise。 */
   private readForeground(): Promise<DeskQueryResult> {
@@ -406,48 +465,6 @@ export class RealWorld implements World {
 
   // ── 花销 ────────────────────────────────────────────────────────────────
 
-  private costTool(): ToolDef {
-    return {
-      name: 'humanlike_real_cost',
-      tags: ['read'],
-      description:
-        '看花了多少钱（按官方价目表估算，高峰/空闲分时段算）：默认今天，也可以给天数。'
-        + '给的是估算——账本里只有 token 数，钱是照着价目表算出来的；高峰 = 北京时间工作日 9-12 点、14-18 点。',
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        properties: { days: { type: 'integer', minimum: 1, maximum: 30, description: '看最近几天，默认 1（今天）。' } },
-      },
-      handler: async (args) => {
-        const days = Math.max(1, Math.min(30, Number(args.days) || 1))
-        const now = Date.now()
-        const from = this.localDayStartMs(now, days - 1)
-        const formatLocal = (ts: number): string => nowIso(this.timezone, new Date(ts)).slice(0, 16).replace('T', ' ')
-        const rangeLabel = `${formatLocal(from)} ~ ${formatLocal(now)}（${this.timezone}）`
-        const periodLabel = days === 1 ? '今天' : `最近 ${days} 天`
-        const rows = this.readUsage(from)
-        if (!rows.length) return `${periodLabel}（${rangeLabel}）账本里没有记录。`
-        const table = this.priceTable()
-        let total = 0
-        const byModel = new Map<string, { yuan: number; turns: number; tokens: number }>()
-        for (const r of rows) {
-          const yuan = this.estimate(r, table)
-          total += yuan
-          const cur = byModel.get(r.model) ?? { yuan: 0, turns: 0, tokens: 0 }
-          cur.yuan += yuan
-          cur.turns += 1
-          cur.tokens += r.input + r.output
-          byModel.set(r.model, cur)
-        }
-        const lines = [...byModel.entries()]
-          .sort((a, b) => b[1].yuan - a[1].yuan)
-          .map(([model, v]) => `- ${model}：约 ¥${v.yuan.toFixed(2)}（${v.turns} 次请求，${(v.tokens / 1000).toFixed(0)}k tokens）`)
-        return `${periodLabel}（${rangeLabel}）：约 **¥${total.toFixed(2)}**（估算）\n${lines.join('\n')}`
-          + `\n（价目表：${Object.keys(table).join('、')}；高峰时段按 2 倍算，其余时段半价。）`
-      },
-    }
-  }
-
   /** 按 this.timezone 计算距今天回溯 offsetDays 个自然日的本地 00:00:00 对应 UTC 毫秒时间戳。 */
   private localDayStartMs(now: number, offsetDays: number): number {
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: this.timezone }).format(new Date(now))
@@ -536,93 +553,6 @@ export class RealWorld implements World {
     if (weekday === 'Sat' || weekday === 'Sun') return false
     const h = Number(fmt({ hour: 'numeric', hour12: false })) % 24
     return (h >= 9 && h < 12) || (h >= 14 && h < 18)
-  }
-
-  // ── 她自己的规矩 ────────────────────────────────────────────────────────
-
-  private prefixTool(): ToolDef {
-    return {
-      name: 'humanlike_real_prefix',
-      tags: ['read'],
-      description:
-        '看你眼前那份系统提示是怎么拼出来的：分几段、每段多长、开头几句是什么、来自哪个模板。'
-        + '你在上下文里读得到正文，但看不出它是谁给的——这个工具就是给你看这个的。',
-      parameters: { type: 'object', additionalProperties: false, properties: {} },
-      handler: async () => {
-        try {
-          const base = (this.cfg.consoleUrl.trim() || `http://127.0.0.1:${this.consolePort}`).replace(/\/+$/, '')
-          const res = await fetch(`${base}/api/prompts/prefix`, { signal: AbortSignal.timeout(8000) })
-          if (!res.ok) return `从控制台取前缀失败（HTTP ${res.status}）。`
-          const data = (await res.json()) as { segments?: Array<{ title?: string; text?: string; sourceKey?: string }> }
-          const segs = data.segments ?? []
-          if (!segs.length) return '控制台说当前没有可读的前缀分段。'
-          const lines = segs.map((s, i) => {
-            const head = String(s.text ?? '').replace(/\s+/g, ' ').slice(0, 100)
-            return `${i + 1}. ${s.title ?? '(无标题)'}　${String(s.text ?? '').length} 字`
-              + (s.sourceKey ? `　← ${s.sourceKey}` : '')
-              + (head ? `\n     ${head}…` : '')
-          })
-          return `你的系统前缀分 ${segs.length} 段（从上到下就是你在上下文里看到的顺序）：\n${lines.join('\n')}`
-        } catch (e) {
-          return `取前缀失败：${String(e)}`
-        }
-      },
-    }
-  }
-
-  private configTool(): ToolDef {
-    return {
-      name: 'humanlike_real_config',
-      tags: ['read'],
-      description:
-        '看哪些**配置**在约束你（只报跟你分寸有关的那几项：作息、主动说话的节流、群里参与的度、惦记的闸门……）。'
-        + '只读，你改不了；觉得哪条不对，就写进你自己的笔记，或者跟他说。',
-      parameters: { type: 'object', properties: {}, additionalProperties: false },
-      handler: async () => {
-        const file = join(this.botDir, 'config.json')
-        try {
-          if (!existsSync(file)) return '读不到部署配置。'
-          const cfg = JSON.parse(readFileSync(file, 'utf8')) as Record<string, any>
-          const worlds = cfg.worlds ?? {}
-          const pick = (path: string[], label: string): string | null => {
-            let cur: any = cfg
-            for (const k of path) {
-              if (cur == null || typeof cur !== 'object') return null
-              cur = cur[k]
-            }
-            if (cur === undefined || cur === null) return null
-            const text = typeof cur === 'object' ? JSON.stringify(cur) : String(cur)
-            return `- ${label}：${text.length > 160 ? `${text.slice(0, 160)}…` : text}`
-          }
-          const lines = [
-            pick(['context', 'maxTokens'], '上下文窗口上限'),
-            pick(['rounds', 'soft'], '一批软轮数'),
-            pick(['rounds', 'hard'], '一批硬轮数'),
-            pick(['worlds', 'qqbot', 'groupProfiles'], '各群参与度'),
-            pick(['worlds', 'qqbot', 'proactive', 'minGapSec'], '主动消息全局最小间隔（秒）'),
-            pick(['worlds', 'qqbot', 'proactive', 'quietFrom'], '夜间静默开始（点）'),
-            pick(['worlds', 'qqbot', 'proactive', 'quietTo'], '夜间静默结束（点）'),
-            pick(['worlds', 'qqbot', 'proactive', 'dailyQuota'], '主动消息每天上限'),
-            pick(['worlds', 'qqbot', 'groupSpeak', 'maxPerWindow'], '群里一个窗口最多几条'),
-            pick(['worlds', 'qqbot', 'groupSpeak', 'windowSec'], '那个窗口多长（秒）'),
-            pick(['worlds', 'qqbot', 'antiLoop', 'enabled'], '防死循环是否开着'),
-            pick(['worlds', 'humanlike', 'mind', 'maxPending'], '惦记最多挂几件'),
-            pick(['worlds', 'humanlike', 'mind', 'pushGapSec'], '两次提醒最小间隔（秒）'),
-            pick(['worlds', 'humanlike', 'mind', 'dailyPushes'], '一天最多提醒几次'),
-            pick(['worlds', 'humanlike', 'mind', 'freeTimePerDay'], '一天几段自己的时间'),
-            pick(['worlds', 'humanlike', 'mind', 'digestAt'], '今日回顾钟点'),
-            pick(['worlds', 'qqbot', 'ownerQQ'], '对方的 QQ'),
-          ].filter((x): x is string => !!x)
-          const on = worlds.humanlike?.enabled === true
-            ? ['affinity', 'learn', 'life', 'clock', 'together', 'mind', 'real']
-            : []
-          return `正在约束你的配置（只读）：\n${lines.join('\n')}\n\n装着并开着的模块：${on.join('、') || '（总闸没开）'}\n`
-            + `\n（配置在部署目录里，只有他和写扩展的人能改。觉得哪条挡着你了，写进自己的笔记或者直接跟他说。）`
-        } catch (e) {
-          return `读配置失败：${String(e)}`
-        }
-      },
-    }
   }
 }
 

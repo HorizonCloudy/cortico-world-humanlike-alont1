@@ -19,10 +19,8 @@ import {
   BUNDLE_ERROR_CODES,
   MAX_BUNDLE_BYTES,
   buildBundle,
-  bundleFailure,
   bundleFiles,
   parseBundle,
-  type BundleFailure,
 } from './bundle.ts'
 import { resolveBundleReadPath } from './bundle-files.ts'
 import { readDraft } from './draft.ts'
@@ -396,11 +394,4 @@ export function lookupParent(options: ParentLookupOptions): ParentLookup {
     return { ok: false, reason: unreachableReason(options, report), report }
   }
   return { ok: false, reason: ambiguousReason(selected, options.parentId), report }
-}
-
-/** 父包查找失败包成稳定的 bundle 错误码：来源找不到归 NOT_FOUND，歧义与选择不当归 SHAPE。 */
-export function parentLookupFailure(reason: string, ambiguous: boolean): BundleFailure {
-  return ambiguous
-    ? bundleFailure(BUNDLE_ERROR_CODES.SHAPE, reason)
-    : bundleFailure(BUNDLE_ERROR_CODES.NOT_FOUND, reason)
 }

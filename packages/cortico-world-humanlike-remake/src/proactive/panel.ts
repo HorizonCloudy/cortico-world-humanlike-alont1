@@ -9,12 +9,13 @@
  * 由面板按 ok 显示成功或错误，不把业务失败伪装成成功。
  */
 import { oneStringArg } from '../args.ts';
+import { noArgs } from '../implementations/panel-args.ts';
 import type { ProactiveScheduler } from './scheduler.ts';
 
 /** 面板 id；world.ts 的 webUi 声明与 webui/client.js 共用。 */
 export const PROACTIVE_PANEL = 'proactive';
 
-export interface ProactivePanelEnvironment {
+interface ProactivePanelEnvironment {
   /** 写权不在本世界时抛错。 */
   assertWritable(): void;
 }
@@ -24,10 +25,6 @@ interface ProactiveMethod {
   readonly write: boolean;
   run(scheduler: ProactiveScheduler, env: ProactivePanelEnvironment, args: unknown[]): unknown;
 }
-
-const noArgs = (args: unknown[], method: string): void => {
-  if (args.length !== 0) throw new Error(`${method} 不接受参数`);
-};
 
 const METHODS: Readonly<Record<string, ProactiveMethod>> = {
   state: {

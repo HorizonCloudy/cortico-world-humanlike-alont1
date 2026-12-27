@@ -27,7 +27,7 @@ export function emojiTags(text: string): string[] {
   return [...out].slice(0, 12);
 }
 
-export interface ContextTagInput {
+interface ContextTagInput {
   readonly text?: string;
   readonly nearbyText?: string;
   readonly fallbackText?: string;
@@ -46,11 +46,11 @@ export function contextTags(input: ContextTagInput): string[] {
 }
 
 /** sha256 前缀：不存原字节，只留可对账的短哈希。 */
-export function sha256Prefix(bytes: Uint8Array, length = 16): string {
+function sha256Prefix(bytes: Uint8Array, length = 16): string {
   return createHash('sha256').update(bytes).digest('hex').slice(0, Math.max(8, Math.min(64, length)));
 }
 
-export interface ImageDescriptorInput {
+interface ImageDescriptorInput {
   /** 调用方给的说明/旁边文字（已脱敏）。 */
   readonly text: string;
   readonly nearbyText?: string;
@@ -61,7 +61,7 @@ export interface ImageDescriptorInput {
   readonly mime?: string;
 }
 
-export interface ImageDescriptor {
+interface ImageDescriptor {
   readonly text: string;
   readonly tags: string[];
   readonly contentHash: string;

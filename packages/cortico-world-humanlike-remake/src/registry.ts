@@ -27,7 +27,6 @@ import {
   HUMANIZER_CALIBRATE,
   humanizerModuleKey,
 } from './implementations/humanizer.ts';
-import { GROUP_HINT } from './implementations/group.ts';
 import { MODULE_IMPLEMENTATIONS, MODULE_REGISTRATIONS } from './modules/registrations.ts';
 import { createModuleRegistry } from './modules/registry.ts';
 import { moduleKeyOf } from './modules/types.ts';
@@ -36,7 +35,7 @@ import { moduleKeyOf } from './modules/types.ts';
  * 历史读取上界：不含。`cursor === beforeCursor` 的条目被排除。
  * 这是语义上的具名类型，不只是一个裸 number：实现必须按「开区间上界」解释。
  */
-export type BeforeCursor = number;
+type BeforeCursor = number;
 
 /** 网络响应的最小形状：只取状态与正文，不暴露头、流或全局对象。 */
 export interface FetchResponseLike {
@@ -51,13 +50,13 @@ export interface FetchResponseLike {
 }
 
 /** 附件字节的只读结果：不暴露保存入口。 */
-export interface BlobData {
+interface BlobData {
   readonly bytes: Uint8Array;
   readonly mime: string;
 }
 
 /** 附件句柄解析端口（log:/mem:）；没有端口时返回 null。 */
-export type BlobPort = (handle: string) => BlobData | null;
+type BlobPort = (handle: string) => BlobData | null;
 
 /**
  * 当轮来信里的图片附件引用：只有句柄与描述，不含字节。
@@ -79,7 +78,7 @@ export interface IncomingImageBlob {
  * redirect 由调用方决定：'error' 不跟随；'manual' 手动逐跳复核（重定向地址也要过守卫）。
  * method/headers/body 只在需要 POST JSON 的实现（如 FFA 配对）里用；缺省是 GET。
  */
-export interface FetchInit {
+interface FetchInit {
   readonly signal?: AbortSignal;
   readonly redirect?: 'error' | 'manual';
   readonly method?: string;
@@ -94,14 +93,14 @@ export interface FetchInit {
 export type FetchPort = (url: string, init: FetchInit) => Promise<FetchResponseLike>;
 
 /** 内容服务的请求形状：只给相对路径与可选的请求体，凭据由端口自己加。 */
-export interface ServiceFetchRequest {
+interface ServiceFetchRequest {
   readonly method?: string;
   readonly body?: string;
   readonly headers?: Readonly<Record<string, string>>;
 }
 
 /** 内容服务的响应：状态、是否 2xx 与正文；不回请求、不回凭据。 */
-export interface ServiceFetchReply {
+interface ServiceFetchReply {
   readonly status: number;
   readonly ok: boolean;
   readonly text: string;

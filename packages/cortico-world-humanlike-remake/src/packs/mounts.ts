@@ -20,7 +20,6 @@ import type {
   CompositionModuleVerdict,
   CompositionResolution,
   ImplementationInfo,
-  ModuleClaims,
   ModuleManifest,
   PackClaims,
 } from 'humanlike-playbook-schema'
@@ -35,11 +34,11 @@ import { loadPack } from '../loader.ts'
 import { MODULE_REGISTRY } from '../registry.ts'
 import { DATA_NAMESPACE } from '../identity.ts'
 
-export type SlotRole = 'primary' | 'extension'
+type SlotRole = 'primary' | 'extension'
 
-export type SlotStatus = 'mounted' | 'failed' | 'rejected' | 'disabled'
+type SlotStatus = 'mounted' | 'failed' | 'rejected' | 'disabled'
 
-export interface DroppedModule {
+interface DroppedModule {
   readonly id: string
   readonly reason: string
 }
@@ -55,7 +54,7 @@ export interface MountSlot {
   readonly droppedModules: readonly DroppedModule[]
 }
 
-export interface CompositionMountOptions {
+interface CompositionMountOptions {
   readonly dataDir: string
   readonly packsRoot: string
   readonly builtinPacksRoot?: string
@@ -72,7 +71,7 @@ export interface CompositionMountOptions {
  * 并留下原因。判定是保守的近似：耗时与堆增量受运行时噪声影响，宁可早停一个包，
  * 也不拖垮整个进程。事件深度不在这里：它由事件总线的有效上限收窄。
  */
-export class PackBudget {
+class PackBudget {
   private steps = 0
   private networkCalls = 0;
   private execMs = 0;
@@ -235,7 +234,7 @@ function panelIdsOf(moduleId: string): readonly string[] {
 }
 
 /** 一个包声明的事实：冲突裁决的唯一输入，不读包内文件。 */
-export function claimsOf(pack: LoadedPack): PackClaims {
+function claimsOf(pack: LoadedPack): PackClaims {
   return {
     id: pack.playbook.id,
     version: pack.playbook.version,
@@ -262,7 +261,7 @@ function eventNamesOf(module: ModuleManifest): string[] {
 
 /* ── 上限核对 ───────────────────────────────────────────────────── */
 
-export interface PackLimitViolation {
+interface PackLimitViolation {
   readonly key: 'modules' | 'promptBytes' | 'storageBytes'
   readonly actual: number
   readonly limit: number
@@ -295,7 +294,7 @@ export function packStorageBytes(dataDir: string, packId: string): number {
 }
 
 /** 一个包的提示词字节：各模块正文 + always + style（同一个文件只算一次）。 */
-export function packPromptBytes(pack: LoadedPack): number {
+function packPromptBytes(pack: LoadedPack): number {
   const paths = new Set<string>()
   for (const module of pack.modules) paths.add(module.prompt)
   if (pack.playbook.always !== undefined) paths.add(pack.playbook.always)
@@ -306,7 +305,7 @@ export function packPromptBytes(pack: LoadedPack): number {
 }
 
 /** 挂载时核的包内上限：模块数与提示词字节；存储字节需要数据目录。 */
-export function packLimitViolations(
+function packLimitViolations(
   pack: LoadedPack,
   options: { readonly dataDir?: string } = {},
 ): PackLimitViolation[] {

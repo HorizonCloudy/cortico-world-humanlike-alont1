@@ -45,7 +45,7 @@ const STYLE_WEIGHTED_KEYS = [
   'medianGapSec',
 ] as const satisfies ReadonlyArray<keyof StyleFingerprint>;
 
-export interface MemberStyleInput {
+interface MemberStyleInput {
   readonly text: string;
   readonly at: number;
   readonly gapSec: number;
@@ -172,7 +172,7 @@ function normsOf(group: GroupProfile): string[] {
 }
 
 /** 群级一句话：只描述群，不点名任何人的私聊内容。 */
-export function summarizeGroup(group: GroupProfile): string {
+function summarizeGroup(group: GroupProfile): string {
   if (group.msgCount === 0) return '';
   const members = Object.keys(group.members).length;
   const bits = [

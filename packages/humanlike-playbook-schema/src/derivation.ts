@@ -18,6 +18,7 @@
  * 本文件只定义通用的上限与形状。
  */
 import { PACK_ID_PATTERN, SEMVER_PATTERN } from './constants.ts'
+import { DIGEST_PATTERN, isRecord, unknownKeys } from './guards.ts'
 import {
   PACK_META_ITEM_MAX,
   PACK_META_LIST_MAX,
@@ -77,14 +78,6 @@ export interface DerivationProblem {
 export type DerivationRead =
   | { readonly ok: true; readonly record: DerivationRecord }
   | { readonly ok: false; readonly problems: readonly DerivationProblem[] }
-
-const DIGEST_PATTERN = /^[0-9a-f]{64}$/
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
-const unknownKeys = (record: Record<string, unknown>, allowed: readonly string[]): string[] =>
-  Object.keys(record).filter((key) => !allowed.includes(key))
 
 const DERIVATION_KEYS = ['formatVersion', 'parent', 'note'] as const
 const PARENT_KEYS = ['id', 'version', 'digest', 'author', 'credits', 'license', 'homepage'] as const

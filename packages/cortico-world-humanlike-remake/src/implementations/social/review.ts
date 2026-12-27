@@ -33,7 +33,7 @@ import { contextOf, termView } from './analyze.ts';
  * 候选门槛：全部可覆盖，缺省值直接取 types.ts 的常量。
  * 不再单独维护一份 DEFAULT_CANDIDATE_OPTIONS 副本。
  */
-export interface CandidateOptions {
+interface CandidateOptions {
   readonly minTermCount: number;
   readonly minEntropy: number;
   readonly minSpecificity: number;
@@ -50,7 +50,7 @@ export function knownTerm(data: SocialData, term: string): boolean {
 }
 
 /** 词的 PMI：按每个切分点取最小值；子词计数缺失时记 0（没有证据就不抬高）。 */
-export function pmiOfTerm(data: SocialData, scope: string, term: string): number {
+function pmiOfTerm(data: SocialData, scope: string, term: string): number {
   const chars = [...term];
   if (chars.length < 2) return 0;
   const map = data.terms[scope] ?? {};
@@ -97,7 +97,7 @@ function reviewKindOf(type: LexType): ReviewKind {
   return REVIEW_KIND_BY_LEX[type];
 }
 
-export interface NewReviewInput {
+interface NewReviewInput {
   readonly kind: ReviewKind;
   readonly term: string;
   readonly scope: ReviewItem['scope'];

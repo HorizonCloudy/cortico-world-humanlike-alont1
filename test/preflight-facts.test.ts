@@ -1,23 +1,13 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test, { type TestContext } from 'node:test'
+import { cleanEnv, git, tempDir, write } from './helpers/git-fixture.ts'
 
 const script = fileURLToPath(new URL('../scripts/deployment-facts.mjs', import.meta.url))
 const preflightScript = fileURLToPath(new URL('../scripts/agent-preflight.mjs', import.meta.url))
-const gitConfig = [
-  '-c',
-  'user.name=preflight-fixture',
-  '-c',
-  'user.email=fixture@example.invalid',
-  '-c',
-  'commit.gpgsign=false',
-  '-c',
-  'core.autocrlf=false',
-]
 
 function capture<T>(fn: () => T): { value: T; out: string } {
   const lines: string[] = []
@@ -34,30 +24,24 @@ function capture<T>(fn: () => T): { value: T; out: string } {
 }
 
 function gitRepo(t: TestContext): string {
-  const dir = mkdtempSync(join(tmpdir(), 'humanlike-preflight-git-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  execFileSync('git', ['init', '-b', 'preflight-fixture'], { cwd: dir, encoding: 'utf8' })
-  writeFileSync(join(dir, 'tracked.txt'), 'before\n')
-  execFileSync('git', [...gitConfig, 'add', 'tracked.txt'], { cwd: dir, encoding: 'utf8' })
-  execFileSync('git', [...gitConfig, 'commit', '-m', '初始提交'], { cwd: dir, encoding: 'utf8' })
+  const dir = tempDir(t, 'humanlike-preflight-git-')
+  git(dir, 'init', '-b', 'preflight-fixture')
+  write(dir, 'tracked.txt', 'before\n')
+  git(dir, 'add', 'tracked.txt')
+  git(dir, 'commit', '-m', '初始提交')
   return dir
 }
 
 function fixture(t: TestContext): string {
-  const root = mkdtempSync(join(tmpdir(), 'humanlike-preflight-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  const src = join(root, 'resources', 'app', 'build', 'cortico', 'src')
-  mkdirSync(join(src, 'nested'), { recursive: true })
-  writeFileSync(
-    join(root, 'resources', 'app', 'package.json'),
-    JSON.stringify({ name: 'cortico-fixture', version: '0.2.30' }),
-  )
-  writeFileSync(join(src, 'a.ts'), 'export const 名字 = "阿梨"\n')
-  writeFileSync(join(src, 'nested', 'b.bin'), Buffer.from([0, 1, 2, 255, 10]))
+  const root = tempDir(t, 'humanlike-preflight-')
+  write(root, 'resources/app/package.json', JSON.stringify({ name: 'cortico-fixture', version: '0.2.30' }))
+  write(root, 'resources/app/build/cortico/src/a.ts', 'export const 名字 = "阿梨"\n')
+  write(root, 'resources/app/build/cortico/src/nested/b.bin', Buffer.from([0, 1, 2, 255, 10]))
   return root
 }
 
-const run = (...args: string[]) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' })
+const run = (...args: string[]) =>
+  spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env: cleanEnv })
 
 test('deployment-facts 读取 resources/app/package.json 与 build/cortico/src', (t) => {
   const root = fixture(t)
@@ -76,7 +60,7 @@ test('gitBlobSha1 与 git hash-object 一致', async (t) => {
   }
   for (const file of ['a.ts', join('nested', 'b.bin')]) {
     const path = join(root, 'resources', 'app', 'build', 'cortico', 'src', file)
-    const expected = execFileSync('git', ['hash-object', path], { encoding: 'utf8', cwd: root }).trim()
+    const expected = git(root, 'hash-object', path).trim()
     assert.equal(gitBlobSha1(readFileSync(path)), expected, file)
   }
 })
@@ -112,9 +96,9 @@ test('部署目录不存在时非零退出并说明原因', (t) => {
 
 test('agent-preflight 输出分支、HEAD 与 tracked 状态', (t) => {
   const dir = gitRepo(t)
-  writeFileSync(join(dir, 'tracked.txt'), 'after\n')
-  writeFileSync(join(dir, 'untracked.txt'), 'ignored\n')
-  const result = spawnSync(process.execPath, [preflightScript], { cwd: dir, encoding: 'utf8' })
+  write(dir, 'tracked.txt', 'after\n')
+  write(dir, 'untracked.txt', 'ignored\n')
+  const result = spawnSync(process.execPath, [preflightScript], { cwd: dir, encoding: 'utf8', env: cleanEnv })
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /^- 当前分支：preflight-fixture$/m)
   assert.match(result.stdout, /^- HEAD：[0-9a-f]{7,} 初始提交$/m)
@@ -127,7 +111,7 @@ test('agent-preflight 输出分支、HEAD 与 tracked 状态', (t) => {
 
 test('agent-preflight 干净工作区报 0 行', (t) => {
   const dir = gitRepo(t)
-  const result = spawnSync(process.execPath, [preflightScript], { cwd: dir, encoding: 'utf8' })
+  const result = spawnSync(process.execPath, [preflightScript], { cwd: dir, encoding: 'utf8', env: cleanEnv })
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /^- 未提交改动（git status --short --untracked-files=no，0 行）：$/m)
 })

@@ -11,6 +11,7 @@
  * 本文件只生成字符串与做纯校验，不碰 DOM：浏览器端与测试共用同一份规则。
  */
 
+import { isRecord } from './guards.ts'
 import { utf8Length } from './measure.ts'
 
 /** iframe 的 sandbox 属性：只有 allow-scripts。 */
@@ -169,14 +170,6 @@ export function checkSandboxMessage(data: unknown, check: SandboxMessageCheck): 
 
 /* ── 动作桥：帧只发请求，父页按白名单转发，壳在服务端复核 ───────────── */
 
-/**
- * 负载协议（信封仍是 {type, id, payload}）：
- * - ready：帧加载完成；
- * - action：帧内按钮请求一个动作，args 只放显示/查询所需的最小参数；
- * - reply：父页对某条 action 的回应（同 id），成功带 result，失败带 error。
- */
-export const SANDBOX_PAYLOAD_KINDS = ['ready', 'action', 'reply'] as const
-
 /** 动作名：小写字母开头，只含小写字母、数字、点、下划线、连字符。 */
 export const SANDBOX_ACTION_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/
 
@@ -197,6 +190,12 @@ export const SANDBOX_FORBIDDEN_ACTIONS = [
 /** 单向消息上限：帧与父页两侧同一条口径。 */
 export const SANDBOX_MAX_MESSAGE_BYTES = 64 * 1024
 
+/**
+ * 负载协议（信封仍是 {type, id, payload}）：
+ * - ready：帧加载完成；
+ * - action：帧内按钮请求一个动作，args 只放显示/查询所需的最小参数；
+ * - reply：父页对某条 action 的回应（同 id），成功带 result，失败带 error。
+ */
 export interface SandboxReadyPayload {
   readonly kind: 'ready'
 }
@@ -214,19 +213,14 @@ export interface SandboxReplyPayload {
   readonly error?: string
 }
 
-export type SandboxPayload = SandboxReadyPayload | SandboxActionPayload | SandboxReplyPayload
-
-const isRecordValue = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
 /** ready 只认 {kind}，不带别的字段。 */
 export function isSandboxReadyPayload(value: unknown): value is SandboxReadyPayload {
-  return isRecordValue(value) && Object.keys(value).length === 1 && value['kind'] === 'ready'
+  return isRecord(value) && Object.keys(value).length === 1 && value['kind'] === 'ready'
 }
 
 /** action 只认 {kind, action, args?}；args 缺省当作空数组。 */
 export function isSandboxActionPayload(value: unknown): value is SandboxActionPayload {
-  if (!isRecordValue(value)) return false
+  if (!isRecord(value)) return false
   const extra = Object.keys(value).filter((key) => !['kind', 'action', 'args'].includes(key))
   if (extra.length > 0) return false
   if (value['kind'] !== 'action' || typeof value['action'] !== 'string') return false
@@ -236,7 +230,7 @@ export function isSandboxActionPayload(value: unknown): value is SandboxActionPa
 
 /** reply 只认 {kind, ok, result? | error?}。 */
 export function isSandboxReplyPayload(value: unknown): value is SandboxReplyPayload {
-  if (!isRecordValue(value)) return false
+  if (!isRecord(value)) return false
   const extra = Object.keys(value).filter(
     (key) => !['kind', 'ok', 'result', 'error'].includes(key),
   )

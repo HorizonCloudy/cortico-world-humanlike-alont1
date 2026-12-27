@@ -8,20 +8,18 @@
  * - 视图切换不丢未保存改动；布局状态只进 ctx.memo。
  */
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { packContentHash } from 'humanlike-playbook-schema';
 import type { PackFile } from 'humanlike-playbook-schema';
-import type { HumanlikeWorkshopWorld } from '../src/index.ts';
 import bundle from '../webui/client.js';
 import { harness } from './helpers/harness.ts';
 import type { Harness } from './helpers/harness.ts';
 import { writeDraft } from './helpers/draft.ts';
 import { flush, makePanelContext } from './helpers/panel-ctx.ts';
-
-type Rpc = (method: string, args?: unknown[]) => Promise<unknown>;
+import { filesIn, rpc } from './helpers/common.ts';
 
 interface RpcFailure {
   ok: false;
@@ -30,25 +28,6 @@ interface RpcFailure {
   currentHash?: string;
   issues?: Array<{ code: string; message: string }>;
   problems?: Array<{ code: string; reason: string }>;
-}
-
-const rpc = (world: HumanlikeWorkshopWorld): Rpc => {
-  const decl = world.webUi();
-  const invoke = decl.invoke;
-  assert.ok(invoke, 'webUi 必须声明 invoke');
-  return (method, args = []) => invoke.call(decl, 'editor', method, args);
-};
-
-/** 递归读目录里的全部文件，路径用 / 分隔。 */
-function filesIn(dir: string, prefix = ''): PackFile[] {
-  const out: PackFile[] = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...filesIn(full, rel));
-    else out.push({ path: rel, text: readFileSync(full, 'utf8') });
-  }
-  return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
 const MODULE = 'modules/m1/module.yaml';
@@ -140,7 +119,7 @@ const structure = (
 
 test('读草稿：节点模型与表单模型一起返回，三类结构都在', async (t) => {
   const h = await seeded(t);
-  const read = (await rpc(h.world)('read', [{ name: 'alpha' }])) as {
+  const read = (await rpc(h.world, 'editor')('read', [{ name: 'alpha' }])) as {
     ok: true;
     hash: string;
     issues: unknown[];
@@ -157,7 +136,7 @@ test('读草稿：节点模型与表单模型一起返回，三类结构都在',
   }
 
   // model 方法给同一份节点模型。
-  const model = (await rpc(h.world)('model', [{ name: 'alpha' }])) as {
+  const model = (await rpc(h.world, 'editor')('model', [{ name: 'alpha' }])) as {
     ok: true;
     hash: string;
     nodeModel: unknown;
@@ -170,7 +149,7 @@ test('读草稿：节点模型与表单模型一起返回，三类结构都在',
 
 test('validateNode：合法改动通过，坏迁移目标带共享校验码', async (t) => {
   const h = await seeded(t);
-  const call = rpc(h.world);
+  const call = rpc(h.world, 'editor');
 
   const good = await call('validateNode', [
     { name: 'alpha', edit: { file: MODULE, path: ['machine', 'initial'], op: 'set', value: 'b' } },
@@ -189,7 +168,7 @@ test('validateNode：合法改动通过，坏迁移目标带共享校验码', as
 
 test('预览：节点改动只在内存，返回新节点树，磁盘一字不动', async (t) => {
   const h = await seeded(t);
-  const call = rpc(h.world);
+  const call = rpc(h.world, 'editor');
   const before = filesIn(h.draftsRoot);
 
   const preview = (await call('preview', [
@@ -219,7 +198,7 @@ test('预览：节点改动只在内存，返回新节点树，磁盘一字不�
 
 test('保存节点改动：原子写入，注释与未知结构保留，哈希与磁盘一致', async (t) => {
   const h = await seeded(t);
-  const call = rpc(h.world);
+  const call = rpc(h.world, 'editor');
   const read = (await call('read', [{ name: 'alpha' }])) as { ok: true; hash: string };
 
   const saved = (await call('save', [
@@ -242,7 +221,7 @@ test('保存节点改动：原子写入，注释与未知结构保留，哈希�
 
 test('保存非法图：共享校验器不通过就整批拒绝，磁盘不动', async (t) => {
   const h = await seeded(t);
-  const call = rpc(h.world);
+  const call = rpc(h.world, 'editor');
   const read = (await call('read', [{ name: 'alpha' }])) as { ok: true; hash: string };
   const before = filesIn(h.draftsRoot);
 
@@ -263,7 +242,7 @@ test('保存非法图：共享校验器不通过就整批拒绝，磁盘不动',
 
 test('并发保存：同一读时哈希提交两次，恰好一次成功，冲突带当前哈希', async (t) => {
   const h = await seeded(t);
-  const call = rpc(h.world);
+  const call = rpc(h.world, 'editor');
   const read = (await call('read', [{ name: 'alpha' }])) as { ok: true; hash: string };
 
   const results = (await Promise.all([
@@ -292,7 +271,7 @@ test('并发保存：同一读时哈希提交两次，恰好一次成功，冲�
 
 test('表单与节点同一批：先表单后节点，两种改动都落盘', async (t) => {
   const h = await seeded(t);
-  const call = rpc(h.world);
+  const call = rpc(h.world, 'editor');
   const read = (await call('read', [{ name: 'alpha' }])) as { ok: true; hash: string };
 
   const saved = (await call('save', [
@@ -312,7 +291,7 @@ test('表单与节点同一批：先表单后节点，两种改动都落盘', as
 
 test('节点改动边界：非模块文件带 E_NODE_PATH，条数与操作形状自设上限', async (t) => {
   const h = await seeded(t);
-  const call = rpc(h.world);
+  const call = rpc(h.world, 'editor');
   const read = (await call('read', [{ name: 'alpha' }])) as { ok: true; hash: string };
 
   const wrongFile = (await call('save', [

@@ -10,8 +10,8 @@
  */
 import type { PanelPort } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
-import { intArg, noArgs } from '../panel-args.ts';
-import { SCENE_NAMES, sceneOf, type SceneName } from '../shared.ts';
+import { archiveDataOf, intArg, noArgs, saveArchiveData, sceneArg } from '../panel-args.ts';
+import { SCENE_NAMES, sceneOf } from '../shared.ts';
 import {
   CORPUS_BUDGET_MAX,
   CORPUS_BUDGET_MIN,
@@ -37,9 +37,9 @@ import {
 
 /** 面板 id；world.ts 的 webUi 声明与 webui/client.js 共用。 */
 export const CORPUS_PANEL = 'corpus';
-export const CORPUS_PANEL_FACTS = { llm: 'off', network: 'off' } as const;
+const CORPUS_PANEL_FACTS = { llm: 'off', network: 'off' } as const;
 
-export interface CorpusPanelEnvironment {
+interface CorpusPanelEnvironment {
   readonly state: ImplementationState;
   readonly now: () => number;
   /** 写权不在本世界时抛错。 */
@@ -62,24 +62,11 @@ function archiveOf(env: CorpusPanelEnvironment): ReturnType<typeof readCorpusArc
 }
 
 function readData(env: CorpusPanelEnvironment): CorpusData {
-  const archive = archiveOf(env);
-  if (archive.discarded !== undefined) {
-    throw new Error(`语料档案不可用（${archive.discarded}）：已保留原档，面板拒绝读写。`);
-  }
-  return archive.data;
+  return archiveDataOf(archiveOf(env), (discarded) => `语料档案不可用（${discarded}）：已保留原档，面板拒绝读写。`);
 }
 
 function writeData(env: CorpusPanelEnvironment, data: CorpusData): void {
-  env.assertWritable();
-  env.state.write(CORPUS_STATE_NAME, data);
-}
-
-function sceneArg(value: unknown): SceneName {
-  const scene = SCENE_NAMES.find((name) => name === value);
-  if (scene === undefined) {
-    throw new Error(`未知场景预设：${JSON.stringify(value)}（可用：${SCENE_NAMES.join('、')}）`);
-  }
-  return scene;
+  saveArchiveData(env, () => env.state.write(CORPUS_STATE_NAME, data));
 }
 
 const METHODS: Readonly<Record<string, Method>> = {

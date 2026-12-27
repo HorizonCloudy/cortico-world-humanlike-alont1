@@ -26,7 +26,7 @@ const EMPTY_TOOL_NOTES: ReadonlyMap<string, TurnNoteProvider> = new Map();
  * 登记表的问题清单：空数组表示可加载。
  * 不抛错，方便测试同时看全部问题；生产由 ModuleRegistry 在加载期一次失败。
  */
-export function moduleRegistryIssues(
+function moduleRegistryIssues(
   registrations: readonly ModuleRegistration[],
   implementations: ReadonlyMap<string, RegisteredImplementation>,
 ): string[] {
@@ -114,7 +114,7 @@ export function moduleRegistryIssues(
  * 已对账的登记表。按模块 id 查询（构造时保证不重复）；
  * 运行期视图只在包 id 一致时合并 manifest，同名模块不跨包借用身份。
  */
-export class ModuleRegistry {
+class ModuleRegistry {
   readonly entries: readonly ModuleRegistration[];
   private readonly byModuleId: ReadonlyMap<string, ModuleRegistration>;
   private readonly implementations: ReadonlyMap<string, RegisteredImplementation>;

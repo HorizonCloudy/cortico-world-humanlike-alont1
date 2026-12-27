@@ -169,7 +169,7 @@ function memoryLine(memory: EmotionMemory, timezone: string | undefined): string
 
 /* ── now ────────────────────────────────────────────────────── */
 
-export const EMOTION_NOW: RegisteredImplementation = {
+const EMOTION_NOW: RegisteredImplementation = {
   id: 'builtin.emotion_now',
   description:
     '看她此刻的八轴情绪与对当前对话对象的感受（哪几条明显、各是什么感觉）。只读她自己的状态，不替别人判断感受，不报数值。',
@@ -222,7 +222,7 @@ export const EMOTION_NOW: RegisteredImplementation = {
 
 /* ── feel ────────────────────────────────────────────────────── */
 
-export const EMOTION_FEEL: RegisteredImplementation = {
+const EMOTION_FEEL: RegisteredImplementation = {
   id: 'builtin.emotion_feel',
   description:
     '拨一下自己的八轴情绪之一（delta 正数加、负数减），并写下归因：为什么起（why）、谁引起（person，只限当前私聊对象；没有明确指向就不填）、哪条证据（evidence）。只改她自己的状态与感受，不评价别人，不动交情分。',
@@ -337,7 +337,7 @@ export const EMOTION_FEEL: RegisteredImplementation = {
 
 /* ── recall ─────────────────────────────────────────────────── */
 
-export const EMOTION_RECALL: RegisteredImplementation = {
+const EMOTION_RECALL: RegisteredImplementation = {
   id: 'builtin.emotion_recall',
   description:
     '在当前作用域里按关键词回捞你自己的情绪记忆（近因与显著度加权），或 export: true 导出当前人/群的全部情绪档案 JSON。不读别人的档案，不跨人检索，零模型零联网。',
@@ -375,7 +375,7 @@ export const EMOTION_RECALL: RegisteredImplementation = {
 
 /* ── forget（C 级） ──────────────────────────────────────────── */
 
-export const EMOTION_FORGET: RegisteredImplementation = {
+const EMOTION_FORGET: RegisteredImplementation = {
   id: 'builtin.emotion_forget',
   description:
     '删除情绪数据（C 级，每次单独确认）：按 id 删一条、按人删这个人的全部感受与情绪记忆（只在本人私聊）、all 清空当前作用域。删除立即不可检索，墓碑只留标识。属于敏感操作，不可恢复。',

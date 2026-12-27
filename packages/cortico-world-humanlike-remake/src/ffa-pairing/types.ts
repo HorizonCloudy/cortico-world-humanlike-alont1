@@ -98,7 +98,7 @@ export function assertFfaEnabled(cfg: FfaPairingConfig): void {
  * 稳定错误码：回执只给人看这些码与自己的说明，不转发 Hub 的错误原文。
  * 码是面板与测试的契约，改码等于改行为。
  */
-export type FfaPairingErrorCode =
+type FfaPairingErrorCode =
   | 'pairing_disabled'
   | 'consent_required'
   | 'config_invalid'

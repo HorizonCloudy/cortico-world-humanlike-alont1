@@ -1,4 +1,5 @@
 import type { EventEnvelope, WorldHost } from 'cortico/core/types.ts'
+import { zonedWallTimeToUtcMs } from './time-util.ts'
 
 export const CROSS_WORLD_TEXT = {
   title: '今日跨 World 轨迹',
@@ -33,21 +34,7 @@ function dayString(now: number, timezone: string): string {
 
 function localMidnightIso(day: string, timezone: string): string {
   const [year, month, date] = day.split('-').map(Number)
-  const target = Date.UTC(year!, month! - 1, date!)
-  let guess = target
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-  })
-  for (let i = 0; i < 4; i++) {
-    const parts = fmt.formatToParts(new Date(guess))
-    const get = (key: string) => Number(parts.find(part => part.type === key)?.value ?? 0)
-    const shown = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second'))
-    const delta = target - shown
-    if (!delta) break
-    guess += delta
-  }
-  return new Date(guess).toISOString()
+  return new Date(zonedWallTimeToUtcMs(timezone, year!, month!, date!, 0, 0, 0, 4)).toISOString()
 }
 
 function cleanTopic(value: unknown): string[] {

@@ -10,7 +10,7 @@ import { MEMORY_HALF_LIFE_DAYS, type MemoryData, type MemoryRecord } from './sto
 export const MEMORY_TOP_K = 8;
 export const MEMORY_MIN_SCORE = 0.2;
 export const MEMORY_MMR_LAMBDA = 0.7;
-export const MEMORY_RELATION_WEIGHT = 0.6;
+const MEMORY_RELATION_WEIGHT = 0.6;
 
 /** 融合权重：与旧版一致，改它就是改检索语义（同时要改嵌入模型 id 的说明）。 */
 export const MEMORY_WEIGHTS = {
@@ -21,7 +21,7 @@ export const MEMORY_WEIGHTS = {
   lexical: 0.1,
 } as const;
 
-export interface MemoryHit {
+interface MemoryHit {
   record: MemoryRecord;
   score: number;
   cosine: number;
@@ -113,7 +113,7 @@ export function retrieveMemory(data: MemoryData, opts: RetrieveOptions): MemoryH
   return mmr(scoreMemory(data, opts), opts.k, opts.mmrLambda);
 }
 
-export interface ScopedRetrieveOptions {
+interface ScopedRetrieveOptions {
   readonly k: number;
   readonly now: number;
   readonly minScore?: number;

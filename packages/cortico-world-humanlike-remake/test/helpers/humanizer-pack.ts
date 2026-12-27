@@ -14,7 +14,6 @@ import { makeFakeHost, type FakeHost, type PushEventInput } from './fake-host.ts
 import {
   familyAsk,
   familyPackHarness,
-  writeFamilySettings,
   type FamilyHarness,
   type FamilySettingsOptions,
 } from './pack-harness.ts';
@@ -81,14 +80,6 @@ export function makeHumanizerHost(events: readonly EventEnvelope[] = []): Humani
 }
 
 export type HumanizerSettingsOptions = FamilySettingsOptions;
-
-export function writeHumanizerSettings(
-  path: string,
-  options: HumanizerSettingsOptions = {},
-  now?: Date,
-): void {
-  writeFamilySettings(path, SPEC, options, now);
-}
 
 export type HumanizerHarness = FamilyHarness & { readonly host: HumanizerHost };
 
