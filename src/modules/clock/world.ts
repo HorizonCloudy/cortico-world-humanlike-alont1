@@ -132,12 +132,9 @@ export class ClockWorld implements World {
   }
 
   tools(): ToolDef[] {
+    const [decl] = CLOCK_TOOL_DECLS
     return [{
-      name: 'humanlike_clock_now',
-      description: '现在几点、几号、星期几，属于一天里的哪个时段，今天还剩多久。'
-        + '想知道现在是不是深夜了、离上次说话过了多长时间时用。',
-      tags: ['read'],
-      parameters: { type: 'object', additionalProperties: false, properties: {} },
+      ...decl,
       handler: async () => {
         const snap = this.snapshot(Date.now())
         const { leftMinutes } = dayProgress(snap.iso)

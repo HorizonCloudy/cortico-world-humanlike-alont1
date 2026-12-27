@@ -487,160 +487,110 @@ export class MindWorld implements World {
   }
 
   tools(): ToolDef[] {
-    return [this.wantTool(), this.listTool(), this.doneTool(), this.dropTool()]
-  }
-
-  private wantTool(): ToolDef {
-    return {
-      name: 'humanlike_mind_want',
-      description:
-        '**给你自己记一件事**：你想做什么、为什么、大概什么时候做。到点我会把你写下的原话还给你一次，'
-        + '做不做那一刻由你决定。要说的话、要发的消息都还是走你当前渠道已提供的发送工具，'
-        + '这里只管"记住我想做这件事"。\n'
-        + '**别拿它排满日程**——攒上好几件就变成待办清单了，那不是我。真的心里挂着才记。',
-      tags: ['write'],
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          text: { type: 'string', maxLength: TEXT_MAX, description: `一句话：你想做什么（上限 ${TEXT_MAX} 字）。` },
-          why: { type: 'string', maxLength: WHY_MAX, description: `为什么想做——没有理由的事不值得记（上限 ${WHY_MAX} 字）。` },
-          about: { type: 'string', maxLength: ABOUT_MAX, description: '可选：这事关于谁，或者要发给谁（如「主人」）。到点会原样提醒你。' },
-          afterMinutes: { type: 'integer', minimum: 1, maximum: 20160, description: '多少分钟之后提醒我（1 分钟 ~ 14 天）。' },
-          atTime: { type: 'string', description: '或者直接给钟点，形如 "21:30"；已经过了就是明天这个点。' },
-        },
-        required: ['text', 'why'],
-      },
-      handler: async (args) => {
-        const text = String(args.text ?? '').trim()
-        const why = String(args.why ?? '').trim()
-        if (!text) return 'text 不能为空——要记的是你想做的那件事。'
-        if (!why) return 'why 不能为空——没有理由的事不值得占一个位置。'
-        const pending = this.pending()
-        if (pending.length >= Math.max(1, this.cfg.maxPending)) {
-          return `已经惦记着 ${pending.length} 件了（上限 ${this.cfg.maxPending}）。`
-            + `先 humanlike_mind_done 或 humanlike_mind_drop 掉一件，或者干脆别记——手上这些做完了再说。\n`
-            + pending.map((i) => `- [${i.id}] ${i.text}`).join('\n')
-        }
-        const id = `m${this.nextId++}`
-        let dueAt: string | undefined
-        const afterMinutes = Number(args.afterMinutes)
-        const atTime = String(args.atTime ?? '').trim()
-        if (Number.isFinite(afterMinutes) && afterMinutes > 0) {
-          dueAt = nowIso(this.timezone, new Date(Date.now() + Math.min(afterMinutes, 20160) * 60_000))
-        } else if (/^\d{1,2}:\d{2}$/.test(atTime)) {
-          const [hh, mm] = atTime.split(':').map(Number)
-          if (hh <= 23 && mm <= 59) {
-            const now = Date.now()
-            const [y, m, d] = this.today(new Date(now)).split('-').map(Number)
-            let targetMs = zonedWallTimeToUtcMs(this.timezone, y, m, d, hh, mm, 0)
-            if (targetMs <= now) {
-              const nextDay = new Date(Date.UTC(y, m - 1, d + 1))
-              targetMs = zonedWallTimeToUtcMs(
-                this.timezone,
-                nextDay.getUTCFullYear(),
-                nextDay.getUTCMonth() + 1,
-                nextDay.getUTCDate(),
-                hh,
-                mm,
-                0,
-              )
-            }
-            dueAt = nowIso(this.timezone, new Date(targetMs))
+    const [wantDecl, listDecl, doneDecl, dropDecl] = MIND_TOOL_DECLS
+    return [
+      {
+        ...wantDecl,
+        handler: async (args) => {
+          const text = String(args.text ?? '').trim()
+          const why = String(args.why ?? '').trim()
+          if (!text) return 'text 不能为空——要记的是你想做的那件事。'
+          if (!why) return 'why 不能为空——没有理由的事不值得占一个位置。'
+          const pending = this.pending()
+          if (pending.length >= Math.max(1, this.cfg.maxPending)) {
+            return `已经惦记着 ${pending.length} 件了（上限 ${this.cfg.maxPending}）。`
+              + `先 humanlike_mind_done 或 humanlike_mind_drop 掉一件，或者干脆别记——手上这些做完了再说。\n`
+              + pending.map((i) => `- [${i.id}] ${i.text}`).join('\n')
           }
-        }
-        const item: MindItem = {
-          id,
-          text: text.slice(0, TEXT_MAX),
-          why: why.slice(0, WHY_MAX),
-          ...(String(args.about ?? '').trim() ? { about: String(args.about).trim().slice(0, ABOUT_MAX) } : {}),
-          ...(dueAt ? { dueAt } : {}),
-          createdAt: nowIso(this.timezone),
-          pushedCount: 0,
-        }
-        this.data.items.push(item)
-        this.dirty = true
-        this.flush()
-        return dueAt
-          ? `放进心里惦记着了 [${id}]：${item.text}\n到点 ${this.clock(new Date(Date.parse(dueAt)))}（${this.timezone}）我会把你这句话原样提醒你一次，做不做那时候再说。`
-          : `放进心里惦记着了 [${id}]：${item.text}\n没定时间——它挂在 humanlike_mind_list 里，想起来自己看就行。`
-      },
-    }
-  }
-
-  private listTool(): ToolDef {
-    return {
-      name: 'humanlike_mind_list',
-      tags: ['read'],
-      description: '看你手上还惦记着什么（含到点时间），以及最近了结掉的几件（做完的、放掉的、过期的）。',
-      parameters: { type: 'object', additionalProperties: false, properties: {} },
-      handler: async () => {
-        const now = Date.now()
-        const pending = this.pending()
-        const head = pending.length
-          ? pending.map((i) => {
-              const when = i.dueAt
-                ? Date.parse(i.dueAt) <= now ? '**已到点**' : `到点 ${this.clock(new Date(Date.parse(i.dueAt)))}`
-                : '没定时间'
-              const undelivered = i.undelivered ? '（未送达）' : ''
-              return `- [${i.id}] ${i.text}${i.about ? `（关于 ${i.about}）` : ''}${undelivered}　${when}　（因为：${i.why}）`
-            }).join('\n')
-          : '（手上没有惦记的事——这很正常。）'
-        const recent = this.data.recent.slice(0, 8).map((i) => {
-          const how = i.doneAt ? `做完了${i.outcome ? `：${i.outcome}` : ''}` : i.droppedAt ? '放下了' : '过期了'
-          return `- [${i.id}] ${i.text}　→ ${how}`
-        }).join('\n')
-        return `还惦记着的（${pending.length}/${this.cfg.maxPending}）：\n${head}`
-          + (recent ? `\n\n最近了结的：\n${recent}` : '')
-      },
-    }
-  }
-
-  private doneTool(): ToolDef {
-    return {
-      name: 'humanlike_mind_done',
-      tags: ['write'],
-      description: '把惦记的一件标记成做完了，可以顺手写一句结果（那句话会留在你自己的账里）。',
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          id: { type: 'string', description: '条目编号，如 m1（humanlike_mind_list 里的那个）。' },
-          outcome: { type: 'string', maxLength: TEXT_MAX, description: '可选：后来怎么了。' },
+          const id = `m${this.nextId++}`
+          let dueAt: string | undefined
+          const afterMinutes = Number(args.afterMinutes)
+          const atTime = String(args.atTime ?? '').trim()
+          if (Number.isFinite(afterMinutes) && afterMinutes > 0) {
+            dueAt = nowIso(this.timezone, new Date(Date.now() + Math.min(afterMinutes, 20160) * 60_000))
+          } else if (/^\d{1,2}:\d{2}$/.test(atTime)) {
+            const [hh, mm] = atTime.split(':').map(Number)
+            if (hh <= 23 && mm <= 59) {
+              const now = Date.now()
+              const [y, m, d] = this.today(new Date(now)).split('-').map(Number)
+              let targetMs = zonedWallTimeToUtcMs(this.timezone, y, m, d, hh, mm, 0)
+              if (targetMs <= now) {
+                const nextDay = new Date(Date.UTC(y, m - 1, d + 1))
+                targetMs = zonedWallTimeToUtcMs(
+                  this.timezone,
+                  nextDay.getUTCFullYear(),
+                  nextDay.getUTCMonth() + 1,
+                  nextDay.getUTCDate(),
+                  hh,
+                  mm,
+                  0,
+                )
+              }
+              dueAt = nowIso(this.timezone, new Date(targetMs))
+            }
+          }
+          const item: MindItem = {
+            id,
+            text: text.slice(0, TEXT_MAX),
+            why: why.slice(0, WHY_MAX),
+            ...(String(args.about ?? '').trim() ? { about: String(args.about).trim().slice(0, ABOUT_MAX) } : {}),
+            ...(dueAt ? { dueAt } : {}),
+            createdAt: nowIso(this.timezone),
+            pushedCount: 0,
+          }
+          this.data.items.push(item)
+          this.dirty = true
+          this.flush()
+          return dueAt
+            ? `放进心里惦记着了 [${id}]：${item.text}\n到点 ${this.clock(new Date(Date.parse(dueAt)))}（${this.timezone}）我会把你这句话原样提醒你一次，做不做那时候再说。`
+            : `放进心里惦记着了 [${id}]：${item.text}\n没定时间——它挂在 humanlike_mind_list 里，想起来自己看就行。`
         },
-        required: ['id'],
       },
-      handler: async (args) => {
-        const item = this.find(String(args.id ?? ''))
-        if (!item) return `没有编号 ${String(args.id ?? '')} 这一条（用 humanlike_mind_list 看编号）。`
-        const outcome = String(args.outcome ?? '').trim()
-        this.retire(item, { doneAt: nowIso(this.timezone), ...(outcome ? { outcome: outcome.slice(0, TEXT_MAX) } : {}) })
-        this.flush()
-        this.onDone?.(item.text)
-        return `了了 [${item.id}]：${item.text}${outcome ? `\n（记了一句：${outcome}）` : ''}`
+      {
+        ...listDecl,
+        handler: async () => {
+          const now = Date.now()
+          const pending = this.pending()
+          const head = pending.length
+            ? pending.map((i) => {
+                const when = i.dueAt
+                  ? Date.parse(i.dueAt) <= now ? '**已到点**' : `到点 ${this.clock(new Date(Date.parse(i.dueAt)))}`
+                  : '没定时间'
+                const undelivered = i.undelivered ? '（未送达）' : ''
+                return `- [${i.id}] ${i.text}${i.about ? `（关于 ${i.about}）` : ''}${undelivered}　${when}　（因为：${i.why}）`
+              }).join('\n')
+            : '（手上没有惦记的事——这很正常。）'
+          const recent = this.data.recent.slice(0, 8).map((i) => {
+            const how = i.doneAt ? `做完了${i.outcome ? `：${i.outcome}` : ''}` : i.droppedAt ? '放下了' : '过期了'
+            return `- [${i.id}] ${i.text}　→ ${how}`
+          }).join('\n')
+          return `还惦记着的（${pending.length}/${this.cfg.maxPending}）：\n${head}`
+            + (recent ? `\n\n最近了结的：\n${recent}` : '')
+        },
       },
-    }
-  }
-
-  private dropTool(): ToolDef {
-    return {
-      name: 'humanlike_mind_drop',
-      tags: ['write'],
-      description: '把惦记的一件放掉（不想做了、或者那件事已经不成立了）。放下也是回答，别让它在账上反复出现。',
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        properties: { id: { type: 'string', description: '条目编号。' } },
-        required: ['id'],
+      {
+        ...doneDecl,
+        handler: async (args) => {
+          const item = this.find(String(args.id ?? ''))
+          if (!item) return `没有编号 ${String(args.id ?? '')} 这一条（用 humanlike_mind_list 看编号）。`
+          const outcome = String(args.outcome ?? '').trim()
+          this.retire(item, { doneAt: nowIso(this.timezone), ...(outcome ? { outcome: outcome.slice(0, TEXT_MAX) } : {}) })
+          this.flush()
+          this.onDone?.(item.text)
+          return `了了 [${item.id}]：${item.text}${outcome ? `\n（记了一句：${outcome}）` : ''}`
+        },
       },
-      handler: async (args) => {
-        const item = this.find(String(args.id ?? ''))
-        if (!item) return `没有编号 ${String(args.id ?? '')} 这一条（用 humanlike_mind_list 看编号）。`
-        this.retire(item, { droppedAt: nowIso(this.timezone) })
-        this.flush()
-        return `放下了 [${item.id}]：${item.text}`
+      {
+        ...dropDecl,
+        handler: async (args) => {
+          const item = this.find(String(args.id ?? ''))
+          if (!item) return `没有编号 ${String(args.id ?? '')} 这一条（用 humanlike_mind_list 看编号）。`
+          this.retire(item, { droppedAt: nowIso(this.timezone) })
+          this.flush()
+          return `放下了 [${item.id}]：${item.text}`
+        },
       },
-    }
+    ]
   }
 
   private find(id: string): MindItem | undefined {
