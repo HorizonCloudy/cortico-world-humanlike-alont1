@@ -356,7 +356,19 @@ test('包 UI 面板：文本经 invoke 回传；停用后旧按钮动作被服�
   assert.equal(list.entries.length, 1);
   assert.equal(list.entries[0]?.enabled, true);
 
-  const loaded = (await invoke(PACK_UI_PANEL, 'load', [identity])) as Record<string, unknown>;
+  // 没有保存过选择时只显示静态内容。确认允许代码后才把脚本交给沙箱。
+  const readCard = () => invoke(PACK_UI_PANEL, 'load', [identity]) as Promise<Record<string, unknown>>;
+  const initial = await readCard();
+  assert.equal(initial['html'], '<button id="go">go</button>');
+  assert.equal(initial['script'], undefined);
+  assert.deepEqual(initial['actions'], []);
+  assert.deepEqual(list.entries[0]?.actions, []);
+  const { pack } = await invoke(AUTHORIZATION_PANEL, 'isolation', []) as { pack: { id: string; hash: string } };
+  const choose = (level: string) => invoke(AUTHORIZATION_PANEL, 'setIsolation', [
+    { packId: pack.id, hash: pack.hash, level },
+  ]);
+  await choose('subprocess');
+  const loaded = await readCard();
   assert.equal(loaded['html'], '<button id="go">go</button>');
   assert.equal(loaded['script'], 'window.humanlike.action("module.info")');
   assert.deepEqual(
@@ -386,6 +398,13 @@ test('包 UI 面板：文本经 invoke 回传；停用后旧按钮动作被服�
     invoke(PACK_UI_PANEL, 'action', [{ ...identity, action: 'confirm' }]),
     /授权入口/,
   );
+
+  // 阻断后旧帧不能继续读取。静态正文仍可见。
+  await choose('block');
+  const blocked = await readCard();
+  assert.equal(blocked['script'], undefined);
+  assert.equal(blocked['html'], initial['html']);
+  await assert.rejects(invoke(PACK_UI_PANEL, 'action', [{ ...identity, action: 'module.info' }]), /隔离级别/);
 
   // 页面开着时停用模块：旧帧的同一个动作被 #50 的停用判据拒绝。
   await invoke(AUTHORIZATION_PANEL, 'setModule', [{ key: 'card.enabled', enabled: false }]);
@@ -2326,7 +2345,8 @@ test('受审代码：停用不加载；重新启用不自动加载，保存隔�
   assert.equal(existsSync(marker), false, '重新启用不自动加载');
 
   // 用户显式保存隔离级别：按新状态重新运行。
-  await invoke(AUTHORIZATION_PANEL, 'setIsolation', [{ level: 'worker' }]);
+  const { pack } = await invoke(AUTHORIZATION_PANEL, 'isolation', []) as { pack: { id: string; hash: string } };
+  await invoke(AUTHORIZATION_PANEL, 'setIsolation', [{ level: 'worker', packId: pack.id, hash: pack.hash }]);
   assert.equal((await runsOf())[0]?.ran, true);
   assert.equal(existsSync(marker), true, '保存隔离级别后代码运行');
 });

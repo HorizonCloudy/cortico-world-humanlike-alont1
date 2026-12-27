@@ -237,10 +237,10 @@ export interface PackPlanOptions {
   readonly acceptNewKey?: boolean;
 }
 
-/** apply 的附加确认：隔离级别是安装弹窗里的选择（默认 worker）。 */
+/** apply 的附加确认：隔离级别是安装弹窗里的选择（默认阻断）。 */
 export interface PackApplyOptions {
   /**
-   * 用户在弹窗里选的隔离级别。省略时用保存过的选择；没有保存过则按默认 worker
+   * 用户在弹窗里选的隔离级别。省略时用保存过的选择；没有保存过则按默认阻断
    * （弹窗的默认项）。选择按「包 id + 内容哈希」保存，包内容一变就重新询问。
    */
   readonly isolation?: IsolationLevel;
@@ -807,8 +807,8 @@ export class PackManager {
                 ...(reviewSummary.isolation === undefined
                   ? []
                   : [
-                      `隔离级别：当前 ${reviewSummary.isolation.level}` +
-                        `${reviewSummary.isolation.needsPrompt ? '（需要弹窗确认；默认 worker）' : '（沿用上次选择）'}` +
+                      `预览时的隔离级别：${reviewSummary.isolation.level}` +
+                        `${reviewSummary.isolation.needsPrompt ? '（默认阻断，安装时可更改）' : '（沿用上次选择）'}` +
                         `${reviewSummary.isolation.changed ? '；包内容变了，旧选择作废' : ''}`,
                     ]),
               ]),

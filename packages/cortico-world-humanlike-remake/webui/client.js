@@ -244,7 +244,9 @@ function mount(ctx) {
     'worker 不是安全边界：不隔离文件、网络、密钥。子进程权限模型只挡它实际挡住的，不挡网络。',
   );
   const isolationBody = ui.h('div');
-  isolationSection.append(isolationBody);
+  const isolationStatus = ui.msgline();
+  const isolationKit = panelKit(ctx, isolationStatus);
+  isolationSection.append(isolationBody, isolationStatus);
 
   const grantSection = ui.section('授予 A 级授权', 'A 级只覆盖一个会话；TTL 按 A 级上限封顶。');
   const grantForm = ui.h('div');
@@ -285,7 +287,8 @@ function mount(ctx) {
     const loadButton = ui.button('读取隔离级别', {
       size: 'sm',
       onClick: () =>
-        act(loadButton, async () => {
+        isolationKit.act(loadButton, async () => {
+          isolationKit.showOk('');
           isolationState = await call('isolation');
           isolationChoice =
             isolationState?.pack == null ? null : isolationState.choice.level;
@@ -298,7 +301,8 @@ function mount(ctx) {
       isolationBody.append(ui.placeholder('没有启用的包。'));
       return;
     }
-    const choice = isolationState.choice;
+    const snapshot = isolationState;
+    const choice = snapshot.choice;
     isolationBody.append(
       ui.placeholder(
         `包 ${isolationState.pack.id}@${isolationState.pack.version}；内容哈希 ${isolationState.pack.hash.slice(0, 12)}…；` +
@@ -322,6 +326,7 @@ function mount(ctx) {
       })),
       onChange: (value) => {
         isolationChoice = value;
+        isolationKit.showOk('选择尚未保存。');
         renderIsolation();
       },
     });
@@ -329,14 +334,18 @@ function mount(ctx) {
       size: 'sm',
       variant: 'danger',
       onClick: () =>
-        act(save, async () => {
-          const result = await call('setIsolation', [{ level: isolationChoice }]);
+        isolationKit.act(save, async () => {
+          const result = await call('setIsolation', [{
+            packId: snapshot.pack.id, hash: snapshot.pack.hash, level: isolationChoice,
+          }]);
+          if (isolationState !== snapshot) return;
           isolationState = {
             ...isolationState,
             choice: result.choice,
             ...(result.codeRuns === undefined ? {} : { codeRuns: result.codeRuns }),
           };
-          showOk(`隔离级别已保存：${result.choice.level}`);
+          const saved = snapshot.options.find((option) => option.level === result.choice.level);
+          isolationKit.showOk(`隔离级别已保存（${saved?.title ?? result.choice.level}）`);
           renderIsolation();
         }),
     });
@@ -3318,7 +3327,7 @@ function mountPackUi(ctx) {
   let disposed = false;
   let listId = 0;
 
-  const frameKey = (entry) => `${entry.packId}@${entry.version}/${entry.moduleId}`;
+  const frameKey = (entry) => `${entry.packId}@${entry.version}/${entry.moduleId}/${entry.scriptBlocked ? 'static' : 'full'}`;
 
   // 同一个包卸下再装，键可以一样。迟到的 RPC 只能更新发起请求的那一行。
   const isCurrent = (item) => !disposed && !ctx.signal?.aborted && items.get(frameKey(item.entry)) === item;
@@ -3359,6 +3368,9 @@ function mountPackUi(ctx) {
       // 帧故意保留：旧按钮还在页面上，正好验证服务端会拒绝它。
       item.notice.append(ui.placeholder(entry.disabledReason ?? '模块已停用'));
       return;
+    }
+    if (entry.scriptBlocked) {
+      item.notice.append(ui.placeholder('隔离级别未确认或已阻断。仅显示静态内容，不运行包界面脚本。'));
     }
     if (entry.uiPath !== null || entry.scriptPath !== null) void mountEntry(item);
     if (entry.hasView === true) void mountView(item);
@@ -3538,13 +3550,22 @@ function mountPackUi(ctx) {
     }
   }
 
+  function clearFrames() {
+    for (const item of items.values()) item.handle?.dispose();
+    items.clear();
+    list.replaceChildren();
+  }
+
+  ctx.onDeskRefresh?.(() => {
+    // 保存隔离级别后先撤下旧帧。即使重读失败，也不让旧脚本继续运行。
+    clearFrames();
+    return load();
+  });
   void load();
-  // 宿主卸载面板时只 dispose mount 的返回值：帧监听必须挂在这里，否则每挂一次漏一个。
   return {
     dispose() {
       disposed = true;
-      for (const item of items.values()) item.handle?.dispose();
-      items.clear();
+      clearFrames();
     },
   };
 }
@@ -3746,7 +3767,6 @@ function mountPacks(ctx) {
     ffa: 'FFA 信封：JSON 对象或信封文本；只取文本并核对 sha256。',
   };
   let sourceKind = 'paste';
-  let isolation = 'worker';
   const importPreviewBox = ui.h('div');
   const importStatus = ui.msgline();
   const importKit = panelKit(ctx, importStatus);
@@ -3758,6 +3778,14 @@ function mountPacks(ctx) {
     importing.reset();
     importKit.showOk('');
   };
+  function clearImportConsents() {
+    replaceCheck.setChecked(false);
+    acceptKeyCheck.setChecked(false);
+  }
+  function changeSource() {
+    clearImport();
+    clearImportConsents();
+  }
   const sourceHint = ui.h('div', null, SOURCE_HINTS[sourceKind]);
   const sourceSelect = ui.select({
     value: sourceKind,
@@ -3769,7 +3797,7 @@ function mountPacks(ctx) {
     ],
     onChange: (value) => {
       sourceKind = value;
-      clearImport();
+      changeSource();
       sourceHint.textContent = SOURCE_HINTS[value] ?? '';
     },
   });
@@ -3777,22 +3805,10 @@ function mountPacks(ctx) {
     rows: 5,
     value: '',
     placeholder: '粘贴 bundle 文本 / 本地路径 / 网址 / FFA 信封',
-    onInput: clearImport,
+    onInput: changeSource,
   });
   const replaceCheck = ui.checkbox('同 id 时显式替换内置包（先预览）', { checked: false, onChange: clearImport });
   const acceptKeyCheck = ui.checkbox('接受首次见到的作者公钥（预览后固定）', { checked: false, onChange: clearImport });
-  const isolationSelect = ui.select({
-    value: isolation,
-    options: [
-      { value: 'worker', label: '隔离：worker（默认）' },
-      { value: 'subprocess', label: '隔离：子进程' },
-      { value: 'block', label: '隔离：阻断' },
-    ],
-    onChange: (value) => {
-      isolation = value;
-      clearImport();
-    },
-  });
   const previewImportButton = ui.button('预览导入', {
     size: 'sm',
     onClick: () =>
@@ -3826,7 +3842,12 @@ function mountPacks(ctx) {
         const preview = importing.current();
         if (!preview) throw new Error('先预览导入，再确认安装（令牌一次性）');
         importing.reset(false);
-        const result = await call('importApply', [{ token: preview.token, isolation, packId: preview.id }]);
+        clearImportConsents();
+        const selection = preview.review?.isolation;
+        const result = await call('importApply', [{
+          token: preview.token, packId: preview.id,
+          ...(selection == null ? {} : { isolation: selection.level }),
+        }]);
         if (result.ok !== true) {
           importKit.showError(`安装失败：${result.reason ?? '原因未知'}`);
           return;
@@ -3842,14 +3863,14 @@ function mountPacks(ctx) {
   const cancelImportButton = ui.button('取消预览', {
     size: 'sm',
     onClick: () => {
-      importing.reset();
+      changeSource();
       importKit.showOk('已取消这次预览。');
     },
   });
   const importRow = ui.rowbar();
   importRow.append(sourceSelect, sourceHint);
   const importActions = ui.rowbar();
-  importActions.append(isolationSelect, previewImportButton, applyImportButton, cancelImportButton);
+  importActions.append(previewImportButton, cancelImportButton);
   const importSection = ui.section(
     '导入 / 替换',
     '四源：本地、网址、粘贴、FFA 信封。预览含包身份、版本、权限新增/移除/扩大/缩小、工具增删、代码文件、签名与信任、隔离级别；同 id 覆盖必须显式勾选。',
@@ -3862,6 +3883,7 @@ function mountPacks(ctx) {
     importActions,
     importStatus,
     importPreviewBox,
+    applyImportButton,
   );
 
   /* ── 卸载 ── */
@@ -4022,11 +4044,29 @@ function mountPacks(ctx) {
         ui.h(
           'div',
           null,
-          `代码文件：${preview.review.codeFiles.length === 0 ? '无' : preview.review.codeFiles.join('、')}` +
-            `${preview.review.isolation === null ? '' : ` · 隔离：${preview.review.isolation.level}${preview.review.isolation.needsPrompt ? '（需确认）' : ''}`}`,
+          `代码文件：${preview.review.codeFiles.length === 0 ? '无' : preview.review.codeFiles.join('、')}`,
         ),
       );
       importPreviewBox.append(detailBlock(ui, '安装预览全文', preview.review.previewText));
+      // 选择只属于当前预览。取消、换包或重新预览后，旧控件随预览一起失效。
+      const choice = preview.review.isolation;
+      if (choice != null) {
+        const notice = ui.h('div');
+        const updateNotice = () => {
+          notice.textContent = choice.options.find((option) => option.level === choice.level)?.notice ?? '';
+        };
+        const select = ui.select({
+          value: choice.level,
+          options: choice.options.map((option) => ({ value: option.level, label: `${option.letter}. ${option.title}` })),
+          onChange: (value) => {
+            if (importing.current() !== preview) return;
+            choice.level = value;
+            updateNotice();
+          },
+        });
+        updateNotice();
+        importPreviewBox.append(ui.field('本次安装的隔离级别', select), notice);
+      }
     }
     importPreviewBox.append(detailBlock(ui, '授权迁移', preview.grantMigration.lines.join('\n')));
   }
@@ -4929,6 +4969,8 @@ function mountDesk(ctx) {
         if (panel === PACKS && affectsPacks.has(method) && (result?.ok !== false || result?.partial)) {
           await load();
           await reloadRegistry?.();
+        } else if (panel === PANEL && method === 'setIsolation') {
+          await reloadPanel.get(PACK_UI)?.();
         } else if (affectsQueue.has(method) || (panel === PACKS && result?.requestId)) {
           await load();
         }

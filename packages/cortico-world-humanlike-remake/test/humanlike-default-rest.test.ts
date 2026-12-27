@@ -609,7 +609,7 @@ test('隔离级别 RPC：只读查询带内容哈希；没有代码的包拒绝�
   };
   assert.equal(snapshot.pack.id, DEFAULT_PACK_ID);
   assert.match(snapshot.pack.hash, /^[0-9a-f]{64}$/);
-  assert.deepEqual(snapshot.choice, { level: 'worker', needsPrompt: true, changed: false });
+  assert.deepEqual(snapshot.choice, { level: 'block', needsPrompt: true, changed: false });
   assert.deepEqual(snapshot.options.map((option) => option.level), ['worker', 'subprocess', 'block']);
   assert.deepEqual(snapshot.options.map((option) => option.letter), ['b', 'c', 'd']);
 

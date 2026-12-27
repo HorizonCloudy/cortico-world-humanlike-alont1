@@ -5,7 +5,7 @@ import test, { type TestContext } from 'node:test';
 import { JSDOM } from 'jsdom';
 import client from '../webui/client.js';
 import { createWebUi } from 'cortico/web/client/ui/index.ts';
-import { deskCopy } from 'humanlike-playbook-schema';
+import { deskCopy, ISOLATION_OPTIONS } from 'humanlike-playbook-schema';
 import { deskSnapshot, type DeskFacts } from '../src/desk.ts';
 import { packHarness } from './helpers/pack-harness.ts';
 import { callExec, textOf } from './helpers/world.ts';
@@ -137,6 +137,51 @@ for (const pending of ['none', 'list', 'load'] as const) {
     assert.equal(listeners.size, 0, '迟到回执不能重挂帧');
   });
 }
+
+test('装订台保存阻断后销毁原沙箱帧，静态内容保留，旧监听不残留', async (t) => {
+  let blocked = false;
+  const { root, listeners } = browser(t, 'content', (method, [panel, rpc]) => {
+    if (method === 'snapshot') return deskSnapshot(facts, empty);
+    if (panel === 'pack-ui') {
+      if (rpc === 'list') return { pack: facts.pack, entries: [{
+        ...entry, scriptPath: blocked ? null : 'card.js', scriptBlocked: blocked,
+      }] };
+      return { ...entry, html: '<p>静态内容</p>', script: blocked ? null : '/*合成脚本*/', actions: [] };
+    }
+    if (rpc === 'panel') return { cost: null };
+    if (rpc === 'isolation') return {
+      pack: { ...facts.pack, hash: 'h' }, options: ISOLATION_OPTIONS,
+      choice: { level: 'worker', needsPrompt: false, changed: false },
+    };
+    if (rpc === 'setIsolation') {
+      blocked = true;
+      return { choice: { level: 'block', needsPrompt: false, changed: false } };
+    }
+    return [];
+  });
+  await flush();
+  const frame = () => root.querySelector<HTMLIFrameElement>('[data-panel="pack-ui"] iframe')!;
+  const old = frame();
+  assert.ok(old.srcdoc.includes('合成脚本'));
+  const press = async (text: string) => {
+    const button = [...root.querySelectorAll('button')].find((el) => el.textContent?.includes(text));
+    assert.ok(button, text);
+    button.click();
+    await flush();
+  };
+  await press('设置');
+  await press('读取隔离级别');
+  const choice = root.querySelector<HTMLOptionElement>('option[value="worker"]')!.parentElement as HTMLSelectElement;
+  choice.value = 'block';
+  choice.dispatchEvent(new choice.ownerDocument.defaultView!.Event('change'));
+  await press('保存隔离级别');
+  assert.ok(blocked);
+  assert.ok(root.querySelector('.bd-drawer--settings')?.textContent?.includes('隔离级别已保存'));
+  assert.equal(old.isConnected, false);
+  assert.ok(frame().srcdoc.includes('静态内容'));
+  assert.ok(!frame().srcdoc.includes('合成脚本'));
+  assert.equal(listeners.size, 1);
+});
 
 test('点先不不写，点拒绝只向当前请求发一次 deny', async (t) => {
   const calls: unknown[][] = [];

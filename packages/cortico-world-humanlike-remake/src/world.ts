@@ -3213,9 +3213,13 @@ export class HumanlikeRemakeWorld implements World {
     // 动作用 runPackUiRuleAction（授权、写权、停用与 decideScope 都在那里判定）。
     if (panel === PACK_UI_PANEL) {
       const pack = this.packState.ok ? this.packState.pack : undefined;
+      const isolation = pack?.modules.some((module) => module.uiScript !== undefined)
+        ? this.isolationStore().lookup(pack.playbook.id, this.packContentHash(pack))
+        : undefined;
       return invokePackUi(
         {
           pack: () => pack,
+          allowUiScript: isolation?.needsPrompt === false && isolation.level !== 'block',
           moduleBlocked: (module) =>
             pack === undefined ? '当前没有挂载包' : this.moduleDisabledReason(pack, module),
           panelValue: (module, key) =>
@@ -4723,6 +4727,10 @@ export class HumanlikeRemakeWorld implements World {
     const blocked = this.writerBlocked('panel');
     if (blocked !== undefined) throw new Error(`隔离级别保存被拒：${blocked}`);
     const hash = this.packContentHash(pack);
+    // 保存会立即尝试运行模块代码，必须确认用户看到的就是这一份包。
+    if (input['packId'] !== pack.playbook.id || input['hash'] !== hash) {
+      throw new Error('无法确认当前包与面板显示的内容一致，请重新读取隔离级别后再保存');
+    }
     const store = this.isolationStore();
     store.choose(pack.playbook.id, hash, level);
     await this.runPackModuleCode();

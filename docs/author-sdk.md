@@ -85,7 +85,7 @@ export async function run(context) {
 
 ### 已有裁决
 
-[流程事前明示](adr/0009-pack-code-in-flows-prior-consent.md)与[默认阻断](adr/0010-isolation-default-to-block.md)规定了以下边界。现行版本的默认标记尚未更新。
+[流程事前明示](adr/0009-pack-code-in-flows-prior-consent.md)与[默认阻断](adr/0010-isolation-default-to-block.md)规定了以下边界。下文的默认阻断已在安装与授权面板生效，自动流程尚未实现。
 
 - 按 [#74 的默认档裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74#issuecomment-8086104982)，默认和推荐均改为阻断。没选过或包内容已变时阻断，旧选择只在同包同哈希时适用。
 - 聊天时，用户主动选了 worker 的包仍按 worker 运行，模型调用仍需逐次确认。worker 只提供有限的故障隔离，不隔离文件、网络或密钥。

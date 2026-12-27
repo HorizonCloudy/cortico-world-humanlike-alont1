@@ -13,14 +13,15 @@ import {
 } from '../src/index.ts'
 import { ISOLATION_LEVELS, SUBPROCESS_ISOLATION_NOTICE } from '../src/isolation.ts'
 
-test('三级按 b/c/d 排列，默认 worker', () => {
+test('三级按 b/c/d 排列，默认阻断', () => {
   assert.deepEqual([...ISOLATION_LEVELS], ['worker', 'subprocess', 'block'])
   assert.deepEqual(ISOLATION_OPTIONS.map((option) => option.letter), ['b', 'c', 'd'])
   assert.deepEqual(ISOLATION_OPTIONS.map((option) => option.level), ['worker', 'subprocess', 'block'])
-  assert.equal(DEFAULT_ISOLATION_LEVEL, 'worker')
+  assert.equal(DEFAULT_ISOLATION_LEVEL, 'block')
+  assert.deepEqual(ISOLATION_OPTIONS.filter((option) => option.title.includes('默认')).map((option) => option.level), ['block'])
   assert.deepEqual(
     ISOLATION_OPTIONS.filter((option) => option.recommended).map((option) => option.level),
-    ['worker'],
+    ['block'],
   )
 })
 
@@ -35,7 +36,7 @@ test('worker 措辞逐字写「不隔离文件、网络、密钥」；子进程�
 
 test('选择按包 id + 哈希保存：同哈希不再问，换版本重新问', () => {
   const empty = isolationFor({}, 'pack-a', 'h1')
-  assert.deepEqual(empty, { level: 'worker', needsPrompt: true, changed: false })
+  assert.deepEqual(empty, { level: 'block', needsPrompt: true, changed: false })
 
   const book = recordIsolation({}, 'pack-a', 'h1', 'subprocess')
   assert.deepEqual(isolationFor(book, 'pack-a', 'h1'), {
@@ -44,18 +45,23 @@ test('选择按包 id + 哈希保存：同哈希不再问，换版本重新问',
     changed: false,
   })
   assert.deepEqual(isolationFor(book, 'pack-a', 'h2'), {
-    level: 'worker',
+    level: 'block',
     needsPrompt: true,
     changed: true,
   })
   // 另一个包互不影响。
   assert.deepEqual(isolationFor(book, 'pack-b', 'h1'), {
-    level: 'worker',
+    level: 'block',
     needsPrompt: true,
     changed: false,
   })
-  // 不改入参。
-  assert.deepEqual({}, {})
+  // 之前主动选过 worker 的同一份包保持原选择。
+  const prior = recordIsolation(book, 'pack-b', 'h1', 'worker')
+  assert.deepEqual(isolationFor(prior, 'pack-b', 'h1'), {
+    level: 'worker',
+    needsPrompt: false,
+    changed: false,
+  })
   assert.equal(Object.keys(book).length, 1)
 })
 

@@ -57,6 +57,7 @@ function fakeEnv(options: { pack?: LoadedPack | undefined; blocked?: string | un
   const pack = 'pack' in options ? options.pack : fakePack();
   return {
     pack: () => pack,
+    allowUiScript: true,
     moduleBlocked: () => options.blocked,
     panelValue: (_module: ModuleManifest, key: string) =>
       key === 'card.scene' ? 'daily' : undefined,

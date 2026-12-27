@@ -381,7 +381,7 @@ test('installPreview：列出代码文件、权限、作者与隔离选项，wor
     permissions: ['dictionary.read_current_session', 'state.write'],
     signature: 'valid',
     trust: 'new',
-    isolation: { level: 'worker', needsPrompt: true, changed: true },
+    isolation: { level: 'block', needsPrompt: true, changed: true },
   });
   assert.deepEqual(preview.codeFiles.map((file) => file.path), ['modules/a/run.mjs']);
   assert.deepEqual(preview.scriptFiles.map((file) => file.path), ['tools/setup.sh']);
@@ -391,6 +391,7 @@ test('installPreview：列出代码文件、权限、作者与隔离选项，wor
   assert.match(preview.text, /pack-a@1\.2\.0/);
   assert.match(preview.text, /作者/);
   assert.match(preview.text, /dictionary\.read_current_session/);
+  assert.equal(preview.isolation.defaultLevel, 'block');
   assert.match(preview.text, /b\. worker/);
   assert.match(preview.text, /不隔离文件、网络、密钥/);
   assert.match(preview.text, /不拦截网络/);

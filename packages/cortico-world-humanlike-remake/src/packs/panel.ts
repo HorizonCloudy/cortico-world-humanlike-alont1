@@ -19,6 +19,7 @@ import { readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   BUILTIN_TEMPLATE_KINDS,
+  ISOLATION_OPTIONS,
   PACK_ID_PATTERN,
   isIsolationLevel,
   parseComposition,
@@ -965,7 +966,9 @@ export class PacksPanel {
               codeFiles: proposal.review.codeFiles,
               scriptFiles: proposal.review.scriptFiles,
               uiFiles: proposal.review.uiFiles,
-              isolation: proposal.review.isolation ?? null,
+              isolation: proposal.review.isolation === undefined
+                ? null
+                : { ...proposal.review.isolation, options: ISOLATION_OPTIONS },
               previewText: proposal.review.previewText,
             },
       summary: proposal.summary,

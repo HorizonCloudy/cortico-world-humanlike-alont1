@@ -486,14 +486,14 @@ test('代码包：未签名拒绝；新键默认拒绝；显式确认后安装�
   assert.equal(confirmed.proposal.review?.signature, 'valid');
   assert.equal(confirmed.proposal.review?.trust, 'new');
   assert.deepEqual(confirmed.proposal.review?.codeFiles, ['modules/lookup/run.mjs']);
-  assert.equal(confirmed.proposal.review?.isolation?.needsPrompt, true);
+  assert.deepEqual(confirmed.proposal.review?.isolation, { level: 'block', needsPrompt: true, changed: false });
+  assert.ok(confirmed.proposal.lines.some((line) => line.includes('默认阻断')));
+  assert.ok(confirmed.proposal.review?.previewText.includes('阻断代码（默认）'));
   assert.match(confirmed.proposal.review?.previewText ?? '', /b\. worker/);
   assert.match(confirmed.proposal.review?.previewText ?? '', /modules\/lookup\/run\.mjs/);
 
-  // 4. 安装：固定公钥、按内容哈希保存用户选的隔离级别。
-  const applied = h.manager.apply(confirmed.proposal, confirmed.proposal.confirmToken, {
-    isolation: 'block',
-  });
+  // 4. 不额外选档安装：固定公钥、按内容哈希保存阻断。
+  const applied = h.manager.apply(confirmed.proposal, confirmed.proposal.confirmToken);
   assert.equal(applied.ok, true, applied.ok ? '' : applied.reason);
   assert.deepEqual(new TrustStore(h.dataDir).anchors(), { [id]: publicKeyPem });
   const installed = readPackDirectory(join(h.userRoot, id));
