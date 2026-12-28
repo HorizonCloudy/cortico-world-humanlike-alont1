@@ -16,6 +16,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  SCHEMA_VERSION,
   buildBundle,
   parseBundle,
   validatePack,
@@ -322,9 +323,6 @@ test('元信息往返：第三方 author 原样保留，credits 去重', async (
   assert.equal(validation.playbook.license, 'MIT');
 });
 
-/** 目标形态草稿包：按清单格式第 2 版写，今天的校验器只认第 1 版（见 packs/humanlike-unified/README.md）。 */
-const DRAFT_PACK_ID = 'humanlike-unified';
-
 test('随壳分发的包都声明了作者与致谢，且能被校验器读回', () => {
   const packsRoot = join(dirname(fileURLToPath(import.meta.url)), '..', 'packs');
   const ids = readdirSync(packsRoot, { withFileTypes: true })
@@ -335,13 +333,9 @@ test('随壳分发的包都声明了作者与致谢，且能被校验器读回',
   for (const id of ids) {
     const files = readPackDirectory(join(packsRoot, id));
     const validation = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });
-    if (id === DRAFT_PACK_ID) {
-      // 草稿包是已知例外：清单格式第 2 版落地前过不了第 1 版校验。这里只钉住它仍然不过。
-      assert.equal(validation.ok, false, DRAFT_PACK_ID);
-      continue;
-    }
     assert.equal(validation.ok, true, `${id}: ${validation.ok ? '' : JSON.stringify(validation.issues)}`);
     if (!validation.ok) continue;
+    assert.equal(validation.playbook.schemaVersion, SCHEMA_VERSION, id);
     assert.equal(validation.playbook.author, 'HorizonCloudy', id);
     assert.deepEqual(validation.playbook.credits, ['HorizonCloudy', 'ALonT1'], id);
   }
@@ -391,6 +385,36 @@ test('身份不一致：bundle 头与包根清单不同就拒绝', async (t) => 
     assert.equal(plan.code, 'invalid-bundle');
     assert.match(plan.reason, /包身份不一致/);
   }
+  assert.equal(existsSync(h.userRoot), false);
+});
+
+test('安装闸：第 1 版包被拒，原因与 issue 是版本错误而不是形状错', async (t) => {
+  const h = harness(t);
+  const files = sourceFiles(t, 'legacy-v1').map((file) =>
+    file.path === 'playbook.yaml'
+      ? {
+          ...file,
+          text: file.text
+            .replace('schemaVersion: 2', 'schemaVersion: 1')
+            .replace('modules: [modules/lookup/module.yaml]\n', ''),
+        }
+      : file,
+  );
+  const bundle = buildBundle(files, {
+    id: 'legacy-v1',
+    version: '0.1.0',
+    schemaVersion: 1,
+    hostApi: 6,
+    modules: [],
+  });
+  const plan = await h.manager.planImport({ kind: 'paste', text: JSON.stringify(bundle) });
+  assert.equal(plan.ok, false);
+  if (plan.ok) return;
+  assert.equal(plan.code, 'invalid-pack');
+  assert.deepEqual((plan.issues ?? []).map((issue) => issue.code), ['E_VERSION_SCHEMA']);
+  assert.equal(plan.issues?.[0]?.field, 'schemaVersion');
+  assert.match(plan.reason, /已退役/);
+  assert.match(plan.reason, /第 2 版/);
   assert.equal(existsSync(h.userRoot), false);
 });
 
