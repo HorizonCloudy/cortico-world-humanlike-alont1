@@ -14,6 +14,7 @@ import { MAX_FILE_BYTES } from './constants.ts'
 import { MAX_ALIAS_COUNT, sameValue } from './form.ts'
 import type { ParsedDocument } from './form.ts'
 import { utf8Length } from './measure.ts'
+import { hasAliasCycle, writeEditedYaml } from './yaml-write.ts'
 import { nodePathText } from './node.ts'
 import type { NodePath, NodePathSegment } from './node.ts'
 import type { PackFile } from './types.ts'
@@ -164,6 +165,9 @@ export function parseSourceDocument(file: string, text: string): SourceParseResu
         ...(position === undefined ? {} : { line: position.line, column: position.column }),
       },
     }
+  }
+  if (text.includes('*') && hasAliasCycle(doc)) {
+    return { ok: false, problem: { code: SOURCE_ERROR_CODES.LIMIT, reason: 'YAML 别名不能形成循环引用', file } }
   }
   const duplicate = duplicateKeyAt(doc.contents)
   if (duplicate !== undefined) {
@@ -581,7 +585,7 @@ export function applySourceEdits(
     }
     if (failed) continue
 
-    const text = doc.toString()
+    const text = writeEditedYaml(source.text, doc, fileEdits)
     if (utf8Length(text) > MAX_FILE_BYTES) {
       problems.push({
         code: SOURCE_ERROR_CODES.LIMIT,

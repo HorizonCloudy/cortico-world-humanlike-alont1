@@ -23,7 +23,7 @@ import { DATA_NAMESPACE, toolIdProblem } from './identity.ts';
 import { fingerprintFiles } from './packs/fingerprint.ts';
 import { readOverrides } from './packs/overrides.ts';
 import { IMPLEMENTATION_INFOS } from './registry.ts';
-import { byCodePoints, messageOf } from './util.ts';
+import { byCodePoints, firstIssueDetail, messageOf } from './util.ts';
 
 /** 包 id 与共享校验器的 PACK_ID_PATTERN 同形（共享包未导出该常量，这里只为提前给出人话原因）。 */
 const ACTIVE_PACK_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -401,8 +401,7 @@ export function loadPack(opts: LoadPackOptions): PackLoadResult {
       ? `（当前是同 id 用户包替换内置包；要回到内置包，请删除替换台账里的 ${activePack} 记录）`
       : '';
     // 第一条问题直接写进原因：灯上只说「N 处」的话，操作者看不出到底哪儿不对。
-    const first = result.issues[0];
-    const detail = first === undefined ? '' : `：${first.message}`;
+    const detail = firstIssueDetail(result.issues);
     return fail(`包 ${activePack} 校验失败（${result.issues.length} 处）${detail}${hint}`, result.issues);
   }
   if (result.playbook.id !== activePack) {

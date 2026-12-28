@@ -9,10 +9,11 @@
  *
  * 本文件不碰文件系统，也不执行包内内容：World 进程与任何纯 TS 调用方共用。
  */
-import { isMap, isScalar, isSeq, parseDocument } from 'yaml'
+import { isMap, isNode, isScalar, isSeq, parseDocument } from 'yaml'
 import { INJECTION_CHANNELS, MAX_FILES, MAX_FILE_BYTES, PACK_ID_PATTERN, PANEL_KEY_PATTERN, ROOT_FILE, SCHEMA_VERSION, SEMVER_PATTERN, TRIGGER_VOCABULARY, WORLD_API } from './constants.ts'
 import { sha256Hex, sortBundleFiles } from './hash.ts'
 import { utf8Length } from './measure.ts'
+import { hasAliasCycle, writeEditedYaml } from './yaml-write.ts'
 import { PACK_META_FIELDS, PACK_META_ITEM_MAX, PACK_META_LIST_MAX } from './meta.ts'
 import type { PackMeta } from './meta.ts'
 import { normalizePath, validatePack } from './validate.ts'
@@ -400,7 +401,9 @@ export function declaredModulePaths(files: readonly PackFile[]): string[] {
   if (!Array.isArray(modules)) return []
   const paths: string[] = []
   for (const item of modules) {
-    if (typeof item === 'string' && !paths.includes(item)) paths.push(item)
+    if (typeof item !== 'string') continue
+    const normalized = normalizePath(item)
+    if (normalized.ok && !paths.includes(normalized.path)) paths.push(normalized.path)
   }
   return paths
 }
@@ -502,6 +505,9 @@ export function parseFormDocument(file: string, text: string): ParseResult {
       problem: { code: FORM_ERROR_CODES.YAML, reason: oneLine(first.message), file },
     }
   }
+  if (text.includes('*') && hasAliasCycle(doc)) {
+    return { ok: false, problem: { code: FORM_ERROR_CODES.LIMIT, reason: 'YAML 别名不能形成循环引用', file } }
+  }
   const duplicate = duplicateKeyProblem(doc.contents)
   if (duplicate !== undefined) {
     return {
@@ -550,11 +556,11 @@ function shapeOf(value: unknown): string {
 }
 
 /** 未覆盖字段的一行摘要：截断到 160 字符，避免把整棵规则树塞进面板。 */
-function textOfValue(value: unknown): string {
+function textOfValue(value: unknown, raw?: string): string {
   if (value === undefined) return '（未声明）'
   let text: string
   try {
-    text = JSON.stringify(value) ?? String(value)
+    text = raw ?? JSON.stringify(value) ?? String(value)
   } catch {
     text = String(value)
   }
@@ -849,10 +855,13 @@ function sectionState(file: PackFile, spec: FormSectionSpec): FormSectionState {
   for (const key of Object.keys(record)) {
     const declared = specs.get(key)
     if (declared !== undefined && declared.covered) continue
+    const note = key.startsWith('x-')
+    const node = note ? parsed.doc.get(key, true) : undefined
+    const raw = isNode(node) && node.range ? file.text.slice(node.range[0], node.range[1]) : undefined
     uncovered.push({
       key,
-      label: declared?.label ?? key,
-      valueText: textOfValue(record[key]),
+      label: note ? '备注，仅随包保存' : declared?.label ?? key,
+      valueText: textOfValue(record[key], raw),
       reason: declared === undefined ? 'unknown' : 'advanced',
     })
   }
@@ -1052,7 +1061,7 @@ export function applyFormEdits(
     }
     if (fileFailed) continue
 
-    const text = doc.toString()
+    const text = writeEditedYaml(source.text, doc, fileEdits.map(edit => ({ path: [edit.key], op: 'set' })))
     if (utf8Length(text) > MAX_FILE_BYTES) {
       problems.push({
         code: FORM_ERROR_CODES.LIMIT,

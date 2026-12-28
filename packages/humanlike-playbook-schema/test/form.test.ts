@@ -18,6 +18,8 @@ import {
   ROOT_FORM_SECTION,
   TRIGGER_VOCABULARY,
   applyFormEdits,
+  applyNodeEdits,
+  applySourceEdits,
   buildFormModel,
   formFieldSpec,
   packContentHash,
@@ -107,6 +109,55 @@ test('往返保真：改一个字段，注释、键序、未知字段与其它�
 
   // 未改动的文件逐字节原样。
   assert.equal(byPath(applied.files, 'modules/a/module.yaml'), byPath(files, 'modules/a/module.yaml'))
+})
+
+test('表单、节点和源码修改优先级都保留备注的原文字节，长编号不丢精度', () => {
+  const file = 'modules/lookup/module.yaml'
+  const text = [
+    'priority: 10  # 生效顺序',
+    'x-note: {flows: [a,b], callers: [hi]}   # 保持间距',
+    'x-ref: 9007199254740993 # 外部编号',
+    '',
+  ].join('\r\n')
+  const files = [{ path: file, text }]
+  const model = buildFormModel(files)
+  const ref = model.sections[0]?.uncovered.find(item => item.key === 'x-ref')
+  assert.equal(ref?.valueText, '9007199254740993')
+  assert.match(ref?.label ?? '', /备注/)
+  const change = { file, op: 'set', path: ['priority'], value: 15 } as const
+  for (const result of [
+    applyFormEdits(files, [{ file, key: 'priority', value: 15 }]),
+    applyNodeEdits(files, [change]),
+    applySourceEdits(files, [change]),
+  ]) {
+    assert.ok(result.ok, JSON.stringify(result))
+    assert.equal(result.files[0]?.text, text.replace('priority: 10', 'priority: 15'))
+  }
+  const changedNote = [{ path: file, text: text.replace('9007199254740993', '9007199254740992') }]
+  assert.notEqual(packContentHash(files), packContentHash(changedNote))
+})
+
+test('新增字段时，末行没有换行的备注不会吞掉新增字段，未改的注释与缩进不变', () => {
+  const file = 'modules/lookup/module.yaml'
+  const text = '# 头注释\r\nid: lookup\r\n# 说明\r\nx-note: 9007199254740993  # 外部编号'
+  const result = applyFormEdits([{ path: file, text }], [{ file, key: 'priority', value: 15 }])
+  assert.ok(result.ok, JSON.stringify(result))
+  assert.equal(result.files[0]?.text, text + '\r\npriority: 15')
+})
+
+test('删除没有值的未知键也保留下一条独立注释，别名失效或成环时给出错误', () => {
+  const file = 'modules/lookup/module.yaml'
+  const remove = (text: string) => applySourceEdits([{ path: file, text }], [{ file, op: 'remove', path: ['flowz'] }])
+  const original = 'flowz: # 删除\n# 保留\nx-note: keep\n'
+  const result = remove(original)
+  assert.ok(result.ok)
+  assert.equal(result.files[0]?.text, '# 保留\nx-note: keep\n')
+  assert.equal(remove('flowz: &anchor example\nx-note: *anchor\n').ok, false)
+  const text = 'priority: 10\nflowz: []\nx-note: &loop [*loop]\n'
+  const files = [{ path: file, text }]
+  assert.equal(remove(text).ok, false)
+  assert.equal(applyFormEdits(files, [{ file, key: 'priority', value: 15 }]).ok, false)
+  assert.equal(applyNodeEdits(files, [{ file, op: 'set', path: ['priority'], value: 15 }]).ok, false)
 })
 
 test('往返保真：空改动返回逐字节原文', () => {
@@ -332,7 +383,7 @@ test('内容哈希：与文件顺序无关，对任何字节变化敏感', () =>
 test('根清单声明的模块清单不叫 module.yaml：表单说能改，写回也认', () => {
   const files = minimalPackFiles().map((file) => {
     if (file.path === 'playbook.yaml') {
-      return { ...file, text: file.text.replace('modules/lookup/module.yaml', 'modules/lookup/config.yaml') }
+      return { ...file, text: file.text.replace('modules/lookup/module.yaml', './modules/lookup/config.yaml') }
     }
     if (file.path === 'modules/lookup/module.yaml') return { ...file, path: 'modules/lookup/config.yaml' }
     return file

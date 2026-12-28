@@ -24,6 +24,7 @@ import type { FormProblem, ParsedDocument } from './form.ts'
 import { isRecord } from './guards.ts'
 import { MACHINE_STATE_VALUE_PATTERN } from './machine.ts'
 import { utf8Length } from './measure.ts'
+import { writeEditedYaml } from './yaml-write.ts'
 import { RULE_COMPARE_OPS, RULE_ID_PATTERN } from './rules.ts'
 import {
   UI_BADGE_TONES,
@@ -1442,7 +1443,7 @@ export function applyNodeEdits(files: readonly PackFile[], edits: readonly NodeE
     }
     if (failed) continue
 
-    const text = doc.toString()
+    const text = writeEditedYaml(source.text, doc, fileEdits)
     if (utf8Length(text) > MAX_FILE_BYTES) {
       problems.push({ code: NODE_ERROR_CODES.LIMIT, reason: `写回后超过 ${MAX_FILE_BYTES} 字节上限`, file })
       continue

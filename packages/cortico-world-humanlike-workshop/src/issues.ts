@@ -9,7 +9,7 @@ export function issueLine(issue: ValidationIssue): string {
       : issue.field === undefined
         ? issue.file
         : `${issue.file} · ${issue.field}`;
-  return `- [${issue.code}] ${where}：${issue.message}`;
+  return `- [${issue.code}] ${where}：${issue.message}${issue.remedy ?? ''}`;
 }
 
 /** 失败文本只在这里拼：条数 + 逐条 code/file/field/原因。 */

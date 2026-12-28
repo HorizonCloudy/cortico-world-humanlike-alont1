@@ -1610,13 +1610,13 @@ export class HumanlikeWorkshopWorld implements World {
       }
       case 'preview': {
         const arg = argRecord(args[0]);
-        if (arg === undefined) return editorArgFailure('preview 的参数是 [{ name, edits?, nodeEdits? }]');
-        return previewDraftForm(paths, arg['name'], arg['edits'], arg['nodeEdits']);
+        if (arg === undefined) return editorArgFailure('preview 的参数是 [{ name, edits?, nodeEdits?, removeUnknown? }]');
+        return previewDraftForm(paths, arg['name'], arg['edits'], arg['nodeEdits'], arg['removeUnknown']);
       }
       case 'save': {
         const arg = argRecord(args[0]);
-        if (arg === undefined) return editorArgFailure('save 的参数是 [{ name, edits?, nodeEdits?, expectedHash }]');
-        return saveDraftForm(paths, arg['name'], arg['edits'], arg['expectedHash'], arg['nodeEdits']);
+        if (arg === undefined) return editorArgFailure('save 的参数是 [{ name, edits?, nodeEdits?, removeUnknown?, expectedHash }]');
+        return saveDraftForm(paths, arg['name'], arg['edits'], arg['expectedHash'], arg['nodeEdits'], arg['removeUnknown']);
       }
       default:
         throw new Error(`未知方法：${method}`);

@@ -45,7 +45,7 @@ type ShellPlan =
       readonly ok: false;
       readonly code: string;
       readonly reason: string;
-      readonly issues?: ReadonlyArray<{ readonly code: string }>;
+      readonly issues?: ReadonlyArray<{ readonly code: string; readonly field?: string }>;
     };
 
 interface ShellManager {
@@ -219,10 +219,13 @@ test('第 2 版编辑、保存、导出再安装保留扩展数据，不把数�
   const shop = await harness(t);
   const shell = shellHarness(t, shellApi);
   const file = 'modules/lookup/module.yaml';
-  const extra = 'x-note: {flows: example, callers: [sample]}';
+  const notes = new Map([
+    ['playbook.yaml', '"x-note": {flows: 根, callers: [alice,bob]}    # 包作者的备注'],
+    [file, 'x-note: {flows: 模块, callers: [eve]}  # 模块说明'],
+  ]);
   const source = templateFiles('minimal').map((item) =>
-    item.path === file || item.path === 'playbook.yaml'
-      ? { ...item, text: item.text + extra + '\n' }
+    notes.has(item.path)
+      ? { ...item, text: item.text + notes.get(item.path) + '\n' }
       : item,
   );
   writeDraft(shop.draftsRoot, 'legacy', source);
@@ -247,11 +250,12 @@ test('第 2 版编辑、保存、导出再安装保留扩展数据，不把数�
   const result = shell.manager.apply(plan.proposal, plan.proposal.confirmToken);
   assert.ok(result.ok, result.reason);
   const installed = shellApi.readPackDirectory(join(shell.userRoot, 'idiom-local'));
-  for (const path of ['playbook.yaml', file]) {
+  for (const [path, rawNote] of notes) {
     const text = installed.find((item) => item.path === path)?.text;
     assert.ok(text, path);
     const doc = parse(text);
-    assert.deepEqual(doc['x-note'], { flows: 'example', callers: ['sample'] }, path);
+    assert.ok(text.includes(rawNote), text);
+    assert.deepEqual(doc['x-note'], parse(rawNote)['x-note'], path);
     assert.equal(path === file ? doc.priority : doc.version, path === file ? 15 : '0.2.0');
   }
 });
@@ -267,6 +271,10 @@ function badCases(): BadCase[] {
   const edit = (path: string, change: (text: string) => string): PackFile[] =>
     minimal.map((file) => (file.path === path ? { ...file, text: change(file.text) } : file));
   return [
+    {
+      label: 'typo',
+      files: edit('playbook.yaml', (text) => text + 'flowz: []\n'),
+    },
     {
       label: 'schema-version',
       files: edit('playbook.yaml', (text) => text.replace('schemaVersion: 2', 'schemaVersion: 9')),
@@ -342,10 +350,15 @@ test('多类坏包：工坊导入与壳 plan 给出同一组共享错误码', as
     assert.equal(plan.code, 'invalid-pack', badCase.label);
     const shellCodes = (plan.issues ?? []).map((issue) => issue.code).sort();
     assert.deepEqual(sharedCodes(workshopText), shellCodes, badCase.label);
+    if (badCase.label === 'typo') {
+      for (const reason of [workshopText, plan.reason]) {
+        assert.match(reason, /playbook\.yaml.*flowz.*删除.*x-/);
+      }
+    }
   }
 });
 
-test('第 2 版包带根/模块 flows 与工具 callers：工坊导入与壳 plan 都不再按第 1 版拒绝', async (t) => {
+test('第 2 版未开放的 flows 与 callers，工坊导入和壳安装预览都按未知字段拒绝', async (t) => {
   const shellApi = await loadShell(t);
   if (shellApi === undefined) return;
   const outside = tempDir('workshop-v2-extension-');
@@ -372,9 +385,12 @@ test('第 2 版包带根/模块 flows 与工具 callers：工坊导入与壳 pla
   const bundlePath = join(outside, 'v2-extension.bundle.json');
   writeFileSync(bundlePath, JSON.stringify(buildBundle(files, PACK)), 'utf8');
   const imported = await call(shop.world, TOOL_IMPORT, { bundle: bundlePath, name: 'v2-extension' });
-  assert.equal(isFailed(imported), false, textOf(imported));
+  assert.equal(isFailed(imported), true, textOf(imported));
+  assert.deepEqual(sharedCodes(textOf(imported)), Array(3).fill('E_UNKNOWN_FIELD'));
+  assert.doesNotMatch(textOf(imported), /第 1 版/);
   const plan = shell.manager.plan(writeDraft(shell.sourceRoot, 'v2-extension', files));
-  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  assert.ok(!plan.ok);
+  assert.deepEqual(plan.issues?.map(issue => issue.field), ['flows', 'flows', 'tools[0].callers']);
 });
 
 /* ── 跨包往返：带模块事件的包 ───────────────────────────────────── */

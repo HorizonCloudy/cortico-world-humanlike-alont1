@@ -38,6 +38,8 @@ const ERROR_CODE_NOTES: Record<keyof typeof ERROR_CODES, string> = {
   ROOT_MISSING: '缺包根清单 playbook.yaml',
   ROOT_SHAPE: '包根清单不是对象',
   ROOT_FIELD: '包根字段缺失或形状不对',
+  UNKNOWN_FIELD: '字段名不在声明表内。只有根清单或模块清单顶层可以用 x- 添加备注',
+  NOTE_DATA: 'x- 备注必须是有上限的纯数据，不能通过别名影响声明',
   ID_PATTERN: 'id 不合命名规则',
   VERSION_PACK: '包版本不是 semver',
   VERSION_SCHEMA: '清单格式版本不兼容',

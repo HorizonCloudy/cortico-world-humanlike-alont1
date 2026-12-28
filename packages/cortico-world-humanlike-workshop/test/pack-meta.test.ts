@@ -146,6 +146,28 @@ test('samePackMeta：credits 按集合比较，author 仍按顺序', () => {
   assert.equal(samePackMeta({ license: 'MIT ' }, { license: 'MIT' }), true);
 });
 
+test('写署名不吞掉中文、显式或带引号的备注，备注后的署名也只更新一次', () => {
+  for (const note of ['x-备注: {flows: [a,b]}   # 留下', '? x-note\n: {callers: [ok]}', '"x-note": 9007199254740993']) {
+    for (const fields of [[note, 'author: A'], ['author: A', note]]) {
+      const input = ['id: x', ...fields, 'credits: []', ''].join('\n');
+      const result = writePackMeta(onlyRoot(input), { author: 'B', credits: [] });
+      assert.ok(result.ok);
+      assert.equal(rootText(result.files), input.replace('author: A', 'author: B'));
+    }
+  }
+});
+
+test('行内清单更新署名和补入致谢仍保留备注原文', () => {
+  const note = '"x-note": {flows: [x,y], callers: [a], record: 9007199254740993}';
+  for (const text of [`{id: x, ${note}, author: old}`, `{id: x, ${note},} # 注释`]) {
+    const result = writePackMeta(onlyRoot(text), { author: 'A', credits: ['B'] });
+    assert.ok(result.ok);
+    assert.ok(rootText(result.files).includes(note));
+    assert.deepEqual(readPackMeta(result.files), { author: 'A', credits: ['B'] });
+    const again = writePackMeta(result.files, { author: 'A', credits: ['B'] });
+    assert.deepEqual(again, result);
+  }
+});
 
 test('writePackMeta：字段区间不越文档、不吞引号键（审查 M54）', () => {
   const multi = 'id: x\nauthor: A\ncredits: []\n...\nlicense: MIT\nhomepage: https://e.x\n';

@@ -15,9 +15,10 @@
  * 文档结束符之前，或追加到末尾，其余字节原样保留：逐行保留各自的换行符（混合 CRLF / LF
  * 不被统一），也不改变「末尾有没有换行」。写入结果可被本文件的读取器逐字读回（幂等）。
  */
-import { parseAllDocuments } from 'yaml';
+import { isMap, isNode, isScalar, LineCounter, parseAllDocuments } from 'yaml';
 import {
   PACK_META_FIELDS,
+  applySourceEdits,
   listOf,
   metaValueOf,
   type PackMeta,
@@ -167,61 +168,25 @@ function dominantEol(lines: readonly TextLine[]): string {
   return lines.find((line) => line.eol !== '')?.eol ?? '\n';
 }
 
-const TOP_KEY = /^([A-Za-z0-9_][A-Za-z0-9_.-]*)[ \t]*:(?:[ \t]|$)/;
-
 interface FieldSpan {
   readonly start: number;
   readonly end: number;
 }
 
-/**
- * 顶层字段的行区间：从键行到下一个顶层键之前，去掉尾部的空行、顶格注释与文档标记。
- * 只读第一份文档：`...` 之后是另一份文档。
- */
+/** 按第一份 YAML 文档的字段位置换行，不能由下一行的键名猜边界。 */
 function fieldSpans(lines: readonly TextLine[]): Map<string, FieldSpan> {
-  const keys: Array<{ key: string; index: number }> = [];
-  // 硬边界：第一份文档到此为止，引号写法的顶层键也是下一个字段，不能被上一个吞掉。
-  let limit = lines.length;
-  for (const [index, line] of lines.entries()) {
-    const trimmed = line.text.trim();
-    const indent = line.text.length - line.text.trimStart().length;
-    if (indent === 0 && (trimmed === '---' || trimmed === '...')) {
-      if (keys.length > 0) {
-        limit = index;
-        break;
-      }
-      continue;
-    }
-    if (indent !== 0) continue;
-    const match = TOP_KEY.exec(line.text);
-    if (match !== null) {
-      keys.push({ key: match[1] ?? '', index });
-      continue;
-    }
-    if (keys.length > 0 && /^['"][^'"]+['"][ \t]*:(?:[ \t]|$)/.test(line.text)) {
-      limit = index;
-      break;
-    }
-  }
-
   const spans = new Map<string, FieldSpan>();
-  for (const [position, entry] of keys.entries()) {
-    let end = Math.min(keys[position + 1]?.index ?? limit, limit);
-    while (end > entry.index + 1) {
-      const line = lines[end - 1];
-      const trimmed = line.text.trim();
-      const indent = line.text.length - line.text.trimStart().length;
-      if (
-        trimmed === '' ||
-        (indent === 0 && trimmed.startsWith('#')) ||
-        (indent === 0 && (trimmed === '...' || trimmed === '---'))
-      ) {
-        end -= 1;
-        continue;
-      }
-      break;
-    }
-    spans.set(entry.key, { start: entry.index, end });
+  const counter = new LineCounter();
+  const doc = parseAllDocuments(joinLines(lines), { lineCounter: counter, keepSourceTokens: true })[0];
+  if (!isMap(doc?.contents) || doc.contents.flow) return spans;
+  for (const { key, value, srcToken } of doc.contents.items) {
+    if (!isScalar(key) || typeof key.value !== 'string' || !key.range) continue;
+    const start = srcToken?.start.find(token => token.type === 'explicit-key-ind')?.offset ?? key.range[0];
+    const end = isNode(value) && value.range ? value.range[1] : key.range[1];
+    spans.set(key.value, {
+      start: counter.linePos(start).line - 1,
+      end: counter.linePos(Math.max(start, end - 1)).line,
+    });
   }
   return spans;
 }
@@ -285,6 +250,16 @@ export function writePackMeta(files: readonly PackFile[], write: PackMetaWrite):
   const index = files.findIndex((file) => file.path === ROOT_FILE_PATH);
   if (index === -1) return { ok: false, reason: `包里没有 ${ROOT_FILE_PATH}，无法写作者信息` };
   const root = files[index];
+
+  const map = parseAllDocuments(root.text)[0]?.contents;
+  if (isMap(map) && map.flow) {
+    // 同行还有其它键，不能按整行替换。共享写回器只修改这两个键并读回核对。
+    const edited = applySourceEdits(files, [
+      { file: root.path, op: 'set', path: ['author'], value: write.author.trim() },
+      { file: root.path, op: 'set', path: ['credits'], value: [...write.credits] },
+    ]);
+    return edited.ok ? edited : { ok: false, reason: edited.problems[0]?.reason ?? '写入作者信息失败' };
+  }
 
   const rendered = renderMetaBlock(write);
   const authorLine = rendered.slice(0, 1);

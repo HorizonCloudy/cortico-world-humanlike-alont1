@@ -18,6 +18,8 @@ import { harness } from './helpers/harness.ts'
 import type { Harness } from './helpers/harness.ts'
 import { writeDraft } from './helpers/draft.ts'
 import { filesIn, rootText, rpc } from './helpers/common.ts'
+import { flush, makePanelContext } from './helpers/panel-ctx.ts'
+import client from '../webui/client.js'
 
 interface RpcFailure {
   ok: false
@@ -151,6 +153,77 @@ test('预览：返回改动与校验结果，磁盘一字不动', async (t) => {
 })
 
 /* ── 保存 ─────────────────────────────────────────────────────── */
+
+test('普通表单可以一次修复多份清单，预览与校验失败不写盘，已知字段和备注不能冒充未知键', async t => {
+  const h = await harness(t)
+  const name = 'repair'
+  const files = templateFiles('minimal').map(file => {
+    if (file.path === 'playbook.yaml') return { ...file, text: file.text + 'flowz: []\nx-备注: {flows: [1,2]}  # 保留\n' }
+    if (file.path === 'modules/lookup/module.yaml') {
+      return { ...file, text: file.text.replace('    input:', '    permisions: []\n    input:') + 'tools[0].permisions: 顶层\n' }
+    }
+    if (file.path === 'panel/fields.yaml') return { ...file, text: file.text + '  defaut: false\n' }
+    return file
+  })
+  const dir = writeDraft(h.draftsRoot, name, files)
+  const original = filesIn(dir)
+  const call = rpc(h.world, 'editor')
+  const read = await call('read', [{ name }]) as {
+    hash: string; issues: { file: string; fieldPath: (string | number)[]; remedy: string }[]
+  }
+  const args = { name, expectedHash: read.hash, edits: [{ file: 'playbook.yaml', key: 'version', value: '0.2.0' }] }
+  assert.equal(read.issues.length, 4)
+  const removeUnknown = read.issues.map(issue => JSON.stringify([issue.file, ...issue.fieldPath]))
+  assert.equal(new Set(removeUnknown).size, 4, '不能按含点的显示路径合并两处问题')
+  for (const key of ['version', 'x-备注']) {
+    const bad = await call('save', [{ ...args, removeUnknown: [JSON.stringify(['playbook.yaml', key])] }]) as RpcFailure
+    assert.equal(bad.code, 'E_EDITOR_ARG')
+  }
+  const refused = await call('save', [{ ...args, removeUnknown: removeUnknown.slice(1) }]) as RpcFailure
+  assert.equal(refused.ok, false)
+  assert.equal(refused.issues?.length, 1)
+  const preview = await call('preview', [{ ...args, removeUnknown }]) as { ok: boolean; changed: PackFile[] }
+  assert.ok(preview.ok, JSON.stringify(preview))
+  assert.equal(preview.changed.length, 3)
+  assert.deepEqual(filesIn(dir), original)
+  const saved = await call('save', [{ ...args, removeUnknown }]) as { ok: boolean }
+  assert.ok(saved.ok)
+  assert.match(rootText(h, name), /x-备注: \{flows: \[1,2\]\}  # 保留/)
+  assert.match(rootText(h, name), /0\.2\.0/)
+  assert.deepEqual((await call('read', [{ name }]) as { issues: unknown[] }).issues, [])
+  assert.equal((await call('save', [{ ...args, removeUnknown }]) as RpcFailure).code, 'E_EDITOR_CONFLICT')
+})
+
+test('普通表单显示修改建议，标记删除可撤销，切换视图后仍能预览、保存与重开', async t => {
+  const h = await seeded(t)
+  const before = rootText(h, 'alpha') + 'flowz: []\nx-note: keep\n'
+  writeFileSync(join(h.draftsRoot, 'alpha', 'playbook.yaml'), before)
+  const ctx = makePanelContext({ invoke: rpc(h.world, 'editor') })
+  const click = async (label: string) => {
+    const button = ctx.root.find(el => el.tag === 'button' && (el.textContent || el.label) === label)
+    assert.ok(button, label)
+    button.onClick?.()
+    await flush()
+  }
+  client.panels.editor.mount(ctx)
+  await flush()
+  assert.match(ctx.root.text, /playbook.yaml.*flowz.*核对字段拼写/)
+  await click('标记删除')
+  assert.match(ctx.guards[0]() ?? '', /未保存/)
+  await click('撤销删除')
+  assert.equal(ctx.guards[0](), null)
+  await click('标记删除')
+  await click('节点视图')
+  await click('表单视图')
+  await click('预览（不落盘）')
+  assert.match(ctx.root.text, /校验通过/)
+  assert.equal(rootText(h, 'alpha'), before)
+  await click('保存')
+  await click('刷新草稿')
+  assert.equal(rootText(h, 'alpha'), before.replace('flowz: []\n', ''))
+  assert.doesNotMatch(ctx.root.text, /flowz|标记删除|撤销删除/)
+  assert.equal(ctx.guards[0](), null)
+})
 
 test('保存：原子写入，保留注释与未知字段，哈希与磁盘一致', async (t) => {
   const h = await seeded(t)
