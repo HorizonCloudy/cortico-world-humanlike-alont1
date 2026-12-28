@@ -368,7 +368,7 @@ export interface ModuleCodeRun {
 
 export interface HumanlikeRemakeOptions {
   readonly cfg: HumanlikeRemakeSection;
-  readonly persist?: (patch: { activePack: string; compositionMigrated: boolean }) => void;
+  readonly persist?: (patch: { activePack: string; compositionMigrated?: boolean }) => void;
   readonly botDir: string;
   readonly dataDir: string;
   readonly packageDir: string;
@@ -683,6 +683,8 @@ export class HumanlikeRemakeWorld implements World {
       manager: this.packManager,
       clock: this.clock,
       activePack: () => this.currentPack(),
+      storedPack: () => opts.cfg.activePack.trim(),
+      clearForUninstall: () => this.persistPack('', 'uninstall'),
       selectionHint: () => this.selectionError,
       mounts: () => this.mounts,
       selectPack: (id) => this.persistPack(id),
@@ -983,13 +985,15 @@ export class HumanlikeRemakeWorld implements World {
     this.reloadMounts();
   }
 
-  private persistPack(activePack: string): void {
+  private persistPack(activePack: string, action: 'select' | 'uninstall' = 'select'): void {
     const blocked = this.writerBlocked('panel');
     if (blocked) throw new Error(blocked);
     const { cfg, persist } = this.opts;
     if (!persist) throw new Error('宿主未提供配置保存接口');
     const snapshot = this.baseline.snapshot();
-    const patch = { activePack, compositionMigrated: true };
+    // 迁移失败时卸载只能清掉已存选择，旧档仍须人工处理。
+    const pending = action === 'uninstall' && this.selectionError !== undefined;
+    const patch = pending ? { activePack } : { activePack, compositionMigrated: true };
     let expected: string | undefined;
     const before = jsonSectionDigest(join(this.opts.botDir, 'config.json'), value => {
       if (!isRecord(value)) throw new Error('配置不可读');
@@ -1012,8 +1016,14 @@ export class HumanlikeRemakeWorld implements World {
       throw error;
     }
     Object.assign(cfg, patch);
-    this.selectionError = undefined;
-    this.baseline.noteWrite(['config'], expected);
+    if (!pending) this.selectionError = undefined;
+    try {
+      this.baseline.noteWrite(['config'], expected);
+    } catch (error) {
+      // 配置已经落盘。同步挂载快照，但保留基线异常并阻止后续删除。
+      this.reloadMounts();
+      throw error;
+    }
   }
 
   private loadMounts(): MountedPacks {

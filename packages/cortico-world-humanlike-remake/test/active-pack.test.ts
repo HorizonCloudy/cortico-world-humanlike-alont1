@@ -224,3 +224,42 @@ test('已迁移后丢失基线，即使旧档已移走，也不能自动重建�
   assert.match(JSON.stringify(await restarted.call('list')), /基线异常/);
   assert.equal(existsSync(f.baseline), false);
 });
+
+test('旧档待手选时卸载被遮蔽的已存包，只清选择，保留迁移提示', async t => {
+  const f = await fixture(t, '');
+  const h = await f.boot();
+  assert.deepEqual(await h.mounted(), []);
+  const plan = await h.call('uninstallPlan', { packId: 'new-b' }) as {
+    preview: { token: string; clearsSelection: boolean };
+  };
+  assert.equal(plan.preview.clearsSelection, true);
+  const result = await h.call('uninstallApply', { token: plan.preview.token }) as { ok: boolean };
+  assert.equal(result.ok, true);
+  assert.equal(f.read().activePack, '');
+  assert.equal(f.read().compositionMigrated, undefined);
+  assert.match(JSON.stringify(await h.call('list')), /没有主包/);
+  assert.equal(readFileSync(f.legacy, 'utf8'), f.old);
+  await h.world.stop();
+  rmSync(f.legacy);
+  assert.deepEqual(await (await f.boot()).mounted(), []);
+});
+
+for (const action of ['切包', '卸载']) {
+  test(action + '已落盘但基线核对失败时立即刷新挂载，仍阻止写入', async t => {
+    const f = await fixture(t);
+    rmSync(f.legacy);
+    const h = await f.boot('race');
+    assert.deepEqual(await h.mounted(), ['new-b']);
+    if (action === '切包') {
+      await assert.rejects(h.call('selectPack', { packId: 'old-a' }), /配置|基线/);
+    } else {
+      const plan = await h.call('uninstallPlan', { packId: 'new-b' }) as { preview: { token: string } };
+      const result = await h.call('uninstallApply', { token: plan.preview.token }) as { ok: boolean };
+      assert.equal(result.ok, false);
+      assert.ok(existsSync(join(f.dataDir, WORLD_ID, 'packs', 'new-b')));
+    }
+    assert.equal(f.read().activePack, action === '切包' ? 'old-a' : '');
+    assert.match(JSON.stringify(await h.call('list')), /基线异常/);
+    assert.deepEqual(await h.mounted(), action === '切包' ? ['old-a'] : []);
+  });
+}

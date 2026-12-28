@@ -86,6 +86,8 @@ export interface PacksPanelPorts {
   readonly packsRoot: string | (() => string);
   readonly manager: PackManager;
   readonly activePack: () => string;
+  readonly storedPack: () => string;
+  readonly clearForUninstall: () => void;
   readonly selectionHint: () => string | undefined;
   readonly mounts: () => MountedPacks;
   readonly selectPack: (id: string) => void;
@@ -899,7 +901,7 @@ export class PacksPanel {
       return { ok: false, code: 'unreadable', reason: `包不可读，无法核对卸载内容：${messageOf(error)}` };
     }
 
-    const activePack = this.ports.activePack();
+    const activePack = this.ports.storedPack();
     const changed = activePack === packId;
     const mounts = this.ports.mounts();
     const blocked = this.ports.writeBlocked();
@@ -1000,13 +1002,13 @@ export class PacksPanel {
     if (fingerprint !== entry.fingerprint) {
       return { ok: false, reason: '包内容在预览后已变化：请重新预览' };
     }
-    if (this.ports.activePack() !== entry.activePack) {
+    if (this.ports.storedPack() !== entry.activePack) {
       return { ok: false, reason: '当前包在预览后已变化：请重新预览' };
     }
 
     if (entry.changed) {
       try {
-        this.ports.selectPack('');
+        this.ports.clearForUninstall();
       } catch (error) {
         return { ok: false, reason: `取消选择失败：${messageOf(error)}（包目录未删）` };
       }
