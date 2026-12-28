@@ -117,6 +117,11 @@ export const EXPORT_TOOL_PARAMETERS: Record<string, unknown> = {
       description:
         '目标文件路径：相对路径按工坊导出目录（数据目录下的 humanlike-workshop/exports）解析；绝对路径视为用户明确给定。',
     },
+    verbatim: {
+      type: 'boolean',
+      description:
+        '原样另存：只用于清单格式版本不受支持的包（第 1 版已退役，或版本高于当前支持）。不校验包形状、不写署名、不重签，把输入原文按原字节原样打成一个不能安装的只读备份 bundle；当前第 2 版合法包请用普通导出。默认 false。',
+    },
   },
   required: ['out'],
   additionalProperties: false,

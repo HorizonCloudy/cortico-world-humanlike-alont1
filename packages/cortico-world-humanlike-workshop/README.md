@@ -37,7 +37,7 @@
 | `workshop_test` | 解释 `tests/cases.yaml` 的封闭语法，只跑纯静态子集：校验错误码、挂载/跳过/冲突、注入文本与通道、成本；每条用例给通过/失败/跳过与原因。`fixture` 里的运行时键需要壳的真实状态，逐条跳过并说明。`counterexamples: true` 时同时跑工坊反例集。 |
 | `workshop_simulate` | 在一段模拟对话（`turns`，每轮可给 `triggers` / `disabled` / `unauthorized` / `at`）上运行共享规则解释器：逐轮按 `planTurn` 得到挂载模块，显示命中规则、执行与被策略挡下的动作、生成的表达、触及的上限与最终状态。`state` 给初始状态值，`permissions` 给各模块声明的权限。每轮给了 `at`（ISO 时刻）时，还用同一份共享时间规则解释器回放到期规则、意图、occurrence 与被硬限制挡住的原因；`timezone` 指定回放时区（缺省 UTC）。只做内存模拟，不执行包内代码。 |
 | `workshop_pack` | 先校验，再打成固定命名的分发文件 `<id>-<version>.humanlike.json`（`out` 是目录，默认导出目录），返回清单 sha256、字节数与未绑定能力清单。已存在时必须 `overwrite: true`。 |
-| `workshop_export` | 对 `files` 或 `draft` 重跑共享校验器，通过后打成一个单文件 bundle；`out` 是目标路径，已存在时必须 `overwrite: true`。 |
+| `workshop_export` | 对 `files` 或 `draft` 重跑共享校验器，通过后打成一个单文件 bundle；`out` 是目标路径，已存在时必须 `overwrite: true`。`verbatim: true` 时只用于清单格式版本不受支持的包（第 1 版已退役或版本高于当前支持）：不写署名、不重签，按原字节原样另存为只读备份（不能安装），当前版本请用普通导出。 |
 | `workshop_import` | 读一个单文件包，核格式版本、清单哈希、包内容与包元信息，再写进草稿目录。来源四选一：`bundle`（本地文件）、`text`（粘贴）、`ffa`（FFA 信封）、`url`（网址，尚未支持，明确拒绝）。`name` 省略时用包 id，目标已存在时必须 `overwrite: true`。 |
 | `workshop_debug` | 行为调试器：用同一份共享解释器解释一次判定为什么触发或没触发。给挂载/跳过原因、依赖缺失、冲突组与逐原子触发树；选定模块时再解释作用域判定、规则会命中哪些动作、时间规则是否到期。只做内存回放，用注入时钟，同一输入同一输出。 |
 | `workshop_derive` | 从父包生成派生草稿：拷全部文件，换独立包 id 与版本，写派生记录（父包 id、版本、内容摘要与元信息快照），credits 以 HorizonCloudy、ALonT1 开头并追加去重父包作者。父包只从显式来源查找；同 id 多候选必须用 `parentVersion` 或 `parentPath` 选定。许可只记录事实并警告，不代表已获授权。 |
@@ -196,6 +196,9 @@
 区别只在落点与回执：
 
 - `workshop_export`：`out` 是**文件路径**，可以是任意名字与位置（相对路径按导出目录）。
+  带 `verbatim: true` 时走只读备份出口：只有共享校验器的全部 issue 都是 `E_VERSION_SCHEMA`
+  （第 1 版已退役或版本高于当前支持）才允许，跳过署名与重校验、不写签名，按输入原文字节打 bundle；
+  当前第 2 版合法包或还有其它问题的包都会被拒绝。
 - `workshop_pack`：`out` 是**目录**（相对路径按导出目录解析，子目录会被建出来），文件固定叫
   `<id>-<version>.humanlike.json`；回执额外列出未绑定能力（实现不在共享预审表、附注提供者被
   当工具绑、面板键没有读取方）。壳自己直接读取的面板键（preset、rpBoost、customPrompt、
