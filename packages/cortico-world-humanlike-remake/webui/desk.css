@@ -452,7 +452,31 @@
 
 /* ── 回执行 ───────────────────────────────────────────────────── */
 
+/* 容量数字包括给在途操作预留的空间。标签与数字分列，不拆开四字标签。 */
+.bd-receipt-capacity {
+  display: grid;
+  gap: 5px;
+  padding: 12px 14px;
+  border: 1px solid var(--bd-rule);
+  border-radius: 10px;
+  background: var(--bd-paper);
+  font-variant-numeric: tabular-nums;
+}
+
+.bd-receipt-confirm { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bd-receipt-confirm p + p { margin-top: 12px; }
+.bd-receipt-capacity .bd-row { grid-template-columns: 5.5em minmax(0, 1fr); }
+.bd-receipt-capacity .bd-rules { margin-top: 0; }
+.bd-receipt-capacity .bd-receipt-sub { margin: 6px 0 0; }
+.bd-receipt-notice {
+  margin: 3px 0;
+  padding: 8px 10px;
+  border-left: 3px solid var(--bd-note);
+  background: var(--bd-note-wash);
+}
+
 .bd-receipt {
+  overflow-wrap: anywhere;
   display: grid;
   grid-template-columns: 4.2em minmax(0, 1fr) auto;
   gap: 12px;

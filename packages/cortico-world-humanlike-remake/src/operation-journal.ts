@@ -26,6 +26,7 @@ import {
   type ReceiptStore,
   type ReceiptStatus,
 } from './receipts.ts';
+import { ReceiptCapacityError } from './receipt-file.ts';
 import { ImplementationArgError } from './implementations/shared.ts';
 import {
   type FetchPort,
@@ -149,6 +150,9 @@ function outsideScope(status: ReceiptStatus): ToolOutcome {
   return execRejection('无法确认旧回执属于当前作用域，本次未执行，也未返回旧内容。请在面板「回执」中人工核对。');
 }
 
+// 调用方中止等待时，实现仍可能稍后落地。按账本路径共享在途标记，覆盖同进程重新挂载。
+const live = new Map<string, number>();
+
 export class OperationJournal {
   /** 已执行但结果没落账的操作：键是「会话 + operationId」，值是去重键。 */
   private readonly unresolvedOperations = new Map<string, string>();
@@ -227,7 +231,10 @@ export class OperationJournal {
   duplicate(base: ReceiptBase, options?: { readonly?: boolean }): ToolOutcome | undefined {
     const priors = this.deps.receipts.findByDedupeKey(base.dedupeKey, base.legacyDedupeKey);
     if (priors.length === 0) return undefined;
-    const sameScope = priors.filter((item) => canReplay(base, item));
+    // 无法判定读写的旧记录也会精简。A 级换号仍可重查，不能让旧占位遮住当前未决。
+    const sameScope = priors.filter((item) =>
+      canReplay(base, item) && !(item.compact && options?.readonly),
+    );
     const succeeded = sameScope.find((item) => item.status === 'succeeded');
     if (succeeded !== undefined) return this.replayReceipt(succeeded, base);
     const unresolved = sameScope.find(
@@ -257,15 +264,41 @@ export class OperationJournal {
     return undefined;
   }
 
+  private workerKey(base: ReceiptBase): string {
+    return JSON.stringify([this.deps.receipts.path, base.sessionId, base.operationId]);
+  }
+
+  isActive(base: ReceiptBase): boolean {
+    return live.has(this.workerKey(base));
+  }
+
+  /** 仅在人工结论与审计均已落盘后清理会挡住原号的本次运行标记。 */
+  reviewed(row: Receipt): void {
+    this.unresolvedOperations.delete(receiptKey(row.sessionId, row.operationId));
+  }
+
+  /** 外层收尾和底层实现两者都停下之后，才允许人工释放未决名额。 */
+  private hold(base: ReceiptBase): () => void {
+    const key = this.workerKey(base);
+    live.set(key, (live.get(key) ?? 0) + 1);
+    return () => {
+      const left = (live.get(key) ?? 1) - 1;
+      if (left === 0) live.delete(key);
+      else live.set(key, left);
+    };
+  }
+
   /** 执行并在内存里登记在途；结束（含失败）后撤销登记。 */
   async execute(context: OperationContext): Promise<ToolOutcome> {
     const key = receiptKey(context.base.sessionId, context.base.operationId);
+    const release = this.hold(context.base);
     const promise = this.run(context);
     this.inflight.set(key, { base: context.base, promise });
     try {
       return await promise;
     } finally {
       this.inflight.delete(key);
+      release();
     }
   }
 
@@ -285,6 +318,7 @@ export class OperationJournal {
         });
       });
     } catch (error) {
+      if (error instanceof ReceiptCapacityError) return execRejection(`回执容量不足，未执行工具。${error.message}`);
       return execRejection(
         `回执不可写（写权不在本世界或磁盘失败），未执行工具，没有产生副作用；修好后可用同一 operationId 重试：${messageOf(error)}`,
       );
@@ -318,35 +352,35 @@ export class OperationJournal {
 
     let text: string;
     try {
-      const outcome = await raceAbort(
-        implementation.run(args, {
-          // 实现只拿只读事件库，不拿整个宿主：没有 pushEvent 之类的写入口。
-          store,
-          sessionId: base.sessionId,
-          senderKeys: turn?.senderKeys ?? new Set<string>(),
-          speakerIds: turn?.speakerIds ?? new Set<string>(),
-          triggers: turn?.triggers ?? new Set<string>(),
-          ...(state === undefined ? {} : { state }),
-          ...(now === undefined ? {} : { now }),
-          ...(timezone === undefined ? {} : { timezone }),
-          ...(fetch === undefined ? {} : { fetch }),
-          ...(context.resolveHost === undefined ? {} : { resolveHost: context.resolveHost }),
-          ...(serviceFetch === undefined ? {} : { serviceFetch }),
-          ...(blob === undefined ? {} : { blob }),
-          ...(personProfile === undefined ? {} : { personProfile }),
-          ...(panel === undefined ? {} : { panel }),
-          ...(dataPlane === undefined ? {} : { dataPlane }),
-          ...(enqueueProactive === undefined ? {} : { enqueueProactive }),
-          // 只读历史时排除本批来信：提问里出现词本身不算词条。
-          ...(turn === undefined ? {} : { beforeCursor: turn.fromCursor }),
-          // 自动选图只看当轮来信的附件引用：历史附件不属于这一轮。
-          ...(turn === undefined ? {} : { imageBlobs: turn.imageBlobs }),
-          // 闲置判定只看本批来信的信封时刻，不拿进程时钟猜。
-          ...(turn?.lastIncomingAt === undefined ? {} : { lastActivityAt: turn.lastIncomingAt }),
-          ...(signal === undefined ? {} : { signal }),
-        }),
-        signal,
-      );
+      const work = implementation.run(args, {
+        // 实现只拿只读事件库，不拿整个宿主：没有 pushEvent 之类的写入口。
+        store,
+        sessionId: base.sessionId,
+        senderKeys: turn?.senderKeys ?? new Set<string>(),
+        speakerIds: turn?.speakerIds ?? new Set<string>(),
+        triggers: turn?.triggers ?? new Set<string>(),
+        ...(state === undefined ? {} : { state }),
+        ...(now === undefined ? {} : { now }),
+        ...(timezone === undefined ? {} : { timezone }),
+        ...(fetch === undefined ? {} : { fetch }),
+        ...(context.resolveHost === undefined ? {} : { resolveHost: context.resolveHost }),
+        ...(serviceFetch === undefined ? {} : { serviceFetch }),
+        ...(blob === undefined ? {} : { blob }),
+        ...(personProfile === undefined ? {} : { personProfile }),
+        ...(panel === undefined ? {} : { panel }),
+        ...(dataPlane === undefined ? {} : { dataPlane }),
+        ...(enqueueProactive === undefined ? {} : { enqueueProactive }),
+        // 只读历史时排除本批来信：提问里出现词本身不算词条。
+        ...(turn === undefined ? {} : { beforeCursor: turn.fromCursor }),
+        // 自动选图只看当轮来信的附件引用：历史附件不属于这一轮。
+        ...(turn === undefined ? {} : { imageBlobs: turn.imageBlobs }),
+        // 闲置判定只看本批来信的信封时刻，不拿进程时钟猜。
+        ...(turn?.lastIncomingAt === undefined ? {} : { lastActivityAt: turn.lastIncomingAt }),
+        ...(signal === undefined ? {} : { signal }),
+      });
+      const done = this.hold(base);
+      void work.then(done, done);
+      const outcome = await raceAbort(work, signal);
       if (outcome.aborted) {
         this.settleUnknown(base, '调用在执行中被中止（超时或宿主放弃）');
         return execFailure(unknownResultText('调用在中途被中止（超时或宿主放弃）'));

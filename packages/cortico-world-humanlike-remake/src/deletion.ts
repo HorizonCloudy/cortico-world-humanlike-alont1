@@ -69,7 +69,7 @@ export class DeletionCascade {
     const tombstones = request.records.length;
     const receipts = this.receipts
       .all()
-      .filter((receipt) => matches(needles, receipt.text, receipt.summary, receipt.error ?? '')).length;
+      .filter((receipt) => !receipt.compact && matches(needles, receipt.text, receipt.summary, receipt.error ?? '')).length;
     const { queue, history, reason } = this.proactive.previewRedaction((text) => matches(needles, text));
     const time = this.timeRules?.previewScopes(scopesOf(request)) ?? { removed: 0, refusals: [] };
     const canRecord = this.tombstones.canRecord();

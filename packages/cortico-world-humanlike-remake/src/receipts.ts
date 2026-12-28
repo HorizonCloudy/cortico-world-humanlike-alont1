@@ -1,5 +1,5 @@
 /**
- * 回执账本：同一会话里的同一 operationId 只执行一次，同一去重键也只执行一次。
+ * 回执账本：保留写入成功和未决事实，原号和换号重投都受保护。
  * 键含会话：不同会话复用同一 operationId 不互相占位。
  *
  * 一次操作至少两条记录（同一键的两次状态迁移）：
@@ -8,17 +8,22 @@
  * - succeeded / failed / unknown：执行后的最终状态。failed 是确定失败（没有副作用，可换新
  *   operationId 重试）；unknown 是结果未知（可能已有副作用，不可重试）。
  *
- * 状态迁移只走 transition()：它保留首次记录时间、盖新的更新时间，调用方不自己拼回执。
+ * 工具状态迁移走 transition()，人工核对走 review()。两者都保留首次记录时间。
  * 文件读不了或有损坏记录时拒绝执行（无法确认是否重复），而不是当作空账本；
  * 读失败不缓存：文件修好后下一次调用会重新读。
  */
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import type { ToolRef } from './identity.ts';
-import { readJsonFile, writeJsonFile } from './io.ts';
+import { readJsonFile, writeJsonData } from './io.ts';
+import {
+  CLEARED, ReceiptCapacityError, ReceiptEncoder, compactSuccess, receiptIndex, receiptLimits,
+  REVIEW_LIMIT, receiptScale, reviewedReceipt, shortResult, type ReceiptCapacity, type ReceiptLimits, type ReceiptReview,
+} from './receipt-file.ts';
 import {
   integrityError,
   isIntegrityMarker,
-  type IntegrityMarker,
   type RecordIntegrity,
 } from './integrity.ts';
 import { isRecord, optionalString } from './util.ts';
@@ -27,11 +32,10 @@ import { isRecord, optionalString } from './util.ts';
 export const sameDedupe = (base: ReceiptBase, key: string): boolean =>
   key === base.dedupeKey || (base.legacyDedupeKey !== undefined && key === base.legacyDedupeKey);
 
-/** 终态回执的保留上限；running/unknown 永不淘汰。 */
+/** 完整终态回执的保留上限。精简写入和未决另计。 */
 const RECEIPT_LIMIT = 500;
 
-/** 回执面板 id：查询是只读，不经过写权闸。 */
-export const RECEIPTS_PANEL = 'receipts';
+export { RECEIPTS_PANEL, RECEIPTS_PANEL_METHODS, invokeReceipts } from './receipt-panel.ts';
 
 /**
  * 回执状态：
@@ -107,11 +111,17 @@ export interface ReceiptBase {
   readonly replayScope?: string;
   /** 换 keyed 摘要之前存下的裸散列：只用于比对，绝不落盘（否则原话验证器又回来了）。 */
   readonly legacyDedupeKey?: string;
+  /** 以执行时的权限为准。v1/v2 没有可靠分类，成功与未决均按可能写入保护。 */
+  readonly access?: 'read' | 'write';
   /** 包与工具身份；面板、去重与诊断共用同一组字段。 */
   readonly tool: ToolRef;
 }
 
 export interface Receipt extends ReceiptBase {
+  /** 精简成功记录在内存里用固定提示兼容原有查询接口，文件里不留任何正文。 */
+  readonly compact?: true;
+  /** 人工结单后，用它与核对审计对应，不把会话和操作号再抄到审计。 */
+  readonly reviewId?: string;
   readonly status: ReceiptStatus;
   /** 首次记录时间（执行前）。 */
   readonly createdAt: string;
@@ -137,16 +147,18 @@ export interface ReceiptPatch {
   readonly error?: string;
 }
 
-interface ReceiptFile {
-  version: 2;
-  receipts: Receipt[];
-  /** 有它就表示文件已签名；每条回执的签名在各自的 mac 字段上。 */
-  integrity?: IntegrityMarker;
+// 缓存编码只复用不可变行。调用者仍可修改自己传进来的对象，不会改掉已签名的事实。
+function snapshotOf<T extends Receipt | ReceiptReview>(row: T): T {
+  const pack = Object.freeze({ ...row.tool.pack });
+  const tool = Object.freeze({ ...row.tool, pack });
+  const copy = { ...row, tool };
+  Object.freeze(copy);
+  return copy;
 }
 
 /** 回执的主键：会话 + operationId。会话之间不互相占位。 */
 export const receiptKey = (sessionId: string, operationId: string): string =>
-  `${sessionId}\u0000${operationId}`;
+  JSON.stringify([sessionId, operationId]);
 
 /** 状态是否已经结束（可被上限淘汰）。running/unknown 不算：它们是待人工核对的事实。 */
 const isTerminal = (status: ReceiptStatus): boolean => status === 'succeeded' || status === 'failed';
@@ -166,6 +178,9 @@ export interface ReceiptStoreOptions {
   readonly now?: () => Date;
   /** 终态回执的保留上限；缺省 RECEIPT_LIMIT。测试可调小。 */
   readonly limit?: number;
+  readonly scale?: number;
+  /** @internal 缩小容量以测试边界。宿主只开放整体倍数。 */
+  readonly limits?: Partial<ReceiptLimits>;
   /** 记录完整性：给了就逐条签名并校验；生产由 World 传入。 */
   readonly integrity?: RecordIntegrity;
   /** 成功落盘后的通知（基线把 receipts.json 的新哈希记进去）。 */
@@ -180,10 +195,13 @@ export class ReceiptStore {
   private readonly integrity: RecordIntegrity | undefined;
   private readonly onWrite: (() => void) | undefined;
   private entries = new Map<string, Receipt>();
+  private readonly encoder: ReceiptEncoder;
+  private reviews: readonly ReceiptReview[] = [];
+  private usage?: ReceiptCapacity;
   private loaded = false;
   private loadError: string | undefined;
-  /** 旧的无签名账本：一次性导入，下一次写入时签名。 */
-  private legacyUnsigned = false;
+  /** 已通过原版校验的 v1/v2，不据当前工具目录猜测权限。 */
+  private legacy = false;
   /** 本次实例见过签名文件：之后签名被整体移除要拒绝。 */
   private sawSigned = false;
 
@@ -193,6 +211,13 @@ export class ReceiptStore {
     this.limit = options.limit ?? RECEIPT_LIMIT;
     this.integrity = options.integrity;
     this.onWrite = options.onWrite;
+    const scale = receiptScale(options.scale);
+    this.encoder = new ReceiptEncoder(options.integrity, scale, { ...receiptLimits(scale), ...options.limits });
+  }
+
+  capacity(): ReceiptCapacity {
+    this.load();
+    return this.usage ??= this.encoder.prepare([...this.entries.values()], this.reviews).capacity;
   }
 
   /** 当前读取错误；没有就 undefined。读失败不缓存，文件修好后这里会变回 undefined。 */
@@ -219,13 +244,11 @@ export class ReceiptStore {
 
   /** 按 operationId 查；缺省跨会话，给 sessionId 就只查该会话。 */
   findByOperationId(operationId: string, sessionId?: string): Receipt[] {
-    return this.all()
-      .filter(
-        (receipt) =>
-          receipt.operationId === operationId &&
-          (sessionId === undefined || receipt.sessionId === sessionId),
-      )
-      .reverse();
+    if (sessionId !== undefined) {
+      const row = this.get(sessionId, operationId);
+      return row ? [row] : [];
+    }
+    return this.all().filter((receipt) => receipt.operationId === operationId).reverse();
   }
 
   /**
@@ -267,7 +290,7 @@ export class ReceiptStore {
       ...(patch.error === undefined ? {} : { error: patch.error }),
     };
     this.put(receipt);
-    return receipt;
+    return this.entries.get(key) ?? receipt;
   }
 
   /**
@@ -278,11 +301,20 @@ export class ReceiptStore {
     this.load();
     if (this.loadError !== undefined) throw new Error(this.loadError);
     const key = receiptKey(receipt.sessionId, receipt.operationId);
-    const next = new Map(this.entries);
-    // 先删后插：Map 的插入顺序就是最近写入顺序，recent 直接取尾部。
-    next.delete(key);
-    next.set(key, receipt);
-    this.persist([...next.values()]);
+    const existing = this.entries.get(key);
+    if (existing !== undefined && (isTerminal(existing.status) || existing.dedupeKey !== receipt.dedupeKey)) {
+      throw new Error('已有终态或去重键不同，拒绝覆盖回执');
+    }
+    // 不允许借下一次写入触发裁剪来掩盖旧档超额。降档也保持原件可查。
+    const over = this.capacity().over;
+    if (over) throw new ReceiptCapacityError(over);
+    try {
+      this.saveRow(receipt);
+    } catch (error) {
+      // running 已经预留短收尾。只有超长结果才走这里，磁盘或写权失败仍按原路径上报。
+      if (!(error instanceof ReceiptCapacityError) || !existing || receipt.status === 'running') throw error;
+      this.saveRow(shortResult(receipt));
+    }
   }
 
   /**
@@ -294,94 +326,110 @@ export class ReceiptStore {
     this.load();
     if (this.loadError !== undefined) throw new Error(this.loadError);
     let changed = 0;
-    const next = [...this.entries.values()].map((receipt) => {
-      if (!match(receipt)) return receipt;
-      if (receipt.text === marker && receipt.summary === marker) return receipt;
+    const next = new Map(this.entries);
+    for (const [key, receipt] of this.entries) {
+      if (receipt.compact || !match(receipt)) continue;
+      if (receipt.text === marker && receipt.summary === marker) continue;
       changed += 1;
-      return {
-        ...receipt,
-        summary: marker,
-        text: marker,
+      next.set(key, snapshotOf({
+        ...receipt, summary: marker, text: marker,
         ...(receipt.error === undefined ? {} : { error: marker }),
-      };
-    });
+      }));
+    }
     if (changed === 0) return 0;
     this.persist(next);
     return changed;
   }
 
-  /** 落盘一次：裁剪上限、逐条签名、成功后替换内存。 */
-  private persist(list: readonly Receipt[]): void {
-    const kept = this.trim(list);
-    const integrity = this.integrity;
-    const body: ReceiptFile = {
-      version: 2,
-      receipts: kept.map((item) =>
-        integrity === undefined
-          ? item
-          : (integrity.sign(item as unknown as Record<string, unknown>) as unknown as Receipt),
-      ),
-      ...(integrity === undefined ? {} : { integrity: { version: 1, algorithm: 'hmac-sha256' } }),
-    };
-    writeJsonFile(this.path, body);
-    this.entries = new Map(
-      kept.map((item) => [receiptKey(item.sessionId, item.operationId), item] as const),
-    );
-    this.legacyUnsigned = false;
-    this.sawSigned = integrity !== undefined;
+  recentReviews(): ReceiptReview[] {
+    this.load();
+    if (this.loadError !== undefined) throw new Error(this.loadError);
+    return [...this.reviews].reverse();
+  }
+
+  /** 人工结单前重新校验磁盘上的整份记录，防止旧预览覆盖后来补入或修复的账本。 */
+  assertCurrent(): void {
+    const disk = new ReceiptStore(this.path, { integrity: this.integrity });
+    const problem = disk.error();
+    if (problem) throw new Error(problem);
+    if (!isDeepStrictEqual(this.entries, disk.entries) || !isDeepStrictEqual(this.reviews, disk.reviews)) {
+      throw new Error('回执账本已变化，请重新载入后核对');
+    }
+  }
+
+  /** 由管理面板在写权闸内调用。结果、核对编号和审计共用一次原子替换。 */
+  review(row: Receipt, decision: ReceiptReview['decision']): ReceiptReview {
+    if (row !== this.get(row.sessionId, row.operationId) || (row.status !== 'running' && row.status !== 'unknown')) {
+      throw new Error('未决记录已变化，请重新核对');
+    }
+    const over = this.capacity().over;
+    if (over) throw new ReceiptCapacityError(over);
+    this.assertCurrent();
+    const review = snapshotOf<ReceiptReview>({
+      id: randomUUID(), at: this.now().toISOString(), operator: 'panel',
+      tool: row.tool, previous: row.status, decision,
+    });
+    this.saveRow(reviewedReceipt(row, review), [...this.reviews, review].slice(-REVIEW_LIMIT));
+    return review;
+  }
+
+  /** 新记录移到末尾，不为长留的旧记录重建所有主键。 */
+  private saveRow(row: Receipt, reviews = this.reviews): void {
+    const next = new Map(this.entries);
+    const key = receiptKey(row.sessionId, row.operationId);
+    next.delete(key);
+    next.set(key, snapshotOf(row));
+    this.trim(next);
+    this.persist(next, reviews);
+  }
+
+  /** 签名覆盖精简记录。原件替换成功后才交换内存和基线。 */
+  private persist(next: Map<string, Receipt>, reviews = this.reviews): void {
+    const snapshot = this.encoder.prepare([...next.values()], reviews);
+    if (snapshot.capacity.over) throw new ReceiptCapacityError(snapshot.capacity.over);
+    writeJsonData(this.path, snapshot.serialize());
+    this.entries = next;
+    this.reviews = reviews;
+    this.usage = snapshot.capacity;
+    this.legacy = false;
+    this.sawSigned = this.integrity !== undefined;
     this.onWrite?.();
   }
 
-  /**
-   * 旧的无签名账本：一次性导入并签名。
-   * version 1 的记录先按解析结果升级成 version 2（状态、工具身份），再签名。
-   * 只在完整性开启、读到纯旧档时执行；返回是否迁移了。
-   */
+  /** 旧档先完整校验、导入，不在升级时套用新窗口。 */
   sealLegacy(): boolean {
-    const integrity = this.integrity;
-    if (integrity === undefined) return false;
-    // 先看原文件：没有账本时不要因为「迁移」而把空账本读进缓存，
-    // 否则之后出现的损坏文件会被当成已加载而忽略。
-    const peek = readJsonFile(this.path);
-    if (!peek.ok || !isRecord(peek.value) || !Array.isArray(peek.value['receipts'])) return false;
+    if (this.integrity === undefined) return false;
+    // 没有文件时不提前缓存空账本，允许之后读到补入的旧档。
+    if (!existsSync(this.path)) return false;
     this.load();
-    if (this.loadError !== undefined || !this.legacyUnsigned) return false;
-    const kept = this.trim([...this.entries.values()]);
-    const body: ReceiptFile = {
-      version: 2,
-      receipts: kept.map(
-        (item) =>
-          integrity.sign(item as unknown as Record<string, unknown>) as unknown as Receipt,
-      ),
-      integrity: { version: 1, algorithm: 'hmac-sha256' },
-    };
-    writeJsonFile(this.path, body);
-    this.loaded = true;
-    this.legacyUnsigned = false;
-    this.sawSigned = true;
-    this.onWrite?.();
+    if (this.loadError !== undefined || !this.legacy || this.capacity().over) return false;
+    this.persist(this.entries);
     return true;
   }
 
-  /**
-   * 上限只淘汰终态（成功/确定失败）里最旧的；running/unknown 永远保留：
-   * 它们是「可能已产生副作用、还没核对」的记录，丢了就无法阻止重发。
-   */
-  private trim(list: readonly Receipt[]): Receipt[] {
-    const terminal = list
-      .map((item, index) => ({ item, index }))
-      .filter(({ item }) => isTerminal(item.status));
-    const overflow = terminal.length - this.limit;
-    if (overflow <= 0) return [...list];
-    const drop = new Set(terminal.slice(0, overflow).map(({ index }) => index));
-    return list.filter((_item, index) => !drop.has(index));
+  /** 只轮换完整终态。成功写入与分类不明的旧成功保留两把查找键。 */
+  private trim(next: Map<string, Receipt>): void {
+    let overflow = -this.limit;
+    for (const item of next.values()) {
+      if (!item.compact && isTerminal(item.status)) overflow++;
+    }
+    if (overflow <= 0) return;
+    for (const [key, item] of next) {
+      if (item.compact || !isTerminal(item.status)) continue;
+      if (item.status === 'succeeded' && item.access !== 'read') {
+        next.set(key, snapshotOf(compactSuccess(item)));
+      } else {
+        next.delete(key);
+      }
+      if (--overflow === 0) break;
+    }
   }
 
   private load(): void {
     if (this.loaded) return;
     // 每次尝试都重新判定：上一次的错误不缓存，文件修好后能恢复。
     this.loadError = undefined;
-    this.legacyUnsigned = false;
+    this.legacy = false;
     const read = readJsonFile(this.path);
     if (!read.ok) {
       if (read.missing) {
@@ -397,8 +445,8 @@ export class ReceiptStore {
       return;
     }
     const version = read.value['version'];
-    if (version !== 1 && version !== 2) {
-      this.loadError = `回执账本版本不受支持：${JSON.stringify(version)}（只认 1 或 2）`;
+    if (version !== 1 && version !== 2 && version !== 3) {
+      this.loadError = `回执账本版本不受支持：${JSON.stringify(version)}（只认 1、2 或 3）`;
       return;
     }
     const list = read.value['receipts'];
@@ -406,12 +454,26 @@ export class ReceiptStore {
       this.loadError = '回执账本不是合法设置文件：receipts 必须是数组';
       return;
     }
+    const reviews = version === 3 ? read.value['reviews'] : [];
+    if (!Array.isArray(reviews)) {
+      this.loadError = '回执账本缺少核对审计';
+      return;
+    }
     if (this.integrity !== undefined) {
-      const problem = this.checkIntegrity(read.value, list);
+      const problem = this.checkIntegrity(read.value, list, reviews);
       if (problem !== undefined) {
         this.loadError = problem;
         return;
       }
+    }
+    const audit: ReceiptReview[] = [];
+    for (const entry of reviews) {
+      const review = this.parseReview(entry);
+      if (!review) {
+        this.loadError = '回执账本里有损坏的核对审计';
+        return;
+      }
+      audit.push(snapshotOf(review));
     }
     const next = new Map<string, Receipt>();
     for (const item of list) {
@@ -420,9 +482,17 @@ export class ReceiptStore {
         this.loadError = '回执账本里有损坏的记录，拒绝执行（无法确认是否重复）';
         return;
       }
-      next.set(receiptKey(receipt.sessionId, receipt.operationId), receipt);
+      const key = receiptKey(receipt.sessionId, receipt.operationId);
+      if (next.has(key)) {
+        this.loadError = '回执账本里的会话和操作号重复，拒绝覆盖记录';
+        return;
+      }
+      next.set(key, snapshotOf(receipt));
     }
     this.entries = next;
+    this.reviews = audit;
+    this.usage = undefined;
+    this.legacy = version !== 3;
     this.loaded = true;
   }
 
@@ -430,22 +500,24 @@ export class ReceiptStore {
    * 整份账本的完整性判定；与授权台账同一口径：
    * 签名不符或签名被剥离 → 拒绝执行（无法确认是否重复）；纯旧档 → 一次性导入。
    */
-  private checkIntegrity(file: Record<string, unknown>, list: readonly unknown[]): string | undefined {
+  private checkIntegrity(
+    file: Record<string, unknown>, list: readonly unknown[], reviews: readonly unknown[],
+  ): string | undefined {
     const integrity = this.integrity;
     if (integrity === undefined) return undefined;
     const rawMarker = file['integrity'];
     if (rawMarker !== undefined && !isIntegrityMarker(rawMarker)) {
-      return integrityError('回执账本的完整性标记形状不对', '恢复备份；或删除 receipts.json 后重试');
+      return integrityError('回执账本的完整性标记形状不对', '请恢复完整备份');
     }
     let signed = 0;
     let missing = 0;
-    for (const item of list) {
+    for (const item of [...list, ...reviews]) {
       if (!isRecord(item)) continue;
       const verdict = integrity.verify(item);
       if (verdict === 'invalid') {
         return integrityError(
           '回执账本里有记录的签名不符（记录被改过）',
-          '恢复备份；或删除 receipts.json（会失去去重历史）后重试',
+          '请恢复完整备份',
         );
       }
       if (verdict === 'missing') missing += 1;
@@ -454,18 +526,24 @@ export class ReceiptStore {
     if (missing > 0 && (signed > 0 || rawMarker !== undefined)) {
       return integrityError(
         '回执账本里有记录缺少签名（与已签名记录混在一起）',
-        '恢复备份；或删除 receipts.json 后重试',
+        '请恢复完整备份',
       );
     }
     if (signed > 0 && rawMarker === undefined) {
-      return integrityError('回执有签名但文件缺少完整性标记', '恢复备份；或删除 receipts.json 后重试');
+      return integrityError('回执有签名但文件缺少完整性标记', '请恢复完整备份');
+    }
+    if (file['version'] === 3) {
+      const macOf = (row: unknown) => isRecord(row) ? row['mac'] : undefined;
+      const index = receiptIndex(list.map(macOf), reviews.map(macOf));
+      if (!rawMarker || integrity.verify({ ...index, mac: file['indexMac'] }) !== 'ok') {
+        return integrityError('回执账本缺少签名或记录清单不符', '请恢复完整备份');
+      }
     }
     if (signed === 0 && rawMarker === undefined) {
       if (this.sawSigned) {
-        return integrityError('回执账本的签名被整体移除', '恢复备份；或删除 receipts.json 后重试');
+        return integrityError('回执账本的签名被整体移除', '请恢复完整备份');
       }
       // 纯旧档（可能带一批无签名回执）：一次性导入，下一次写入时签名。
-      this.legacyUnsigned = true;
       return undefined;
     }
     this.sawSigned = true;
@@ -481,11 +559,16 @@ export class ReceiptStore {
     const sessionId = item['sessionId'];
     const operationId = item['operationId'];
     const dedupeKey = item['dedupeKey'];
-    const replayScope = version === 2 ? item['replayScope'] : undefined;
+    const replayScope = version >= 2 ? item['replayScope'] : undefined;
     if (replayScope !== undefined && (typeof replayScope !== 'string' || replayScope.length !== 64)) {
       return undefined;
     }
-    const text = item['text'];
+    const access = version === 3 ? item['access'] : undefined;
+    if (access !== undefined && access !== 'read' && access !== 'write') return undefined;
+    const compact = version === 3 ? item['compact'] : undefined;
+    if (compact !== undefined && (compact !== true || access === 'read' || item['status'] !== 'succeeded' ||
+      'text' in item || 'summary' in item || 'error' in item)) return undefined;
+    const text = compact ? CLEARED : item['text'];
     if (typeof sessionId !== 'string' || sessionId === '') return undefined;
     if (typeof operationId !== 'string' || operationId === '') return undefined;
     if (typeof dedupeKey !== 'string') return undefined;
@@ -494,6 +577,9 @@ export class ReceiptStore {
     const rawStatus = item['status'];
     const status = rawStatus === undefined ? (version === 1 ? 'succeeded' : undefined) : rawStatus;
     if (!isReceiptStatus(status)) return undefined;
+
+    const reviewId = version === 3 ? item['reviewId'] : undefined;
+    if (reviewId !== undefined && (typeof reviewId !== 'string' || reviewId.length !== 36 || !isTerminal(status))) return undefined;
 
     const createdAt = optionalString(item['createdAt']);
     if (createdAt === undefined) return undefined;
@@ -505,7 +591,7 @@ export class ReceiptStore {
 
     const rawSummary = item['summary'];
     if (rawSummary !== undefined && typeof rawSummary !== 'string') return undefined;
-    const summary = rawSummary ?? '';
+    const summary = compact ? CLEARED : rawSummary ?? '';
     const error = item['error'];
     if (error !== undefined && typeof error !== 'string') return undefined;
 
@@ -513,6 +599,9 @@ export class ReceiptStore {
       sessionId,
       operationId,
       dedupeKey,
+      ...(access === undefined ? {} : { access }),
+      ...(compact ? { compact } : {}),
+      ...(reviewId === undefined ? {} : { reviewId }),
       ...(replayScope === undefined ? {} : { replayScope }),
       tool,
       status,
@@ -522,6 +611,17 @@ export class ReceiptStore {
       text,
       ...(error === undefined ? {} : { error }),
     };
+  }
+
+  private parseReview(item: unknown): ReceiptReview | undefined {
+    if (!isRecord(item)) return undefined;
+    const { id, at, previous, decision, operator } = item;
+    if (typeof id !== 'string' || id.length !== 36 || typeof at !== 'string' || !Number.isFinite(Date.parse(at))) return undefined;
+    if (previous !== 'running' && previous !== 'unknown') return undefined;
+    if ((decision !== 'executed' && decision !== 'not-executed') || operator !== 'panel') return undefined;
+    const tool = this.parseTool(item, 3);
+    if (!tool) return undefined;
+    return { id, at, tool, previous, decision, operator };
   }
 
   /**
@@ -548,9 +648,11 @@ export class ReceiptStore {
     const packVersion = pack['version'];
     const toolId = tool['toolId'];
     const moduleId = tool['moduleId'];
-    if (typeof packId !== 'string' || packId === '') return undefined;
-    if (typeof packVersion !== 'string' || packVersion === '') return undefined;
-    if (typeof toolId !== 'string' || toolId === '') return undefined;
+    // v1 允许缺失工具身份，迁移到 v3 后那些空串仍须能读回来。
+    const legacy = version === 3 && item['access'] === undefined;
+    if (typeof packId !== 'string' || (!legacy && packId === '')) return undefined;
+    if (typeof packVersion !== 'string' || (!legacy && packVersion === '')) return undefined;
+    if (typeof toolId !== 'string' || (!legacy && toolId === '')) return undefined;
     if (moduleId !== undefined && typeof moduleId !== 'string') return undefined;
     return {
       pack: { id: packId, version: packVersion },
@@ -558,67 +660,4 @@ export class ReceiptStore {
       ...(moduleId === undefined || moduleId === '' ? {} : { moduleId }),
     };
   }
-}
-
-/* ── 面板 RPC ───────────────────────────────────────────────────── */
-
-const viewOf = (receipt: Receipt): ReceiptView => {
-  const {
-    dedupeKey: _dedupeKey, legacyDedupeKey: _legacyDedupeKey, replayScope: _replayScope,
-    text: _text, error: _error, ...view
-  } = receipt;
-  return view;
-};
-
-/** 面板参数：与台账解析的宽松读取不同，这里必须失败即抛。 */
-const requireNonEmptyString = (value: unknown, name: string): string => {
-  if (typeof value !== 'string' || value.trim() === '') throw new Error(`${name} 必须是非空字符串`);
-  return value.trim();
-};
-
-/**
- * 回执面板方法：
- * - state：文件路径、条数与读取错误（诊断用）。
- * - recent([limit])：最近若干条，新的在前，limit 1–100，缺省 20。
- * - get(operationId[, sessionId])：按操作 id 查（可限定会话），带完整结果正文。
- *
- * 只读：不经过写权闸。账本读不了时查询直接抛错，不返回空列表冒充「没有记录」。
- */
-/** 回执面板的三个只读方法。分派就在下面，名单与它一一对应，测试钉住两个方向。 */
-export const RECEIPTS_PANEL_METHODS = ['state', 'recent', 'get'] as const;
-
-export function invokeReceipts(store: ReceiptStore, method: string, args: unknown[]): unknown {
-  if (method === 'state') {
-    if (args.length !== 0) throw new Error('state 不接受参数');
-    return { path: store.path, count: store.all().length, error: store.error() ?? null };
-  }
-
-  const loadError = store.error();
-  if (loadError !== undefined) throw new Error(loadError);
-
-  if (method === 'recent') {
-    if (args.length > 1) throw new Error('recent 只接受一个可选参数 limit');
-    let limit = 20;
-    if (args.length === 1) {
-      const value = args[0];
-      if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 100) {
-        throw new Error('recent 的 limit 必须是 1–100 的整数');
-      }
-      limit = value;
-    }
-    return store.recent(limit).map(viewOf);
-  }
-
-  if (method === 'get') {
-    if (args.length < 1 || args.length > 2) throw new Error('get 接受 operationId，可选 sessionId');
-    const operationId = requireNonEmptyString(args[0], 'operationId');
-    const sessionId = args.length === 2 ? requireNonEmptyString(args[1], 'sessionId') : undefined;
-    return store.findByOperationId(operationId, sessionId).map((receipt) => ({
-      ...viewOf(receipt),
-      text: receipt.text,
-      ...(receipt.error === undefined ? {} : { error: receipt.error }),
-    }));
-  }
-
-  throw new Error(`未知方法：${method}`);
 }

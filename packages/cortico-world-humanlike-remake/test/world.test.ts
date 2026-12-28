@@ -2794,3 +2794,37 @@ test('回执范围：重启后尚无来信，只读换新操作号重新执行�
 test('回执范围：重启后原发言人再来信，来源范围变化时只读换号重新执行', async (t) => {
   await checkRestartedLookup(t, 'same-speaker');
 });
+
+test('回执核对：调用方中止后仍在运行的实现不能结单，真正停下后才允许核对', async (t) => {
+  const started = deferred<void>();
+  const finish = deferred<void>();
+  const h = await harness(t, {
+    grants: [{ toolId: 'lookup_local' }],
+    implementations: overrideImplementation(async () => {
+      started.resolve();
+      await finish.promise;
+      return { text: '迟到的内容' };
+    }),
+  });
+  const controller = new AbortController();
+  const invoke = h.world.webUi().invoke!;
+  const call = callExec(h.world, baseExec, 'sess-1', { signal: controller.signal });
+  await started.promise;
+  const preview = () => invoke(RECEIPTS_PANEL, 'previewReview', ['sess-1', 'op-1', 'not-executed']);
+  try {
+    await assert.rejects(preview, /仍在执行/);
+    controller.abort();
+    assert.match(textOf(await call), /未知/);
+    const rows = await invoke(RECEIPTS_PANEL, 'pending', []) as Array<{ active: boolean; status: string }>;
+    assert.equal(rows[0].status, 'unknown');
+    assert.equal(rows[0].active, true);
+    await assert.rejects(preview, /仍在执行/);
+  } finally {
+    finish.resolve();
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  const decision = await invoke(RECEIPTS_PANEL, 'previewReview', ['sess-1', 'op-1', 'executed']) as { token: string };
+  await invoke(RECEIPTS_PANEL, 'confirmReview', [decision.token]);
+  assert.deepEqual(await invoke(RECEIPTS_PANEL, 'pending', []), []);
+  assert.match(textOf(await callExec(h.world, baseExec)), /人工核对已执行/);
+});
