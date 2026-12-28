@@ -9,7 +9,7 @@ import type { PackIdentity } from '../identity.ts';
 export const AUTHORIZATION_PANEL = 'authorization';
 
 /**
- * 由壳自己处理的授权面板方法（预设、面板偏好、安全、隔离、组合）。
+ * 由壳自己处理的授权面板方法（预设、面板偏好、安全、隔离）。
  * 名单只此一份：world.ts 的分派集合与装订台的转发允许表都从这里取。
  */
 export const PRESET_PANEL_METHOD_NAMES = [
@@ -25,10 +25,6 @@ export const PRESET_PANEL_METHOD_NAMES = [
   // 脚本包隔离级别：只读查询 + 用户显式选择（按包 id + 内容哈希保存）。
   'isolation',
   'setIsolation',
-  // 组合（#61）：壳自有设置档的读取、保存与回退单包；写操作过写权闸。
-  'composition',
-  'saveComposition',
-  'resetComposition',
 ] as const;
 
 /** 旧配置与旧档导入的三个方法名。分派表在 world.ts，键按这个联合类型穷尽。 */

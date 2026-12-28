@@ -13,7 +13,7 @@ import { writeSettings } from './helpers/grants.ts';
 
 const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 const facts: DeskFacts = {
-  pack: { id: 'demo', version: '0.1.0' }, extensions: 0, mounting: false,
+  pack: { id: 'demo', version: '0.1.0' }, mounting: false,
   busy: false, locked: false, lastReceiptSucceeded: false, baselineState: 'ok', writable: true,
 };
 
@@ -32,18 +32,18 @@ async function mounted(t: TestContext) {
   return { ...h, desk, snapshot };
 }
 
-test('主包不带可选面板，逐个挂扩展后能读到对应档案，移除后拒绝旧卡', async (t) => {
+test('主包不带可选面板，逐个切包后能读到对应档案，移除后拒绝旧卡', async (t) => {
   const h = await mounted(t);
   assert.deepEqual((await h.snapshot()).facts.families, {});
   for (const panel of ['memory', 'humanizer', 'social', 'corpus', 'emotion']) {
     const packId = 'humanlike-' + panel;
-    await h.desk('call', ['packs', 'setExtension', [{ packId, enabled: true }]]);
+    await h.desk('call', ['packs', 'selectPack', [{ packId }]]);
     const owner = (await h.snapshot()).facts.families[panel];
     assert.ok(owner?.startsWith(packId + '@'), panel);
     const method = panel === 'memory' ? 'status' : 'snapshot';
     const state = await h.desk('call', [panel, method, [], owner]) as { pack: { id: string } };
     assert.equal(state.pack.id, packId);
-    await h.desk('call', ['packs', 'setExtension', [{ packId, remove: true }]]);
+    await h.desk('call', ['packs', 'selectPack', [{ packId: 'humanlike-default' }]]);
     await assert.rejects(h.desk('call', [panel, method, [], owner]), /归属已经变化/);
     assert.deepEqual((await h.snapshot()).facts.families, {});
   }
@@ -113,8 +113,8 @@ for (const pending of ['none', 'list', 'load'] as const) {
     let resume: (() => void) | undefined;
     const { root, listeners, mount, click } = browser(t, 'content', async (method, [panel, rpc]) => {
       if (method === 'snapshot') {
-        // 同个主包、相同的扩展数量也可以换成另一份带界面的扩展。
-        const active = { ...facts, extensions: 1, mountKey: 'demo-' + generation };
+        // 模拟挂载身份改变，触发旧面板卸载。
+        const active = { ...facts, mountKey: 'demo-' + generation };
         return deskSnapshot(active, empty);
       }
       if (panel !== 'pack-ui') return rpc === 'panel' ? { cost: null } : [];
@@ -227,4 +227,21 @@ test('授权卡按真实权限时长显示，拒绝后不把历史记录重新�
     await h.desk('call', ['authorization', 'deny', card.denyArgs]);
     assert.equal((await h.snapshot()).waiting.length, 0);
   }
+});
+
+test('装订台实际点击切包，更新宿主选择并撤下旧包内容', async t => {
+  const h = await mounted(t);
+  const { root } = browser(t, 'content', (method, args) => h.desk(method, args));
+  await flush();
+  const row = [...root.querySelectorAll('.bd-packcard')].find(
+    item => item.querySelector('.bd-packcard-id')?.textContent === 'humanlike-memory',
+  );
+  assert.ok(row);
+  const button = [...row.querySelectorAll('button')].find(item => item.textContent === '设为当前包');
+  assert.ok(button);
+  button.click();
+  await flush();
+  assert.equal(h.cfg.activePack, 'humanlike-memory');
+  assert.match((await h.snapshot()).facts.families.memory, /^humanlike-memory@/);
+  assert.doesNotMatch(root.textContent ?? '', /预览组合|保存组合|加入扩展/);
 });

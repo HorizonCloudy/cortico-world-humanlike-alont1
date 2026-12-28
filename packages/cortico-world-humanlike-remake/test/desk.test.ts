@@ -38,7 +38,6 @@ import { packHarness, type PackHarness } from './helpers/pack-harness.ts';
 import { writeSettings } from './helpers/grants.ts';
 
 const CALM: DeskFacts = {
-  extensions: 0,
   mounting: false,
   busy: false,
   locked: false,
@@ -240,7 +239,7 @@ test('等你队列：审核候选只收 pending，用第 3 张卡，拒绝走 re
 test('时刻与理由：无包=还没内容，有待确认=有事等你，只读=被锁住，台账坏了=出错了', () => {
   const empty = deskSnapshot(CALM, EMPTY);
   assert.equal(empty.moment, 'empty');
-  assert.match(empty.why, /主包为空/);
+  assert.match(empty.why, /选择一个包/);
   assert.match(empty.footer, /没有挂载包/);
 
   const withPack: DeskFacts = { ...CALM, pack: { id: 'p', version: '1.0.0' }, enablementId: 'e1' };

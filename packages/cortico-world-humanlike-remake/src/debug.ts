@@ -99,7 +99,7 @@ export const DEBUG_TOOL_PARAMETERS: Record<string, unknown> = {
     },
     packId: {
       type: 'string',
-      description: '包 id。组合里挂了多个包时用它选定一个；省略时逐个解释。',
+      description: '包 id。省略时解释当前包。',
     },
     scope: {
       type: 'string',

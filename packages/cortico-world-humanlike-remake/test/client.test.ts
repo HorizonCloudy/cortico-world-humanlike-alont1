@@ -1234,18 +1234,7 @@ test('包管理面板：挂载先列包，且只经面板 RPC', async () => {
         offset: 0,
         limit: 20,
         packs: [],
-        composition: {
-          source: 'legacy',
-          path: 'composition.json',
-          error: null,
-          advice: null,
-          legacyActivePack: '',
-          document: { formatVersion: 1, primary: '', extensions: [], overrides: [] },
-          slots: [],
-          lines: [],
-          writable: true,
-          blockedReason: null,
-        },
+        activePack: '', blockedReason: null,
       };
     },
   };
@@ -1381,7 +1370,7 @@ test('安全风险读失败时不报「未启用」：状态未知要说清楚�
 });
 
 test('每页条数非法输入退回 20：下一页不再把 offset 变成 NaN（审查 M73）', async () => {
-  const page = { total: 0, offset: 0, limit: 20, packs: [], composition: { document: null, slots: [], lines: [], writable: true, blockedReason: null } };
+  const page = { total: 0, offset: 0, limit: 20, packs: [], activePack: '', blockedReason: null };
   const stub = panelStub({ list: page });
   await client.panels[PACKS_PANEL]?.mount(stub.ctx);
   await flush();
@@ -1396,7 +1385,7 @@ test('每页条数非法输入退回 20：下一页不再把 offset 变成 NaN�
 });
 
 test('预览卸载抛错时旧令牌作废：确认卸载不会删掉上一个包（审查 M66）', async () => {
-  const page = { total: 0, offset: 0, limit: 20, packs: [], composition: { document: null, slots: [], lines: [], writable: true, blockedReason: null } };
+  const page = { total: 0, offset: 0, limit: 20, packs: [], activePack: '', blockedReason: null };
   const stub = panelStub({
     list: page,
     uninstallPlan: {
@@ -1931,18 +1920,16 @@ test('取消仍在请求的导入预览，迟到结果只触发取消，不触�
   assert.equal(stub.calls.some(({ method }) => method === 'importApply'), false);
 });
 
-test('组合变更作废预览，旧表单不能提交', async () => {
-  const stub = panelStub({ previewComposition: { token: 'former', lines: [], writable: true } });
+test('包管理保留切包，移除组合编辑与扩展操作', async () => {
+  const stub = panelStub({list: {total:1,offset:0,packs:[{
+    id:'novel-pack', mount:null, shadowed:null, recentError:null, summary:null,
+  }]}});
   await client.panels[PACKS_PANEL]?.mount(stub.ctx);
   await flush();
-  const edit = stub.inputByPlaceholder.get('主包 id（留空 = 不挂载主包）')!;
-  edit('alpha');
-  await stub.buttons.get('预览组合')!.onClick!();
-  edit('bravo');
-  await stub.buttons.get('保存组合')!.onClick!();
-  assert.ok(stub.calls.some(({ method }) => method === 'previewComposition'));
-  assert.ok(!stub.calls.some(({ method }) => method === 'saveComposition'));
-  assert.match(stub.status.textContent, /先预览组合/);
+  for (const label of ['预览组合','保存组合','加入扩展','移出组合']) assert.ok(!stub.buttons.has(label));
+  await stub.buttons.get('设为当前包')!.onClick!();
+  await flush();
+  assert.ok(stub.calls.some(({method}) => method === 'selectPack'));
 });
 
 test('保存隔离级别期间重新选档，旧响应不抹掉未保存提示或最新回执', async () => {

@@ -1,11 +1,9 @@
 /**
  * 包管理面板（#67）的壳侧行为：
- * - list：内置/用户包、组合槽位、版本、来源、挂载状态、最近错误、摘要与分页；
- * - select / setExtension：改组合并立即重挂载；
- * - 组合预览 → 令牌 → 保存 → 回退；旧令牌与改过的文档拒绝；
+ * - list 与 selectPack：当前选择、来源、分页与切包。
  * - 四源导入（本地、粘贴、FFA、网址）：网址先 B 级授权、再私人原话核对、最后出网；
  * - 同 id 内置包必须显式 replaceBuiltin 才能预览替换；
- * - 卸载只撤出组合并删包目录，state/collections、授权、回执、替换台账都保留；
+ * - 卸载只清空选择并删包目录，state/collections、授权、回执、替换台账都保留；
  * - 只读时所有写方法拒绝并说明；旧令牌/旧包内容拒绝。
  *
  * 全部用临时目录与合成包，不调模型、不执行包内代码；网址用注入的假网络端口与假 DNS。
@@ -18,7 +16,6 @@ import type { TestContext } from 'node:test';
 import {
   buildBundle,
   validatePack,
-  type CompositionDocument,
   type PackFile,
 } from 'humanlike-playbook-schema';
 import { templateRegistryPath } from '../src/packs/templates.ts';
@@ -42,7 +39,6 @@ interface HarnessOptions {
   readonly builtin?: readonly PackFixture[];
   /** 数据目录里的用户包。 */
   readonly packages?: readonly PackFixture[];
-  readonly composition?: CompositionDocument;
   /** 包根配置（相对数据目录）；缺省用默认根。 */
   readonly packsRoot?: string;
   /** false = 旧世界启用，本世界只读。 */
@@ -89,10 +85,6 @@ async function packsHarness(t: TestContext, options: HarnessOptions = {}): Promi
   assert.ok(invoke !== undefined, '壳没有面板 RPC');
   const panel = (method: string, args: unknown[] = []): Promise<unknown> =>
     invoke(PACKS_PANEL, method, args);
-  if (options.composition !== undefined) {
-    // 组合用既有的授权面板入口写入（带 HMAC）；包管理面板的保存另有预览令牌。
-    await invoke('authorization', 'saveComposition', [options.composition]);
-  }
   return {
     ...h,
     packageDir,
@@ -101,12 +93,6 @@ async function packsHarness(t: TestContext, options: HarnessOptions = {}): Promi
     panel,
   };
 }
-
-const documentOf = (
-  primary: string,
-  extensions: CompositionDocument['extensions'] = [],
-  overrides: CompositionDocument['overrides'] = [],
-): CompositionDocument => ({ formatVersion: 1, primary, extensions, overrides });
 
 /** 一份合法 bundle 的文本：用共享构建器，壳与工坊同一份。 */
 function bundleTextOf(files: readonly PackFile[]): string {
@@ -126,7 +112,7 @@ function bundleOf(t: TestContext, fixture: PackFixture): string {
 
 /* ── list ──────────────────────────────────────────────────────── */
 
-test('list：内置与用户包、组合槽位、版本、来源、挂载状态与分页', async (t) => {
+test('list：内置与用户包、当前选择、版本、来源、挂载状态与分页', async (t) => {
   const h = await packsHarness(t, {
     activePack: 'alpha',
     builtin: [{ id: 'builtin-one', version: '1.0.0' }],
@@ -141,7 +127,7 @@ test('list：内置与用户包、组合槽位、版本、来源、挂载状态�
     offset: number;
     limit: number;
     packs: Array<Record<string, unknown>>;
-    composition: Record<string, unknown>;
+    activePack: string;
   };
   assert.equal(page.total, 3);
   assert.equal(page.packs.length, 2);
@@ -149,7 +135,7 @@ test('list：内置与用户包、组合槽位、版本、来源、挂载状态�
   const alpha = page.packs.find((entry) => entry['id'] === 'alpha');
   assert.ok(alpha !== undefined);
   assert.equal(alpha['effectiveOrigin'], 'user');
-  assert.deepEqual(alpha['composition'], { role: 'primary', enabled: true });
+  assert.equal(alpha['selected'], true);
   assert.equal((alpha['mount'] as { status: string }).status, 'mounted');
   assert.equal((alpha['summary'] as { modules: number }).modules, 1);
   assert.equal((alpha['summary'] as { tools: number }).tools, 1);
@@ -167,101 +153,23 @@ test('list：内置与用户包、组合槽位、版本、来源、挂载状态�
   await assert.rejects(h.panel('list', [{ offset: -1 }]), /offset/);
 });
 
-/* ── select / 扩展 ─────────────────────────────────────────────── */
-
-test('select 与 setExtension：改组合并立即重挂载', async (t) => {
+test('切换当前包并拒绝旧组合接口', async (t) => {
   const h = await packsHarness(t, {
     activePack: 'alpha',
     packages: [{ id: 'alpha', version: '0.1.0' }, { id: 'beta', version: '0.2.0' }],
   });
 
-  const selected = (await h.panel('select', [{ packId: 'beta', role: 'primary' }])) as {
-    document: CompositionDocument;
-  };
-  assert.equal(selected.document.primary, 'beta');
-
-  const withExtension = (await h.panel('setExtension', [{ packId: 'alpha', enabled: true }])) as {
-    document: CompositionDocument;
-  };
-  assert.deepEqual(withExtension.document.extensions, [{ id: 'alpha', enabled: true }]);
-
-  const list = (await h.panel('list', [])) as {
-    packs: Array<{ id: string; composition: { role: string } | null }>;
-  };
-  assert.equal(list.packs.find((entry) => entry.id === 'beta')?.composition?.role, 'primary');
-  assert.equal(list.packs.find((entry) => entry.id === 'alpha')?.composition?.role, 'extension');
-
-  // 不存在或非法的包不写组合。
-  await assert.rejects(h.panel('select', [{ packId: 'ghost' }]), /包不可用/);
-  await assert.rejects(h.panel('select', [{ packId: 'beta', role: 'other' }]), /role/);
-});
-
-/* ── 组合预览 / 保存 / 回退 ────────────────────────────────────── */
-
-test('组合：预览列出受影响的模块与权限，令牌一次性且绑定当前组合；回退单包', async (t) => {
-  const h = await packsHarness(t, {
-    activePack: 'alpha',
-    packages: [
-      { id: 'alpha', version: '0.1.0', modules: [defaultModule({ id: 'alpha' })] },
-      {
-        id: 'beta',
-        version: '0.2.0',
-        modules: [
-          defaultModule({
-            id: 'beta',
-            tools: [
-              {
-                id: 'beta_read',
-                permissions: ['dictionary.read_current_session', 'session.read'],
-              },
-            ],
-          }),
-        ],
-      },
-    ],
-  });
-  const document = documentOf('alpha', [{ id: 'beta', enabled: true }]);
-
-  const preview = (await h.panel('previewComposition', [document])) as {
-    token: string;
-    lines: string[];
-    impact: {
-      packsAdded: string[];
-      modulesAdded: Array<{ packId: string; moduleId: string }>;
-      toolsAdded: Array<{ packId: string; toolId: string }>;
-    };
-  };
-  assert.deepEqual(preview.impact.packsAdded, ['beta']);
-  assert.ok(preview.impact.modulesAdded.some((item) => item.packId === 'beta'));
-  assert.ok(preview.impact.toolsAdded.some((item) => item.packId === 'beta'));
-  assert.match(preview.lines.join('\n'), /新增包：beta/);
-  assert.match(preview.lines.join('\n'), /权限新增：session\.read/);
-
-  // 没有令牌不能保存。
-  await assert.rejects(h.panel('saveComposition', [{ document }]), /令牌/);
-
-  await h.panel('saveComposition', [{ document, token: preview.token }]);
-  assert.equal(existsSync(h.compositionPath), true);
-  // 令牌一次性。
-  await assert.rejects(
-    h.panel('saveComposition', [{ document, token: preview.token }]),
-    /无效或已使用/,
-  );
-
-  // 旧令牌 + 已变化的当前组合：拒绝。
-  const oldPreview = (await h.panel('previewComposition', [documentOf('alpha')])) as { token: string };
-  const otherDocument = documentOf('beta', [{ id: 'alpha', enabled: true }]);
-  const otherPreview = (await h.panel('previewComposition', [otherDocument])) as { token: string };
-  await h.panel('saveComposition', [{ document: otherDocument, token: otherPreview.token }]);
-  await assert.rejects(
-    h.panel('saveComposition', [{ document: documentOf('alpha'), token: oldPreview.token }]),
-    /预览后已变化/,
-  );
-
-  // 回退单包：写回 activePack 的单包组合。
-  const reset = (await h.panel('resetComposition', [])) as { document: CompositionDocument };
-  assert.equal(reset.document.primary, 'alpha');
-  assert.deepEqual(reset.document.extensions, []);
+  await h.panel('selectPack', [{ packId: 'beta' }]);
+  assert.equal(h.cfg.activePack, 'beta');
+  const list = await h.panel('list') as { packs: {id:string; selected:boolean}[] };
+  assert.deepEqual(list.packs.filter(p => p.selected).map(p => p.id), ['beta']);
+  await assert.rejects(h.panel('selectPack', [{ packId: 'ghost' }]), /包不可用/);
+  for (const method of ['select', 'setExtension', 'composition', 'previewComposition', 'saveComposition', 'resetComposition']) {
+    await assert.rejects(h.panel(method), /未知|不支持/);
+  }
+  for (const method of ['composition', 'saveComposition', 'resetComposition']) {
+    await assert.rejects(h.world.webUi().invoke!('authorization', method, []), /未知|不支持/);
+  }
 });
 
 /* ── 四源导入 ─────────────────────────────────────────────────── */
@@ -463,7 +371,6 @@ test('卸载：只删用户包目录；state/collections、授权、回执、替
     activePack: 'user-pack',
     builtin: [{ id: 'builtin-pack', version: '1.0.0' }],
     packages: [{ id: 'user-pack', version: '0.5.0' }],
-    composition: documentOf('user-pack'),
     settings: {
       grants: [{ packId: 'user-pack', packVersion: '0.5.0', toolId: 'lookup_local' }],
     },
@@ -503,7 +410,7 @@ test('卸载：只删用户包目录；state/collections、授权、回执、替
       token: string;
       deleteDirectory: boolean;
       keeps: string[];
-      composition: { changed: boolean; after: CompositionDocument };
+      clearsSelection: boolean;
       writable: boolean;
     };
   };
@@ -512,8 +419,7 @@ test('卸载：只删用户包目录；state/collections、授权、回执、替
   assert.ok(preview.preview.keeps.some((line) => line.includes('state/user-pack')));
   assert.ok(preview.preview.keeps.some((line) => line.includes('授权台账')));
   assert.equal(preview.preview.writable, true);
-  assert.equal(preview.preview.composition.changed, true);
-  assert.equal(preview.preview.composition.after.primary, '');
+  assert.equal(preview.preview.clearsSelection, true);
 
   const applied = (await h.panel('uninstallApply', [{ token: preview.preview.token }])) as {
     ok: boolean;
@@ -531,12 +437,8 @@ test('卸载：只删用户包目录；state/collections、授权、回执、替
   const receipts = readFileSync(join(h.dataDir, 'humanlike-remake', 'receipts.json'), 'utf8');
   assert.match(receipts, /op-uninstall-seed/, '回执不删');
 
-  const composition = JSON.parse(readFileSync(h.compositionPath, 'utf8')) as {
-    primary: string;
-    extensions: unknown[];
-  };
-  assert.equal(composition.primary, '');
-  assert.deepEqual(composition.extensions, []);
+  assert.equal(h.cfg.activePack, '');
+  assert.equal(existsSync(h.compositionPath), false);
 });
 
 /* ── 只读 ─────────────────────────────────────────────────────── */
@@ -550,26 +452,10 @@ test('只读：写方法逐个拒绝并说明；只读查询仍可用', async (t
   });
 
   const list = (await h.panel('list', [])) as {
-    composition: { writable: boolean; blockedReason: string | null };
-  };
-  assert.equal(list.composition.writable, false);
-  assert.match(list.composition.blockedReason ?? '', /旧世界|写权/);
-
-  await assert.rejects(h.panel('select', [{ packId: 'alpha' }]), /只读|写权/);
-  await assert.rejects(h.panel('setExtension', [{ packId: 'alpha' }]), /只读|写权/);
-  await assert.rejects(h.panel('resetComposition', []), /只读|写权/);
-
-  // 组合预览是只读的，但保存拒绝。
-  const preview = (await h.panel('previewComposition', [documentOf('alpha')])) as {
-    token: string;
-    writable: boolean;
     blockedReason: string | null;
   };
-  assert.equal(preview.writable, false);
-  await assert.rejects(
-    h.panel('saveComposition', [{ document: documentOf('alpha'), token: preview.token }]),
-    /只读|写权/,
-  );
+  assert.match(list.blockedReason ?? '', /旧世界|写权/);
+  await assert.rejects(h.panel('selectPack', [{packId:'alpha'}]), /只读|写权/);
 
   // 导入预览可读，安装拒绝。
   const sourceRoot = tempDir('packs-panel-ro-');
@@ -614,38 +500,6 @@ test('只读：写方法逐个拒绝并说明；只读查询仍可用', async (t
   assert.match(url.reason, /只读/);
 });
 
-/* ── 坏组合档 ─────────────────────────────────────────────────── */
-
-test('坏组合档：fail-closed 回退 activePack 单包，列表给出原因与修法', async (t) => {
-  const h = await packsHarness(t, {
-    activePack: 'alpha',
-    packages: [{ id: 'alpha', version: '0.1.0' }],
-    start: false,
-  });
-  // 没有 HMAC 的组合档：不部分应用，退回 activePack 单包。
-  writeFileSync(join(h.dataDir, 'humanlike-remake', 'composition.json'), '{"nope":true}\n');
-  await h.world.start(h.host);
-
-  const list = (await h.panel('list', [])) as {
-    composition: {
-      source: string;
-      error: string | null;
-      advice: string | null;
-      document: CompositionDocument;
-      slots: Array<{ packId: string; status: string }>;
-    };
-  };
-  assert.equal(list.composition.source, 'fallback');
-  assert.match(list.composition.error ?? '', /HMAC|签名|组合档/);
-  assert.match(list.composition.advice ?? '', /修好或删除/);
-  assert.equal(list.composition.document.primary, 'alpha');
-  assert.ok(
-    list.composition.slots.some((slot) => slot.packId === 'alpha' && slot.status === 'mounted'),
-    '回退后仍按 activePack 挂载',
-  );
-});
-
-/* ── 旧令牌 / 旧包内容 ─────────────────────────────────────────── */
 
 test('旧令牌与旧包内容：一次性令牌不可重放；预览后包内容变了就拒绝', async (t) => {
   const h = await packsHarness(t, {
@@ -730,24 +584,6 @@ test('包根配歪时卸载拒绝：不拿壳的台账与状态目录当包删�
 
 
 /* ── 主包与扩展不撞 id、包根热改（审查 M13 / M14） ────────────── */
-
-test('主包与扩展不撞同一个 id：升主包摘掉扩展项，反向加扩展给明话（审查 M13）', async (t) => {
-  const h = await packsHarness(t, {
-    activePack: 'alpha',
-    packages: [
-      { id: 'alpha', version: '0.1.0', modules: [defaultModule({ id: 'alpha' })] },
-      { id: 'beta', version: '0.2.0', modules: [defaultModule({ id: 'beta' })] },
-    ],
-  });
-  await h.panel('setExtension', [{ packId: 'beta', enabled: true }]);
-  const promoted = (await h.panel('select', [{ packId: 'beta', role: 'primary' }])) as {
-    document: CompositionDocument;
-  };
-  assert.equal(promoted.document.primary, 'beta');
-  assert.deepEqual(promoted.document.extensions, [], '升主包时要把它从扩展清单摘掉');
-  await assert.rejects(h.panel('setExtension', [{ packId: 'beta', enabled: true }]), /已经是主包/);
-  await assert.rejects(h.panel('select', [{ packId: 'beta', role: 'extension' }]), /已经是主包/);
-});
 
 test('包根热改后面板与 World 看同一个根：list 与卸载都按新根（审查 M14）', async (t) => {
   const h = await packsHarness(t, {

@@ -286,7 +286,7 @@ export class StartupBaseline {
    * 不再看写权：调用方已经写成功了，若因旧世界刚被启用而不记，下次启动
    * 会把自己的写入误报成外部篡改。
    */
-  noteWrite(items: readonly BaselineItem[]): void {
+  noteWrite(items: readonly BaselineItem[], expectedConfig?: string): void {
     if (items.length === 0) return;
     if (this.pendingWrites !== undefined) {
       for (const item of items) this.pendingWrites.add(item);
@@ -299,6 +299,11 @@ export class StartupBaseline {
     let changed = false;
     for (const item of items) {
       const value = this.safeCompute(item);
+      // 仅认可切包前推导出的那一次写入，不能把宿主写入期间的并发编辑一起签入。
+      if (item === 'config' && expectedConfig !== undefined && value !== expectedConfig) {
+        this.check();
+        throw new Error('配置写入期间出现其他改动，请核对启动基线');
+      }
       if (next[item] !== value) {
         next[item] = value;
         changed = true;
