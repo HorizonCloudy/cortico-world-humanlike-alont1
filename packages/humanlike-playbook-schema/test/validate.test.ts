@@ -556,9 +556,13 @@ test('第 1 版特判退场：第 2 版包的根/模块 flows 与工具 callers 
   for (const value of ['[]', 'null', '[{id: nightly}]']) {
     const root = edit(base(), 'playbook.yaml', 'id:', 'flows: ' + value + '\nid:')
     const module = edit(root, 'modules/lookup/module.yaml', 'id:', 'flows: ' + value + '\nid:')
-    const result = run(
-      edit(module, 'modules/lookup/module.yaml', '    implementation:', '    callers: [flow]\n    implementation:'),
-    )
+    const files = edit(module, 'modules/lookup/module.yaml', '    implementation:', '    callers: [flow]\n    implementation:')
+    const rootText = files.find((file) => file.path === 'playbook.yaml')?.text ?? ''
+    const moduleText = files.find((file) => file.path === 'modules/lookup/module.yaml')?.text ?? ''
+    assert.ok(rootText.includes(`flows: ${value}\n`), `根清单应插进 flows：${value}`)
+    assert.ok(moduleText.includes(`flows: ${value}\n`), `模块清单应插进 flows：${value}`)
+    assert.ok(moduleText.includes('    callers: [flow]\n    implementation:'), `工具条目应插进 callers：${value}`)
+    const result = run(files)
     assert.equal(result.ok, true, value + ' ' + (result.ok ? '' : JSON.stringify(result.issues)))
   }
 })

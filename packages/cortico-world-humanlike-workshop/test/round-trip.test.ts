@@ -364,6 +364,11 @@ test('第 2 版包带根/模块 flows 与工具 callers：工坊导入与壳 pla
     }
     return file;
   });
+  const rootText = files.find((file) => file.path === 'playbook.yaml')?.text ?? '';
+  const moduleText = files.find((file) => file.path === 'modules/lookup/module.yaml')?.text ?? '';
+  assert.match(rootText, /^flows: \[\]$/m, 'flows 应插进根清单');
+  assert.match(moduleText, /^flows: null$/m, 'flows 应插进模块清单');
+  assert.match(moduleText, /^    callers: \[flow\]$/m, 'callers 应插进工具条目');
   const bundlePath = join(outside, 'v2-extension.bundle.json');
   writeFileSync(bundlePath, JSON.stringify(buildBundle(files, PACK)), 'utf8');
   const imported = await call(shop.world, TOOL_IMPORT, { bundle: bundlePath, name: 'v2-extension' });

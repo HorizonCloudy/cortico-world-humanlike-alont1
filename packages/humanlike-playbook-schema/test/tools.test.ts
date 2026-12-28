@@ -362,12 +362,13 @@ test('第 2 版不再按第 1 版特判 callers：实现绑定忽略它，声明
     assert.equal(result.ok, false)
     if (result.ok) continue
     // 声明式工具仍由封闭键表拒绝 callers；第 1 版特判的报错文案已退场。
-    assert.ok(
-      result.issues.some((issue) => issue.code === ERROR_CODES.TOOL_SHAPE && issue.message.includes('声明式工具不支持字段 callers')),
-      JSON.stringify(result.issues),
-    )
-    assert.ok(result.issues.every((issue) => !issue.message.includes('第 1 版')))
     assert.equal(result.issues.length, 1)
+    const issue = result.issues[0]!
+    assert.equal(issue.code, ERROR_CODES.TOOL_SHAPE)
+    assert.equal(issue.file, 'modules/m1/module.yaml')
+    assert.equal(issue.field, 'tools')
+    assert.ok(issue.message.includes('声明式工具不支持字段 callers'), issue.message)
+    assert.ok(!issue.message.includes('第 1 版'), issue.message)
   }
 })
 
