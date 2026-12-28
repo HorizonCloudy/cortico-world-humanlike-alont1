@@ -1,6 +1,6 @@
 # 单包运行时的裁决与验收示例
 
-本文用五个例子说明[决策图 #69](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/69) 的结论。第 2 版的目标见[规格 #113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。各节的「已有行为」以主干 `5cc1ee4` 为准，壳与工坊均为 0.2.1，当前清单格式仍是第 1 版。「已定」表示维护者已选定方案，具体实现进度见各节的任务链接。
+本文用五个例子说明[决策图 #69](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/69) 的结论。第 2 版的目标见[规格 #113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。各节的「已有行为」以主干 `5cc1ee4` 为准（当时壳与工坊均为 0.2.1、清单格式为第 1 版；#114 起主干只支持第 2 版）。「已定」表示维护者已选定方案，具体实现进度见各节的任务链接。
 
 ## 先看五个例子
 
@@ -18,9 +18,9 @@
 
 **已有行为。** [壳的开关判定](../packages/cortico-world-humanlike-remake/src/world.ts)在自定义预设下先看显式值，再看面板默认值。其它预设限定可选范围。设置读不出来时停用。[每轮挂载](../packages/humanlike-playbook-schema/src/plan.ts)先裁决冲突，再反复摘掉缺少已挂载依赖的模块。即使一个开关亮着，本轮也可能没有挂载。
 
-[#96 的合一草稿](../packages/cortico-world-humanlike-remake/packs/humanlike-unified/playbook.yaml)已写了六个不同的 `source`，全部是可选启动，强弱依赖列表都为空。这份草稿还不能加载，也没覆盖共享依赖的例子。
+原内置合一草稿包 `humanlike-unified`（[#96](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/pull/96)）已随清单格式第 1 版退役退出内置目录（[#114](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/114)）；它按目标形态写入的实例数组等字段没有随第 2 版落地。
 
-草稿包内的[说明](../packages/cortico-world-humanlike-remake/packs/humanlike-unified/README.md)保留了起草时的进度。「等 #75」「等 #76」「等 #77」「等 #80」四项已分别定下[作者能力](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)、[启动规则](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/76#issuecomment-8124660434)、[模块身份](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77#issuecomment-8133525476)和[版本及字段规则](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/80#issuecomment-8135409721)。草稿的 `{id, source}` 写法未被采纳，发布格式仍用模块文件路径。草稿本身没有包代码。默认阻断已经生效，自动流程的事前明示尚未实现。
+「等 #75」「等 #76」「等 #77」「等 #80」四项已分别定下[作者能力](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)、[启动规则](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/76#issuecomment-8124660434)、[模块身份](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77#issuecomment-8133525476)和[版本及字段规则](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/80#issuecomment-8135409721)。草稿的 `{id, source}` 写法未被采纳，发布格式仍用模块文件路径。默认阻断已经生效，自动流程的事前明示尚未实现。
 
 **[已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/76#issuecomment-8124660434)。开关和本轮挂载分开判断。** 第 2 版用 `startup.mode` 区分两种启动方式。
 
@@ -64,7 +64,7 @@
 
 ## #80　能保留什么，能运行什么
 
-**已有行为（清单第 1 版）。** [共享校验器](../packages/humanlike-playbook-schema/src/validate.ts)目前允许根清单的 `flowz` 和模块的 `bogusField` 通过。给一项状态加 `bogusNested` 则报 `E_STATE_SHAPE@state[0]`。[工坊保存](../packages/cortico-world-humanlike-workshop/src/editor.ts)会校验整包，哪怕只改版本号也会拒绝这份含非法状态的草稿，原文件不变。
+**已有行为（清单第 2 版）。** [共享校验器](../packages/humanlike-playbook-schema/src/validate.ts)目前允许根清单的 `flowz` 和模块的 `bogusField` 通过。给一项状态加 `bogusNested` 则报 `E_STATE_SHAPE@state[0]`。[工坊保存](../packages/cortico-world-humanlike-workshop/src/editor.ts)会校验整包，哪怕只改版本号也会拒绝这份含非法状态的草稿，原文件不变。
 
 **[已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/80#issuecomment-8135409721)。编辑保留原文，安装与启用另做校验。** 第 2 版落地时只支持第 2 版，第 1 版退役。这取代了 [#70](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/70#issuecomment-7996715747) 中长期接受第 1 版的安排。安装与启用先核对 `schemaVersion` 和 `hostApi`，再查字段形状。清单版本按整数分档。清单版本不受支持时报 `E_VERSION_SCHEMA`，宿主接口版本不受支持时报 `E_VERSION_HOST`。
 
@@ -74,7 +74,7 @@
 | 第 2 版 | 未编辑的字节原样保留，包括注释、键序和未知键。保存前仍须通过整包校验 | 根与模块清单顶层只额外接受 `x-` 备注。其他未知顶层键报错，指出文件、字段和修复办法 |
 | 更新且未支持，或未知版本 | 只读原文，按原字节另存副本，不改写、不重签 | 拒绝安装与启用，提示需要支持该版本的壳 |
 
-第 2 版启用时没有仍受支持的旧版。按 [#114](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/114)，内置包与测试夹具一起升级。合一草稿包 `humanlike-unified` 须改成能通过校验的第 2 版包，或者移出内置目录。
+第 2 版启用时没有仍受支持的旧版。按 [#114](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/114)，内置包与测试夹具一起升级，合一草稿包 `humanlike-unified` 已移出内置目录。
 
 - `x-` 只放受限的纯数据，计入内容摘要。壳只从已知字段构造执行输入，备注不能授权、引入实现、改变隔离或触发行为。备注值中名为 `flows`、`callers` 的数据键原样保留。
 - 嵌套声明不开放 `x-`，补齐 `ToolBinding` 与面板字段对未知键的检查。保留 `tests` 的旧方言。
