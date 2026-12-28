@@ -23,13 +23,18 @@ import { mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync }
 import { dirname, join, resolve } from 'node:path';
 import {
   DEFAULT_ISOLATION_LEVEL,
+  ERROR_CODES,
+  SCHEMA_VERSION,
+  applySourceEdits,
   bundleText,
   classifyFile,
+  documentRecord,
   fileManifestText,
   formatPackMeta,
   listOf,
   manifestEntriesOf,
   normalizePath,
+  parseSourceDocument,
   samePackMeta,
   undeclaredPackFiles,
   validatePack,
@@ -418,6 +423,46 @@ type PackSnapshot =
   | { readonly ok: true; readonly current?: PackCurrent; readonly summary?: PackSummary }
   | { readonly ok: false; readonly reason: string };
 
+const ROOT_MANIFEST = 'playbook.yaml';
+
+/**
+ * 已安装的旧清单格式包（版本已退役/不受支持）的只读身份：只从根清单顶层取 id 与 version。
+ * 解析不出可用值返回 undefined，由调用方仍按「校验失败」拒绝。
+ */
+function installedLegacyIdentity(
+  files: readonly PackFile[],
+): { readonly id: string; readonly version: string } | undefined {
+  const root = files.find((file) => file.path === ROOT_MANIFEST);
+  if (root === undefined) return undefined;
+  const parsed = parseSourceDocument(ROOT_MANIFEST, root.text);
+  if (!parsed.ok) return undefined;
+  const record = documentRecord(parsed.doc, ROOT_MANIFEST);
+  if (!record.ok) return undefined;
+  const id = record.record['id'];
+  const version = record.record['version'];
+  if (typeof id !== 'string' || id.trim() === '') return undefined;
+  if (typeof version !== 'string' || version.trim() === '') return undefined;
+  return { id, version };
+}
+
+/**
+ * 旧格式已安装包的兼容摘要：只在内存里把根清单 schemaVersion 改成当前版本再校验一次，
+ * 成功就用它的模块算权限摘要；不写盘、不改原始 files。失败返回 undefined，迁移会更保守地 reask。
+ */
+function installedLegacySummary(
+  files: readonly PackFile[],
+  implementations: ReadonlyMap<string, ImplementationInfo>,
+): PackSummary | undefined {
+  if (!files.some((file) => file.path === ROOT_MANIFEST)) return undefined;
+  const edited = applySourceEdits(files, [
+    { file: ROOT_MANIFEST, path: ['schemaVersion'], op: 'set', value: SCHEMA_VERSION },
+  ]);
+  if (!edited.ok) return undefined;
+  const validation = validatePack({ files: edited.files }, { implementations });
+  if (!validation.ok) return undefined;
+  return summarizePack(validation.modules, implementations);
+}
+
 export class PackManager {
   private readonly packageDir: string;
   private readonly dataDir: string;
@@ -498,9 +543,35 @@ export class PackManager {
     }
     const validation = validatePack({ files }, { implementations: this.implementations });
     if (!validation.ok) {
+      const validationFailure = `现有包 ${id} 校验失败（${validation.issues.length} 处），先修好再谈升级`;
+      const versionOnly =
+        validation.issues.length > 0 &&
+        validation.issues.every((issue) => issue.code === ERROR_CODES.VERSION_SCHEMA);
+      if (!versionOnly) {
+        return { ok: false, reason: validationFailure };
+      }
+      // 已安装的旧清单格式包（第 1 版已退役或更高/未知版本）：读取只读兼容快照，允许被新版本替换升级。
+      const identity = installedLegacyIdentity(files);
+      if (identity === undefined) {
+        return { ok: false, reason: validationFailure };
+      }
+      if (identity.id !== id) {
+        return {
+          ok: false,
+          reason: `现有包目录 ${id} 里的清单 id 是 ${identity.id}，与请求的包 id 不一致；拒绝升级`,
+        };
+      }
+      const summary = installedLegacySummary(files, this.implementations);
       return {
-        ok: false,
-        reason: `现有包 ${id} 校验失败（${validation.issues.length} 处），先修好再谈升级`,
+        ok: true,
+        current: {
+          id: identity.id,
+          version: identity.version,
+          fingerprint: fingerprintFiles(files),
+          files,
+          origin: located.location.origin,
+        },
+        ...(summary === undefined ? {} : { summary }),
       };
     }
     // 清单 id 必须与请求的 id 一致：目录名对不上时不能把别的包当成「当前包」。
