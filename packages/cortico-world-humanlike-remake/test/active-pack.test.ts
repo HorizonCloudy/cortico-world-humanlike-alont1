@@ -24,13 +24,14 @@ async function fixture(t: TestContext, primary = 'old-a', enabled = true) {
   const read = () => JSON.parse(readFileSync(file, 'utf8')).worlds[WORLD_ID];
   const save = (cfg: object) => writeFileSync(file, JSON.stringify({ worlds: { humanlike: { enabled: false }, [WORLD_ID]: cfg } }));
   save({ enabled: true, activePack: 'new-b', packsRoot: '' });
-  async function boot(mode: 'ok' | 'fail' | 'race' = 'ok') {
+  async function boot(mode: 'ok' | 'fail' | 'race' | 'after' = 'ok') {
     const cfg = read();
     const world = new HumanlikeRemakeWorld({ botDir, dataDir, packageDir: botDir, timezone: 'UTC', cfg,
       persist: (patch: object) => {
         Object.assign(cfg, patch);
         if (mode === 'fail') throw new Error('磁盘不可写');
         save({ ...read(), ...patch, ...(mode === 'race' ? { unrelated: true } : {}) });
+        if (mode === 'after') throw new Error('清理备份失败');
       },
     });
     await world.start(makeFakeHost());
@@ -254,12 +255,33 @@ for (const action of ['切包', '卸载']) {
       await assert.rejects(h.call('selectPack', { packId: 'old-a' }), /配置|基线/);
     } else {
       const plan = await h.call('uninstallPlan', { packId: 'new-b' }) as { preview: { token: string } };
-      const result = await h.call('uninstallApply', { token: plan.preview.token }) as { ok: boolean };
+      const result = await h.call('uninstallApply', { token: plan.preview.token }) as { ok: boolean; partial?: boolean };
       assert.equal(result.ok, false);
+      assert.equal(result.partial, true);
       assert.ok(existsSync(join(f.dataDir, WORLD_ID, 'packs', 'new-b')));
     }
     assert.equal(f.read().activePack, action === '切包' ? 'old-a' : '');
     assert.match(JSON.stringify(await h.call('list')), /基线异常/);
     assert.deepEqual(await h.mounted(), action === '切包' ? ['old-a'] : []);
+  });
+}
+
+for (const mode of ['fail', 'after'] as const) {
+  test('卸载按实际落盘结果报告是否已清除选择 ' + mode, async t => {
+    const f = await fixture(t);
+    rmSync(f.legacy);
+    const h = await f.boot(mode);
+    const plan = await h.call('uninstallPlan', { packId: 'new-b' }) as { preview: { token: string } };
+    const result = await h.call('uninstallApply', { token: plan.preview.token }) as {
+      ok: boolean; partial?: boolean; reason: string;
+    };
+    const saved = mode === 'after';
+    assert.equal(result.ok, false);
+    assert.equal(result.partial === true, saved);
+    assert.match(result.reason, saved ? /清理备份失败/ : /磁盘不可写/);
+    assert.ok(existsSync(join(f.dataDir, WORLD_ID, 'packs', 'new-b')));
+    assert.equal(f.read().activePack, saved ? '' : 'new-b');
+    assert.deepEqual(await h.mounted(), saved ? [] : ['new-b']);
+    if (saved) assert.match(JSON.stringify(await h.call('list')), /基线异常/);
   });
 }

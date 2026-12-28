@@ -1008,11 +1008,18 @@ export class HumanlikeRemakeWorld implements World {
       throw new Error('配置已有其他改动，请核对并确认基线后再切包');
     }
     const previous = { activePack: cfg.activePack, compositionMigrated: cfg.compositionMigrated };
-    // 宿主先改内存再落盘。磁盘写失败时恢复原选择，不让下次刷新挂错包。
+    // 宿主先改内存再落盘，替换配置成功后清理备份也可能抛错。
     try {
       persist(patch);
     } catch (error) {
-      Object.assign(cfg, previous);
+      const actual = this.baselineItem('config');
+      const committed = actual === expected;
+      Object.assign(cfg, committed ? patch : previous);
+      if (actual !== before) this.baseline.check();
+      if (committed) {
+        if (!pending) this.selectionError = undefined;
+        this.reloadMounts();
+      }
       throw error;
     }
     Object.assign(cfg, patch);
@@ -1021,6 +1028,7 @@ export class HumanlikeRemakeWorld implements World {
       this.baseline.noteWrite(['config'], expected);
     } catch (error) {
       // 配置已经落盘。同步挂载快照，但保留基线异常并阻止后续删除。
+      this.baseline.check();
       this.reloadMounts();
       throw error;
     }

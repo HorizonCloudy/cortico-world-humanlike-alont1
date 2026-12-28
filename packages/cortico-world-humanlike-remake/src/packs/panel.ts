@@ -1010,6 +1010,9 @@ export class PacksPanel {
       try {
         this.ports.clearForUninstall();
       } catch (error) {
+        if (this.ports.storedPack() === '') {
+          return { ok: false, partial: true, reason: `已清空选择，但保存流程报错：${messageOf(error)}（包目录未删）` };
+        }
         return { ok: false, reason: `取消选择失败：${messageOf(error)}（包目录未删）` };
       }
     }

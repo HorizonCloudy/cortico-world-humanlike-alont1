@@ -245,3 +245,35 @@ test('装订台实际点击切包，更新宿主选择并撤下旧包内容', as
   assert.match((await h.snapshot()).facts.families.memory, /^humanlike-memory@/);
   assert.doesNotMatch(root.textContent ?? '', /预览组合|保存组合|加入扩展/);
 });
+
+test('切包已保存后请求报错，装订台和包列表一起刷新并保留原错误', async t => {
+  const h = await mounted(t);
+  let snapshots = 0;
+  let saved = false;
+  const { root } = browser(t, 'content', async (method, args) => {
+    if (method === 'snapshot') snapshots++;
+    const result = await h.desk(method, args);
+    if (method === 'call' && args[1] === 'selectPack') {
+      saved = true;
+      throw new Error('写后核对失败');
+    }
+    if (saved && method === 'call' && args[1] === 'list') {
+      return { ...result as object, blockedReason: '需要核对基线' };
+    }
+    return result;
+  });
+  await flush();
+  const before = snapshots;
+  const row = [...root.querySelectorAll('.bd-packcard')].find(
+    item => item.querySelector('.bd-packcard-id')?.textContent === 'humanlike-memory',
+  );
+  const button = [...row!.querySelectorAll('button')].find(item => item.textContent === '设为当前包');
+  assert.ok(button);
+  button.click();
+  await flush();
+  assert.equal(h.cfg.activePack, 'humanlike-memory');
+  assert.ok(snapshots > before);
+  assert.match(root.textContent ?? '', /当前包：humanlike-memory/);
+  assert.match(root.textContent ?? '', /只读：需要核对基线/);
+  assert.match(root.textContent ?? '', /写后核对失败/);
+});

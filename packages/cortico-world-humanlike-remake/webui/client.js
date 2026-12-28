@@ -4061,9 +4061,12 @@ function mountPacks(ctx) {
       size: 'sm',
       onClick: () =>
         act(primaryButton, async () => {
-          await call('selectPack', [{ packId: entry.id }]);
-          showOk(`已把 ${entry.id} 设为当前包。`);
-          await loadList();
+          try {
+            await call('selectPack', [{ packId: entry.id }]);
+            showOk(`已把 ${entry.id} 设为当前包。`);
+          } finally {
+            await loadList();
+          }
         }),
     });
     bar.append(primaryButton);
@@ -4852,7 +4855,16 @@ function mountDesk(ctx) {
       const sub = deskSubCtx(ctx, panel, holder, async (method, args) => {
         const params = [panel, method, args ?? []];
         if (owner) params.push(owner);
-        const result = await ctx.invoke('call', params);
+        let result;
+        try {
+          result = await ctx.invoke('call', params);
+        } catch (error) {
+          if (panel === PACKS && method === 'selectPack') {
+            // 宿主可能已保存选择。读取失败也要保留最初的切包错误。
+            await Promise.allSettled([load(), Promise.resolve().then(() => reloadRegistry?.())]);
+          }
+          throw error;
+        }
         if (panel === PACKS && affectsPacks.has(method) && (result?.ok !== false || result?.partial)) {
           await load();
           await reloadRegistry?.();

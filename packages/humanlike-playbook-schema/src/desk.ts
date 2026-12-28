@@ -560,7 +560,7 @@ export const DESK_GLOSSARY: readonly DeskTerm[] = [
   {
     plain: '旧组合档',
     term: 'composition',
-    note: '升级时只读一次，从中取出原主包。',
+    note: '升级时读取原主包。缺少基线时，人工核对并重建后会重新读取和验签。迁移成功或手动选包后停止读取。',
     handle: 'content',
   },
   {
