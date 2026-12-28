@@ -1,6 +1,6 @@
 id: humanlike-default
 version: '0.1.0'
-schemaVersion: 1
+schemaVersion: 2
 hostApi: 6
 author: HorizonCloudy
 credits: [HorizonCloudy, ALonT1]

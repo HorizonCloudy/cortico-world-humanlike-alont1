@@ -645,7 +645,7 @@
     },
     {
       "name": "workshop_export",
-      "description": "把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，把制作者身份写进包根 author、把致谢归一为 credits（HorizonCloudy、ALonT1 在前，再叠加源包声明的作者）；author 为空时明确提示填写，不编造。不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。",
+      "description": "把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，把制作者身份写进包根 author、把致谢归一为 credits（HorizonCloudy、ALonT1 在前，再叠加源包声明的作者）；author 为空时明确提示填写，不编造。不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。verbatim=true 时只用于清单格式版本不受支持的包（第 1 版已退役或版本高于当前支持）：不写署名、不重签，把输入原文按原字节原样另存为只读备份 bundle（不能安装）；当前版本请用普通导出。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -682,6 +682,10 @@
           "overwrite": {
             "type": "boolean",
             "description": "目标已存在时是否覆盖。默认 false：已存在就拒绝。"
+          },
+          "verbatim": {
+            "type": "boolean",
+            "description": "原样另存：只用于清单格式版本不受支持的包（第 1 版已退役，或版本高于当前支持）。不校验包形状、不写署名、不重签，把输入原文按原字节原样打成一个不能安装的只读备份 bundle；当前第 2 版合法包请用普通导出。默认 false。"
           }
         },
         "required": [

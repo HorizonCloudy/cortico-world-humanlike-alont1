@@ -83,6 +83,7 @@ import {
   SCHEMA_VERSION,
   SEMVER_PATTERN,
   SUPPORTED_HOST_APIS,
+  SUPPORTED_SCHEMA_VERSIONS,
   isTriggerToken,
 } from './constants.ts'
 import { classifyFile, isPackFileKind } from './files.ts'
@@ -542,7 +543,6 @@ function validateTestCases(
 function validateTools(
   value: unknown,
   file: string,
-  schemaVersion: number,
   toolIds: Set<string>,
   implementations: ReadonlyMap<string, ImplementationInfo>,
   moduleCode: string | undefined,
@@ -572,18 +572,7 @@ function validateTools(
       ctx.add(ERROR_CODES.TOOL_SHAPE, '工具条目必须是对象', file, 'tools')
       continue
     }
-    let raw = entry
-    if (schemaVersion === 1 && Object.hasOwn(entry, 'callers')) {
-      ctx.add(
-        ERROR_CODES.TOOL_SHAPE,
-        '清单格式第 1 版不支持 callers，无法按调用方限制工具。请使用不依赖调用方限制的包。',
-        file,
-        `tools[${index}].callers`,
-      )
-      // 整包已拒绝。继续校验其余字段，避免声明式工具再报一次未知键或误报没有工具。
-      raw = { ...entry }
-      delete raw.callers
-    }
+    const raw = entry
     const hasImplementation = Object.hasOwn(raw, 'implementation')
     if (hasImplementation) {
       const declarativeOnly = ['description', 'actions', 'result'].filter((key) =>
@@ -694,10 +683,6 @@ function validateModules(
     if (!isRecord(doc)) {
       ctx.add(ERROR_CODES.MODULE_SHAPE, '模块声明必须是对象', path)
       continue
-    }
-
-    if (root.playbook.schemaVersion === 1 && Object.hasOwn(doc, 'flows')) {
-      ctx.add(ERROR_CODES.MODULE_FIELD, V1_FLOWS_MESSAGE, path, 'flows')
     }
 
     let moduleId = ''
@@ -845,7 +830,6 @@ function validateModules(
     const tools = validateTools(
       doc.tools,
       path,
-      root.playbook.schemaVersion,
       toolIds,
       implementations,
       moduleCode,
@@ -1720,9 +1704,6 @@ function readRootDerivation(root: Record<string, unknown>, ctx: Ctx): Derivation
   return read.record
 }
 
-// #73：旧壳若静默略过流程，包就会在缺失预期行为时仍然通过校验。
-const V1_FLOWS_MESSAGE = '清单格式第 1 版不支持 flows，无法执行自动流程。请使用不依赖流程的包。'
-
 function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefined {
   if (!files.has(ROOT_FILE)) {
     ctx.add(ERROR_CODES.ROOT_MISSING, `包根必须有 ${ROOT_FILE}`, ROOT_FILE)
@@ -1731,6 +1712,33 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
   const root = readYaml(files, ROOT_FILE, ctx)
   if (!isRecord(root)) {
     ctx.add(ERROR_CODES.ROOT_SHAPE, `${ROOT_FILE} 必须是对象`, ROOT_FILE)
+    return undefined
+  }
+
+  // 清单格式版本先于根清单形状校验（文件收集与 YAML 解析之后）：已退役或未受支持的版本只报版本错误，不按当前形状逐字段报错。
+  const schemaVersion = root.schemaVersion
+  if (typeof schemaVersion !== 'number' || !Number.isInteger(schemaVersion) || schemaVersion < 1) {
+    ctx.add(ERROR_CODES.ROOT_FIELD, 'schemaVersion 必须是正整数', ROOT_FILE, 'schemaVersion')
+    return undefined
+  }
+  if (!SUPPORTED_SCHEMA_VERSIONS.includes(schemaVersion)) {
+    const versionLabel =
+      typeof root.version === 'string' && root.version !== '' ? root.version : '未知版本'
+    if (schemaVersion < SCHEMA_VERSION) {
+      ctx.add(
+        ERROR_CODES.VERSION_SCHEMA,
+        `清单格式第 ${schemaVersion} 版已退役；当前人味只支持清单格式第 ${SCHEMA_VERSION} 版（World API ${SUPPORTED_HOST_APIS.join('/')}）。包 ${versionLabel} 请升级到第 ${SCHEMA_VERSION} 版。`,
+        ROOT_FILE,
+        'schemaVersion',
+      )
+    } else {
+      ctx.add(
+        ERROR_CODES.VERSION_SCHEMA,
+        `包 ${versionLabel} 按清单格式 ${schemaVersion} 写的，当前人味支持 ${SCHEMA_VERSION}（World API ${SUPPORTED_HOST_APIS.join('/')}）。先升级人味。`,
+        ROOT_FILE,
+        'schemaVersion',
+      )
+    }
     return undefined
   }
 
@@ -1743,21 +1751,6 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     ctx.add(ERROR_CODES.VERSION_PACK, 'version 必须是 semver（如 0.1.0）', ROOT_FILE, 'version')
   }
   const versionLabel = version || '未知版本'
-
-  const schemaVersion = root.schemaVersion
-  if (schemaVersion === 1 && Object.hasOwn(root, 'flows')) {
-    ctx.add(ERROR_CODES.ROOT_FIELD, V1_FLOWS_MESSAGE, ROOT_FILE, 'flows')
-  }
-  if (typeof schemaVersion !== 'number' || !Number.isInteger(schemaVersion) || schemaVersion < 1) {
-    ctx.add(ERROR_CODES.ROOT_FIELD, 'schemaVersion 必须是正整数', ROOT_FILE, 'schemaVersion')
-  } else if (schemaVersion !== SCHEMA_VERSION) {
-    ctx.add(
-      ERROR_CODES.VERSION_SCHEMA,
-      `包 ${versionLabel} 按清单格式 ${schemaVersion} 写的，当前人味支持 ${SCHEMA_VERSION}（World API ${SUPPORTED_HOST_APIS.join('/')}）。先升级人味，或在工坊里把清单格式降到 ${SCHEMA_VERSION} 再导出。`,
-      ROOT_FILE,
-      'schemaVersion',
-    )
-  }
 
   if (!hostApiSupported(root.hostApi)) {
     ctx.add(
@@ -1838,7 +1831,7 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
   const playbook: Playbook = {
     id: typeof root.id === 'string' ? root.id : '',
     version: versionLabel,
-    schemaVersion: typeof schemaVersion === 'number' ? schemaVersion : 0,
+    schemaVersion,
     hostApi: root.hostApi as HostApi,
     modules: modulePaths,
     ...(panelPath === undefined ? {} : { panel: panelPath }),

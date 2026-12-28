@@ -29,7 +29,7 @@ import { sortFiles } from './helpers/bundle.ts';
 const PACK = {
   id: 'idiom-local',
   version: '0.1.0',
-  schemaVersion: 1,
+  schemaVersion: 2,
   hostApi: 6,
   modules: [],
 };
@@ -191,6 +191,31 @@ test('坏来源一律拒绝，拒绝路径不写任何文件', async (t) => {
 });
 
 /* ── 参数形状 ──────────────────────────────────────────────────── */
+
+test('导入闸：第 1 版包被拒，报版本错误而不是形状错', async (t) => {
+  const h = await harness(t);
+  const files = templateFiles('minimal').map((file) =>
+    file.path === 'playbook.yaml'
+      ? {
+          ...file,
+          text: file.text
+            .replace('schemaVersion: 2', 'schemaVersion: 1')
+            .replace('modules: [modules/lookup/module.yaml]\n', ''),
+        }
+      : file,
+  );
+  const bundle = bundleText(buildBundle(files, { ...PACK, schemaVersion: 1 }));
+  const outcome = await call(h.world, TOOL_IMPORT, { text: bundle, name: 'legacy-v1' });
+  assert.ok(isFailed(outcome));
+  const text = textOf(outcome);
+  assert.match(text, /\[E_BUNDLE_PACK\]/);
+  assert.match(text, /包校验失败（1 处）/);
+  assert.match(text, /E_VERSION_SCHEMA/);
+  assert.match(text, /已退役/);
+  assert.match(text, /第 2 版/);
+  assert.doesNotMatch(text, /E_ROOT_FIELD|E_VERSION_HOST|E_REF_MISSING/);
+  assert.equal(existsSync(join(h.draftsRoot, 'legacy-v1')), false);
+});
 
 test('来源四选一：不给或给两个都拒绝', async (t) => {
   const h = await harness(t);

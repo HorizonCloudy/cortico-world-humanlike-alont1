@@ -208,12 +208,12 @@ test('跨包往返：工坊导出 → 导入草稿 → 壳 plan/apply，字节�
 const PACK = {
   id: 'idiom-local',
   version: '0.1.0',
-  schemaVersion: 1,
+  schemaVersion: 2,
   hostApi: 6,
   modules: ['modules/lookup/module.yaml'],
 };
 
-test('第 1 版编辑、保存、导出再安装保留扩展数据，不把数据里的 flows 或 callers 当声明', async (t) => {
+test('第 2 版编辑、保存、导出再安装保留扩展数据，不把数据里的 flows 或 callers 当声明', async (t) => {
   const shellApi = await loadShell(t);
   if (shellApi === undefined) return;
   const shop = await harness(t);
@@ -269,21 +269,7 @@ function badCases(): BadCase[] {
   return [
     {
       label: 'schema-version',
-      files: edit('playbook.yaml', (text) => text.replace('schemaVersion: 1', 'schemaVersion: 9')),
-    },
-    {
-      label: 'root-flows',
-      files: edit('playbook.yaml', (text) => text + 'flows: []\n'),
-    },
-    {
-      label: 'module-flows',
-      files: edit('modules/lookup/module.yaml', (text) => text + 'flows: null\n'),
-    },
-    {
-      label: 'tool-callers',
-      files: edit('modules/lookup/module.yaml', (text) => text.replace(
-        '    implementation:', '    callers: [flow]\n    implementation:',
-      )),
+      files: edit('playbook.yaml', (text) => text.replace('schemaVersion: 2', 'schemaVersion: 9')),
     },
     {
       label: 'host-api',
@@ -359,6 +345,38 @@ test('多类坏包：工坊导入与壳 plan 给出同一组共享错误码', as
   }
 });
 
+test('第 2 版包带根/模块 flows 与工具 callers：工坊导入与壳 plan 都不再按第 1 版拒绝', async (t) => {
+  const shellApi = await loadShell(t);
+  if (shellApi === undefined) return;
+  const outside = tempDir('workshop-v2-extension-');
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const shop = await harness(t, { allowedRoots: [outside] });
+  const shell = shellHarness(t, shellApi);
+  const files = templateFiles('minimal').map((file) => {
+    if (file.path === 'playbook.yaml') return { ...file, text: `${file.text}flows: []\n` };
+    if (file.path === 'modules/lookup/module.yaml') {
+      return {
+        ...file,
+        text: file.text
+          .replace('    implementation:', '    callers: [flow]\n    implementation:')
+          + 'flows: null\n',
+      };
+    }
+    return file;
+  });
+  const rootText = files.find((file) => file.path === 'playbook.yaml')?.text ?? '';
+  const moduleText = files.find((file) => file.path === 'modules/lookup/module.yaml')?.text ?? '';
+  assert.match(rootText, /^flows: \[\]$/m, 'flows 应插进根清单');
+  assert.match(moduleText, /^flows: null$/m, 'flows 应插进模块清单');
+  assert.match(moduleText, /^    callers: \[flow\]$/m, 'callers 应插进工具条目');
+  const bundlePath = join(outside, 'v2-extension.bundle.json');
+  writeFileSync(bundlePath, JSON.stringify(buildBundle(files, PACK)), 'utf8');
+  const imported = await call(shop.world, TOOL_IMPORT, { bundle: bundlePath, name: 'v2-extension' });
+  assert.equal(isFailed(imported), false, textOf(imported));
+  const plan = shell.manager.plan(writeDraft(shell.sourceRoot, 'v2-extension', files));
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+});
+
 /* ── 跨包往返：带模块事件的包 ───────────────────────────────────── */
 
 /** 一个带 emit / on 的最小包：m1 发，m2 收。 */
@@ -381,7 +399,7 @@ function eventPackFiles(): PackFile[] {
       text: [
         'id: events-local',
         "version: '0.1.0'",
-        'schemaVersion: 1',
+        'schemaVersion: 2',
         'hostApi: 6',
         'modules: [modules/m1/module.yaml, modules/m2/module.yaml]',
         '',

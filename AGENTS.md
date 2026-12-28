@@ -4,7 +4,7 @@
 
 ## 默认范围
 
-根包与 packages/ 下的三个包（remake、workshop、playbook-schema）共四个包受 CI 覆盖。历史变体已从 main 移除：内容见远端 variant 开头的分支与 docs/variants-thoughts.md，按目标形态合成的草稿包在 packages/cortico-world-humanlike-remake/packs/humanlike-unified/。各分支不合并，见 docs/variants-thoughts.md:38。
+根包与 packages/ 下的三个包（remake、workshop、playbook-schema）共四个包受 CI 覆盖。历史变体已从 main 移除：内容见远端 variant 开头的分支与 docs/variants-thoughts.md；按目标形态合成的草稿包已随清单格式第 1 版退役退出内置目录。各分支不合并，见 docs/variants-thoughts.md:38。
 
 ## 按场景读文档
 

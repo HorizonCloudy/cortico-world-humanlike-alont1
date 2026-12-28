@@ -8,7 +8,7 @@ export function minimalPackFiles(): PackFile[] {
       text: [
         'id: idiom-local',
         "version: '0.1.0'",
-        'schemaVersion: 1',
+        'schemaVersion: 2',
         'hostApi: 6',
         'modules: [modules/lookup/module.yaml]',
         'panel: panel/fields.yaml',

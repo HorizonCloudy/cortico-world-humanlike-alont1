@@ -173,11 +173,11 @@ const VERSION_FIELD = field({
 const SCHEMA_VERSION_FIELD = field({
   key: 'schemaVersion',
   label: '清单格式版本',
-  description: `当前支持 ${SCHEMA_VERSION}；更大的版本要先升级人味。`,
+  description: `当前支持 ${SCHEMA_VERSION}；第 1 版已退役，更大的版本要先升级人味。`,
   type: 'number',
   required: true,
   default: SCHEMA_VERSION,
-  min: 1,
+  min: SCHEMA_VERSION,
   integer: true,
 })
 

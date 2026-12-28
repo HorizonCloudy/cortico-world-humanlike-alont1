@@ -54,7 +54,7 @@ function withBadTrigger(): ReturnType<typeof templateFiles> {
 const playbook = (): Playbook => ({
   id: 'unit-pack',
   version: '0.1.0',
-  schemaVersion: 1,
+  schemaVersion: 2,
   hostApi: 6,
   modules: [],
 })

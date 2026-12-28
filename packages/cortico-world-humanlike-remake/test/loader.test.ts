@@ -55,7 +55,7 @@ test('校验失败不挂载，并带回具体 issue', (t) => {
   mkdirSync(join(packDir, 'modules', 'm'), { recursive: true });
   writeFileSync(
     join(packDir, 'playbook.yaml'),
-    ['id: bad-pack', "version: '0.1.0'", 'schemaVersion: 1', 'hostApi: 6', 'modules: [modules/m/module.yaml]', ''].join('\n'),
+    ['id: bad-pack', "version: '0.1.0'", 'schemaVersion: 2', 'hostApi: 6', 'modules: [modules/m/module.yaml]', ''].join('\n'),
   );
   writeFileSync(
     join(packDir, 'modules', 'm', 'module.yaml'),
@@ -67,6 +67,26 @@ test('校验失败不挂载，并带回具体 issue', (t) => {
   if (result.ok) return;
   assert.match(result.reason, /校验失败/);
   assert.ok(result.issues.some((issue) => issue.code === 'E_REF_MISSING'), JSON.stringify(result.issues));
+});
+
+test('启用闸：第 1 版包被拒，只报版本错误（版本先于形状）', (t) => {
+  const dataDir = tempDir('humanlike-legacy-v1-');
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const packsRoot = join(dataDir, 'humanlike-remake', 'packs');
+  const packDir = writePack(packsRoot);
+  // 故意不带 modules：若按第 2 版形状校验会再报形状错误；版本判定必须先于形状。
+  writeFileSync(
+    join(packDir, 'playbook.yaml'),
+    ['id: test-pack', "version: '0.1.0'", 'schemaVersion: 1', 'hostApi: 6', ''].join('\n'),
+  );
+
+  const result = loadPack({ dataDir, packsRoot: '', activePack: 'test-pack' });
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.deepEqual(result.issues.map((issue) => issue.code), ['E_VERSION_SCHEMA']);
+  assert.equal(result.issues[0]?.field, 'schemaVersion');
+  assert.match(result.reason, /已退役/);
+  assert.match(result.reason, /第 2 版/);
 });
 
 test('路径守卫：../ 引用被共享校验器拒绝', (t) => {
