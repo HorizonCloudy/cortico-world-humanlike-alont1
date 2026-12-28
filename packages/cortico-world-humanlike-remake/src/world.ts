@@ -167,7 +167,7 @@ import {
 import { LegacyImporter } from './legacy-importer.ts';
 import { TurnNotePump } from './note-pump.ts';
 import { PackPrefixCache } from './prefix.ts';
-import { readLegacyChoice } from './packs/composition.ts';
+import { hasLegacyComposition, readLegacyChoice } from './packs/composition.ts';
 import { loadActivePack, type MountedPacks } from './packs/mounts.ts';
 import { PackManager, type PackProposal } from './packs/manager.ts';
 import { PACKS_PANEL, PacksPanel, type UrlImportAuthorization } from './packs/panel.ts';
@@ -877,6 +877,10 @@ export class HumanlikeRemakeWorld implements World {
    * 是启动自己会生成的，也不算。
    */
   private priorStateOf(dir: string): string | undefined {
+    // 旧档可以位于命名空间外，甚至位于通常不计入先前状态的 packs 目录。
+    const { cfg, dataDir } = this.opts;
+    if (cfg.compositionMigrated === true) return '宿主配置已有旧档迁移标记';
+    if (hasLegacyComposition(dataDir, cfg.compositionFile)) return '存在旧组合档';
     const managed = [
       'settings.json',
       'pending.json',
@@ -950,9 +954,12 @@ export class HumanlikeRemakeWorld implements World {
   private acceptBaselineRpc(): BaselineSnapshot {
     const blocked = this.writerBlockedLegacyOnly('panel');
     if (blocked !== undefined) throw new Error(`重建启动基线被拒：${blocked}`);
-    const snapshot = this.baseline.accept();
+    const retrySelection = this.baseline.snapshot().state === 'anomaly' && this.selectionError !== undefined;
+    this.baseline.accept();
+    // 核对期间旧档可能已改变，须重新验签，不能沿用启动时的选择。
+    if (retrySelection && this.host) this.migrateSelection(this.host);
     this.refresh();
-    return snapshot;
+    return this.baseline.snapshot();
   }
 
   /** 无法判定旧选择时保持空选，等待用户明确选包。 */

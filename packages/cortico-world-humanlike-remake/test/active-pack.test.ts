@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { HumanlikeRemakeWorld } from '../src/world.ts';
@@ -46,7 +46,7 @@ async function fixture(t: TestContext, primary = 'old-a', enabled = true) {
   const initial = await boot();
   await initial.world.stop();
   writeFileSync(legacy, old);
-  return { boot, read, save, legacy, old };
+  return { boot, read, save, legacy, old, dataDir, baseline: join(dir, 'baseline.json') };
 }
 
 test('旧档只读迁移一次，切包、重启、卸载、重启都以当前选择为准', async t => {
@@ -133,7 +133,7 @@ test('旧档签名失效时保留文件，提示手选且不写标记', async t 
 
 test('旧档存在却缺失安全基线时不自动迁移或删除旧档', async t => {
   const f = await fixture(t);
-  rmSync(join(f.legacy, '..', 'baseline.json'));
+  rmSync(f.baseline);
   const h = await f.boot();
   assert.match(JSON.stringify(await h.call('list')), /基线异常/);
   assert.equal(f.read().compositionMigrated, undefined);
@@ -150,4 +150,77 @@ test('卸载预览之后切包，旧令牌不能删包或清空新选择', async
   assert.deepEqual(await h.mounted(), ['new-b']);
   await h.call('selectPack', {packId:'old-a'});
   assert.deepEqual(await h.mounted(), ['old-a']);
+});
+
+for (const mode of ['relative', 'absolute'] as const) {
+  test(`自定义旧档缺基线先只读，人工核对后重试并沿用选择（${mode}）`, async t => {
+    const f = await fixture(t);
+    const name = mode === 'relative' ? 'prior.json' : 'second.json';
+    const path = join(f.dataDir, name);
+    const compositionFile = mode === 'relative' ? name : path;
+    f.save({ ...f.read(), compositionFile });
+    rmSync(f.legacy);
+    rmSync(f.baseline);
+    writeFileSync(path, f.old);
+    const before = f.read();
+    const h = await f.boot();
+    const list = await h.call('list') as { blockedReason: string | null };
+    assert.match(list.blockedReason ?? '', /基线异常/);
+    assert.equal(existsSync(f.baseline), false);
+    assert.deepEqual(f.read(), before);
+    assert.equal(f.read().compositionMigrated, undefined);
+    assert.deepEqual(await h.mounted(), []);
+    assert.equal(readFileSync(path, 'utf8'), f.old);
+
+    const invoke = h.world.webUi().invoke!;
+    const accepted = await invoke('authorization', 'acceptBaseline', []);
+    assert.deepEqual(await h.mounted(), ['old-a']);
+    assert.equal(f.read().compositionMigrated, true);
+    assert.equal(f.read().activePack, 'old-a');
+    assert.doesNotMatch(JSON.stringify(await h.call('list')), /基线异常/);
+    const fresh = await invoke('authorization', 'baseline', []) as { snapshot: unknown };
+    assert.deepEqual(accepted, fresh.snapshot);
+    await h.call('selectPack', { packId: 'new-b' });
+    await h.world.stop();
+    assert.deepEqual(await (await f.boot()).mounted(), ['new-b']);
+    assert.equal(readFileSync(path, 'utf8'), f.old);
+  });
+}
+
+test('仅配置了不存在的旧档路径时仍可首次建立基线', async t => {
+  const f = await fixture(t);
+  rmSync(f.legacy);
+  rmSync(f.baseline);
+  f.save({ ...f.read(), compositionFile: 'unused/missing.json' });
+  const h = await f.boot();
+  assert.deepEqual(await h.mounted(), ['new-b']);
+  assert.equal(existsSync(f.baseline), true);
+  assert.equal(f.read().compositionMigrated, undefined);
+});
+
+test('重建基线后复读旧档，核对期间签名已失效时继续提示手选', async t => {
+  const f = await fixture(t);
+  rmSync(f.baseline);
+  const h = await f.boot();
+  const invalid = f.old.replace('old-a', 'changed');
+  writeFileSync(f.legacy, invalid);
+  await h.world.webUi().invoke!('authorization', 'acceptBaseline', []);
+  const list = await h.call('list') as { hint: string; blockedReason: string | null };
+  assert.equal(list.blockedReason, null);
+  assert.match(list.hint, /签名/);
+  assert.deepEqual(await h.mounted(), []);
+  assert.equal(f.read().compositionMigrated, undefined);
+  assert.equal(readFileSync(f.legacy, 'utf8'), invalid);
+});
+
+test('已迁移后丢失基线，即使旧档已移走，也不能自动重建信任', async t => {
+  const f = await fixture(t);
+  const h = await f.boot();
+  assert.equal(f.read().compositionMigrated, true);
+  await h.world.stop();
+  rmSync(f.baseline);
+  rmSync(f.legacy);
+  const restarted = await f.boot();
+  assert.match(JSON.stringify(await restarted.call('list')), /基线异常/);
+  assert.equal(existsSync(f.baseline), false);
 });

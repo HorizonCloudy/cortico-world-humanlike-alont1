@@ -1,4 +1,5 @@
 /** 只读兼容一个发布周期。迁移后不再访问旧档。 */
+import { existsSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { parseComposition } from 'humanlike-playbook-schema'
 import { DATA_NAMESPACE } from '../identity.ts'
@@ -37,6 +38,12 @@ function pathProblem(dataDir: string, path: string): string | undefined {
     return `组合档不在数据目录内，拒绝读取：${path}`
   }
   return undefined
+}
+
+/** 缺失基线时只判断旧档是否存在。路径守卫与正式迁移相同，不信任越界目标。 */
+export function hasLegacyComposition(dataDir: string, configured?: string): boolean {
+  const path = compositionPath(dataDir, configured)
+  return pathProblem(dataDir, path) === undefined && existsSync(path)
 }
 
 export function readLegacyChoice(input: CompositionInput): LegacyChoice {
