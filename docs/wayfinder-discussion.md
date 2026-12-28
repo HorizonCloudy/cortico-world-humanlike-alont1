@@ -1,16 +1,16 @@
-# 单包运行时还有哪些选择
+# 单包运行时的裁决与验收示例
 
-**阅读说明。** 本文整理 [#69](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/69) 的讨论材料。已有行为以主干 `4bd9ada` 为基线（壳、工坊 0.2.1，清单版本 1）。标为「已定」的部分链接到维护者的裁决，其他建议、示例和验收草案仍待确认。第 2 版的新增能力尚未交付。
+本文用五个例子说明[决策图 #69](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/69) 的结论。第 2 版的目标见[规格 #113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。各节的「已有行为」以主干 `5cc1ee4` 为准，壳与工坊均为 0.2.1，当前清单格式仍是第 1 版。「已定」表示维护者已选定方案，具体实现进度见各节的任务链接。
 
 ## 先看五个例子
 
-| 票 | 使用场景 | 裁决或建议 |
+| 票 | 使用场景 | 裁决 |
 |---|---|---|
 | [#76](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/76) | 两个模块都要用记忆，关一个会不会把记忆也关了？ | [已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/76#issuecomment-8124660434)。仍有模块需要它，就保留。 |
 | [#78](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/78) | 甲页预览预设，乙页关了一个模块，甲页还能确认吗？ | [已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/78#issuecomment-8134093509)。确认时重算，若切换效果不同，要求重新预览。 |
 | [#80](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/80) | 作者加备注，和把 `flows` 拼成 `flowz`，能区分吗？ | [已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/80#issuecomment-8135409721)。第 2 版根与模块清单顶层可写 `x-` 备注。`flowz` 报错并给修复建议。 |
-| [#83](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/83) | 只想用包的人，要不要一起装制作工具？ | **待确认。** 建议保留独立工坊，两个 World 一起发版，允许分开安装。 |
-| [#86](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/86) | 昨天说了先别提，今天重启会不会又来提醒？ | **待确认。** 建议保留话题暂停。恢复后等下一次合适的投递，同一次约定最多提示一次。 |
+| [#83](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/83) | 只想用包的人，要不要一起装制作工具？ | [已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/83#issuecomment-8138933950)。只装壳即可。工坊独立安装，两个 World 同版本发版，工具入口各自保留。 |
+| [#86](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/86) | 昨天说了先别提，今天重启会不会又来提醒？ | [已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/86#issuecomment-8139449667)。重启不补发，解除宿主暂停也不会解除话题暂停。恢复话题后，仍须等到期且符合投递条件。 |
 
 [#75](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634) 已确定[作者 SDK 的能力范围](author-sdk.md)。末尾记录 [#77 的模块身份](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77#issuecomment-8133525476) 与 [#79 的工坊混搭](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/79#issuecomment-8134848489)。单包迁移、流程分工与调用方限制分别见 [#70](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/70#issuecomment-7996715747)、[#73](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/73#issuecomment-8014111525) 与 [#74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74#issuecomment-8086104982)。版本支持范围以后续 [#80](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/80#issuecomment-8135409721) 为准。
 
@@ -40,7 +40,7 @@
 
 **版本登记（[#73](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/73#issuecomment-8014111525) 交办，[#76](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/76#issuecomment-8124660434) 定规则）。** 流程 bot（`humanlike-flows`）加载时，与壳、工坊用同一张表登记包版本和共享 schema 版本。三者启用顺序不限，版本不一致时在预检或启用时拒绝并说明原因。
 
-`startup`、同启停组的 `group`、`usesIfActive` 仍是候选字段名。最终拼写、错误码和文案留给规范阶段。
+第 2 版的启动方式用 `startup`，同启停组用 `group`，弱关联用 `usesIfActive`。字段与验收条件见 [#118](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/118)。
 
 ## #78　预览凭什么还有效
 
@@ -60,13 +60,13 @@
 | `SettingsView` | `fieldRef`、`fieldSchema`、`defaultValue`、`effectiveValue`、`source`、`editable` | 来源只有 `user` 与 `default`。凭据只显示是否已配置 |
 | `Diagnostic` | 保留 `code`、`message`、`file?`、`field?`，补可选的 `severity`、`relatedIds`、`remedy` | 默认按错误处理，按需指出关联位置并给出修复建议 |
 
-两个视图只读。消息的最终字段名与取值、词表措辞留给规范阶段。
+两个视图均只读。上表采用 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113) 的字段。[#131](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/pull/131) 已将「使用者设置」和「实现」写入[词表](../GLOSSARY.md)。
 
 ## #80　能保留什么，能运行什么
 
-**现行第 1 版。** [共享校验器](../packages/humanlike-playbook-schema/src/validate.ts)目前允许根清单的 `flowz` 和模块的 `bogusField` 通过。给一项状态加 `bogusNested` 则报 `E_STATE_SHAPE@state[0]`。[工坊保存](../packages/cortico-world-humanlike-workshop/src/editor.ts)会校验整包，哪怕只改版本号也会拒绝这份含非法状态的草稿，原文件不变。
+**已有行为（清单第 1 版）。** [共享校验器](../packages/humanlike-playbook-schema/src/validate.ts)目前允许根清单的 `flowz` 和模块的 `bogusField` 通过。给一项状态加 `bogusNested` 则报 `E_STATE_SHAPE@state[0]`。[工坊保存](../packages/cortico-world-humanlike-workshop/src/editor.ts)会校验整包，哪怕只改版本号也会拒绝这份含非法状态的草稿，原文件不变。
 
-**[已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/80#issuecomment-8135409721)。编辑保留原文，安装与启用另做校验。** 第 2 版落地时只支持第 2 版，第 1 版退役。这取代了 [#70](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/70#issuecomment-7996715747) 中长期接受第 1 版的安排。先查 `schemaVersion` 和 `hostApi`，再查字段形状。不支持的版本报版本错误。
+**[已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/80#issuecomment-8135409721)。编辑保留原文，安装与启用另做校验。** 第 2 版落地时只支持第 2 版，第 1 版退役。这取代了 [#70](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/70#issuecomment-7996715747) 中长期接受第 1 版的安排。安装与启用先核对 `schemaVersion` 和 `hostApi`，再查字段形状。清单版本按整数分档。清单版本不受支持时报 `E_VERSION_SCHEMA`，宿主接口版本不受支持时报 `E_VERSION_HOST`。
 
 | 输入 | 编辑与导出 | 安装与启用 |
 |---|---|---|
@@ -74,39 +74,58 @@
 | 第 2 版 | 未编辑的字节原样保留，包括注释、键序和未知键。保存前仍须通过整包校验 | 根与模块清单顶层只额外接受 `x-` 备注。其他未知顶层键报错，指出文件、字段和修复办法 |
 | 更新且未支持，或未知版本 | 只读原文，按原字节另存副本，不改写、不重签 | 拒绝安装与启用，提示需要支持该版本的壳 |
 
-较旧且仍受支持的版本目前为空。内置包和测试夹具随第 2 版一起升级。
+第 2 版启用时没有仍受支持的旧版。按 [#114](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/114)，内置包与测试夹具一起升级。合一草稿包 `humanlike-unified` 须改成能通过校验的第 2 版包，或者移出内置目录。
 
 - `x-` 只放受限的纯数据，计入内容摘要。壳只从已知字段构造执行输入，备注不能授权、引入实现、改变隔离或触发行为。备注值中名为 `flows`、`callers` 的数据键原样保留。
 - 嵌套声明不开放 `x-`，补齐 `ToolBinding` 与面板字段对未知键的检查。保留 `tests` 的旧方言。
-- `commitDraft` 写盘前仍校验整包。非法草稿须先修正，普通表单应允许删除未知键或跳到源码、节点编辑。具体入口与数据上限留给规范阶段。
+- `commitDraft` 写盘前仍校验整包。非法草稿须先修正。[#115](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/115) 要求普通表单至少能删除未知键，或跳到源码或节点编辑处。
 
 **验收条件（W04）。** 在第 2 版根与模块清单各放一份 `x-note`，内含 `flows`、`callers` 两个普通数据键。改版本号和模块优先级，保存、导出、重新导入，核对四个值。另测 `flowz` 的修复建议、状态内未知键的 `E_STATE_SHAPE` 和拒绝保存后原稿未变。第 1 版包和未知版本包都应收到版本错误。
 
 ## #83　制作端是否还需要独立安装
 
-**建议保留两个 World。** [工坊](../packages/cortico-world-humanlike-workshop/package.json)有 `sensitive-data` 和 `injection-risk` 两个标签，14 个 `workshop_*` 工具直接供制作使用。壳只公开 `humanlike_list`、`humanlike_exec`、`humanlike_debug`。保留这些入口和既有调用方式，使用包的人可以不装工坊。
+**[已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/83#issuecomment-8138933950)。壳与工坊保持两个独立 World。** 只用包的人可以只装壳，不必安装带有账号登录、开发者签名和导入导出功能的工坊。两套工具各自保留。
 
-合并能省去一份登记和配对发版，但会把制作端的依赖与风险标签带给只用壳的人。改成 bot 还要逐项安排工具、面板和密钥入口。#73 为流程选择 Persona，理由是持久定时与投递，工坊的编辑工作没有这个需求。
+- [壳](../packages/cortico-world-humanlike-remake/describe.json)给模型 3 个入口，分别是 `humanlike_list`、`humanlike_exec`、`humanlike_debug`。包里的工具通过 `humanlike_exec` 调用，由壳按轮检查挂载和授权。
+- [工坊](../packages/cortico-world-humanlike-workshop/describe.json)给做包的人 14 个 `workshop_*` 工具。
 
-**代价与核对。** [登记表](../packages/cortico-world-humanlike-remake/src/version-registry.ts)依赖同进程的全局槽。发版人应从同一次构建取两份包，核对包版本和登记的 schema 版本，分别单装，再交换加载顺序看双方 `preflight`。只改一方的任一版本，两边都应拒绝共同启用。能读旧清单不等于两份程序能混版运行。若宿主改为分进程，须在安装或启动边界另做版本核验。
+两个 World 都已有 `sensitive-data` 和 `injection-risk` 标签。合并会让只用壳的人也装上制作能力，还会造成两个 `desk` 面板重名。宿主在一个部署里只能选一个 bot，工坊改成 bot 还会和流程 bot 争用这个位置。保留现有形态，不另写 ADR。
+
+**已有行为。** [壳的登记表](../packages/cortico-world-humanlike-remake/src/version-registry.ts)和[工坊的登记表](../packages/cortico-world-humanlike-workshop/src/version-registry.ts)目前各有一份相同源码。两个入口加载时在同进程的 `globalThis` 上登记。`preflight` 发现包版本或共享 schema 版本不一致就拒绝一起启用。宿主启动时可能不调用 `preflight`。
+
+**后续的版本检查。** [#128](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/128) 要把登记逻辑收进共享包，壳、工坊和 `cortico-bot-humanlike-flows` 登记在同一张表中。任意两方的包版本或共享 schema 版本不一致，都须拒绝启动并说明原因。两个 World 还要在 `create()` 或 `start()` 中自查，覆盖跳过预检的启动路径。若宿主改用分进程，须在安装或启动时另做核对。
+
+现有 [paired-worlds.test.ts](../packages/cortico-world-humanlike-workshop/test/paired-worlds.test.ts) 在同一进程加载两个真实入口。[壳](../packages/cortico-world-humanlike-remake/test/standalone-install.test.ts)和[工坊](../packages/cortico-world-humanlike-workshop/test/standalone-install.test.ts)各自的 `standalone-install.test.ts` 覆盖单装与版本冲突。发版人还须按 [RELEASING.md](../RELEASING.md) 在干净环境装入同一批包，重启确认能一起启用。流程 bot 加入后，自动检查和人工核对都要覆盖三方。
 
 ## #86　恢复后要不要再提醒一次
 
-**已有行为。** [共同经历](../packages/cortico-world-humanlike-remake/src/implementations/together.ts)按会话与发言人保存暂停记录。主动提起与用户自己查阅要分开，现有查阅结果会标出暂停。改期会修改同一个话头的 `followAfter`。按 [#81](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/81)，Persona 的定时器能跨重启，待投递队列、宿主暂停和投递闸门不能靠重启恢复。
+**[已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/86#issuecomment-8139449667)。话题暂停由壳保存，宿主暂停只影响投递。** 用户说「先别提这件事」后，重启、改期或解除宿主暂停都不会解除话题暂停。用户自己调用 `together_recall` 仍可查阅。
 
-**建议由壳保存话题暂停和约定版本。** 它们跟随同一作用域的记录，能与改期、取消一起更新。包配置不承担逐条用户状态，定时器只负责唤醒。宿主暂停只影响当次投递，解除宿主暂停不会解除话题暂停。Persona 按 #73 保存流程进度，重启后先读当前包、模块与约定，再决定要不要重设定时器。
+**已有行为。** [共同经历](../packages/cortico-world-humanlike-remake/src/implementations/together.ts)在第 3 版 `threads.json` 中按会话与发言人保存 `pauses[]`。恢复话题时，`resume` 给原记录标记 `released`。`followAfter` 目前供回忆时展示，尚未接入定时提醒。按 [#81](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/81)，Persona 定时器能跨重启，内存里的人工暂停与投递闸门不能靠重启恢复。
 
-- **身份。** 用包、模块、会话、发言人、稳定话头标识和持久递增的约定版本共同去重。定时器只携带原身份与版本。暂停、恢复、重启和同一约定的重复唤醒不换版本。改期即使改回原时间也换版本。修改时间不能绕过已暂停的话题。取消和流程结束作废关联约定，旧回调不得消费新约定。
-- **时机。** 到期后等下一次符合条件的投递，不在开机时补发。核对所属作用域、流程仍有效、模块已启用、授权、暂停、截止时间和宿主闸门。未知状态不投递。按 [#37](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/37) 的更正，公开求助本身不会触发提醒。
-- **并发和崩溃。** 让壳按同一个键原子领取，投递前再次核对有效性。成功就留回执。能证明还没发出的才可重试。若已交给宿主却没有结果，记为结果未知，禁止自动重发，代价是可能漏掉一次。旧记录没有稳定身份或版本时，先迁移核对，不能批量重放。
+**约定如何生效。** [#129](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/129) 要把 `threads.json` 升到第 4 版。壳在同一作用域保存每个话头的约定版本和已提示到的版本。Persona 的定时器只负责唤醒，携带包 id、模块 id、会话、发言人、话头 id 和约定版本。这六项一起构成去重键。
 
-**验收草案。** 周一约周二再聊，周二暂停后重启两次，主动提示为零。周三改约周四，周二的旧定时器失效。恢复话题也不能提前发。周四仍处于宿主暂停时继续等，恢复后两次并发投递最多一条。换发言人不得看到这条约定。若周三已取消或结束流程，周四为零。建议在增加持久字段前另记 ADR，明确壳与 Persona 交接、迁移和回退。
+1. **改期与取消。** `revise` 修改 `followAfter` 时，版本加一并重排定时器。改回原时间也要加一。暂停、恢复、重启和重复唤醒都不换版本。`resolve` 结掉话头，关联约定随即作废。流程结束、停用、取消或被替换时也作废关联约定。旧回调不得提示或占用新版本。
+2. **到期与重启。** Persona 按 #73 从 `personaState` 恢复流程计数和武装状态。即使过期定时器立即唤醒，也不在开机时补发。等下一次正常投递时，壳要确认作用域与版本相符、约定已到期且未取消、话头未结束、话题未暂停。模块须已启用，授权和关联流程仍有效，宿主暂停与投递闸门都未阻止投递。公开求助本身不触发提醒，见 [#37](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/37)。
+3. **并发与崩溃。** [壳统一调度主动联系](adr/0002-shell-owns-proactive-contact.md)。壳按去重键原子领取，先落盘占位并记版本，投递前再核对一次条件。成功留回执，同一版本最多主动提一次。只有能证明尚未发出时才可重试。已交给宿主却没有结果时记为结果未知，禁止自动重发，可能漏掉一次。
 
-## 实例与混搭
+**升级与回退。** 读到缺少约定版本的旧档时补默认版本，迁移一次，保留旧档，不批量重放。新增持久字段、壳与 Persona 的定时器交接、迁移和回退须随 #129 另写一份 ADR。
 
-### [#77](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77)　模块是否要分成实现与实例
+**验收示例。** 周一约定周二再聊，各种情况下应当看到以下结果。
 
-**[已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77#issuecomment-8133525476)。不拆分，继续用模块表示可独立启停的行为单元。** 规范阶段更新词表时保留「模块」原定义，新增「实现」，不新增「实例」。工具背后的可执行体称为实现，可以是 `builtin.*` 预审实现，也可以是包代码入口 `pack.run`。一个模块能绑定多个实现，多个模块也能共用一个实现。
+| 条件 | 主动提醒 |
+|---|---|
+| 正常到期 | 下一次符合条件的投递提一次，重复唤醒不再提 |
+| 周二提醒前暂停话题，随后重启两次 | 两次都不提。若仍是同一约定，恢复后在符合条件时可提一次 |
+| 周三改约周四，再恢复话题 | 周二的旧定时器失效，不能提前提 |
+| 周四仍处于宿主暂停 | 继续等。两种暂停都解除且本版本还没提过时，两次并发投递最多发一条 |
+| 换了发言人，或周三已取消约定、结束关联流程 | 换人看不到这条约定。取消或结束流程后周四不再提 |
+
+## 模块与混搭
+
+### [#77](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77)　多个模块能否共用同一实现
+
+**[已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77#issuecomment-8133525476)。多个模块可以共用一个实现，模块仍是可独立启停的行为单元。** [#131](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/pull/131) 已在[词表](../GLOSSARY.md)中保留「模块」并补入「实现」。工具背后的可执行体称为实现，可以是 `builtin.*` 预审实现，也可以是包代码入口 `pack.run`。同一个模块也能绑定多个实现。
 
 - 在独立包中为私聊和工作各声明一个模块，分别使用独立的模块 id、`<模块id>.enabled` 开关和工具 id，都绑定 `builtin.local_dictionary`。两者要能同时挂载，就不要放在同一个冲突组里。
 - 两套记忆若要同时出现在家族面板，[现有选择逻辑](../packages/cortico-world-humanlike-remake/src/world.ts)只取首个匹配项，仍需另改选择入口。
@@ -136,6 +155,6 @@
 
 [展开](../packages/cortico-world-humanlike-workshop/src/derive.ts)（`expand`）仍只处理纯数据派生包，遇到 `code`、`scripts`、`ui` 就拒绝。混搭包不走这个入口。验收时改名检查引用、验证锁定项、取消一次再确认，移走全部来源后在干净环境重新导入（W05、W07、W10、T07）。
 
-## 确认之后
+## 实施时如何核对
 
-等 #83、#86 定稿后，统一核对各节，再更新词表、必要的 ADR 和迁移用例。按 #70 与 #76 验证单包选择、默认包与旧家族键的映射，再重算启用结果。旧组合档保留，回退旧版会重新以有效旧档为准。以上都不要求现在让第 2 版草稿通过现行校验。
+按 #70 与 #76 验证单包选择、默认包与旧家族键的映射，再重算启用结果。保留旧组合档，回退时旧版仍以有效旧档为准。清单升级、三方版本核对和话题提醒分别由 [#114](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/114)、[#128](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/128) 和 [#129](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/129) 跟进。第 2 版的整体验收见 [#132](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/132)。

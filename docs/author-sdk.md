@@ -1,6 +1,8 @@
 # 作者 SDK 参考 · 第 2 版设计
 
-**维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。第 2 版 SDK 尚未实现，字段名仍可能调整。写现行包请看[共享 SDK](../packages/humanlike-playbook-schema/src/sdk.ts)。启用检查只拿到 `panel`，工具调用另有 `tool` 和 `args`。现行执行器默认限时 10 秒，尚未计入宿主剩余时间。[隔离默认阻断](adr/0010-isolation-default-to-block.md)已生效。
+**维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。第 2 版 SDK 尚未实现。规格见 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)，受控状态替换与包内数据见 [#123](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/123)，凭据、超时、模型与联网见 [#124](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/124)。
+
+写现行包请看[共享 SDK](../packages/humanlike-playbook-schema/src/sdk.ts)。启用检查只拿到 `panel`，工具调用另有 `tool` 和 `args`。现行执行器默认限时 10 秒，尚未计入宿主剩余时间。[隔离默认阻断](adr/0010-isolation-default-to-block.md)已生效。
 
 ## 已定的能力与限制
 
@@ -17,11 +19,11 @@
 
 壳在安装预览和授权面板列出全部风险操作，作者不能改写警示。类型限制不能充当沙箱。没有可靠隔离时只允许静态预览。按 [#74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74#issuecomment-8086104982) 的分档规则，聊天时用户主动选 worker，仍按 worker 运行，模型调用仍须逐次确认。
 
-自动流程运行包代码须有用户的[事前明示](adr/0009-pack-code-in-flows-prior-consent.md)，且只有子进程档能运行包代码。选 worker 时，即使用户已明示允许，流程也会跳过运行包代码的那一步，给出回执说明原因，不挂起等待确认。选阻断时不加载包代码。
+按 [#122](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/122)，自动流程运行包代码须有用户的[事前明示](adr/0009-pack-code-in-flows-prior-consent.md)，且只有子进程档能运行包代码。选 worker 时，即使用户已明示允许，流程也会跳过运行包代码的那一步，给出回执说明原因，不挂起等待确认。选阻断时不加载包代码。
 
 执行前被拒为确定失败，改正条件后可重新调用。启动后抛错、超时、中止或输出非法，结果未知，先人工核对，不自动重试。字段名、推荐超时上限、模型配额和阻止名单的来源与更新方式留给规范阶段。
 
-按 [#77](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77#issuecomment-8133525476)，模块仍是可独立启停的行为单元。多个模块可以共用同一工具实现。规范阶段更新词表时保留「模块」原定义，新增「实现」，不新增「实例」词条。
+按 [#77](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77#issuecomment-8133525476)，模块仍是可独立启停的行为单元。多个模块可以共用同一工具实现。[#131](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/pull/131) 已在[词表](../GLOSSARY.md)中保留「模块」并补入「实现」。
 
 ## 原提案的阅读范围
 
@@ -167,4 +169,4 @@ export async function run(context) {
 - [#79 混搭](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/79#issuecomment-8134848489) 单独规定工坊只能使用宿主提供且明确授权的模型入口。含代码的混搭包由作者在工坊审核后显式签名。
 - [#80 未知字段](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/80#issuecomment-8135409721) 要求第 2 版校验器拒绝工具绑定里的未知键。顶层 `x-` 备注只作数据，不能给工具增加权限。
 
-流程读取哪份挂载视图仍留给规范阶段。
+流程读取哪份挂载视图仍是 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113) 留下的开放问题。
