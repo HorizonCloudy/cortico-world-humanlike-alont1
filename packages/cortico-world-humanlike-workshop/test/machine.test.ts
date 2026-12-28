@@ -21,7 +21,7 @@ const files = (): PackFile[] => [
     text: [
       'id: machine-pack',
       "version: '0.1.0'",
-      'schemaVersion: 1',
+      'schemaVersion: 2',
       'hostApi: 6',
       'modules: [modules/m1/module.yaml]',
       '',

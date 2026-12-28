@@ -189,7 +189,7 @@ test('reviewBundle 与安装同一门禁：根清单未声明的代码文件被 
   const broken = buildBundle(files, {
     id: 'idiom-local',
     version: '0.1.0',
-    schemaVersion: 1,
+    schemaVersion: 2,
     hostApi: 6,
     modules: ['modules/lookup/module.yaml'],
     panel: 'panel/fields.yaml',

@@ -524,7 +524,7 @@ test('校验失败的包不挂载，状态灯报错', async (t) => {
   const packDir = join(h.dataDir, 'humanlike-remake', 'packs', 'test-pack');
   writeFileSync(
     join(packDir, 'playbook.yaml'),
-    ['id: test-pack', "version: '0.1.0'", 'schemaVersion: 1', 'hostApi: 6', 'modules: [modules/lookup/module.yaml]', ''].join('\n'),
+    ['id: test-pack', "version: '0.1.0'", 'schemaVersion: 2', 'hostApi: 6', 'modules: [modules/lookup/module.yaml]', ''].join('\n'),
   );
   writeFileSync(
     join(packDir, 'modules', 'lookup', 'module.yaml'),
