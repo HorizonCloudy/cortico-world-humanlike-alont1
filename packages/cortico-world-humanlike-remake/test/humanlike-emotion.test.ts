@@ -17,7 +17,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import { validatePack } from 'humanlike-playbook-schema';
+import { validatePack, type ScopeExportManifest } from 'humanlike-playbook-schema';
+import type { ExportAuditEntry } from '../src/export-audit.ts';
 import { readPackDirectory } from '../src/loader.ts';
 import { IMPLEMENTATION_INFOS } from '../src/registry.ts';
 import { activeAxes, band, snapshotAxes } from '../src/implementations/axes.ts';
@@ -849,6 +850,40 @@ test('与 affinity 不读：预置的交情称呼不进附注、回执或导出'
   assert.doesNotMatch(note ?? '', /阿甲/);
   assert.doesNotMatch(textOf(await emotionExec(h, 'emotion_now', {})), /阿甲/);
   assert.doesNotMatch(textOf(await emotionExec(h, 'emotion_recall', { export: true })), /阿甲/);
+});
+
+test('回执范围：同群换人重新导出情绪档案，只为实际导出各记一次审计', async (t) => {
+  const session = EMOTION_GROUP_SESSION;
+  const h = await emotionHarness(t, { scopes: [session] });
+  const auditPath = join(h.dataDir, 'humanlike-remake', 'export-audit.json');
+  const audited = () => {
+    const log = JSON.parse(readFileSync(auditPath, 'utf8')) as { entries: ExportAuditEntry[] };
+    return log.entries.map(({ scope }) => [scope.session, scope.subject]);
+  };
+  const download = (operationId: string) =>
+    emotionExec(h, 'emotion_recall', { export: true }, { session, operationId });
+
+  await emotionAskGroup(h, '在吗', 'u-a');
+  const first = await download('op-export-a');
+  assert.equal(isFailed(first), false, textOf(first));
+  assert.equal(jsonOf<{ manifest: ScopeExportManifest }>(textOf(first)).manifest.scope.subject, 'u-a');
+  assert.deepEqual(audited(), [[session, 'u-a']]);
+
+  await emotionAskGroup(h, '我也在', 'u-b');
+  const denied = await download('op-export-a');
+  assert.equal(isFailed(denied), true, textOf(denied));
+  assert.match(textOf(denied), /作用域/);
+  assert.doesNotMatch(textOf(denied), /u-a|op-export-a/);
+  assert.deepEqual(audited(), [[session, 'u-a']]);
+
+  const fresh = await download('op-export-b');
+  assert.equal(isFailed(fresh), false, textOf(fresh));
+  assert.equal(jsonOf<{ manifest: ScopeExportManifest }>(textOf(fresh)).manifest.scope.subject, 'u-b');
+  assert.doesNotMatch(textOf(fresh), /u-a|op-export-a/);
+  assert.deepEqual(audited(), [[session, 'u-a'], [session, 'u-b']]);
+  const replay = await download('op-export-b-again');
+  assert.equal(textOf(replay), textOf(fresh));
+  assert.deepEqual(audited(), [[session, 'u-a'], [session, 'u-b']]);
 });
 
 test('群级 id/all 删除与群级导出', async (t) => {
