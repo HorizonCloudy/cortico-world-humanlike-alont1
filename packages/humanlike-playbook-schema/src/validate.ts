@@ -1715,7 +1715,7 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     return undefined
   }
 
-  // 清单格式版本先于一切形状校验：已退役或未受支持的版本只报版本错误，不按当前形状逐字段报错。
+  // 清单格式版本先于根清单形状校验（文件收集与 YAML 解析之后）：已退役或未受支持的版本只报版本错误，不按当前形状逐字段报错。
   const schemaVersion = root.schemaVersion
   if (typeof schemaVersion !== 'number' || !Number.isInteger(schemaVersion) || schemaVersion < 1) {
     ctx.add(ERROR_CODES.ROOT_FIELD, 'schemaVersion 必须是正整数', ROOT_FILE, 'schemaVersion')
@@ -1831,7 +1831,7 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
   const playbook: Playbook = {
     id: typeof root.id === 'string' ? root.id : '',
     version: versionLabel,
-    schemaVersion: typeof schemaVersion === 'number' ? schemaVersion : 0,
+    schemaVersion,
     hostApi: root.hostApi as HostApi,
     modules: modulePaths,
     ...(panelPath === undefined ? {} : { panel: panelPath }),
