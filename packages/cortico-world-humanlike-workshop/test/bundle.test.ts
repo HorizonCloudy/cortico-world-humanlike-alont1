@@ -20,12 +20,15 @@ import {
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
+import { minimalPackFiles } from 'humanlike-playbook-schema';
 import type { PackFile } from 'humanlike-playbook-schema';
 import {
   BUNDLE_FORMAT,
   BUNDLE_FORMAT_VERSION,
+  TOOL_EXPAND,
   TOOL_EXPORT,
   TOOL_IMPORT,
+  TOOL_PACK,
   TOOL_PREVIEW,
   buildBundle,
   parseBundle,
@@ -49,6 +52,24 @@ import {
 /* ── 夹具 ───────────────────────────────────────────────────────── */
 
 const firstPack = (): PackFile[] => templateFiles('minimal');
+
+/** 第 1 版原样另存夹具：根清单故意用 CRLF 换行，且没有 author / credits 行。 */
+const legacyV1Pack = (): PackFile[] => {
+  const root = [
+    '# 第 1 版原样注释：不应被改写或补写署名',
+    'id: idiom-local',
+    "version: '0.1.0'",
+    'schemaVersion: 1',
+    'hostApi: 6',
+    'modules: [modules/lookup/module.yaml]',
+    'panel: panel/fields.yaml',
+    'tests: tests/cases.yaml',
+    '',
+  ].join('\r\n');
+  return minimalPackFiles().map((file) =>
+    file.path === 'playbook.yaml' ? { path: file.path, text: root } : file,
+  );
+};
 
 /** 一份能通过校验的包根元信息，配 buildBundle 构造坏包用。 */
 const samplePlaybook = {
@@ -122,6 +143,190 @@ test('文件集合 + 绝对目标路径也能导出（不需要草稿与启用�
 
   // 没有草稿根，也不该写任何数据目录内容（文件与目录都不留）。
   assert.deepEqual(walkTree(h.dataDir), { files: [], dirs: [] });
+});
+
+/* ── 原样另存（verbatim） ──────────────────────────────────────── */
+
+test('verbatim：第 1 版包按原字节另存，不写署名、不重签', async (t) => {
+  const h = await harness(t);
+  const input = legacyV1Pack();
+  const outcome = await call(h.world, TOOL_EXPORT, {
+    files: input,
+    out: 'legacy.bundle.json',
+    verbatim: true,
+  });
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+  const receipt = textOf(outcome);
+  assert.match(receipt, /原样另存完成：包 idiom-local@0\.1\.0（清单格式第 1 版，已退役）/);
+  assert.ok(receipt.includes(`文件 ${input.length} 个 →`), receipt);
+  assert.match(receipt, /文件逐字节未改写、未写署名、未签名/);
+  assert.match(receipt, /格式版本：2/);
+  assert.match(receipt, /清单 sha256：[0-9a-f]{64}/);
+
+  const outPath = join(exportsDir(h.dataDir), 'legacy.bundle.json');
+  assert.equal(existsSync(outPath), true);
+  const raw = readFileSync(outPath, 'utf8');
+  assert.doesNotMatch(raw, /"signature"/);
+  const parsed = parseBundle(raw);
+  assert.equal(parsed.ok, true, parsed.ok ? '' : parsed.reason);
+  if (!parsed.ok) return;
+  assert.equal(parsed.bundle.pack.id, 'idiom-local');
+  assert.equal(parsed.bundle.pack.version, '0.1.0');
+  assert.equal(parsed.bundle.pack.schemaVersion, 1);
+  assert.equal(parsed.bundle.pack.hostApi, 6);
+  assert.equal('signature' in parsed.bundle.manifest, false);
+  assert.deepEqual(sortFiles(parsed.bundle.files), sortFiles(input));
+  const rootOut = parsed.bundle.files.find((file) => file.path === 'playbook.yaml')?.text ?? '';
+  assert.equal(rootOut, input.find((file) => file.path === 'playbook.yaml')?.text);
+  assert.doesNotMatch(rootOut, /^author:/m);
+  assert.doesNotMatch(rootOut, /^credits:/m);
+  assert.ok(rootOut.includes('\r\n'), 'CRLF 换行应原样保留');
+  assert.ok(receipt.includes(parsed.bundle.manifest.digest));
+
+  // 目标已存在时同样遵守 overwrite 语义。
+  const again = await call(h.world, TOOL_EXPORT, {
+    files: input,
+    out: 'legacy.bundle.json',
+    verbatim: true,
+  });
+  assert.ok(isFailed(again));
+  assert.match(textOf(again), /\[E_BUNDLE_TARGET\]/);
+
+  // 它只是备份：交给 workshop_import 仍会被共享校验器按第 1 版拒绝。
+  const imported = await call(h.world, TOOL_IMPORT, { bundle: 'legacy.bundle.json', name: 'legacy' });
+  assert.ok(isFailed(imported));
+  assert.match(textOf(imported), /\[E_BUNDLE_PACK\]/);
+  assert.match(textOf(imported), /E_VERSION_SCHEMA/);
+  assert.match(textOf(imported), /已退役/);
+  assert.equal(existsSync(join(h.draftsRoot, 'legacy')), false);
+});
+
+test('verbatim：更高版本包也按原字节另存，并标明版本高于当前支持', async (t) => {
+  const h = await harness(t);
+  const input = minimalPackFiles().map((file) =>
+    file.path === 'playbook.yaml'
+      ? { ...file, text: file.text.replace('schemaVersion: 2', 'schemaVersion: 9') }
+      : file,
+  );
+  const outcome = await call(h.world, TOOL_EXPORT, {
+    files: input,
+    out: 'newer.bundle.json',
+    verbatim: true,
+  });
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+  assert.match(textOf(outcome), /（清单格式第 9 版，版本高于当前支持）/);
+  const parsed = parseBundle(readFileSync(join(exportsDir(h.dataDir), 'newer.bundle.json'), 'utf8'));
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  assert.equal(parsed.bundle.pack.schemaVersion, 9);
+  assert.deepEqual(sortFiles(parsed.bundle.files), sortFiles(input));
+});
+
+test('verbatim：草稿目录里的第 1 版包也能原样另存', async (t) => {
+  const h = await harness(t);
+  const input = legacyV1Pack();
+  writeDraft(h.draftsRoot, 'legacy-draft', input);
+  const outcome = await call(h.world, TOOL_EXPORT, {
+    draft: 'legacy-draft',
+    out: 'legacy-draft.bundle.json',
+    verbatim: true,
+  });
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+  const parsed = parseBundle(
+    readFileSync(join(exportsDir(h.dataDir), 'legacy-draft.bundle.json'), 'utf8'),
+  );
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  assert.deepEqual(sortFiles(parsed.bundle.files), sortFiles(input));
+});
+
+test('verbatim：当前第 2 版合法包被拒，提示用普通导出', async (t) => {
+  const h = await harness(t);
+  const outcome = await call(h.world, TOOL_EXPORT, {
+    files: firstPack(),
+    out: 'current.bundle.json',
+    verbatim: true,
+  });
+  assert.ok(isFailed(outcome));
+  const text = textOf(outcome);
+  assert.match(text, /\[E_BUNDLE_PACK\]/);
+  assert.match(text, /原样另存只用于清单格式版本不受支持的包/);
+  assert.match(text, /当前版本的包请用普通导出/);
+  assert.equal(existsSync(join(exportsDir(h.dataDir), 'current.bundle.json')), false);
+});
+
+test('verbatim：第 2 版包还有形状错误时被拒，并指向 workshop_validate', async (t) => {
+  const h = await harness(t);
+  const broken = firstPack().filter((file) => file.path !== 'modules/lookup/prompt.md');
+  const outcome = await call(h.world, TOOL_EXPORT, {
+    files: broken,
+    out: 'broken.bundle.json',
+    verbatim: true,
+  });
+  assert.ok(isFailed(outcome));
+  const text = textOf(outcome);
+  assert.match(text, /原样另存只用于清单格式版本不受支持的包/);
+  assert.match(text, /这个包还有别的问题，先用 workshop_validate 查看并修复/);
+  assert.match(text, /E_REF_MISSING/);
+  assert.equal(existsSync(join(exportsDir(h.dataDir), 'broken.bundle.json')), false);
+});
+
+test('verbatim：根清单读不到可用的身份字段时明确拒绝', async (t) => {
+  const h = await harness(t);
+  const files = legacyV1Pack().map((file) =>
+    file.path === 'playbook.yaml'
+      ? { ...file, text: file.text.replace('hostApi: 6\r\n', '') }
+      : file,
+  );
+  const outcome = await call(h.world, TOOL_EXPORT, {
+    files,
+    out: 'missing-fields.bundle.json',
+    verbatim: true,
+  });
+  assert.ok(isFailed(outcome));
+  const text = textOf(outcome);
+  assert.match(text, /原样另存需要根清单 playbook\.yaml 顶层可用的 id、version、schemaVersion、hostApi/);
+  assert.match(text, /hostApi/);
+  assert.equal(existsSync(join(exportsDir(h.dataDir), 'missing-fields.bundle.json')), false);
+});
+
+test('verbatim: false 仍走普通导出（写入署名并重校验）', async (t) => {
+  const h = await harness(t);
+  const outcome = await call(h.world, TOOL_EXPORT, {
+    files: firstPack(),
+    out: 'plain.bundle.json',
+    verbatim: false,
+  });
+  assert.equal(isFailed(outcome), false, textOf(outcome));
+  assert.match(textOf(outcome), /^导出完成：包 idiom-local@0\.1\.0/);
+  const parsed = parseBundle(readFileSync(join(exportsDir(h.dataDir), 'plain.bundle.json'), 'utf8'));
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  assert.equal(parsed.bundle.pack.schemaVersion, 2);
+  const root = parsed.bundle.files.find((file) => file.path === 'playbook.yaml')?.text ?? '';
+  assert.match(root, /^author: workshop-tester$/m);
+  assert.match(root, /^credits:/m);
+});
+
+test('verbatim 只属于 workshop_export：pack / expand 不接受，导出拒绝非布尔值', async (t) => {
+  const h = await harness(t);
+
+  const packed = await call(h.world, TOOL_PACK, { files: firstPack(), verbatim: true });
+  assert.ok(isFailed(packed));
+  assert.match(textOf(packed), /未知参数：verbatim/);
+  assert.match(textOf(packed), new RegExp(`${TOOL_PACK} 只接受 files、draft、out、overwrite`));
+
+  const expanded = await call(h.world, TOOL_EXPAND, { files: firstPack(), verbatim: true });
+  assert.ok(isFailed(expanded));
+  assert.match(textOf(expanded), /未知参数：verbatim/);
+
+  const bad = await call(h.world, TOOL_EXPORT, {
+    files: firstPack(),
+    out: 'x.json',
+    verbatim: 'yes',
+  });
+  assert.ok(isFailed(bad));
+  assert.match(textOf(bad), /verbatim 必须是布尔值/);
 });
 
 /* ── 拒绝：哈希、版本、形状 ──────────────────────────────────────── */
