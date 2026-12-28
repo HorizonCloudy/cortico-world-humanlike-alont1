@@ -21,7 +21,7 @@ const ANNOTATED = [
   '# 顶部注释：包说明',
   'id: demo # 行内注释：id',
   "version: '0.1.0'",
-  'schemaVersion: 1',
+  'schemaVersion: 2',
   'hostApi: 6',
   'modules: # 模块列表',
   '  - modules/a/module.yaml # 引用 a',

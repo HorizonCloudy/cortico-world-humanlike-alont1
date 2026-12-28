@@ -60,7 +60,7 @@ test('undeclaredPackFiles：根清单 code/scripts/ui 与模块 code 都算已�
   const playbook: Playbook = {
     id: 'pack-a',
     version: '0.1.0',
-    schemaVersion: 1,
+    schemaVersion: 2,
     hostApi: 6,
     modules: ['modules/a/module.yaml'],
     panel: 'panel/fields.yaml',
