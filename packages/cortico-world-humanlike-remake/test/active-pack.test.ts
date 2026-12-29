@@ -11,6 +11,7 @@ import { makeFakeHost } from './helpers/fake-host.ts';
 type BootMode =
   | 'ok'
   | 'fail'
+  | 'fail-once'
   | 'race'
   | 'after'
   | 'after-race'
@@ -18,7 +19,7 @@ type BootMode =
   | 'revert-pack'
   | 'drop-baseline';
 
-async function fixture(t: TestContext, primary = 'old-a', enabled = true) {
+async function fixture(t: TestContext, primary = 'old-a', enabled = true, initialPack = 'new-b') {
   const botDir = tempDir('single-pack-');
   t.after(() => rmSync(botDir, { recursive: true, force: true }));
   const dataDir = join(botDir, 'data');
@@ -34,14 +35,18 @@ async function fixture(t: TestContext, primary = 'old-a', enabled = true) {
 
   const read = () => JSON.parse(readFileSync(file, 'utf8')).worlds[WORLD_ID];
   const save = (cfg: object) => writeFileSync(file, JSON.stringify({ worlds: { humanlike: { enabled: false }, [WORLD_ID]: cfg } }));
-  save({ enabled: true, activePack: 'new-b', packsRoot: '' });
+  save({ enabled: true, activePack: initialPack, packsRoot: '' });
   async function boot(mode: BootMode = 'ok') {
     const cfg = read();
+    let failedOnce = false;
     const world = new HumanlikeRemakeWorld({ botDir, dataDir, packageDir: botDir, timezone: 'UTC', cfg,
       persist: (patch: object) => {
         const before = read();
         Object.assign(cfg, patch);
-        if (mode === 'fail') throw new Error('磁盘不可写');
+        if (mode === 'fail' || (mode === 'fail-once' && !failedOnce)) {
+          failedOnce = true;
+          throw new Error('磁盘不可写');
+        }
         const next = { ...before, ...patch };
         if (mode === 'race' || mode === 'after-race') (next as Record<string, unknown>).unrelated = true;
         if (mode === 'revert-all') save(before);
@@ -554,4 +559,91 @@ test('切包时另一写入只改回包名：报错后人工确认基线，挂�
   assert.equal(h.cfg.activePack, 'new-b');
   assert.deepEqual(await h.mounted(), ['new-b']);
   assert.doesNotMatch(JSON.stringify(await h.call('list')), /基线异常/);
+});
+
+/* ── CodeRabbit 对 PR #135 新头的 4 条 Minor ───────────────────── */
+
+test('磁盘配置省略 activePack 时按宿主默认包解析，显式空串仍为空选（CR-01）', async t => {
+  for (const scenario of ['omitted', 'explicit-empty'] as const) {
+    const botDir = tempDir('default-pack-');
+    t.after(() => rmSync(botDir, { recursive: true, force: true }));
+    const dataDir = join(botDir, 'data');
+    const dir = join(dataDir, 'humanlike-remake');
+    mkdirSync(dir, { recursive: true });
+    writePack(join(dir, 'packs'), { id: 'humanlike-default', version: '1.0.0' });
+    const file = join(botDir, 'config.json');
+    const write = (value: object) =>
+      writeFileSync(file, JSON.stringify({ worlds: { humanlike: { enabled: false }, [WORLD_ID]: value } }));
+    write(scenario === 'omitted' ? { enabled: true } : { enabled: true, activePack: '' });
+    // 宿主把默认段合并进 ctx.cfg：省略 activePack 时内存里的有效值是默认包。
+    const cfg = { enabled: true, activePack: 'humanlike-default', packsRoot: '' };
+    const world = new HumanlikeRemakeWorld({
+      botDir, dataDir, packageDir: botDir, timezone: 'UTC', cfg,
+      persist: (patch: { activePack: string; compositionMigrated?: boolean }) => {
+        const current = JSON.parse(readFileSync(file, 'utf8')).worlds[WORLD_ID] as Record<string, unknown>;
+        write({ ...current, ...patch });
+        Object.assign(cfg, patch);
+      },
+    });
+    await world.start(makeFakeHost());
+    t.after(async () => { await world.stop(); });
+    const before = await world.webUi().invoke!('desk', 'snapshot', []) as {
+      facts: { pack?: { id: string } };
+    };
+    assert.equal(before.facts.pack?.id, 'humanlike-default', scenario);
+    await world.webUi().invoke!('authorization', 'acceptBaseline', []);
+    const after = await world.webUi().invoke!('desk', 'snapshot', []) as {
+      facts: { pack?: { id: string; version: string }; baselineState: string };
+    };
+    if (scenario === 'omitted') {
+      assert.equal(cfg.activePack, 'humanlike-default', scenario);
+      assert.deepEqual(after.facts.pack, { id: 'humanlike-default', version: '1.0.0' }, scenario);
+    } else {
+      assert.equal(cfg.activePack, '', scenario);
+      assert.equal(after.facts.pack, undefined, scenario);
+    }
+    assert.equal(after.facts.baselineState, 'ok', scenario);
+  }
+});
+
+test('确认基线时按磁盘同步 packsRoot，挂载来自被接受的包根（CR-02）', async t => {
+  const f = await fixture(t);
+  writePack(join(f.dataDir, 'alternative'), { id: 'new-b', version: '2.0.0' });
+  const h = await f.boot();
+  assert.deepEqual(await h.mounted(), ['old-a']);
+  f.save({ ...f.read(), activePack: 'new-b', packsRoot: 'alternative' });
+  await h.world.webUi().invoke!('authorization', 'acceptBaseline', []);
+  assert.equal(h.cfg.packsRoot, 'alternative');
+  const snap = await h.world.webUi().invoke!('desk', 'snapshot', []) as {
+    facts: { pack?: { id: string; version: string }; baselineState: string };
+  };
+  assert.equal(snap.facts.baselineState, 'ok');
+  assert.deepEqual(snap.facts.pack, { id: 'new-b', version: '2.0.0' });
+  assert.equal(f.read().activePack, 'new-b');
+  assert.equal(f.read().packsRoot, 'alternative');
+  assert.doesNotMatch(JSON.stringify(await h.call('list')), /基线异常/);
+});
+
+test('瞬时迁移失败后卸载旧档主包写入迁移标记，重启不再恢复已删包（CR-03）', async t => {
+  const f = await fixture(t, 'old-a', true, 'old-a');
+  const h = await f.boot('fail-once');
+  assert.deepEqual(await h.mounted(), []);
+  assert.equal(f.read().activePack, 'old-a');
+  assert.equal(f.read().compositionMigrated, undefined);
+  const plan = await h.call('uninstallPlan', { packId: 'old-a' }) as {
+    ok: boolean; preview: { token: string; clearsSelection: boolean };
+  };
+  assert.equal(plan.ok, true);
+  assert.equal(plan.preview.clearsSelection, true);
+  const result = await h.call('uninstallApply', { token: plan.preview.token }) as {
+    ok: boolean; reason?: string;
+  };
+  assert.equal(result.ok, true, result.reason ?? '');
+  assert.equal(f.read().activePack, '');
+  assert.equal(f.read().compositionMigrated, true);
+  assert.equal(existsSync(join(f.dataDir, WORLD_ID, 'packs', 'old-a')), false);
+  await h.world.stop();
+  const restarted = await f.boot();
+  assert.equal(f.read().activePack, '');
+  assert.deepEqual(await restarted.mounted(), []);
 });
