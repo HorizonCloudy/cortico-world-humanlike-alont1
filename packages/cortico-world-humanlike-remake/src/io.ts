@@ -8,7 +8,7 @@ import { dirname } from 'node:path';
 import { messageOf } from './util.ts';
 
 type JsonReadResult =
-  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: true; readonly value: unknown; readonly text: string }
   | { readonly ok: false; readonly missing: boolean; readonly reason: string };
 
 export function readJsonFile(path: string): JsonReadResult {
@@ -20,7 +20,7 @@ export function readJsonFile(path: string): JsonReadResult {
     return { ok: false, missing, reason: `读不到 ${path}：${messageOf(error)}` };
   }
   try {
-    return { ok: true, value: JSON.parse(text) as unknown };
+    return { ok: true, value: JSON.parse(text) as unknown, text };
   } catch (error) {
     return { ok: false, missing: false, reason: `${path} 不是合法 JSON：${messageOf(error)}` };
   }

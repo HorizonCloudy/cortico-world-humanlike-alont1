@@ -303,3 +303,176 @@ test('回执容量：只剩一条未决的收尾预算时，两种人工结论�
     assert.ok(statSync(h.path).size <= fullBytes.used);
   }
 });
+
+test('回执脱敏：存量超额时仍能清除正文，不新增写入、不丢去重与审计', (t) => {
+  const h = fixture(t);
+  for (const [id, text] of [['a', 'original-a'], ['b', 'original-b']] as const) {
+    const base = write(id);
+    h.receipts.transition(base, running);
+    h.receipts.transition(base, { status: 'succeeded', summary: `摘要 ${text}`, text });
+  }
+  const before = readFileSync(h.path, 'utf8');
+  const tight = h.open({ limits: { writes: 1 } });
+  assert.match(tight.capacity().over ?? '', /已有记录超过写入名额/);
+  const preview = tight.previewRedact((row) => row.text.startsWith('original-'), '-');
+  assert.equal(preview.matched, 2);
+  assert.equal(preview.blocked, undefined, '脱敏缩短正文，不扩大任何受限用量');
+  assert.equal(tight.redact((row) => row.text.startsWith('original-'), '-'), 2);
+  const reopened = h.open({ limits: { writes: 1 } });
+  assert.equal(reopened.capacity().writes.used, 2, '写入保护数没有因脱敏改变');
+  assert.match(reopened.capacity().over ?? '', /已有记录超过写入名额/, '脱敏不会掩盖存量超额');
+  assert.deepEqual(
+    reopened.all().map((row) => [row.operationId, row.status, row.summary, row.text, row.dedupeKey]),
+    [['a', 'succeeded', '-', '-', 'key-a'], ['b', 'succeeded', '-', '-', 'key-b']],
+  );
+  const after = readFileSync(h.path, 'utf8');
+  assert.doesNotMatch(after, /original-a|original-b/);
+  assert.equal(JSON.parse(after).version, 3);
+  assert.ok(after.length <= before.length);
+  const journal = new OperationJournal({ receipts: reopened, clock: h.clock, write: (_, __, save) => save() });
+  assert.equal(journal.replay(write('a'))?.text, '-');
+  assert.equal(journal.duplicate({ ...write('a'), operationId: 'a-new' })?.text, '-');
+  const restored = h.open({ limits: { writes: 2 } });
+  assert.equal(restored.capacity().over, undefined);
+  assert.deepEqual(restored.all().map((row) => row.text), ['-', '-']);
+});
+
+test('回执脱敏：未决存量超额（降档）仍可脱敏，原号与换号都读不到旧正文', (t) => {
+  const h = fixture(t);
+  h.receipts.transition(write('remember'), {
+    status: 'succeeded', summary: '写了暗号风铃草', text: '记好了 [m1]：暗号是风铃草',
+  });
+  for (const id of ['p1', 'p2', 'p3']) h.receipts.transition(read(id), running);
+  const tight = h.open({ limits: { pending: 2 } });
+  assert.match(tight.capacity().over ?? '', /已有未决记录超过未决名额（3 \/ 2）/);
+  assert.equal(tight.previewRedact((row) => row.text.includes('风铃草'), '[已删除]').blocked, undefined);
+  assert.equal(tight.redact((row) => row.text.includes('风铃草'), '[已删除]'), 1);
+  assert.match(tight.capacity().over ?? '', /已有未决记录超过未决名额（3 \/ 2）/, '同一实例脱敏后仍报存量超额');
+  const reopened = h.open({ limits: { pending: 2 } });
+  assert.equal(reopened.get('s', 'remember')?.text, '[已删除]');
+  assert.equal(reopened.capacity().pending.used, 3, '脱敏不释放未决名额');
+  assert.match(reopened.capacity().over ?? '', /已有未决记录超过未决名额（3 \/ 2）/);
+  const journal = new OperationJournal({ receipts: reopened, clock: h.clock, write: (_, __, save) => save() });
+  for (const reply of [
+    journal.replay(write('remember')),
+    journal.duplicate({ ...write('remember'), operationId: 'new' }),
+  ]) {
+    assert.equal(reply?.text, '[已删除]');
+    assert.doesNotMatch(reply?.text ?? '', /风铃草|m1/);
+  }
+  assert.doesNotMatch(readFileSync(h.path, 'utf8'), /风铃草/);
+  const restored = h.open({ limits: { pending: 3 } });
+  assert.equal(restored.capacity().over, undefined);
+  assert.equal(restored.get('s', 'remember')?.text, '[已删除]');
+});
+
+test('回执脱敏：存量超额时占位符反而变长会被拒，并指出未清除条数与可重试', (t) => {
+  const h = fixture(t);
+  for (const id of ['a', 'b']) {
+    h.receipts.transition(write(id), { status: 'succeeded', summary: 'x', text: 'x' });
+  }
+  const used = h.open().capacity();
+  const tight = h.open({ limits: { fullBytes: used.fullBytes.used } });
+  assert.equal(tight.capacity().over, undefined, '刚好满额时还不是超额状态');
+  const marker = '【已删除：这段占位符明显更长】';
+  const preview = tight.previewRedact((row) => row.text === 'x', marker);
+  assert.equal(preview.matched, 2);
+  assert.match(preview.blocked ?? '', /完整记录空间/);
+  const before = readFileSync(h.path, 'utf8');
+  assert.throws(
+    () => tight.redact((row) => row.text === 'x', marker),
+    /命中 2 条回执正文尚未清除（.*完整记录空间.*）；恢复容量或排除写入故障后可重试/,
+  );
+  assert.equal(readFileSync(h.path, 'utf8'), before, '被拒时不改盘');
+  assert.equal(h.open().get('s', 'a')?.text, 'x');
+});
+
+test('回执脱敏：写盘失败如实报告未清除，恢复后可重试成功', (t) => {
+  const h = fixture(t);
+  h.receipts.transition(write('a'), { status: 'succeeded', summary: '暗号风铃草', text: '暗号风铃草' });
+  renameSync(h.path, h.path + '.saved');
+  mkdirSync(h.path);
+  assert.throws(
+    () => h.receipts.redact((row) => row.text.includes('风铃草'), '[已删除]'),
+    /尚未清除.*可重试/,
+  );
+  rmSync(h.path, { recursive: true });
+  renameSync(h.path + '.saved', h.path);
+  assert.equal(h.receipts.redact((row) => row.text.includes('风铃草'), '[已删除]'), 1);
+  assert.equal(h.open().get('s', 'a')?.text, '[已删除]');
+});
+
+test('回执脱敏：超额时不改精简记录，只脱敏仍有正文的命中行', (t) => {
+  const h = fixture(t, { limit: 1 });
+  h.receipts.transition(write('a'), { status: 'succeeded', summary: '暗号风铃草甲', text: '暗号风铃草甲' });
+  h.receipts.transition(write('b'), { status: 'succeeded', summary: '暗号风铃草乙', text: '暗号风铃草乙' });
+  const tight = h.open({ limit: 1, limits: { writes: 1 } });
+  assert.match(tight.capacity().over ?? '', /已有记录超过写入名额/);
+  assert.equal(tight.redact((row) => row.text.includes('风铃草') || row.compact === true, '[已删除]'), 1);
+  const reopened = h.open({ limit: 1, limits: { writes: 1 } });
+  assert.equal(reopened.get('s', 'a')?.compact, true);
+  assert.equal(reopened.get('s', 'b')?.text, '[已删除]');
+});
+
+test('回执合并：重挂后的新实例写入与核对审计，不被旧实例缓存的晚到收尾覆盖', (t) => {
+  for (const late of [
+    { status: 'succeeded', summary: '迟到的成功', text: '迟到的成功' },
+    { status: 'failed', summary: '迟到的失败', text: '迟到的失败' },
+    { status: 'unknown', summary: '迟到的未知', text: '迟到的未知', error: '迟到' },
+  ] as const) {
+    const h = fixture(t, { limit: 5 });
+    h.receipts.transition(write('old'), running);
+    h.receipts.transition(read('late'), running);
+    h.receipts.all();
+    const fresh = h.open({ limit: 5 });
+    const review = fresh.review(fresh.get('s', 'old')!, 'not-executed');
+    fresh.transition(write('new'), { status: 'succeeded', summary: '新写入', text: '新写入' });
+    h.receipts.transition(read('late'), late);
+    const reopened = h.open({ limit: 5 });
+    assert.deepEqual(reopened.recentReviews(), [review], `${late.status}：核对审计不能减少`);
+    assert.equal(reopened.get('s', 'old')?.reviewId, review.id);
+    assert.equal(reopened.get('s', 'old')?.status, 'failed');
+    assert.equal(reopened.get('s', 'new')?.status, 'succeeded');
+    assert.equal(reopened.get('s', 'late')?.status, late.status);
+    assert.deepEqual(h.receipts.all(), reopened.all(), '旧实例缓存同步到合并后的最新账本');
+    assert.throws(() => h.receipts.transition(write('old'), late), /已有终态|拒绝覆盖/, '终态不被旧实例覆盖');
+    assert.deepEqual(h.open({ limit: 5 }).all(), reopened.all(), '拒绝覆盖时磁盘不变');
+  }
+});
+
+test('回执合并：旧实例脱敏也按操作合并，不丢掉新实例刚写入的记录', (t) => {
+  const h = fixture(t);
+  h.receipts.transition(write('secret'), { status: 'succeeded', summary: '暗号风铃草', text: '暗号风铃草' });
+  h.receipts.all();
+  const fresh = h.open();
+  fresh.transition(read('new'), success);
+  assert.equal(h.receipts.redact((row) => row.text.includes('风铃草'), '[已删除]'), 1);
+  const reopened = h.open();
+  assert.equal(reopened.get('s', 'new')?.status, 'succeeded');
+  assert.equal(reopened.get('s', 'secret')?.text, '[已删除]');
+});
+
+test('回执容量：刚好满额可结单；存量已超额要先恢复原容量并拒绝结单与写入', (t) => {
+  const full = fixture(t, { limits: { pending: 2 } });
+  full.receipts.transition(read('p1'), running);
+  full.receipts.transition(read('p2'), running);
+  assert.equal(full.receipts.capacity().over, undefined);
+  assert.equal(full.receipts.capacity().pending.remaining, 0);
+  const review = full.receipts.review(full.receipts.get('s', 'p1')!, 'not-executed');
+  assert.equal(full.receipts.capacity().pending.used, 1);
+  assert.equal(full.receipts.get('s', 'p1')?.reviewId, review.id);
+
+  const over = fixture(t);
+  for (const id of ['p1', 'p2', 'p3']) over.receipts.transition(read(id), running);
+  const tight = over.open({ limits: { pending: 2 } });
+  const message = tight.capacity().over ?? '';
+  assert.match(message, /已有未决记录超过未决名额（3 \/ 2）/);
+  assert.match(message, /回执容量倍数/);
+  assert.doesNotMatch(message, /请先核对/, '存量超额时不能建议先核对（结单也会被拒）');
+  assert.throws(() => tight.review(tight.get('s', 'p1')!, 'not-executed'), /已有未决记录超过未决名额/);
+  assert.throws(() => tight.transition(read('p4'), running), /已有未决记录超过未决名额/);
+  const restored = over.open({ limits: { pending: 3 } });
+  assert.equal(restored.capacity().over, undefined);
+  restored.review(restored.get('s', 'p1')!, 'executed');
+  assert.equal(over.open().get('s', 'p1')?.reviewId !== undefined, true);
+});

@@ -106,6 +106,54 @@ export function receiptIndex(receipts: readonly unknown[], reviews: readonly unk
   return { purpose: 'humanlike-remake/receipts/v3', receipts, reviews };
 }
 
+export interface PrepareOptions {
+  /**
+   * 判定的是当前已载入的账本而不是一次新写入：超额来自存量（降档或旧档超预算），
+   * 文案要指向恢复容量，不能建议「先核对待处理的操作」——超额时结单也会被拒。
+   */
+  readonly current?: boolean;
+}
+
+/** 刚好满额时下一次写入的提示；存量已超额时恢复容量的提示。 */
+function overReason(
+  scale: number,
+  current: boolean,
+  unresolved: number,
+  writes: number,
+  compactBytes: number,
+  fullBytes: number,
+  limit: ReceiptLimits,
+): string | undefined {
+  const reason = current
+    ? unresolved > limit.pending
+      ? `已有未决记录超过未决名额（${unresolved} / ${limit.pending}）`
+      : writes > limit.writes
+        ? `已有记录超过写入名额（${writes} / ${limit.writes}）`
+        : compactBytes > limit.compactBytes
+          ? `已有精简记录超过精简记录空间（${compactBytes} / ${limit.compactBytes} 字节）`
+          : fullBytes > limit.fullBytes
+            ? `已有记录超过完整记录空间（${fullBytes} / ${limit.fullBytes} 字节）`
+            : undefined
+    : unresolved > limit.pending
+      ? '未决名额不足，请先核对待处理的操作'
+      : writes > limit.writes
+        ? '写入名额不足'
+        : compactBytes > limit.compactBytes
+          ? '精简记录空间不足'
+          : fullBytes > limit.fullBytes
+            ? '完整记录空间不足，无法为操作收尾'
+            : undefined;
+  if (reason === undefined) return undefined;
+  const hint = current
+    ? scale === 4
+      ? '。已达最高容量，仍可查询回执；超额期间暂停新执行与结单。'
+      : '。请恢复原「回执容量倍数」或在宿主配置中调高后重启。'
+    : scale === 4
+      ? '。已达最高容量，仍可查询回执。'
+      : '。可在宿主配置中调高「回执容量倍数」并重启。';
+  return reason + hint;
+}
+
 export class ReceiptEncoder {
   private readonly cache = new WeakMap<Receipt, Encoded>();
 
@@ -147,7 +195,7 @@ export class ReceiptEncoder {
     return encoded;
   }
 
-  prepare(rows: readonly Receipt[], reviews: readonly ReceiptReview[]) {
+  prepare(rows: readonly Receipt[], reviews: readonly ReceiptReview[], options: PrepareOptions = {}) {
     const encoded = rows.map((item) => this.encode(item));
     const audit = reviews.map((entry) => this.integrity?.sign({ ...entry }) ?? entry);
     const index = this.integrity?.mac(receiptIndex(
@@ -169,17 +217,12 @@ export class ReceiptEncoder {
       if (row.compact) compact++;
     }
     const limit = this.limits;
-    const reason = unresolved > limit.pending ? '未决名额不足，请先核对待处理的操作'
-      : writes > limit.writes ? '写入名额不足'
-      : compactBytes > limit.compactBytes ? '精简记录空间不足'
-      : fullBytes > limit.fullBytes ? '完整记录空间不足，无法为操作收尾'
-      : undefined;
+    const current = options.current === true;
     const capacity: ReceiptCapacity = {
       scale: this.scale, full: rows.length - compact - unresolved, compact,
       writes: quota(writes, limit.writes), pending: quota(unresolved, limit.pending),
       compactBytes: quota(compactBytes, limit.compactBytes), fullBytes: quota(fullBytes, limit.fullBytes),
-      over: reason === undefined ? undefined : reason + (this.scale === 4
-        ? '。已达最高容量，仍可查询回执。' : '。可在宿主配置中调高「回执容量倍数」并重启。'),
+      over: overReason(this.scale, current, unresolved, writes, compactBytes, fullBytes, limit),
     };
     return {
       capacity: Object.freeze(capacity),

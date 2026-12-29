@@ -67,14 +67,19 @@ export class DeletionCascade {
   preview(request: DeletionRequest): DeletionPreview {
     const needles = needlesOf(request);
     const tombstones = request.records.length;
-    const receipts = this.receipts
-      .all()
-      .filter((receipt) => !receipt.compact && matches(needles, receipt.text, receipt.summary, receipt.error ?? '')).length;
+    // 用账本最新状态判断能否立即清除：超额时只允许不扩大占用的收缩式写回。
+    const receiptMatch = this.receipts.previewRedact(
+      (receipt) => matches(needles, receipt.text, receipt.summary, receipt.error ?? ''),
+      REDACTED_MARKER,
+    );
+    const receipts = receiptMatch.matched;
+    const receiptNote = receiptMatch.blocked === undefined ? undefined
+      : `回执：${receipts} 条命中正文当前无法立即清除（${receiptMatch.blocked}）；恢复容量后可重试删除`;
     const { queue, history, reason } = this.proactive.previewRedaction((text) => matches(needles, text));
     const time = this.timeRules?.previewScopes(scopesOf(request)) ?? { removed: 0, refusals: [] };
     const canRecord = this.tombstones.canRecord();
     const refusal = canRecord.ok
-      ? [reason, ...time.refusals].filter((item): item is string => item !== undefined).join('；')
+      ? [reason, receiptNote, ...time.refusals].filter((item): item is string => item !== undefined).join('；')
       : canRecord.reason;
     return {
       tombstones,

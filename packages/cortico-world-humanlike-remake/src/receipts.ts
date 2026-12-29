@@ -12,8 +12,9 @@
  * 文件读不了或有损坏记录时拒绝执行（无法确认是否重复），而不是当作空账本；
  * 读失败不缓存：文件修好后下一次调用会重新读。
  */
-import { createHmac, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { ToolRef } from './identity.ts';
 import { readJsonFile, writeJsonData } from './io.ts';
@@ -26,7 +27,7 @@ import {
   isIntegrityMarker,
   type RecordIntegrity,
 } from './integrity.ts';
-import { isRecord, optionalString } from './util.ts';
+import { isRecord, messageOf, optionalString, stableJson } from './util.ts';
 
 /** 去重键比对：升级前的回执存的是裸散列，仍认它，避免升级后重复执行副作用。 */
 export const sameDedupe = (base: ReceiptBase, key: string): boolean =>
@@ -173,6 +174,92 @@ export function replayText(receipt: Receipt): string {
   return `上一次调用${policy.label}（${why}）。${policy.replay}`;
 }
 
+/**
+ * 待核对列表交给页面的行版本：只由记录身份字段派生，拿到它也无法还原出 dedupeKey。
+ * 旧行被轮换、同一会话与操作号被新工具复用时，新行的身份字段不同，旧页版本必然失配。
+ */
+export function receiptVersion(row: Receipt): string {
+  return createHash('sha256')
+    .update('humanlike-remake/receipt-row/v1\0')
+    .update(stableJson([
+      row.sessionId, row.operationId, row.dedupeKey, row.replayScope ?? null,
+      row.createdAt, row.updatedAt, row.status, row.access ?? null, row.compact === true,
+      row.reviewId ?? null, row.tool,
+    ]))
+    .digest('hex');
+}
+
+interface LedgerState {
+  readonly entries: Map<string, Receipt>;
+  readonly reviews: readonly ReceiptReview[];
+  readonly legacy: boolean;
+  readonly sawSigned: boolean;
+  /** 读取时的原始文本；文件缺失为 null。提交前用它核对磁盘没有被其他写入方改过。 */
+  readonly raw: string | null;
+}
+
+interface Prepared {
+  readonly entries: Map<string, Receipt>;
+  readonly reviews: readonly ReceiptReview[];
+  readonly capacity: ReceiptCapacity;
+  readonly serialize: () => Buffer;
+}
+
+interface Change<T> {
+  readonly prepared?: Prepared;
+  readonly shrinkOnly?: boolean;
+  readonly result: T;
+}
+
+/** 脱敏只能改正文相关字段：身份、状态、去重与审计引用一个都不许变。 */
+function rowFacts(row: Receipt): Omit<Receipt, 'summary' | 'text' | 'error'> {
+  const { summary: _summary, text: _text, error: _error, ...facts } = row;
+  return facts;
+}
+
+/** 受限用量都不增长、记录身份与审计不变，才算「收缩式脱敏写回」。 */
+function shrinkAllowed(
+  state: LedgerState, prior: ReceiptCapacity,
+  nextEntries: Map<string, Receipt>, nextReviews: readonly ReceiptReview[], next: ReceiptCapacity,
+): boolean {
+  if (next.writes.used > prior.writes.used || next.pending.used > prior.pending.used) return false;
+  if (next.compactBytes.used > prior.compactBytes.used || next.fullBytes.used > prior.fullBytes.used) return false;
+  if (next.full !== prior.full || next.compact !== prior.compact) return false;
+  if (!isDeepStrictEqual(state.reviews, nextReviews)) return false;
+  if (nextEntries.size !== state.entries.size) return false;
+  const before = [...state.entries.values()];
+  const after = [...nextEntries.values()];
+  for (let index = 0; index < before.length; index += 1) {
+    const one = before[index]!;
+    const other = after[index]!;
+    if (!isDeepStrictEqual(rowFacts(one), rowFacts(other))) return false;
+  }
+  return true;
+}
+
+// 同进程内按账本路径串行提交：多个 World 实例指向同一文件时依次「读最新 → 合并 → 写」。
+const committingPaths = new Set<string>();
+
+function withLedgerLock<T>(path: string, body: () => T): T {
+  const key = resolve(path);
+  if (committingPaths.has(key)) throw new Error('回执账本正在提交，请稍后重试');
+  committingPaths.add(key);
+  try {
+    return body();
+  } finally {
+    committingPaths.delete(key);
+  }
+}
+
+/** 提交前再读一次原始文本：另一进程在本次读取与替换之间改过账本就别覆盖，交给上层重读合并。 */
+function rawStill(path: string, expected: string | null): boolean {
+  try {
+    return readFileSync(path, 'utf8') === expected;
+  } catch (error) {
+    return expected === null && (error as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+}
+
 export interface ReceiptStoreOptions {
   /** 时间来源：transition 盖 updatedAt、首次写 createdAt。缺省系统时间。 */
   readonly now?: () => Date;
@@ -217,7 +304,7 @@ export class ReceiptStore {
 
   capacity(): ReceiptCapacity {
     this.load();
-    return this.usage ??= this.encoder.prepare([...this.entries.values()], this.reviews).capacity;
+    return this.usage ??= this.prepare(this.entries, this.reviews, true).capacity;
   }
 
   /** 当前读取错误；没有就 undefined。读失败不缓存，文件修好后这里会变回 undefined。 */
@@ -268,66 +355,100 @@ export class ReceiptStore {
   /**
    * 一次状态迁移：保留首次的 createdAt，盖上现在的 updatedAt。
    * 同一键此前属于另一次调用（去重键不同）时报错，不静默覆盖。
+   * 写前总是重读磁盘最新账本，只把这一个键合并进去：旧实例不能拿缓存覆盖新一代记录。
    */
   transition(base: ReceiptBase, patch: ReceiptPatch): Receipt {
-    this.load();
-    if (this.loadError !== undefined) throw new Error(this.loadError);
     const key = receiptKey(base.sessionId, base.operationId);
-    const prior = this.entries.get(key);
-    if (prior !== undefined && !sameDedupe(base, prior.dedupeKey)) {
-      throw new Error(`operationId ${base.operationId} 已用于另一次调用（去重键不同），拒绝覆盖回执`);
-    }
-    const at = this.now().toISOString();
-    // legacyDedupeKey 只用于比对：落盘会把裸散列（原话验证器）写回文件。
-    const { legacyDedupeKey: _legacyDedupeKey, ...identity } = base;
-    const receipt: Receipt = {
-      ...identity,
-      status: patch.status,
-      createdAt: prior?.createdAt ?? at,
-      updatedAt: at,
-      summary: patch.summary,
-      text: patch.text ?? prior?.text ?? '',
-      ...(patch.error === undefined ? {} : { error: patch.error }),
-    };
-    this.put(receipt);
-    return this.entries.get(key) ?? receipt;
+    return this.transact((state, priorCapacity) => {
+      const existing = state.entries.get(key);
+      if (existing !== undefined && !sameDedupe(base, existing.dedupeKey)) {
+        throw new Error(`operationId ${base.operationId} 已用于另一次调用（去重键不同），拒绝覆盖回执`);
+      }
+      // 终态不可被覆盖：别的实例已经结单或人工核对过，保留那条事实（含核对编号）。
+      if (existing !== undefined && isTerminal(existing.status)) {
+        throw new Error('已有终态或去重键不同，拒绝覆盖回执');
+      }
+      if (priorCapacity.over !== undefined) throw new ReceiptCapacityError(priorCapacity.over);
+      const at = this.now().toISOString();
+      // legacyDedupeKey 只用于比对：落盘会把裸散列（原话验证器）写回文件。
+      const { legacyDedupeKey: _legacyDedupeKey, ...identity } = base;
+      const receipt: Receipt = {
+        ...identity,
+        status: patch.status,
+        createdAt: existing?.createdAt ?? at,
+        updatedAt: at,
+        summary: patch.summary,
+        text: patch.text ?? existing?.text ?? '',
+        ...(patch.error === undefined ? {} : { error: patch.error }),
+      };
+      const { prepared, stored } = this.planRow(state, priorCapacity, key, receipt, existing);
+      return { prepared, result: stored };
+    });
   }
 
   /**
    * 新增或更新一条；同一键只留一条。
-   * 先写盘、成功后才改内存：写盘失败时账本仍是上一条状态，不会留下「幽灵执行中」。
+   * 先读磁盘最新账本、合并、写盘成功后才交换内存：写盘失败时账本仍是上一条状态，不会留下「幽灵执行中」。
    */
   put(receipt: Receipt): void {
-    this.load();
-    if (this.loadError !== undefined) throw new Error(this.loadError);
     const key = receiptKey(receipt.sessionId, receipt.operationId);
-    const existing = this.entries.get(key);
-    if (existing !== undefined && (isTerminal(existing.status) || existing.dedupeKey !== receipt.dedupeKey)) {
-      throw new Error('已有终态或去重键不同，拒绝覆盖回执');
-    }
-    // 不允许借下一次写入触发裁剪来掩盖旧档超额。降档也保持原件可查。
-    const over = this.capacity().over;
-    if (over) throw new ReceiptCapacityError(over);
-    try {
-      this.saveRow(receipt);
-    } catch (error) {
-      // running 已经预留短收尾。只有超长结果才走这里，磁盘或写权失败仍按原路径上报。
-      if (!(error instanceof ReceiptCapacityError) || !existing || receipt.status === 'running') throw error;
-      this.saveRow(shortResult(receipt));
-    }
+    this.transact((state, priorCapacity) => {
+      const existing = state.entries.get(key);
+      if (existing !== undefined && (isTerminal(existing.status) || existing.dedupeKey !== receipt.dedupeKey)) {
+        throw new Error('已有终态或去重键不同，拒绝覆盖回执');
+      }
+      // 不允许借下一次写入触发裁剪来掩盖旧档超额。降档也保持原件可查。
+      if (priorCapacity.over !== undefined) throw new ReceiptCapacityError(priorCapacity.over);
+      const { prepared } = this.planRow(state, priorCapacity, key, receipt, existing);
+      return { prepared, result: undefined };
+    });
   }
 
   /**
    * 删除级联的脱敏：命中的回执只保留 id、状态、时间与工具身份，
    * 正文、摘要与错误原因换成占位符。返回脱敏条数。
    * 账本读不了时抛错（级联据此如实报告，不假装脱敏成功）。
+   *
+   * 存量已超额（降档或旧档超预算）时仍允许一次受控写回：不新增写入、不扩大任何受限用量、
+   * 保留全部去重与审计字段。放不下就拒绝，并明确指出仍有几条未清除、可恢复容量后重试。
    */
   redact(match: (receipt: Receipt) => boolean, marker: string): number {
-    this.load();
-    if (this.loadError !== undefined) throw new Error(this.loadError);
+    let hit = 0;
+    try {
+      return this.transact((state) => {
+        let changed = 0;
+        const next = new Map(state.entries);
+        for (const [key, receipt] of state.entries) {
+          if (receipt.compact || !match(receipt)) continue;
+          if (receipt.text === marker && receipt.summary === marker) continue;
+          changed += 1;
+          next.set(key, snapshotOf({
+            ...receipt, summary: marker, text: marker,
+            ...(receipt.error === undefined ? {} : { error: marker }),
+          }));
+        }
+        hit = changed;
+        if (changed === 0) return { result: 0 };
+        return { prepared: this.prepare(next, state.reviews), shrinkOnly: true, result: changed };
+      });
+    } catch (error) {
+      const detail = messageOf(error);
+      const which = hit > 0 ? `命中 ${hit} 条回执正文尚未清除` : '命中的回执正文尚未清除';
+      throw new Error(`${which}（${detail}）；恢复容量或排除写入故障后可重试`);
+    }
+  }
+
+  /**
+   * 只读预检：按磁盘最新账本统计会被脱敏的条数，并判断当前容量下能否立即写回。
+   * 不写盘、不改缓存；仍删不掉时由删除预览指出哪份副本未清理。
+   */
+  previewRedact(match: (receipt: Receipt) => boolean, marker: string): { readonly matched: number; readonly blocked?: string } {
+    const read = this.readLedgerState();
+    if ('error' in read) return { matched: 0, blocked: read.error };
+    const state = read.state;
     let changed = 0;
-    const next = new Map(this.entries);
-    for (const [key, receipt] of this.entries) {
+    const next = new Map(state.entries);
+    for (const [key, receipt] of state.entries) {
       if (receipt.compact || !match(receipt)) continue;
       if (receipt.text === marker && receipt.summary === marker) continue;
       changed += 1;
@@ -336,9 +457,13 @@ export class ReceiptStore {
         ...(receipt.error === undefined ? {} : { error: marker }),
       }));
     }
-    if (changed === 0) return 0;
-    this.persist(next);
-    return changed;
+    if (changed === 0) return { matched: 0 };
+    const prior = this.prepare(state.entries, state.reviews, true).capacity;
+    const candidate = this.prepare(next, state.reviews).capacity;
+    if (candidate.over !== undefined && !shrinkAllowed(state, prior, next, state.reviews, candidate)) {
+      return { matched: changed, blocked: prior.over ?? candidate.over };
+    }
+    return { matched: changed };
   }
 
   recentReviews(): ReceiptReview[] {
@@ -349,51 +474,45 @@ export class ReceiptStore {
 
   /** 人工结单前重新校验磁盘上的整份记录，防止旧预览覆盖后来补入或修复的账本。 */
   assertCurrent(): void {
-    const disk = new ReceiptStore(this.path, { integrity: this.integrity });
-    const problem = disk.error();
-    if (problem) throw new Error(problem);
-    if (!isDeepStrictEqual(this.entries, disk.entries) || !isDeepStrictEqual(this.reviews, disk.reviews)) {
+    const read = this.readLedgerState();
+    if ('error' in read) throw new Error(read.error);
+    const fresh = read.state;
+    if (!isDeepStrictEqual(this.entries, fresh.entries) || !isDeepStrictEqual(this.reviews, fresh.reviews)) {
+      // 磁盘已经更新：同步进程内缓存，方便用户重新载入后看到最新记录。
+      this.adopt(fresh, fresh.entries, fresh.reviews, fresh.legacy);
       throw new Error('回执账本已变化，请重新载入后核对');
     }
   }
 
-  /** 由管理面板在写权闸内调用。结果、核对编号和审计共用一次原子替换。 */
+  /**
+   * 由管理面板在写权闸内调用。结果、核对编号和审计共用一次原子替换。
+   * 在磁盘最新账本上核对「这条未决记录仍是预览时那一条」后再合并，保留其他实例的写入与审计。
+   */
   review(row: Receipt, decision: ReceiptReview['decision']): ReceiptReview {
-    if (row !== this.get(row.sessionId, row.operationId) || (row.status !== 'running' && row.status !== 'unknown')) {
-      throw new Error('未决记录已变化，请重新核对');
-    }
-    const over = this.capacity().over;
-    if (over) throw new ReceiptCapacityError(over);
-    this.assertCurrent();
-    const review = snapshotOf<ReceiptReview>({
-      id: randomUUID(), at: this.now().toISOString(), operator: 'panel',
-      tool: row.tool, previous: row.status, decision,
-    });
-    this.saveRow(reviewedReceipt(row, review), [...this.reviews, review].slice(-REVIEW_LIMIT));
-    return review;
-  }
-
-  /** 新记录移到末尾，不为长留的旧记录重建所有主键。 */
-  private saveRow(row: Receipt, reviews = this.reviews): void {
-    const next = new Map(this.entries);
     const key = receiptKey(row.sessionId, row.operationId);
-    next.delete(key);
-    next.set(key, snapshotOf(row));
-    this.trim(next);
-    this.persist(next, reviews);
-  }
-
-  /** 签名覆盖精简记录。原件替换成功后才交换内存和基线。 */
-  private persist(next: Map<string, Receipt>, reviews = this.reviews): void {
-    const snapshot = this.encoder.prepare([...next.values()], reviews);
-    if (snapshot.capacity.over) throw new ReceiptCapacityError(snapshot.capacity.over);
-    writeJsonData(this.path, snapshot.serialize());
-    this.entries = next;
-    this.reviews = reviews;
-    this.usage = snapshot.capacity;
-    this.legacy = false;
-    this.sawSigned = this.integrity !== undefined;
-    this.onWrite?.();
+    return this.transact((state, priorCapacity) => {
+      if (row !== this.get(row.sessionId, row.operationId) || (row.status !== 'running' && row.status !== 'unknown')) {
+        throw new Error('未决记录已变化，请重新核对');
+      }
+      const current = state.entries.get(key);
+      if (current === undefined || !isDeepStrictEqual(current, row)) {
+        throw new Error('未决记录已变化，请重新核对');
+      }
+      const over = priorCapacity.over;
+      if (over !== undefined) throw new ReceiptCapacityError(over);
+      const review = snapshotOf<ReceiptReview>({
+        id: randomUUID(), at: this.now().toISOString(), operator: 'panel',
+        tool: row.tool, previous: row.status, decision,
+      });
+      const next = new Map(state.entries);
+      next.delete(key);
+      next.set(key, snapshotOf(reviewedReceipt(row, review)));
+      this.trim(next);
+      const reviews = [...state.reviews, review].slice(-REVIEW_LIMIT);
+      const prepared = this.prepare(next, reviews);
+      if (prepared.capacity.over !== undefined) throw new ReceiptCapacityError(prepared.capacity.over);
+      return { prepared, result: review };
+    });
   }
 
   /** 旧档先完整校验、导入，不在升级时套用新窗口。 */
@@ -402,9 +521,167 @@ export class ReceiptStore {
     // 没有文件时不提前缓存空账本，允许之后读到补入的旧档。
     if (!existsSync(this.path)) return false;
     this.load();
-    if (this.loadError !== undefined || !this.legacy || this.capacity().over) return false;
-    this.persist(this.entries);
-    return true;
+    if (this.loadError !== undefined) return false;
+    try {
+      return this.transact((state, priorCapacity) => {
+        if (!state.legacy || priorCapacity.over !== undefined) return { result: false };
+        return { prepared: this.prepare(state.entries, state.reviews), result: true };
+      });
+    } catch (error) {
+      if (error instanceof ReceiptCapacityError) return false;
+      throw error;
+    }
+  }
+
+  /** 编码一份候选状态；current 决定超额文案指向「存量」还是「下一次写入」。 */
+  private prepare(entries: Map<string, Receipt>, reviews: readonly ReceiptReview[], current = false): Prepared {
+    const snapshot = this.encoder.prepare([...entries.values()], reviews, { current });
+    return { entries, reviews, capacity: snapshot.capacity, serialize: snapshot.serialize };
+  }
+
+  /** 交换进程内缓存；调用前磁盘内容已经确认。 */
+  private adopt(
+    state: LedgerState,
+    entries: Map<string, Receipt>,
+    reviews: readonly ReceiptReview[],
+    legacy: boolean,
+  ): void {
+    this.entries = entries;
+    this.reviews = reviews;
+    // 读写后都按当前已载入的账本重新判定容量：超额文案要区分「存量已超额」与「排除超额」。
+    this.usage = undefined;
+    this.legacy = legacy;
+    this.sawSigned = state.sawSigned;
+    this.loaded = true;
+    this.loadError = undefined;
+  }
+
+  /**
+   * 写事务：独占账本路径 → 读磁盘最新账本 → 交由 build 按本次操作合并 → 核对容量 →
+   * 核对磁盘未被其他进程改写 → 原子替换。失败不改进程内缓存；缓存只在成功后换成最新账本。
+   */
+  private transact<T>(build: (state: LedgerState, prior: ReceiptCapacity) => Change<T>): T {
+    return withLedgerLock(this.path, () => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const read = this.readLedgerState();
+        if ('error' in read) {
+          this.loadError = read.error;
+          this.loaded = false;
+          throw new Error(read.error);
+        }
+        const state = read.state;
+        const priorCapacity = this.prepare(state.entries, state.reviews, true).capacity;
+        const outcome = build(state, priorCapacity);
+        if (outcome.prepared === undefined) {
+          this.adopt(state, state.entries, state.reviews, state.legacy);
+          return outcome.result;
+        }
+        const prepared = outcome.prepared;
+        if (outcome.shrinkOnly === true) {
+          if (prepared.capacity.over !== undefined &&
+            !shrinkAllowed(state, priorCapacity, prepared.entries, prepared.reviews, prepared.capacity)) {
+            throw new ReceiptCapacityError(priorCapacity.over ?? prepared.capacity.over);
+          }
+        } else if (priorCapacity.over !== undefined) {
+          throw new ReceiptCapacityError(priorCapacity.over);
+        } else if (prepared.capacity.over !== undefined) {
+          throw new ReceiptCapacityError(prepared.capacity.over);
+        }
+        if (!rawStill(this.path, state.raw)) continue;
+        writeJsonData(this.path, prepared.serialize());
+        this.entries = prepared.entries;
+        this.reviews = prepared.reviews;
+        this.usage = undefined;
+        this.legacy = false;
+        this.sawSigned = this.integrity !== undefined;
+        this.loaded = true;
+        this.loadError = undefined;
+        this.onWrite?.();
+        return outcome.result;
+      }
+      throw new Error('回执账本正被其他写入方修改，请稍后重试');
+    });
+  }
+
+  /** 在最新账本上规划单行写入：候选超额时，已有未决的长结果退回短收尾；其余情况如实拒绝。 */
+  private planRow(
+    state: LedgerState,
+    priorCapacity: ReceiptCapacity,
+    key: string,
+    receipt: Receipt,
+    existing: Receipt | undefined,
+  ): { readonly prepared: Prepared; readonly stored: Receipt } {
+    const attempt = (row: Receipt): Prepared => {
+      const next = new Map(state.entries);
+      next.delete(key);
+      next.set(key, snapshotOf(row));
+      this.trim(next);
+      return this.prepare(next, state.reviews);
+    };
+    let row = receipt;
+    let prepared = attempt(row);
+    if (prepared.capacity.over !== undefined) {
+      // running 已经预留短收尾。只有超长结果才走这里，磁盘或写权失败仍按原路径上报。
+      if (!existing || row.status === 'running') throw new ReceiptCapacityError(prepared.capacity.over);
+      row = shortResult(row);
+      prepared = attempt(row);
+      if (prepared.capacity.over !== undefined) throw new ReceiptCapacityError(prepared.capacity.over);
+    }
+    return { prepared, stored: prepared.entries.get(key) ?? snapshotOf(row) };
+  }
+
+  /** 解析磁盘上的账本为一份独立状态；不改进程内缓存。 */
+  private readLedgerState(): { readonly state: LedgerState } | { readonly error: string } {
+    const read = readJsonFile(this.path);
+    if (!read.ok) {
+      if (read.missing) {
+        // 没有账本就是空账本。
+        return { state: { entries: new Map(), reviews: [], legacy: false, sawSigned: this.sawSigned, raw: null } };
+      }
+      return { error: `回执账本不可读：${read.reason}` };
+    }
+    if (!isRecord(read.value)) {
+      return { error: '回执账本不是合法设置文件：顶层必须是对象' };
+    }
+    const version = read.value['version'];
+    if (version !== 1 && version !== 2 && version !== 3) {
+      return { error: `回执账本版本不受支持：${JSON.stringify(version)}（只认 1、2 或 3）` };
+    }
+    const list = read.value['receipts'];
+    if (!Array.isArray(list)) {
+      return { error: '回执账本不是合法设置文件：receipts 必须是数组' };
+    }
+    const reviews = version === 3 ? read.value['reviews'] : [];
+    if (!Array.isArray(reviews)) {
+      return { error: '回执账本缺少核对审计' };
+    }
+    let sawSigned = this.sawSigned;
+    if (this.integrity !== undefined) {
+      const checked = this.checkIntegrity(read.value, list, reviews);
+      if (checked.problem !== undefined) return { error: checked.problem };
+      sawSigned = sawSigned || checked.sawSigned;
+    }
+    const audit: ReceiptReview[] = [];
+    for (const entry of reviews) {
+      const review = this.parseReview(entry);
+      if (!review) {
+        return { error: '回执账本里有损坏的核对审计' };
+      }
+      audit.push(snapshotOf(review));
+    }
+    const next = new Map<string, Receipt>();
+    for (const item of list) {
+      const receipt = this.parseReceipt(item, version);
+      if (receipt === undefined) {
+        return { error: '回执账本里有损坏的记录，拒绝执行（无法确认是否重复）' };
+      }
+      const key = receiptKey(receipt.sessionId, receipt.operationId);
+      if (next.has(key)) {
+        return { error: '回执账本里的会话和操作号重复，拒绝覆盖记录' };
+      }
+      next.set(key, snapshotOf(receipt));
+    }
+    return { state: { entries: next, reviews: audit, legacy: version !== 3, sawSigned, raw: read.text } };
   }
 
   /** 只轮换完整终态。成功写入与分类不明的旧成功保留两把查找键。 */
@@ -430,69 +707,16 @@ export class ReceiptStore {
     // 每次尝试都重新判定：上一次的错误不缓存，文件修好后能恢复。
     this.loadError = undefined;
     this.legacy = false;
-    const read = readJsonFile(this.path);
-    if (!read.ok) {
-      if (read.missing) {
-        // 没有账本就是空账本。
-        this.loaded = true;
-        return;
-      }
-      this.loadError = `回执账本不可读：${read.reason}`;
+    const read = this.readLedgerState();
+    if ('error' in read) {
+      this.loadError = read.error;
       return;
     }
-    if (!isRecord(read.value)) {
-      this.loadError = '回执账本不是合法设置文件：顶层必须是对象';
-      return;
-    }
-    const version = read.value['version'];
-    if (version !== 1 && version !== 2 && version !== 3) {
-      this.loadError = `回执账本版本不受支持：${JSON.stringify(version)}（只认 1、2 或 3）`;
-      return;
-    }
-    const list = read.value['receipts'];
-    if (!Array.isArray(list)) {
-      this.loadError = '回执账本不是合法设置文件：receipts 必须是数组';
-      return;
-    }
-    const reviews = version === 3 ? read.value['reviews'] : [];
-    if (!Array.isArray(reviews)) {
-      this.loadError = '回执账本缺少核对审计';
-      return;
-    }
-    if (this.integrity !== undefined) {
-      const problem = this.checkIntegrity(read.value, list, reviews);
-      if (problem !== undefined) {
-        this.loadError = problem;
-        return;
-      }
-    }
-    const audit: ReceiptReview[] = [];
-    for (const entry of reviews) {
-      const review = this.parseReview(entry);
-      if (!review) {
-        this.loadError = '回执账本里有损坏的核对审计';
-        return;
-      }
-      audit.push(snapshotOf(review));
-    }
-    const next = new Map<string, Receipt>();
-    for (const item of list) {
-      const receipt = this.parseReceipt(item, version);
-      if (receipt === undefined) {
-        this.loadError = '回执账本里有损坏的记录，拒绝执行（无法确认是否重复）';
-        return;
-      }
-      const key = receiptKey(receipt.sessionId, receipt.operationId);
-      if (next.has(key)) {
-        this.loadError = '回执账本里的会话和操作号重复，拒绝覆盖记录';
-        return;
-      }
-      next.set(key, snapshotOf(receipt));
-    }
-    this.entries = next;
-    this.reviews = audit;
+    this.entries = read.state.entries;
+    this.reviews = read.state.reviews;
     this.usage = undefined;
-    this.legacy = version !== 3;
+    this.legacy = read.state.legacy;
+    this.sawSigned = read.state.sawSigned;
     this.loaded = true;
   }
 
@@ -502,12 +726,13 @@ export class ReceiptStore {
    */
   private checkIntegrity(
     file: Record<string, unknown>, list: readonly unknown[], reviews: readonly unknown[],
-  ): string | undefined {
+  ): { readonly problem?: string; readonly sawSigned: boolean } {
     const integrity = this.integrity;
-    if (integrity === undefined) return undefined;
+    if (integrity === undefined) return { sawSigned: this.sawSigned };
+    const fail = (problem: string) => ({ problem, sawSigned: this.sawSigned });
     const rawMarker = file['integrity'];
     if (rawMarker !== undefined && !isIntegrityMarker(rawMarker)) {
-      return integrityError('回执账本的完整性标记形状不对', '请恢复完整备份');
+      return fail(integrityError('回执账本的完整性标记形状不对', '请恢复完整备份'));
     }
     let signed = 0;
     let missing = 0;
@@ -515,39 +740,38 @@ export class ReceiptStore {
       if (!isRecord(item)) continue;
       const verdict = integrity.verify(item);
       if (verdict === 'invalid') {
-        return integrityError(
+        return fail(integrityError(
           '回执账本里有记录的签名不符（记录被改过）',
           '请恢复完整备份',
-        );
+        ));
       }
       if (verdict === 'missing') missing += 1;
       else signed += 1;
     }
     if (missing > 0 && (signed > 0 || rawMarker !== undefined)) {
-      return integrityError(
+      return fail(integrityError(
         '回执账本里有记录缺少签名（与已签名记录混在一起）',
         '请恢复完整备份',
-      );
+      ));
     }
     if (signed > 0 && rawMarker === undefined) {
-      return integrityError('回执有签名但文件缺少完整性标记', '请恢复完整备份');
+      return fail(integrityError('回执有签名但文件缺少完整性标记', '请恢复完整备份'));
     }
     if (file['version'] === 3) {
       const macOf = (row: unknown) => isRecord(row) ? row['mac'] : undefined;
       const index = receiptIndex(list.map(macOf), reviews.map(macOf));
       if (!rawMarker || integrity.verify({ ...index, mac: file['indexMac'] }) !== 'ok') {
-        return integrityError('回执账本缺少签名或记录清单不符', '请恢复完整备份');
+        return fail(integrityError('回执账本缺少签名或记录清单不符', '请恢复完整备份'));
       }
     }
     if (signed === 0 && rawMarker === undefined) {
       if (this.sawSigned) {
-        return integrityError('回执账本的签名被整体移除', '请恢复完整备份');
+        return fail(integrityError('回执账本的签名被整体移除', '请恢复完整备份'));
       }
       // 纯旧档（可能带一批无签名回执）：一次性导入，下一次写入时签名。
-      return undefined;
+      return { sawSigned: this.sawSigned };
     }
-    this.sawSigned = true;
-    return undefined;
+    return { sawSigned: true };
   }
 
   /**
