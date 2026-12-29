@@ -4062,8 +4062,11 @@ function mountPacks(ctx) {
       onClick: () =>
         act(primaryButton, async () => {
           try {
-            await call('selectPack', [{ packId: entry.id }]);
-            showOk(`已把 ${entry.id} 设为当前包。`);
+            const result = await call('selectPack', [{ packId: entry.id }]);
+            // 选择已保存与已挂载是两件事：没挂上就不能报无条件成功（135-07）。
+            showOk(result?.mounted === false
+              ? `已把 ${entry.id} 设为当前包，但没能挂载：${result.mountReason ?? '原因未知'}`
+              : `已把 ${entry.id} 设为当前包。`);
           } finally {
             await loadList();
           }
@@ -4096,6 +4099,8 @@ function mountPacks(ctx) {
     }
   }
 
+  // 装订台的页脚与只读标志来自快照：重建基线、切包之后包列表要跟着重读（135-05）。
+  ctx.onDeskRefresh?.(loadList);
   void loadList();
 }
 
@@ -4860,8 +4865,10 @@ function mountDesk(ctx) {
           result = await ctx.invoke('call', params);
         } catch (error) {
           if (panel === PACKS && method === 'selectPack') {
-            // 宿主可能已保存选择。读取失败也要保留最初的切包错误。
+            // 宿主可能已保存选择。读取失败也要保留最初的切包错误；
+            // 拒绝切包前壳已重查基线，刷新设置让差异与确认入口立刻可见（135-04）。
             await Promise.allSettled([load(), Promise.resolve().then(() => reloadRegistry?.())]);
+            await Promise.resolve().then(() => reloadPanel.get(PANEL)?.());
           }
           throw error;
         }
@@ -4870,6 +4877,11 @@ function mountDesk(ctx) {
           await reloadRegistry?.();
         } else if (panel === PANEL && method === 'setIsolation') {
           await reloadPanel.get(PACK_UI)?.();
+        } else if (method === 'acceptBaseline') {
+          // 重建基线会连带恢复挂载与选择：装订台快照、包列表与设置都要跟着重读（135-05）。
+          await load();
+          await Promise.resolve(reloadPanel.get(PACKS)?.());
+          await reloadRegistry?.();
         } else if (affectsQueue.has(method) || (panel === PACKS && result?.requestId)) {
           await load();
         }
