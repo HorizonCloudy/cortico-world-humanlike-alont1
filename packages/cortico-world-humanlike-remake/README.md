@@ -44,7 +44,7 @@
 
 #117 起随壳分发的 Playbook 只有默认包 `packs/humanlike-default/` 与 `idiom-session` 样包；原 `packs/humanlike-memory/` 的模块与面板字段并入默认包后已删除旧目录。模块 `memory` 有五个工具：`memory_remember`、`memory_recall`、`memory_inspect`、`memory_stats`、`memory_forget`；注入走 `turn_event` 与 `tool_receipt` 两条通道。
 
-- **数据**：`<dataDir>/humanlike-remake/state/humanlike-default/memory/index.json`（旧键 `state/humanlike-memory/memory/index.json` 在新键缺值时兜底回读，基线确认后一次性迁移且旧档保留，见「旧家族包状态键兜底与一次性迁移（#117）」）。整档原子替换；删除是墓碑（正文立即消失，只留标识与作用域字段），压缩墓碑走 `memory_forget {compact:true}`。每条记录可带作用域轴（位置/会话/主体）；旧档没有它时按 `sessionKey`/`personId`/`groupId` 映射，未知口径只保留会话，不猜。
+- **数据**：`<dataDir>/humanlike-remake/state/humanlike-default/memory/index.json`（旧键 `state/humanlike-memory/memory/index.json` 在新键缺值时兜底回读，基线确认后一次性迁移且旧档保留，见「旧家族包状态键兜底与一次性迁移（#117）」）。整档原子替换；删除是墓碑（默认包新档里正文立即消失，只留标识与作用域字段；保留的旧家族包旧档不会被删除动作改写，可能仍含删除前正文，见 #117 节），压缩墓碑走 `memory_forget {compact:true}`。每条记录可带作用域轴（位置/会话/主体）；旧档没有它时按 `sessionKey`/`personId`/`groupId` 映射，未知口径只保留会话，不猜。
 - **两个键**：宿主会话键（`ToolCallContext.role` / 附注 `sessionKey`）只用于授权与回执；谈话键由发送者键派生（群 `group:<id>`、私聊 `private:<人>`），用于记录归档与作用域过滤。定义在 `src/implementations/memory.ts`。
 - **作用域**：走五词模型（pack/group/private/session/person，见下文「数据作用域、删除与导出」）。私聊按人跨私聊会话；群级对全群可见；某人写在群里的只在该群、且本人发言时可见；工作场景只给群级、无主体（附注与工具同一规则）。保留期 180 天，超期在写入与 `memory_stats` 时清理。
 - **隐私**：入库前压成单行并脱敏；按人删除（`memory_forget {person}`）与按人导出（`memory_inspect {person, export}`）；导出默认当前范围、带导出清单并记审计；删除会级联脱敏回执与主动联系历史，并写不可复活的墓碑。默认 hash 嵌入，零模型调用、零联网。
@@ -68,7 +68,8 @@
 
 ### 删除与导出
 
-- **删除是墓碑 + 级联**：正文从记忆档案里立即消失；回执账本与主动联系台账里的副本一起脱敏（正文换占位符，operation id、状态、结局与时间保留）；命中的待发主动联系意图直接作废，不能再发出去。
+- **删除是墓碑 + 级联**：默认包新档（记忆档案）里正文立即消失；回执账本与主动联系台账里的副本一起脱敏（正文换占位符，operation id、状态、结局与时间保留）；命中的待发主动联系意图直接作废，不能再发出去。
+- **旧家族包旧档不随删除更新（#117）**：迁移后按约定保留的旧家族包状态文件（`state/<旧家族包>/<模块>/`）是只读兜底与回滚副本，不会被 `memory_forget`/`corpus_forget` 等删除动作改写，因此可能仍含删除前的正文/原文。若要彻底清除这些副本，先确认默认包新键已完整迁移且不再需要回滚，再按 #117 节的手动清理步骤删除对应旧家族包状态目录。
 - **墓碑不存明文**：id、正文与范围标签都用分包密钥的 HMAC 子密钥（`HMAC(master, 'humanlike-remake/tombstone/v1')`，条目再做域分离），不存裸散列，避免用候选正文离线穷举确认。抑制表不随包导出，只随删除凭据走。
 - **不可验证的墓碑 fail-closed**：换机、丢密钥、文件被改或截断时，恢复闸拒绝导入任何旧备份，直到密钥恢复；不会因为「验不过」就把数据放进来。
 - **换机恢复顺序**：先恢复密钥（宿主 secret 或 0600 本地密钥文件），再恢复数据（含 `suppression.json`）。反过来导入会被拒绝，这是有意的。
@@ -175,7 +176,7 @@
 
 模块 `corpus` 随默认包 `packs/humanlike-default/` 分发（原 `packs/humanlike-corpus/` 于 #117 并入后删除），九个工具：`corpus_import_local`、`corpus_import_url`、`corpus_import_paste`、`corpus_import_ffa`、`corpus_recall`、`corpus_stats`、`corpus_terms`、`corpus_export`、`corpus_forget`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `corpus`。
 
-- **数据**：`<dataDir>/humanlike-remake/state/humanlike-default/corpus/index.json`（旧键 `state/humanlike-corpus/corpus/index.json` 兜底/一次性迁移）。原文只在数据目录；整档原子替换；删除留墓碑（判别联合：按来源或整库），只留时间与段数，不留正文。
+- **数据**：`<dataDir>/humanlike-remake/state/humanlike-default/corpus/index.json`（旧键 `state/humanlike-corpus/corpus/index.json` 兜底/一次性迁移）。原文只在数据目录；整档原子替换；删除留墓碑（判别联合：按来源或整库），默认包新档只留时间与段数，不留正文；迁移时保留的旧家族包旧档不会随 `corpus_forget` 更新，可能仍含删除前原文（彻底清除见 #117 节）。
 - **导入**：四种工具、五种入口（本地绝对路径、http/https、粘贴、FFA 内容包、FFA 内容服务路径）。单次 512 KiB、总量 2M 字、来源与段落都有上限；超限拒绝新导入，不淘汰旧语料。四种导入都写状态，所以都声明 `state.write.corpus`；本地文件与删除另要 C 级逐次确认，服务路径另要 `network.fetch`。
 - **联网**：只用壳注入的网络端口；只 http/https，拒绝内网与 localhost。地址按解析后的字节判定：IPv4 映射/兼容 IPv6、NAT64、6to4、Teredo 里内嵌的 IPv4 与 `fec0::/10` 都算私有，不靠字符串前缀。逐跳复核重定向，8s 超时、不重试、512 KiB 上限。请求前与拿到响应后各解析核对一次；DNS 解析与真正连接之间的换地址（TOCTOU）无法经只接受 URL 的 fetch 端口完全绑定，这是已知残余风险，不声称完全绑定。
 - **私人原话**：与 learn 同一口径；比对前做百分号解码（最多三层），URL 编码不绕过。仍是尽力而为：只比当前会话最近 200 条、逐字包含。
@@ -449,9 +450,10 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 五个家族包并入默认包后，旧状态目录 `<dataDir>/humanlike-remake/state/humanlike-<家族包>/<模块>/` 仍要能读、且旧记忆不能丢。顺序固定：**先并包 → 用户确认新基线 → 再迁移旧状态键**；确认前不迁移。
 
 - **旧键兜底读**：`ModuleStateStore` 对默认包的 memory/social/emotion/corpus/humanizer 五个模块，在新键 `state/humanlike-default/<模块>/<名>.json` 不存在时回读旧键 `state/<旧家族包>/<模块>/<名>.json`。新文件存在时绝不读旧；旧文件损坏仍按原口径抛错；写入只写新键；`remove` 同时清新旧两处，避免删除后旧键复活。其它包与其它模块行为不变。
-- **确认后迁移一次**：`world.ts` 只在基线正常（`snapshot.state === 'ok'`，含首次无先前状态）或面板 `acceptBaseline` 确认成功之后调用 `migrateLegacyFamilyState`。有旧 `state/` 目录时缺失基线本来就是异常，所以升级后首次启动不会自动建立信任、也不会迁移。迁移把五个旧模块目录下现有的 `.json` 按原字节复制到默认包新键；目标已存在不覆盖（新键优先）；旧文件一律保留不删。发现旧状态才写一次性标记 `state/.legacy-family-state-migrated.json`（版本与迁移时间）；标记存在则跳过；中途失败不写标记，下次可续做且幂等；没有旧状态时不写标记、不建目录。迁移失败只记日志，不影响确认成功。
+- **确认后迁移一次**：`world.ts` 只在基线正常（`snapshot.state === 'ok'`，含首次无先前状态）或面板 `acceptBaseline` 确认成功之后调用 `migrateLegacyFamilyState`。有旧 `state/` 目录时缺失基线本来就是异常，所以升级后首次启动不会自动建立信任、也不会迁移。迁移把五个旧模块目录下现有的 `.json` 按原字节复制到默认包新键：逐文件先写目标目录下的唯一临时文件，再用硬链接原子发布（目标已存在，含并发竞争，按 skipped 处理、绝不覆盖；临时文件在 finally 清理）；每个写点（建目录、临时文件写入、发布、写标记）前复读壳的写权守卫，写权被拒立即停手且不写标记。旧文件一律保留不删。发现旧状态才写一次性标记 `state/.legacy-family-state-migrated.json`（版本与迁移时间）；标记存在则跳过；中途失败或被写权中止不写标记，下次可续做且幂等（已完整发布的新键成为 skipped）；没有旧状态时不写标记、不建目录。迁移失败只记日志，不影响确认成功。
+- **旧档保留与彻底清除**：保留旧家族包文件只是兜底读与回滚用途，不会随新键的写入/删除更新——`memory_forget`、`corpus_forget` 等删除后，默认包新档已脱敏/删除，但旧家族包旧档里仍可能留着删除前的正文/原文。确认新键完整且不再需要回滚或旧键兜底后，若要彻底清除这些副本：先停止本 World，再手动删除对应的旧家族包状态目录 `<dataDir>/humanlike-remake/state/<旧家族包>/<模块>/`（例如 `state/humanlike-memory/` 与 `state/humanlike-corpus/`，或五个旧家族包目录一并删除）；删除后旧键兜底读也随之失效。
 - **基线**：迁移不写 `config`，也不调用 `baseline.noteWrite`；`config` 基线项只在既有确认/切包路径按磁盘内容更新。状态文件不加入基线项。
-- **未迁移项（残余风险）**：settings 里的旧包模块开关、旧包授权记录与配置里的 `activePack` 旧家族包名不做自动映射；升级后需要在面板按默认包重新打开/授权，或从旧家族包切到 `humanlike-default`。
+- **未迁移项（残余风险）**：settings 里的旧包模块开关、旧包授权记录与配置里的 `activePack` 旧家族包名不做自动映射；升级后需要在面板按默认包重新打开/授权，或从旧家族包切到 `humanlike-default`。面板值同样按包 id 存在 `settings.json`（`modules` 与 `panel` 段的键含包 id），旧 `social.optOut`、`social.retentionDays`、`corpus.retentionDays` 等不会在新包自动生效；升级后、启用或授权 `social_observe` 等模块前，请先在面板核对并恢复原有面板值（尤其隐私设置 `social.optOut`、黑名单与各保留期）。
 
 ## 八预设与面板（#14）
 

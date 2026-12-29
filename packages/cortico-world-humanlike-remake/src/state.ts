@@ -14,7 +14,8 @@
  * 避免删除后旧键复活。旧档由 migrateLegacyFamilyState 在基线确认后一次性复制到新键，
  * 旧文件一律保留不删。
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { PACK_ID_PATTERN } from 'humanlike-playbook-schema';
 import { readJsonFile, writeJsonFile } from './io.ts';
@@ -122,9 +123,10 @@ export class ModuleStateStore implements ImplementationState {
   remove(name: string): void {
     const blocked = this.guard();
     if (blocked !== undefined) throw new Error(`删除模块状态被拒：${blocked}`);
-    rmSync(this.pathOf(name), { force: true });
+    // 先清旧档再删新键：旧档删不掉时异常抛出，新键仍在，读路径不会回退到旧值。
     const legacyPath = this.legacyPathOf(name);
     if (legacyPath !== undefined) rmSync(legacyPath, { force: true });
+    rmSync(this.pathOf(name), { force: true });
   }
 }
 
@@ -136,6 +138,8 @@ export interface LegacyFamilyStateMigrationResult {
   readonly migrated: readonly string[];
   /** 本次跳过的新键（目标已存在，新键优先，不覆盖）。 */
   readonly skipped: readonly string[];
+  /** 写权守卫拒绝时的原因：立即停止、不写标记；已完整发布的新键保留，重跑可续做。 */
+  readonly blocked?: string;
 }
 
 const isoTimeOf = (now: Date | number): string => {
@@ -149,14 +153,20 @@ const isoTimeOf = (now: Date | number): string => {
  * 规则（#117）：
  * - 只在基线已确认后由 World 调用；本函数自身不读写 config、不更新基线；
  * - 目标新文件已存在时不覆盖（新键优先）；源文件原字节复制；
+ * - 原子发布：先写目标目录下的唯一临时文件，再用 linkSync 原子创建目标硬链接；
+ *   目标已存在（含并发竞争）得到 EEXIST，按 skipped 处理、绝不覆盖；临时文件在
+ *   finally 里清理，进程中途终止也不会留下截断的目标文件冒充完成；
  * - 旧文件一律保留不删；没有旧状态时不写标记、不建任何目录；
  * - 发现旧状态才写一次性标记 `state/.legacy-family-state-migrated.json`
  *   （版本与迁移时间）；标记存在后直接跳过；
+ * - 写权守卫（可选）在每个写点前复核：mkdir/临时文件写入/link/写标记前；被拒时立即
+ *   停止并返回当前已完整发布的结果，不写标记；已发布的文件下次重跑成为 skipped；
  * - 中途失败不写标记，下次可续做且幂等（已复制的目标成为 skipped）。
  */
 export function migrateLegacyFamilyState(
   stateRoot: string,
   now: Date | number = Date.now(),
+  guard?: StateWriteGuard,
 ): LegacyFamilyStateMigrationResult {
   const markerPath = join(stateRoot, LEGACY_FAMILY_STATE_MARKER);
   if (existsSync(markerPath)) {
@@ -164,6 +174,12 @@ export function migrateLegacyFamilyState(
   }
   const migrated: string[] = [];
   const skipped: string[] = [];
+  const stopped = (blocked: string): LegacyFamilyStateMigrationResult => ({
+    alreadyMigrated: false,
+    migrated: [...migrated],
+    skipped: [...skipped],
+    blocked,
+  });
   let foundLegacy = false;
   for (const [moduleId, legacyPackId] of Object.entries(LEGACY_FAMILY_PACK_IDS)) {
     const legacyDir = join(stateRoot, legacyPackId, moduleId);
@@ -188,14 +204,44 @@ export function migrateLegacyFamilyState(
         skipped.push(label);
         continue;
       }
+      const blockedBeforeMkdir = guard?.();
+      if (blockedBeforeMkdir !== undefined) return stopped(blockedBeforeMkdir);
       mkdirSync(targetDir, { recursive: true });
-      copyFileSync(join(legacyDir, file), target);
-      migrated.push(label);
+      const temp = join(
+        targetDir,
+        `.${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
+      );
+      try {
+        const blockedBeforeCopy = guard?.();
+        if (blockedBeforeCopy !== undefined) return stopped(blockedBeforeCopy);
+        copyFileSync(join(legacyDir, file), temp);
+        const blockedBeforeLink = guard?.();
+        if (blockedBeforeLink !== undefined) return stopped(blockedBeforeLink);
+        try {
+          linkSync(temp, target);
+          migrated.push(label);
+        } catch (error) {
+          // 目标已存在（并发迁移或外部写入）：不覆盖，按 skipped 处理。
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+            skipped.push(label);
+          } else {
+            throw error;
+          }
+        }
+      } finally {
+        try {
+          rmSync(temp, { force: true });
+        } catch {
+          // 清不掉临时文件也不掩盖原始错误。
+        }
+      }
     }
   }
   if (!foundLegacy) {
     return { alreadyMigrated: false, migrated, skipped };
   }
+  const blockedBeforeMarker = guard?.();
+  if (blockedBeforeMarker !== undefined) return stopped(blockedBeforeMarker);
   writeJsonFile(markerPath, {
     version: 1,
     migratedAt: isoTimeOf(now),

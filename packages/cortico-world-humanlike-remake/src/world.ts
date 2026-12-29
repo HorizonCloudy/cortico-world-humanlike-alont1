@@ -953,12 +953,21 @@ export class HumanlikeRemakeWorld implements World {
   /**
    * #117：把旧家族包状态复制进默认包新键（旧档保留）。
    * 只在基线已确认处调用（启动时基线正常，或面板确认基线之后）；
+   * 每个写点都复读壳的写权守卫，写权被拒时立即停手且不写完成标记；
    * 失败只记日志不抛出，不更新 config 或基线，下次启动/确认重试。
    */
   private runLegacyFamilyStateMigration(host?: WorldHost): void {
     try {
-      const result = migrateLegacyFamilyState(this.stateRoot(), this.clock.wallNow());
+      const result = migrateLegacyFamilyState(this.stateRoot(), this.clock.wallNow(), () =>
+        this.writerBlocked('panel'),
+      );
       if (result.alreadyMigrated) return;
+      if (result.blocked !== undefined) {
+        host?.log.warn(
+          `人味·重制：旧家族包状态迁移被写权复核中止（已迁移 ${result.migrated.length} 份，不写完成标记，下次重试）：${result.blocked}`,
+        );
+        return;
+      }
       if (result.migrated.length > 0) {
         host?.log.info(
           `人味·重制：旧家族包状态已迁移 ${result.migrated.length} 份到默认包新键（旧档保留）`,

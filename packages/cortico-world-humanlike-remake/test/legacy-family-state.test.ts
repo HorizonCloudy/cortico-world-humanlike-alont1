@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -44,6 +45,23 @@ const oldPathOf = (stateRoot: string, packId: string, moduleId: string, name: st
 function writeRaw(path: string, text: string): void {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, text, 'utf8');
+}
+
+/** 递归找出仍残留的迁移临时文件（`*.tmp`）：正常/失败路径都不该留下。 */
+function tmpFilesUnder(dir: string): string[] {
+  const out: string[] = [];
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...tmpFilesUnder(full));
+    else if (entry.name.endsWith('.tmp')) out.push(full);
+  }
+  return out;
 }
 
 /* ── a. 旧键兜底读：新文件优先、其它模块不受影响、remove 不复活 ───── */
@@ -104,6 +122,24 @@ test('ModuleStateStore：其它包/其它模块不兜底；旧档损坏按原口
   }
 });
 
+test('ModuleStateStore.remove：先清旧档再删新键，旧档删不掉时新值仍在', () => {
+  const root = tempDir('humanlike-legacy-remove-order-');
+  try {
+    const store = new ModuleStateStore(root, DEFAULT_PACK_ID, 'memory', () => undefined);
+    store.write('index', { from: 'new' });
+    const primary = oldPathOf(root, DEFAULT_PACK_ID, 'memory', 'index');
+    // 把旧路径建成目录：rmSync 不带 recursive 时在跨平台上都会抛错，模拟旧档删不掉。
+    const legacy = oldPathOf(root, LEGACY_FAMILY_PACK_IDS['memory']!, 'memory', 'index');
+    mkdirSync(legacy, { recursive: true });
+
+    assert.throws(() => store.remove('index'));
+    assert.equal(existsSync(primary), true, '旧档删除失败时新键不被提前删掉');
+    assert.deepEqual(store.read('index'), { from: 'new' }, '异常后读路径仍返回新值，不回退旧值');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 /* ── b. 迁移函数：幂等、旧档保留、新键优先、无旧状态不写标记 ─────── */
 
 test('migrateLegacyFamilyState：无旧状态不建目录不写标记；有旧状态才复制并写一次性标记', () => {
@@ -131,6 +167,7 @@ test('migrateLegacyFamilyState：无旧状态不建目录不写标记；有旧�
     assert.equal(readFileSync(oldHumanizer, 'utf8'), '{"焦圈":true}');
     const newHumanizer = oldPathOf(root, DEFAULT_PACK_ID, 'humanizer', 'profile');
     assert.equal(readFileSync(newHumanizer, 'utf8'), '{"焦圈":true}', '按原字节复制到新键');
+    assert.deepEqual(tmpFilesUnder(root), [], '迁移完成后不残留临时文件');
 
     const marker = JSON.parse(readFileSync(join(root, LEGACY_FAMILY_STATE_MARKER), 'utf8')) as {
       version?: number;
@@ -167,6 +204,7 @@ test('migrateLegacyFamilyState：中途失败不写标记，下次续做且幂�
       '{"m":1}',
       '已复制的目标保留',
     );
+    assert.deepEqual(tmpFilesUnder(root), [], '中途失败不残留临时文件');
 
     // 修好障碍后重试：跳过已存在的 memory 新键，只补 social，标记一次写成。
     rmSync(blocker, { recursive: true, force: true });
@@ -174,7 +212,103 @@ test('migrateLegacyFamilyState：中途失败不写标记，下次续做且幂�
     assert.equal(resumed.alreadyMigrated, false);
     assert.deepEqual(resumed.skipped, ['memory/index.json']);
     assert.deepEqual(resumed.migrated, ['social/index.json']);
+    assert.equal(resumed.blocked, undefined);
     assert.equal(existsSync(join(root, LEGACY_FAMILY_STATE_MARKER)), true);
+    assert.deepEqual(tmpFilesUnder(root), [], '续做完成后不残留临时文件');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('migrateLegacyFamilyState：写权守卫拒绝时不建新键不写标记；中途被拒停手且可续做', () => {
+  const root = tempDir('humanlike-legacy-guard-');
+  try {
+    const oldMemory = oldPathOf(root, 'humanlike-memory', 'memory', 'index');
+    const oldSocial = oldPathOf(root, 'humanlike-social', 'social', 'index');
+    writeRaw(oldMemory, '{"m":1}');
+    writeRaw(oldSocial, '{"s":1}');
+    const marker = join(root, LEGACY_FAMILY_STATE_MARKER);
+    const firstTarget = oldPathOf(root, DEFAULT_PACK_ID, 'memory', 'index');
+    const secondTarget = oldPathOf(root, DEFAULT_PACK_ID, 'social', 'index');
+
+    // 1) 守卫一开始就拒绝：不建目录、不写任何新文件、不写标记。
+    const refused = migrateLegacyFamilyState(
+      root,
+      new Date('2026-12-29T00:00:00Z'),
+      () => '写权不在本世界',
+    );
+    assert.equal(refused.alreadyMigrated, false);
+    assert.deepEqual(refused.migrated, []);
+    assert.deepEqual(refused.skipped, []);
+    assert.equal(refused.blocked, '写权不在本世界');
+    assert.equal(existsSync(join(root, DEFAULT_PACK_ID)), false, '被拒不建默认包状态目录');
+    assert.equal(existsSync(marker), false, '被拒不写标记');
+    assert.deepEqual(tmpFilesUnder(root), [], '被拒不残留临时文件');
+
+    // 2) 临时文件已写完、link 发布前守卫转为拒绝：停手、清理临时文件、目标不出现。
+    const beforeLink = migrateLegacyFamilyState(
+      root,
+      new Date('2026-12-29T00:00:30Z'),
+      () => (tmpFilesUnder(root).length > 0 ? '写权在发布前被收回' : undefined),
+    );
+    assert.equal(beforeLink.blocked, '写权在发布前被收回');
+    assert.deepEqual(beforeLink.migrated, []);
+    assert.equal(existsSync(firstTarget), false, '发布前被拒时目标不出现');
+    assert.equal(existsSync(marker), false, '发布前被拒不写标记');
+    assert.deepEqual(tmpFilesUnder(root), [], '临时文件在 finally 清理');
+
+    // 3) 第一份完整发布后守卫转为拒绝：已发布的保留，后续停手、不写标记。
+    const midRun = migrateLegacyFamilyState(
+      root,
+      new Date('2026-12-29T00:01:00Z'),
+      () => (existsSync(firstTarget) ? '写权中途切换' : undefined),
+    );
+    assert.equal(midRun.alreadyMigrated, false);
+    assert.equal(midRun.blocked, '写权中途切换');
+    assert.deepEqual(midRun.migrated, ['memory/index.json']);
+    assert.deepEqual(midRun.skipped, []);
+    assert.equal(readFileSync(firstTarget, 'utf8'), '{"m":1}');
+    assert.equal(existsSync(secondTarget), false, '被拒后的文件不再发布');
+    assert.equal(existsSync(marker), false, '中途被拒不写标记');
+    assert.deepEqual(tmpFilesUnder(root), [], '成功发布后临时文件也被清理');
+
+    // 4) 重试（不传守卫）：已发布的新键成为 skipped，只补未完成的，最后写标记。
+    const resumed = migrateLegacyFamilyState(root, new Date('2026-12-29T00:02:00Z'));
+    assert.equal(resumed.alreadyMigrated, false);
+    assert.equal(resumed.blocked, undefined);
+    assert.deepEqual(resumed.skipped, ['memory/index.json']);
+    assert.deepEqual(resumed.migrated, ['social/index.json']);
+    assert.equal(readFileSync(secondTarget, 'utf8'), '{"s":1}');
+    assert.equal(existsSync(marker), true);
+    assert.deepEqual(tmpFilesUnder(root), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('migrateLegacyFamilyState：发布前目标被并发创建时按 skipped 处理，不覆盖也不留临时文件', () => {
+  const root = tempDir('humanlike-legacy-race-');
+  try {
+    const oldMemory = oldPathOf(root, 'humanlike-memory', 'memory', 'index');
+    writeRaw(oldMemory, '{"legacy":1}');
+    const target = oldPathOf(root, DEFAULT_PACK_ID, 'memory', 'index');
+    let raced = false;
+    const result = migrateLegacyFamilyState(root, new Date('2026-12-29T00:00:00Z'), () => {
+      // 模拟 existsSync 检查通过后、link 发布前，外部写入了新键。
+      if (!raced) {
+        raced = true;
+        writeRaw(target, '{"raced":"new"}');
+      }
+      return undefined;
+    });
+    assert.equal(result.alreadyMigrated, false);
+    assert.equal(result.blocked, undefined);
+    assert.deepEqual(result.migrated, []);
+    assert.deepEqual(result.skipped, ['memory/index.json'], 'link 遇到 EEXIST 按 skipped 处理');
+    assert.equal(readFileSync(target, 'utf8'), '{"raced":"new"}', '并发出现的新键不被覆盖');
+    assert.equal(readFileSync(oldMemory, 'utf8'), '{"legacy":1}', '旧档原样保留');
+    assert.equal(existsSync(join(root, LEGACY_FAMILY_STATE_MARKER)), true);
+    assert.deepEqual(tmpFilesUnder(root), [], '并发跳过时临时文件也被清理');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

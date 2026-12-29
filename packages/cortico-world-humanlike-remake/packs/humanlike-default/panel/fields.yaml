@@ -219,6 +219,8 @@ memory.enabled:
     只读写壳自己的状态目录（state/humanlike-default/memory）；旧键 state/humanlike-memory/memory 只在
     新键缺值时兜底回读，并在确认基线后一次性迁移到新键（旧档保留不删）。按人按会话分作用域，
     群聊只用群级与当前发言人，工作场景不注入私人记忆。不联网、不调模型、不读本机。
+    保留的旧家族包旧档不会随 memory_forget 更新，可能仍含删除前正文；确认新键完整且不再需要回滚后，
+    若要彻底清除，需手动删除对应的旧家族包状态目录（state/humanlike-memory/memory）。
     图片只存内容哈希与上下文标签，不保存像素本体；附件字节只在宿主提供 blob 端口且本轮来信带图片时读取。
   recover: 在面板里重新打开即可；已有记忆与墓碑不受影响。
 
@@ -362,6 +364,8 @@ corpus.enabled:
   privacy: >-
     原文只读写壳自己的状态目录（state/humanlike-default/corpus）；旧键 state/humanlike-corpus/corpus 只在
     新键缺值时兜底回读，并在确认基线后一次性迁移到新键（旧档保留不删）。绝不写进安装目录；
+    保留的旧家族包旧档不会随 corpus_forget 更新，可能仍含删除前原文；确认新键完整且不再需要回滚后，
+    若要彻底清除，需手动删除对应的旧家族包状态目录（state/humanlike-corpus/corpus）。
     不调模型、不读本机（本地文件导入只读用户显式给出的那一个绝对路径）。
     网址导入要单独授权，只走 http/https 公网地址，拒绝内网与 localhost，逐跳复核重定向，
     带超时与字节上限，且绝不把当前会话的私人原话放进请求。
