@@ -414,6 +414,66 @@ test('回执脱敏：超额时不改精简记录，只脱敏仍有正文的命�
   assert.equal(reopened.get('s', 'b')?.text, '[已删除]');
 });
 
+test('回执合并：文件未变时复用已签名行，等长改写仍须校验并合并', (t) => {
+  const h = fixture(t);
+  h.receipts.transition(write('keep'), success);
+  const mac = t.mock.method(h.integrity, 'mac');
+  h.receipts.transition(write('pending'), running);
+  assert.ok(!mac.mock.calls.some(call => (call.arguments[0] as ReceiptBase).operationId === 'keep'),
+    '第二次写入不应逐条重签未动的记录');
+
+  const before = readFileSync(h.path);
+  h.open().transition(write('pending'), { ...running, status: 'unknown' });
+  const changed = readFileSync(h.path);
+  assert.equal(changed.length, before.length);
+  assert.notDeepEqual(changed, before);
+  h.receipts.transition(read('query'), success);
+  assert.equal(h.open().get('s', 'pending')?.status, 'unknown', '保留另一实例写入的等长新状态');
+
+  const raw = readFileSync(h.path, 'utf8');
+  const invalid = raw.replace('正文', '改动');
+  assert.notEqual(invalid, raw);
+  assert.equal(Buffer.byteLength(invalid), Buffer.byteLength(raw));
+  writeFileSync(h.path, invalid);
+  assert.throws(() => h.receipts.transition(read('blocked'), running), /签名/);
+  assert.equal(readFileSync(h.path, 'utf8'), invalid);
+  writeFileSync(h.path, raw);
+  h.receipts.transition(read('recovered'), running);
+  assert.equal(h.open().get('s', 'recovered')?.status, 'running');
+});
+
+test('回执合并：读回会归一化的字段不能沿用内存原值', (t) => {
+  const h = fixture(t);
+  const base = write('first');
+  h.receipts.transition({ ...base, tool: { ...base.tool, moduleId: '' } }, success);
+  const fromDisk = h.open().get('s', 'first');
+  assert.ok(fromDisk);
+  assert.equal(fromDisk.tool.moduleId, undefined);
+  h.receipts.transition(read('second'), success);
+  assert.deepEqual(h.receipts.get('s', 'first'), fromDisk);
+});
+
+test('回执合并：写前读到原件，提交前磁盘又变，重试时仍以新账本为准', (t) => {
+  const h = fixture(t);
+  let replacement: Buffer | undefined;
+  const current = h.open({ now: () => {
+    if (replacement) {
+      writeFileSync(h.path, replacement);
+      replacement = undefined;
+    }
+    return h.clock.wallNow();
+  } });
+  current.transition(write('old'), running);
+  const before = readFileSync(h.path);
+  h.open().transition(write('other'), success);
+  replacement = readFileSync(h.path);
+  writeFileSync(h.path, before);
+  current.transition(write('old'), success);
+  const after = h.open();
+  assert.equal(after.get('s', 'other')?.status, 'succeeded');
+  assert.equal(after.get('s', 'old')?.status, 'succeeded');
+});
+
 test('回执合并：重挂后的新实例写入与核对审计，不被旧实例缓存的晚到收尾覆盖', (t) => {
   for (const late of [
     { status: 'succeeded', summary: '迟到的成功', text: '迟到的成功' },

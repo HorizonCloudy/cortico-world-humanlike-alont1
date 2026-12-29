@@ -194,8 +194,8 @@ interface LedgerState {
   readonly reviews: readonly ReceiptReview[];
   readonly legacy: boolean;
   readonly sawSigned: boolean;
-  /** 读取时的原始文本；文件缺失为 null。提交前用它核对磁盘没有被其他写入方改过。 */
-  readonly raw: string | null;
+  /** 读取时的原件；文件缺失为 null。提交前再与磁盘核对。 */
+  readonly raw: string | Buffer | null;
 }
 
 interface Prepared {
@@ -207,6 +207,8 @@ interface Prepared {
 
 interface Change<T> {
   readonly prepared?: Prepared;
+  /** 本次变更产生的行能否按 v3 原样读回。只有普通状态迁移提供这一保证。 */
+  readonly rowsRoundTrip?: boolean;
   readonly shrinkOnly?: boolean;
   readonly result: T;
 }
@@ -251,9 +253,10 @@ function withLedgerLock<T>(path: string, body: () => T): T {
   }
 }
 
-/** 提交前再读一次原始文本：另一进程在本次读取与替换之间改过账本就别覆盖，交给上层重读合并。 */
-function rawStill(path: string, expected: string | null): boolean {
+/** 读盘比对原件。提交前再查一次，期间若有改动则交给上层重读合并。 */
+function rawStill(path: string, expected: LedgerState['raw']): boolean {
   try {
+    if (Buffer.isBuffer(expected)) return readFileSync(path).equals(expected);
     return readFileSync(path, 'utf8') === expected;
   } catch (error) {
     return expected === null && (error as NodeJS.ErrnoException).code === 'ENOENT';
@@ -286,6 +289,7 @@ export class ReceiptStore {
   private reviews: readonly ReceiptReview[] = [];
   private usage?: ReceiptCapacity;
   private loaded = false;
+  private canReuseSignedRows = false;
   private loadError: string | undefined;
   /** 已通过原版校验的 v1/v2，不据当前工具目录猜测权限。 */
   private legacy = false;
@@ -387,7 +391,9 @@ export class ReceiptStore {
         ...(patch.error === undefined ? {} : { error: patch.error }),
       };
       const { prepared, stored } = this.planRow(state, priorCapacity, key, receipt, existing);
-      return { prepared, result: stored };
+      // 若解析会归一化字段，或因容量限制改存了短结果，下一次仍完整读回。
+      const rowsRoundTrip = isDeepStrictEqual(this.parseReceipt(receipt, 3), stored);
+      return { prepared, result: stored, rowsRoundTrip };
     });
   }
 
@@ -551,6 +557,7 @@ export class ReceiptStore {
     reviews: readonly ReceiptReview[],
     legacy: boolean,
   ): void {
+    this.canReuseSignedRows = false;
     this.entries = entries;
     this.reviews = reviews;
     // 读写后都按当前已载入的账本重新判定容量：超额文案要区分「存量已超额」与「排除超额」。
@@ -561,6 +568,23 @@ export class ReceiptStore {
     this.loadError = undefined;
   }
 
+  /** 重读整份文件。只有与本实例上次提交的签名快照逐字节一致，才复用冻结行和已有编码。 */
+  private readForWrite(): { state: LedgerState; capacity?: ReceiptCapacity } | { error: string } {
+    if (this.canReuseSignedRows) {
+      // 用冻结行重建签名文件比对，不在内存中常驻第二份完整账本。
+      const snapshot = this.prepare(this.entries, this.reviews, true);
+      const raw = snapshot.serialize();
+      if (rawStill(this.path, raw)) {
+        return {
+          state: { entries: this.entries, reviews: this.reviews, legacy: false, sawSigned: true, raw },
+          capacity: snapshot.capacity,
+        };
+      }
+      this.canReuseSignedRows = false;
+    }
+    return this.readLedgerState();
+  }
+
   /**
    * 写事务：独占账本路径 → 读磁盘最新账本 → 交由 build 按本次操作合并 → 核对容量 →
    * 核对磁盘未被其他进程改写 → 原子替换。失败不改进程内缓存；缓存只在成功后换成最新账本。
@@ -568,14 +592,14 @@ export class ReceiptStore {
   private transact<T>(build: (state: LedgerState, prior: ReceiptCapacity) => Change<T>): T {
     return withLedgerLock(this.path, () => {
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        const read = this.readLedgerState();
+        const read = this.readForWrite();
         if ('error' in read) {
           this.loadError = read.error;
           this.loaded = false;
           throw new Error(read.error);
         }
         const state = read.state;
-        const priorCapacity = this.prepare(state.entries, state.reviews, true).capacity;
+        const priorCapacity = read.capacity ?? this.prepare(state.entries, state.reviews, true).capacity;
         const outcome = build(state, priorCapacity);
         if (outcome.prepared === undefined) {
           this.adopt(state, state.entries, state.reviews, state.legacy);
@@ -599,6 +623,7 @@ export class ReceiptStore {
         this.usage = undefined;
         this.legacy = false;
         this.sawSigned = this.integrity !== undefined;
+        this.canReuseSignedRows = this.sawSigned && outcome.rowsRoundTrip === true;
         this.loaded = true;
         this.loadError = undefined;
         this.onWrite?.();
