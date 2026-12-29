@@ -739,6 +739,61 @@ test('备注只容纳有界的纯数据，不能通过 YAML 别名决定模块�
   assert.match(linked.issues[0]!.message, /别名/)
 })
 
+test('用别名当顶层键写的备注也算备注：声明不能借别名引用它的值', () => {
+  const file = 'modules/lookup/module.yaml'
+  const withModule = (text: string) =>
+    run(base().map((item) => (item.path === file ? { ...item, text } : item)))
+  const tail = 'inject: [turn_event]\nprompt: modules/lookup/prompt.md\n'
+  const direct = withModule(`id: lookup\nx-mode: &value always\nwhen: [*value]\n${tail}`)
+  const aliasKey = withModule(`id: &field x-mode\n? *field\n: &value always\nwhen: [*value]\n${tail}`)
+  for (const [name, result] of [['直接写键名', direct], ['别名作键名', aliasKey]] as const) {
+    assert.ok(!result.ok, name)
+    if (result.ok) continue
+    const note = result.issues.find((issue) => issue.code === ERROR_CODES.NOTE_DATA)
+    assert.ok(note, `${name}: ${JSON.stringify(result.issues)}`)
+    assert.equal(note?.field, 'x-mode', name)
+    assert.match(note?.message ?? '', /别名/, name)
+  }
+  // 备注里只是叫 flows / callers 的数据仍然只是数据。
+  const inert = withModule(`id: &field x-mode\n? *field\n: {flows: [1], callers: []}\nwhen: direct_request\n${tail}`)
+  assert.equal(inert.ok, true, inert.ok ? '' : JSON.stringify(inert.issues))
+})
+
+test('备注的 64 KiB 按标量原文计：长数字字面量与长文本一样被拦', () => {
+  const file = 'modules/lookup/module.yaml'
+  const replace = (note: string) =>
+    run(base().map((item) => (item.path === file
+      ? { ...item, text: item.text.replace('when: direct_request', `x-note: ${note}\nwhen: direct_request`) }
+      : item)))
+  const budget = 64 * 1024 - 'x-note'.length
+  assert.equal(replace('x'.repeat(budget)).ok, true, '刚好占满额度应通过')
+  assert.ok(!replace('x'.repeat(budget + 1)).ok, '超一字节应拒绝')
+  assert.ok(!replace(`1.${'0'.repeat(budget - 1)}`).ok, '解析后只是一个数字不等于原文没超限')
+  assert.ok(!replace('字'.repeat(22000)).ok)
+  assert.equal(replace('1.5').ok, true)
+  assert.equal(replace('{a: 1, b: [2, 3]}').ok, true)
+})
+
+test('宿主接口不受支持时先报升级，再谈未知字段', () => {
+  const withRoot = (text: string) =>
+    run(base().map((item) => (item.path === 'playbook.yaml' ? { ...item, text } : item)))
+  const future = withRoot('id: idiom-local\nversion: 0.1.0\nschemaVersion: 2\nhostApi: 7\nflowz: []\nmodules: [modules/lookup/module.yaml]\npanel: panel/fields.yaml\ntests: tests/cases.yaml\n')
+  assert.ok(!future.ok)
+  assert.equal(future.ok ? '' : future.issues[0]?.code, ERROR_CODES.VERSION_HOST, '第一项必须是升级提示')
+  assert.ok(!future.ok && future.issues.some((issue) => issue.code === ERROR_CODES.UNKNOWN_FIELD))
+  const current = withRoot('id: idiom-local\nversion: 0.1.0\nschemaVersion: 2\nhostApi: 6\nflowz: []\nmodules: [modules/lookup/module.yaml]\npanel: panel/fields.yaml\ntests: tests/cases.yaml\n')
+  assert.ok(!current.ok)
+  assert.equal(current.ok ? '' : current.issues[0]?.code, ERROR_CODES.UNKNOWN_FIELD)
+  for (const version of [1, 3]) {
+    const files = base().map((item) => (item.path === 'playbook.yaml'
+      ? { ...item, text: item.text.replace('schemaVersion: 2', `schemaVersion: ${version}`).replace('hostApi: 6', 'hostApi: 7') }
+      : item))
+    const result = run(files)
+    assert.ok(!result.ok, String(version))
+    assert.deepEqual(result.ok ? [] : result.issues.map((issue) => issue.code), [ERROR_CODES.VERSION_SCHEMA], String(version))
+  }
+})
+
 test('顶层扩展与工具输入的同名数据仍可用', () => {
   const root = edit(base(), 'playbook.yaml', 'id:', 'x-note: {flows: []}\nid:')
   const module = edit(root, 'modules/lookup/module.yaml', 'id:', 'x-note: {callers: []}\nid:')

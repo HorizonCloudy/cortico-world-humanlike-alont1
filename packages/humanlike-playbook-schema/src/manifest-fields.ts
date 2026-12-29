@@ -1,5 +1,5 @@
 /** 清单准入只看实际声明的位置。字段值里的同名数据并不是声明。 */
-import { isAlias, isNode, isPair, isScalar, visit, type Document } from 'yaml'
+import { isAlias, isMap, isNode, isPair, isScalar, isSeq, visit, type Document, type Node } from 'yaml'
 import { ERROR_CODES } from './constants.ts'
 import { unknownKeys } from './guards.ts'
 import { utf8Length } from './measure.ts'
@@ -34,8 +34,34 @@ const NOTE_BYTES = 64 * 1024
 const NOTE_VALUES = 500
 const NOTE_DEPTH = 16
 
+function resolveNode(node: unknown, doc: Document): unknown {
+  let current = node
+  for (let depth = 0; isAlias(current); depth += 1) {
+    if (depth > 100) return undefined
+    current = current.resolve(doc)
+  }
+  return current
+}
+
+/** 顶层键按解析后的名称算：别名键 `? *field` 与直接写键名是同一条备注。 */
+function noteKeyOf(pair: unknown, doc: Document): string | undefined {
+  if (!isPair(pair)) return undefined
+  const key = pair.key
+  let name: string | undefined
+  if (isScalar(key) && typeof key.value === 'string') name = key.value
+  else if (isAlias(key)) {
+    const resolved = resolveNode(key, doc)
+    if (isScalar(resolved) && typeof resolved.value === 'string') name = resolved.value
+  }
+  return name !== undefined && name.startsWith('x-') ? name : undefined
+}
+
 export function checkNotes(
-  doc: Document, record: Record<string, unknown>, file: string, issues: ValidationIssue[],
+  doc: Document,
+  record: Record<string, unknown>,
+  file: string,
+  issues: ValidationIssue[],
+  source: string,
 ): void {
   const notes = Object.keys(record).filter(key => key.startsWith('x-'))
   if (notes.length === 0) return
@@ -48,9 +74,9 @@ export function checkNotes(
   const anchors = new Map<string, string | undefined>()
   visit(doc, (key, node, path) => {
     if (!isNode(node)) return
-    const first = path.find(part => isPair(part))
-    const top = isPair(first) && isScalar(first.key) ? first.key.value : undefined
-    const note = typeof top === 'string' && top.startsWith('x-') ? top : undefined
+    const pairs = path.filter(part => isPair(part))
+    const first = pairs[0]
+    const note = noteKeyOf(first, doc)
     if (isAlias(node)) {
       const owner = anchors.get(node.source)
       if (owner && !note) {
@@ -58,32 +84,62 @@ export function checkNotes(
         return visit.BREAK
       }
     } else if (node.anchor) anchors.set(node.anchor, note)
-    if (note && key === 'key' && (!isScalar(node) || typeof node.value !== 'string')) {
+    if (note && key === 'key' && pairs.length > 1 && (!isScalar(node) || typeof node.value !== 'string')) {
       reject(note, '备注中的对象只能用文本键。')
       return visit.BREAK
     }
     return undefined
   })
 
+  const noteNodes = new Map<string, unknown>()
+  if (isMap(doc.contents)) {
+    for (const pair of doc.contents.items) {
+      const name = noteKeyOf(pair, doc)
+      if (name !== undefined) noteNodes.set(name, pair.value)
+    }
+  }
+
   let remaining = NOTE_VALUES
   let bytes = 0
-  function fits(value: unknown, depth: number): boolean {
+  function fitsNode(node: unknown, depth: number): boolean {
     if (--remaining < 0 || depth > NOTE_DEPTH) return false
-    if (value === null || typeof value === 'boolean' || typeof value === 'string' || Number.isFinite(value)) {
-      bytes += utf8Length(String(value))
+    const resolved = resolveNode(node, doc)
+    if (isScalar(resolved)) {
+      const value = resolved.value
+      if (
+        value !== null &&
+        typeof value !== 'boolean' &&
+        typeof value !== 'string' &&
+        !(typeof value === 'number' && Number.isFinite(value))
+      ) {
+        return false
+      }
+      const raw = resolved.range === undefined || resolved.range === null
+        ? String(value)
+        : source.slice(resolved.range[0], resolved.range[1])
+      bytes += utf8Length(raw)
       return bytes <= NOTE_BYTES
     }
-    if (Array.isArray(value)) return value.every(item => fits(item, depth + 1))
-    if (typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype) return false
-    for (const [key, item] of Object.entries(value)) {
-      bytes += utf8Length(key)
-      if (bytes > NOTE_BYTES || !fits(item, depth + 1)) return false
+    if (isSeq(resolved)) {
+      if (resolved.tag !== undefined && resolved.tag !== 'tag:yaml.org,2002:seq') return false
+      return resolved.items.every(item => fitsNode(item, depth + 1))
     }
-    return true
+    if (isMap(resolved)) {
+      if (resolved.tag !== undefined && resolved.tag !== 'tag:yaml.org,2002:map') return false
+      for (const pair of resolved.items) {
+        const keyNode = resolveNode(pair.key, doc)
+        if (!isScalar(keyNode) || typeof keyNode.value !== 'string') return false
+        bytes += utf8Length(keyNode.value)
+        if (bytes > NOTE_BYTES || !fitsNode(pair.value, depth + 1)) return false
+      }
+      return true
+    }
+    return false
   }
   for (const key of notes) {
     bytes += utf8Length(key)
-    if (bytes > NOTE_BYTES || !fits(record[key], 1)) {
+    const node = noteNodes.get(key)
+    if (bytes > NOTE_BYTES || node === undefined || !fitsNode(node, 1)) {
       reject(key, `备注应为纯数据。每份清单最多 ${NOTE_VALUES} 个值、${NOTE_DEPTH} 层，键名与标量共 ${NOTE_BYTES} 字节。`)
       break
     }

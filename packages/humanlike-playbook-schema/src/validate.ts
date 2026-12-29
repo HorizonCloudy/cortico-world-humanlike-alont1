@@ -245,13 +245,17 @@ function pathsOfKind(files: ReadonlyMap<string, string>, kind: FileKind): string
     .sort()
 }
 
-function readYaml(files: Map<string, string>, path: string, ctx: Ctx): { value: unknown; doc: Document } | undefined {
+function readYaml(
+  files: Map<string, string>,
+  path: string,
+  ctx: Ctx,
+): { value: unknown; doc: Document; text: string } | undefined {
   const text = files.get(path)
   if (text === undefined) return undefined
   try {
     const doc = parseDocument(text)
     if (doc.errors.length) throw doc.errors[0]
-    return { value: doc.toJS(), doc }
+    return { value: doc.toJS(), doc, text }
   } catch (error) {
     ctx.add(ERROR_CODES.YAML_PARSE, error instanceof Error ? error.message : String(error), path)
     return undefined
@@ -700,7 +704,7 @@ function validateModules(
 
     const doc = parsed.value
     checkFields(doc, 'module', path, ctx.issues)
-    checkNotes(parsed.doc, doc, path, ctx.issues)
+    checkNotes(parsed.doc, doc, path, ctx.issues, parsed.text)
     let moduleId = ''
     if (typeof doc.id !== 'string' || !PACK_ID_PATTERN.test(doc.id)) {
       ctx.add(ERROR_CODES.ID_PATTERN, '模块 id 不合法', path, 'id')
@@ -1759,18 +1763,10 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     return undefined
   }
 
-  checkFields(root, 'root', ROOT_FILE, ctx.issues)
-  checkNotes(parsed.doc, root, ROOT_FILE, ctx.issues)
-  if (typeof root.id !== 'string' || !PACK_ID_PATTERN.test(root.id)) {
-    ctx.add(ERROR_CODES.ID_PATTERN, 'id 必须是 1–64 位小写字母、数字、点、下划线或连字符，且以字母或数字开头', ROOT_FILE, 'id')
-  }
+  const versionLabel =
+    typeof root.version === 'string' && root.version !== '' ? root.version : '未知版本'
 
-  const version = typeof root.version === 'string' ? root.version : ''
-  if (!SEMVER_PATTERN.test(version)) {
-    ctx.add(ERROR_CODES.VERSION_PACK, 'version 必须是 semver（如 0.1.0）', ROOT_FILE, 'version')
-  }
-  const versionLabel = version || '未知版本'
-
+  // 宿主版本先于字段检查：未来版本或旧宿主不支持的包，先提示升级，不按当前字段表建议改拼写。
   if (!hostApiSupported(root.hostApi)) {
     ctx.add(
       ERROR_CODES.VERSION_HOST,
@@ -1778,6 +1774,17 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
       ROOT_FILE,
       'hostApi',
     )
+  }
+
+  checkFields(root, 'root', ROOT_FILE, ctx.issues)
+  checkNotes(parsed.doc, root, ROOT_FILE, ctx.issues, parsed.text)
+  if (typeof root.id !== 'string' || !PACK_ID_PATTERN.test(root.id)) {
+    ctx.add(ERROR_CODES.ID_PATTERN, 'id 必须是 1–64 位小写字母、数字、点、下划线或连字符，且以字母或数字开头', ROOT_FILE, 'id')
+  }
+
+  const version = typeof root.version === 'string' ? root.version : ''
+  if (!SEMVER_PATTERN.test(version)) {
+    ctx.add(ERROR_CODES.VERSION_PACK, 'version 必须是 semver（如 0.1.0）', ROOT_FILE, 'version')
   }
 
   const modulePaths: string[] = []
