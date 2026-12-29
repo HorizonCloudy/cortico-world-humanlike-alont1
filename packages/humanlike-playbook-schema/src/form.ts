@@ -1061,7 +1061,16 @@ export function applyFormEdits(
     }
     if (fileFailed) continue
 
-    const text = writeEditedYaml(source.text, doc, fileEdits.map(edit => ({ path: [edit.key], op: 'set' })))
+    const written = writeEditedYaml(source.text, doc, fileEdits.map(edit => ({ path: [edit.key], op: 'set' })))
+    if (!written.ok) {
+      problems.push({
+        code: FORM_ERROR_CODES.YAML,
+        reason: `写回失败：${written.reason}，已放弃`,
+        file,
+      })
+      continue
+    }
+    const text = written.text
     if (utf8Length(text) > MAX_FILE_BYTES) {
       problems.push({
         code: FORM_ERROR_CODES.LIMIT,

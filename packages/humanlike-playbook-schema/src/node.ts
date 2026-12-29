@@ -1443,7 +1443,12 @@ export function applyNodeEdits(files: readonly PackFile[], edits: readonly NodeE
     }
     if (failed) continue
 
-    const text = writeEditedYaml(source.text, doc, fileEdits)
+    const written = writeEditedYaml(source.text, doc, fileEdits)
+    if (!written.ok) {
+      problems.push({ code: NODE_ERROR_CODES.CHECK, reason: `写回失败：${written.reason}，已放弃`, file })
+      continue
+    }
+    const text = written.text
     if (utf8Length(text) > MAX_FILE_BYTES) {
       problems.push({ code: NODE_ERROR_CODES.LIMIT, reason: `写回后超过 ${MAX_FILE_BYTES} 字节上限`, file })
       continue

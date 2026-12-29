@@ -14,7 +14,7 @@ import { MAX_FILE_BYTES } from './constants.ts'
 import { MAX_ALIAS_COUNT, sameValue } from './form.ts'
 import type { ParsedDocument } from './form.ts'
 import { utf8Length } from './measure.ts'
-import { hasAliasCycle, writeEditedYaml } from './yaml-write.ts'
+import { deleteAtPath, hasAliasCycle, writeEditedYaml } from './yaml-write.ts'
 import { nodePathText } from './node.ts'
 import type { NodePath, NodePathSegment } from './node.ts'
 import type { PackFile } from './types.ts'
@@ -357,17 +357,17 @@ export type SourceApplyResult =
 
 function isPathSegment(value: unknown): value is NodePathSegment {
   return (
-    (typeof value === 'string' && value !== '' && value.length <= 512) ||
+    (typeof value === 'string' && value.length <= MAX_FILE_BYTES) ||
     (typeof value === 'number' && Number.isInteger(value) && value >= 0)
   )
 }
 
-/** 路径形状：1–SOURCE_PATH_MAX 段，每段是非空字符串或非负整数。 */
+/** 路径形状：1–SOURCE_PATH_MAX 段，每段是字符串或非负整数（空串键也是合法 YAML 键）。 */
 export function sourcePathProblem(path: unknown): string | undefined {
   if (!Array.isArray(path) || path.length === 0) return '路径必须是至少一段的数组'
   if (path.length > SOURCE_PATH_MAX) return `路径最多 ${SOURCE_PATH_MAX} 段`
   for (const [index, segment] of path.entries()) {
-    if (!isPathSegment(segment)) return `路径第 ${index + 1} 段必须是非空字符串或非负整数`
+    if (!isPathSegment(segment)) return `路径第 ${index + 1} 段必须是字符串或非负整数`
   }
   return undefined
 }
@@ -414,9 +414,12 @@ function hasPath(value: unknown, path: NodePath): boolean {
   return true
 }
 
-/** 把 JS 值摊平成「路径文本 → 值」，用于写回后的逐路径比对。 */
-function flatten(value: unknown, prefix: NodePath, out: Map<string, unknown>): void {
-  out.set(nodePathText(prefix), value)
+/** 路径以段数组作键：空串、点号与方括号键不会和别的路径撞在一起。 */
+const pathKeyOf = (path: NodePath): string => JSON.stringify(path)
+
+/** 把 JS 值摊平成「路径键 → 路径与值」，用于写回后的逐路径比对。 */
+function flatten(value: unknown, prefix: NodePath, out: Map<string, { path: NodePath; value: unknown }>): void {
+  out.set(pathKeyOf(prefix), { path: prefix, value })
   if (Array.isArray(value)) {
     value.forEach((item, index) => flatten(item, [...prefix, index], out))
     return
@@ -428,14 +431,10 @@ function flatten(value: unknown, prefix: NodePath, out: Map<string, unknown>): v
   }
 }
 
-/** 两个路径文本是否有前缀关系（相同、或一方在另一方子树里）。 */
-function relatedPath(a: string, b: string): boolean {
-  if (a === b) return true
-  // 根路径是所有路径的祖先：改了任何一处，根对象本来就该变。
-  if (a === '' || b === '') return true
-  const under = (child: string, parent: string): boolean =>
-    child.startsWith(`${parent}.`) || child.startsWith(`${parent}[`)
-  return under(a, b) || under(b, a)
+/** 两个路径是否有祖先关系（相同、或一方在另一方子树里）；根路径 [] 是所有路径的祖先。 */
+function relatedPath(a: NodePath, b: NodePath): boolean {
+  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a]
+  return shorter.every((segment, index) => longer[index] === segment)
 }
 
 /**
@@ -535,7 +534,7 @@ export function applySourceEdits(
         if (edit.op === 'set') {
           doc.setIn(edit.path as unknown[], edit.value)
         } else if (edit.op === 'remove') {
-          if (!doc.hasIn(edit.path as unknown[])) {
+          if (!deleteAtPath(doc, edit.path)) {
             problems.push({
               code: SOURCE_ERROR_CODES.PATH,
               reason: `${label}：路径不存在，没有可删除的节点：${nodePathText(edit.path)}`,
@@ -545,7 +544,6 @@ export function applySourceEdits(
             failed = true
             continue
           }
-          doc.deleteIn(edit.path as unknown[])
         } else {
           const parentPath = edit.path.slice(0, -1)
           const position = edit.path[edit.path.length - 1]
@@ -585,7 +583,16 @@ export function applySourceEdits(
     }
     if (failed) continue
 
-    const text = writeEditedYaml(source.text, doc, fileEdits)
+    const written = writeEditedYaml(source.text, doc, fileEdits)
+    if (!written.ok) {
+      problems.push({
+        code: SOURCE_ERROR_CODES.CHECK,
+        reason: `写回失败：${written.reason}，已放弃`,
+        file,
+      })
+      continue
+    }
+    const text = written.text
     if (utf8Length(text) > MAX_FILE_BYTES) {
       problems.push({
         code: SOURCE_ERROR_CODES.LIMIT,
@@ -611,27 +618,33 @@ export function applySourceEdits(
       continue
     }
 
-    // 自检一：除被编辑路径（含其子树）外，每个路径的值都必须一字不差。
-    // insert / remove 会让同级下标移位，所以把父路径整体算作被编辑。
-    const editedPaths = fileEdits.map((edit) =>
-      nodePathText(edit.op === 'set' ? edit.path : edit.path.slice(0, -1)),
-    )
-    const before = new Map<string, unknown>()
-    const after = new Map<string, unknown>()
+    // 自检一：除被编辑路径（含其子树与祖先容器）外，每个路径的值都必须一字不差。
+    // 列表增删会让同级下标移位，所以把父路径整体算作被编辑；映射删除只豁免被删路径本身。
+    const editedPaths = fileEdits.map((edit): NodePath => {
+      if (edit.op === 'set') return edit.path
+      if (edit.op === 'insert') return edit.path.slice(0, -1)
+      const parentPath = edit.path.slice(0, -1)
+      return Array.isArray(valueAtPath(originalValue, parentPath)) ? parentPath : edit.path
+    })
+    const before = new Map<string, { path: NodePath; value: unknown }>()
+    const after = new Map<string, { path: NodePath; value: unknown }>()
     flatten(originalValue, [], before)
     flatten(nextValue, [], after)
     const allPaths = new Set([...before.keys(), ...after.keys()])
-    const drifted = [...allPaths].find(
-      (path) =>
+    const drifted = [...allPaths].find((key) => {
+      const path = before.get(key)?.path ?? after.get(key)?.path ?? []
+      return (
         !editedPaths.some((edited) => relatedPath(path, edited)) &&
-        !sameValue(before.get(path), after.get(path)),
-    )
+        !sameValue(before.get(key)?.value, after.get(key)?.value)
+      )
+    })
     if (drifted !== undefined) {
+      const path = before.get(drifted)?.path ?? after.get(drifted)?.path ?? []
       problems.push({
         code: SOURCE_ERROR_CODES.CHECK,
-        reason: `写回自检失败：未编辑的路径 ${drifted || '（根）'} 变了，已放弃`,
+        reason: `写回自检失败：未编辑的路径 ${path.length === 0 ? '（根）' : nodePathText(path)} 变了，已放弃`,
         file,
-        field: drifted || undefined,
+        field: path.length === 0 ? undefined : nodePathText(path),
       })
       continue
     }

@@ -395,3 +395,27 @@ test('根清单声明的模块清单不叫 module.yaml：表单说能改，写�
   ])
   assert.equal(applied.ok, true, JSON.stringify(applied))
 })
+
+test('表单只改一个字段：未编辑字段不经过 JS 数字转换，也不重排版', () => {
+  const file = 'modules/lookup/module.yaml'
+  const text = [
+    'id: lookup',
+    'when: direct_request',
+    'inject: [turn_event]',
+    'prompt: modules/lookup/prompt.md',
+    'tools:',
+    '  - id: lookup_local',
+    '    implementation: builtin.local_dictionary',
+    '    permissions: [dictionary.read_current_session]',
+    '    input: {term: string, example: 9007199254740993} # 原样',
+    '',
+  ].join('\n')
+  const applied = applyFormEdits([{ path: file, text }], [{ file, key: 'priority', value: 11 }])
+  assert.equal(applied.ok, true, JSON.stringify(applied))
+  if (!applied.ok) return
+  const after = applied.files.find((item) => item.path === file)?.text ?? ''
+  assert.match(after, /priority: 11/)
+  assert.ok(after.includes('    input: {term: string, example: 9007199254740993} # 原样'), after)
+  assert.ok(!after.includes('9007199254740992'), '大整数不能被写回改成双精度值')
+  assert.ok(after.includes('permissions: [dictionary.read_current_session]'), after)
+})
