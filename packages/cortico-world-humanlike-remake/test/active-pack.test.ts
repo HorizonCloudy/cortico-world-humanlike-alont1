@@ -647,3 +647,74 @@ test('瞬时迁移失败后卸载旧档主包写入迁移标记，重启不再�
   assert.equal(f.read().activePack, '');
   assert.deepEqual(await restarted.mounted(), []);
 });
+
+/* ── CodeRabbit 对 PR #135 最新头的 2 条 Minor ─────────────────── */
+
+test('确认基线后磁盘新 compositionFile 指向有效旧档时补做迁移（CR2-01）', async t => {
+  const f = await fixture(t);
+  // 启动时新路径还没有旧档：基线因配置改动转异常，但没有 selectionError 也不会迁移。
+  f.save({ ...f.read(), compositionFile: 'later.json' });
+  const h = await f.boot();
+  assert.match(JSON.stringify(await h.call('list')), /基线异常/);
+  assert.deepEqual(await h.mounted(), ['new-b']);
+  assert.equal(f.read().compositionMigrated, undefined);
+  const later = join(f.dataDir, 'later.json');
+  writeFileSync(later, f.old);
+  await h.world.webUi().invoke!('authorization', 'acceptBaseline', []);
+  assert.deepEqual(await h.mounted(), ['old-a']);
+  assert.equal(h.cfg.activePack, 'old-a');
+  assert.equal(h.cfg.compositionFile, 'later.json');
+  assert.equal(f.read().activePack, 'old-a');
+  assert.equal(f.read().compositionMigrated, true);
+  assert.equal(readFileSync(later, 'utf8'), f.old);
+  const list = await h.call('list') as { blockedReason: string | null; activePack: string };
+  assert.equal(list.blockedReason, null);
+  assert.equal(list.activePack, 'old-a');
+});
+
+test('确认基线后磁盘新 compositionFile 只有启用的扩展时提示手选（CR2-01）', async t => {
+  const f = await fixture(t);
+  f.save({ ...f.read(), compositionFile: 'ext-only.json' });
+  const h = await f.boot();
+  assert.deepEqual(await h.mounted(), ['new-b']);
+  const extOnly = join(f.dataDir, 'ext-only.json');
+  const integrity = new RecordIntegrity(resolveIntegrityKey({ dataDir: f.dataDir }));
+  const legacy = JSON.stringify(integrity.sign({ formatVersion: 1, primary: '',
+    extensions: [{ id: 'new-b', enabled: true }], overrides: [] }));
+  writeFileSync(extOnly, legacy);
+  await h.world.webUi().invoke!('authorization', 'acceptBaseline', []);
+  const list = await h.call('list') as { hint: string | null; blockedReason: string | null };
+  assert.equal(list.blockedReason, null);
+  assert.match(list.hint ?? '', /只有启用的扩展|手动选择/);
+  assert.deepEqual(await h.mounted(), []);
+  assert.equal(f.read().activePack, 'new-b');
+  assert.equal(f.read().compositionMigrated, undefined);
+  assert.equal(readFileSync(extOnly, 'utf8'), legacy);
+});
+
+test('切包 noteWrite 失败时按磁盘最新选择重新挂载而非请求值（CR2-02）', async t => {
+  const f = await fixture(t);
+  const h = await f.boot();
+  assert.deepEqual(await h.mounted(), ['old-a']);
+  assert.equal(f.read().activePack, 'old-a');
+  // 模拟外部编辑正好落在写后读回之后、noteWrite 核对之前：把磁盘选回旧包。
+  const baseline = (h.world as unknown as {
+    baseline: { noteWrite: (items: readonly string[], expectedConfig?: string) => void };
+  }).baseline;
+  const original = baseline.noteWrite.bind(baseline);
+  let injected = false;
+  baseline.noteWrite = (items, expectedConfig) => {
+    if (!injected && expectedConfig !== undefined) {
+      injected = true;
+      f.save({ ...f.read(), activePack: 'old-a' });
+    }
+    original(items, expectedConfig);
+  };
+  await assert.rejects(h.call('selectPack', { packId: 'new-b' }), /配置写入期间出现其他改动|基线/);
+  assert.equal(injected, true);
+  assert.equal(f.read().activePack, 'old-a');
+  assert.equal(h.cfg.activePack, 'old-a');
+  assert.deepEqual(await h.mounted(), ['old-a']);
+  const list = await h.call('list') as { activePack: string };
+  assert.equal(list.activePack, 'old-a');
+});

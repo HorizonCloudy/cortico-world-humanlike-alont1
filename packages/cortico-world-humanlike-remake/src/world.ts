@@ -970,10 +970,11 @@ export class HumanlikeRemakeWorld implements World {
     if (unreadable !== undefined) {
       throw new Error(`重建启动基线被拒：${unreadable}。请重新加载人味后再确认`);
     }
-    const retrySelection = this.baseline.snapshot().state === 'anomaly' && this.selectionError !== undefined;
     this.baseline.accept();
-    // 核对期间旧档可能已改变，须重新验签，不能沿用启动时的选择。
-    if (retrySelection && this.host) this.migrateSelection(this.host);
+    // 确认后按磁盘同步到的配置补做旧档迁移：即使确认前没有 selectionError，
+    // 磁盘把 compositionFile 指到有效旧档也要迁移（只有启用扩展的旧档由迁移提示手选）；
+    // 已迁移或旧档不存在时 migrateSelection 自己早退，不写盘。
+    if (this.host) this.migrateSelection(this.host);
     // 接受基线后再读一次磁盘：人工确认后内存、挂载与磁盘必须一致（135-06 / 135-08）。
     // 读不回时不能假装已同步；暂停挂载，等宿主配置可读后再确认。
     const afterAccept = this.syncSelectionFromDisk();
@@ -1164,7 +1165,14 @@ export class HumanlikeRemakeWorld implements World {
     try {
       this.baseline.noteWrite(['config'], expected);
     } catch (error) {
-      // 配置已经落盘。同步挂载快照，但保留基线异常并阻止后续删除。
+      // 配置已经落盘，但核对前可能又有外部编辑改了选择：先按磁盘重读并同步，
+      // 挂载与展示以磁盘最新选择为准；读不回时暂停挂载，等宿主配置恢复。
+      const latest = this.diskSelection();
+      if (latest === undefined) {
+        this.setSelectionError('切包写入后读不回磁盘配置，无法判定本次选择是否生效。已暂停挂载，请重新加载人味后再选包。');
+      } else {
+        this.applyDiskSelection(latest);
+      }
       this.recheckBaseline();
       this.reloadMounts();
       throw error;
