@@ -307,6 +307,11 @@ export class ReceiptStore {
     return this.usage ??= this.prepare(this.entries, this.reviews, true).capacity;
   }
 
+  /** 只说明已校验的旧档为何没能迁移。已升级的账本也可能因降档超额。 */
+  legacyMigrationBlock(): string | undefined {
+    return this.legacy ? this.capacity().over : undefined;
+  }
+
   /** 当前读取错误；没有就 undefined。读失败不缓存，文件修好后这里会变回 undefined。 */
   error(): string | undefined {
     this.load();

@@ -152,6 +152,7 @@ test('回执损坏 fail-closed：不当作空账本，写入与查询都拒绝',
   const cases: Array<{ name: string; text: string }> = [
     { name: '不是 JSON', text: '{ not json' },
     { name: '顶层不是对象', text: 'null' },
+    // v3 已可读，用 v4 验证未知版本仍被拒绝。
     { name: '版本不支持', text: JSON.stringify({ version: 4, receipts: [] }) },
     {
       name: 'v2 缺状态',
@@ -222,6 +223,7 @@ test('回执上限只淘汰终态：running/unknown 永远保留', (t) => {
   const { store } = tempStore(t, 'humanlike-receipts-', { limit: 2 });
   store.put(receipt({ operationId: 'run-1', dedupeKey: 'k-run', status: 'running' }));
   store.put(receipt({ operationId: 'unk-1', dedupeKey: 'k-unk', status: 'unknown' }));
+  // 这里验证可淘汰的只读成功记录。写入或读写类别不明的成功记录需要保留去重保护。
   for (const id of ['ok-1', 'ok-2', 'ok-3']) {
     store.put(receipt({ operationId: id, dedupeKey: `k-${id}`, status: 'succeeded', access: 'read' }));
   }

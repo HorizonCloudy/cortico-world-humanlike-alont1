@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { HUMANLIKE_REMAKE, HumanlikeRemakeWorld, RECEIPTS_PANEL } from '../src/index.ts';
@@ -8,13 +8,16 @@ import { askPrivate, authorizeAndExec, exec, harness, invokePanel, SESSION_A, ty
 import { makeFakeHost } from './helpers/fake-host.ts';
 import { PACKAGE_DIR, isFailed, textOf } from './helpers/world.ts';
 
-async function open(t: TestContext, h: DefaultHarness): Promise<DefaultHarness> {
+async function open(t: TestContext, h: DefaultHarness, warnings?: string[]): Promise<DefaultHarness> {
   const { cfg, botDir, dataDir } = h;
   const world = new HumanlikeRemakeWorld({
     cfg, botDir, dataDir, packageDir: PACKAGE_DIR, timezone: 'UTC', receiptWindow: 2,
   });
   t.after(() => world.stop());
-  const host = makeFakeHost();
+  const fake = makeFakeHost();
+  const host = warnings === undefined ? fake : {
+    ...fake, log: { ...fake.log, warn: (message: string) => { warnings.push(message); } },
+  };
   await world.start(host);
   return { ...h, host, world };
 }
@@ -85,4 +88,42 @@ test('回执容量：宿主默认一倍，配置只接受一至四的整数，�
     assert.equal(state.capacity.fullBytes.limit, 48 * 1024 ** 2 * scale);
     await current.world.stop();
   }
+});
+
+test('回执迁移：旧档超额时启动提醒扩容，扩容后完整迁移，已升级的账本降档不误报', async (t) => {
+  const h = await harness(t, { start: false });
+  const file = join(h.dataDir, 'humanlike-remake', 'receipts.json');
+  const receipts = Array.from({ length: 257 }, (_, i) => ({
+    sessionId: 's', operationId: `op-${i}`, dedupeKey: `secret-${i}`, status: 'unknown',
+    tool: { pack: { id: 'p', version: '1.0.0' }, toolId: 't' },
+    text: '私密正文', createdAt: '2024-01-01',
+  }));
+  const raw = JSON.stringify({ version: 2, receipts });
+  writeFileSync(file, raw);
+  const warnings: string[] = [];
+  const first = await open(t, h, warnings);
+  assert.equal(readFileSync(file, 'utf8'), raw);
+  const alerts = warnings.filter(message => message.includes('暂停迁移'));
+  assert.equal(alerts.length, 1, JSON.stringify(warnings));
+  assert.match(alerts[0], /回执账本.*保留.*257.*256.*回执容量倍数.*重启/);
+  assert.doesNotMatch(alerts[0], /私密正文|secret-/);
+  await first.world.stop();
+
+  warnings.length = 0;
+  h.cfg.receiptCapacityScale = 2;
+  const expanded = await open(t, h, warnings);
+  const migrated = readFileSync(file, 'utf8');
+  const data = JSON.parse(migrated);
+  assert.equal(data.version, 3);
+  assert.equal(data.receipts.length, receipts.length);
+  await expanded.world.stop();
+  h.cfg.receiptCapacityScale = 1;
+  const reduced = await open(t, h, warnings);
+  const state = await reduced.world.webUi().invoke!(RECEIPTS_PANEL, 'state', []) as {
+    capacity: { over?: string };
+  };
+  assert.match(state.capacity.over ?? '', /257.*256/);
+  assert.equal(readFileSync(file, 'utf8'), migrated);
+  assert.doesNotMatch(warnings.join('\n'), /暂停迁移/);
+  await reduced.world.stop();
 });

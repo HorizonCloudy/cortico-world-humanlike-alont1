@@ -964,7 +964,12 @@ export class HumanlikeRemakeWorld implements World {
     ];
     for (const [what, store] of stores) {
       try {
-        if (store.sealLegacy()) host.log.info(`人味·重制：${what}的旧档已一次性导入并签名`);
+        if (store.sealLegacy()) {
+          host.log.info(`人味·重制：${what}的旧档已一次性导入并签名`);
+        } else if (store === this.receipts) {
+          const reason = this.receipts.legacyMigrationBlock();
+          if (reason !== undefined) host.log.warn(`人味·重制：回执账本旧档暂停迁移，已保留原件。${reason}`);
+        }
       } catch (error) {
         host.log.warn(`人味·重制：${what}的旧档迁移失败：${messageOf(error)}`);
       }
