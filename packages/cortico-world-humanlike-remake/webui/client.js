@@ -4875,6 +4875,11 @@ function mountDesk(ctx) {
         if (panel === PACKS && affectsPacks.has(method) && (result?.ok !== false || result?.partial)) {
           await load();
           await reloadRegistry?.();
+        } else if (panel === PACKS && method === 'uninstallApply' && result?.ok === false) {
+          // 卸载被拒时服务端可能已把启动基线标成异常（确认前复核失败、无 partial）：
+          // 装订台与设置照常重读，让只读状态与「确认并重建基线」入口可见；卸载错误仍由包面板保留。
+          await Promise.allSettled([load(), Promise.resolve().then(() => reloadRegistry?.())]);
+          await Promise.resolve().then(() => reloadPanel.get(PANEL)?.());
         } else if (panel === PANEL && method === 'setIsolation') {
           await reloadPanel.get(PACK_UI)?.();
         } else if (method === 'acceptBaseline') {

@@ -463,3 +463,69 @@ test('装订台点击已退役第 1 版包不会给出切换成功反馈（135-0
   assert.doesNotMatch(root.textContent ?? '', /已把 retired-pack 设为当前包/);
   assert.equal((await h.snapshot()).facts.pack?.id, 'humanlike-default');
 });
+
+test('卸载因基线异常被拒时刷新装订台与设置并保留卸载错误（CR-04）', async (t) => {
+  const h = await packHarness(t, {
+    dataDirPrefix: 'desk-uninstall-',
+    botDirPrefix: 'desk-uninstall-bot-',
+    cfg: { enabled: true, activePack: 'user-pack', packsRoot: '' },
+    writeSettings: (path, now) => writeSettings(path, {}, now),
+    start: false,
+  });
+  writePack(join(h.dataDir, 'humanlike-remake', 'packs'), { id: 'user-pack', version: '1.0.0' });
+  await h.world.start(h.host);
+  const invoke = h.world.webUi().invoke!;
+  const desk = (method: string, args: unknown[] = []): Promise<unknown> => invoke('desk', method, args);
+  let snapshots = 0;
+  const { root, doc } = browser(t, 'content', (method, args) => {
+    if (method === 'snapshot') snapshots += 1;
+    return desk(method, args);
+  });
+  await waitFor(() => root.querySelectorAll('.bd-packcard').length > 0, '已安装包列表加载');
+  // 卸载分区在「等你」抽屉。
+  await clickHandle(root, '等你');
+  await waitFor(
+    () => root.querySelector('input[placeholder="要卸载的用户包 id"]') !== null,
+    '卸载区出现',
+  );
+  const input = root.querySelector<HTMLInputElement>('input[placeholder="要卸载的用户包 id"]');
+  assert.ok(input, '卸载输入框');
+  input.value = 'user-pack';
+  input.dispatchEvent(new input.ownerDocument.defaultView!.Event('input', { bubbles: true }));
+  await clickButton(root, '预览卸载');
+  await waitFor(() => (root.textContent ?? '').includes('卸载 user-pack'), '卸载预览出现');
+  assert.match(root.querySelector('.bd-footer-left')?.textContent ?? '', /当前包 user-pack@1\.0\.0/);
+  // 预览后基线文件消失：确认卸载被拒（ok:false 且无 partial），服务端基线转异常。
+  rmSync(join(h.dataDir, 'humanlike-remake', 'baseline.json'), { force: true });
+  const before = snapshots;
+  // JSDOM 的 EventTarget 只认它自己 realm 的 AbortSignal；浮层内部 new AbortController()
+  // 走 Node 全局，确认操作期间临时换成 JSDOM 的构造器，结束后还原。
+  const win = root.ownerDocument.defaultView!;
+  const NodeAbortController = globalThis.AbortController;
+  const globalScope = globalThis as unknown as { AbortController: typeof AbortController };
+  globalScope.AbortController = win.AbortController as unknown as typeof AbortController;
+  try {
+    await clickButton(root, '确认卸载');
+    await waitFor(() => doc.querySelector('.confirm-card') !== null, '确认框出现');
+    const buttons = [...doc.querySelectorAll<HTMLButtonElement>('.confirm-card button')];
+    const proceed = buttons[buttons.length - 1];
+    assert.ok(proceed, '确认按钮');
+    proceed.click();
+    await waitFor(() => (root.textContent ?? '').includes('卸载未完成'), '卸载错误保留');
+  } finally {
+    globalScope.AbortController = NodeAbortController;
+  }
+  assert.match(root.textContent ?? '', /未做任何改动|基线/);
+  assert.ok(snapshots > before, '装订台快照已重读');
+  await waitFor(
+    () => (root.querySelector('.bd-footer-left')?.textContent ?? '').includes('启动基线anomaly'),
+    '页脚显示基线异常',
+  );
+  await clickHandle(root, '设置');
+  await waitFor(
+    () => [...root.querySelectorAll('button')].some((el) => el.textContent?.includes('确认并重建基线')),
+    '设置出现确认并重建基线',
+  );
+  assert.match(root.textContent ?? '', /卸载未完成/);
+  assert.equal(h.cfg.activePack, 'user-pack');
+});
