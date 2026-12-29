@@ -928,7 +928,7 @@ function mount(ctx) {
       grantForm.append(ui.placeholder('当前包没有 A 级工具。'));
       return;
     }
-    // 组合下两个包可以有同名工具：选项值带上包 id，授权才不会记到别的包上。
+    // 选项保留包 id，防止切包后把同名工具的授权记错。
     const optionValue = (tool) => JSON.stringify([tool.pack?.id ?? '', tool.toolId]);
     const current = aTools.find(
       (tool) => tool.toolId === formState.toolId && (tool.pack?.id ?? '') === formState.packId,
@@ -3792,7 +3792,7 @@ function mountPackUi(ctx) {
 }
 
 /**
- * 包管理面板（#67）：列表、选主包、组合编辑（先预览再保存）、四源导入、卸载。
+ * 包管理面板（#67）：列表、选主包、四源导入、卸载。
  *
  * 所有判定都在壳的 RPC 里：写权、包/模块停用、签名与信任、权限差异、一次性令牌。
  * 这里只建元素与文本节点，只经 ctx.invoke 调用；不做任何网络、文件或存储访问。
@@ -3843,7 +3843,7 @@ function mountPacks(ctx) {
   const { ui, root } = ctx;
   const sheet = ui.sheet({
     title: '包管理',
-    desc: '列表、选包、组合、导入、替换与卸载。导入与卸载都要先预览，再一次令牌确认；卸载只删包目录，不删包数据。',
+    desc: '列表、选包、导入、替换与卸载。导入与卸载都要先预览，再一次令牌确认；卸载只删包目录，不删包数据。',
   });
   root.append(sheet.el);
 
@@ -3854,7 +3854,7 @@ function mountPacks(ctx) {
   let offset = 0;
   let limit = 20;
   const listBox = ui.h('div');
-  const compositionBox = ui.h('div');
+  const selectionBox = ui.h('div');
   const limitInput = ui.input({
     value: String(limit),
     placeholder: '每页条数（1–100）',
@@ -3886,99 +3886,9 @@ function mountPacks(ctx) {
 
   const listSection = ui.section(
     '已安装包',
-    '内置与用户包、当前组合槽位、版本、来源、挂载状态与最近错误；每包一份状态摘要。',
+    '内置与用户包、当前选择、版本、来源、挂载状态与最近错误；每包一份状态摘要。',
   );
-  listSection.append(listBar, compositionBox, listBox);
-
-  /* ── 组合编辑：预览后保存 ── */
-  const draft = { primary: '', extensions: '', overrides: '' };
-  const previewBox = ui.h('div');
-  const composition = packPreview(previewBox);
-  let draftDirty = false;
-  const primaryInput = ui.input({
-    value: '',
-    placeholder: '主包 id（留空 = 不挂载主包）',
-    onInput: (value) => {
-      draft.primary = value;
-      draftDirty = true;
-      composition.reset();
-    },
-  });
-  const extensionsInput = ui.input({
-    value: '',
-    placeholder: '扩展：id1,id2:off（逗号分隔；:off = 停用）',
-    onInput: (value) => {
-      draft.extensions = value;
-      draftDirty = true;
-      composition.reset();
-    },
-  });
-  const overridesInput = ui.textarea({
-    rows: 3,
-    value: '',
-    placeholder:
-      '覆盖：JSON 数组（可留空），如 [{"kind":"module-id","key":"x","packId":"p","packVersion":"1.0.0","action":"keep"}]',
-    onInput: (value) => {
-      draft.overrides = value;
-      draftDirty = true;
-      composition.reset();
-    },
-  });
-  const previewButton = ui.button('预览组合', {
-    size: 'sm',
-    onClick: () =>
-      act(previewButton, async () => {
-        const result = await composition.read(() => call('previewComposition', [parseDraft()]));
-        if (!result) return;
-        for (const line of result.lines) previewBox.append(ui.h('div', null, line));
-        previewBox.append(ui.h('div', null, `令牌 ${result.expiresAt} 过期；保存后失效。`));
-        showOk(
-          result.writable ? '预览已生成：确认后点「保存组合」。' : `预览已生成，但当前只读：${result.blockedReason}`,
-        );
-      }),
-  });
-  const saveCompositionButton = ui.button('保存组合', {
-    size: 'sm',
-    onClick: () =>
-      act(saveCompositionButton, async () => {
-        const preview = composition.current();
-        if (!preview) throw new Error('先预览组合，再保存（令牌一次性）');
-        const document = parseDraft();
-        composition.reset();
-        await call('saveComposition', [{ document, token: preview.token }]);
-        if (JSON.stringify(document) === JSON.stringify(parseDraft())) draftDirty = false;
-        showOk('组合已保存并生效。');
-        await loadList();
-      }).finally(composition.sync),
-  });
-  composition.bind(saveCompositionButton);
-  const resetButton = ui.button('回退单包', {
-    size: 'sm',
-    variant: 'danger',
-    onClick: () =>
-      act(resetButton, async () => {
-        if (typeof confirm === 'function' && !confirm('把组合档改写成 activePack 的单包组合？')) return;
-        await call('resetComposition', []);
-        composition.reset();
-        draftDirty = false;
-        showOk('已回退为单包组合。');
-        await loadList();
-      }),
-  });
-  const compositionEditor = ui.rowbar();
-  compositionEditor.append(
-    ui.field('主包', primaryInput),
-    ui.field('扩展', extensionsInput),
-    ui.field('覆盖（JSON）', overridesInput),
-    previewButton,
-    saveCompositionButton,
-    resetButton,
-  );
-  const compositionSection = ui.section(
-    '组合',
-    '主包 + 扩展 + 覆盖；保存前先预览受影响的模块与权限。保存写入壳自有设置档（带 HMAC），并立即重挂载。',
-  );
-  compositionSection.append(compositionEditor, previewBox);
+  listSection.append(listBar, selectionBox, listBox);
 
   /* ── 导入 / 替换 ── */
   const SOURCE_HINTS = {
@@ -4179,33 +4089,13 @@ function mountPacks(ctx) {
   uninstallActions.append(uninstallInput, uninstallPreviewButton, uninstallApplyButton);
   const uninstallSection = ui.section(
     '卸载',
-    '只卸用户包；内置包不可卸。先移出组合并 refresh 回收运行态，再删包目录；state/collections、授权、回执、替换台账一律不删。',
+    '只卸用户包；内置包不可卸。先取消当前选择并回收运行态，再删包目录；state/collections、授权、回执、替换台账一律不删。',
   );
   uninstallSection.append(uninstallActions, uninstallStatus, uninstallPreviewBox);
 
-  sheet.body.append(listSection, compositionSection, importSection, uninstallSection);
+  sheet.body.append(listSection, importSection, uninstallSection);
 
   /* ── 渲染与调用 ── */
-
-  function parseDraft() {
-    const extensions = draft.extensions
-      .split(',')
-      .map((item) => item.trim())
-      .filter((item) => item !== '')
-      .map((item) => {
-        const off = item.endsWith(':off');
-        return { id: off ? item.slice(0, -4) : item, enabled: !off };
-      });
-    let overrides = [];
-    if (draft.overrides.trim() !== '') {
-      try {
-        overrides = JSON.parse(draft.overrides);
-      } catch (error) {
-        throw new Error(`覆盖不是合法 JSON：${String(error)}`);
-      }
-    }
-    return { formatVersion: 1, primary: draft.primary.trim(), extensions, overrides };
-  }
 
   function sourceArg() {
     const text = sourceInput.value ?? '';
@@ -4294,8 +4184,7 @@ function mountPacks(ctx) {
   }
 
   function slotText(entry) {
-    if (entry.composition === null) return '不在组合';
-    return `${entry.composition.role === 'primary' ? '主包' : '扩展'}${entry.composition.enabled ? '' : '（停用）'}`;
+    return entry.selected ? '当前包' : '未选择';
   }
 
   function packRow(entry) {
@@ -4311,8 +4200,8 @@ function mountPacks(ctx) {
         'div',
         'bd-packcard-meta',
         `来源：${entry.effectiveOrigin === 'builtin' ? '内置' : entry.effectiveOrigin === 'user' ? '用户' : '未安装'}` +
-          ` · 槽位：${slotText(entry)}` +
-          ` · 挂载：${entry.mount === null ? '未在组合' : entry.mount.status}` +
+          ` · 选择：${slotText(entry)}` +
+          ` · 挂载：${entry.mount === null ? '未挂载' : entry.mount.status}` +
           `${entry.replaced ? ' · 已批准替换内置包' : ''}`,
       ),
     );
@@ -4337,77 +4226,26 @@ function mountPacks(ctx) {
       }
     }
     const bar = ui.rowbar();
-    const primaryButton = ui.button('设为主包', {
+    const primaryButton = ui.button('设为当前包', {
       size: 'sm',
       onClick: () =>
         act(primaryButton, async () => {
-          await call('select', [{ packId: entry.id, role: 'primary' }]);
-          showOk(`已把 ${entry.id} 设为主包。`);
-          await loadList();
+          try {
+            const result = await call('selectPack', [{ packId: entry.id }]);
+            // 选择已保存与已挂载是两件事：没挂上就不能报无条件成功（135-07）。
+            showOk(result?.mounted === false
+              ? `已把 ${entry.id} 设为当前包，但没能挂载：${result.mountReason ?? '原因未知'}`
+              : `已把 ${entry.id} 设为当前包。`);
+          } finally {
+            await loadList();
+          }
         }),
     });
-    const extensionButton = ui.button('加入扩展', {
-      size: 'sm',
-      onClick: () =>
-        act(extensionButton, async () => {
-          await call('setExtension', [{ packId: entry.id, enabled: true }]);
-          showOk(`已把 ${entry.id} 加入扩展槽位。`);
-          await loadList();
-        }),
-    });
-    const removeButton = ui.button('移出组合', {
-      size: 'sm',
-      variant: 'danger',
-      onClick: () =>
-        act(removeButton, async () => {
-          await call('setExtension', [{ packId: entry.id, remove: true }]);
-          showOk(`已从扩展槽位移除 ${entry.id}（主包需另设）。`);
-          await loadList();
-        }),
-    });
-    bar.append(primaryButton, extensionButton, removeButton);
+    bar.append(primaryButton);
     box.append(bar);
     return box;
   }
 
-  function renderComposition(composition) {
-    if (!draftDirty) {
-      draft.primary = composition.document.primary;
-      draft.extensions = composition.document.extensions
-        .map((item) => `${item.id}${item.enabled ? '' : ':off'}`)
-        .join(',');
-      draft.overrides =
-        composition.document.overrides.length === 0
-          ? ''
-          : JSON.stringify(composition.document.overrides, null, 2);
-      primaryInput.value = draft.primary;
-      extensionsInput.value = draft.extensions;
-      overridesInput.value = draft.overrides;
-    }
-    compositionBox.replaceChildren();
-    compositionBox.append(ui.h('div', null, `组合来源：${composition.source} · ${composition.path}`));
-    if (composition.error !== null) {
-      compositionBox.append(ui.h('div', null, `组合档错误：${composition.error}`));
-      if (composition.advice !== null) compositionBox.append(ui.h('div', null, composition.advice));
-    }
-    compositionBox.append(
-      ui.h(
-        'div',
-        null,
-        `主包：${composition.document.primary === '' ? '（无）' : composition.document.primary} · ` +
-          `扩展：${
-            composition.document.extensions.length === 0
-              ? '无'
-              : composition.document.extensions
-                  .map((item) => `${item.id}${item.enabled ? '' : '（停用）'}`)
-                  .join('、')
-          } · 覆盖：${composition.document.overrides.length} 条`,
-      ),
-    );
-    compositionBox.append(
-      ui.h('div', null, `写权：${composition.writable ? '可写' : `只读（${composition.blockedReason}）`}`),
-    );
-  }
 
   let listGeneration = 0;
   async function loadList() {
@@ -4417,7 +4255,9 @@ function mountPacks(ctx) {
       if (generation !== listGeneration) return;
       // 读成功才换内容：失败时保留上一页，不留一片空白。
       listBox.replaceChildren();
-      renderComposition(result.composition);
+      selectionBox.replaceChildren();
+      selectionBox.append(ui.h('div', null, result.hint || '当前包：' + result.activePack));
+      if (result.blockedReason) selectionBox.append(ui.h('div', null, '只读：' + result.blockedReason));
       listBox.append(
         ui.h('div', null, `共 ${result.total} 个包，本页 ${result.packs.length} 个（offset ${result.offset}）`),
       );
@@ -4428,6 +4268,8 @@ function mountPacks(ctx) {
     }
   }
 
+  // 装订台的页脚与只读标志来自快照：重建基线、切包之后包列表要跟着重读（135-05）。
+  ctx.onDeskRefresh?.(loadList);
   void loadList();
 }
 
@@ -4841,7 +4683,7 @@ const DESK_SECTION_HOME = {
     确认保存: 'waiting',
     解除配对: 'waiting',
   },
-  [PACKS]: { 已安装包: 'content', 组合: 'content', '导入 / 替换': 'waiting', 卸载: 'waiting' },
+  [PACKS]: { 已安装包: 'content', '导入 / 替换': 'waiting', 卸载: 'waiting' },
 };
 
 /** 面板的缺省抽屉：没有分区的面板整块去这里，没列到的分区也去这里。 */
@@ -5159,7 +5001,7 @@ function mountDesk(ctx) {
   const families = [MEMORY, SOCIAL, EMOTION, CORPUS, HUMANIZER];
   const reloadPanel = new Map();
   let reloadRegistry;
-  const affectsPacks = new Set(['select', 'setExtension', 'saveComposition', 'resetComposition', 'importApply', 'uninstallApply']);
+  const affectsPacks = new Set(['selectPack', 'importApply', 'uninstallApply']);
   const affectsQueue = new Set(['confirm', 'deny', 'approve', 'reject', 'cancel', 'revoke']);
   /** 原面板只挂一次：分区拆成组，按去处搬进抽屉，搬过的不再搬。 */
   const panelGroups = new Map();
@@ -5187,12 +5029,33 @@ function mountDesk(ctx) {
       const sub = deskSubCtx(ctx, panel, holder, async (method, args) => {
         const params = [panel, method, args ?? []];
         if (owner) params.push(owner);
-        const result = await ctx.invoke('call', params);
+        let result;
+        try {
+          result = await ctx.invoke('call', params);
+        } catch (error) {
+          if (panel === PACKS && method === 'selectPack') {
+            // 宿主可能已保存选择。读取失败也要保留最初的切包错误；
+            // 拒绝切包前壳已重查基线，刷新设置让差异与确认入口立刻可见（135-04）。
+            await Promise.allSettled([load(), Promise.resolve().then(() => reloadRegistry?.())]);
+            await Promise.resolve().then(() => reloadPanel.get(PANEL)?.());
+          }
+          throw error;
+        }
         if (panel === PACKS && affectsPacks.has(method) && (result?.ok !== false || result?.partial)) {
           await load();
           await reloadRegistry?.();
+        } else if (panel === PACKS && method === 'uninstallApply' && result?.ok === false) {
+          // 卸载被拒时服务端可能已把启动基线标成异常（确认前复核失败、无 partial）：
+          // 装订台与设置照常重读，让只读状态与「确认并重建基线」入口可见；卸载错误仍由包面板保留。
+          await Promise.allSettled([load(), Promise.resolve().then(() => reloadRegistry?.())]);
+          await Promise.resolve().then(() => reloadPanel.get(PANEL)?.());
         } else if (panel === PANEL && method === 'setIsolation') {
           await reloadPanel.get(PACK_UI)?.();
+        } else if (method === 'acceptBaseline') {
+          // 重建基线会连带恢复挂载与选择：装订台快照、包列表与设置都要跟着重读（135-05）。
+          await load();
+          await Promise.resolve(reloadPanel.get(PACKS)?.());
+          await reloadRegistry?.();
         } else if (affectsQueue.has(method) || (panel === PACKS && result?.requestId)) {
           await load();
         }

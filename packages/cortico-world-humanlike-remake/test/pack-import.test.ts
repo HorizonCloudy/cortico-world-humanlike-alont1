@@ -9,13 +9,14 @@
  * 全部用临时目录与合成包，不调模型、不执行包内代码。
  */
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { generateKeyPairSync } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  SCHEMA_VERSION,
   buildBundle,
   parseBundle,
   validatePack,
@@ -24,8 +25,10 @@ import type { PackFile } from 'humanlike-playbook-schema';
 import {
   AuthorizationLedger,
   PackManager,
+  loadPack,
   readPackDirectory,
   readPackImportSource,
+  sessionScope,
   type PackImportAuthorization,
 } from '../src/index.ts';
 import { PendingStore } from '../src/pending.ts';
@@ -322,9 +325,6 @@ test('元信息往返：第三方 author 原样保留，credits 去重', async (
   assert.equal(validation.playbook.license, 'MIT');
 });
 
-/** 目标形态草稿包：按清单格式第 2 版写，今天的校验器只认第 1 版（见 packs/humanlike-unified/README.md）。 */
-const DRAFT_PACK_ID = 'humanlike-unified';
-
 test('随壳分发的包都声明了作者与致谢，且能被校验器读回', () => {
   const packsRoot = join(dirname(fileURLToPath(import.meta.url)), '..', 'packs');
   const ids = readdirSync(packsRoot, { withFileTypes: true })
@@ -335,13 +335,9 @@ test('随壳分发的包都声明了作者与致谢，且能被校验器读回',
   for (const id of ids) {
     const files = readPackDirectory(join(packsRoot, id));
     const validation = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });
-    if (id === DRAFT_PACK_ID) {
-      // 草稿包是已知例外：清单格式第 2 版落地前过不了第 1 版校验。这里只钉住它仍然不过。
-      assert.equal(validation.ok, false, DRAFT_PACK_ID);
-      continue;
-    }
     assert.equal(validation.ok, true, `${id}: ${validation.ok ? '' : JSON.stringify(validation.issues)}`);
     if (!validation.ok) continue;
+    assert.equal(validation.playbook.schemaVersion, SCHEMA_VERSION, id);
     assert.equal(validation.playbook.author, 'HorizonCloudy', id);
     assert.deepEqual(validation.playbook.credits, ['HorizonCloudy', 'ALonT1'], id);
   }
@@ -391,6 +387,36 @@ test('身份不一致：bundle 头与包根清单不同就拒绝', async (t) => 
     assert.equal(plan.code, 'invalid-bundle');
     assert.match(plan.reason, /包身份不一致/);
   }
+  assert.equal(existsSync(h.userRoot), false);
+});
+
+test('安装闸：第 1 版包被拒，原因与 issue 是版本错误而不是形状错', async (t) => {
+  const h = harness(t);
+  const files = sourceFiles(t, 'legacy-v1').map((file) =>
+    file.path === 'playbook.yaml'
+      ? {
+          ...file,
+          text: file.text
+            .replace('schemaVersion: 2', 'schemaVersion: 1')
+            .replace('modules: [modules/lookup/module.yaml]\n', ''),
+        }
+      : file,
+  );
+  const bundle = buildBundle(files, {
+    id: 'legacy-v1',
+    version: '0.1.0',
+    schemaVersion: 1,
+    hostApi: 6,
+    modules: [],
+  });
+  const plan = await h.manager.planImport({ kind: 'paste', text: JSON.stringify(bundle) });
+  assert.equal(plan.ok, false);
+  if (plan.ok) return;
+  assert.equal(plan.code, 'invalid-pack');
+  assert.deepEqual((plan.issues ?? []).map((issue) => issue.code), ['E_VERSION_SCHEMA']);
+  assert.equal(plan.issues?.[0]?.field, 'schemaVersion');
+  assert.match(plan.reason, /已退役/);
+  assert.match(plan.reason, /第 2 版/);
   assert.equal(existsSync(h.userRoot), false);
 });
 
@@ -555,4 +581,101 @@ test('代码包：预览后固定的公钥变化，不能沿用旧信任安装',
   if (!result.ok) assert.match(result.reason, /公钥.*重新预览/);
   assert.equal(existsSync(join(h.userRoot, id)), false);
   assert.deepEqual(trust.anchors(), { [id]: next });
+});
+
+/* ── 已安装第 1 版包的升级路径 ─────────────────────────────────── */
+
+/** 把用户包目录里的 v2 夹具改成已安装的第 1 版包（根清单只改 schemaVersion）。 */
+function installLegacyV1(h: Harness, id: string, version: string): string {
+  const dir = writePack(h.userRoot, { id, version });
+  const rootPath = join(dir, 'playbook.yaml');
+  const text = readFileSync(rootPath, 'utf8');
+  assert.ok(text.includes('schemaVersion: 2'), '夹具根清单应是第 2 版');
+  writeFileSync(rootPath, text.replace('schemaVersion: 2', 'schemaVersion: 1'), 'utf8');
+  return dir;
+}
+
+/** 一份合法的第 2 版来源包文件。 */
+function incomingV2(t: TestContext, id: string, version: string): PackFile[] {
+  const root = tempDir('humanlike-import-v2-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return readPackDirectory(writePack(join(root, 'packs'), { id, version }));
+}
+
+test('已安装的第 1 版用户包可被同 id 更高版本的 v2 包升级', async (t) => {
+  const h = harness(t);
+  installLegacyV1(h, 'legacy-upgrade', '0.1.0');
+  const files = incomingV2(t, 'legacy-upgrade', '0.2.0');
+
+  const plan = await h.manager.planImport({ kind: 'paste', text: bundleTextOf(files) });
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  assert.equal(plan.proposal.action, 'upgrade');
+  assert.equal(plan.proposal.current?.id, 'legacy-upgrade');
+  assert.equal(plan.proposal.current?.version, '0.1.0');
+  assert.equal(plan.proposal.current?.origin, 'user');
+
+  const applied = h.manager.apply(plan.proposal, plan.proposal.confirmToken);
+  assert.equal(applied.ok, true, applied.ok ? '' : applied.reason);
+
+  const installed = readPackDirectory(join(h.userRoot, 'legacy-upgrade'));
+  const validation = validatePack({ files: installed }, { implementations: TEST_IMPLEMENTATIONS });
+  assert.equal(validation.ok, true, validation.ok ? '' : JSON.stringify(validation.issues));
+  if (validation.ok) {
+    assert.equal(validation.playbook.version, '0.2.0');
+    assert.equal(validation.playbook.schemaVersion, SCHEMA_VERSION);
+  }
+  const loaded = loadPack({ dataDir: h.dataDir, packsRoot: '', activePack: 'legacy-upgrade' });
+  assert.equal(loaded.ok, true, loaded.ok ? '' : loaded.reason);
+});
+
+test('已安装的第 1 版包升级：A 级授权按兼容摘要保留迁移', async (t) => {
+  const h = harness(t);
+  installLegacyV1(h, 'legacy-grant', '0.1.0');
+  const grantKey = h.ledger.grant(
+    {
+      tool: { pack: { id: 'legacy-grant', version: '0.1.0' }, toolId: 'lookup_local' },
+      scope: sessionScope('sess-1'),
+      level: 'A',
+    },
+    h.clock.wallNow(),
+    60 * 60 * 1000,
+  ).key;
+  const files = incomingV2(t, 'legacy-grant', '0.2.0');
+
+  const plan = await h.manager.planImport({ kind: 'paste', text: bundleTextOf(files) });
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  assert.equal(plan.proposal.action, 'upgrade');
+  assert.equal(plan.proposal.grantMigration.mode, 'migrate');
+  assert.deepEqual(plan.proposal.grantMigration.kept.map((item) => item.toolId), ['lookup_local']);
+  assert.deepEqual(plan.proposal.grantMigration.reask, []);
+
+  const applied = h.manager.apply(plan.proposal, plan.proposal.confirmToken);
+  assert.equal(applied.ok, true, applied.ok ? '' : applied.reason);
+  if (applied.ok) assert.equal(applied.migratedGrants, 1);
+  assert.equal(h.ledger.get(grantKey), undefined);
+  const migrated = h.ledger
+    .list()
+    .find((grant) => grant.tool.pack.id === 'legacy-grant' && grant.tool.pack.version === '0.2.0');
+  assert.ok(migrated, 'A 级授权应迁到新版本键');
+  assert.equal(migrated?.tool.toolId, 'lookup_local');
+});
+
+test('已安装包有形状错误（非版本错）时仍报 current-unreadable', async (t) => {
+  const h = harness(t);
+  const dir = writePack(h.userRoot, { id: 'broken-installed', version: '0.1.0' });
+  writeFileSync(
+    join(dir, 'playbook.yaml'),
+    ['id: broken-installed', "version: '0.1.0'", 'schemaVersion: 2', 'hostApi: 6', ''].join('\n'),
+    'utf8',
+  );
+  const files = incomingV2(t, 'broken-installed', '0.2.0');
+
+  const plan = await h.manager.planImport({ kind: 'paste', text: bundleTextOf(files) });
+  assert.equal(plan.ok, false);
+  if (plan.ok) return;
+  assert.equal(plan.code, 'current-unreadable');
+  assert.match(plan.reason, /校验失败/);
+  assert.match(plan.reason, /先修好再谈升级/);
 });

@@ -51,7 +51,7 @@ function packFile(modules: readonly string[], extraRoot: readonly string[] = [])
     [
       'id: preview-pack',
       "version: '0.1.0'",
-      'schemaVersion: 1',
+      'schemaVersion: 2',
       'hostApi: 6',
       `modules: [${modules.join(', ')}]`,
       ...extraRoot,

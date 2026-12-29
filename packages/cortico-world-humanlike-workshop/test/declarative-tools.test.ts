@@ -21,7 +21,7 @@ const file = (path: string, text: string): PackFile => ({ path, text });
 const packFiles = (toolLines: readonly string[]): PackFile[] => [
   file(
     'playbook.yaml',
-    ['id: tools-preview', "version: '0.1.0'", 'schemaVersion: 1', 'hostApi: 6', 'modules: [modules/m1/module.yaml]', ''].join(
+    ['id: tools-preview', "version: '0.1.0'", 'schemaVersion: 2', 'hostApi: 6', 'modules: [modules/m1/module.yaml]', ''].join(
       '\n',
     ),
   ),

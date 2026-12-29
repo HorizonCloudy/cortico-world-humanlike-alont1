@@ -1,6 +1,6 @@
 # 人味 World 变体差异报告
 
-> `variants/` 目录已从 main 移除：文中路径可在远端 `variant/` 开头的分支或 git 历史里查看。按目标形态合成的草稿包见 `packages/cortico-world-humanlike-remake/packs/humanlike-unified/`。
+> `variants/` 目录已从 main 移除：文中路径可在远端 `variant/` 开头的分支或 git 历史里查看。按目标形态合成的草稿包已随清单格式第 1 版退役退出内置目录。
 
 - 基线：`cortico-world-humanlike-alont1` 0.9.4（`package/`）
 - 变体：`variants/` 下 10 个包（0.10.0 → 0.14.1），另有 `variants/packages/` 里的发行压缩包，以及 `cortico-world-humanlike-ffahub-d467035.zip`（0.7.7 构建，经验书库线，见第 9 节）

@@ -19,7 +19,8 @@
  *   命中规则、执行/跳过/表达与终态；只做内存模拟，不执行包内代码。
  * - workshop_pack（#25）：先校验，再打成固定命名的分发文件并列出未绑定能力。
  * - workshop_export（#24）：先重跑校验器，把制作者身份与致谢写进包根清单，再把包打成一个
- *   带格式版本与清单 sha256 的 JSON 单文件；只写目标文件，不写运行时数据与密钥。
+ *   带格式版本与清单 sha256 的 JSON 单文件；verbatim=true 时只对清单格式版本不受支持的包
+ *   按原字节原样另存为只读备份（不写署名、不重签）；只写目标文件，不写运行时数据与密钥。
  * - workshop_import（#24 / #29）：读本地文件、粘贴文本或 FFA 信封，核格式版本、清单哈希、
  *   包内容与包元信息，再写进草稿目录（不直接写壳的 packs/）；同 id 覆盖必须显式确认。
  *   网址导入尚未支持：等共享守卫落地，工具只返回明确原因，不发请求。
@@ -90,7 +91,7 @@ import {
   type DeveloperSecrets,
 } from './developer.ts';
 import { CANCELLED_MESSAGE } from './errors.ts';
-import { exportPack } from './export.ts';
+import { exportPack, exportVerbatimPack } from './export.ts';
 import {
   AUTHOR_SOURCE_LABELS,
   effectiveAuthor,
@@ -226,7 +227,7 @@ export const PACK_TOOL_DESCRIPTION =
   '先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。';
 
 export const EXPORT_TOOL_DESCRIPTION =
-  '把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，把制作者身份写进包根 author、把致谢归一为 credits（HorizonCloudy、ALonT1 在前，再叠加源包声明的作者）；author 为空时明确提示填写，不编造。不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。';
+  '把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，把制作者身份写进包根 author、把致谢归一为 credits（HorizonCloudy、ALonT1 在前，再叠加源包声明的作者）；author 为空时明确提示填写，不编造。不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。verbatim=true 时只用于清单格式版本不受支持的包（第 1 版已退役或版本高于当前支持）：不写署名、不重签，把输入原文按原字节原样另存为只读备份 bundle（不能安装）；当前版本请用普通导出。';
 
 export const IMPORT_TOOL_DESCRIPTION =
   '读入一个单文件包并写入草稿目录（不直接写壳的 packs/）：来源是本地文件、粘贴文本、FFA 内容包信封或网址（网址在共享守卫落地前明确返回「尚未支持」，不发请求）。核验格式版本、清单哈希、包内容与包元信息，并显示包作者与许可。目标草稿已存在时必须显式确认覆盖；包外路径一律拒绝。';
@@ -1225,15 +1226,28 @@ export class HumanlikeWorkshopWorld implements World {
   private bundleArgs(
     args: Record<string, unknown>,
     ctx: ToolCallContext,
-    options: { readonly tool: string; readonly outRequired: boolean },
+    options: { readonly tool: string; readonly outRequired: boolean; readonly allowVerbatim?: boolean },
   ):
-    | { readonly ok: true; readonly files: PackFile[]; readonly out: string; readonly overwrite: boolean }
+    | {
+        readonly ok: true;
+        readonly files: PackFile[];
+        readonly out: string;
+        readonly overwrite: boolean;
+        readonly verbatim: boolean;
+      }
     | { readonly ok: false; readonly outcome: ToolOutcome } {
-    const extra = unknownArgs(args, ['files', 'draft', 'out', 'overwrite']);
+    const allowed = [
+      'files',
+      'draft',
+      'out',
+      'overwrite',
+      ...(options.allowVerbatim === true ? ['verbatim'] : []),
+    ];
+    const extra = unknownArgs(args, allowed);
     if (extra !== undefined) {
       return {
         ok: false,
-        outcome: failed(`未知参数：${extra}；${options.tool} 只接受 files、draft、out、overwrite`),
+        outcome: failed(`未知参数：${extra}；${options.tool} 只接受 ${allowed.join('、')}`),
       };
     }
 
@@ -1247,6 +1261,12 @@ export class HumanlikeWorkshopWorld implements World {
     }
     const overwrite = booleanArg(args, 'overwrite');
     if (!overwrite.ok) return { ok: false, outcome: failed(overwrite.reason) };
+    let verbatim = false;
+    if (options.allowVerbatim === true) {
+      const parsed = booleanArg(args, 'verbatim');
+      if (!parsed.ok) return { ok: false, outcome: failed(parsed.reason) };
+      verbatim = parsed.value;
+    }
     const outProblem = this.absolutePathProblem(out, 'out');
     if (outProblem !== undefined) return { ok: false, outcome: failed(outProblem) };
     const disabledOut = this.disabledOutProblem(
@@ -1259,7 +1279,7 @@ export class HumanlikeWorkshopWorld implements World {
 
     const input = this.readPackFiles(args['files'], args['draft'], ctx);
     if (!input.ok) return { ok: false, outcome: failed(input.reason) };
-    return { ok: true, files: input.files, out, overwrite: overwrite.value };
+    return { ok: true, files: input.files, out, overwrite: overwrite.value, verbatim };
   }
 
   private pack(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
@@ -1298,8 +1318,30 @@ export class HumanlikeWorkshopWorld implements World {
 
   private export(args: Record<string, unknown>, ctx: ToolCallContext): ToolOutcome {
     if (ctx.signal?.aborted) return cancelled(BUNDLE_ERROR_CODES.CANCELLED);
-    const parsed = this.bundleArgs(args, ctx, { tool: TOOL_EXPORT, outRequired: true });
+    const parsed = this.bundleArgs(args, ctx, {
+      tool: TOOL_EXPORT,
+      outRequired: true,
+      allowVerbatim: true,
+    });
     if (!parsed.ok) return parsed.outcome;
+
+    if (parsed.verbatim) {
+      const result = exportVerbatimPack({
+        files: parsed.files,
+        out: parsed.out,
+        overwrite: parsed.overwrite,
+        dataDir: this.opts.dataDir,
+        ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+      });
+      if (!result.ok) return failed(bundleFailureText(result));
+      const tier = result.schemaVersion < SCHEMA_VERSION ? '已退役' : '版本高于当前支持';
+      return ok(
+        bundleSuccessText(
+          `原样另存完成：包 ${result.id}@${result.version}（清单格式第 ${result.schemaVersion} 版，${tier}）、文件 ${result.files} 个 → ${result.out}；文件逐字节未改写、未写署名、未签名`,
+          result,
+        ),
+      );
+    }
 
     const result = exportPack({
       files: parsed.files,

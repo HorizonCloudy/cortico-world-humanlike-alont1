@@ -47,7 +47,7 @@ function packFiles(modules: Readonly<Record<string, readonly string[]>>): PackFi
       [
         'id: event-pack',
         "version: '0.1.0'",
-        'schemaVersion: 1',
+        'schemaVersion: 2',
         'hostApi: 6',
         `modules: [${ids.map((id) => `modules/${id}/module.yaml`).join(', ')}]`,
         '',

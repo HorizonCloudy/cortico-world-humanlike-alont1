@@ -52,6 +52,7 @@ export const HUMANLIKE_REMAKE: WorldDefinition<HumanlikeRemakeSection> = {
   create: (ctx) =>
     new HumanlikeRemakeWorld({
       cfg: ctx.cfg,
+      persist: (patch) => ctx.persist(patch),
       botDir: ctx.botDir,
       dataDir: ctx.dataDir,
       packageDir: EXTENSION_ROOT,
@@ -233,7 +234,6 @@ export { PACKS_PANEL, PacksPanel, parseImportSource } from './packs/panel.ts';
 export type {
   PacksPanelPorts,
   UrlImportAuthorization,
-  CompositionImpact,
   PackListEntry,
   PackSummaryView,
 } from './packs/panel.ts';

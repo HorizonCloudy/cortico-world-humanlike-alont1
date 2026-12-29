@@ -3,7 +3,14 @@ import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { ERROR_CODES, minimalPackFiles, validatePack } from '../src/index.ts'
+import {
+  ERROR_CODES,
+  SCHEMA_VERSION,
+  SUPPORTED_SCHEMA_VERSIONS,
+  formFieldSpec,
+  minimalPackFiles,
+  validatePack,
+} from '../src/index.ts'
 import type { ErrorCode, ImplementationInfo, PackFile, ValidationResult } from '../src/index.ts'
 
 const registry = new Map<string, ImplementationInfo>([
@@ -50,7 +57,7 @@ test('表驱动：每一类坏包都被拒绝', () => {
     {
       name: '清单版本不兼容',
       code: ERROR_CODES.VERSION_SCHEMA,
-      mutate: (files) => edit(files, 'playbook.yaml', 'schemaVersion: 1', 'schemaVersion: 9'),
+      mutate: (files) => edit(files, 'playbook.yaml', 'schemaVersion: 2', 'schemaVersion: 9'),
     },
     {
       name: 'World API 不兼容',
@@ -232,7 +239,7 @@ test('返回的 panel 与 tests 是归一化路径', () => {
 })
 
 test('版本拒绝文案同时写清包版本与两个契约版本', () => {
-  const result = run(edit(base(), 'playbook.yaml', 'schemaVersion: 1', 'schemaVersion: 9'))
+  const result = run(edit(base(), 'playbook.yaml', 'schemaVersion: 2', 'schemaVersion: 9'))
   assert.equal(result.ok, false)
   if (result.ok) return
   const message = result.issues.find((issue) => issue.code === ERROR_CODES.VERSION_SCHEMA)?.message ?? ''
@@ -545,28 +552,121 @@ test('number 面板字段拒绝 .nan / .inf：夹取不会把合法存量算成 
   assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
 })
 
-test('第 1 版拒绝根清单和模块清单的 flows，空值也不能静默略过', () => {
-  for (const [path, code] of [
-    ['playbook.yaml', ERROR_CODES.ROOT_FIELD],
-    ['modules/lookup/module.yaml', ERROR_CODES.MODULE_FIELD],
-  ] as const) {
-    for (const value of ['[]', 'null', '[{id: nightly}]']) {
-      const files = edit(base(), path, 'id:', 'flows: ' + value + '\nid:')
-      const result = run(files)
-      assert.equal(result.ok, false, path + ' ' + value)
-      if (result.ok) continue
-      const issue = result.issues.find((item) => item.file === path && item.field === 'flows')
-      assert.equal(issue?.code, code)
-      assert.ok(issue.message.includes('第 1 版'))
-    }
+test('第 1 版特判退场：第 2 版包的根/模块 flows 与工具 callers 不再报第 1 版错误', () => {
+  for (const value of ['[]', 'null', '[{id: nightly}]']) {
+    const root = edit(base(), 'playbook.yaml', 'id:', 'flows: ' + value + '\nid:')
+    const module = edit(root, 'modules/lookup/module.yaml', 'id:', 'flows: ' + value + '\nid:')
+    const files = edit(module, 'modules/lookup/module.yaml', '    implementation:', '    callers: [flow]\n    implementation:')
+    const rootText = files.find((file) => file.path === 'playbook.yaml')?.text ?? ''
+    const moduleText = files.find((file) => file.path === 'modules/lookup/module.yaml')?.text ?? ''
+    assert.ok(rootText.includes(`flows: ${value}\n`), `根清单应插进 flows：${value}`)
+    assert.ok(moduleText.includes(`flows: ${value}\n`), `模块清单应插进 flows：${value}`)
+    assert.ok(moduleText.includes('    callers: [flow]\n    implementation:'), `工具条目应插进 callers：${value}`)
+    const result = run(files)
+    assert.equal(result.ok, true, value + ' ' + (result.ok ? '' : JSON.stringify(result.issues)))
   }
 })
 
 test('更高版本沿用版本错误，不把流程或调用方当作第 1 版声明', () => {
-  const root = edit(base(), 'playbook.yaml', 'schemaVersion: 1', 'schemaVersion: 9\nflows: []')
+  const root = edit(base(), 'playbook.yaml', 'schemaVersion: 2', 'schemaVersion: 9\nflows: []')
   const module = edit(root, 'modules/lookup/module.yaml', 'id:', 'flows: []\nid:')
   const result = run(edit(module, 'modules/lookup/module.yaml', '    implementation:', '    callers: [flow]\n    implementation:'))
   assert.deepEqual(codes(result), [ERROR_CODES.VERSION_SCHEMA])
+})
+
+test('当前版本是第 2 版：新清单与表单默认值都写 2', () => {
+  assert.equal(SCHEMA_VERSION, 2)
+  assert.deepEqual([...SUPPORTED_SCHEMA_VERSIONS], [2])
+  const files = minimalPackFiles()
+  assert.match(files.find((file) => file.path === 'playbook.yaml')?.text ?? '', /^schemaVersion: 2$/m)
+  assert.equal(formFieldSpec('playbook.yaml', 'schemaVersion')?.default, 2)
+  const result = run(files)
+  assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
+  if (result.ok) assert.equal(result.playbook.schemaVersion, 2)
+})
+
+test('第 1 版已退役：只报一条版本错误，且版本先于形状', () => {
+  const v1 = edit(base(), 'playbook.yaml', 'schemaVersion: 2', 'schemaVersion: 1')
+  const result = run(v1)
+  assert.equal(result.ok, false)
+  if (result.ok) return
+  assert.equal(result.issues.length, 1)
+  const issue = result.issues[0]!
+  assert.equal(issue.code, ERROR_CODES.VERSION_SCHEMA)
+  assert.equal(issue.file, 'playbook.yaml')
+  assert.equal(issue.field, 'schemaVersion')
+  assert.match(issue.message, /第 1 版已退役/)
+  assert.match(issue.message, /只支持清单格式第 2 版/)
+  assert.match(issue.message, /请升级到第 2 版/)
+  assert.match(issue.message, /0\.1\.0/)
+
+  // 同包故意带形状错误（缺 modules、hostApi 不支持），仍只报版本错误。
+  const broken = v1.map((file) =>
+    file.path === 'playbook.yaml'
+      ? {
+          ...file,
+          text: file.text
+            .replace('modules: [modules/lookup/module.yaml]\n', '')
+            .replace('hostApi: 6', 'hostApi: 99'),
+        }
+      : file,
+  )
+  const brokenResult = run(broken)
+  assert.equal(brokenResult.ok, false)
+  if (brokenResult.ok) return
+  assert.deepEqual(brokenResult.issues.map((item) => item.code), [ERROR_CODES.VERSION_SCHEMA])
+  assert.equal(brokenResult.issues[0]?.field, 'schemaVersion')
+})
+
+test('更高或未知版本：只报一条版本错误，不含形状错误也不建议降级', () => {
+  for (const version of [3, 99]) {
+    const files = edit(base(), 'playbook.yaml', 'schemaVersion: 2', `schemaVersion: ${version}`)
+    const broken = files.map((file) =>
+      file.path === 'playbook.yaml'
+        ? { ...file, text: file.text.replace('modules: [modules/lookup/module.yaml]\n', '') }
+        : file,
+    )
+    const result = run(broken)
+    assert.equal(result.ok, false, String(version))
+    if (result.ok) continue
+    assert.equal(result.issues.length, 1, String(version))
+    const issue = result.issues[0]!
+    assert.equal(issue.code, ERROR_CODES.VERSION_SCHEMA)
+    assert.equal(issue.file, 'playbook.yaml')
+    assert.equal(issue.field, 'schemaVersion')
+    assert.match(issue.message, /支持/)
+    assert.match(issue.message, /2/)
+    assert.match(issue.message, /升级人味/)
+    assert.doesNotMatch(issue.message, /降到/)
+  }
+})
+
+test('schemaVersion 非法：只报一条 E_ROOT_FIELD，不继续校验形状', () => {
+  const cases: Array<[string, string]> = [
+    ['缺失', ''],
+    ['零', 'schemaVersion: 0'],
+    ['负数', 'schemaVersion: -1'],
+    ['小数', 'schemaVersion: 2.5'],
+    ['非数字', "schemaVersion: '2'"],
+  ]
+  for (const [name, line] of cases) {
+    const files = base().map((file) =>
+      file.path === 'playbook.yaml'
+        ? {
+            ...file,
+            text: file.text.replace('schemaVersion: 2\n', line === '' ? '' : `${line}\n`),
+          }
+        : file,
+    )
+    const result = run(files)
+    assert.equal(result.ok, false, name)
+    if (result.ok) continue
+    assert.equal(result.issues.length, 1, name)
+    const issue = result.issues[0]!
+    assert.equal(issue.code, ERROR_CODES.ROOT_FIELD, name)
+    assert.equal(issue.field, 'schemaVersion', name)
+    assert.match(issue.message, /正整数/, name)
+  }
 })
 
 test('顶层扩展与工具输入的同名数据仍可用', () => {

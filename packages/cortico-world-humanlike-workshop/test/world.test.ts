@@ -48,7 +48,7 @@ function sharedFixture(): PackFile[] {
       text: [
         'id: Bad ID',
         "version: 'nope'",
-        'schemaVersion: 9',
+        'schemaVersion: 2',
         'hostApi: 7',
         'modules: [modules/lookup/module.yaml, modules/gone/module.yaml]',
         '',
@@ -335,6 +335,30 @@ test('同一夹具在共享校验器与工坊工具两处同结果（方言来�
       assert.match(textOf(outcome), /通过/);
     }
   }
+});
+
+test('校验闸：第 1 版包只报版本错误，不按第 2 版形状报错', async (t) => {
+  const h = await harness(t);
+  const files = minimalPackFiles().map((file) =>
+    file.path === 'playbook.yaml'
+      ? {
+          ...file,
+          text: file.text
+            .replace('schemaVersion: 2', 'schemaVersion: 1')
+            .replace('modules: [modules/lookup/module.yaml]\n', ''),
+        }
+      : file,
+  );
+
+  const outcome = await call(h.world, TOOL_VALIDATE, { files });
+  assert.ok(isFailed(outcome));
+  const text = textOf(outcome);
+  assert.match(text, /校验失败：1 处/);
+  assert.match(text, /\[E_VERSION_SCHEMA\]/);
+  assert.match(text, /schemaVersion/);
+  assert.match(text, /已退役/);
+  assert.match(text, /第 2 版/);
+  assert.doesNotMatch(text, /E_ROOT_FIELD|E_VERSION_HOST|E_REF_MISSING/);
 });
 
 test('validate 包装层不丢 code/file/field：与共享校验器逐条对照', async (t) => {

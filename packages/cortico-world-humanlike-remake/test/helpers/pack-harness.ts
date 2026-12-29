@@ -5,7 +5,8 @@
  * 各家族包只提供自己的设置种子、宿主替身与额外返回值（见 default-pack / memory-pack），
  * 不各抄一套样板；生命周期与清理只在这里一处。
  */
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { WORLD_ID } from '../../src/identity.ts';
+import { readFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import type { ToolOutcome } from 'cortico/core/types.ts';
@@ -51,9 +52,11 @@ export interface PackHarnessOptions {
   readonly implementations?: ReadonlyMap<string, RegisteredImplementation>;
 }
 
-/** 旧世界未启用：写权放行。 */
-export function writeWritableGate(botDir: string): void {
-  writeFileSync(join(botDir, 'config.json'), JSON.stringify({ worlds: { humanlike: { enabled: false } } }));
+/** 旧世界未启用：写权放行；配置段与传入的壳配置一致，模拟宿主从同一份 config.json 读取。 */
+export function writeWritableGate(botDir: string, section?: HumanlikeRemakeSection): void {
+  const worlds: Record<string, unknown> = { humanlike: { enabled: false } };
+  if (section !== undefined) worlds[WORLD_ID] = { ...section };
+  writeFileSync(join(botDir, 'config.json'), JSON.stringify({ worlds }));
 }
 
 export async function packHarness(t: TestContext, options: PackHarnessOptions): Promise<PackHarness> {
@@ -65,12 +68,19 @@ export async function packHarness(t: TestContext, options: PackHarnessOptions): 
   });
 
   mkdirSync(botDir, { recursive: true });
-  writeWritableGate(botDir);
+  writeWritableGate(botDir, options.cfg);
   const settingsPath = join(dataDir, 'humanlike-remake', 'settings.json');
   options.writeSettings(settingsPath, options.clock?.wallNow());
 
   const world = new HumanlikeRemakeWorld({
     cfg: options.cfg,
+    persist: (patch) => {
+      const file = join(botDir, 'config.json');
+      const data = JSON.parse(readFileSync(file, 'utf8'));
+      data.worlds[WORLD_ID] = { ...data.worlds[WORLD_ID], ...patch };
+      writeFileSync(file, JSON.stringify(data));
+      Object.assign(options.cfg, patch);
+    },
     botDir,
     dataDir,
     packageDir: options.packageDir ?? PACKAGE_DIR,

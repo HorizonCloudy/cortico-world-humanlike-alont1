@@ -47,7 +47,7 @@ const ANNOTATED_ROOT = [
   '# 顶部注释：包说明',
   'id: demo # 行内注释：id',
   "version: '0.1.0'",
-  'schemaVersion: 1',
+  'schemaVersion: 2',
   'hostApi: 6',
   'modules: # 模块列表',
   '  - modules/a/module.yaml # 引用 a',
@@ -237,6 +237,7 @@ test('字段校验：必填、封闭取值、正则、范围、路径与列表�
   assert.equal(validateFormValue(rootSpec('id'), 'BAD ID')?.code, FORM_ERROR_CODES.PATTERN)
   assert.equal(validateFormValue(rootSpec('id'), 'good-id'), undefined)
   assert.equal(validateFormValue(rootSpec('schemaVersion'), 0)?.code, FORM_ERROR_CODES.RANGE)
+  assert.equal(validateFormValue(rootSpec('schemaVersion'), 1)?.code, FORM_ERROR_CODES.RANGE)
   assert.equal(validateFormValue(rootSpec('schemaVersion'), 1.5)?.code, FORM_ERROR_CODES.TYPE)
   assert.equal(validateFormValue(rootSpec('modules'), [])?.code, FORM_ERROR_CODES.REQUIRED)
   assert.equal(validateFormValue(rootSpec('modules'), ['../x.yaml'])?.code, FORM_ERROR_CODES.PATH)
@@ -270,7 +271,7 @@ test('模型：根清单与模块分节，值、默认值与未覆盖字段都�
   assert.deepEqual(rootFields.find((item) => item.key === 'modules')?.value, [
     'modules/lookup/module.yaml',
   ])
-  assert.equal(rootFields.find((item) => item.key === 'schemaVersion')?.default, 1)
+  assert.equal(rootFields.find((item) => item.key === 'schemaVersion')?.default, 2)
   assert.equal(rootFields.find((item) => item.key === 'hostApi')?.value, '6')
   assert.ok(root.uncovered.some((item) => item.key === 'x-note' && item.reason === 'unknown'))
 

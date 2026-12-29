@@ -298,7 +298,7 @@ const packWith = (moduleLines: readonly string[]): PackFile[] => [
     text: [
       'id: tools-pack',
       "version: '0.1.0'",
-      'schemaVersion: 1',
+      'schemaVersion: 2',
       'hostApi: 6',
       'modules: [modules/m1/module.yaml]',
       '',
@@ -332,9 +332,24 @@ const declarativeLines = [
   "    result: '精力 {{state.energy}} / {{input.amount}}'",
 ]
 
-test('第 1 版两种工具写 callers 都定位到相应条目，不把仅流程工具误当成模型工具', () => {
+test('第 2 版不再按第 1 版特判 callers：实现绑定忽略它，声明式工具仍按自身键表拒绝', () => {
   const implementations = new Map([['builtin.local_dictionary', { permissions: [] }]])
   for (const value of ['[flow]', '[model]', '[]', 'null']) {
+    // 实现绑定条目里的 callers 不再是第 1 版声明：按当前形状忽略，包照常通过。
+    const binding = validatePack(
+      {
+        files: packWith([
+          'tools:',
+          '  - id: lookup_local',
+          '    implementation: builtin.local_dictionary',
+          '    permissions: []',
+          '    callers: ' + value,
+        ]),
+      },
+      { implementations },
+    )
+    assert.equal(binding.ok, true, value + ' ' + (binding.ok ? '' : JSON.stringify(binding.issues)))
+
     const files = packWith([
       ...declarativeLines,
       '    callers: ' + value,
@@ -346,11 +361,14 @@ test('第 1 版两种工具写 callers 都定位到相应条目，不把仅流�
     const result = validatePack({ files }, { implementations })
     assert.equal(result.ok, false)
     if (result.ok) continue
-    assert.deepEqual(result.issues.map((issue) => [issue.code, issue.file, issue.field]), [
-      [ERROR_CODES.TOOL_SHAPE, 'modules/m1/module.yaml', 'tools[0].callers'],
-      [ERROR_CODES.TOOL_SHAPE, 'modules/m1/module.yaml', 'tools[1].callers'],
-    ])
-    assert.ok(result.issues.every((issue) => issue.message.includes('第 1 版')))
+    // 声明式工具仍由封闭键表拒绝 callers；第 1 版特判的报错文案已退场。
+    assert.equal(result.issues.length, 1)
+    const issue = result.issues[0]!
+    assert.equal(issue.code, ERROR_CODES.TOOL_SHAPE)
+    assert.equal(issue.file, 'modules/m1/module.yaml')
+    assert.equal(issue.field, 'tools')
+    assert.ok(issue.message.includes('声明式工具不支持字段 callers'), issue.message)
+    assert.ok(!issue.message.includes('第 1 版'), issue.message)
   }
 })
 

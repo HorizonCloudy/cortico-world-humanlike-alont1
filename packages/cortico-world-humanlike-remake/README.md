@@ -17,6 +17,16 @@
   - `reviewed-trust.json`：**作者公钥的 TOFU 信任锚**（包 id → PEM 公钥）。首次确认后固定；公钥变化要醒目重确认，不静默替换。
   - `isolation.json`：**脚本包的隔离级别选择**（包 id → `{hash, level}`）。哈希是包内容清单的 sha256；内容一变就重新询问。
 
+## 切换当前包与旧档回退（#116）
+
+在「已安装包」找到目标包，核对版本和来源，点击「设为当前包」。宿主通过 `ctx.persist` 保存 `worlds.humanlike-remake.activePack`，立即刷新挂载。卸载当前包会清空选择，重启后仍需手动选包。其他包的文件和设置保留。切包遇到配置差异时，先在「安全」核对差异，只在确认改动可信后重建基线。
+
+升级前请备份宿主配置和数据目录。本发布周期只读兼容原来的 `composition.json`（含自定义 `compositionFile` 路径），不改写、不自动删除。首次读取有效旧档时只取主包，扩展和覆盖不再生效。没有主包但存在启用的扩展、签名异常或内容无效时暂停挂载，提示手选，不写迁移标记。旧组合档位于默认或自定义路径时，若安全基线缺失，均须先人工核对。在「安全」重建基线后会自动重新读取并验证待迁移的旧档，仍有异常时会继续提示手选。没有旧档时沿用当前包。迁移成功或手动切包时一并保存 `compositionMigrated: true`，之后即使当前包为空也不会再读旧档。
+
+**回退旧版时，以原组合档为准。** 它会覆盖新版选择的效果。例如旧档为 A、新版改选 B，退回旧版会再次使用 A 和原扩展。请在回退前记下新选择，同时保留适配旧版本的配置与基线备份。
+
+面板调用改用 `packs.selectPack({ packId })`。包管理的 `select`、`setExtension`、`composition`、`previewComposition`、`saveComposition`、`resetComposition` 及授权面板的旧组合入口已移除。共享裁决函数 `resolveComposition` 仍供校验与工坊使用。
+
 ## 安装与分发（#40）
 
 - 自包含：共享 `humanlike-playbook-schema` 在构建时内联进 `dist/index.js`，npm 包里没有 `workspace:` / `file:` / `link:` 依赖，安装时不需要本仓的其它包。
@@ -212,9 +222,9 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 - **附注提供者不是工具**：`builtin.humanizer_calibrate` 登记在共享包的 `BUILTIN_TURN_NOTE_PROVIDERS`（不是 `BUILTIN_IMPLEMENTATIONS`），没有 `run`，工坊无法把它绑成工具。模块级附注只在模块零工具时生效；启用模块就是这类只读附注的同意方式。
 - **隐私**：零模型调用（只读模型名）、零联网。档案含谈话键、模型名与统计值，不含原文；面板可查看、设置、按谈话/家族删除、按保留期清理，写方法都过写权闸。
 
-## 目标形态草稿包：humanlike-unified
+## 目标形态草稿包已退出内置目录
 
-内置目录 `packs/humanlike-unified/` 是把原 `variants/`（已移除）的五个家族与经验书库按第 69 号决策图的目标形态合成的**草稿**。它不是今天能加载的包：清单按目标形态的清单格式第 2 版写（单包、实例数组、`callers`、`flows` 字段），今天的校验器只认第 1 版，对它校验报 3 条错（`E_VERSION_SCHEMA`、`E_VERSION_HOST`、`E_ROOT_FIELD`）。实测输出、原变体到本包的对照表、每处字段等哪张票定案，见 `packs/humanlike-unified/README.md`。上面五个家族包与它并存，仍是今天能用的版本。
+原内置草稿包 `humanlike-unified` 已随清单格式第 1 版退役退出内置目录；它按目标形态写入的实例数组等字段没有随第 2 版落地。按 #77 的方向，后续不引入 `Instance` / `ref` / `source`。
 
 ## 授权（#8）
 

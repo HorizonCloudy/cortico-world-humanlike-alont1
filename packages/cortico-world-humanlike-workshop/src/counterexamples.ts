@@ -81,7 +81,7 @@ function pack(options: CounterexamplePackOptions): PackFile[] {
       text: [
         'id: counterexample',
         "version: '0.1.0'",
-        'schemaVersion: 1',
+        'schemaVersion: 2',
         'hostApi: 6',
         'modules: [modules/memory/module.yaml]',
         'tests: tests/cases.yaml',

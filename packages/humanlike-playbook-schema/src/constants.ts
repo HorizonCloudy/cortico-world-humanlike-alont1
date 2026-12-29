@@ -7,7 +7,10 @@ export const WORLD_API = 6
 export const SUPPORTED_HOST_APIS: readonly number[] = [WORLD_API]
 
 /** 清单格式版本。与 World API 版本、包版本是三件不同的事。 */
-export const SCHEMA_VERSION = 1
+export const SCHEMA_VERSION = 2
+
+/** 本 schema 支持校验的清单格式版本集合。第 1 版已退役，不在支持列表里。 */
+export const SUPPORTED_SCHEMA_VERSIONS: readonly number[] = [SCHEMA_VERSION]
 
 /** 包根清单的固定文件名。 */
 export const ROOT_FILE = 'playbook.yaml'

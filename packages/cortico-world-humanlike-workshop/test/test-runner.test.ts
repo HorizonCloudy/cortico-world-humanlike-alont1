@@ -66,7 +66,7 @@ function packFiles(
       text: [
         'id: runner-pack',
         "version: '0.1.0'",
-        'schemaVersion: 1',
+        'schemaVersion: 2',
         'hostApi: 6',
         'modules: [modules/alpha/module.yaml, modules/beta/module.yaml, modules/gamma/module.yaml]',
         'panel: panel/fields.yaml',

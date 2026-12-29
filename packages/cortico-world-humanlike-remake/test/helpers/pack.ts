@@ -207,7 +207,7 @@ export function writePack(root: string, fixture: PackFixture = {}): string {
     [
       `id: ${id}`,
       `version: '${version}'`,
-      'schemaVersion: 1',
+      'schemaVersion: 2',
       'hostApi: 6',
       `modules: [${modulePaths.join(', ')}]`,
       ...(codeFiles.length === 0 ? [] : [`code: [${codeFiles.join(', ')}]`]),

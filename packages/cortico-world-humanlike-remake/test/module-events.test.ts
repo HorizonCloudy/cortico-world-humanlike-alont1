@@ -209,7 +209,7 @@ const packOf = (modules: readonly ModuleManifest[]): LoadedPack => ({
   playbook: {
     id: 'p1',
     version: '0.1.0',
-    schemaVersion: 1,
+    schemaVersion: 2,
     hostApi: 6,
     modules: modules.map((module) => `modules/${module.id}/module.yaml`),
   },
