@@ -1,14 +1,12 @@
 /**
- * 包管理面板（#67）：列表、选包、组合编辑、四源导入、替换与卸载。
+ * 包管理面板（#67）：列表、选包、四源导入、替换与卸载。
  *
  * 边界：
- * - 面板只是 PackManager 组合与卸载流程的 RPC 外壳：校验、签名/信任、权限差异、
+ * - 面板只是 PackManager 安装与卸载流程的 RPC 外壳：校验、签名/信任、权限差异、
  *   一次性令牌与安装事务仍在 manager.ts；本文件不另写一套判定。
  * - 每个写方法在写点前复读写权闸（ports.writeBlocked），只读时拒绝并说明；
  *   包/模块停用判据由 ports.moduleBlocked 提供，与挂载计划同一份。
- * - 组合档仍由壳的 composition.ts 签名落盘；本文件只在保存前做预览
- *   （受影响的包、模块与权限差异），并把预览令牌绑定到文档与当前组合。
- * - 卸载只撤出组合并回收运行态，再删包目录；state/collections、授权、待确认、
+ * - 切包由宿主持久化。卸载当前包先清空选择，回收运行态后再删目录；授权、
  *   回执、替换台账等包档案一律不删，预览里逐项写明。
  * - 网址导入的 B 级授权由入口（World）用同一套授权服务与台账完成；本文件不画
  *   「已授权」，只消费入口给出的判定结果。
@@ -22,10 +20,8 @@ import {
   ISOLATION_OPTIONS,
   PACK_ID_PATTERN,
   isIsolationLevel,
-  parseComposition,
   parseTemplateRef,
   validatePack,
-  type CompositionDocument,
   type ImplementationInfo,
   type IsolationLevel,
   type ModuleManifest,
@@ -35,8 +31,7 @@ import type { Clock } from '../clock.ts';
 import { SYSTEM_CLOCK } from '../clock.ts';
 import { grantMigrationLines } from '../authorization/migration.ts';
 import { MODULE_REGISTRY, IMPLEMENTATION_INFOS } from '../registry.ts';
-import { TOKEN_TTL_MS, byCodePoints, isRecord, issuesText, messageOf } from '../util.ts';
-import { noArgs } from '../implementations/panel-args.ts';
+import { TOKEN_TTL_MS, byCodePoints, isRecord, messageOf } from '../util.ts';
 import { DATA_NAMESPACE } from '../identity.ts';
 import {
   builtinPacksRoot,
@@ -48,7 +43,6 @@ import {
 import type { LoadedPack, PackOrigin } from '../loader.ts';
 import type { PackImportSource } from './import.ts';
 import type { PackManager, PackProposal } from './manager.ts';
-import { diffPacks, summarizePack } from './diff.ts';
 import { fingerprintFiles } from './fingerprint.ts';
 import { readOverrides } from './overrides.ts';
 import {
@@ -64,12 +58,10 @@ import {
   type TemplateRegistry,
 } from './templates.ts';
 import {
-  loadCompositionMounts,
   packStorageBytes,
   type MountedPacks,
   type MountSlot,
 } from './mounts.ts';
-import type { ResolvedComposition } from './composition.ts';
 
 /** 包管理面板 id；world.ts 的面板声明与浏览器端产物共用。 */
 export const PACKS_PANEL = 'packs';
@@ -93,14 +85,21 @@ export interface PacksPanelPorts {
   /** 用户包根（已按数据目录解析）；传函数就每次现读（配置段热改）。 */
   readonly packsRoot: string | (() => string);
   readonly manager: PackManager;
-  readonly composition: () => ResolvedComposition;
+  readonly activePack: () => string;
+  readonly storedPack: () => string;
+  readonly clearForUninstall: () => void;
+  readonly selectionHint: () => string | undefined;
   readonly mounts: () => MountedPacks;
-  /** 只写组合档（签名、原子落盘），不刷新；刷新由面板在需要时显式调用。 */
-  readonly saveComposition: (document: CompositionDocument) => void;
-  /** 把组合档改写成旧 activePack 的单包组合；不刷新。 */
-  readonly resetComposition: () => void;
-  /** 重读组合与挂载集合（只读），用于保存/安装/卸载之后。 */
+  readonly selectPack: (id: string) => void;
   readonly refresh: () => void;
+  /** 磁盘上真正生效的当前包与配置段摘要；读不回来给 undefined（135-01 / 135-02）。 */
+  readonly diskSelection: () => { pack: string; digest: string } | undefined;
+  /** 复核磁盘上的启动基线文件是否仍然有效；无效返回拒绝原因（135-02）。 */
+  readonly verifyBaseline?: () => string | undefined;
+  /** 选包前用真实加载逻辑核对目标能否挂载；不能挂载返回原因（135-07）。 */
+  readonly packMountProblem?: (id: string) => string | undefined;
+  /** 旧组合档是否落在待删包目录里；在就返回它的真实路径（135-03）。 */
+  readonly legacyInPackDir?: (dir: string) => string | undefined;
   /** 安装/升级已落盘并刷新完：把确认过的授权迁移计划交给入口，报告不被空计划盖掉。 */
   readonly onApplied?: (proposal: PackProposal) => void;
   /** 卸载删掉包目录后通知入口：包根哈希变了，启动基线要跟着记一笔。 */
@@ -175,22 +174,6 @@ function templatePreviewId(candidate: TemplateCandidate, registry: TemplateRegis
   ]));
 }
 
-/** 组合文档的稳定序列化：键顺序固定，令牌绑定不依赖对象字面量顺序。 */
-function canonicalComposition(document: CompositionDocument): string {
-  return JSON.stringify({
-    formatVersion: document.formatVersion,
-    primary: document.primary,
-    extensions: document.extensions.map((item) => [item.id, item.enabled]),
-    overrides: document.overrides.map((item) => [
-      item.kind,
-      item.key,
-      item.packId,
-      item.packVersion,
-      item.action,
-    ]),
-  });
-}
-
 function directoryNames(root: string): string[] {
   try {
     return readdirSync(root, { withFileTypes: true })
@@ -230,9 +213,9 @@ interface PackListEntry {
   readonly effectiveOrigin: PackOrigin | 'none';
   readonly replaced: boolean;
   readonly shadowed: { readonly dir: string; readonly reason: string } | null;
-  readonly composition: { readonly role: 'primary' | 'extension'; readonly enabled: boolean } | null;
+  readonly selected: boolean;
   readonly mount: {
-    readonly role: 'primary' | 'extension';
+    readonly role: 'primary';
     readonly status: string;
     readonly reason: string | null;
     readonly droppedModules: ReadonlyArray<{ readonly id: string; readonly reason: string }>;
@@ -270,141 +253,6 @@ function retentionDaysOf(modules: readonly ModuleManifest[]): number | null {
   return max;
 }
 
-/* ── 组合差异 ──────────────────────────────────────────────────── */
-
-interface CompositionImpact {
-  readonly packsAdded: readonly string[];
-  readonly packsRemoved: readonly string[];
-  readonly modulesAdded: ReadonlyArray<{ readonly packId: string; readonly moduleId: string }>;
-  readonly modulesRemoved: ReadonlyArray<{ readonly packId: string; readonly moduleId: string }>;
-  readonly permissionsAdded: readonly string[];
-  readonly permissionsRemoved: readonly string[];
-  readonly toolsAdded: ReadonlyArray<{ readonly packId: string; readonly toolId: string }>;
-  readonly toolsRemoved: ReadonlyArray<{ readonly packId: string; readonly toolId: string }>;
-  readonly broadened: ReadonlyArray<{
-    readonly packId: string;
-    readonly toolId: string;
-    readonly from: string;
-    readonly to: string;
-  }>;
-  readonly narrowed: ReadonlyArray<{
-    readonly packId: string;
-    readonly toolId: string;
-    readonly from: string;
-    readonly to: string;
-  }>;
-  readonly lines: readonly string[];
-}
-
-const listText = (values: readonly string[]): string => (values.length === 0 ? '无' : values.join('、'));
-
-function compositionImpact(
-  before: MountedPacks,
-  after: MountedPacks,
-  implementations: ReadonlyMap<string, ImplementationInfo>,
-): CompositionImpact {
-  const beforePacks = new Map(before.mounted.map((pack) => [pack.playbook.id, pack] as const));
-  const afterPacks = new Map(after.mounted.map((pack) => [pack.playbook.id, pack] as const));
-  const packIds = [...new Set([...beforePacks.keys(), ...afterPacks.keys()])].sort(byCodePoints);
-
-  const packsAdded = packIds.filter((id) => !beforePacks.has(id));
-  const packsRemoved = packIds.filter((id) => !afterPacks.has(id));
-  const modulesAdded: Array<{ packId: string; moduleId: string }> = [];
-  const modulesRemoved: Array<{ packId: string; moduleId: string }> = [];
-  const toolsAdded: Array<{ packId: string; toolId: string }> = [];
-  const toolsRemoved: Array<{ packId: string; toolId: string }> = [];
-  const broadened: Array<{ packId: string; toolId: string; from: string; to: string }> = [];
-  const narrowed: Array<{ packId: string; toolId: string; from: string; to: string }> = [];
-  const permissionsBefore = new Set<string>();
-  const permissionsAfter = new Set<string>();
-
-  for (const id of packIds) {
-    const oldPack = beforePacks.get(id);
-    const newPack = afterPacks.get(id);
-    const oldModules = oldPack?.modules ?? [];
-    const newModules = newPack?.modules ?? [];
-    const oldIds = new Set(oldModules.map((module) => module.id));
-    const newIds = new Set(newModules.map((module) => module.id));
-    for (const moduleId of [...newIds].filter((item) => !oldIds.has(item)).sort(byCodePoints)) {
-      modulesAdded.push({ packId: id, moduleId });
-    }
-    for (const moduleId of [...oldIds].filter((item) => !newIds.has(item)).sort(byCodePoints)) {
-      modulesRemoved.push({ packId: id, moduleId });
-    }
-
-    const oldSummary = summarizePack(oldModules, implementations);
-    const newSummary = summarizePack(newModules, implementations);
-    for (const tool of oldSummary.tools.values()) {
-      for (const permission of tool.permissions) permissionsBefore.add(permission);
-    }
-    for (const tool of newSummary.tools.values()) {
-      for (const permission of tool.permissions) permissionsAfter.add(permission);
-    }
-    const diff = diffPacks(oldPack === undefined ? undefined : oldSummary, newSummary);
-    for (const toolId of diff.toolsAdded) toolsAdded.push({ packId: id, toolId });
-    for (const toolId of diff.toolsRemoved) toolsRemoved.push({ packId: id, toolId });
-    for (const change of diff.broadened) broadened.push({ packId: id, ...change });
-    for (const change of diff.narrowed) narrowed.push({ packId: id, ...change });
-  }
-
-  const permissionsAdded = [...permissionsAfter].filter((item) => !permissionsBefore.has(item)).sort(byCodePoints);
-  const permissionsRemoved = [...permissionsBefore].filter((item) => !permissionsAfter.has(item)).sort(byCodePoints);
-
-  const pairText = (
-    values: ReadonlyArray<{ readonly packId: string; readonly moduleId?: string; readonly toolId?: string }>,
-  ): string =>
-    values.length === 0
-      ? '无'
-      : values
-          .map((item) => `${item.packId}/${item.moduleId ?? item.toolId ?? '?'}`)
-          .join('、');
-
-  const lines = [
-    `组合槽位：主包 ${after.primary === undefined ? '未挂载' : after.primary.playbook.id}；` +
-      `扩展 ${after.slots.filter((slot) => slot.role === 'extension' && slot.status === 'mounted').length} 个已挂载`,
-    `新增包：${listText(packsAdded)}`,
-    `移除包：${listText(packsRemoved)}`,
-    `新增模块：${pairText(modulesAdded)}`,
-    `移除模块：${pairText(modulesRemoved)}`,
-    `权限新增：${listText(permissionsAdded)}`,
-    `权限移除：${listText(permissionsRemoved)}`,
-    `权限扩大：${
-      broadened.length === 0
-        ? '无'
-        : broadened.map((item) => `${item.packId}/${item.toolId} ${item.from} → ${item.to}`).join('；')
-    }`,
-    `权限缩小：${
-      narrowed.length === 0
-        ? '无'
-        : narrowed.map((item) => `${item.packId}/${item.toolId} ${item.from} → ${item.to}`).join('；')
-    }`,
-    `工具新增：${pairText(toolsAdded)}`,
-    `工具移除：${pairText(toolsRemoved)}`,
-    ...after.lines().map((line) => `  挂载：${line}`),
-  ];
-
-  return {
-    packsAdded,
-    packsRemoved,
-    modulesAdded,
-    modulesRemoved,
-    permissionsAdded,
-    permissionsRemoved,
-    toolsAdded,
-    toolsRemoved,
-    broadened,
-    narrowed,
-    lines,
-  };
-}
-
-/* ── 面板块 ────────────────────────────────────────────────────── */
-
-interface TimedEntry {
-  readonly binding: string;
-  readonly expiresAt: number;
-}
-
 interface ProposalEntry {
   readonly proposal: PackProposal;
   readonly expiresAt: number;
@@ -416,21 +264,17 @@ interface UninstallEntry {
   readonly version: string | null;
   readonly dir: string;
   readonly fingerprint: string;
-  readonly compositionDigest: string;
+  readonly activePack: string;
+  /** 预览时磁盘配置段的摘要：确认与删除前都要再读一次（135-01）。 */
+  readonly diskDigest: string;
   readonly changed: boolean;
-  readonly next: CompositionDocument;
   readonly keeps: readonly string[];
 }
 
 /** 包管理面板的方法。分派在 PacksPanel.invoke，名单与它一一对应。 */
 export const PACKS_PANEL_METHODS = [
   'list',
-  'select',
-  'setExtension',
-  'composition',
-  'previewComposition',
-  'saveComposition',
-  'resetComposition',
+  'selectPack',
   'importPlan',
   'importApply',
   'importCancel',
@@ -448,9 +292,7 @@ export class PacksPanel {
   private readonly clock: Clock;
   /** 导入提案：令牌是 PackManager 发出的一次性 nonce；只在本进程内存里。 */
   private readonly proposals = new Map<string, ProposalEntry>();
-  /** 组合预览：令牌绑定文档摘要与当前组合摘要。 */
-  private readonly compositionPreviews = new Map<string, TimedEntry>();
-  /** 卸载预览：令牌绑定包内容与组合摘要。 */
+  /** 卸载预览绑定当前选择与包内容。 */
   private readonly uninstallPreviews = new Map<string, UninstallEntry>();
 
   constructor(ports: PacksPanelPorts) {
@@ -476,13 +318,9 @@ export class PacksPanel {
     return builtinPacksRoot(this.ports.packageDir);
   }
 
-  private compositionDigest(): string {
-    return digestOf(canonicalComposition(this.ports.composition().document));
-  }
-
   private prune(): void {
     const now = this.now();
-    for (const map of [this.proposals, this.compositionPreviews, this.uninstallPreviews]) {
+    for (const map of [this.proposals, this.uninstallPreviews]) {
       for (const [token, entry] of map) {
         if (entry.expiresAt <= now) map.delete(token);
       }
@@ -495,18 +333,7 @@ export class PacksPanel {
     switch (method) {
       case 'list':
         return this.list(args);
-      case 'select':
-        return this.select(args);
-      case 'setExtension':
-        return this.setExtension(args);
-      case 'composition':
-        return this.compositionView();
-      case 'previewComposition':
-        return this.previewComposition(args);
-      case 'saveComposition':
-        return this.saveComposition(args);
-      case 'resetComposition':
-        return this.resetComposition(args);
+      case 'selectPack': return this.selectPack(args);
       case 'importPlan':
         return this.importPlan(args);
       case 'importApply':
@@ -543,7 +370,9 @@ export class PacksPanel {
       offset: window.offset,
       limit: window.limit,
       packs,
-      composition: this.compositionView(),
+      activePack: this.ports.activePack(),
+      hint: this.ports.selectionHint() ?? (this.ports.activePack() ? null : '请选择一个包'),
+      blockedReason: this.ports.writeBlocked() ?? null,
     };
   }
 
@@ -641,16 +470,6 @@ export class PacksPanel {
     const slot: MountSlot | undefined = mounts.slots.find((item) => item.packId === id);
     const mounted = mounts.byId(id);
     const overrides = readOverrides(this.ports.dataDir);
-    const document = this.ports.composition().document;
-    const composition =
-      document.primary === id
-        ? { role: 'primary' as const, enabled: true }
-        : document.extensions.find((item) => item.id === id) === undefined
-          ? null
-          : {
-              role: 'extension' as const,
-              enabled: document.extensions.find((item) => item.id === id)?.enabled === true,
-            };
 
     const modules = mounted?.modules ?? (effectiveOrigin === 'user' ? user.modules : builtin.modules);
     const summary: PackSummaryView | null =
@@ -686,7 +505,7 @@ export class PacksPanel {
         builtin.installed &&
         overrides.overrides[id] !== undefined,
       shadowed,
-      composition,
+      selected: this.ports.activePack() === id,
       mount:
         slot === undefined
           ? null
@@ -697,50 +516,11 @@ export class PacksPanel {
               droppedModules: slot.droppedModules.map((item) => ({ ...item })),
             },
       recentError:
-        slot !== undefined && (slot.status === 'failed' || slot.status === 'rejected')
+        slot !== undefined && slot.status === 'failed'
           ? (slot.reason ?? '原因未知')
           : (locationError ?? user.error ?? builtin.error ?? null),
       summary,
     };
-  }
-
-  private compositionView(): Record<string, unknown> {
-    const composition = this.ports.composition();
-    const mounts = this.ports.mounts();
-    const blocked = this.ports.writeBlocked();
-    return {
-      source: composition.source,
-      path: composition.path,
-      error: composition.error ?? null,
-      advice: composition.advice ?? null,
-      legacyActivePack: composition.legacyActivePack,
-      document: composition.document,
-      slots: mounts.slots.map((slot) => ({
-        role: slot.role,
-        packId: slot.packId,
-        status: slot.status,
-        reason: slot.reason ?? null,
-        droppedModules: slot.droppedModules.map((item) => ({ ...item })),
-      })),
-      lines: mounts.lines(),
-      writable: blocked === undefined,
-      blockedReason: blocked ?? null,
-    };
-  }
-
-  /* ── 选包与组合编辑 ───────────────────────────────────────────── */
-
-  private checkedDocument(value: unknown): CompositionDocument {
-    const first = parseComposition(value);
-    if (!first.ok) throw new Error(`组合档不合法：${issuesText(first.issues)}`);
-    const second = parseComposition(first.composition, {
-      knownPackIds: [
-        ...(first.composition.primary === '' ? [] : [first.composition.primary]),
-        ...first.composition.extensions.map((item) => item.id),
-      ],
-    });
-    if (!second.ok) throw new Error(`组合档不合法：${issuesText(second.issues)}`);
-    return second.composition;
   }
 
   private requireWritable(what: string): void {
@@ -759,124 +539,23 @@ export class PacksPanel {
     if (!located.ok) throw new Error(`包不可用：${packId}（${located.reason}）`);
   }
 
-  private commitComposition(document: CompositionDocument): void {
-    const checked = this.checkedDocument(document);
-    this.ports.saveComposition(checked);
-    this.ports.refresh();
-  }
-
-  private select(args: readonly unknown[]): unknown {
-    const input = singleObject(args, ['packId', 'role'], 'select');
-    const packId = requireString(input, 'packId');
-    const role = input['role'] ?? 'primary';
-    if (role !== 'primary' && role !== 'extension') {
-      throw new Error('role 只能是 primary 或 extension');
-    }
+  private selectPack(args: readonly unknown[]): unknown {
+    const packId = requireString(singleObject(args, ['packId'], 'selectPack'), 'packId');
     this.requireWritable('选择包');
     this.requireInstalled(packId);
-    const document = this.ports.composition().document;
-    if (role === 'extension' && document.primary === packId) {
-      throw new Error(`${packId} 已经是主包：先选别的主包，再把它加入扩展。`);
+    // 能定位不等于能挂载：先用真实加载逻辑核对，别把当前可用的包换成一个空挂载（135-07）。
+    const problem = this.ports.packMountProblem?.(packId);
+    if (problem !== undefined) {
+      throw new Error(`选择包被拒：${packId} 无法挂载（${problem}）。当前选择未改变。`);
     }
-    const next: CompositionDocument =
-      role === 'primary'
-        ? {
-            ...document,
-            primary: packId,
-            // 同一个包不能既是主包又是扩展：升主包时把它从扩展清单里摘掉。
-            extensions: document.extensions.filter((item) => item.id !== packId),
-          }
-        : {
-            ...document,
-            extensions: upsertExtension(document.extensions, packId, true),
-          };
-    this.commitComposition(next);
-    return this.compositionView();
-  }
-
-  private setExtension(args: readonly unknown[]): unknown {
-    const input = singleObject(args, ['packId', 'enabled', 'remove'], 'setExtension');
-    const packId = requireString(input, 'packId');
-    const remove = optionalBoolean(input, 'remove');
-    const enabled = input['enabled'] === undefined ? true : optionalBoolean(input, 'enabled');
-    this.requireWritable(remove ? '移除扩展' : '编辑扩展');
-    if (!remove) this.requireInstalled(packId);
-    const document = this.ports.composition().document;
-    if (!remove && document.primary === packId) {
-      throw new Error(`${packId} 已经是主包：不能同时当扩展。先选别的主包。`);
-    }
-    const next: CompositionDocument = {
-      ...document,
-      extensions: remove
-        ? document.extensions.filter((item) => item.id !== packId)
-        : upsertExtension(document.extensions, packId, enabled),
-    };
-    this.commitComposition(next);
-    return this.compositionView();
-  }
-
-  private previewComposition(args: readonly unknown[]): unknown {
-    if (args.length !== 1) throw new Error('previewComposition 只接受一个参数（组合文档）');
-    const document = this.checkedDocument(args[0]);
-    const before = this.ports.mounts();
-    const after = loadCompositionMounts({
-      dataDir: this.ports.dataDir,
-      packsRoot: this.userRoot(),
-      builtinPacksRoot: this.builtinRoot(),
-      implementations: this.implementations(),
-      composition: document,
-    });
-    const impact = compositionImpact(before, after, this.implementations());
-    const binding = digestOf(
-      `${canonicalComposition(document)}\u0000${this.compositionDigest()}`,
-    );
-    this.prune();
-    const token = randomBytes(24).toString('hex');
-    const expiresAt = this.now() + TOKEN_TTL_MS;
-    this.compositionPreviews.set(token, { binding, expiresAt });
-    const blocked = this.ports.writeBlocked();
+    this.ports.selectPack(packId);
+    this.ports.refresh();
+    const slot = this.ports.mounts().slots.find((item) => item.packId === packId);
     return {
-      document,
-      slots: after.slots.map((slot) => ({
-        role: slot.role,
-        packId: slot.packId,
-        status: slot.status,
-        reason: slot.reason ?? null,
-        droppedModules: slot.droppedModules.map((item) => ({ ...item })),
-      })),
-      impact,
-      lines: impact.lines,
-      token,
-      expiresAt: isoOf(expiresAt),
-      writable: blocked === undefined,
-      blockedReason: blocked ?? null,
+      activePack: this.ports.activePack(),
+      mounted: slot !== undefined && slot.status === 'mounted',
+      mountReason: slot?.reason ?? null,
     };
-  }
-
-  private saveComposition(args: readonly unknown[]): unknown {
-    const input = singleObject(args, ['document', 'token'], 'saveComposition');
-    const document = this.checkedDocument(input['document']);
-    const token = requireToken(input, 'saveComposition');
-    const entry = this.compositionPreviews.get(token);
-    this.compositionPreviews.delete(token);
-    if (entry === undefined) throw new Error('组合预览令牌无效或已使用：请重新预览');
-    if (entry.expiresAt <= this.now()) throw new Error('组合预览已过期：请重新预览');
-    const binding = digestOf(`${canonicalComposition(document)}\u0000${this.compositionDigest()}`);
-    if (entry.binding !== binding) {
-      throw new Error('组合在预览后已变化（文档或当前组合不同）：请重新预览');
-    }
-    this.requireWritable('保存组合');
-    this.ports.saveComposition(document);
-    this.ports.refresh();
-    return this.compositionView();
-  }
-
-  private resetComposition(args: readonly unknown[]): unknown {
-    noArgs(args, 'resetComposition');
-    this.requireWritable('回退组合');
-    this.ports.resetComposition();
-    this.ports.refresh();
-    return this.compositionView();
   }
 
   /* ── 导入与替换 ───────────────────────────────────────────────── */
@@ -1217,7 +896,7 @@ export class PacksPanel {
       return {
         ok: false,
         code: 'builtin',
-        reason: `内置包不可卸载：${packId} 随壳分发。可在组合里停用或移出；要换内容请用 importPlan（同 id 需 replaceBuiltin）。`,
+        reason: `内置包不可卸载：${packId} 随壳分发。可切到另一个包；要换内容请用 importPlan（同 id 需 replaceBuiltin）。`,
       };
     }
 
@@ -1242,34 +921,47 @@ export class PacksPanel {
       return { ok: false, code: 'unreadable', reason: `包不可读，无法核对卸载内容：${messageOf(error)}` };
     }
 
-    const document = this.ports.composition().document;
-    const next = removeFromComposition(document, packId);
-    const changed = canonicalComposition(next) !== canonicalComposition(document);
+    const activePack = this.ports.storedPack();
+    // 预览必须绑定磁盘上的配置：只看内存时，外部把选择改成这个包也照样删（135-01）。
+    const disk = this.ports.diskSelection();
+    if (disk === undefined) {
+      return { ok: false, code: 'unreadable', reason: '磁盘配置读不回来：先核对宿主配置，再卸载' };
+    }
+    if (disk.pack !== activePack) {
+      return {
+        ok: false,
+        code: 'disk-drift',
+        reason: `磁盘上的当前包（${disk.pack || '未选'}）与本次会话（${activePack || '未选'}）不一致：请刷新面板核对后再卸载`,
+      };
+    }
+    const legacy = this.ports.legacyInPackDir?.(dir);
+    if (legacy !== undefined) {
+      return {
+        ok: false,
+        code: 'legacy-in-pack',
+        reason: `旧组合档在包目录内（${legacy}）：卸载会连它一起删。先把旧档移出包目录或完成迁移，再卸载`,
+      };
+    }
+    const changed = activePack === packId;
     const mounts = this.ports.mounts();
     const blocked = this.ports.writeBlocked();
-    const inComposition = {
-      primary: document.primary === packId,
-      extension: document.extensions.some((item) => item.id === packId),
-      overrides: document.overrides.filter((item) => item.packId === packId).length,
-    };
     const keeps = [
       `包数据：humanlike-remake/state/${packId}、humanlike-remake/collections/${packId}`,
       '授权台账（settings.json）里的授权记录',
       '待确认队列（pending.json）',
       '回执（receipts.json）',
       '替换台账（overrides.json）',
-      '导出审计与组合外数据',
+      '导出审计与其他数据',
     ];
     const lines = [
       `卸载 ${packId}${version === null ? '' : `@${version}`}（用户包）`,
-      changed
-        ? `组合改动：主包${inComposition.primary ? '移出' : '不变'}、扩展${inComposition.extension ? '移出' : '不变'}、覆盖${inComposition.overrides} 条移除`
-        : '组合改动：无（这个包不在组合里）',
+      changed ? '卸载当前包后需重新选包' : '保留当前选择',
       '删除包目录：是（只删包文件本身）',
+      '确认与删除前会再核对磁盘配置、包内容、旧组合档位置与启动基线；任一项变了就保留目录',
       `保留：${keeps.join('；')}`,
       mounts.byId(packId) === undefined
         ? '运行态：当前未挂载'
-        : '运行态：先移出组合并 refresh 回收（前缀、当轮事实、待确认请求），包数据不动',
+        : '运行态：先取消选择并 refresh 回收（前缀、当轮事实、待确认请求），包数据不动',
     ];
 
     this.prune();
@@ -1281,9 +973,9 @@ export class PacksPanel {
       version,
       dir,
       fingerprint,
-      compositionDigest: digestOf(canonicalComposition(document)),
+      activePack,
+      diskDigest: disk.digest,
       changed,
-      next,
       keeps,
     });
     return {
@@ -1297,12 +989,7 @@ export class PacksPanel {
         dir,
         fingerprint,
         readError,
-        inComposition,
-        composition: {
-          changed,
-          before: document,
-          after: next,
-        },
+        clearsSelection: changed,
         deleteDirectory: true,
         keeps,
         lines,
@@ -1354,18 +1041,45 @@ export class PacksPanel {
     } catch {
       fingerprint = null;
     }
+    // 旧档若已落进包目录，删除会连它一起删：先于内容指纹给出明确原因（135-03）。
+    const legacyAtConfirm = this.ports.legacyInPackDir?.(entry.dir);
+    if (legacyAtConfirm !== undefined) {
+      return {
+        ok: false,
+        reason: `旧组合档在包目录内（${legacyAtConfirm}）：已保留目录，请先迁移旧档`,
+      };
+    }
     if (fingerprint !== entry.fingerprint) {
       return { ok: false, reason: '包内容在预览后已变化：请重新预览' };
     }
-    if (digestOf(canonicalComposition(this.ports.composition().document)) !== entry.compositionDigest) {
-      return { ok: false, reason: '组合在预览后已变化：请重新预览' };
+    if (this.ports.storedPack() !== entry.activePack) {
+      return { ok: false, reason: '当前包在预览后已变化：请重新预览' };
+    }
+    // 只核对内存不够：外部把磁盘选择改成这个包时，旧预览仍会删掉正在用的包（135-01）。
+    const diskAtConfirm = this.ports.diskSelection();
+    if (diskAtConfirm === undefined) {
+      return { ok: false, reason: '磁盘配置读不回来：未做任何改动，请核对宿主配置后重新预览' };
+    }
+    if (diskAtConfirm.digest !== entry.diskDigest || diskAtConfirm.pack !== entry.activePack) {
+      return {
+        ok: false,
+        reason: `磁盘配置在预览后已变化（当前包：${diskAtConfirm.pack || '未选'}）：请重新预览，包目录未删`,
+      };
+    }
+    // 启动基线在运行中丢失时不能继续删包（135-02）。
+    const baselineProblem = this.ports.verifyBaseline?.();
+    if (baselineProblem !== undefined) {
+      return { ok: false, reason: `卸载被拒：${baselineProblem}（未做任何改动）` };
     }
 
     if (entry.changed) {
       try {
-        this.ports.saveComposition(entry.next);
+        this.ports.clearForUninstall();
       } catch (error) {
-        return { ok: false, reason: `移出组合失败：${messageOf(error)}（包目录未删）` };
+        if (this.ports.storedPack() === '') {
+          return { ok: false, partial: true, reason: `已清空选择，但保存流程报错：${messageOf(error)}（包目录未删）` };
+        }
+        return { ok: false, reason: `取消选择失败：${messageOf(error)}（包目录未删）` };
       }
     }
     this.ports.refresh();
@@ -1377,7 +1091,7 @@ export class PacksPanel {
         ok: false,
         partial: true,
         reason:
-          `已移出组合并回收运行态，但删除包目录前写权被收回：${blockedAgain}；` +
+          `已取消选择并回收运行态，但删除包目录前写权被收回：${blockedAgain}；` +
           `包目录仍在 ${entry.dir}，重新获得写权后再试。`,
       };
     }
@@ -1387,11 +1101,33 @@ export class PacksPanel {
       return {
         ok: false,
         partial: true,
-        reason: `已移出组合并回收运行态，但${dirProblem ?? `包目录不可读：${entry.dir}`}`,
+        reason: `已取消选择并回收运行态，但${dirProblem ?? `包目录不可读：${entry.dir}`}`,
+      };
+    }
+    // 删目录前的最后一次核对：磁盘选择、旧档位置与启动基线（135-01 / 135-02 / 135-03）。
+    const diskBeforeDelete = this.ports.diskSelection();
+    const expectedDiskPack = entry.changed ? '' : entry.activePack;
+    const digestMatches = entry.changed || diskBeforeDelete?.digest === entry.diskDigest;
+    if (diskBeforeDelete === undefined || diskBeforeDelete.pack !== expectedDiskPack || !digestMatches) {
+      return {
+        ok: false,
+        partial: entry.changed,
+        reason: `磁盘上的当前包（${diskBeforeDelete ? diskBeforeDelete.pack || '未选' : '读不回'}）与预览不符：已保留包目录`,
+      };
+    }
+    if (this.ports.legacyInPackDir?.(entry.dir) !== undefined) {
+      return { ok: false, partial: entry.changed, reason: '旧组合档位于该包目录内：已保留包目录，请先迁移旧档' };
+    }
+    const baselineBeforeDelete = this.ports.verifyBaseline?.();
+    if (baselineBeforeDelete !== undefined) {
+      return {
+        ok: false,
+        partial: entry.changed,
+        reason: `启动基线在卸载期间失效：已保留包目录。${baselineBeforeDelete}`,
       };
     }
     try {
-      // 移出组合与 refresh 可能触发其它写入，最终删除前再核对一次内容。
+      // 取消选择与 refresh 可能触发其它写入，最终删除前再核对一次内容。
       if (fingerprintFiles(readPackDirectory(entry.dir)) !== entry.fingerprint) {
         return { ok: false, partial: entry.changed, reason: '包目录在卸载期间发生变化，已保留文件，请重新预览' };
       }
@@ -1400,7 +1136,7 @@ export class PacksPanel {
       return {
         ok: false,
         partial: true,
-        reason: `已移出组合并回收运行态，但删除包目录失败：${messageOf(error)}；可手动删除 ${entry.dir}`,
+        reason: `已取消选择并回收运行态，但删除包目录失败：${messageOf(error)}；可手动删除 ${entry.dir}`,
       };
     }
     this.ports.onUninstalled?.();
@@ -1408,7 +1144,7 @@ export class PacksPanel {
       ok: true,
       id: entry.packId,
       version: entry.version,
-      removedFromComposition: entry.changed,
+      clearedSelection: entry.changed,
       deletedDirectory: true,
       kept: entry.keeps,
     };
@@ -1434,25 +1170,6 @@ function listWindow(args: readonly unknown[]): { offset: number; limit: number }
     throw new Error(`limit 必须是 1–${MAX_LIST_LIMIT} 的整数`);
   }
   return { offset, limit };
-}
-
-function upsertExtension(
-  list: CompositionDocument['extensions'],
-  id: string,
-  enabled: boolean,
-): CompositionDocument['extensions'] {
-  const index = list.findIndex((item) => item.id === id);
-  if (index < 0) return [...list, { id, enabled }];
-  return list.map((item, at) => (at === index ? { ...item, enabled } : item));
-}
-
-function removeFromComposition(document: CompositionDocument, packId: string): CompositionDocument {
-  return {
-    ...document,
-    primary: document.primary === packId ? '' : document.primary,
-    extensions: document.extensions.filter((item) => item.id !== packId),
-    overrides: document.overrides.filter((item) => item.packId !== packId),
-  };
 }
 
 /**
@@ -1505,4 +1222,4 @@ function onlyFields(
 
 /* ── 供 world 复用的类型 ───────────────────────────────────────── */
 
-export type { CompositionImpact, PackListEntry, PackSummaryView, PackSide };
+export type { PackListEntry, PackSummaryView, PackSide };

@@ -49,15 +49,15 @@ export const DESK_PANEL_ID = 'desk';
  * 这份清单进面板 description，操作员在宿主里就能看到去处。
  */
 export const DESK_DRAWER_CONTENT: Readonly<Record<string, string>> = {
-  now: '收进来：台面状态行、唯一亮着的卡、压着的其余卡、底栏（主包 / 扩展 / 启用期 / 基线）。',
+  now: '收进来：台面状态行、唯一亮着的卡、压着的其余卡、底栏（当前包 / 启用期 / 基线）。',
   waiting:
     '收进来：授权 › 待确认（A 级与 B/C 级）、记忆 / 社交 / 情绪 / 口风 › 审核队列、主动联系 › 待发意图、' +
-    '授权 › 旧档导入 / 场景与面板 / 安全 / 隔离级别、包管理 › 导入替换 / 卸载 / 组合、' +
+    '授权 › 旧档导入 / 场景与面板 / 安全 / 隔离级别、包管理 › 导入替换 / 卸载、' +
     '状态变量与数据集合 › 包级范围写入、FFA 配对 › 确认保存。',
   records:
     '收进来：回执面板、授权 › 已授权 / 迁移 / 模块开关、主动联系 › 最近记录、包管理 › 导入卸载替换台账、' +
     '记忆与语料 › 维护、包界面面板。',
-  content: '收进来：包管理 › 已安装包 / 组合 / 导入替换 / 卸载、模板版柜、包界面（沙箱 iframe）。',
+  content: '收进来：包管理 › 已安装包 / 导入替换 / 卸载、模板版柜、包界面（沙箱 iframe）。',
   settings:
     '收进来：授权 › 场景与面板 / 成本预览 / 安全 / 隔离级别、记忆 / 社交 / 情绪 / 语料 / 口风 › 设置、' +
     '主动联系限制、状态变量、数据集合、FFA 配对。',
@@ -239,7 +239,6 @@ export function reviewWaiting(
 /** 壳交给台面判定时刻的事实。全部来自已有面板查询，不新增判据。 */
 export interface DeskFacts {
   readonly pack?: { readonly id: string; readonly version: string };
-  readonly extensions: number;
   readonly enablementId?: string;
   readonly mounting: boolean;
   readonly busy: boolean;
@@ -269,7 +268,7 @@ export interface DeskSnapshot {
 export function deskWhy(moment: DeskMomentId, facts: DeskFacts, waitingCount: number): string {
   switch (moment) {
     case 'locked':
-      return `baseline.state = ${facts.baselineState} · 组合写权${facts.writable ? '可写' : '只读'}${
+      return `baseline.state = ${facts.baselineState} · 选包写权${facts.writable ? '可写' : '只读'}${
         facts.lockReason === undefined ? '' : ` · ${facts.lockReason}`
       }`;
     case 'error':
@@ -281,7 +280,7 @@ export function deskWhy(moment: DeskMomentId, facts: DeskFacts, waitingCount: nu
     case 'starting':
       return '包清单与模块正在挂载';
     case 'empty':
-      return '组合里主包为空 · packs 目录没有启用的包';
+      return '尚未启用任何包，请在包管理面板选择一个包';
     case 'done':
       return '最近一条回执状态 succeeded';
     case 'ok':
@@ -316,7 +315,7 @@ export function deskSnapshot(facts: DeskFacts, queues: DeskQueues): DeskSnapshot
   const footer =
     facts.pack === undefined
       ? '没有挂载包 · 本机运行 · 不联网 · 不调模型'
-      : `主包 ${facts.pack.id}@${facts.pack.version} · 扩展 ${facts.extensions} 个 · 启用期 ${
+      : `当前包 ${facts.pack.id}@${facts.pack.version} · 启用期 ${
           facts.enablementId ?? '未记录'
         } · 启动基线${facts.baselineState === 'ok' ? '与记录一致' : facts.baselineState}`;
   return {

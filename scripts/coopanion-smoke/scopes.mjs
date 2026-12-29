@@ -49,7 +49,7 @@ function freshQueries(id, query) {
 
 async function checkModule({ id, write, data, read, query, mark }) {
   const packId = ['learn', 'together'].includes(id) ? 'humanlike-default' : 'humanlike-' + id
-  await desk('packs', 'select', { packId, role: 'primary' })
+  await desk('packs', 'selectPack', { packId })
   if (['learn', 'corpus'].includes(id)) await auth('setModule', { key: id + '.enabled', enabled: true })
   await restart()
   const request = await requestsFor(packId, id)
@@ -107,7 +107,7 @@ async function checkModule({ id, write, data, read, query, mark }) {
 // 口风不提供读写工具，核对本轮事件附注。历史里出现过的说明不能算本轮注入。
 async function checkHumanizer() {
   const packId = 'humanlike-humanizer'
-  await desk('packs', 'select', { packId, role: 'primary' })
+  await desk('packs', 'selectPack', { packId })
   await restart()
   async function check(source, expected, personalized = false) {
     const { current, output } = await call('humanlike_list', {}, source)

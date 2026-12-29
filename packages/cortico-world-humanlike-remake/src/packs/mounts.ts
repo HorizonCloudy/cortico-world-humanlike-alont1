@@ -1,23 +1,7 @@
-/**
- * 组合挂载（#61）：把组合档解析成一组「本次真正生效的包」。
- *
- * 每个槽位独立处理，互不连坐：
- * - 槽位先经 locatePack 解析（loader 里同 id 内置包优先、替换批准按包 id 判定），再静态校验；
- * - 一个包缺失、校验失败、超上限或被判为重复槽位，只让该槽位失败，别的包照常挂载；
- * - 冲突裁决在共享包里（humanlike-playbook-schema/composition.ts），壳只提供各包声明的事实
- *   并执行裁决结果：被判不挂载的模块从生效包里过滤掉，不进入任何入口。
- *
- * 生效包是原包对象的浅拷贝，只替换 modules：所有既有入口（面板、exec、状态目录…）
- * 继续从 pack.modules 读，自然看到过滤后的集合，不需要各自再判一次冲突。
- *
- * 上限归壳：模块数、提示词字节、存储字节在挂载时核；执行步骤、时间、内存增量、联网次数
- * 由 PackBudget 在调用期核。超限只降级该包，不影响别的包。
- */
+/** 只加载当前包。保留共享模块裁决和资源上限，未选择时不尝试默认包。 */
 import { readdirSync, statSync, type Dirent } from 'node:fs'
 import { join } from 'node:path'
 import type {
-  CompositionDocument,
-  CompositionModuleVerdict,
   CompositionResolution,
   ImplementationInfo,
   ModuleManifest,
@@ -34,9 +18,9 @@ import { loadPack } from '../loader.ts'
 import { MODULE_REGISTRY } from '../registry.ts'
 import { DATA_NAMESPACE } from '../identity.ts'
 
-type SlotRole = 'primary' | 'extension'
+type SlotRole = 'primary'
 
-type SlotStatus = 'mounted' | 'failed' | 'rejected' | 'disabled'
+type SlotStatus = 'mounted' | 'failed'
 
 interface DroppedModule {
   readonly id: string
@@ -54,12 +38,12 @@ export interface MountSlot {
   readonly droppedModules: readonly DroppedModule[]
 }
 
-interface CompositionMountOptions {
+interface ActivePackOptions {
   readonly dataDir: string
   readonly packsRoot: string
   readonly builtinPacksRoot?: string
   readonly implementations?: ReadonlyMap<string, ImplementationInfo>
-  readonly composition: CompositionDocument
+  readonly activePack: string
 }
 
 /* ── 调用期预算 ─────────────────────────────────────────────────── */
@@ -205,7 +189,7 @@ export class MountedPacks {
   lines(): string[] {
     const lines = compositionLines(this.resolution)
     for (const slot of this.slots) {
-      if (slot.status === 'mounted' || slot.status === 'disabled') continue
+      if (slot.status === 'mounted') continue
       lines.push(`  槽位 ${slot.packId} 未挂载：${slot.reason ?? '原因未知'}`)
     }
     return lines
@@ -215,7 +199,7 @@ export class MountedPacks {
   primaryResult(): PackLoadResult {
     const slot = this.slots.find((item) => item.role === 'primary')
     if (slot === undefined) {
-      return { ok: false, reason: '组合里没有主包（primary 为空）', issues: [] }
+      return { ok: false, reason: '没有启用任何包，请选择一个包', issues: [] }
     }
     if (slot.pack !== undefined) return { ok: true, pack: slot.pack }
     return { ok: false, reason: slot.reason ?? '主包未挂载', issues: [] }
@@ -343,117 +327,25 @@ function packLimitViolations(
 
 /* ── 挂载 ───────────────────────────────────────────────────────── */
 
-interface SlotRequest {
-  readonly role: SlotRole
-  readonly packId: string
-  readonly enabled: boolean
-}
-
-function slotRequests(composition: CompositionDocument): SlotRequest[] {
-  const requests: SlotRequest[] = []
-  if (composition.primary !== '') requests.push({ role: 'primary', packId: composition.primary, enabled: true })
-  for (const extension of composition.extensions) {
-    requests.push({ role: 'extension', packId: extension.id, enabled: extension.enabled })
-  }
-  return requests
-}
-
-/**
- * 按组合档挂载。永不抛错：每个槽位自带结果，组合本身坏了也只是空集合。
- * 调用方（World）在构造与每次 refresh 时重跑它；不写任何文件。
- */
-export function loadCompositionMounts(options: CompositionMountOptions): MountedPacks {
-  const requests = slotRequests(options.composition)
-  const slots: MountSlot[] = []
-  const loaded: Array<{ readonly slot: MountSlot; readonly pack: LoadedPack }> = []
-  const seen = new Set<string>()
-
-  for (const request of requests) {
-    if (!request.enabled) {
-      slots.push({
-        role: request.role,
-        packId: request.packId,
-        status: 'disabled',
-        reason: '扩展开关关闭（组合档里 enabled=false）',
-        droppedModules: [],
-      })
-      continue
-    }
-    if (seen.has(request.packId)) {
-      slots.push({
-        role: request.role,
-        packId: request.packId,
-        status: 'rejected',
-        reason: `同一包 id 在组合里出现两次：${request.packId} 只挂第一个槽位`,
-        droppedModules: [],
-      })
-      continue
-    }
-    seen.add(request.packId)
-    const result = loadPack({
-      dataDir: options.dataDir,
-      packsRoot: options.packsRoot,
-      activePack: request.packId,
-      ...(options.builtinPacksRoot === undefined
-        ? {}
-        : { builtinPacksRoot: options.builtinPacksRoot }),
-      ...(options.implementations === undefined ? {} : { implementations: options.implementations }),
-    })
-    if (!result.ok) {
-      slots.push({
-        role: request.role,
-        packId: request.packId,
-        status: 'failed',
-        reason: result.reason,
-        droppedModules: [],
-      })
-      continue
-    }
-    const violations = packLimitViolations(result.pack, { dataDir: options.dataDir })
-    if (violations.length > 0) {
-      slots.push({
-        role: request.role,
-        packId: request.packId,
-        status: 'failed',
-        reason: `超过壳的资源上限：${violations.map((item) => item.text).join('；')}`,
-        droppedModules: [],
-      })
-      continue
-    }
-    const slot: MountSlot = {
-      role: request.role,
-      packId: request.packId,
-      status: 'mounted',
-      pack: result.pack,
-      droppedModules: [],
-    };
-    slots.push(slot)
-    loaded.push({ slot, pack: result.pack })
-  }
-
-  const resolution = resolveComposition(
-    loaded.map((item) => claimsOf(item.pack)),
-    options.composition.overrides,
+export function loadActivePack(options: ActivePackOptions): MountedPacks {
+  const packId = options.activePack.trim()
+  if (!packId) return new MountedPacks([], resolveComposition([]))
+  const failed = (reason: string) => new MountedPacks(
+    [{ role: 'primary', packId, status: 'failed', reason, droppedModules: [] }],
+    resolveComposition([]),
   )
-  const verdicts = new Map<string, CompositionModuleVerdict[]>()
-  for (const verdict of resolution.modules) {
-    const list = verdicts.get(verdict.packId)
-    if (list === undefined) verdicts.set(verdict.packId, [verdict])
-    else list.push(verdict)
-  }
+  const result = loadPack({ ...options, activePack: packId })
+  if (!result.ok) return failed(result.reason)
+  const violations = packLimitViolations(result.pack, { dataDir: options.dataDir })
+  if (violations.length) return failed(`超过壳的资源上限：${violations.map(item => item.text).join('；')}`)
 
-  const finalSlots: MountSlot[] = slots.map((slot) => {
-    if (slot.pack === undefined) return slot
-    const packVerdicts = verdicts.get(slot.pack.playbook.id) ?? []
-    const dropped = packVerdicts.filter((item) => !item.keep)
-    const droppedIds = new Set(dropped.map((item) => item.moduleId))
-    const modules = slot.pack.modules.filter((module) => !droppedIds.has(module.id))
-    return {
-      ...slot,
-      pack: { ...slot.pack, modules },
-      droppedModules: dropped.map((item) => ({ id: item.moduleId, reason: item.reason ?? '冲突' })),
-    }
-  })
-
-  return new MountedPacks(finalSlots, resolution)
+  const resolution = resolveComposition([claimsOf(result.pack)])
+  const dropped = resolution.modules.filter(item => !item.keep)
+  const droppedIds = new Set(dropped.map(item => item.moduleId))
+  const modules = result.pack.modules.filter(module => !droppedIds.has(module.id))
+  return new MountedPacks([{
+    role: 'primary', packId, status: 'mounted',
+    pack: { ...result.pack, modules },
+    droppedModules: dropped.map(item => ({ id: item.moduleId, reason: item.reason ?? '冲突' })),
+  }], resolution)
 }

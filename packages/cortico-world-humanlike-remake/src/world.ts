@@ -62,13 +62,8 @@ import {
   toolLimitsOf,
   truncateText,
   TOOL_HARD_LIMITS,
-  compositionPackIds,
-  legacyComposition,
-  parseComposition,
 } from 'humanlike-playbook-schema';
 import type {
-  CompositionDocument,
-  CompositionIssue,
   DeclarativeTool,
   EventEmission,
   ModuleManifest,
@@ -82,7 +77,7 @@ import type {
 } from 'humanlike-playbook-schema';
 import { checkArgs, oneStringArg } from './args.ts';
 import { modulePromptText, mountedModulesOfChannel } from './channels.ts';
-import { HUMANLIKE_REMAKE_CONFIG_GROUP, type HumanlikeRemakeSection } from './config.ts';
+import { HUMANLIKE_REMAKE_CONFIG_GROUP, HUMANLIKE_REMAKE_DEFAULTS, type HumanlikeRemakeSection } from './config.ts';
 import { DATA_NAMESPACE, ENV_PROMPT_KEY, WORLD_ID, toolIdProblem, toolRef as makeToolRef, type PackIdentity, type ToolRef } from './identity.ts';
 import { AuthorizationLedger } from './ledger.ts';
 import {
@@ -163,7 +158,6 @@ import {
   type WriterGate,
 } from './writer.ts';
 import {
-  loadPack,
   builtinPacksRoot,
   readPackDirectory,
   resolvePacksRoot,
@@ -173,8 +167,8 @@ import {
 import { LegacyImporter } from './legacy-importer.ts';
 import { TurnNotePump } from './note-pump.ts';
 import { PackPrefixCache } from './prefix.ts';
-import { resolveComposition, writeComposition, type ResolvedComposition } from './packs/composition.ts';
-import { loadCompositionMounts, type MountedPacks } from './packs/mounts.ts';
+import { hasLegacyComposition, legacyInsidePackDir, readLegacyChoice } from './packs/composition.ts';
+import { loadActivePack, type MountedPacks } from './packs/mounts.ts';
 import { PackManager, type PackProposal } from './packs/manager.ts';
 import { PACKS_PANEL, PacksPanel, type UrlImportAuthorization } from './packs/panel.ts';
 import type {
@@ -216,7 +210,7 @@ import {
   maintainHumanizerProfile,
   retentionDaysOf as humanizerRetentionDaysOf,
 } from './implementations/humanizer.ts';
-import { ModuleStateStore, type ImplementationState, type StateWriteGuard } from './state.ts';
+import { ModuleStateStore, type StateWriteGuard } from './state.ts';
 import { conversationScopeFacts, type ScopeFacts } from './scope.ts';
 import { SUPPRESSION_FILE, TombstoneLedger, deriveTombstoneKey } from './tombstones.ts';
 import { DeletionCascade } from './deletion.ts';
@@ -242,7 +236,7 @@ import { FFA_PAIRING_PANEL } from './ffa-pairing/types.ts';
 import { FfaPairing } from './ffa-pairing/pairing.ts';
 import { invokeFfaPairing } from './ffa-pairing/panel.ts';
 import { PACK_UI_PANEL, invokePackUi, packUiRulePlan, type PackUiRuleOutcome, type PackUiStateValue } from './pack-ui.ts';
-import { STATE_PANEL, DeclarativeStateStore, invokeStatePanel, stateScopeKey } from './declarative-state.ts';
+import { STATE_PANEL, DeclarativeStateStore, invokeStatePanel } from './declarative-state.ts';
 import {
   COLLECTIONS_PANEL,
   DeclarativeCollectionStore,
@@ -374,6 +368,7 @@ export interface ModuleCodeRun {
 
 export interface HumanlikeRemakeOptions {
   readonly cfg: HumanlikeRemakeSection;
+  readonly persist?: (patch: { activePack: string; compositionMigrated?: boolean }) => void;
   readonly botDir: string;
   readonly dataDir: string;
   readonly packageDir: string;
@@ -503,7 +498,7 @@ export class HumanlikeRemakeWorld implements World {
   private readonly authorization: AuthorizationService;
   /** 包的安装/替换/升级事务（面板 RPC 是它唯一的驱动者）。 */
   private readonly packManager: PackManager;
-  /** 包管理面板（#67）：列表、选包、组合、四源导入、替换与卸载。 */
+  /** 包管理面板（#67）：列表、选包、四源导入、替换与卸载。 */
   private readonly packsPanel: PacksPanel;
   /** 旧配置与旧档的一次性导入：只读旧命名空间，只写壳自己的设置与导入目录。 */
   private readonly legacy: LegacyImporter;
@@ -535,13 +530,14 @@ export class HumanlikeRemakeWorld implements World {
   private codeBatch: { hash: string; runs: ModuleCodeRun[] } | undefined;
   private host: WorldHost | undefined;
   private packState: PackLoadResult;
-  /** 组合档的解析结果：来源、回退原因与旧 activePack（回滚路径）。 */
-  private composition: ResolvedComposition;
+  private selectionError?: string;
+  /** selectionError 是否来自旧档本身需要人工手选（区别于瞬时写失败）。 */
+  private selectionNeedsChoice = false;
   /** 本次生效的挂载集合：槽位结果、冲突裁决与按冲突过滤后的包。 */
   private mounts: MountedPacks;
   /** 每个包一条升级迁移跟踪：一个包的迁移失败不拖累别的包。 */
   private readonly grantMigrations = new Map<string, GrantMigrationTracker>();
-  /** 最近一次成功迁移的报告（面板只读显示；多包时是最后完成的那条）。 */
+  /** 最近一次成功迁移的报告（面板只读显示）。 */
   private lastMigration: GrantMigrationPreview | undefined;
   /** 上次挂载集合的快照（id@version）：只清变化包的当轮事实。 */
   private mountedKey = '';
@@ -688,11 +684,20 @@ export class HumanlikeRemakeWorld implements World {
       packsRoot: () => resolvePacksRoot(opts.dataDir, opts.cfg.packsRoot),
       manager: this.packManager,
       clock: this.clock,
-      composition: () => this.composition,
+      activePack: () => this.currentPack(),
+      storedPack: () => opts.cfg.activePack.trim(),
+      clearForUninstall: () => this.persistPack('', 'uninstall'),
+      selectionHint: () => this.selectionError,
       mounts: () => this.mounts,
-      saveComposition: (document) => this.writeCompositionDocument(document),
-      resetComposition: () => this.writeCompositionLegacySingle(),
+      selectPack: (id) => this.persistPack(id),
       refresh: () => this.refresh(),
+      diskSelection: () => {
+        const disk = this.diskSelection();
+        return disk === undefined ? undefined : { pack: disk.pack, digest: disk.digest };
+      },
+      verifyBaseline: () => this.baseline.verifyOnDisk(),
+      packMountProblem: (id) => this.packMountProblem(id),
+      legacyInPackDir: (dir) => legacyInsidePackDir(opts.dataDir, opts.cfg.compositionFile, dir),
       onApplied: (proposal) => this.acknowledgePackMigration(proposal),
       onUninstalled: () => this.baseline.noteWrite(['packs']),
       writeBlocked: () => this.writerBlocked('panel'),
@@ -762,7 +767,7 @@ export class HumanlikeRemakeWorld implements World {
         );
       },
       pack: () => this.mountedPack(),
-      // 组合下逐模块找所属包：缓存键与意图来源不借用主包的身份。
+      // 缓存键与意图按所属包隔离，切包后不串用。
       packOf: (moduleId) => {
         const owner = this.mounts.byModule(moduleId);
         return owner === undefined
@@ -796,13 +801,6 @@ export class HumanlikeRemakeWorld implements World {
       receipts: this.receipts,
       proactive: this.proactive,
       timeRules: this.timeRules,
-    });
-    // 组合先从壳自有设置档读（含 HMAC 校验与旧 activePack 迁移），再逐槽位挂载。
-    this.composition = resolveComposition({
-      dataDir: opts.dataDir,
-      activePack: opts.cfg.activePack,
-      compositionFile: opts.cfg.compositionFile ?? '',
-      integrity,
     });
     this.mounts = this.loadMounts();
     this.packState = this.mounts.primaryResult();
@@ -890,6 +888,10 @@ export class HumanlikeRemakeWorld implements World {
    * 是启动自己会生成的，也不算。
    */
   private priorStateOf(dir: string): string | undefined {
+    // 旧档可以位于命名空间外，甚至位于通常不计入先前状态的 packs 目录。
+    const { cfg, dataDir } = this.opts;
+    if (cfg.compositionMigrated === true) return '宿主配置已有旧档迁移标记';
+    if (hasLegacyComposition(dataDir, cfg.compositionFile)) return '存在旧组合档';
     const managed = [
       'settings.json',
       'pending.json',
@@ -963,19 +965,243 @@ export class HumanlikeRemakeWorld implements World {
   private acceptBaselineRpc(): BaselineSnapshot {
     const blocked = this.writerBlockedLegacyOnly('panel');
     if (blocked !== undefined) throw new Error(`重建启动基线被拒：${blocked}`);
-    const snapshot = this.baseline.accept();
+    // 确认前按磁盘重读选择字段：读不回时不接受基线，避免把「内存里的旧选择」签成事实（135-06）。
+    const unreadable = this.syncSelectionFromDisk();
+    if (unreadable !== undefined) {
+      throw new Error(`重建启动基线被拒：${unreadable}。请重新加载人味后再确认`);
+    }
+    this.baseline.accept();
+    // 确认后按磁盘同步到的配置补做旧档迁移：即使确认前没有 selectionError，
+    // 磁盘把 compositionFile 指到有效旧档也要迁移（只有启用扩展的旧档由迁移提示手选）；
+    // 已迁移或旧档不存在时 migrateSelection 自己早退，不写盘。
+    if (this.host) this.migrateSelection(this.host);
+    // 接受基线后再读一次磁盘：人工确认后内存、挂载与磁盘必须一致（135-06 / 135-08）。
+    // 读不回时不能假装已同步；暂停挂载，等宿主配置可读后再确认。
+    const afterAccept = this.syncSelectionFromDisk();
+    if (afterAccept !== undefined) this.setSelectionError(afterAccept);
     this.refresh();
-    return snapshot;
+    return this.baseline.snapshot();
   }
 
-  /** 本次组合的挂载集合：逐槽位加载，一个包失败不连坐别的包。 */
-  private loadMounts(): MountedPacks {
-    return loadCompositionMounts({
+  /** 无法判定旧选择时保持空选，等待用户明确选包。 */
+  private currentPack(): string {
+    return this.selectionError ? '' : this.opts.cfg.activePack.trim();
+  }
+
+  private setSelectionError(message: string, needsChoice = false): void {
+    this.selectionError = message;
+    this.selectionNeedsChoice = needsChoice;
+  }
+
+  private clearSelectionError(): void {
+    this.selectionError = undefined;
+    this.selectionNeedsChoice = false;
+  }
+
+  private migrateSelection(host: WorldHost): void {
+    const { cfg, dataDir } = this.opts;
+    this.clearSelectionError();
+    if (cfg.compositionMigrated === true) return;
+    const choice = readLegacyChoice({ dataDir, compositionFile: cfg.compositionFile, integrity: this.integrity });
+    if (!choice) return;
+    try {
+      if ('error' in choice) {
+        this.selectionNeedsChoice = true;
+        throw new Error(choice.error);
+      }
+      this.persistPack(choice.primary);
+    } catch (error) {
+      const message = messageOf(error) + ' 请在面板选择一个包。';
+      this.setSelectionError(message, this.selectionNeedsChoice);
+      host.log.warn(message);
+    }
+    this.reloadMounts();
+  }
+
+  /**
+   * 读磁盘上真正生效的选择字段与配置段摘要。
+   * 配置读不回（不存在、形状不对）就返回 undefined：调用方按「无法判定」处理，不能猜。
+   * 省略字段按宿主合并后的默认值解析（如省略 activePack 即默认包），显式留空仍是空选。
+   */
+  private diskSelection(): {
+    pack: string;
+    migrated: boolean;
+    packsRoot: string;
+    compositionFile: string;
+    digest: string;
+  } | undefined {
+    let pack: string | undefined;
+    let migrated = false;
+    let packsRoot = '';
+    let compositionFile = '';
+    const digest = jsonSectionDigest(join(this.opts.botDir, 'config.json'), (value) => {
+      if (!isRecord(value)) throw new Error('配置不可读');
+      const worlds = value['worlds'];
+      const section = isRecord(worlds) ? worlds[WORLD_ID] : undefined;
+      if (section !== undefined && !isRecord(section)) throw new Error('配置段无效');
+      const rawPack = section?.activePack;
+      pack = rawPack === undefined
+        ? HUMANLIKE_REMAKE_DEFAULTS.activePack
+        : typeof rawPack === 'string' ? rawPack.trim() : '';
+      migrated = section?.compositionMigrated === true;
+      const rawRoot = section?.packsRoot;
+      packsRoot = rawRoot === undefined
+        ? HUMANLIKE_REMAKE_DEFAULTS.packsRoot
+        : typeof rawRoot === 'string' ? rawRoot : '';
+      const rawComposition = section?.compositionFile;
+      compositionFile = rawComposition === undefined
+        ? (HUMANLIKE_REMAKE_DEFAULTS.compositionFile ?? '')
+        : typeof rawComposition === 'string' ? rawComposition : '';
+      if (!isRecord(worlds)) return { worlds: worlds === undefined ? 'absent' : 'not-object' };
+      return section ?? { section: 'absent' };
+    });
+    if (pack === undefined || !digest.startsWith('sha256:')) return undefined;
+    return { pack, migrated, packsRoot, compositionFile, digest };
+  }
+
+  /** 同步选择与挂载相关配置：人工确认基线或写后核对后，内存、挂载与磁盘必须一致。 */
+  private applyDiskSelection(disk: {
+    pack: string;
+    migrated: boolean;
+    packsRoot: string;
+    compositionFile: string;
+  }): void {
+    const { cfg } = this.opts;
+    if (
+      cfg.activePack !== disk.pack ||
+      cfg.compositionMigrated !== disk.migrated ||
+      cfg.packsRoot !== disk.packsRoot ||
+      (cfg.compositionFile ?? '') !== disk.compositionFile
+    ) {
+      Object.assign(cfg, {
+        activePack: disk.pack,
+        compositionMigrated: disk.migrated,
+        packsRoot: disk.packsRoot,
+        compositionFile: disk.compositionFile,
+      });
+    }
+  }
+
+  /** 人工确认基线前后都要以磁盘为准：确认动作不能把「内存里的旧选择」继续挂下去。 */
+  private syncSelectionFromDisk(): string | undefined {
+    const disk = this.diskSelection();
+    if (disk === undefined) return '磁盘配置读不回来，无法确认当前包';
+    this.applyDiskSelection(disk);
+    return undefined;
+  }
+
+  /**
+   * 重新核对基线：文件本身坏了就直接标异常；文件有效才做逐项比对。
+   * 反过来先 check() 会在文件恰好缺失且没有先前状态时误建新信任。
+   */
+  private recheckBaseline(): void {
+    if (this.baseline.verifyOnDisk() === undefined) this.baseline.check();
+  }
+
+  private persistPack(activePack: string, action: 'select' | 'uninstall' = 'select'): void {
+    const blocked = this.writerBlocked('panel');
+    if (blocked) throw new Error(blocked);
+    const { persist } = this.opts;
+    if (!persist) throw new Error('宿主未提供配置保存接口');
+    const snapshot = this.baseline.snapshot();
+    // 旧档本身需要人工手选时卸载只能清掉已存选择、保留旧档提示；
+    // 瞬时写失败不算待手选，否则不写迁移标记，重启会重新读旧档把已删的主包选回来。
+    const pending =
+      action === 'uninstall' && this.selectionError !== undefined && this.selectionNeedsChoice;
+    const patch = pending ? { activePack } : { activePack, compositionMigrated: true };
+    let expected: string | undefined;
+    const before = jsonSectionDigest(join(this.opts.botDir, 'config.json'), value => {
+      if (!isRecord(value)) throw new Error('配置不可读');
+      const worlds = value['worlds'];
+      const section = isRecord(worlds) ? worlds[WORLD_ID] : undefined;
+      if (section !== undefined && !isRecord(section)) throw new Error('配置段无效');
+      expected = `sha256:${sha256(stableJson({ ...section, ...patch }))}`;
+      if (!isRecord(worlds)) return { worlds: worlds === undefined ? 'absent' : 'not-object' };
+      return section ?? { section: 'absent' };
+    });
+    if (!expected || snapshot.state !== 'ok' || before !== snapshot.items.config) {
+      // 先把磁盘差异读进基线状态，面板才看得到「确认并重建基线」的入口（135-04）。
+      this.recheckBaseline();
+      throw new Error('配置已有其他改动，请核对并确认基线后再切包');
+    }
+    // 宿主先改内存再落盘，替换配置成功后清理备份也可能抛错。
+    try {
+      persist(patch);
+    } catch (error) {
+      // 宿主可能已经写进去一部分：一律以磁盘为准，读不回就暂停挂载（135-06 / 135-08）。
+      const disk = this.diskSelection();
+      if (disk === undefined) {
+        this.setSelectionError('切包写入后读不回磁盘配置，无法判定本次选择是否生效。已暂停挂载，请重新加载人味后再选包。');
+        this.recheckBaseline();
+        this.reloadMounts();
+        throw error;
+      }
+      this.applyDiskSelection(disk);
+      // 确实落盘了只是收尾失败：如实显示新选择；没落盘就退回磁盘值。两种都要重新核对基线。
+      if (!pending && disk.pack === activePack) this.clearSelectionError();
+      this.recheckBaseline();
+      this.reloadMounts();
+      throw error;
+    }
+    // 写成功后仍以磁盘读回的值为准：并发改回旧配置时不能把请求值留在内存里（135-08）。
+    const disk = this.diskSelection();
+    if (disk === undefined) {
+      this.setSelectionError('切包写入后读不回磁盘配置，无法确认选择已生效。已暂停挂载，请重新加载人味后再选包。');
+      this.recheckBaseline();
+      this.reloadMounts();
+      throw new Error('切包后读不回磁盘配置，无法确认选择已生效');
+    }
+    this.applyDiskSelection(disk);
+    const landed = disk.digest === expected && disk.pack === activePack;
+    if (!pending && landed) this.clearSelectionError();
+    if (!landed) {
+      // 落盘结果与请求不符（被并发改回或混入其他改动）：以磁盘为准，明确报错而不是假装成功。
+      this.recheckBaseline();
+      this.reloadMounts();
+      throw new Error(
+        `切包写入后磁盘配置与预期不符（可能被并发修改），当前按磁盘选择（${disk.pack || '未选'}）；请核对并确认启动基线后再操作`,
+      );
+    }
+    try {
+      this.baseline.noteWrite(['config'], expected);
+    } catch (error) {
+      // 配置已经落盘，但核对前可能又有外部编辑改了选择：先按磁盘重读并同步，
+      // 挂载与展示以磁盘最新选择为准；读不回时暂停挂载，等宿主配置恢复。
+      const latest = this.diskSelection();
+      if (latest === undefined) {
+        this.setSelectionError('切包写入后读不回磁盘配置，无法判定本次选择是否生效。已暂停挂载，请重新加载人味后再选包。');
+      } else {
+        this.applyDiskSelection(latest);
+      }
+      this.recheckBaseline();
+      this.reloadMounts();
+      throw error;
+    }
+    this.reloadMounts();
+  }
+
+  /** 选包前的真加载核对：跑与挂载同一套逻辑（读文件、校验清单、核对 id 与资源上限）。 */
+  private packMountProblem(packId: string): string | undefined {
+    const probe = loadActivePack({
       dataDir: this.opts.dataDir,
       packsRoot: this.opts.cfg.packsRoot,
       builtinPacksRoot: builtinPacksRoot(this.opts.packageDir),
       implementations: this.implementations,
-      composition: this.composition.document,
+      activePack: packId,
+    });
+    const slot = probe.slots.find((item) => item.packId === packId);
+    if (slot === undefined) return '没有产生挂载记录';
+    if (slot.status === 'mounted') return undefined;
+    return slot.reason ?? '清单或资源核对未通过';
+  }
+
+  private loadMounts(): MountedPacks {
+    return loadActivePack({
+      dataDir: this.opts.dataDir,
+      packsRoot: this.opts.cfg.packsRoot,
+      builtinPacksRoot: builtinPacksRoot(this.opts.packageDir),
+      implementations: this.implementations,
+      activePack: this.currentPack(),
     });
   }
 
@@ -985,16 +1211,10 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /**
-   * 重读组合与挂载集合（只读，不写任何文件）。
+   * 按当前包刷新挂载（只读，不写任何文件）。
    * 挂载集合变化时只清受影响包的当轮事实：没变的包继续用同一份上下文。
    */
   private reloadMounts(): void {
-    this.composition = resolveComposition({
-      dataDir: this.opts.dataDir,
-      activePack: this.opts.cfg.activePack,
-      compositionFile: this.opts.cfg.compositionFile ?? '',
-      integrity: this.integrity,
-    });
     const next = this.loadMounts();
     const nextKey = this.mountKeyOf(next);
     if (nextKey !== this.mountedKey) {
@@ -1052,7 +1272,7 @@ export class HumanlikeRemakeWorld implements World {
   /**
    * 观察包状态：版本/来源变化时按权限差异处理旧授权（spec 第三轮修订、ADR 0005）。
    * 策略、判定、执行与失败重试都在 authorization/migration.ts 的 GrantMigrationTracker；
-   * 组合下每个包一条跟踪：一个包的迁移失败只重试它自己，别的包的授权不受影响。
+   * 每个包独立跟踪，切包不影响之前保存的授权。
    */
   private observePackMigration(): void {
     const mounted = new Set(this.mounts.ids());
@@ -1257,7 +1477,7 @@ export class HumanlikeRemakeWorld implements World {
     });
   }
 
-  /** 当前主包的身份；未挂载时为 undefined。组合下的其它包见 mounts。 */
+  /** 当前主包的身份；未挂载时为 undefined。 */
   private mountedPack(): PackIdentity | undefined {
     const pack = this.mounts.primary;
     return pack === undefined
@@ -1413,10 +1633,9 @@ export class HumanlikeRemakeWorld implements World {
       return;
     }
     this.prefixSuspended = false;
-    // 逐槽位刷新：一个包读取失败只让它的前缀 stale/empty，别的好前缀原样保留。
+    // 当前包瞬时读取失败时保留它的上一份有效前缀。
     const order = this.prefixPackIds();
     for (const slot of this.mounts.slots) {
-      if (slot.status === 'disabled') continue;
       const load: PackLoadResult =
         slot.pack === undefined
           ? { ok: false, reason: slot.reason ?? '未挂载', issues: [] }
@@ -1427,17 +1646,8 @@ export class HumanlikeRemakeWorld implements World {
     this.prefix.prune(new Set(order));
   }
 
-  /**
-   * 前缀的包顺序：本次组合里声明的槽位（停用除外，同 id 只算一次）。
-   * 槽位加载失败时仍然保留：瞬时失败要沿用该包的上一份好前缀，而不是整段变空。
-   */
   private prefixPackIds(): string[] {
-    const ids: string[] = [];
-    for (const slot of this.mounts.slots) {
-      if (slot.status === 'disabled') continue;
-      if (!ids.includes(slot.packId)) ids.push(slot.packId);
-    }
-    return ids;
+    return this.mounts.slots.map(slot => slot.packId);
   }
 
   /* ── 事实与挂载计划 ───────────────────────────────────────────── */
@@ -2051,7 +2261,7 @@ export class HumanlikeRemakeWorld implements World {
     if (!session.ok) return `当前没有可用能力：${session.reason}`;
 
     if (this.mounts.mounted.length === 0) {
-      return `未挂载任何包：${this.packState.ok ? '组合为空' : this.packState.reason}`;
+      return `未挂载任何包：${this.packState.ok ? '尚未选包' : this.packState.reason}`;
     }
 
     // 一次调用只刷新一次台账；每个包各自规划，互不借用挂载计划。
@@ -2168,13 +2378,9 @@ export class HumanlikeRemakeWorld implements World {
     return lines.join('\n');
   }
 
-  /**
-   * exec 的目标包：给了 packId 就只认它；没给时单包直接用它，
-   * 多包必须能由模块 id 唯一确定，否则拒绝并要求显式 packId（不猜）。
-   */
+  /** 显式指定的包必须与当前挂载一致。 */
   private execPack(
     packId: string | undefined,
-    moduleId: string,
   ): { ok: true; pack: LoadedPack } | { ok: false; reason: string } {
     if (packId !== undefined && packId !== '') {
       const pack = this.mounts.byId(packId);
@@ -2188,30 +2394,10 @@ export class HumanlikeRemakeWorld implements World {
     if (this.mounts.mounted.length === 0) {
       return {
         ok: false,
-        reason: `包未挂载：${this.packState.ok ? '组合为空' : this.packState.reason}`,
+        reason: `包未挂载：${this.packState.ok ? '尚未选包' : this.packState.reason}`,
       };
     }
-    if (this.mounts.mounted.length === 1) {
-      const only = this.mounts.mounted[0];
-      return only === undefined ? { ok: false, reason: '包未挂载' } : { ok: true, pack: only };
-    }
-    const owners = this.mounts.mounted.filter((pack) =>
-      pack.modules.some((module) => module.id === moduleId),
-    );
-    if (owners.length === 1) {
-      const only = owners[0];
-      return only === undefined ? { ok: false, reason: '包未挂载' } : { ok: true, pack: only };
-    }
-    const ids = (owners.length === 0 ? this.mounts.mounted : owners)
-      .map((pack) => pack.playbook.id)
-      .join('、');
-    return {
-      ok: false,
-      reason:
-        owners.length > 1
-          ? `模块 ${moduleId} 在多个包里重名：请在参数里给出 packId（${ids}）`
-          : `组合里挂载了多个包：请在参数里给出 packId（${ids}）`,
-    };
+    return { ok: true, pack: this.mounts.mounted[0] };
   }
 
   private async exec(rawArgs: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolOutcome> {
@@ -2240,12 +2426,12 @@ export class HumanlikeRemakeWorld implements World {
     const toolProblem = toolIdProblem(toolId);
     if (toolProblem !== undefined) return execRejection(toolProblem);
 
-    // 包引用必须能定位到唯一一个包：显式 packId 优先，单包可省略，多包不猜。
+    // 显式 packId 只用于核对当前包。
     const packIdArg = rawArgs['packId'];
     if (packIdArg !== undefined && typeof packIdArg !== 'string') {
       return execRejection('packId 必须是字符串');
     }
-    const selection = this.execPack(packIdArg === undefined ? undefined : packIdArg.trim(), moduleId);
+    const selection = this.execPack(packIdArg === undefined ? undefined : packIdArg.trim());
     if (!selection.ok) return execRejection(selection.reason);
     const pack = selection.pack;
 
@@ -3203,7 +3389,7 @@ export class HumanlikeRemakeWorld implements World {
     if (panel === HUMANIZER_PANEL) return this.invokeHumanizerPanelRpc(method, args);
     if (panel === STATE_PANEL) return this.invokeStatePanelRpc(method, args);
     if (panel === COLLECTIONS_PANEL) return this.invokeCollectionsPanelRpc(method, args);
-    // 包管理（#67）：列表/组合/导入/替换/卸载。写方法在面板内部逐写点复读写权；
+    // 包管理（#67）：列表/选包/导入/替换/卸载。写方法在面板内部逐写点复读写权；
     // 网址导入的 B 级授权与私人原话核对复用壳的授权服务与当轮上下文。
     if (panel === PACKS_PANEL) return this.packsPanel.invoke(method, args);
     // FFA 配对：联网每次显式同意；凭据只在确认后写宿主密钥，回执不含令牌。
@@ -3275,9 +3461,6 @@ export class HumanlikeRemakeWorld implements World {
       if (method === 'acceptBaseline') return this.acceptBaselineRpc();
       if (method === 'isolation') return this.isolationSnapshotRpc();
       if (method === 'setIsolation') return this.setIsolationRpc(args);
-      if (method === 'composition') return this.compositionSnapshot();
-      if (method === 'saveComposition') return this.saveCompositionRpc(args);
-      if (method === 'resetComposition') return this.resetCompositionRpc();
       throw new Error(`未知的面板方法：${method}`);
     }
     return this.authorization.invoke(
@@ -3370,7 +3553,6 @@ export class HumanlikeRemakeWorld implements World {
    * 「正在启动」「正在忙」由浏览器在首次快照与长动作在途时本地显示。
    */
   private deskFacts(): MountedDeskFacts {
-    const identities = this.mountedIdentities();
     const primary = this.packState.ok ? this.packState.pack.playbook : undefined;
     const blocked = this.writerBlocked('panel');
     const baseline = this.baseline.snapshot();
@@ -3386,7 +3568,6 @@ export class HumanlikeRemakeWorld implements World {
         const key = this.familyKey(panel);
         return key === undefined ? [] : [[panel, key]];
       })),
-      extensions: Math.max(0, identities.length - (primary === undefined ? 0 : 1)),
       ...(this.enablement.id() === undefined ? {} : { enablementId: this.enablement.id() }),
       mounting: false,
       busy: false,
@@ -4245,8 +4426,7 @@ export class HumanlikeRemakeWorld implements World {
       panelDefaults: clonePanelSettings(PANEL_SETTINGS_DEFAULTS),
       // 安全区：canary、基线、部署风险与密钥来源。只读，恢复基线是单独的方法。
       ...this.hardeningSnapshot(),
-      // 组合（#61）：壳自有设置档的解析结果与逐槽位状态；编辑走 saveComposition。
-      composition: this.compositionSnapshot(),
+      activePack: this.currentPack(),
     };
     if (!this.packState.ok) {
       const settings = clonePanelSettings(PANEL_SETTINGS_DEFAULTS);
@@ -4771,88 +4951,6 @@ export class HumanlikeRemakeWorld implements World {
     return { ...current, saved: true };
   }
 
-  /**
-   * 组合的快照（#61）：来源、路径、回退原因、文档与逐槽位结果。
-   * 面板、诊断与测试共用；不含密钥。
-   */
-  private compositionSnapshot(): Record<string, unknown> {
-    return {
-      source: this.composition.source,
-      path: this.composition.path,
-      error: this.composition.error ?? null,
-      advice: this.composition.advice ?? null,
-      legacyActivePack: this.composition.legacyActivePack,
-      document: this.composition.document,
-      slots: this.mounts.slots.map((slot) => ({
-        role: slot.role,
-        packId: slot.packId,
-        status: slot.status,
-        reason: slot.reason ?? null,
-        droppedModules: slot.droppedModules.map((item) => ({ ...item })),
-      })),
-      lines: this.mounts.lines(),
-    };
-  }
-
-  /**
-   * 校验并写组合档（签名、原子落盘），不刷新。
-   * 授权面板与包管理面板的保存共用这一份；每个写点前过写权闸。
-   */
-  private writeCompositionDocument(document: unknown): CompositionDocument {
-    this.assertPresetWritable();
-    const issueText = (issues: readonly CompositionIssue[]): string =>
-      issues
-        .map(
-          (issue) =>
-            `${issue.code}${issue.field === undefined ? '' : ` ${issue.field}`}：${issue.message}`,
-        )
-        .join('；');
-    const first = parseComposition(document);
-    if (!first.ok) throw new Error(`组合档不合法：${issueText(first.issues)}`);
-    const second = parseComposition(first.composition, {
-      knownPackIds: compositionPackIds(first.composition),
-    });
-    if (!second.ok) throw new Error(`组合档不合法：${issueText(second.issues)}`);
-    writeComposition(
-      this.opts.dataDir,
-      second.composition,
-      this.integrity,
-      this.opts.cfg.compositionFile ?? '',
-    );
-    return second.composition;
-  }
-
-  /** 把组合档改写成 activePack 的单包组合（回滚路径）；不刷新。 */
-  private writeCompositionLegacySingle(): void {
-    this.assertPresetWritable();
-    writeComposition(
-      this.opts.dataDir,
-      legacyComposition(this.opts.cfg.activePack),
-      this.integrity,
-      this.opts.cfg.compositionFile ?? '',
-    );
-  }
-
-  /**
-   * 保存组合档：先过共享校验器（覆盖只能指向已声明的包），再签名并原子落盘。
-   * 写操作过写权闸；保存后立即重读并刷新，坏档不可能从未经校验的输入产生。
-   */
-  private saveCompositionRpc(args: unknown[]): unknown {
-    if (args.length !== 1) throw new Error('saveComposition 只接受一个参数（组合文档）');
-    this.writeCompositionDocument(args[0]);
-    this.refresh();
-    return this.compositionSnapshot();
-  }
-
-  /**
-   * 回退单包：把组合档改写成 activePack 的单包组合。
-   * 这是契约要求的迁移与回滚路径：activePack 语义不变，组合档可随时被它覆盖。
-   */
-  private resetCompositionRpc(): unknown {
-    this.writeCompositionLegacySingle();
-    this.refresh();
-    return this.compositionSnapshot();
-  }
 
   /* ── 包管理面板的授权与私人原话核对（#67） ───────────────────── */
 
@@ -4949,7 +5047,7 @@ export class HumanlikeRemakeWorld implements World {
     return undefined;
   }
 
-  /** 面板可见的已挂载工具：id、级别、说明与权限（组合下逐包列出）。 */
+  /** 面板可见的已挂载工具：id、级别、说明与权限。 */
   private panelTools(): PanelTool[] {
     const tools: PanelTool[] = [];
     for (const pack of this.mounts.mounted) {
@@ -4982,14 +5080,11 @@ export class HumanlikeRemakeWorld implements World {
   private packLamp(): WorldLamp {
     const mounted = this.mounts.mounted;
     if (mounted.length === 0) {
-      const document = this.composition.document;
-      const requested =
-        document.primary !== '' || document.extensions.some((extension) => extension.enabled);
-      if (!requested) {
+      if (!this.currentPack()) {
         return {
           label: '包',
           state: 'offline',
-          hint: this.composition.error ?? '没有启用任何包',
+          hint: this.selectionError ?? '请在包管理面板选择一个包',
         };
       }
       const failed = this.mounts.failureLines();
@@ -5094,6 +5189,7 @@ export class HumanlikeRemakeWorld implements World {
       if (this.integrityWarning !== undefined) host.log.warn(this.integrityWarning);
       // 先比对基线，再迁移旧档：异常期间不把可疑内容签成合法。
       this.checkStartupBaseline(host);
+      this.migrateSelection(host);
       // 新的启用期允许调度器发送；stop 时立刻收回。
       this.proactive.attach();
       // 时间规则与调度器同一代次：stop 后旧代次不再登记意图。

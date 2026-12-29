@@ -431,7 +431,7 @@ test('「内容」抽屉里的版柜卡真跑一遍：候选、登记按钮与�
       }
       if (method === 'snapshot') {
         return deskSnapshot(
-          { extensions: 0, mounting: false, busy: false, locked: false, lastReceiptSucceeded: false, baselineState: 'ok', writable: true, pack: { id: 'main-pack', version: '0.1.0' } },
+          { mounting: false, busy: false, locked: false, lastReceiptSucceeded: false, baselineState: 'ok', writable: true, pack: { id: 'main-pack', version: '0.1.0' } },
           { authorization: [], proactive: [], memoryReview: [], socialReview: [] },
         );
       }
@@ -441,7 +441,6 @@ test('「内容」抽屉里的版柜卡真跑一遍：候选、登记按钮与�
         if (panel === PACKS_PANEL && name === 'templates') return view;
         if (name === 'panel') return { cost: null };
         if (name === 'list') return { total: 0, packs: [], composition: { slots: [], lines: [] } };
-        if (name === 'composition') return { slots: [], lines: [], document: { primary: '', extensions: [], overrides: [] } };
         return { ok: true, lines: ['已登记。'] };
       }
       return [];
@@ -507,7 +506,7 @@ test('版柜卡：已登记的版给出钉住、看文件与撤销三个动作',
       }
       if (method === 'snapshot') {
         return deskSnapshot(
-          { extensions: 0, mounting: false, busy: false, locked: false, lastReceiptSucceeded: false, baselineState: 'ok', writable: true, pack: { id: 'main-pack', version: '0.1.0' } },
+          { mounting: false, busy: false, locked: false, lastReceiptSucceeded: false, baselineState: 'ok', writable: true, pack: { id: 'main-pack', version: '0.1.0' } },
           { authorization: [], proactive: [], memoryReview: [], socialReview: [] },
         );
       }
@@ -521,7 +520,6 @@ test('版柜卡：已登记的版给出钉住、看文件与撤销三个动作',
         }
         if (name === 'panel') return { cost: null };
         if (name === 'list') return { total: 0, packs: [], composition: { slots: [], lines: [] } };
-        if (name === 'composition') return { slots: [], lines: [], document: { primary: '', extensions: [], overrides: [] } };
         return { ok: true, lines: [] };
       }
       return [];
