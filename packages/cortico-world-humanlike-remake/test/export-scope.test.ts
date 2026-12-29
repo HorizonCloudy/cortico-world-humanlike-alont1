@@ -180,7 +180,7 @@ test('删除预览：只算不写，命中范围与级联段都报出来', async
     preview: { tombstones: number; receipts: number; refusal?: string };
   };
   assert.deepEqual(preview.recordIds, ['m1']);
-  assert.match(preview.scopeLabel, /包 humanlike-memory/);
+  assert.match(preview.scopeLabel, new RegExp(`包 ${MEMORY_PACK_ID}`));
   assert.equal(preview.preview.tombstones, 1);
   assert.ok(preview.preview.receipts >= 1);
   // 预览不写：记录还在，抑制表为空。

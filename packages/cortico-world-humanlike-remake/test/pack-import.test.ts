@@ -331,7 +331,9 @@ test('随壳分发的包都声明了作者与致谢，且能被校验器读回',
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.ok(ids.length >= 7, `应至少读到七个包，实际 ${ids.join('、')}`);
+  // #117：五个家族包并入默认包后，随壳分发的包只剩默认包与 idiom-session。
+  assert.ok(ids.includes('humanlike-default'), `应读到默认包，实际 ${ids.join('、')}`);
+  assert.ok(ids.length >= 2, `应至少读到两个包，实际 ${ids.join('、')}`);
   for (const id of ids) {
     const files = readPackDirectory(join(packsRoot, id));
     const validation = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });

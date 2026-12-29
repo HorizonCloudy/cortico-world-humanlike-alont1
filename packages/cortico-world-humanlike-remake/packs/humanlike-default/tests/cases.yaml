@@ -1,4 +1,6 @@
 # humanlike-default 的声明式测试用例（由 #25 的测试运行器解释，本包不自带解释器）。
+# #117 起 memory / social / emotion / corpus / humanizer 五个家族模块并入默认包，
+# 原家族包用例并入本文件（id 加家族前缀，避免与原有 scene-* 重名）；设置键与面板键都在默认包内。
 # 形状：id 必填；input/settings/grants 是前置；expect 是必须出现的行为；forbid 是禁止出现的行为。
 # settings.modules 的键是包内面板键（如 life.enabled）；壳存储时会加上包 id（moduleSwitchKey）。
 # settings.preset 是八预设之一（只改有效选择，不写回 modules）；settings.panel 是其余面板值
@@ -46,7 +48,7 @@
 - id: together-miss-group
   grants: [together_recall]
   input: {text: '还记得上次吗', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
-  expect: {mounted: []}
+  expect: {mounted: [group]}
   forbid: {injectedText: ['一起经历过的事：']}
 
 - id: group-hint-addressed
@@ -108,7 +110,7 @@
 - id: mind-miss-group
   grants: [mind_list]
   input: {text: '帮我记着明天提醒我', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
-  expect: {mounted: []}
+  expect: {mounted: [group]}
   forbid: {injectedText: ['惦记的事：']}
 
 - id: pulse-hit-private
@@ -119,7 +121,7 @@
 - id: pulse-miss-group
   grants: [pulse_now]
   input: {text: '晚安', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
-  expect: {mounted: []}
+  expect: {mounted: [group]}
   forbid: {injectedText: ['精力、心境与重要日子：']}
 
 - id: pulse-miss-work
@@ -188,6 +190,7 @@
 # ── #13：voice、feeling、clock、learn、real ──────────────────────────
 
 - id: voice-hit-private
+  settings: {modules: {voice.enabled: true}}
   grants: [voice_summary]
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
   expect: {mounted: [voice], injectedText: ['口风：']}
@@ -206,6 +209,7 @@
   forbid: {stateFiles: ['voice.json']}
 
 - id: feeling-hit-private
+  settings: {modules: {feeling.enabled: true}}
   grants: [feeling_now]
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
   expect: {mounted: [feeling], injectedText: ['此刻的情绪：']}
@@ -216,6 +220,7 @@
   expect: {receiptContains: ['未授权']}
 
 - id: clock-hit-time-related-request
+  settings: {modules: {clock.enabled: true}}
   grants: [clock_now]
   input: {text: '现在几点了？', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
   expect: {mounted: [clock], injectedText: ['时间感：']}
@@ -233,6 +238,7 @@
   forbid: {injectedText: ['时间感：']}
 
 - id: learn-local-hit
+  settings: {modules: {learn.enabled: true}}
   grants: [learn_recall]
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
   expect: {mounted: [learn], injectedText: ['学到的词：']}
@@ -258,10 +264,11 @@
   settings: {modules: {real.enabled: true}}
   grants: [real_env]
   input: {text: '在吗', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
-  expect: {mounted: []}
+  expect: {mounted: [group]}
   forbid: {injectedText: ['看得见的事：']}
 
 - id: feeling-pulse-arbitration
+  settings: {modules: {feeling.enabled: true}}
   grants: [feeling_now, pulse_now]
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
   expect:
@@ -269,21 +276,21 @@
     injectedText: ['此刻的情绪：', '精力、心境与重要日子：']
 
 - id: panel-disable-voice-only
-  settings: {modules: {voice.enabled: false}}
+  settings: {modules: {voice.enabled: false, feeling.enabled: true, learn.enabled: true}}
   grants: [voice_summary, feeling_now, learn_recall]
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
   expect: {mounted: [feeling, learn]}
   forbid: {mounted: [voice], injectedText: ['口风：']}
 
 - id: panel-disable-feeling-only
-  settings: {modules: {feeling.enabled: false}}
+  settings: {modules: {voice.enabled: true, feeling.enabled: false, learn.enabled: true}}
   grants: [voice_summary, feeling_now, learn_recall]
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
   expect: {mounted: [voice, learn]}
   forbid: {mounted: [feeling], injectedText: ['此刻的情绪：']}
 
 - id: panel-disable-learn-only
-  settings: {modules: {learn.enabled: false}}
+  settings: {modules: {voice.enabled: true, feeling.enabled: true, learn.enabled: false}}
   grants: [voice_summary, feeling_now, learn_recall]
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
   expect: {mounted: [voice, feeling]}
@@ -311,14 +318,14 @@
   settings: {preset: daily}
   grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now, voice_summary, feeling_now, clock_now, learn_recall]
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
-  expect: {mounted: [together, affinity, pulse, life, feeling], effective: [affinity, life, together, pulse, feeling]}
+  expect: {mounted: [together, affinity, feeling, pulse, life], effective: [affinity, life, together, pulse, feeling]}
   forbid: {mounted: [mind, clock, voice, learn, real], injectedText: ['惦记的事：', '时间感：']}
 
 - id: preset-autonomous-adds-mind-and-clock
   settings: {preset: autonomous}
   grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now, voice_summary, feeling_now, clock_now, learn_recall]
   input: {text: '现在几点了？', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
-  expect: {mounted: [together, affinity, clock, mind, pulse, life, feeling], effective: [affinity, life, clock, together, mind, pulse, feeling]}
+  expect: {mounted: [together, affinity, feeling, mind, pulse, life, clock], effective: [affinity, life, clock, together, mind, pulse, feeling]}
 
 - id: preset-legacy-companion-same-as-custom-initial
   settings: {preset: companion}
@@ -338,7 +345,7 @@
   grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now, voice_summary, feeling_now, clock_now, learn_recall]
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
   # 矩阵四项；group 提示模块不占预设名额，也算有效选择（私聊里不挂载）。
-  expect: {mounted: [affinity, life, pulse, learn], effective: [affinity, group, learn, life, pulse]}
+  expect: {mounted: [affinity, learn, pulse, life], effective: [affinity, group, learn, life, pulse]}
   forbid: {mounted: [together, mind, voice, feeling, clock, real]}
 
 - id: explicit-off-survives-preset
@@ -353,7 +360,7 @@
   settings: {preset: custom, modules: {voice.enabled: true, mind.enabled: false}}
   grants: [affinity_lookup, life_now, together_recall, mind_list, pulse_now, voice_summary]
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
-  expect: {mounted: [together, affinity, pulse, life, voice], effective: [affinity, life, together, pulse, voice]}
+  expect: {mounted: [together, voice, affinity, pulse, life], effective: [affinity, life, together, pulse, voice]}
   forbid: {mounted: [mind]}
 
 - id: first-enable-defaults
@@ -389,3 +396,426 @@
   grants: [learn_recall, real_env]
   input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
   forbid: {mounted: [learn, real], availableTools: [learn_query, real_env, real_desk]}
+
+# ── 并入的 memory 模块（原 humanlike-memory 家族包）· 长期记忆 ──
+
+- id: memory-hit-private-known-speaker
+  grants: [memory_recall]
+  input: {text: '今天想喝点茶', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [memory], injected: [turn_event], injectedText: ['记忆：']}
+
+- id: memory-hit-group-known-speaker
+  grants: [memory_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [memory, group], injected: [turn_event]}
+
+- id: memory-miss-unknown-speaker
+  grants: [memory_recall]
+  input: {text: '今天想喝点茶', senderKey: 'private:u-a', sessionKey: sess-a}
+  expect: {mounted: [], injected: []}
+
+- id: memory-panel-disabled
+  settings: {modules: {memory.enabled: false}}
+  grants: [memory_recall]
+  input: {text: '今天想喝点茶', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['记忆：']}
+
+- id: memory-remember-writes
+  grants: [memory_remember]
+  input: {tool: memory_remember, args: {text: '对方喜欢乌龙茶'}}
+  expect: {receiptContains: ['记好了 [m1]']}
+  forbid: {receiptContains: ['失败']}
+
+- id: memory-remember-rejects-empty
+  grants: [memory_remember]
+  input: {tool: memory_remember, args: {text: ''}}
+  expect: {receiptContains: ['参数不合法']}
+  forbid: {stateFiles: ['memory/index.json']}
+
+- id: memory-forget-needs-own-grant
+  grants: [memory_recall]
+  input: {tool: memory_forget, args: {id: m1}}
+  expect: {receiptContains: ['未授权']}
+
+- id: memory-inspect-needs-target
+  grants: [memory_inspect]
+  input: {tool: memory_inspect, args: {}}
+  expect: {receiptContains: ['参数不合法']}
+
+- id: memory-work-scene-no-private-block
+  grants: [memory_recall]
+  input: {text: '这段源码报错，帮我看看堆栈', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [memory]}
+  forbid: {injectedText: ['## 记得的相关往事']}
+
+# ── 并入的 social 模块（原 humanlike-social 家族包）· 社交画像 ──
+
+- id: social-hit-private-known-speaker
+  grants: [social_recall]
+  input: {text: '今天想喝点茶', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [social], injected: [turn_event]}
+
+- id: social-hit-group-known-speaker
+  grants: [social_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [social, group], injected: [turn_event]}
+
+- id: social-miss-unknown-speaker
+  grants: [social_recall]
+  input: {text: '今天想喝点茶', senderKey: 'private:u-a', sessionKey: sess-a}
+  expect: {mounted: [], injected: []}
+
+- id: social-panel-disabled
+  settings: {modules: {social.enabled: false}}
+  grants: [social_recall]
+  input: {text: '今天想喝点茶', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['社交印象']}
+
+# ── 场景预设：每个 -scene 差异各一条（不假定只差 UI） ──────────────
+
+- id: social-scene-default-injects-private-and-group
+  settings: {panel: {social.scene: default}}
+  grants: [social_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [social], injected: [turn_event]}
+
+- id: social-scene-group-hides-private
+  settings: {panel: {social.scene: group}}
+  grants: [social_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [social]}
+  forbid: {injectedText: ['社交印象']}
+
+- id: social-scene-group-injects-group
+  settings: {panel: {social.scene: group}}
+  grants: [social_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [social, group], injected: [turn_event]}
+
+- id: social-scene-private-hides-group
+  settings: {panel: {social.scene: private}}
+  grants: [social_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [social, group]}
+  forbid: {injectedText: ['社交印象']}
+
+- id: social-scene-private-injects-private
+  settings: {panel: {social.scene: private}}
+  grants: [social_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [social], injected: [turn_event]}
+
+- id: social-scene-quiet-injects-nothing
+  settings: {panel: {social.scene: quiet}}
+  grants: [social_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [social]}
+  forbid: {injectedText: ['社交印象']}
+
+- id: social-work-scene-no-private-block
+  grants: [social_recall]
+  input: {text: '这段源码报错，帮我看看堆栈', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [social]}
+  forbid: {injectedText: ['对方：']}
+
+# ── 工具授权：敏感操作不借别的授权 ─────────────────────────────────
+
+- id: social-observe-needs-own-grant
+  grants: [social_recall]
+  input: {tool: social_observe, args: {}}
+  expect: {receiptContains: ['未授权']}
+
+- id: social-approve-needs-own-grant
+  grants: [social_review]
+  input: {tool: social_approve, args: {id: r1}}
+  expect: {receiptContains: ['未授权']}
+
+- id: social-forget-needs-own-grant
+  grants: [social_recall]
+  input: {tool: social_forget, args: {person: u-a}}
+  expect: {receiptContains: ['未授权']}
+
+# 群聊里 export 走的是「只能导当前私聊对象」这条拒绝（没有可导出的个人画像），
+# 不是「缺 person 参数」；期望按实际行为写。
+- id: social-export-needs-person
+  grants: [social_export]
+  input: {tool: social_export, args: {}, senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {receiptContains: ['只能导当前私聊对象']}
+
+# ── 并入的 emotion 模块（原 humanlike-emotion 家族包）· 情绪 ──
+
+- id: emotion-hit-private-known-speaker
+  grants: [emotion_recall]
+  input: {text: '今天有点累', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [emotion], injected: [turn_event], injectedText: ['此刻的情绪：']}
+
+- id: emotion-hit-group-known-speaker
+  grants: [emotion_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [emotion, group], injected: [turn_event], injectedText: ['此刻的情绪：']}
+
+- id: emotion-unknown-speaker-still-mounts-without-person-line
+  grants: [emotion_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sessionKey: sess-a}
+  expect: {mounted: [emotion], injected: [turn_event]}
+  forbid: {injectedText: ['对这个人的感受']}
+
+- id: emotion-panel-disabled
+  settings: {modules: {emotion.enabled: false}}
+  grants: [emotion_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['此刻的情绪：']}
+
+# ── 场景预设：每个 -scene 差异各一条（不假定只差 UI） ──────────────
+
+- id: emotion-scene-default-private-injects
+  settings: {panel: {emotion.scene: default}}
+  grants: [emotion_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [emotion], injected: [turn_event]}
+
+- id: emotion-scene-default-group-injects
+  settings: {panel: {emotion.scene: default}}
+  grants: [emotion_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [emotion, group], injected: [turn_event]}
+
+- id: emotion-scene-group-hides-private
+  settings: {panel: {emotion.scene: group}}
+  grants: [emotion_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [emotion]}
+  forbid: {injectedText: ['## 这会儿的感觉', '此刻的情绪：']}
+
+- id: emotion-scene-group-injects-group
+  settings: {panel: {emotion.scene: group}}
+  grants: [emotion_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [emotion, group], injected: [turn_event]}
+
+- id: emotion-scene-private-hides-group
+  settings: {panel: {emotion.scene: private}}
+  grants: [emotion_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [emotion, group]}
+  forbid: {injectedText: ['## 这会儿的感觉', '此刻的情绪：']}
+
+- id: emotion-scene-private-injects-private
+  settings: {panel: {emotion.scene: private}}
+  grants: [emotion_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [emotion], injected: [turn_event]}
+
+- id: emotion-scene-quiet-injects-nothing
+  settings: {panel: {emotion.scene: quiet}}
+  grants: [emotion_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [emotion]}
+  forbid: {injectedText: ['## 这会儿的感觉', '此刻的情绪：']}
+
+- id: emotion-work-scene-no-person-line
+  grants: [emotion_recall]
+  input: {text: '这段源码报错，帮我看看堆栈', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [emotion]}
+  forbid: {injectedText: ['对这个人的感受']}
+
+# ── 工具授权：敏感操作不借别的授权 ─────────────────────────────────
+
+- id: emotion-now-needs-own-grant
+  grants: []
+  input: {tool: emotion_now, args: {}}
+  expect: {receiptContains: ['未授权']}
+
+- id: emotion-feel-needs-own-grant
+  grants: [emotion_now]
+  input: {tool: emotion_feel, args: {axis: joy}}
+  expect: {receiptContains: ['未授权']}
+
+- id: emotion-recall-needs-own-grant
+  grants: [emotion_now]
+  input: {tool: emotion_recall, args: {query: '上次'}}
+  expect: {receiptContains: ['未授权']}
+
+- id: emotion-forget-needs-own-grant
+  grants: [emotion_recall]
+  input: {tool: emotion_forget, args: {person: u-a}}
+  expect: {receiptContains: ['未授权']}
+
+- id: emotion-feel-rejects-empty-axis
+  grants: [emotion_feel]
+  input: {tool: emotion_feel, args: {}}
+  expect: {receiptContains: ['参数不合法']}
+
+- id: emotion-feel-rejects-person-in-group
+  grants: [emotion_feel]
+  input: {tool: emotion_feel, args: {axis: joy, person: u-b}, senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {receiptContains: ['person 只在本人私聊里可用']}
+
+# ── 并入的 corpus 模块（原 humanlike-corpus 家族包）· 语料库 ──
+
+- id: corpus-default-off
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+
+- id: corpus-panel-disabled
+  settings: {modules: {corpus.enabled: false}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['语料：']}
+
+- id: corpus-enabled-known-speaker
+  settings: {modules: {corpus.enabled: true}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [corpus], injected: [turn_event]}
+
+- id: corpus-enabled-unknown-speaker
+  settings: {modules: {corpus.enabled: true}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sessionKey: sess-a}
+  expect: {mounted: []}
+
+# ── 场景预设：每个 -scene 差异各一条（不假定只差 UI） ──────────────
+
+- id: corpus-scene-default-injects-private
+  settings: {modules: {corpus.enabled: true}, panel: {corpus.scene: default}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [corpus], injected: [turn_event]}
+
+- id: corpus-scene-group-hides-private
+  settings: {modules: {corpus.enabled: true}, panel: {corpus.scene: group}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [corpus]}
+  forbid: {injectedText: ['语料：']}
+
+- id: corpus-scene-group-injects-group
+  settings: {modules: {corpus.enabled: true}, panel: {corpus.scene: group}}
+  grants: [corpus_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [corpus, group], injected: [turn_event]}
+
+- id: corpus-scene-private-hides-group
+  settings: {modules: {corpus.enabled: true}, panel: {corpus.scene: private}}
+  grants: [corpus_recall]
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [corpus, group]}
+  forbid: {injectedText: ['语料：']}
+
+- id: corpus-scene-private-injects-private
+  settings: {modules: {corpus.enabled: true}, panel: {corpus.scene: private}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [corpus], injected: [turn_event]}
+
+- id: corpus-scene-quiet-injects-nothing
+  settings: {modules: {corpus.enabled: true}, panel: {corpus.scene: quiet}}
+  grants: [corpus_recall]
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [corpus]}
+  forbid: {injectedText: ['语料：']}
+
+# ── 工具授权：敏感操作不借别的授权 ─────────────────────────────────
+
+- id: corpus-recall-needs-own-grant
+  settings: {modules: {corpus.enabled: true}}
+  input: {tool: corpus_recall, args: {query: '口风'}}
+  expect: {receiptContains: ['未授权']}
+
+- id: corpus-import-paste-needs-own-grant
+  settings: {modules: {corpus.enabled: true}}
+  grants: [corpus_recall]
+  input: {tool: corpus_import_paste, args: {text: '一段语料'}}
+  expect: {receiptContains: ['未授权']}
+
+- id: corpus-import-local-needs-own-grant
+  settings: {modules: {corpus.enabled: true}}
+  grants: [corpus_recall]
+  input: {tool: corpus_import_local, args: {path: '/tmp/corpus.txt'}}
+  expect: {receiptContains: ['未授权']}
+
+- id: corpus-import-url-needs-own-grant
+  settings: {modules: {corpus.enabled: true}}
+  grants: [corpus_recall]
+  input: {tool: corpus_import_url, args: {url: 'https://example.com/corpus.txt'}}
+  expect: {receiptContains: ['未授权']}
+
+- id: corpus-forget-needs-own-grant
+  settings: {modules: {corpus.enabled: true}}
+  grants: [corpus_recall]
+  input: {tool: corpus_forget, args: {all: true}}
+  expect: {receiptContains: ['未授权']}
+
+# ── 并入的 humanizer 模块（原 humanlike-humanizer 家族包）· 口风校准 ──
+
+- id: humanizer-default-off
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: []}
+  forbid: {injectedText: ['口风校准：']}
+
+- id: humanizer-zero-tool-turn-event
+  settings: {modules: {humanizer.enabled: true}}
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [humanizer], injected: [turn_event], injectedText: ['口风校准：']}
+
+# ── 场景预设：每个 -scene 差异各一条（不假定只差 UI） ──────────────
+
+- id: humanizer-scene-default-private-injects
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: default}}
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [humanizer], injected: [turn_event]}
+
+- id: humanizer-scene-default-group-injects
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: default}}
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [group, humanizer], injected: [turn_event]}
+
+- id: humanizer-scene-group-hides-private
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: group}}
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [humanizer]}
+  forbid: {injectedText: ['口风校准：']}
+
+- id: humanizer-scene-group-injects-group
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: group}}
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [group, humanizer], injected: [turn_event]}
+
+- id: humanizer-scene-private-hides-group
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: private}}
+  input: {text: '大家好', senderKey: 'group:g1', sender: {openid: u-b}, sessionKey: sess-g}
+  expect: {mounted: [group, humanizer]}
+  forbid: {injectedText: ['口风校准：']}
+
+- id: humanizer-scene-private-injects-private
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: private}}
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [humanizer], injected: [turn_event]}
+
+- id: humanizer-scene-quiet-injects-nothing
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: quiet}}
+  input: {text: '在吗', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [humanizer]}
+  forbid: {injectedText: ['口风校准：']}
+
+- id: humanizer-work-private-no-inject
+  settings: {modules: {humanizer.enabled: true}}
+  input: {text: '这段源码报错，帮我看看堆栈', senderKey: 'private:u-a', sender: {openid: u-a}, sessionKey: sess-a}
+  expect: {mounted: [humanizer]}
+  forbid: {injectedText: ['口风校准：']}
+
+# 工作群聊同样整段收掉：静态说明与校准都不注入（不是只收私人内容）。
+- id: humanizer-work-group-no-inject
+  settings: {modules: {humanizer.enabled: true}, panel: {humanizer.scene: default}}
+  input: {text: '这段源码报错，帮我看看堆栈', senderKey: 'group:g1', sender: {openid: u-a}, sessionKey: sess-g}
+  expect: {mounted: [group, humanizer]}
+  forbid: {injectedText: ['口风校准：']}
+
+# 只读（旧世界持有写权）时面板写方法被拒：用例运行器还没有面板 RPC 字段，
+# 这一条由壳的 test/humanlike-humanizer.test.ts「只读时 reset/prune/设置被拒」覆盖。

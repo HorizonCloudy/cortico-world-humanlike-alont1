@@ -228,17 +228,25 @@ test('首次明确启用且无旧配置：custom、rpBoost=use、compactTools=tr
   }
   // 零工具提示模块不在 MODULE_IDS 的类型表里，但同样有独立开关且默认开。
   assert.equal(defaults.get('group.enabled'), true, '群聊提示默认开');
+  // #117 并入的五个模块：memory/social/emotion 默认开，corpus/humanizer 默认关。
+  for (const id of ['memory', 'social', 'emotion'] as const) {
+    assert.equal(defaults.get(`${id}.enabled`), true, `${id}.enabled 默认开`);
+  }
+  for (const id of ['corpus', 'humanizer'] as const) {
+    assert.equal(defaults.get(`${id}.enabled`), false, `${id}.enabled 默认关`);
+  }
 
-  // 空设置文件：面板读到同一份默认，有效选择是 custom 五项加零工具提示模块，成本预览有值。
+  // 空设置文件：面板读到同一份默认，有效选择是 custom 五项 + 零工具提示 + 默认开的 memory/social/emotion。
   const h = await harness(t);
   const panelValues = (await invokePanel(h, 'panel')) as Record<string, any>;
   assert.equal(panelValues.preset, 'custom');
   assert.deepEqual(panelValues.settings, PANEL_SETTINGS_DEFAULTS);
+  const defaultOnFamily = ['memory', 'social', 'emotion'];
   assert.deepEqual(
     [...panelValues.effective].sort(),
-    [...CUSTOM_INITIAL_MODULES, 'group'].sort(),
+    [...CUSTOM_INITIAL_MODULES, 'group', ...defaultOnFamily].sort(),
   );
-  assert.equal(panelValues.cost.moduleCount, CUSTOM_INITIAL_MODULES.length + 1);
+  assert.equal(panelValues.cost.moduleCount, CUSTOM_INITIAL_MODULES.length + 1 + defaultOnFamily.length);
   assert.ok(panelValues.cost.totalTokens > 0);
   assert.equal(panelValues.cost.estimate, true);
 });

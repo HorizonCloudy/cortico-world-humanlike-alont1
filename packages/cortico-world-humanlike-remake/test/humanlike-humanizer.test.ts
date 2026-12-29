@@ -99,7 +99,7 @@ async function seeded(t: TestContext, options: { scene?: string } = {}) {
   return h;
 }
 
-test('humanizer 家族包通过共享校验器：一个模块、零工具、只有 turn_event、默认关闭', () => {
+test('humanizer 模块（默认包内）通过共享校验器：零工具、只有 turn_event、默认关闭', () => {
   const files = readPackDirectory(HUMANIZER_PACK_DIR);
   const result = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });
   assert.equal(
@@ -111,8 +111,8 @@ test('humanizer 家族包通过共享校验器：一个模块、零工具、只�
   assert.equal(result.playbook.id, HUMANIZER_PACK_ID);
   assert.equal(result.playbook.panel, 'panel/fields.yaml');
   assert.equal(result.playbook.tests, 'tests/cases.yaml');
-  assert.deepEqual(result.modules.map((module) => module.id), [HUMANIZER_MODULE_ID]);
-  const module = result.modules[0]!;
+  const module = result.modules.find((entry) => entry.id === HUMANIZER_MODULE_ID);
+  assert.ok(module, 'humanizer 模块在默认包里');
   assert.equal(module.enabledBy, 'humanizer.enabled');
   assert.deepEqual([...module.inject], ['turn_event']);
   assert.deepEqual(module.tools, [], '纯提示词模块：零工具');

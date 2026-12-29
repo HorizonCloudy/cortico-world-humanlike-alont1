@@ -210,7 +210,11 @@ import {
   maintainHumanizerProfile,
   retentionDaysOf as humanizerRetentionDaysOf,
 } from './implementations/humanizer.ts';
-import { ModuleStateStore, type StateWriteGuard } from './state.ts';
+import {
+  ModuleStateStore,
+  migrateLegacyFamilyState,
+  type StateWriteGuard,
+} from './state.ts';
 import { conversationScopeFacts, type ScopeFacts } from './scope.ts';
 import { SUPPRESSION_FILE, TombstoneLedger, deriveTombstoneKey } from './tombstones.ts';
 import { DeletionCascade } from './deletion.ts';
@@ -942,6 +946,27 @@ export class HumanlikeRemakeWorld implements World {
     // 异常期间不把可疑内容签成合法。
     if (snapshot.state !== 'ok') return;
     this.sealLegacyStores(host);
+    // #117：旧家族包状态只在基线已确认（或首次无先前状态）后迁移；异常期间绝不迁移。
+    this.runLegacyFamilyStateMigration(host);
+  }
+
+  /**
+   * #117：把旧家族包状态复制进默认包新键（旧档保留）。
+   * 只在基线已确认处调用（启动时基线正常，或面板确认基线之后）；
+   * 失败只记日志不抛出，不更新 config 或基线，下次启动/确认重试。
+   */
+  private runLegacyFamilyStateMigration(host?: WorldHost): void {
+    try {
+      const result = migrateLegacyFamilyState(this.stateRoot(), this.clock.wallNow());
+      if (result.alreadyMigrated) return;
+      if (result.migrated.length > 0) {
+        host?.log.info(
+          `人味·重制：旧家族包状态已迁移 ${result.migrated.length} 份到默认包新键（旧档保留）`,
+        );
+      }
+    } catch (error) {
+      host?.log.warn(`人味·重制：旧家族包状态迁移失败（下次启动或确认基线时重试）：${messageOf(error)}`);
+    }
   }
 
   /** 旧的无签名文件：一次性导入并签名；失败只告警，不掩盖原始内容。 */
@@ -975,6 +1000,8 @@ export class HumanlikeRemakeWorld implements World {
     // 磁盘把 compositionFile 指到有效旧档也要迁移（只有启用扩展的旧档由迁移提示手选）；
     // 已迁移或旧档不存在时 migrateSelection 自己早退，不写盘。
     if (this.host) this.migrateSelection(this.host);
+    // #117：确认基线之后再迁移旧家族包状态（新键缺值时兜底读旧键）；失败只记日志。
+    this.runLegacyFamilyStateMigration(this.host);
     // 接受基线后再读一次磁盘：人工确认后内存、挂载与磁盘必须一致（135-06 / 135-08）。
     // 读不回时不能假装已同步；暂停挂载，等宿主配置可读后再确认。
     const afterAccept = this.syncSelectionFromDisk();

@@ -40,11 +40,11 @@
 - 干净环境自检：`pnpm verify:install`（打包 → 解包到空临时目录 → 只靠 tarball import → `dryMountWorld` 干装载）。不联网、不依赖克隆仓库。
 - 限制：本包与 `cortico-world-humanlike-workshop` 共享同一份 Playbook schema。两个 World 同时启用时必须是同一包版本；版本不一致会在 `preflight` 被拒绝，文案给出两个包版本、schema 版本与升级步骤。单独启用任意一个不受影响。
 
-## 家族包：文本记忆（humanlike-memory，#16）
+## 默认包内模块：文本记忆（memory，#16；原 humanlike-memory 家族包）
 
-内置包 `packs/humanlike-memory/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `memory`，五个工具：`memory_remember`、`memory_recall`、`memory_inspect`、`memory_stats`、`memory_forget`；注入走 `turn_event` 与 `tool_receipt` 两条通道。
+#117 起随壳分发的 Playbook 只有默认包 `packs/humanlike-default/` 与 `idiom-session` 样包；原 `packs/humanlike-memory/` 的模块与面板字段并入默认包后已删除旧目录。模块 `memory` 有五个工具：`memory_remember`、`memory_recall`、`memory_inspect`、`memory_stats`、`memory_forget`；注入走 `turn_event` 与 `tool_receipt` 两条通道。
 
-- **数据**：`<dataDir>/humanlike-remake/state/humanlike-memory/memory/index.json`。整档原子替换；删除是墓碑（正文立即消失，只留标识与作用域字段），压缩墓碑走 `memory_forget {compact:true}`。每条记录可带作用域轴（位置/会话/主体）；旧档没有它时按 `sessionKey`/`personId`/`groupId` 映射，未知口径只保留会话，不猜。
+- **数据**：`<dataDir>/humanlike-remake/state/humanlike-default/memory/index.json`（旧键 `state/humanlike-memory/memory/index.json` 在新键缺值时兜底回读，基线确认后一次性迁移且旧档保留，见「旧家族包状态键兜底与一次性迁移（#117）」）。整档原子替换；删除是墓碑（正文立即消失，只留标识与作用域字段），压缩墓碑走 `memory_forget {compact:true}`。每条记录可带作用域轴（位置/会话/主体）；旧档没有它时按 `sessionKey`/`personId`/`groupId` 映射，未知口径只保留会话，不猜。
 - **两个键**：宿主会话键（`ToolCallContext.role` / 附注 `sessionKey`）只用于授权与回执；谈话键由发送者键派生（群 `group:<id>`、私聊 `private:<人>`），用于记录归档与作用域过滤。定义在 `src/implementations/memory.ts`。
 - **作用域**：走五词模型（pack/group/private/session/person，见下文「数据作用域、删除与导出」）。私聊按人跨私聊会话；群级对全群可见；某人写在群里的只在该群、且本人发言时可见；工作场景只给群级、无主体（附注与工具同一规则）。保留期 180 天，超期在写入与 `memory_stats` 时清理。
 - **隐私**：入库前压成单行并脱敏；按人删除（`memory_forget {person}`）与按人导出（`memory_inspect {person, export}`）；导出默认当前范围、带导出清单并记审计；删除会级联脱敏回执与主动联系历史，并写不可复活的墓碑。默认 hash 嵌入，零模型调用、零联网。
@@ -149,21 +149,21 @@
 - **时区与时钟**：时区只取 `WorldContext.timezone`，本地部件复用 `local-time.ts`，比较用绝对毫秒。回拨不触发且幂等（进程内用精确高水位；跨重启以最近一次落盘的高水位为准，去重键本身仍然保证幂等）；前跳只补最近一次；DST 不存在的时刻延后到缺口后的第一个 tick，重复的时刻按本地日期去重；时区变更时保留绝对时刻、清去重键（间隔/冷却照旧，每天/每周在新时区最多再触发一次）。
 - **after-state**：进入目标值时记 `armedAt` 并持久化；同一规则只保留一个 `armedAt`（最近一次进入目标值的状态记录）。重启继续计时，不重新起算；停机期间已过到期时刻的夹到当前，不立即补发。状态离开目标值即解除，再次进入重新起算。
 
-## 家族包：社交画像（humanlike-social，#18）
+## 默认包内模块：社交画像（social，#18；原 humanlike-social 家族包）
 
-内置包 `packs/humanlike-social/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `social`，九个工具：`social_observe`、`social_profile`、`social_recall`、`social_review`、`social_approve`、`social_reject`、`social_forget`、`social_export`、`social_stats`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `social`。
+模块 `social` 随默认包 `packs/humanlike-default/` 分发（原 `packs/humanlike-social/` 于 #117 并入后删除），九个工具：`social_observe`、`social_profile`、`social_recall`、`social_review`、`social_approve`、`social_reject`、`social_forget`、`social_export`、`social_stats`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `social`。
 
-- **数据**：`<dataDir>/humanlike-remake/state/humanlike-social/social/index.json`。群词条统计按人分开存（`terms.<群>.<词>.byPerson`），群级聚合由成员贡献现算：删除一个人时，群摘要、词频、风格与消息数一起重算，不留残影。
+- **数据**：`<dataDir>/humanlike-remake/state/humanlike-default/social/index.json`（旧键 `state/humanlike-social/social/index.json` 兜底/一次性迁移）。群词条统计按人分开存（`terms.<群>.<词>.byPerson`），群级聚合由成员贡献现算：删除一个人时，群摘要、词频、风格与消息数一起重算，不留残影。
 - **两个键**：宿主会话键只用于授权与回执；谈话键由发送者键派生（群 `group:<id>`、私聊 `private:<人>`），用 `parseScopeKey`/`formatScopeKey` 解析，不手写前缀拼接。
 - **作用域**：私聊画像只在本人私聊里注入/检索；群聊只给群级摘要；工作场景只给群级，按人的审核项与词条不列、不批、不注入；quiet 预设完全不注入。场景预设只改注入，不改统计。
 - **审核**：候选先进队列，面板或工具批准后才进提示词；拒绝后同一个词不再提议。
 - **隐私**：黑名单（人/群）在观察入口跳过，已有档案不会自动删除，要在面板里按人删除；按人删除与导出都有测试，删除后不可检索；零模型调用、零联网（BM25 关键词检索）。
 
-## 家族包：情绪（humanlike-emotion，#19）
+## 默认包内模块：情绪（emotion，#19；原 humanlike-emotion 家族包）
 
-内置包 `packs/humanlike-emotion/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `emotion`，四个工具：`emotion_now`、`emotion_feel`、`emotion_recall`、`emotion_forget`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `emotion`。
+模块 `emotion` 随默认包 `packs/humanlike-default/` 分发（原 `packs/humanlike-emotion/` 于 #117 并入后删除），四个工具：`emotion_now`、`emotion_feel`、`emotion_recall`、`emotion_forget`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `emotion`。
 
-- **数据**：`<dataDir>/humanlike-remake/state/humanlike-emotion/emotion/index.json`。整档原子替换；用户删除留墓碑，保留期清理与上限淘汰不留墓碑（不是用户删除）。
+- **数据**：`<dataDir>/humanlike-remake/state/humanlike-default/emotion/index.json`（旧键 `state/humanlike-emotion/emotion/index.json` 兜底/一次性迁移）。整档原子替换；用户删除留墓碑，保留期清理与上限淘汰不留墓碑（不是用户删除）。
 - **八轴**：喜悦、信任、不安、惊讶、难过、厌恶、愤怒、期待。规格与衰减算法在共享层 `src/implementations/axes.ts`，与默认包 feeling 同一份规格，但两份档案各存各的、互不读写。
 - **作用域**：按人感受与情绪记忆只在本人私聊可见；群聊只有群级；工作场景只碰群级。写路径与读路径同宽：只有显式 `person` 且是当前私聊对象才写按人感受，不自动归因。
 - **检索**：本地关键词（共享 `tokenize`）+ 近因 + 显著度，有最低相关度；低于下限不返回，附注也不说「想起」。空查询不凑结果。
@@ -171,11 +171,11 @@
 - **场景预设**：`default`/`group`/`private`/`quiet`。场景与谈话种类不符或 quiet 时，模块的静态说明与动态附注一起收掉；工作场景只收私人内容，静态说明保留。预设只改注入，不改档案。
 - **导出**：一次最多 200 条并说明截断。数据出口保留三位小数轴值；普通回执（now/recall/feel）只给档位词。
 
-## 家族包：语料库（humanlike-corpus，#20）
+## 默认包内模块：语料库（corpus，#20；原 humanlike-corpus 家族包）
 
-内置包 `packs/humanlike-corpus/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `corpus`，九个工具：`corpus_import_local`、`corpus_import_url`、`corpus_import_paste`、`corpus_import_ffa`、`corpus_recall`、`corpus_stats`、`corpus_terms`、`corpus_export`、`corpus_forget`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `corpus`。
+模块 `corpus` 随默认包 `packs/humanlike-default/` 分发（原 `packs/humanlike-corpus/` 于 #117 并入后删除），九个工具：`corpus_import_local`、`corpus_import_url`、`corpus_import_paste`、`corpus_import_ffa`、`corpus_recall`、`corpus_stats`、`corpus_terms`、`corpus_export`、`corpus_forget`；注入走 `turn_event` 与 `tool_receipt` 两条通道，面板 id 为 `corpus`。
 
-- **数据**：`<dataDir>/humanlike-remake/state/humanlike-corpus/corpus/index.json`。原文只在数据目录；整档原子替换；删除留墓碑（判别联合：按来源或整库），只留时间与段数，不留正文。
+- **数据**：`<dataDir>/humanlike-remake/state/humanlike-default/corpus/index.json`（旧键 `state/humanlike-corpus/corpus/index.json` 兜底/一次性迁移）。原文只在数据目录；整档原子替换；删除留墓碑（判别联合：按来源或整库），只留时间与段数，不留正文。
 - **导入**：四种工具、五种入口（本地绝对路径、http/https、粘贴、FFA 内容包、FFA 内容服务路径）。单次 512 KiB、总量 2M 字、来源与段落都有上限；超限拒绝新导入，不淘汰旧语料。四种导入都写状态，所以都声明 `state.write.corpus`；本地文件与删除另要 C 级逐次确认，服务路径另要 `network.fetch`。
 - **联网**：只用壳注入的网络端口；只 http/https，拒绝内网与 localhost。地址按解析后的字节判定：IPv4 映射/兼容 IPv6、NAT64、6to4、Teredo 里内嵌的 IPv4 与 `fec0::/10` 都算私有，不靠字符串前缀。逐跳复核重定向，8s 超时、不重试、512 KiB 上限。请求前与拿到响应后各解析核对一次；DNS 解析与真正连接之间的换地址（TOCTOU）无法经只接受 URL 的 fetch 端口完全绑定，这是已知残余风险，不声称完全绑定。
 - **私人原话**：与 learn 同一口径；比对前做百分号解码（最多三层），URL 编码不绕过。仍是尽力而为：只比当前会话最近 200 条、逐字包含。
@@ -209,11 +209,11 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 - 轮换/撤销顺序：先在 FFA Hub 撤销旧安装，再在面板解除配对（写墓碑），最后重新配对。服务端不需要保存旧令牌。
 - 服务端 Basic 凭据由 Hub 维护者轮换，与安装凭据是两类秘密，互不替代。
 
-## 家族包：口风校准（humanlike-humanizer，#21）
+## 默认包内模块：口风校准（humanizer，#21；原 humanlike-humanizer 家族包）
 
-内置包 `packs/humanlike-humanizer/` 是随壳分发的 Playbook 数据，不是第四类扩展。一个模块 `humanizer`，零工具（`tools: []`），只走 `turn_event` 附注通道，面板 id 为 `humanizer`。
+模块 `humanizer` 随默认包 `packs/humanlike-default/` 分发（原 `packs/humanlike-humanizer/` 于 #117 并入后删除），零工具（`tools: []`），只走 `turn_event` 附注通道，面板 id 为 `humanizer`。
 
-- **数据**：`<dataDir>/humanlike-remake/state/humanlike-humanizer/humanizer/profile.json`。按「谈话键 × 模型家族」保存计数、0~1 EMA 权重、样本数、字数、见过的模型名与最后更新时间；不保存任何原文。认不出的条目原样保留（写回不丢），面板报条数；整档版本不符时保留原档并拒绝写入。
+- **数据**：`<dataDir>/humanlike-remake/state/humanlike-default/humanizer/profile.json`（旧键 `state/humanlike-humanizer/humanizer/profile.json` 兜底/一次性迁移）。按「谈话键 × 模型家族」保存计数、0~1 EMA 权重、样本数、字数、见过的模型名与最后更新时间；不保存任何原文。认不出的条目原样保留（写回不丢），面板报条数；整档版本不符时保留原档并拒绝写入。
 - **谈话键**：从目标会话派生：`meta.conv` / `meta.target`（字符串或 QQ 的 `{kind,id}` 对象）优先，入站再说发送者键（群 `group:<id>`、私聊 `private:<人>`），最后退回宿主会话键。出站事件的 `senderKey` 是 bot 自己的账号，绝不能当谈话键（否则所有会话合并、档案永远读不到）。
 - **自己的回复**：唯一判据是 `turn.ts` 的 `isSelfAuthored`（原生 QQ 的 `qq.self`、QQ Better 的 `qq.sent` + `outbound`、本人/出站标记、内部来源）；口风只额外排除附注事件，并把内部来源限定为调度器发出的主动联系（`intentId`）。他人的来信只推进游标，正文从不进入统计。
 - **维护**：从事件库末尾向前按有界窗口读取（默认一窗 400 条、一次最多 8 窗），再按时间顺序折叠；积压超过上限时游标停在已处理处，下次继续，不跳到末尾、不静默丢样本。保留期在维护与面板维护时清理，读路径只过滤。
@@ -353,7 +353,7 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 
 - 包侧 `ModuleManifest` 仍是数据（when / inject / prompt / tools / reads / requires），随包加载；壳内 `ModuleRegistration` 只静态登记实现绑定、当轮附注提供者与面板身份（模块开关、维护面板 id）。`RegisteredModule` 是 `manifest + 登记项` 的运行期视图，另给 `reads` / `requires` 的规范化视图。
 - 加载期一次对账：登记的实现必须有运行时实现；工具附注提供者必须指向本模块登记的实现；模块 id、面板 id、面板键与附注提供者 id 不得重复。任一不满足直接失败，不静默落空。
-- 目前 `humanlike-memory/memory` 与 `humanlike-default/learn` 已迁入；其余模块继续走旧路径，按需登记。同名模块在别的包里不借用身份（运行期视图按包 id 校验）。
+- 目前 `humanlike-default/memory`（原 `humanlike-memory/memory`，#117 并入默认包）与 `humanlike-default/learn` 已迁入；其余模块继续走旧路径，按需登记。同名模块在别的包里不借用身份（运行期视图按包 id 校验）。
 
 ## 包加载
 
@@ -389,7 +389,7 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 - `local`：包目录（原有行为，也仍走同步 `plan`）或单文件 bundle。
 - `paste`：粘贴的 bundle 文本。
 - `ffa`：FFA 内容包信封（JSON 字符串或对象）；只取文本并核对信封自带的 `sha256`。
-- `url`：复用 `humanlike-corpus` 的网址守卫（只 http/https、拒内网与 localhost、解析后再核、
+- `url`：复用 corpus 模块的网址守卫（只 http/https、拒内网与 localhost、解析后再核、
   逐跳复核重定向、超时、字节上限、不重试）。请求前必须先拿到 B 级授权
   （`authorizeImport` 端口）并完成当前会话的私人原话核对（`privateLeakCheck` 端口）；
   两个端口缺省都 fail-closed，一个请求都不发。`fetch` 端口由入口注入，`PackManager` 不摸全局 `fetch`。
@@ -425,9 +425,9 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 
 ## 默认包 humanlike-default（#12、#13）
 
-随壳分发在 `<packageDir>/packs/humanlike-default/`，首次启用且没有别的配置时是默认挂载的包。custom 初始选中五项（v6 的 custom 初始集）：affinity、life、together、mind、pulse；voice、feeling、clock、learn、real 默认关闭，由预设或手动打开（见下一节）。零工具的 group 不在矩阵里，独立开关默认开（见下）。
+随壳分发在 `<packageDir>/packs/humanlike-default/`，首次启用且没有别的配置时是默认挂载的包。全包共十六个模块：custom 初始选中五项（v6 的 custom 初始集）：affinity、life、together、mind、pulse；voice、feeling、clock、learn、real 默认关闭，由预设或手动打开（见下一节）。#117 起原 memory、social、emotion、corpus、humanizer 五个家族包并入默认包（原包目录已删除）：custom 下 memory/social/emotion 默认开、corpus/humanizer 默认关；非 custom 预设按现有矩阵规则不选中它们（零工具的 humanizer 走豁免逻辑、默认关）。零工具的 group 不在矩阵里，独立开关默认开（见下）。
 
-- **数据布局**：模块状态在 `<dataDir>/humanlike-remake/state/<包 id>/<模块 id>/<名>.json`（命名空间由 `moduleNamespace(packId, moduleId)` 构造，两段都复用共享的 `PACK_ID_PATTERN`）。按包 id 分层：包升级沿用同一份档案，卸载包不删档；实现只拿到自己模块的命名空间。
+- **数据布局**：模块状态在 `<dataDir>/humanlike-remake/state/<包 id>/<模块 id>/<名>.json`（命名空间由 `moduleNamespace(packId, moduleId)` 构造，两段都复用共享的 `PACK_ID_PATTERN`）。按包 id 分层：包升级沿用同一份档案，卸载包不删档；实现只拿到自己模块的命名空间。五个并入模块的旧键（`state/humanlike-<家族包>/<模块>/`）由 `ModuleStateStore` 兜底回读并在基线确认后一次性迁移到默认包新键，见「旧家族包状态键兜底与一次性迁移（#117）」。
 - **身份与作用域**：affinity 的 person/group 只接受当前会话里实际发言人的稳定 id 与当前群键（`ctx.speakerIds` / `ctx.senderKeys`），引用文本、昵称、别处的人一律拒绝；读也只读当前会话能确定的对象，A 级授权不变成跨会话读取。同名者靠 id 区分，不合并。
 - **面板开关与默认值**：授权面板的 `modules` / `setModule` 逐项停用或启用；存储键是 `moduleSwitchKey(包 id, 面板键)`，切包不沿用上一包的停用状态。判定顺序是「设置文件里的显式值 → 包面板声明的 `default` → 启用」：`real.enabled` 的 `default: false` 因此真正生效。停用只影响挂载与注入，档案和授权记录保留（`setModule` 只改 `modules` 段）。
 - **群聊裁剪**：pulse、mind、together 声明 `unless: [scene_group]`。v6 §6.1 的旧 group 预设把它们列为选中模块，但选中不等于当轮挂载（选中、挂载、授权是三件事）：群聊不带进私人精力/心境/念头/共同经历，代价是群里对应工具也不可用。这个取舍由测试钉住。feeling、learn、voice 不裁剪：语气和学词在群里同样适用，各自的敏感工具仍要单独授权；real 也排除群聊（本机信息不进多人场合）。
@@ -443,6 +443,15 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 - **群聊接话提醒（group）**：零工具提示模块，只在群聊挂载（`when: [scene_group]`），随本批来信附一句「接话还是旁听」：点到你 → 接话；群里公开求助 → 可以接；在回别人、短附和或一批里多人 → 先旁听；普通闲聊不插话。「点到你」优先用信封事实（`atMe` / `mentioned`），字面 `@你` 只是没有元数据平台的兜底；当前场合按最后一封来信的发送者键判定，混合批次不拿整批 `senderKeys` 猜。它不单独唤醒（附注只 piggyback）、不拦发送（没有工具与写入口）、不写状态。开关 `group.enabled` 默认开；零工具豁免模块不占预设名额，除 roleplay 外各预设下仍按这个开关判定（显式关闭优先）。
 
 未做：声明式测试运行器（`tests/cases.yaml` 由 #25 解释，本包不自带解释器）；各模块的细参数（条数上限、是否带精力等）仍没有读取方，所以没有列进 `panel/fields.yaml`，等壳接上读取方再加；旧配置与旧档的一次性导入（#15）已由壳的 `LegacyImporter` 提供，见「旧配置与旧档导入」一节。
+
+## 旧家族包状态键兜底与一次性迁移（#117）
+
+五个家族包并入默认包后，旧状态目录 `<dataDir>/humanlike-remake/state/humanlike-<家族包>/<模块>/` 仍要能读、且旧记忆不能丢。顺序固定：**先并包 → 用户确认新基线 → 再迁移旧状态键**；确认前不迁移。
+
+- **旧键兜底读**：`ModuleStateStore` 对默认包的 memory/social/emotion/corpus/humanizer 五个模块，在新键 `state/humanlike-default/<模块>/<名>.json` 不存在时回读旧键 `state/<旧家族包>/<模块>/<名>.json`。新文件存在时绝不读旧；旧文件损坏仍按原口径抛错；写入只写新键；`remove` 同时清新旧两处，避免删除后旧键复活。其它包与其它模块行为不变。
+- **确认后迁移一次**：`world.ts` 只在基线正常（`snapshot.state === 'ok'`，含首次无先前状态）或面板 `acceptBaseline` 确认成功之后调用 `migrateLegacyFamilyState`。有旧 `state/` 目录时缺失基线本来就是异常，所以升级后首次启动不会自动建立信任、也不会迁移。迁移把五个旧模块目录下现有的 `.json` 按原字节复制到默认包新键；目标已存在不覆盖（新键优先）；旧文件一律保留不删。发现旧状态才写一次性标记 `state/.legacy-family-state-migrated.json`（版本与迁移时间）；标记存在则跳过；中途失败不写标记，下次可续做且幂等；没有旧状态时不写标记、不建目录。迁移失败只记日志，不影响确认成功。
+- **基线**：迁移不写 `config`，也不调用 `baseline.noteWrite`；`config` 基线项只在既有确认/切包路径按磁盘内容更新。状态文件不加入基线项。
+- **未迁移项（残余风险）**：settings 里的旧包模块开关、旧包授权记录与配置里的 `activePack` 旧家族包名不做自动映射；升级后需要在面板按默认包重新打开/授权，或从旧家族包切到 `humanlike-default`。
 
 ## 八预设与面板（#14）
 

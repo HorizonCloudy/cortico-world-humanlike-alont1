@@ -34,20 +34,34 @@ async function mounted(t: TestContext) {
   return { ...h, desk, snapshot };
 }
 
-test('主包不带可选面板，逐个切包后能读到对应档案，移除后拒绝旧卡', async (t) => {
+/** 写一个用户包到用户包根并确认基线（#117 后家族包已并入默认包，用用户包测切包/归属）。 */
+async function addUserPack(
+  h: Awaited<ReturnType<typeof mounted>>,
+  id = 'user-pack',
+): Promise<void> {
+  writePack(join(h.dataDir, 'humanlike-remake', 'packs'), { id, version: '1.0.0' });
+  await h.world.webUi().invoke!('authorization', 'acceptBaseline', []);
+}
+
+test('默认包聚合五个家族面板：归属正确，切到用户包后拒绝旧卡', async (t) => {
   const h = await mounted(t);
-  assert.deepEqual((await h.snapshot()).facts.families, {});
+  // #117：五个家族面板都归属默认包，初始快照就能读到各自档案。
+  const owners: Record<string, string> = {};
   for (const panel of ['memory', 'humanizer', 'social', 'corpus', 'emotion']) {
-    const packId = 'humanlike-' + panel;
-    await h.desk('call', ['packs', 'selectPack', [{ packId }]]);
     const owner = (await h.snapshot()).facts.families[panel];
-    assert.ok(owner?.startsWith(packId + '@'), panel);
+    assert.ok(owner?.startsWith('humanlike-default@0.1.0/'), `${panel}: ${owner}`);
+    owners[panel] = owner;
     const method = panel === 'memory' ? 'status' : 'snapshot';
     const state = await h.desk('call', [panel, method, [], owner]) as { pack: { id: string } };
-    assert.equal(state.pack.id, packId);
-    await h.desk('call', ['packs', 'selectPack', [{ packId: 'humanlike-default' }]]);
-    await assert.rejects(h.desk('call', [panel, method, [], owner]), /归属已经变化/);
-    assert.deepEqual((await h.snapshot()).facts.families, {});
+    assert.equal(state.pack.id, 'humanlike-default');
+  }
+  await addUserPack(h);
+  await h.desk('call', ['packs', 'selectPack', [{ packId: 'user-pack' }]]);
+  // 切到没有家族模块的用户包：旧归属全部失效，旧卡被拒。
+  assert.deepEqual((await h.snapshot()).facts.families, {});
+  for (const panel of ['memory', 'humanizer', 'social', 'corpus', 'emotion']) {
+    const method = panel === 'memory' ? 'status' : 'snapshot';
+    await assert.rejects(h.desk('call', [panel, method, [], owners[panel]]), /归属已经变化/);
   }
   await assert.rejects(h.desk('call', ['packs', 'list', [], 'fake']), /归属已经变化/);
 });
@@ -233,23 +247,27 @@ test('授权卡按真实权限时长显示，拒绝后不把历史记录重新�
 
 test('装订台实际点击切包，更新宿主选择并撤下旧包内容', async t => {
   const h = await mounted(t);
+  await addUserPack(h);
   const { root } = browser(t, 'content', (method, args) => h.desk(method, args));
   await flush();
   const row = [...root.querySelectorAll('.bd-packcard')].find(
-    item => item.querySelector('.bd-packcard-id')?.textContent === 'humanlike-memory',
+    item => item.querySelector('.bd-packcard-id')?.textContent === 'user-pack',
   );
   assert.ok(row);
   const button = [...row.querySelectorAll('button')].find(item => item.textContent === '设为当前包');
   assert.ok(button);
   button.click();
   await flush();
-  assert.equal(h.cfg.activePack, 'humanlike-memory');
-  assert.match((await h.snapshot()).facts.families.memory, /^humanlike-memory@/);
+  assert.equal(h.cfg.activePack, 'user-pack');
+  // 切到用户包后不再归属任何家族面板，页脚显示新包。
+  assert.deepEqual((await h.snapshot()).facts.families, {});
+  assert.match(root.querySelector('.bd-footer-left')?.textContent ?? '', /当前包 user-pack@/);
   assert.doesNotMatch(root.textContent ?? '', /预览组合|保存组合|加入扩展/);
 });
 
 test('切包已保存后请求报错，装订台和包列表一起刷新并保留原错误', async t => {
   const h = await mounted(t);
+  await addUserPack(h);
   let snapshots = 0;
   let saved = false;
   const { root } = browser(t, 'content', async (method, args) => {
@@ -267,15 +285,15 @@ test('切包已保存后请求报错，装订台和包列表一起刷新并保�
   await flush();
   const before = snapshots;
   const row = [...root.querySelectorAll('.bd-packcard')].find(
-    item => item.querySelector('.bd-packcard-id')?.textContent === 'humanlike-memory',
+    item => item.querySelector('.bd-packcard-id')?.textContent === 'user-pack',
   );
   const button = [...row!.querySelectorAll('button')].find(item => item.textContent === '设为当前包');
   assert.ok(button);
   button.click();
   await flush();
-  assert.equal(h.cfg.activePack, 'humanlike-memory');
+  assert.equal(h.cfg.activePack, 'user-pack');
   assert.ok(snapshots > before);
-  assert.match(root.textContent ?? '', /当前包：humanlike-memory/);
+  assert.match(root.textContent ?? '', /当前包：user-pack/);
   assert.match(root.textContent ?? '', /只读：需要核对基线/);
   assert.match(root.textContent ?? '', /写后核对失败/);
 });
@@ -328,6 +346,7 @@ const packButton = (root: ParentNode, id: string): HTMLButtonElement => {
 
 test('切包被拒后设置立刻出现基线差异与确认入口，核对后可重试（135-04）', async (t) => {
   const h = await mounted(t);
+  await addUserPack(h);
   const configPath = join(h.botDir, 'config.json');
   const data = JSON.parse(readFileSync(configPath, 'utf8')) as {
     worlds: Record<string, Record<string, unknown>>;
@@ -342,7 +361,7 @@ test('切包被拒后设置立刻出现基线差异与确认入口，核对后�
   await waitFor(() => (root.textContent ?? '').includes('启动基线'), '设置先显示基线正常');
   await clickHandle(root, '内容');
   await waitFor(() => root.querySelectorAll('.bd-packcard').length > 0, '包列表加载');
-  packButton(root, 'humanlike-memory').click();
+  packButton(root, 'user-pack').click();
   await waitFor(() => (root.textContent ?? '').includes('配置已有其他改动'), '切包被拒并提示核对基线');
   assert.equal(h.cfg.activePack, 'humanlike-default');
 
@@ -362,14 +381,14 @@ test('切包被拒后设置立刻出现基线差异与确认入口，核对后�
   // 核对完成后可重试切包。
   await clickHandle(root, '内容');
   await waitFor(() => root.querySelectorAll('.bd-packcard').length > 0, '重试前包列表可见');
-  packButton(root, 'humanlike-memory').click();
-  await waitFor(() => (root.textContent ?? '').includes('已把 humanlike-memory 设为当前包'), '界面显示切包成功');
+  packButton(root, 'user-pack').click();
+  await waitFor(() => (root.textContent ?? '').includes('已把 user-pack 设为当前包'), '界面显示切包成功');
   await waitFor(
-    () => (root.querySelector('.bd-footer-left')?.textContent ?? '').includes('当前包 humanlike-memory@'),
+    () => (root.querySelector('.bd-footer-left')?.textContent ?? '').includes('当前包 user-pack@'),
     '页脚更新为新包',
   );
-  assert.equal(h.cfg.activePack, 'humanlike-memory');
-  assert.equal((await h.snapshot()).facts.pack?.id, 'humanlike-memory');
+  assert.equal(h.cfg.activePack, 'user-pack');
+  assert.equal((await h.snapshot()).facts.pack?.id, 'user-pack');
 });
 
 test('缺基线确认重建后，装订台页脚、挂载包与只读标志无需刷新即与服务端一致（135-05）', async (t) => {

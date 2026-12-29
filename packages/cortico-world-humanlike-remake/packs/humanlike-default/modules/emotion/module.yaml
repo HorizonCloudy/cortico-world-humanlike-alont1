@@ -1,6 +1,6 @@
-# 状态命名空间：humanlike-emotion/emotion（按人/按群分作用域；卸载不删档）
-# 数据：<dataDir>/humanlike-remake/state/humanlike-emotion/emotion/index.json
-# 与 memory 包不共享状态，与 affinity 的交情分也是两份档案：情绪读写给自己的感受，不写分数。
+# 状态命名空间：humanlike-default/emotion（按人/按群分作用域；卸载不删档；旧键 humanlike-emotion/emotion 兜底）
+# 数据：<dataDir>/humanlike-remake/state/humanlike-default/emotion/index.json
+# 与 memory 模块不共享状态，与 affinity 的交情分也是两份档案：情绪读写给自己的感受，不写分数。
 id: emotion
 when: [always]
 unless: []

@@ -461,7 +461,7 @@ test('记忆维护面板：挂载先读 status，再拉人物/关系/待审核',
       calls.push(method);
       if (method === 'status') {
         return {
-          pack: { id: 'humanlike-memory', version: '0.1.0', moduleId: 'memory', mounted: true },
+          pack: { id: 'humanlike-default', version: '0.1.0', moduleId: 'memory', mounted: true },
           backend: { modelId: 'hash-v2-384', dim: 384, embedding: 'hash', network: false, model: false },
           counts: {
             records: 2,
@@ -1417,7 +1417,7 @@ test('预览卸载抛错时旧令牌作废：确认卸载不会删掉上一个�
 });
 
 const memoryStatus = {
-  pack: { id: 'humanlike-memory', version: '0.1.0', moduleId: 'memory', mounted: true },
+  pack: { id: 'humanlike-default', version: '0.1.0', moduleId: 'memory', mounted: true },
   backend: { modelId: 'hash-v2-384', dim: 384, embedding: 'hash', network: false, model: false },
   counts: {
     records: 2,

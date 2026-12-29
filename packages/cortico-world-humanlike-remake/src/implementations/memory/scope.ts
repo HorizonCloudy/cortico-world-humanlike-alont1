@@ -39,7 +39,7 @@ import {
 import { personMetaInScope } from './relations.ts';
 
 /** 没有包上下文时（直接单测实现）用的身份标签；生产一律由 dataPlane.packId 给出。 */
-const DEFAULT_MEMORY_PACK = 'humanlike-memory';
+const DEFAULT_MEMORY_PACK = 'humanlike-default';
 
 /** 一次检索/操作的作用域：请求范围 + 活事实 + 抑制表入口。 */
 export interface MemoryScope {

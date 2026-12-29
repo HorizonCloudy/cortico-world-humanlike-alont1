@@ -44,14 +44,14 @@ export const BUILTIN_IMPLEMENTATIONS: ReadonlyMap<string, ImplementationInfo> = 
   // 本机观察是 C 级：每次调用都要单独确认，默认没有常驻授权。
   ['builtin.real_desk', { permissions: ['local.window'] }],
   ['builtin.real_env', { permissions: ['local.env'] }],
-  // 家族包 humanlike-memory（#16）：读自己的记忆是 A 级，写记忆是 B 级，
+  // 默认包 humanlike-default 的 memory 模块（#16，随 #117 并包）：读自己的记忆是 A 级，写记忆是 B 级，
   // 删除（含按人删除）是 C 级，每次都要单独确认。
   ['builtin.memory_remember', { permissions: ['state.write.memory'] }],
   ['builtin.memory_recall', { permissions: ['session.read.memory'] }],
   ['builtin.memory_inspect', { permissions: ['session.read.memory'] }],
   ['builtin.memory_stats', { permissions: ['session.read.memory'] }],
   ['builtin.memory_forget', { permissions: ['data.delete.memory'] }],
-  // 家族包 humanlike-social（#18）：观察/写画像与审核是 B 级，读印象是 A 级，
+  // 默认包 humanlike-default 的 social 模块（#18，随 #117 并包）：观察/写画像与审核是 B 级，读印象是 A 级，
   // 删除（含按人删除）是 C 级。默认零模型、零联网。
   ['builtin.social_observe', { permissions: ['state.write.social'] }],
   ['builtin.social_profile', { permissions: ['session.read.social'] }],
@@ -62,13 +62,13 @@ export const BUILTIN_IMPLEMENTATIONS: ReadonlyMap<string, ImplementationInfo> = 
   ['builtin.social_forget', { permissions: ['data.delete.social'] }],
   ['builtin.social_export', { permissions: ['session.read.social'] }],
   ['builtin.social_stats', { permissions: ['session.read.social'] }],
-  // 家族包 humanlike-emotion（#19）：读自己的情绪是 A 级，拨动/写情绪记忆是 B 级，
+  // 默认包 humanlike-default 的 emotion 模块（#19，随 #117 并包）：读自己的情绪是 A 级，拨动/写情绪记忆是 B 级，
   // 按人删除是 C 级。默认零模型、零联网。
   ['builtin.emotion_now', { permissions: ['session.read.emotion'] }],
   ['builtin.emotion_feel', { permissions: ['state.write.emotion'] }],
   ['builtin.emotion_recall', { permissions: ['session.read.emotion'] }],
   ['builtin.emotion_forget', { permissions: ['data.delete.emotion'] }],
-  // 家族包 humanlike-corpus（#20）：读本地语料是 A 级；写语料（四种导入）是 B 级；
+  // 默认包 humanlike-default 的 corpus 模块（#20，随 #117 并包）：读本地语料是 A 级；写语料（四种导入）是 B 级；
   // 本地文件与删除是 C 级；网址导入另加联网（B 级）且默认关闭。
   // 四种导入都写状态，所以都声明 state.write.corpus（module.yaml 同一口径）。
   // corpus_export 虽然只读，但导出含原文，且只导出调用者自己导入的部分（不做跨人转手）。
@@ -98,7 +98,7 @@ export const PACK_IMPLEMENTATION = 'pack.run'
  * 因此绑不上这里（否则会得到一个永远失败的工具）。
  */
 export const BUILTIN_TURN_NOTE_PROVIDERS: ReadonlyMap<string, ImplementationInfo> = new Map([
-  // 家族包 humanlike-humanizer（#21）：16 类 AI 腔的当轮附注提供者，只读本会话档案。
+  // 默认包 humanlike-default 的 humanizer 模块（#21，随 #117 并包）：16 类 AI 腔的当轮附注提供者，只读本会话档案。
   ['builtin.humanizer_calibrate', { permissions: ['session.read.humanizer'] }],
   // 默认包 humanlike-default 的 group 模块：群聊接话提示，只读当轮会话事实。
   ['builtin.group_hint', { permissions: ['session.read.group'] }],

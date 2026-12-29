@@ -1,5 +1,5 @@
-# 状态命名空间：humanlike-social/social（按人按群分作用域；卸载不删档）
-# 数据：<dataDir>/humanlike-remake/state/humanlike-social/social/index.json
+# 状态命名空间：humanlike-default/social（按人按群分作用域；卸载不删档；旧键 humanlike-social/social 兜底）
+# 数据：<dataDir>/humanlike-remake/state/humanlike-default/social/index.json
 id: social
 when: [speaker_known]
 inject: [turn_event, tool_receipt]

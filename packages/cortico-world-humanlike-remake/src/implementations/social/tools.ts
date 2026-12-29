@@ -1,5 +1,5 @@
 /**
- * humanlike-social 的九个工具：观察、画像、回捞、审核列表、批准、拒绝、删除、导出、统计。
+ * 默认包 social 模块的九个工具（原 humanlike-social 家族包）：观察、画像、回捞、审核列表、批准、拒绝、删除、导出、统计。
  *
  * 身份与作用域只从当轮事实取（ctx.senderKeys / ctx.speakerIds / ctx.triggers），
  * 不接受模型自报的名字。隐私红线：

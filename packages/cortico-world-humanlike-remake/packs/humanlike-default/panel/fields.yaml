@@ -200,3 +200,312 @@ real.enabled:
   storage: 壳的 settings.json（modules 段，键含包 id）
   privacy: 不写状态；只在 C 级逐次授权内读取。real_env 只读系统、架构、内核三项；real_desk 当前入口没有窗口能力，授权后也如实说读不到。不联网、不进群聊。
   recover: 默认保持关闭；需要时在面板打开并在每次调用时确认，随时拒绝或撤销。
+
+# ── 并入默认包的家族模块（#117）：memory / social / emotion / corpus / humanizer ──
+# 原五个家族包的模块与面板字段并入默认包；旧状态键由壳兜底读取并在基线确认后一次性迁移。
+# memory、social、emotion 默认开；corpus、humanizer 默认关（理由各自写在下面）。
+
+memory.enabled:
+  type: boolean
+  default: true
+  label: 长期记忆
+  description: >-
+    记住并按人和会话回捞文本与图片记忆；默认 hash 嵌入，零模型调用、零联网。图片模式只做内容哈希与
+    上下文标签（不做 OCR、不做视觉描述）。关闭后不挂载记忆模块，工具也不可用；已记的档案不删。
+    保留期 180 天（超期在写入与「记忆维护」面板重建/维护时清理）；按人删除用 memory_forget，按人导出用 memory_inspect。
+    人物向量、关系边与审核队列在「记忆维护」面板里查看与处理，批准过的印象才进提示词。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: >-
+    只读写壳自己的状态目录（state/humanlike-default/memory）；旧键 state/humanlike-memory/memory 只在
+    新键缺值时兜底回读，并在确认基线后一次性迁移到新键（旧档保留不删）。按人按会话分作用域，
+    群聊只用群级与当前发言人，工作场景不注入私人记忆。不联网、不调模型、不读本机。
+    图片只存内容哈希与上下文标签，不保存像素本体；附件字节只在宿主提供 blob 端口且本轮来信带图片时读取。
+  recover: 在面板里重新打开即可；已有记忆与墓碑不受影响。
+
+social.enabled:
+  type: boolean
+  default: true
+  label: 社交画像
+  description: >-
+    从聊天里统计人物/群画像、话题、梗与黑话，并在当轮附注里注入已批准的印象。默认零模型调用、零联网。
+    关闭后不挂载社交模块，工具也不可用；已积累的档案不删。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: >-
+    只读写壳自己的状态目录（state/humanlike-default/social）；旧键 state/humanlike-social/social 只在
+    新键缺值时兜底回读，并在确认基线后一次性迁移到新键（旧档保留不删）。私聊画像只在本人私聊里使用，
+    群聊只给群级摘要；工作场景只给群级；黑名单里的人/群不分析。不联网、不调模型、不读本机。
+    画像只是印象，标注「可能不准」。
+  recover: 在面板里重新打开即可；已有档案、审核队列与授权不受影响。
+
+social.scene:
+  type: enum
+  values: [default, group, private, quiet]
+  default: default
+  label: 场景预设
+  description: >-
+    模块内的面板预设：default 私聊与群聊都注入；group 只在群聊；private 只在私聊；quiet 完全不注入。
+    只影响注入，不影响统计、审核与工具。工作场景无论哪个预设都只给群级摘要。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只决定注入哪些已批准的印象；不改变分析范围，不联网、不采集。
+  recover: 选回 default 即可。
+  dependsOn: [social.enabled]
+
+social.optOut:
+  type: string
+  default: ''
+  label: 不分析的人 / 群
+  description: >-
+    竖线（或逗号、顿号）分隔的账号或群 id，例如 `12345|67890|group:123`。命中的个人或群
+    在观察入口直接跳过：不建画像、不记词条、不进审核。已有档案不会自动删除：要在面板里按人删除。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只用于跳过分析；不联网、不上报。清空即恢复分析（不回填被跳过的内容）。
+  recover: 清空文本并保存。
+  dependsOn: [social.enabled]
+
+social.retentionDays:
+  type: number
+  min: 7
+  max: 3650
+  default: 180
+  label: 保留天数
+  description: >-
+    超过这些天没有活动的人、群、词条、话题与审核项，在下次观察或面板维护时清理。墓碑只留标识与时间，
+    同样超期清理。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 保留期越长，本机上留的画像越多；数据从不离开本机。
+  recover: 改回 180 并保存；已清理的数据不会回来。
+  dependsOn: [social.enabled]
+
+social.promptBudget:
+  type: number
+  min: 80
+  max: 2000
+  default: 400
+  label: 注入预算（字）
+  description: >-
+    当轮附注的硬上限；场景预设只在自己的上限内生效（group/private 最多 500，quiet 为 0）。
+    超出按行截断，不拆行。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只限制注入长度，不改变读取范围。
+  recover: 改回 400 并保存。
+  dependsOn: [social.enabled]
+
+emotion.enabled:
+  type: boolean
+  default: true
+  label: 情绪
+  description: >-
+    八轴情绪、按半衰期自然消退、事件归因与按人保存的情绪记忆。只调节她自己的语气与话量，
+    不替别人判断感受，默认零模型调用、零联网。关闭后不挂载情绪模块，工具也不可用；已记的档案不删。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: >-
+    只读写壳自己的状态目录（state/humanlike-default/emotion）；旧键 state/humanlike-emotion/emotion 只在
+    新键缺值时兜底回读，并在确认基线后一次性迁移到新键（旧档保留不删）。按人按会话分作用域：
+    按人的感受只在本人私聊里可见，群聊只有群级，工作场景不注入私人内容。
+    不联网、不调模型、不读本机；与交情分（affinity）是两份档案，互不写入。
+  recover: 在面板里重新打开即可；已有情绪档案与授权不受影响。
+
+emotion.scene:
+  type: enum
+  values: [default, group, private, quiet]
+  default: default
+  label: 场景预设
+  description: >-
+    模块内的面板预设：default 私聊与群聊都注入；group 只在群聊；private 只在私聊；quiet 完全不注入。
+    场景与谈话种类不符（或 quiet）时，模块的静态说明与动态附注一起收掉；工作场景只收私人内容。
+    只影响注入，不影响情绪状态、衰减、归因与工具。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只决定注入哪些内容；不改变读取范围，不联网、不采集。
+  recover: 选回 default 即可。
+  dependsOn: [emotion.enabled]
+
+emotion.retentionDays:
+  type: number
+  min: 7
+  max: 3650
+  default: 180
+  label: 保留天数
+  description: >-
+    超过这些天没有活动的情绪记忆、按人感受、墓碑与调节日志，在下次写入或删除时清理。
+    读路径只过滤，不返回超期内容。墓碑只留标识与时间，同样超期清理。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 保留期越长，本机上留的情绪档案越多；数据从不离开本机。
+  recover: 改回 180 并保存；已清理的数据不会回来。
+  dependsOn: [emotion.enabled]
+
+emotion.promptBudget:
+  type: number
+  min: 80
+  max: 1200
+  default: 320
+  label: 注入预算（字）
+  description: >-
+    当轮情绪附注的硬上限（含标题）；超出按行截断，不拆行。quiet 预设不注入，与预算无关。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只限制注入长度，不改变读取范围。
+  recover: 改回 320 并保存。
+  dependsOn: [emotion.enabled]
+
+corpus.enabled:
+  type: boolean
+  default: false
+  label: 语料库
+  description: >-
+    导入本地语料（本地文件、网址、粘贴、FFA 内容包），按段落做 BM25 召回，并派生口风统计与梗词候选。
+    默认关闭：打开后才挂载模块。默认零模型调用；网址导入是联网能力，要单独授权。
+    关闭后不挂载语料模块，工具也不可用；已导入的语料不删。
+  default_reason: >-
+    与 memory/social/emotion 不同，这个模块存的是用户导入的原文（最高敏感度），
+    且只有用户显式给了文件、网址或文本才有内容可读；默认关闭让原文在用户第一次明确导入前
+    不进入任何提示路径。打开它不导入任何东西，导入仍是单独的 B/C 级动作。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: >-
+    原文只读写壳自己的状态目录（state/humanlike-default/corpus）；旧键 state/humanlike-corpus/corpus 只在
+    新键缺值时兜底回读，并在确认基线后一次性迁移到新键（旧档保留不删）。绝不写进安装目录；
+    不调模型、不读本机（本地文件导入只读用户显式给出的那一个绝对路径）。
+    网址导入要单独授权，只走 http/https 公网地址，拒绝内网与 localhost，逐跳复核重定向，
+    带超时与字节上限，且绝不把当前会话的私人原话放进请求。
+  recover: 在面板里重新打开即可；已导入的语料与授权不受影响。
+
+corpus.scene:
+  type: enum
+  values: [default, group, private, quiet]
+  default: default
+  label: 场景预设
+  description: >-
+    模块内的面板预设：default 私聊与群聊都注入；group 只在群聊；private 只在私聊；quiet 完全不注入。
+    场景与谈话种类不符（或 quiet）时，模块的静态说明与动态附注一起收掉；工作场景只收私人内容。
+    只影响注入，不影响导入、召回、统计与删除。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只决定注入哪些语料片段；不改变读取范围，不联网、不采集。
+  recover: 选回 default 即可。
+  dependsOn: [corpus.enabled]
+
+corpus.retentionDays:
+  type: number
+  min: 7
+  max: 3650
+  default: 180
+  label: 保留天数
+  description: >-
+    超过这些天没有活动的来源与段落，在下次导入、删除或语料面板的「维护」时清理
+    （维护是写操作，需要写权）。读路径只过滤，不返回超期内容。
+    墓碑只留来源标识与时间，同样超期清理。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 保留期越长，本机上留的语料越多；数据从不离开本机。
+  recover: 改回 180 并保存；已清理的数据不会回来。
+  dependsOn: [corpus.enabled]
+
+corpus.promptBudget:
+  type: number
+  min: 80
+  max: 1200
+  default: 400
+  label: 注入预算（字）
+  description: >-
+    当轮召回片段的硬上限；超出按行截断，不拆行。片段本身每条也有长度上限。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只限制注入长度，不改变读取范围。
+  recover: 改回 400 并保存。
+  dependsOn: [corpus.enabled]
+
+corpus.shared:
+  type: boolean
+  default: false
+  label: 同包共享语料
+  description: >-
+    默认关闭：召回、统计与梗词只看自己导入的语料（按导入者的谈话位置与发言人隔离）。
+    打开后，不带主体的包级/群级语料对同包/同群可见；私聊位置永远按人，不因这个开关放宽。
+    这个开关只影响读取：导出与删除始终只作用于自己导入的部分。
+  default_reason: >-
+    语料里是用户导入的原文，默认按导入者隔离最窄；共享是显式选择，不是默认。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: >-
+    打开只放宽读，不放宽导出与删除；不改变任何来源的 owner 字段与原文。
+  recover: 关掉开关即回到按导入者隔离；已导入的语料不受影响。
+  dependsOn: [corpus.enabled]
+
+humanizer.enabled:
+  type: boolean
+  default: false
+  label: 口风校准
+  description: >-
+    统计你自己最近回复里的 16 类 AI 腔特征，生成一行校准提示，随当轮附注注入。
+    纯提示词模块：零工具、零模型调用、零联网。启用模块即同意它读取本会话档案生成附注
+    （只读附注没有工具可授权，模块开关就是同意方式）。
+    默认关闭；关闭后不统计、不注入，已有档案不删。
+  storage: 壳的 settings.json（modules 段，键含包 id）
+  privacy: >-
+    维护时读事件库里的新事件，但只取自己发出的回复（qq.self、qq.sent+outbound、主动联系）；
+    他人的来信正文从不进入统计。档案按谈话键与模型家族保存计数、权重、样本数、模型名与时间，
+    不含原文，写在壳自己的状态目录（state/humanlike-default/humanizer）；旧键
+    state/humanlike-humanizer/humanizer 只在新键缺值时兜底回读，并在确认基线后一次性迁移
+    （旧档保留不删）；每轮附注只读当前谈话的那一份。不调模型、不联网、不读本机。
+  recover: 在面板里重新打开即可；已有档案与面板值不受影响。
+
+humanizer.scene:
+  type: enum
+  values: [default, group, private, quiet]
+  default: default
+  label: 场景预设
+  description: >-
+    模块内的面板预设：default 私聊与群聊都注入；group 只在群聊；private 只在私聊；
+    quiet 完全不注入。场景与谈话种类不符（或 quiet）时，模块的静态说明与这一行校准一起收掉。
+    只影响注入，不影响统计与档案。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只决定注入哪些内容；不改变读取范围，不联网、不采集。
+  recover: 选回 default 即可。
+  dependsOn: [humanizer.enabled]
+
+humanizer.retentionDays:
+  type: number
+  min: 7
+  max: 3650
+  default: 180
+  label: 保留天数
+  description: >-
+    超过这些天没有更新的按谈话档案，在下次统计或面板操作时清理；读路径只过滤，
+    不返回超期内容。清理后不可检索，也不可恢复。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 保留期越长，本机上留的统计档案越多；数据从不离开本机。
+  recover: 改回 180 并保存；已清理的档案不会回来。
+  dependsOn: [humanizer.enabled]
+
+humanizer.minSamples:
+  type: number
+  min: 1
+  max: 20
+  default: 2
+  label: 多少条回复后才提示
+  description: >-
+    样本太少时不写提示，避免一条误判影响口气。只统计已归档的自己回复。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只决定何时显示提示，不改变读取范围。
+  recover: 改回 2 并保存。
+  dependsOn: [humanizer.enabled]
+
+humanizer.maxTells:
+  type: number
+  min: 1
+  max: 6
+  default: 3
+  label: 一行里最多列几条
+  description: >-
+    校准提示最多列几种最明显的 AI 腔特征；越少越聚焦，越多越像检查清单。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只限制提示内容，不改变读取范围。
+  recover: 改回 3 并保存。
+  dependsOn: [humanizer.enabled]
+
+humanizer.promptBudget:
+  type: number
+  min: 40
+  max: 240
+  default: 120
+  label: 提示预算（字）
+  description: >-
+    一行校准提示的硬上限（含标点）；超出直接截断，不拆成多行。
+  storage: 壳的 settings.json（panel 段，键含包 id）
+  privacy: 只限制注入长度，不改变读取范围。
+  recover: 改回 120 并保存。
+  dependsOn: [humanizer.enabled]

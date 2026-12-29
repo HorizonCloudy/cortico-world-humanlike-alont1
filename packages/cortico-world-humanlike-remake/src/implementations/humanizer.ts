@@ -1,6 +1,6 @@
 /**
- * 家族包 humanlike-humanizer 的实现入口（#21）：16 类 AI 腔特征、按模型家族的口风档案、
- * 一行校准附注、维护与面板。
+ * 默认包 humanlike-default 的 humanizer 模块实现入口（#21，原 humanlike-humanizer 家族包并入 #117）：
+ * 16 类 AI 腔特征、按模型家族的口风档案、一行校准附注、维护与面板。
  *
  * 纯提示词模块：包声明 `tools: []`，这里也没有可被模型调用的工具。
  * `builtin.humanizer_calibrate` 只是登记在附注提供者表里的「附注提供者」（TURN_NOTE_PROVIDERS），
@@ -14,10 +14,12 @@
  * - panel.ts：面板 RPC（查看、设置与删除）。
  *
  * 数据只写本模块命名空间
- * （<dataDir>/humanlike-remake/state/humanlike-humanizer/humanizer/profile.json）。
+ * （<dataDir>/humanlike-remake/state/humanlike-default/humanizer/profile.json；
+ * 旧键 state/humanlike-humanizer/humanizer 由壳兜底回读并在确认基线后一次性迁移）。
  * 采样只来自自己发出的回复：他人的来信从不进入统计。档案按谈话保存键、按模型家族
  * 保存模型名，不保存任何原文。零模型调用（只读模型名）、零联网。
  */
+import { DEFAULT_PACK_ID } from '../presets.ts';
 import type { EventEnvelope, EventStoreReader } from 'cortico/core/types.ts';
 import type {
   RegisteredTurnNoteProvider,
@@ -51,11 +53,11 @@ export * from './humanizer/profile.ts';
 export { HUMANIZER_PANEL, HUMANIZER_PANEL_METHODS, HUMANIZER_MODULE_SWITCH_KEY, invokeHumanizerPanel } from './humanizer/panel.ts';
 
 /**
- * 这个家族包在壳里的身份：模块 id、附注实现 id 与包 id 只从这里取，
+ * 这个模块在壳里的身份：模块 id、附注实现 id 与包 id 只从这里取，
  * 壳不再一处按模块 id、一处按「包/模块」两种口径认它。
  */
 export const HUMANIZER_DESCRIPTOR = {
-  packId: 'humanlike-humanizer',
+  packId: DEFAULT_PACK_ID,
   moduleId: 'humanizer',
   implementationId: 'builtin.humanizer_calibrate',
 } as const;

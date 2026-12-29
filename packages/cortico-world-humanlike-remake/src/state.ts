@@ -7,11 +7,37 @@
  * - 写入前过写权守卫（旧世界持有时拒绝），且由调用方把中止信号并进守卫：
  *   中止后不再产生副作用。
  * - 文件名是固定的小写标识（如 bonds、mind），实现不拿用户输入拼路径。
+ *
+ * #117：原 memory / social / emotion / corpus / humanizer 五个家族包并入默认包
+ * humanlike-default。新键在 default 命名空间；新文件不存在时回读旧家族包命名空间
+ * （只读兜底，新文件存在时绝不读旧）；写入只写新键；删除同时清掉新旧两处，
+ * 避免删除后旧键复活。旧档由 migrateLegacyFamilyState 在基线确认后一次性复制到新键，
+ * 旧文件一律保留不删。
  */
-import { rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { PACK_ID_PATTERN } from 'humanlike-playbook-schema';
 import { readJsonFile, writeJsonFile } from './io.ts';
+import { DEFAULT_PACK_ID } from './presets.ts';
+
+/** 五个并入默认包的家族模块 → 原家族包 id（同名模块目录）。 */
+export const LEGACY_FAMILY_PACK_IDS: Readonly<Record<string, string>> = {
+  memory: 'humanlike-memory',
+  social: 'humanlike-social',
+  emotion: 'humanlike-emotion',
+  corpus: 'humanlike-corpus',
+  humanizer: 'humanlike-humanizer',
+};
+
+/** 旧家族包状态一次性迁移的完成标记（放在 state/ 根目录下，不进入任何模块命名空间）。 */
+export const LEGACY_FAMILY_STATE_MARKER = '.legacy-family-state-migrated.json';
+
+/** 旧家族包模块在旧命名空间里的 `<包 id>/<模块 id>`；不属于这五个模块时 undefined。 */
+export function legacyFamilyNamespaceOf(packId: string, moduleId: string): string | undefined {
+  if (packId !== DEFAULT_PACK_ID) return undefined;
+  const legacyPackId = LEGACY_FAMILY_PACK_IDS[moduleId];
+  return legacyPackId === undefined ? undefined : `${legacyPackId}/${moduleId}`;
+}
 
 /**
  * 模块状态命名空间：<包 id>/<模块 id>。
@@ -47,10 +73,14 @@ export type StateWriteGuard = () => string | undefined;
 export class ModuleStateStore implements ImplementationState {
   /** 本模块的状态目录；只用于诊断与测试断言，不交给实现。 */
   private readonly dir: string;
+  /** #117：默认包五个并入模块的旧命名空间目录；只在读兜底与删除时使用。 */
+  private readonly legacyDir: string | undefined;
   private readonly guard: StateWriteGuard;
 
   constructor(rootDir: string, packId: string, moduleId: string, guard: StateWriteGuard) {
     this.dir = join(rootDir, ...moduleNamespace(packId, moduleId).split('/'));
+    const legacy = legacyFamilyNamespaceOf(packId, moduleId);
+    this.legacyDir = legacy === undefined ? undefined : join(rootDir, ...legacy.split('/'));
     this.guard = guard;
   }
 
@@ -61,11 +91,25 @@ export class ModuleStateStore implements ImplementationState {
     return join(this.dir, `${name}.json`);
   }
 
+  private legacyPathOf(name: string): string | undefined {
+    if (this.legacyDir === undefined) return undefined;
+    if (!PACK_ID_PATTERN.test(name)) {
+      throw new Error(`模块状态名不合法：${JSON.stringify(name)}`);
+    }
+    return join(this.legacyDir, `${name}.json`);
+  }
+
   read(name: string): unknown {
     const read = readJsonFile(this.pathOf(name));
     if (read.ok) return read.value;
-    if (read.missing) return undefined;
-    throw new Error(read.reason);
+    if (!read.missing) throw new Error(read.reason);
+    // #117：新键缺值时兜底读旧家族包命名空间；新文件存在时绝不读旧。
+    const legacyPath = this.legacyPathOf(name);
+    if (legacyPath === undefined) return undefined;
+    const legacy = readJsonFile(legacyPath);
+    if (legacy.ok) return legacy.value;
+    if (legacy.missing) return undefined;
+    throw new Error(legacy.reason);
   }
 
   write(name: string, value: unknown): void {
@@ -74,10 +118,89 @@ export class ModuleStateStore implements ImplementationState {
     writeJsonFile(this.pathOf(name), value);
   }
 
-  /** 删除一份状态：与写入同一道守卫；文件不存在不算失败。 */
+  /** 删除一份状态：与写入同一道守卫；文件不存在不算失败；新旧两处一起清，避免旧键复活。 */
   remove(name: string): void {
     const blocked = this.guard();
     if (blocked !== undefined) throw new Error(`删除模块状态被拒：${blocked}`);
     rmSync(this.pathOf(name), { force: true });
+    const legacyPath = this.legacyPathOf(name);
+    if (legacyPath !== undefined) rmSync(legacyPath, { force: true });
   }
+}
+
+/** #117 旧家族包状态迁移结果；migrated / skipped 的条目形如 `<模块>/<文件名>`。 */
+export interface LegacyFamilyStateMigrationResult {
+  /** 之前已经迁移过（标记文件存在），本次直接跳过。 */
+  readonly alreadyMigrated: boolean;
+  /** 本次复制到默认包新键的文件（目标原本不存在）。 */
+  readonly migrated: readonly string[];
+  /** 本次跳过的新键（目标已存在，新键优先，不覆盖）。 */
+  readonly skipped: readonly string[];
+}
+
+const isoTimeOf = (now: Date | number): string => {
+  const date = typeof now === 'number' ? new Date(now) : now;
+  return Number.isFinite(date.getTime()) ? date.toISOString() : new Date().toISOString();
+};
+
+/**
+ * 把五个旧家族包模块的状态文件一次性复制进默认包 humanlike-default 的新键。
+ *
+ * 规则（#117）：
+ * - 只在基线已确认后由 World 调用；本函数自身不读写 config、不更新基线；
+ * - 目标新文件已存在时不覆盖（新键优先）；源文件原字节复制；
+ * - 旧文件一律保留不删；没有旧状态时不写标记、不建任何目录；
+ * - 发现旧状态才写一次性标记 `state/.legacy-family-state-migrated.json`
+ *   （版本与迁移时间）；标记存在后直接跳过；
+ * - 中途失败不写标记，下次可续做且幂等（已复制的目标成为 skipped）。
+ */
+export function migrateLegacyFamilyState(
+  stateRoot: string,
+  now: Date | number = Date.now(),
+): LegacyFamilyStateMigrationResult {
+  const markerPath = join(stateRoot, LEGACY_FAMILY_STATE_MARKER);
+  if (existsSync(markerPath)) {
+    return { alreadyMigrated: true, migrated: [], skipped: [] };
+  }
+  const migrated: string[] = [];
+  const skipped: string[] = [];
+  let foundLegacy = false;
+  for (const [moduleId, legacyPackId] of Object.entries(LEGACY_FAMILY_PACK_IDS)) {
+    const legacyDir = join(stateRoot, legacyPackId, moduleId);
+    let entries;
+    try {
+      entries = readdirSync(legacyDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    const files = entries
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
+      .map((entry) => entry.name)
+      .sort();
+    if (files.length === 0) continue;
+    foundLegacy = true;
+    const targetDir = join(stateRoot, DEFAULT_PACK_ID, moduleId);
+    for (const file of files) {
+      const label = `${moduleId}/${file}`;
+      const target = join(targetDir, file);
+      if (existsSync(target)) {
+        skipped.push(label);
+        continue;
+      }
+      mkdirSync(targetDir, { recursive: true });
+      copyFileSync(join(legacyDir, file), target);
+      migrated.push(label);
+    }
+  }
+  if (!foundLegacy) {
+    return { alreadyMigrated: false, migrated, skipped };
+  }
+  writeJsonFile(markerPath, {
+    version: 1,
+    migratedAt: isoTimeOf(now),
+    migrated,
+    skipped,
+  });
+  return { alreadyMigrated: false, migrated, skipped };
 }

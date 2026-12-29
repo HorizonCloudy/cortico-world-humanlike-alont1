@@ -1,5 +1,5 @@
 /**
- * 默认包 humanlike-default 的壳内测试：十一个模块的挂载、正文通道、逐项停用与状态档案。
+ * 默认包 humanlike-default 的壳内测试：十六个模块的挂载、正文通道、逐项停用与状态档案。
  * 全部用合成数据与假宿主；不调模型、不出网、不读本机。
  *
  * 覆盖票 #12 的验收：
@@ -9,6 +9,7 @@
  * - 群聊/私聊/工作场景的裁剪；
  * - 有状态模块重启后状态还在、卸载不删档。
  * #13 的其余五个模块（voice、feeling、clock、learn、real）见 humanlike-default-rest.test.ts。
+ * #117 起 memory / social / emotion / corpus / humanizer 五个家族模块并入默认包（共 16 个）。
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -53,9 +54,13 @@ const MODULES = ['affinity', 'life', 'together', 'mind', 'pulse'] as const;
 const LATER_MODULES = ['voice', 'feeling', 'clock', 'learn', 'real'] as const;
 /** #37 的零工具提示模块：只走群聊当轮附注，没有工具可授权。 */
 const HINT_MODULES = ['group'] as const;
-const ALL_MODULES = [...MODULES, ...LATER_MODULES, ...HINT_MODULES] as const;
+/** #117 并入默认包的五个家族模块（memory/social/emotion 默认开，corpus/humanizer 默认关）。 */
+const FAMILY_MODULES = ['memory', 'social', 'emotion', 'corpus', 'humanizer'] as const;
+const ALL_MODULES = [...MODULES, ...LATER_MODULES, ...HINT_MODULES, ...FAMILY_MODULES] as const;
+/** 零工具模块：group 与 humanizer（#117 并包后 humanizer 仍为纯提示词模块）。 */
+const ZERO_TOOL_MODULES: ReadonlySet<string> = new Set(['group', 'humanizer']);
 
-test('默认包通过共享校验器：十一个模块、面板与测试文件都合规', () => {
+test('默认包通过共享校验器：十六个模块、面板与测试文件都合规', () => {
   const files = readPackDirectory(DEFAULT_PACK_DIR);
   const result = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });
   assert.equal(
@@ -73,8 +78,8 @@ test('默认包通过共享校验器：十一个模块、面板与测试文件�
   for (const module of result.modules) {
     assert.equal(module.enabledBy, `${module.id}.enabled`, `${module.id} 的面板键`);
     assert.ok(module.inject.includes('turn_event'), `${module.id} 至少走当轮附注`);
-    // group 是纯提示模块：零工具，只提供当轮附注。
-    if (module.id === 'group') assert.deepEqual(module.tools, []);
+    // group / humanizer 是纯提示模块：零工具，只提供当轮附注。
+    if (ZERO_TOOL_MODULES.has(module.id)) assert.deepEqual(module.tools, []);
     else assert.ok(module.tools.length > 0, `${module.id} 至少绑定一个预审实现`);
   }
 });
@@ -415,18 +420,19 @@ test('停用/重新启用不撤销也不续期授权：B 级到期时刻与键�
   );
 });
 
-test('面板模块开关：十一个模块的键都在；custom 初始五项与群聊提示默认开，其余按 fields.yaml 默认关', async (t) => {
+test('面板模块开关：十六个模块的键都在；custom 默认开九项，其余按 fields.yaml 默认关', async (t) => {
   const h = await harness(t);
   const modules = (await invokePanel(h, 'modules')) as Array<{ key: string; enabled: boolean }>;
   assert.deepEqual(
     modules.map((item) => item.key).sort(),
     ALL_MODULES.map((module) => `${module}.enabled`).sort(),
   );
-  // 没写过设置时按包声明的默认值：custom 初始五项与群聊提示开，其余（含 real）关。
-  for (const module of [...MODULES, ...HINT_MODULES]) {
+  // 没写过设置时按包声明的默认值：custom 初始五项 + 群聊提示 + #117 并入的 memory/social/emotion 开，
+  // 其余（voice/feeling/clock/learn/real/corpus/humanizer）关。
+  for (const module of [...MODULES, ...HINT_MODULES, 'memory', 'social', 'emotion'] as const) {
     assert.equal(modules.find((item) => item.key === `${module}.enabled`)?.enabled, true, module);
   }
-  for (const module of ['voice', 'feeling', 'clock', 'learn', 'real'] as const) {
+  for (const module of ['voice', 'feeling', 'clock', 'learn', 'real', 'corpus', 'humanizer'] as const) {
     assert.equal(modules.find((item) => item.key === `${module}.enabled`)?.enabled, false, module);
   }
 });

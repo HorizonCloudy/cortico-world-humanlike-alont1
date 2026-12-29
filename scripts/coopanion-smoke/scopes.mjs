@@ -48,7 +48,8 @@ function freshQueries(id, query) {
 }
 
 async function checkModule({ id, write, data, read, query, mark }) {
-  const packId = ['learn', 'together'].includes(id) ? 'humanlike-default' : 'humanlike-' + id
+  // #117 起五个家族模块都并入默认包；各模块用例仍切到默认包并只启用自己需要的开关。
+  const packId = 'humanlike-default'
   await desk('packs', 'selectPack', { packId })
   if (['learn', 'corpus'].includes(id)) await auth('setModule', { key: id + '.enabled', enabled: true })
   await restart()
@@ -106,7 +107,8 @@ async function checkModule({ id, write, data, read, query, mark }) {
 
 // 口风不提供读写工具，核对本轮事件附注。历史里出现过的说明不能算本轮注入。
 async function checkHumanizer() {
-  const packId = 'humanlike-humanizer'
+  // #117：humanizer 并入默认包，不再是独立家族包。
+  const packId = 'humanlike-default'
   await desk('packs', 'selectPack', { packId })
   await restart()
   async function check(source, expected, personalized = false) {
