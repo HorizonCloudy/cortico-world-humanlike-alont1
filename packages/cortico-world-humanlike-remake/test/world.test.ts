@@ -2810,7 +2810,14 @@ test('回执核对：调用方中止后仍在运行的实现不能结单，真�
   const invoke = h.world.webUi().invoke!;
   const call = callExec(h.world, baseExec, 'sess-1', { signal: controller.signal });
   await started.promise;
-  const preview = () => invoke(RECEIPTS_PANEL, 'previewReview', ['sess-1', 'op-1', 'not-executed']);
+  const pendingRow = async () => {
+    const records = await invoke(RECEIPTS_PANEL, 'pending', []) as Array<{ operationId: string; active: boolean; status: string; version: string }>;
+    return records.find((row) => row.operationId === 'op-1')!;
+  };
+  const preview = async () => {
+    const row = await pendingRow();
+    return invoke(RECEIPTS_PANEL, 'previewReview', ['sess-1', 'op-1', 'not-executed', row.version]);
+  };
   try {
     await assert.rejects(preview, /仍在执行/);
     controller.abort();
@@ -2823,7 +2830,9 @@ test('回执核对：调用方中止后仍在运行的实现不能结单，真�
     finish.resolve();
   }
   await new Promise((resolve) => setImmediate(resolve));
-  const decision = await invoke(RECEIPTS_PANEL, 'previewReview', ['sess-1', 'op-1', 'executed']) as { token: string };
+  const decision = await invoke(
+    RECEIPTS_PANEL, 'previewReview', ['sess-1', 'op-1', 'executed', (await pendingRow()).version],
+  ) as { token: string };
   await invoke(RECEIPTS_PANEL, 'confirmReview', [decision.token]);
   assert.deepEqual(await invoke(RECEIPTS_PANEL, 'pending', []), []);
   assert.match(textOf(await callExec(h.world, baseExec)), /人工核对已执行/);

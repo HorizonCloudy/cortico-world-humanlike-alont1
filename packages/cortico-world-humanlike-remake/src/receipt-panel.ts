@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Clock } from './clock.ts';
 import type { ExportAuditStore } from './export-audit.ts';
 import type { OperationJournal } from './operation-journal.ts';
-import type { Receipt, ReceiptView, ReceiptStore } from './receipts.ts';
+import { receiptVersion, type Receipt, type ReceiptView, type ReceiptStore } from './receipts.ts';
 import { pending, type ReceiptReview } from './receipt-file.ts';
 
 /* ── 面板 RPC ───────────────────────────────────────────────────── */
@@ -23,7 +23,7 @@ const requireNonEmptyString = (value: unknown, name: string): string => {
 
 export const RECEIPTS_PANEL = 'receipts';
 export const RECEIPTS_PANEL_METHODS = [
-  'state', 'recent', 'get', 'pending', 'reviews', 'previewReview', 'confirmReview',
+  'state', 'recent', 'get', 'pending', 'reviews', 'reviewLinks', 'previewReview', 'confirmReview',
   'previewExport', 'confirmExport', 'cancelPreview',
 ] as const;
 
@@ -137,24 +137,52 @@ export class ReceiptReviewPanel {
         sessionId: row.sessionId, operationId: row.operationId, tool: row.tool,
         createdAt: row.createdAt, updatedAt: row.updatedAt, status: row.status,
         active: journal.isActive(row),
+        // 不可复用的行版本：只够核对「还是这一条」，不暴露 dedupeKey。
+        version: receiptVersion(row),
       }));
     }
     if (method === 'reviews') {
       exactArgs(args, 0);
       return store.recentReviews();
     }
+    if (method === 'reviewLinks') {
+      exactArgs(args, 0);
+      // 只读反查：核对编号 → 账本里仍存在的回执；轮换掉的原回执为 null。
+      const linked = new Map<string, Receipt>();
+      for (const row of store.all()) {
+        if (row.reviewId !== undefined) linked.set(row.reviewId, row);
+      }
+      return store.recentReviews().map((record) => {
+        const receipt = linked.get(record.id);
+        return { id: record.id, receipt: receipt === undefined ? null : viewOf(receipt) };
+      });
+    }
     if (method === 'previewReview') {
-      exactArgs(args, 3);
-      const [session, operation, decision] = args;
+      exactArgs(args, 4);
+      const [session, operation, decision, version] = args;
       if (decision !== 'executed' && decision !== 'not-executed') throw new Error('请选择核对结论');
+      if (typeof version !== 'string' || version === '') {
+        throw new Error('缺少待核对记录的行版本，请刷新待核对列表');
+      }
       // 主键按原值精确查找，不能用 trim 后的另一个会话代替。
       const row = typeof session === 'string' && typeof operation === 'string' && store.get(session, operation);
       if (!row) throw new Error('找不到这条未决记录');
+      // 旧页面缓存的行已不是账本里的这一条（可能已轮换并被同号新工具复用）：拒绝预览并要求刷新。
+      if (receiptVersion(row) !== version) {
+        throw new Error('这条待核对记录已变化，请刷新待核对列表后重新核对');
+      }
       this.check(row);
       const impact = decision === 'executed'
         ? '记为人工核对已执行，释放未决名额。写入保留去重保护，重投不会重复写入。'
         : '只有能证明没有副作用且不会迟到生效时才可确认。记为确定失败，释放预留名额。原号仍为失败，换新号并重新通过授权与去重后才可重试。';
-      return { token: this.remember({ kind: 'review', row, decision }), decision, impact };
+      return {
+        token: this.remember({ kind: 'review', row, decision }), decision, impact,
+        // 确认框只展示服务端本次绑定的目标，不采信浏览器缓存的旧行。
+        target: {
+          sessionId: row.sessionId, operationId: row.operationId, tool: row.tool,
+          status: row.status, createdAt: row.createdAt, updatedAt: row.updatedAt,
+        },
+      };
     }
     if (method === 'confirmReview') {
       const action = this.take(args);
