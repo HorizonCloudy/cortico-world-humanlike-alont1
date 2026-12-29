@@ -8,6 +8,16 @@ import { WORLD_ID } from '../src/identity.ts';
 import { tempDir, writePack } from './helpers/pack.ts';
 import { makeFakeHost } from './helpers/fake-host.ts';
 
+type BootMode =
+  | 'ok'
+  | 'fail'
+  | 'race'
+  | 'after'
+  | 'after-race'
+  | 'revert-all'
+  | 'revert-pack'
+  | 'drop-baseline';
+
 async function fixture(t: TestContext, primary = 'old-a', enabled = true) {
   const botDir = tempDir('single-pack-');
   t.after(() => rmSync(botDir, { recursive: true, force: true }));
@@ -17,6 +27,7 @@ async function fixture(t: TestContext, primary = 'old-a', enabled = true) {
   for (const id of ['old-a', 'new-b']) writePack(join(dir, 'packs'), { id, version: '1.0.0' });
   const file = join(botDir, 'config.json');
   const legacy = join(dir, 'composition.json');
+  const baseline = join(dir, 'baseline.json');
   const integrity = new RecordIntegrity(resolveIntegrityKey({ dataDir }));
   const old = JSON.stringify(integrity.sign({ formatVersion: 1, primary,
     extensions: [{ id: 'new-b', enabled }], overrides: [] }));
@@ -24,14 +35,20 @@ async function fixture(t: TestContext, primary = 'old-a', enabled = true) {
   const read = () => JSON.parse(readFileSync(file, 'utf8')).worlds[WORLD_ID];
   const save = (cfg: object) => writeFileSync(file, JSON.stringify({ worlds: { humanlike: { enabled: false }, [WORLD_ID]: cfg } }));
   save({ enabled: true, activePack: 'new-b', packsRoot: '' });
-  async function boot(mode: 'ok' | 'fail' | 'race' | 'after' = 'ok') {
+  async function boot(mode: BootMode = 'ok') {
     const cfg = read();
     const world = new HumanlikeRemakeWorld({ botDir, dataDir, packageDir: botDir, timezone: 'UTC', cfg,
       persist: (patch: object) => {
+        const before = read();
         Object.assign(cfg, patch);
         if (mode === 'fail') throw new Error('磁盘不可写');
-        save({ ...read(), ...patch, ...(mode === 'race' ? { unrelated: true } : {}) });
-        if (mode === 'after') throw new Error('清理备份失败');
+        const next = { ...before, ...patch };
+        if (mode === 'race' || mode === 'after-race') (next as Record<string, unknown>).unrelated = true;
+        if (mode === 'revert-all') save(before);
+        else if (mode === 'revert-pack') save({ ...next, activePack: before.activePack });
+        else save(next);
+        if (mode === 'drop-baseline') rmSync(baseline, { force: true });
+        if (mode === 'after' || mode === 'after-race') throw new Error('清理备份失败');
       },
     });
     await world.start(makeFakeHost());
@@ -41,13 +58,13 @@ async function fixture(t: TestContext, primary = 'old-a', enabled = true) {
       const list = await call('list') as { packs: {id:string; mount: { status:string } | null}[] };
       return list.packs.filter(p => p.mount?.status === 'mounted').map(p => p.id);
     };
-    return { world, call, mounted };
+    return { world, call, mounted, cfg };
   }
   // 模拟已有可信基线的旧版。缺失基线时不应自动信任旧数据。
   const initial = await boot();
   await initial.world.stop();
   writeFileSync(legacy, old);
-  return { boot, read, save, legacy, old, dataDir, baseline: join(dir, 'baseline.json') };
+  return { boot, read, save, legacy, old, dataDir, botDir, baseline };
 }
 
 test('旧档只读迁移一次，切包、重启、卸载、重启都以当前选择为准', async t => {
@@ -285,3 +302,256 @@ for (const mode of ['fail', 'after'] as const) {
     if (saved) assert.match(JSON.stringify(await h.call('list')), /基线异常/);
   });
 }
+
+/* ── 外部审查 #135：卸载预览绑定、基线复核、旧档重叠、并发切包 ─── */
+
+test('卸载预览绑定磁盘选择：改内存、只改磁盘、两边一起改都使旧预览失效且保留目录（135-01）', async t => {
+  for (const mode of ['memory', 'disk', 'both'] as const) {
+    const f = await fixture(t);
+    const h = await f.boot();
+    assert.deepEqual(await h.mounted(), ['old-a']);
+    await h.call('selectPack', { packId: 'new-b' });
+    assert.deepEqual(await h.mounted(), ['new-b']);
+    const plan = await h.call('uninstallPlan', { packId: 'old-a' }) as {
+      ok: boolean; preview?: { token: string; clearsSelection: boolean };
+    };
+    assert.equal(plan.ok, true);
+    assert.equal(plan.preview?.clearsSelection, false);
+    if (mode === 'memory') {
+      h.cfg.activePack = 'old-a';
+    } else if (mode === 'disk') {
+      f.save({ ...f.read(), activePack: 'old-a' });
+    } else {
+      await h.call('selectPack', { packId: 'old-a' });
+    }
+    const applied = await h.call('uninstallApply', { token: plan.preview!.token }) as {
+      ok: boolean; reason?: string;
+    };
+    assert.equal(applied.ok, false, `${mode}: ${applied.reason ?? ''}`);
+    assert.ok(
+      existsSync(join(f.dataDir, WORLD_ID, 'packs', 'old-a')),
+      `${mode}: 旧预览失效时包目录必须保留`,
+    );
+  }
+});
+
+function damageBaseline(path: string, kind: 'missing' | 'unreadable' | 'invalid-shape' | 'bad-signature'): void {
+  if (kind === 'missing') {
+    rmSync(path, { force: true });
+    return;
+  }
+  if (kind === 'unreadable') {
+    rmSync(path, { force: true });
+    mkdirSync(path, { recursive: true });
+    return;
+  }
+  const json = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+  if (kind === 'invalid-shape') {
+    writeFileSync(path, JSON.stringify({ version: 1 }));
+    return;
+  }
+  json['items'] = { ...(json['items'] as Record<string, unknown>), config: 'tampered' };
+  writeFileSync(path, JSON.stringify(json));
+}
+
+for (const kind of ['missing', 'unreadable', 'invalid-shape', 'bad-signature'] as const) {
+  test(`启动基线${kind}时卸载被拒并保留包目录（135-02）`, async t => {
+    const f = await fixture(t);
+    const h = await f.boot();
+    assert.deepEqual(await h.mounted(), ['old-a']);
+    const plan = await h.call('uninstallPlan', { packId: 'old-a' }) as {
+      ok: boolean; preview: { token: string };
+    };
+    assert.equal(plan.ok, true);
+    damageBaseline(f.baseline, kind);
+    const result = await h.call('uninstallApply', { token: plan.preview.token }) as {
+      ok: boolean; partial?: boolean; reason?: string;
+    };
+    assert.equal(result.ok, false, result.reason ?? '');
+    assert.match(result.reason ?? '', /基线/);
+    assert.ok(existsSync(join(f.dataDir, WORLD_ID, 'packs', 'old-a')));
+    assert.equal(f.read().activePack, 'old-a');
+    assert.deepEqual(await h.mounted(), ['old-a']);
+    assert.match(JSON.stringify(await h.call('list')), /基线异常/);
+  });
+}
+
+test('取消选择已落盘但基线随后消失：报告部分完成并保留包目录（135-02）', async t => {
+  const f = await fixture(t);
+  const first = await f.boot();
+  await first.world.stop();
+  const h = await f.boot('drop-baseline');
+  assert.deepEqual(await h.mounted(), ['old-a']);
+  const plan = await h.call('uninstallPlan', { packId: 'old-a' }) as {
+    ok: boolean; preview: { token: string };
+  };
+  assert.equal(plan.ok, true);
+  const result = await h.call('uninstallApply', { token: plan.preview.token }) as {
+    ok: boolean; partial?: boolean; reason?: string;
+  };
+  assert.equal(result.ok, false);
+  assert.equal(result.partial, true);
+  assert.match(result.reason ?? '', /已清空选择/);
+  assert.match(result.reason ?? '', /基线/);
+  assert.ok(existsSync(join(f.dataDir, WORLD_ID, 'packs', 'old-a')), '部分落盘也必须保留包目录');
+  assert.equal(f.read().activePack, '');
+  assert.deepEqual(await h.mounted(), []);
+});
+
+for (const mode of ['relative', 'absolute'] as const) {
+  test(`旧组合档在待卸载包目录内时拒绝卸载并保留旧档（135-03 ${mode}）`, async t => {
+    const f = await fixture(t);
+    const legacyPath = join(f.dataDir, WORLD_ID, 'packs', 'new-b', 'prior.json');
+    writeFileSync(legacyPath, f.old);
+    rmSync(f.legacy);
+    const configured = mode === 'relative' ? `${WORLD_ID}/packs/new-b/prior.json` : legacyPath;
+    f.save({ ...f.read(), compositionFile: configured });
+    rmSync(f.baseline);
+    const h = await f.boot();
+    await h.world.webUi().invoke!('authorization', 'acceptBaseline', []);
+    assert.deepEqual(await h.mounted(), ['old-a']);
+    const blocked = await h.call('uninstallPlan', { packId: 'new-b' }) as {
+      ok: boolean; code?: string; reason?: string;
+    };
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'legacy-in-pack');
+    assert.match(blocked.reason ?? '', /旧组合档/);
+    assert.ok(existsSync(join(f.dataDir, WORLD_ID, 'packs', 'new-b')));
+    assert.equal(readFileSync(legacyPath, 'utf8'), f.old);
+    // 卸载不含旧档的当前包不受影响；旧档仍在原处。
+    const plan = await h.call('uninstallPlan', { packId: 'old-a' }) as {
+      ok: boolean; preview?: { token: string };
+    };
+    assert.equal(plan.ok, true);
+    const applied = await h.call('uninstallApply', { token: plan.preview!.token }) as { ok: boolean };
+    assert.equal(applied.ok, true);
+    assert.equal(existsSync(join(f.dataDir, WORLD_ID, 'packs', 'old-a')), false);
+    assert.equal(readFileSync(legacyPath, 'utf8'), f.old);
+  });
+}
+
+test('默认旧档路径不挡无关包卸载，旧档原样保留（135-03 default）', async t => {
+  const f = await fixture(t);
+  const h = await f.boot();
+  assert.equal(f.read().activePack, 'old-a');
+  const plan = await h.call('uninstallPlan', { packId: 'new-b' }) as {
+    ok: boolean; preview?: { token: string };
+  };
+  assert.equal(plan.ok, true);
+  const applied = await h.call('uninstallApply', { token: plan.preview!.token }) as { ok: boolean };
+  assert.equal(applied.ok, true);
+  assert.equal(existsSync(join(f.dataDir, WORLD_ID, 'packs', 'new-b')), false);
+  assert.equal(readFileSync(f.legacy, 'utf8'), f.old);
+});
+
+test('卸载预览后旧档才落进包目录：确认被拒并保留包目录（135-03 confirm）', async t => {
+  const f = await fixture(t);
+  const relative = `${WORLD_ID}/packs/new-b/prior.json`;
+  const legacyPath = join(f.dataDir, WORLD_ID, 'packs', 'new-b', 'prior.json');
+  rmSync(f.legacy);
+  f.save({ ...f.read(), activePack: 'new-b', compositionFile: relative });
+  rmSync(f.baseline);
+  const h = await f.boot();
+  const initial = await h.call('list') as { blockedReason: string | null };
+  if (initial.blockedReason !== null) {
+    await h.world.webUi().invoke!('authorization', 'acceptBaseline', []);
+  }
+  assert.deepEqual(await h.mounted(), ['new-b']);
+  const plan = await h.call('uninstallPlan', { packId: 'new-b' }) as {
+    ok: boolean; preview?: { token: string };
+  };
+  assert.equal(plan.ok, true);
+  writeFileSync(legacyPath, f.old);
+  const applied = await h.call('uninstallApply', { token: plan.preview!.token }) as {
+    ok: boolean; reason?: string;
+  };
+  assert.equal(applied.ok, false);
+  assert.match(applied.reason ?? '', /旧组合档|旧档/);
+  assert.ok(existsSync(join(f.dataDir, WORLD_ID, 'packs', 'new-b')));
+  assert.equal(f.read().activePack, 'new-b');
+});
+
+test('切包写前失败：磁盘、内存与挂载都留在原包（135-06）', async t => {
+  const f = await fixture(t);
+  const first = await f.boot();
+  await first.world.stop();
+  const h = await f.boot('fail');
+  assert.deepEqual(await h.mounted(), ['old-a']);
+  await assert.rejects(h.call('selectPack', { packId: 'new-b' }), /磁盘不可写/);
+  assert.equal(f.read().activePack, 'old-a');
+  assert.equal(h.cfg.activePack, 'old-a');
+  assert.deepEqual(await h.mounted(), ['old-a']);
+  assert.doesNotMatch(JSON.stringify(await h.call('list')), /基线异常/);
+});
+
+for (const mode of ['after', 'after-race'] as const) {
+  test(`切包写后失败（${mode}）：按磁盘同步挂载，人工确认后内外一致（135-06）`, async t => {
+    const f = await fixture(t);
+    const first = await f.boot();
+    await first.world.stop();
+    const h = await f.boot(mode);
+    assert.deepEqual(await h.mounted(), ['old-a']);
+    await assert.rejects(h.call('selectPack', { packId: 'new-b' }), /清理备份失败/);
+    assert.equal(f.read().activePack, 'new-b');
+    assert.equal(h.cfg.activePack, 'new-b');
+    assert.deepEqual(await h.mounted(), ['new-b']);
+    assert.match(JSON.stringify(await h.call('list')), /基线异常/);
+    await h.world.webUi().invoke!('authorization', 'acceptBaseline', []);
+    assert.equal(f.read().activePack, 'new-b');
+    assert.equal(h.cfg.activePack, 'new-b');
+    assert.deepEqual(await h.mounted(), ['new-b']);
+    if (mode === 'after-race') assert.equal((f.read() as Record<string, unknown>).unrelated, true);
+    const list = await h.call('list') as { blockedReason: string | null; activePack: string };
+    assert.equal(list.blockedReason, null);
+    assert.equal(list.activePack, 'new-b');
+  });
+}
+
+test('配置读不回来时拒绝重建基线并保持异常，挂载不动（135-06）', async t => {
+  const f = await fixture(t);
+  const h = await f.boot();
+  f.save({ ...f.read(), packsRoot: 'external-edit' });
+  await assert.rejects(h.call('selectPack', { packId: 'new-b' }), /配置|基线/);
+  assert.match(JSON.stringify(await h.call('list')), /基线异常/);
+  const configPath = join(f.botDir, 'config.json');
+  const broken = JSON.parse(readFileSync(configPath, 'utf8')) as {
+    worlds: Record<string, unknown>;
+  };
+  broken.worlds[WORLD_ID] = 'not-an-object';
+  writeFileSync(configPath, JSON.stringify(broken));
+  await assert.rejects(
+    h.world.webUi().invoke!('authorization', 'acceptBaseline', []),
+    /读不回来/,
+  );
+  assert.match(JSON.stringify(await h.call('list')), /基线异常/);
+  assert.deepEqual(await h.mounted(), ['old-a']);
+});
+
+test('切包时另一写入恢复整段旧配置：报错且响应、挂载与磁盘一致（135-08）', async t => {
+  const f = await fixture(t);
+  rmSync(f.legacy);
+  const h = await f.boot('revert-all');
+  assert.deepEqual(await h.mounted(), ['new-b']);
+  await assert.rejects(h.call('selectPack', { packId: 'old-a' }), /磁盘配置与预期不符|并发/);
+  assert.equal(f.read().activePack, 'new-b');
+  assert.equal(h.cfg.activePack, 'new-b');
+  assert.deepEqual(await h.mounted(), ['new-b']);
+  assert.doesNotMatch(JSON.stringify(await h.call('list')), /基线异常/);
+});
+
+test('切包时另一写入只改回包名：报错后人工确认基线，挂载与磁盘同步（135-08）', async t => {
+  const f = await fixture(t);
+  rmSync(f.legacy);
+  const h = await f.boot('revert-pack');
+  assert.deepEqual(await h.mounted(), ['new-b']);
+  await assert.rejects(h.call('selectPack', { packId: 'old-a' }), /磁盘配置与预期不符|并发/);
+  assert.equal(f.read().activePack, 'new-b');
+  assert.equal(h.cfg.activePack, 'new-b');
+  assert.deepEqual(await h.mounted(), ['new-b']);
+  assert.match(JSON.stringify(await h.call('list')), /基线异常/);
+  await h.world.webUi().invoke!('authorization', 'acceptBaseline', []);
+  assert.equal(f.read().activePack, 'new-b');
+  assert.equal(h.cfg.activePack, 'new-b');
+  assert.deepEqual(await h.mounted(), ['new-b']);
+  assert.doesNotMatch(JSON.stringify(await h.call('list')), /基线异常/);
+});

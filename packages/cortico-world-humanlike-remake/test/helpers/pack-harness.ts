@@ -52,9 +52,11 @@ export interface PackHarnessOptions {
   readonly implementations?: ReadonlyMap<string, RegisteredImplementation>;
 }
 
-/** 旧世界未启用：写权放行。 */
-export function writeWritableGate(botDir: string): void {
-  writeFileSync(join(botDir, 'config.json'), JSON.stringify({ worlds: { humanlike: { enabled: false } } }));
+/** 旧世界未启用：写权放行；配置段与传入的壳配置一致，模拟宿主从同一份 config.json 读取。 */
+export function writeWritableGate(botDir: string, section?: HumanlikeRemakeSection): void {
+  const worlds: Record<string, unknown> = { humanlike: { enabled: false } };
+  if (section !== undefined) worlds[WORLD_ID] = { ...section };
+  writeFileSync(join(botDir, 'config.json'), JSON.stringify({ worlds }));
 }
 
 export async function packHarness(t: TestContext, options: PackHarnessOptions): Promise<PackHarness> {
@@ -66,7 +68,7 @@ export async function packHarness(t: TestContext, options: PackHarnessOptions): 
   });
 
   mkdirSync(botDir, { recursive: true });
-  writeWritableGate(botDir);
+  writeWritableGate(botDir, options.cfg);
   const settingsPath = join(dataDir, 'humanlike-remake', 'settings.json');
   options.writeSettings(settingsPath, options.clock?.wallNow());
 

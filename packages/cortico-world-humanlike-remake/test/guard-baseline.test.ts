@@ -39,7 +39,12 @@ function space(t: TestContext): Space {
   });
   writeFileSync(
     join(botDir, 'config.json'),
-    JSON.stringify({ worlds: { humanlike: { enabled: false } } }),
+    JSON.stringify({
+      worlds: {
+        humanlike: { enabled: false },
+        'humanlike-remake': { enabled: true, activePack: 'test-pack', packsRoot: '' },
+      },
+    }),
   );
   writePack(join(dataDir, 'humanlike-remake', 'packs'), {
     modules: [

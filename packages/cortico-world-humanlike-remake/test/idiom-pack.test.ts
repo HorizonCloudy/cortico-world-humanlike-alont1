@@ -71,8 +71,17 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
     rmSync(botDir, { recursive: true, force: true });
   });
 
-  // 旧世界未启用：双写权放行。
-  writeFileSync(join(botDir, 'config.json'), JSON.stringify({ worlds: { humanlike: { enabled: false } } }));
+  const activePack = options.activePack ?? IDIOM_PACK_ID;
+  // 旧世界未启用：双写权放行；壳配置段与传入的 cfg 一致，模拟宿主同一份 config.json。
+  writeFileSync(
+    join(botDir, 'config.json'),
+    JSON.stringify({
+      worlds: {
+        humanlike: { enabled: false },
+        'humanlike-remake': { enabled: true, activePack, packsRoot: '' },
+      },
+    }),
+  );
   if (options.install !== false) installIdiomPack(dataDir);
 
   const settingsPath = join(dataDir, 'humanlike-remake', 'settings.json');
@@ -180,8 +189,12 @@ test('壳内往返：导入→启用→授权→触发→执行→返回→卸�
   // 导入但未启用：包已经在数据目录里，壳还没挂它。
   assert.match(textOf(await callList(h.world, SESSION_A)), /未挂载任何包/);
 
-  // 启用：真实宿主写 worlds.<id>.enabled 并保存 activePack；这里改配置后刷新。
+  // 启用：真实宿主写 worlds.<id>.enabled 并保存 activePack；这里同时更新磁盘配置与内存后刷新。
   h.cfg.activePack = IDIOM_PACK_ID;
+  const configPath = join(h.botDir, 'config.json');
+  const configJson = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, any>;
+  configJson.worlds['humanlike-remake'] = { enabled: true, activePack: IDIOM_PACK_ID, packsRoot: '' };
+  writeFileSync(configPath, JSON.stringify(configJson));
   h.world.refresh();
   assert.equal(h.world.webUi().lamps?.find((lamp) => lamp.label === '包')?.state, 'online');
   // 数据目录里有一份同 id 用户副本、但没有替换批准：内置包生效并说明原因。

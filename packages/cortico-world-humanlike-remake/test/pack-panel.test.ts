@@ -72,10 +72,10 @@ async function packsHarness(t: TestContext, options: HarnessOptions = {}): Promi
     start: false,
   });
   if (options.writable === false) {
-    writeFileSync(
-      join(h.botDir, 'config.json'),
-      JSON.stringify({ worlds: { humanlike: { enabled: true } } }),
-    );
+    const configPath = join(h.botDir, 'config.json');
+    const data = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, any>;
+    data.worlds.humanlike = { enabled: true };
+    writeFileSync(configPath, JSON.stringify(data));
   }
   const packsRoot = join(h.dataDir, 'humanlike-remake', 'packs');
   for (const fixture of options.packages ?? []) writePack(packsRoot, fixture);
@@ -170,6 +170,51 @@ test('切换当前包并拒绝旧组合接口', async (t) => {
   for (const method of ['composition', 'saveComposition', 'resetComposition']) {
     await assert.rejects(h.world.webUi().invoke!('authorization', method, []), /未知|不支持/);
   }
+});
+
+test('切到无法挂载的包（第 1 版清单、无效第 2 版）被拒且选择不变，有效第 2 版能挂载（135-07）', async (t) => {
+  const h = await packsHarness(t, {
+    activePack: 'alpha',
+    packages: [{ id: 'alpha', version: '0.1.0' }],
+  });
+  const legacyDir = writePack(h.packsRoot, { id: 'legacy-one', version: '1.0.0' });
+  writeFileSync(
+    join(legacyDir, 'playbook.yaml'),
+    readFileSync(join(legacyDir, 'playbook.yaml'), 'utf8').replace('schemaVersion: 2', 'schemaVersion: 1'),
+  );
+  const brokenDir = writePack(h.packsRoot, { id: 'broken-two', version: '1.0.0' });
+  writeFileSync(
+    join(brokenDir, 'playbook.yaml'),
+    readFileSync(join(brokenDir, 'playbook.yaml'), 'utf8').replace('hostApi: 6', 'hostApi: 99'),
+  );
+  const diskPack = (): string => {
+    const data = JSON.parse(readFileSync(join(h.botDir, 'config.json'), 'utf8')) as {
+      worlds: Record<string, { activePack?: string }>;
+    };
+    return data.worlds['humanlike-remake']?.activePack ?? '';
+  };
+  for (const id of ['legacy-one', 'broken-two']) {
+    await assert.rejects(h.panel('selectPack', [{ packId: id }]), /无法挂载/);
+    assert.equal(h.cfg.activePack, 'alpha');
+    assert.equal(diskPack(), 'alpha');
+    const list = await h.panel('list') as {
+      activePack: string; packs: Array<{ id: string; mount: { status: string } | null }>;
+    };
+    assert.equal(list.activePack, 'alpha');
+    assert.deepEqual(
+      list.packs.filter((entry) => entry.mount?.status === 'mounted').map((entry) => entry.id),
+      ['alpha'],
+    );
+  }
+  writePack(h.packsRoot, { id: 'valid-two', version: '1.0.0' });
+  const selected = await h.panel('selectPack', [{ packId: 'valid-two' }]) as {
+    activePack: string; mounted: boolean; mountReason: string | null;
+  };
+  assert.equal(selected.activePack, 'valid-two');
+  assert.equal(selected.mounted, true);
+  assert.equal(selected.mountReason, null);
+  assert.equal(h.cfg.activePack, 'valid-two');
+  assert.equal(diskPack(), 'valid-two');
 });
 
 /* ── 四源导入 ─────────────────────────────────────────────────── */
