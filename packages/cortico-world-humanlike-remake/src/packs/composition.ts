@@ -1,6 +1,6 @@
 /** 只读兼容一个发布周期。迁移后不再访问旧档。 */
 import { existsSync } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { parseComposition } from 'humanlike-playbook-schema'
 import { DATA_NAMESPACE } from '../identity.ts'
 import type { RecordIntegrity } from '../integrity.ts'
@@ -44,6 +44,24 @@ function pathProblem(dataDir: string, path: string): string | undefined {
 export function hasLegacyComposition(dataDir: string, configured?: string): boolean {
   const path = compositionPath(dataDir, configured)
   return pathProblem(dataDir, path) === undefined && existsSync(path)
+}
+
+/**
+ * 旧组合档是否落在待删包目录里（135-03）。
+ * 卸载按整个包目录递归删除，旧档在里面就会被一起删掉，而 README 承诺旧档保留一个发布周期。
+ * 返回真实路径表示「存在且在包目录内」；旧档不存在时不挡卸载。
+ */
+export function legacyInsidePackDir(dataDir: string, configured: string | undefined, packDir: string): string | undefined {
+  const path = compositionPath(dataDir, configured ?? '')
+  const real = realOrUndefined(path)
+  if (real === undefined) return undefined
+  const root = realOrUndefined(packDir) ?? resolve(packDir)
+  const offset = relative(root, real)
+  // 相等（旧档路径就是包目录本身）也算重叠；`..foo` 这种同级名字不算越界。
+  if (offset === '' || (!isAbsolute(offset) && offset !== '..' && !offset.startsWith(`..${sep}`))) {
+    return real
+  }
+  return undefined
 }
 
 export function readLegacyChoice(input: CompositionInput): LegacyChoice {

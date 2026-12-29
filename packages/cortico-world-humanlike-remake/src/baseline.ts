@@ -265,6 +265,24 @@ export class StartupBaseline {
     return this.current;
   }
 
+  /**
+   * 运行中复核磁盘上的基线文件：缺失、读不懂或签名不符都转异常并给出拒绝原因。
+   * 与 check() 的区别是不做逐项比对、也绝不首次建立信任：文件没了就是没了。
+   */
+  verifyOnDisk(): string | undefined {
+    const read = readJsonFile(this.path);
+    const broken = !read.ok
+      ? (read.missing ? '启动基线文件在运行中缺失' : `启动基线不可读：${read.reason}`)
+      : (!isRecord(read.value) || !isIntegrityMarker(read.value) || !isRecord(read.value['items']))
+        ? '启动基线的形状不对'
+        : this.integrity.verify(read.value) !== 'ok'
+          ? '启动基线的签名不符（基线可能被同时改写）'
+          : undefined;
+    if (broken === undefined) return undefined;
+    this.current = { state: 'anomaly', reason: broken, differences: [] };
+    return this.blockReason();
+  }
+
   /** 同步事务里只收集实际写过的项目。回滚或抛错时丢弃，成功才一次性更新基线。 */
   recordOnSuccess<T extends { readonly ok: boolean }>(commit: () => T): T {
     const previous = this.pendingWrites;
@@ -294,7 +312,19 @@ export class StartupBaseline {
     }
     if (this.current.state !== 'ok') return;
     const previous = this.readValid();
-    if (previous === undefined) return;
+    if (previous === undefined) {
+      this.current = {
+        state: 'anomaly',
+        reason: '启动基线在运行中缺失、不可读或签名不符',
+        differences: [],
+      };
+      // 携带 expectedConfig 的写入（切包 / 卸载）必须能核对；核对不上就显式失败。
+      // 普通 onWrite（回执、台账等已落盘）只标异常，不把失败抛回写入路径。
+      if (expectedConfig !== undefined) {
+        throw new Error('启动基线在运行中缺失、不可读或签名不符，本次配置写入无法核对；请在面板「安全」核对后重建基线');
+      }
+      return;
+    }
     const next: Record<BaselineItem, string> = { ...previous.items };
     let changed = false;
     for (const item of items) {

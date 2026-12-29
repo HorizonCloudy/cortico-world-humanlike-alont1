@@ -92,6 +92,14 @@ export interface PacksPanelPorts {
   readonly mounts: () => MountedPacks;
   readonly selectPack: (id: string) => void;
   readonly refresh: () => void;
+  /** 磁盘上真正生效的当前包与配置段摘要；读不回来给 undefined（135-01 / 135-02）。 */
+  readonly diskSelection: () => { pack: string; digest: string } | undefined;
+  /** 复核磁盘上的启动基线文件是否仍然有效；无效返回拒绝原因（135-02）。 */
+  readonly verifyBaseline?: () => string | undefined;
+  /** 选包前用真实加载逻辑核对目标能否挂载；不能挂载返回原因（135-07）。 */
+  readonly packMountProblem?: (id: string) => string | undefined;
+  /** 旧组合档是否落在待删包目录里；在就返回它的真实路径（135-03）。 */
+  readonly legacyInPackDir?: (dir: string) => string | undefined;
   /** 安装/升级已落盘并刷新完：把确认过的授权迁移计划交给入口，报告不被空计划盖掉。 */
   readonly onApplied?: (proposal: PackProposal) => void;
   /** 卸载删掉包目录后通知入口：包根哈希变了，启动基线要跟着记一笔。 */
@@ -257,6 +265,8 @@ interface UninstallEntry {
   readonly dir: string;
   readonly fingerprint: string;
   readonly activePack: string;
+  /** 预览时磁盘配置段的摘要：确认与删除前都要再读一次（135-01）。 */
+  readonly diskDigest: string;
   readonly changed: boolean;
   readonly keeps: readonly string[];
 }
@@ -533,9 +543,19 @@ export class PacksPanel {
     const packId = requireString(singleObject(args, ['packId'], 'selectPack'), 'packId');
     this.requireWritable('选择包');
     this.requireInstalled(packId);
+    // 能定位不等于能挂载：先用真实加载逻辑核对，别把当前可用的包换成一个空挂载（135-07）。
+    const problem = this.ports.packMountProblem?.(packId);
+    if (problem !== undefined) {
+      throw new Error(`选择包被拒：${packId} 无法挂载（${problem}）。当前选择未改变。`);
+    }
     this.ports.selectPack(packId);
     this.ports.refresh();
-    return { activePack: this.ports.activePack() };
+    const slot = this.ports.mounts().slots.find((item) => item.packId === packId);
+    return {
+      activePack: this.ports.activePack(),
+      mounted: slot !== undefined && slot.status === 'mounted',
+      mountReason: slot?.reason ?? null,
+    };
   }
 
   /* ── 导入与替换 ───────────────────────────────────────────────── */
@@ -902,6 +922,26 @@ export class PacksPanel {
     }
 
     const activePack = this.ports.storedPack();
+    // 预览必须绑定磁盘上的配置：只看内存时，外部把选择改成这个包也照样删（135-01）。
+    const disk = this.ports.diskSelection();
+    if (disk === undefined) {
+      return { ok: false, code: 'unreadable', reason: '磁盘配置读不回来：先核对宿主配置，再卸载' };
+    }
+    if (disk.pack !== activePack) {
+      return {
+        ok: false,
+        code: 'disk-drift',
+        reason: `磁盘上的当前包（${disk.pack || '未选'}）与本次会话（${activePack || '未选'}）不一致：请刷新面板核对后再卸载`,
+      };
+    }
+    const legacy = this.ports.legacyInPackDir?.(dir);
+    if (legacy !== undefined) {
+      return {
+        ok: false,
+        code: 'legacy-in-pack',
+        reason: `旧组合档在包目录内（${legacy}）：卸载会连它一起删。先把旧档移出包目录或完成迁移，再卸载`,
+      };
+    }
     const changed = activePack === packId;
     const mounts = this.ports.mounts();
     const blocked = this.ports.writeBlocked();
@@ -917,6 +957,7 @@ export class PacksPanel {
       `卸载 ${packId}${version === null ? '' : `@${version}`}（用户包）`,
       changed ? '卸载当前包后需重新选包' : '保留当前选择',
       '删除包目录：是（只删包文件本身）',
+      '确认与删除前会再核对磁盘配置、包内容、旧组合档位置与启动基线；任一项变了就保留目录',
       `保留：${keeps.join('；')}`,
       mounts.byId(packId) === undefined
         ? '运行态：当前未挂载'
@@ -933,6 +974,7 @@ export class PacksPanel {
       dir,
       fingerprint,
       activePack,
+      diskDigest: disk.digest,
       changed,
       keeps,
     });
@@ -999,11 +1041,35 @@ export class PacksPanel {
     } catch {
       fingerprint = null;
     }
+    // 旧档若已落进包目录，删除会连它一起删：先于内容指纹给出明确原因（135-03）。
+    const legacyAtConfirm = this.ports.legacyInPackDir?.(entry.dir);
+    if (legacyAtConfirm !== undefined) {
+      return {
+        ok: false,
+        reason: `旧组合档在包目录内（${legacyAtConfirm}）：已保留目录，请先迁移旧档`,
+      };
+    }
     if (fingerprint !== entry.fingerprint) {
       return { ok: false, reason: '包内容在预览后已变化：请重新预览' };
     }
     if (this.ports.storedPack() !== entry.activePack) {
       return { ok: false, reason: '当前包在预览后已变化：请重新预览' };
+    }
+    // 只核对内存不够：外部把磁盘选择改成这个包时，旧预览仍会删掉正在用的包（135-01）。
+    const diskAtConfirm = this.ports.diskSelection();
+    if (diskAtConfirm === undefined) {
+      return { ok: false, reason: '磁盘配置读不回来：未做任何改动，请核对宿主配置后重新预览' };
+    }
+    if (diskAtConfirm.digest !== entry.diskDigest || diskAtConfirm.pack !== entry.activePack) {
+      return {
+        ok: false,
+        reason: `磁盘配置在预览后已变化（当前包：${diskAtConfirm.pack || '未选'}）：请重新预览，包目录未删`,
+      };
+    }
+    // 启动基线在运行中丢失时不能继续删包（135-02）。
+    const baselineProblem = this.ports.verifyBaseline?.();
+    if (baselineProblem !== undefined) {
+      return { ok: false, reason: `卸载被拒：${baselineProblem}（未做任何改动）` };
     }
 
     if (entry.changed) {
@@ -1036,6 +1102,28 @@ export class PacksPanel {
         ok: false,
         partial: true,
         reason: `已取消选择并回收运行态，但${dirProblem ?? `包目录不可读：${entry.dir}`}`,
+      };
+    }
+    // 删目录前的最后一次核对：磁盘选择、旧档位置与启动基线（135-01 / 135-02 / 135-03）。
+    const diskBeforeDelete = this.ports.diskSelection();
+    const expectedDiskPack = entry.changed ? '' : entry.activePack;
+    const digestMatches = entry.changed || diskBeforeDelete?.digest === entry.diskDigest;
+    if (diskBeforeDelete === undefined || diskBeforeDelete.pack !== expectedDiskPack || !digestMatches) {
+      return {
+        ok: false,
+        partial: entry.changed,
+        reason: `磁盘上的当前包（${diskBeforeDelete ? diskBeforeDelete.pack || '未选' : '读不回'}）与预览不符：已保留包目录`,
+      };
+    }
+    if (this.ports.legacyInPackDir?.(entry.dir) !== undefined) {
+      return { ok: false, partial: entry.changed, reason: '旧组合档位于该包目录内：已保留包目录，请先迁移旧档' };
+    }
+    const baselineBeforeDelete = this.ports.verifyBaseline?.();
+    if (baselineBeforeDelete !== undefined) {
+      return {
+        ok: false,
+        partial: entry.changed,
+        reason: `启动基线在卸载期间失效：已保留包目录。${baselineBeforeDelete}`,
       };
     }
     try {

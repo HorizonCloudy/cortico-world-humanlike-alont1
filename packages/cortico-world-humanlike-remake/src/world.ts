@@ -167,7 +167,7 @@ import {
 import { LegacyImporter } from './legacy-importer.ts';
 import { TurnNotePump } from './note-pump.ts';
 import { PackPrefixCache } from './prefix.ts';
-import { hasLegacyComposition, readLegacyChoice } from './packs/composition.ts';
+import { hasLegacyComposition, legacyInsidePackDir, readLegacyChoice } from './packs/composition.ts';
 import { loadActivePack, type MountedPacks } from './packs/mounts.ts';
 import { PackManager, type PackProposal } from './packs/manager.ts';
 import { PACKS_PANEL, PacksPanel, type UrlImportAuthorization } from './packs/panel.ts';
@@ -689,6 +689,13 @@ export class HumanlikeRemakeWorld implements World {
       mounts: () => this.mounts,
       selectPack: (id) => this.persistPack(id),
       refresh: () => this.refresh(),
+      diskSelection: () => {
+        const disk = this.diskSelection();
+        return disk === undefined ? undefined : { pack: disk.pack, digest: disk.digest };
+      },
+      verifyBaseline: () => this.baseline.verifyOnDisk(),
+      packMountProblem: (id) => this.packMountProblem(id),
+      legacyInPackDir: (dir) => legacyInsidePackDir(opts.dataDir, opts.cfg.compositionFile, dir),
       onApplied: (proposal) => this.acknowledgePackMigration(proposal),
       onUninstalled: () => this.baseline.noteWrite(['packs']),
       writeBlocked: () => this.writerBlocked('panel'),
@@ -956,10 +963,19 @@ export class HumanlikeRemakeWorld implements World {
   private acceptBaselineRpc(): BaselineSnapshot {
     const blocked = this.writerBlockedLegacyOnly('panel');
     if (blocked !== undefined) throw new Error(`重建启动基线被拒：${blocked}`);
+    // 确认前按磁盘重读选择字段：读不回时不接受基线，避免把「内存里的旧选择」签成事实（135-06）。
+    const unreadable = this.syncSelectionFromDisk();
+    if (unreadable !== undefined) {
+      throw new Error(`重建启动基线被拒：${unreadable}。请重新加载人味后再确认`);
+    }
     const retrySelection = this.baseline.snapshot().state === 'anomaly' && this.selectionError !== undefined;
     this.baseline.accept();
     // 核对期间旧档可能已改变，须重新验签，不能沿用启动时的选择。
     if (retrySelection && this.host) this.migrateSelection(this.host);
+    // 接受基线后再读一次磁盘：人工确认后内存、挂载与磁盘必须一致（135-06 / 135-08）。
+    // 读不回时不能假装已同步；暂停挂载，等宿主配置可读后再确认。
+    const afterAccept = this.syncSelectionFromDisk();
+    if (afterAccept !== undefined) this.selectionError = afterAccept;
     this.refresh();
     return this.baseline.snapshot();
   }
@@ -985,6 +1001,46 @@ export class HumanlikeRemakeWorld implements World {
     this.reloadMounts();
   }
 
+  /**
+   * 读磁盘上真正生效的选择字段与配置段摘要。
+   * 配置读不回（不存在、形状不对）就返回 undefined：调用方按「无法判定」处理，不能猜。
+   */
+  private diskSelection(): { pack: string; migrated: boolean; digest: string } | undefined {
+    let pack: string | undefined;
+    let migrated = false;
+    const digest = jsonSectionDigest(join(this.opts.botDir, 'config.json'), (value) => {
+      if (!isRecord(value)) throw new Error('配置不可读');
+      const worlds = value['worlds'];
+      const section = isRecord(worlds) ? worlds[WORLD_ID] : undefined;
+      if (section !== undefined && !isRecord(section)) throw new Error('配置段无效');
+      pack = typeof section?.activePack === 'string' ? section.activePack.trim() : '';
+      migrated = section?.compositionMigrated === true;
+      if (!isRecord(worlds)) return { worlds: worlds === undefined ? 'absent' : 'not-object' };
+      return section ?? { section: 'absent' };
+    });
+    if (pack === undefined || !digest.startsWith('sha256:')) return undefined;
+    return { pack, migrated, digest };
+  }
+
+  /** 人工确认基线前后都要以磁盘为准：确认动作不能把「内存里的旧选择」继续挂下去。 */
+  private syncSelectionFromDisk(): string | undefined {
+    const disk = this.diskSelection();
+    if (disk === undefined) return '磁盘配置读不回来，无法确认当前包';
+    const { cfg } = this.opts;
+    if (cfg.activePack !== disk.pack || cfg.compositionMigrated !== disk.migrated) {
+      Object.assign(cfg, { activePack: disk.pack, compositionMigrated: disk.migrated });
+    }
+    return undefined;
+  }
+
+  /**
+   * 重新核对基线：文件本身坏了就直接标异常；文件有效才做逐项比对。
+   * 反过来先 check() 会在文件恰好缺失且没有先前状态时误建新信任。
+   */
+  private recheckBaseline(): void {
+    if (this.baseline.verifyOnDisk() === undefined) this.baseline.check();
+  }
+
   private persistPack(activePack: string, action: 'select' | 'uninstall' = 'select'): void {
     const blocked = this.writerBlocked('panel');
     if (blocked) throw new Error(blocked);
@@ -1005,33 +1061,72 @@ export class HumanlikeRemakeWorld implements World {
       return section ?? { section: 'absent' };
     });
     if (!expected || snapshot.state !== 'ok' || before !== snapshot.items.config) {
+      // 先把磁盘差异读进基线状态，面板才看得到「确认并重建基线」的入口（135-04）。
+      this.recheckBaseline();
       throw new Error('配置已有其他改动，请核对并确认基线后再切包');
     }
-    const previous = { activePack: cfg.activePack, compositionMigrated: cfg.compositionMigrated };
     // 宿主先改内存再落盘，替换配置成功后清理备份也可能抛错。
     try {
       persist(patch);
     } catch (error) {
-      const actual = this.baselineItem('config');
-      const committed = actual === expected;
-      Object.assign(cfg, committed ? patch : previous);
-      if (actual !== before) this.baseline.check();
-      if (committed) {
-        if (!pending) this.selectionError = undefined;
+      // 宿主可能已经写进去一部分：一律以磁盘为准，读不回就暂停挂载（135-06 / 135-08）。
+      const disk = this.diskSelection();
+      if (disk === undefined) {
+        this.selectionError = '切包写入后读不回磁盘配置，无法判定本次选择是否生效。已暂停挂载，请重新加载人味后再选包。';
+        this.recheckBaseline();
         this.reloadMounts();
+        throw error;
       }
+      Object.assign(cfg, { activePack: disk.pack, compositionMigrated: disk.migrated });
+      // 确实落盘了只是收尾失败：如实显示新选择；没落盘就退回磁盘值。两种都要重新核对基线。
+      if (!pending && disk.pack === activePack) this.selectionError = undefined;
+      this.recheckBaseline();
+      this.reloadMounts();
       throw error;
     }
-    Object.assign(cfg, patch);
-    if (!pending) this.selectionError = undefined;
+    // 写成功后仍以磁盘读回的值为准：并发改回旧配置时不能把请求值留在内存里（135-08）。
+    const disk = this.diskSelection();
+    if (disk === undefined) {
+      this.selectionError = '切包写入后读不回磁盘配置，无法确认选择已生效。已暂停挂载，请重新加载人味后再选包。';
+      this.recheckBaseline();
+      this.reloadMounts();
+      throw new Error('切包后读不回磁盘配置，无法确认选择已生效');
+    }
+    Object.assign(cfg, { activePack: disk.pack, compositionMigrated: disk.migrated });
+    const landed = disk.digest === expected && disk.pack === activePack;
+    if (!pending && landed) this.selectionError = undefined;
+    if (!landed) {
+      // 落盘结果与请求不符（被并发改回或混入其他改动）：以磁盘为准，明确报错而不是假装成功。
+      this.recheckBaseline();
+      this.reloadMounts();
+      throw new Error(
+        `切包写入后磁盘配置与预期不符（可能被并发修改），当前按磁盘选择（${disk.pack || '未选'}）；请核对并确认启动基线后再操作`,
+      );
+    }
     try {
       this.baseline.noteWrite(['config'], expected);
     } catch (error) {
       // 配置已经落盘。同步挂载快照，但保留基线异常并阻止后续删除。
-      this.baseline.check();
+      this.recheckBaseline();
       this.reloadMounts();
       throw error;
     }
+    this.reloadMounts();
+  }
+
+  /** 选包前的真加载核对：跑与挂载同一套逻辑（读文件、校验清单、核对 id 与资源上限）。 */
+  private packMountProblem(packId: string): string | undefined {
+    const probe = loadActivePack({
+      dataDir: this.opts.dataDir,
+      packsRoot: this.opts.cfg.packsRoot,
+      builtinPacksRoot: builtinPacksRoot(this.opts.packageDir),
+      implementations: this.implementations,
+      activePack: packId,
+    });
+    const slot = probe.slots.find((item) => item.packId === packId);
+    if (slot === undefined) return '没有产生挂载记录';
+    if (slot.status === 'mounted') return undefined;
+    return slot.reason ?? '清单或资源核对未通过';
   }
 
   private loadMounts(): MountedPacks {
