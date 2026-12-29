@@ -22,6 +22,7 @@ import {
   LEGACY_FAMILY_STATE_MARKER,
   ModuleStateStore,
   jsonSectionDigest,
+  legacyFamilyNamespaceOf,
   migrateLegacyFamilyState,
   sessionScope,
   type HumanlikeRemakeSection,
@@ -95,6 +96,10 @@ test('ModuleStateStore：新键缺值时兜底读旧家族键，新文件存在�
   }
 });
 
+test('旧家族命名空间：同名于对象属性的普通模块不兜底', () => {
+  assert.equal(legacyFamilyNamespaceOf(DEFAULT_PACK_ID, 'constructor'), undefined);
+});
+
 test('ModuleStateStore：其它包/其它模块不兜底；旧档损坏按原口径抛错；守卫不变', () => {
   const root = tempDir('humanlike-legacy-scope-');
   try {
@@ -117,6 +122,29 @@ test('ModuleStateStore：其它包/其它模块不兜底；旧档损坏按原口
     assert.throws(() => guarded.write('index', { x: 1 }), /写模块状态被拒：只读/);
     assert.throws(() => guarded.remove('index'), /删除模块状态被拒：只读/);
     assert.equal(existsSync(memoryLegacy), true, '被拒的删除不清旧文件');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('ModuleStateStore.remove：旧键清除后失去写权，保留新值，恢复写权后可重试', () => {
+  const root = tempDir('humanlike-legacy-remove-guard-');
+  try {
+    const legacy = new ModuleStateStore(root, 'humanlike-memory', 'memory', () => undefined);
+    legacy.write('index', { from: 'legacy' });
+    const current = new ModuleStateStore(root, DEFAULT_PACK_ID, 'memory', () => undefined);
+    current.write('index', { from: 'new' });
+
+    // 旧键刚清除，写权交给别的世界。下一次落盘前必须停手。
+    const guarded = new ModuleStateStore(root, DEFAULT_PACK_ID, 'memory', () =>
+      legacy.read('index') === undefined ? '写权已移交' : undefined,
+    );
+    assert.throws(() => guarded.remove('index'), /删除模块状态被拒：写权已移交/);
+    assert.equal(legacy.read('index'), undefined);
+    assert.deepEqual(guarded.read('index'), { from: 'new' });
+
+    current.remove('index');
+    assert.equal(current.read('index'), undefined);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
