@@ -690,7 +690,6 @@ function removeUnknownFields(files: readonly PackFile[], keys: unknown): Applied
   if (!Array.isArray(keys)) {
     return failure(EDITOR_ERROR_CODES.ARG, 'removeUnknown 必须是未知字段标识的数组')
   }
-  if (keys.length > SOURCE_EDIT_LIMIT) return failure(EDITOR_ERROR_CODES.LIMIT, '同时删除的字段过多')
   if (keys.some(key => typeof key !== 'string')) {
     return failure(EDITOR_ERROR_CODES.ARG, '未知字段标识必须是字符串')
   }
@@ -710,7 +709,14 @@ function removeUnknownFields(files: readonly PackFile[], keys: unknown): Applied
   if (removals.length !== keys.length) {
     return failure(EDITOR_ERROR_CODES.ARG, '只能删除当前草稿中校验器明确指出的未知字段，请重新核对。')
   }
-  return applySourceEdits(files, removals)
+  // 单次源码改动仍限 SOURCE_EDIT_LIMIT 条；超出就在内存里分批删完，落盘仍只有 commitDraft 那一次。
+  let current: readonly PackFile[] = files
+  for (let index = 0; index < removals.length; index += SOURCE_EDIT_LIMIT) {
+    const applied = applySourceEdits(current, removals.slice(index, index + SOURCE_EDIT_LIMIT))
+    if (!applied.ok) return applied
+    current = applied.files
+  }
+  return { ok: true, files: [...current] }
 }
 
 /** 预览和保存都在原稿上核对删除位置，再应用表单与节点改动。 */

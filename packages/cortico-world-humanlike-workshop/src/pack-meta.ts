@@ -242,9 +242,87 @@ function setField(lines: TextLine[], key: string, block: readonly string[]): Tex
   return [...result, ...added];
 }
 
+/** 逐文档展开根清单；读不出来返回 undefined。 */
+function expandedDocuments(text: string): unknown[] | undefined {
+  try {
+    return parseAllDocuments(text).map((doc) => doc.toJS({ maxAliasCount: 100 }));
+  } catch {
+    return undefined;
+  }
+}
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null &&
+  typeof value === 'object' &&
+  !Array.isArray(value) &&
+  (value instanceof Date || Object.getPrototypeOf(value) === Object.prototype);
+
+function sameExpanded(a: unknown, b: unknown): boolean {
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+  }
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((item, index) => sameExpanded(item, b[index]))
+    );
+  }
+  if (isPlainRecord(a) && isPlainRecord(b)) {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length &&
+      keys.every((key) => Object.hasOwn(b, key) && sameExpanded(a[key], b[key]));
+  }
+  return false;
+}
+
+/** 第一处展开内容不同的路径；同名锚点被删掉时别名会改指向前一个值，这里能抓到。 */
+function firstChanged(before: unknown, after: unknown, label: string): string | undefined {
+  if (sameExpanded(before, after)) return undefined;
+  if (Array.isArray(before) && Array.isArray(after)) {
+    for (let index = 0; index < Math.max(before.length, after.length); index += 1) {
+      const hit = firstChanged(before[index], after[index], `${label}[${index}]`);
+      if (hit !== undefined) return hit;
+    }
+    return label;
+  }
+  if (isPlainRecord(before) && isPlainRecord(after)) {
+    for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      const hit = firstChanged(before[key], after[key], label === '' ? key : `${label}.${key}`);
+      if (hit !== undefined) return hit;
+    }
+    return label;
+  }
+  return label;
+}
+
+/** 写回 author / credits 之后，别名重绑定是否动到了未编辑的内容。 */
+function metaWriteDrift(beforeText: string, afterText: string): string | undefined {
+  const beforeDocs = expandedDocuments(beforeText);
+  const afterDocs = expandedDocuments(afterText);
+  if (beforeDocs === undefined) return undefined;
+  if (afterDocs === undefined) return '写入后的根清单别名无法解析';
+  if (beforeDocs.length !== afterDocs.length) return '写入后的根清单文档数量变了';
+  for (const [index, before] of beforeDocs.entries()) {
+    const after = afterDocs[index];
+    if (!isPlainRecord(before) || !isPlainRecord(after)) {
+      const hit = firstChanged(before, after, '');
+      if (hit !== undefined) return hit === '' ? '（根）' : hit;
+      continue;
+    }
+    for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      if (key === 'author' || key === 'credits') continue;
+      const hit = firstChanged(before[key], after[key], key);
+      if (hit !== undefined) return hit;
+    }
+  }
+  return undefined;
+}
+
 /**
  * 把 author / credits 写进包根清单，其它内容逐字节保留。
  * 混合换行与「末尾没有换行」都按原文件保持；写入结果可被 readPackMeta 逐字读回。
+ * 替换若移除了锚点、导致别名改指或解析不了，整次写入拒绝，原文件不动。
  */
 export function writePackMeta(files: readonly PackFile[], write: PackMetaWrite): PackMetaWriteResult {
   const index = files.findIndex((file) => file.path === ROOT_FILE_PATH);
@@ -258,7 +336,12 @@ export function writePackMeta(files: readonly PackFile[], write: PackMetaWrite):
       { file: root.path, op: 'set', path: ['author'], value: write.author.trim() },
       { file: root.path, op: 'set', path: ['credits'], value: [...write.credits] },
     ]);
-    return edited.ok ? edited : { ok: false, reason: edited.problems[0]?.reason ?? '写入作者信息失败' };
+    if (!edited.ok) return { ok: false, reason: edited.problems[0]?.reason ?? '写入作者信息失败' };
+    const writtenRoot = edited.files.find((file) => file.path === ROOT_FILE_PATH)?.text ?? '';
+    const flowDrift = metaWriteDrift(root.text, writtenRoot);
+    return flowDrift === undefined
+      ? edited
+      : { ok: false, reason: `署名写回会改写未编辑的内容：${flowDrift}。请先去掉共用的 YAML 锚点。` };
   }
 
   const rendered = renderMetaBlock(write);
@@ -270,6 +353,10 @@ export function writePackMeta(files: readonly PackFile[], write: PackMetaWrite):
 
   const next = [...files];
   next[index] = { path: root.path, text: joinLines(lines) };
+  const drift = metaWriteDrift(root.text, next[index]!.text);
+  if (drift !== undefined) {
+    return { ok: false, reason: `署名写回会改写未编辑的内容：${drift}。请先去掉共用的 YAML 锚点。` };
+  }
   return { ok: true, files: next };
 }
 

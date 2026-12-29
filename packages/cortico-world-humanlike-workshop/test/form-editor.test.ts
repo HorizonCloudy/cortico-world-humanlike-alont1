@@ -194,6 +194,63 @@ test('普通表单可以一次修复多份清单，预览与校验失败不写�
   assert.equal((await call('save', [{ ...args, removeUnknown }]) as RpcFailure).code, 'E_EDITOR_CONFLICT')
 })
 
+test('未知字段超过单批上限也能一次修完：99 / 100 / 101 项都删干净', async t => {
+  const h = await harness(t)
+  const call = rpc(h.world, 'editor')
+  for (const count of [99, 100, 101]) {
+    const name = `many-${count}`
+    const typos = Array.from({ length: count }, (_, index) => `typo${index}: 1`).join('\n')
+    writeDraft(h.draftsRoot, name, templateFiles('minimal').map(file =>
+      file.path === 'playbook.yaml' ? { ...file, text: `${file.text}${typos}\n` } : file))
+    const read = await call('read', [{ name }]) as {
+      hash: string; issues: { file: string; fieldPath: (string | number)[] }[]
+    }
+    assert.equal(read.issues.length, count, String(count))
+    const removeUnknown = read.issues.map(issue => JSON.stringify([issue.file, ...issue.fieldPath]))
+    const preview = await call('preview', [{ name, removeUnknown }]) as { ok: boolean }
+    assert.equal(preview.ok, true, `${count}: ${JSON.stringify(preview)}`)
+    const saved = await call('save', [{ name, expectedHash: read.hash, removeUnknown }]) as { ok: boolean; reason?: string }
+    assert.ok(saved.ok, `${count}: ${JSON.stringify(saved)}`)
+    assert.equal((await call('read', [{ name }]) as { issues: unknown[] }).issues.length, 0, String(count))
+    assert.doesNotMatch(rootText(h, name), /typo\d+: 1/, String(count))
+  }
+})
+
+test('表单删除列表首键、数字键与空键：未编辑的长编号、注释与键序逐字保留', async t => {
+  const h = await harness(t)
+  const name = 'shapes'
+  const files = templateFiles('minimal').map(file => {
+    if (file.path === 'playbook.yaml') return { ...file, text: `${file.text}2026: 年份键\na.b: 点号键\n` }
+    if (file.path === 'modules/lookup/module.yaml') {
+      return {
+        ...file,
+        text: file.text
+          .replace('  - id: lookup_local', '  - permisions: []\n    id: lookup_local')
+          .replace('    input: {term: string}', '    input: {term: string, example: 9007199254740993} # 别动这行'),
+      }
+    }
+    return file
+  })
+  const dir = writeDraft(h.draftsRoot, name, files)
+  const before = filesIn(dir)
+  const moduleBefore = before.find(file => file.path === 'modules/lookup/module.yaml')?.text ?? ''
+  const call = rpc(h.world, 'editor')
+  const read = await call('read', [{ name }]) as {
+    hash: string; issues: { file: string; fieldPath: (string | number)[] }[]
+  }
+  assert.equal(read.issues.length, 3, JSON.stringify(read.issues))
+  const removeUnknown = read.issues.map(issue => JSON.stringify([issue.file, ...issue.fieldPath]))
+  const saved = await call('save', [{ name, expectedHash: read.hash, removeUnknown }]) as { ok: boolean; reason?: string }
+  assert.ok(saved.ok, JSON.stringify(saved))
+  const after = filesIn(dir)
+  assert.equal(after.find(file => file.path === 'modules/lookup/module.yaml')?.text,
+    moduleBefore.replace('  - permisions: []\n    id:', '  - id:'), '列表标记留着，只删被标记的那个键')
+  assert.match(after.find(file => file.path === 'modules/lookup/module.yaml')?.text ?? '',
+    /input: \{term: string, example: 9007199254740993\} # 别动这行/)
+  assert.doesNotMatch(rootText(h, name), /2026:|a\.b:/)
+  assert.equal((await call('read', [{ name }]) as { issues: unknown[] }).issues.length, 0)
+})
+
 test('普通表单显示修改建议，标记删除可撤销，切换视图后仍能预览、保存与重开', async t => {
   const h = await seeded(t)
   const before = rootText(h, 'alpha') + 'flowz: []\nx-note: keep\n'
