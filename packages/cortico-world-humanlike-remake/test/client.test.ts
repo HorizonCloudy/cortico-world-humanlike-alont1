@@ -1932,6 +1932,22 @@ test('包管理保留切包，移除组合编辑与扩展操作', async () => {
   assert.ok(stub.calls.some(({method}) => method === 'selectPack'));
 });
 
+test('切包已保存但未能挂载时，状态行不报无条件成功（135-07）', async () => {
+  const stub = panelStub({
+    list: { total: 1, offset: 0, limit: 20, activePack: 'legacy-one', blockedReason: null, packs: [{
+      id: 'legacy-one', mount: null, shadowed: null, recentError: null, summary: null,
+    }] },
+    selectPack: { activePack: 'legacy-one', mounted: false, mountReason: '清单格式第 1 版已退役' },
+  });
+  await client.panels[PACKS_PANEL]?.mount(stub.ctx);
+  await flush();
+  await stub.buttons.get('设为当前包')!.onClick!();
+  await flush();
+  assert.match(stub.status.textContent, /没能挂载/);
+  assert.match(stub.status.textContent, /第 1 版已退役/);
+  assert.doesNotMatch(stub.status.textContent, /^已把 legacy-one 设为当前包。$/);
+});
+
 test('保存隔离级别期间重新选档，旧响应不抹掉未保存提示或最新回执', async () => {
   const responses: Record<string, unknown> = {
     isolation: {

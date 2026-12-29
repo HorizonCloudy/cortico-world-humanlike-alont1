@@ -7,7 +7,9 @@ import client from '../webui/client.js';
 import { createWebUi } from 'cortico/web/client/ui/index.ts';
 import { deskCopy, ISOLATION_OPTIONS } from 'humanlike-playbook-schema';
 import { deskSnapshot, type DeskFacts } from '../src/desk.ts';
+import { RecordIntegrity, resolveIntegrityKey } from '../src/integrity.ts';
 import { packHarness } from './helpers/pack-harness.ts';
+import { writePack } from './helpers/pack.ts';
 import { callExec, textOf } from './helpers/world.ts';
 import { writeSettings } from './helpers/grants.ts';
 
@@ -276,4 +278,188 @@ test('切包已保存后请求报错，装订台和包列表一起刷新并保�
   assert.match(root.textContent ?? '', /当前包：humanlike-memory/);
   assert.match(root.textContent ?? '', /只读：需要核对基线/);
   assert.match(root.textContent ?? '', /写后核对失败/);
+});
+
+/* ── 外部审查 #135：装订台按钮级的基线刷新与切包反馈 ───────────── */
+
+const waitFor = async (check: () => boolean, message: string): Promise<void> => {
+  for (let i = 0; i < 400; i++) {
+    if (check()) return;
+    await flush();
+  }
+  assert.fail(message);
+};
+
+const waitForAsync = async <T>(check: () => Promise<T | undefined>, message: string): Promise<T> => {
+  for (let i = 0; i < 400; i++) {
+    const value = await check();
+    if (value !== undefined) return value;
+    await flush();
+  }
+  throw new Error(message);
+};
+
+const clickHandle = async (root: HTMLElement, label: string): Promise<void> => {
+  const handle = [...root.querySelectorAll<HTMLButtonElement>('.bd-handle')]
+    .find((el) => el.textContent?.includes(label));
+  assert.ok(handle, `把手 ${label}`);
+  handle.click();
+  await flush();
+};
+
+const clickButton = async (root: ParentNode, label: string): Promise<HTMLButtonElement> => {
+  const button = [...root.querySelectorAll<HTMLButtonElement>('button')]
+    .find((el) => el.textContent?.includes(label));
+  assert.ok(button, `按钮 ${label}`);
+  button.click();
+  await flush();
+  return button;
+};
+
+const packButton = (root: ParentNode, id: string): HTMLButtonElement => {
+  const row = [...root.querySelectorAll('.bd-packcard')]
+    .find((item) => item.querySelector('.bd-packcard-id')?.textContent === id);
+  assert.ok(row, `包 ${id}`);
+  const button = [...row.querySelectorAll<HTMLButtonElement>('button')]
+    .find((item) => item.textContent === '设为当前包');
+  assert.ok(button, `设为当前包：${id}`);
+  return button;
+};
+
+test('切包被拒后设置立刻出现基线差异与确认入口，核对后可重试（135-04）', async (t) => {
+  const h = await mounted(t);
+  const configPath = join(h.botDir, 'config.json');
+  const data = JSON.parse(readFileSync(configPath, 'utf8')) as {
+    worlds: Record<string, Record<string, unknown>>;
+  };
+  // 运行中另一路改了磁盘上的其他配置（如 proactive.enabled）。
+  data.worlds['humanlike-remake'] = {
+    ...data.worlds['humanlike-remake'],
+    proactive: { enabled: false },
+  };
+  writeFileSync(configPath, JSON.stringify(data));
+  const { root } = browser(t, 'settings', (method, args) => h.desk(method, args));
+  await waitFor(() => (root.textContent ?? '').includes('启动基线'), '设置先显示基线正常');
+  await clickHandle(root, '内容');
+  await waitFor(() => root.querySelectorAll('.bd-packcard').length > 0, '包列表加载');
+  packButton(root, 'humanlike-memory').click();
+  await waitFor(() => (root.textContent ?? '').includes('配置已有其他改动'), '切包被拒并提示核对基线');
+  assert.equal(h.cfg.activePack, 'humanlike-default');
+
+  // 不刷新浏览器，进入设置：差异与「确认并重建基线」入口都应在。
+  await clickHandle(root, '设置');
+  await waitFor(
+    () => [...root.querySelectorAll('button')].some((el) => el.textContent?.includes('确认并重建基线')),
+    '设置出现确认并重建基线',
+  );
+  assert.match(root.textContent ?? '', /worlds 配置段/);
+  await clickButton(root, '确认并重建基线');
+  await waitFor(
+    () => ![...root.querySelectorAll('button')].some((el) => el.textContent?.includes('确认并重建基线')),
+    '确认后差异入口消失',
+  );
+
+  // 核对完成后可重试切包。
+  await clickHandle(root, '内容');
+  await waitFor(() => root.querySelectorAll('.bd-packcard').length > 0, '重试前包列表可见');
+  packButton(root, 'humanlike-memory').click();
+  await waitFor(() => (root.textContent ?? '').includes('已把 humanlike-memory 设为当前包'), '界面显示切包成功');
+  await waitFor(
+    () => (root.querySelector('.bd-footer-left')?.textContent ?? '').includes('当前包 humanlike-memory@'),
+    '页脚更新为新包',
+  );
+  assert.equal(h.cfg.activePack, 'humanlike-memory');
+  assert.equal((await h.snapshot()).facts.pack?.id, 'humanlike-memory');
+});
+
+test('缺基线确认重建后，装订台页脚、挂载包与只读标志无需刷新即与服务端一致（135-05）', async (t) => {
+  const h = await packHarness(t, {
+    dataDirPrefix: 'desk-baseline-', botDirPrefix: 'desk-baseline-bot-',
+    cfg: { enabled: true, activePack: 'new-b', packsRoot: '' },
+    writeSettings: (path, now) => writeSettings(path, {}, now),
+    start: false,
+  });
+  const dir = join(h.dataDir, 'humanlike-remake');
+  writePack(join(dir, 'packs'), { id: 'old-a', version: '1.0.0' });
+  writePack(join(dir, 'packs'), { id: 'new-b', version: '1.0.0' });
+  const integrity = new RecordIntegrity(resolveIntegrityKey({ dataDir: h.dataDir }));
+  writeFileSync(
+    join(dir, 'composition.json'),
+    JSON.stringify(integrity.sign({
+      formatVersion: 1, primary: 'old-a',
+      extensions: [{ id: 'new-b', enabled: true }], overrides: [],
+    })),
+  );
+  await h.world.start(h.host);
+  const desk = (method: string, args: unknown[] = []): Promise<unknown> =>
+    h.world.webUi().invoke!('desk', method, args);
+  const snap0 = await desk('snapshot') as {
+    facts: { baselineState: string; writable: boolean; pack?: { id: string } };
+    footer: string;
+  };
+  assert.equal(snap0.facts.baselineState, 'anomaly');
+  assert.equal(snap0.facts.writable, false);
+  assert.equal(snap0.facts.pack, undefined);
+  assert.match(snap0.footer, /没有挂载包/);
+
+  // 先看已安装包（内容），再到设置确认重建基线。
+  const { root } = browser(t, 'content', (method, args) => desk(method, args));
+  await waitFor(() => root.querySelectorAll('.bd-packcard').length >= 2, '已安装包列表加载');
+  assert.match(root.querySelector('.bd-footer-left')?.textContent ?? '', /没有挂载包/);
+  await clickHandle(root, '设置');
+  await waitFor(
+    () => [...root.querySelectorAll('button')].some((el) => el.textContent?.includes('确认并重建基线')),
+    '设置出现确认并重建基线',
+  );
+  await clickButton(root, '确认并重建基线');
+
+  // 不刷新浏览器：页脚、挂载包、只读标志与服务端一致。
+  const snap1 = await waitForAsync(async () => {
+    const snap = await desk('snapshot') as typeof snap0;
+    return snap.facts.baselineState === 'ok' && snap.facts.pack?.id === 'old-a' ? snap : undefined;
+  }, '服务端重建后已迁移到 old-a');
+  assert.equal(snap1.facts.writable, true);
+  await waitFor(
+    () => (root.querySelector('.bd-footer-left')?.textContent ?? '').includes('当前包 old-a@1.0.0'),
+    '页脚显示新挂载包',
+  );
+  await waitFor(
+    () => (root.querySelector('.bd-footer-left')?.textContent ?? '').includes('启动基线与记录一致'),
+    '页脚基线恢复正常',
+  );
+  const packsBox = root.querySelector('.bd-drawer--content [data-panel="packs"]') ?? root;
+  await waitFor(
+    () => (packsBox.textContent ?? '').includes('当前包：old-a'),
+    '包列表刷新为新选择',
+  );
+  assert.doesNotMatch(packsBox.textContent ?? '', /只读：/);
+  const list = await desk('call', ['packs', 'list', []]) as {
+    activePack: string; blockedReason: string | null;
+  };
+  assert.equal(list.activePack, 'old-a');
+  assert.equal(list.blockedReason, null);
+});
+
+test('装订台点击已退役第 1 版包不会给出切换成功反馈（135-07）', async (t) => {
+  const h = await mounted(t);
+  const packsRoot = join(h.dataDir, 'humanlike-remake', 'packs');
+  const dir = writePack(packsRoot, { id: 'retired-pack', version: '1.0.0' });
+  writeFileSync(
+    join(dir, 'playbook.yaml'),
+    readFileSync(join(dir, 'playbook.yaml'), 'utf8').replace('schemaVersion: 2', 'schemaVersion: 1'),
+  );
+  const { root } = browser(t, 'content', (method, args) => h.desk(method, args));
+  await waitFor(
+    () => [...root.querySelectorAll('.bd-packcard')]
+      .some((item) => item.querySelector('.bd-packcard-id')?.textContent === 'retired-pack'),
+    '旧版包出现在包列表',
+  );
+  packButton(root, 'retired-pack').click();
+  await waitFor(
+    () => (root.textContent ?? '').includes('无法挂载') || (root.textContent ?? '').includes('选择包被拒'),
+    '界面显示拒绝原因',
+  );
+  assert.equal(h.cfg.activePack, 'humanlike-default');
+  assert.doesNotMatch(root.textContent ?? '', /已把 retired-pack 设为当前包/);
+  assert.equal((await h.snapshot()).facts.pack?.id, 'humanlike-default');
 });
