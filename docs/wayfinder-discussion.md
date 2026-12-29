@@ -1,6 +1,6 @@
 # 单包运行时的裁决与验收示例
 
-本文用五个例子说明[决策图 #69](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/69) 的结论。第 2 版的目标见[规格 #113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。各节的「已有行为」以主干 `5cc1ee4` 为准（当时壳与工坊均为 0.2.1、清单格式为第 1 版；#114 起主干只支持第 2 版）。「已定」表示维护者已选定方案，具体实现进度见各节的任务链接。
+本文用五个例子说明[决策图 #69](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/69) 的结论。第 2 版的目标见[规格 #113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。各节的「已有行为」以主干 `5cc1ee4` 为准（当时壳与工坊均为 0.2.1、清单格式为第 1 版；#114 起主干只支持第 2 版；#80 一节注明为 `303d052`）。「已定」表示维护者已选定方案，具体实现进度见各节的任务链接。
 
 ## 先看五个例子
 
@@ -64,7 +64,7 @@
 
 ## #80　能保留什么，能运行什么
 
-**已有行为（清单第 2 版）。** [共享校验器](../packages/humanlike-playbook-schema/src/validate.ts)目前允许根清单的 `flowz` 和模块的 `bogusField` 通过。给一项状态加 `bogusNested` 则报 `E_STATE_SHAPE@state[0]`。[工坊保存](../packages/cortico-world-humanlike-workshop/src/editor.ts)会校验整包，哪怕只改版本号也会拒绝这份含非法状态的草稿，原文件不变。
+**已有行为（截至 `303d052`、#115 实施前，清单第 2 版）。** 本节记录主干 `303d052` 在 #114 落地后、#115 实施前的行为。[共享校验器](../packages/humanlike-playbook-schema/src/validate.ts)当时允许根清单的 `flowz` 和模块的 `bogusField` 通过。给一项状态加 `bogusNested` 则报 `E_STATE_SHAPE@state[0]`。按 #115，合入后根清单的 `flowz` 与模块的 `bogusField` 都会报 `E_UNKNOWN_FIELD` 并给出修复建议（纯备注请用根/模块顶层 `x-` 前缀）；`bogusNested` 仍报 `E_STATE_SHAPE`。[工坊保存](../packages/cortico-world-humanlike-workshop/src/editor.ts)会校验整包，哪怕只改版本号也会拒绝这份含非法状态的草稿，原文件不变。
 
 **[已定](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/80#issuecomment-8135409721)。编辑保留原文，安装与启用另做校验。** 第 2 版落地时只支持第 2 版，第 1 版退役。这取代了 [#70](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/70#issuecomment-7996715747) 中长期接受第 1 版的安排。安装与启用先核对 `schemaVersion` 和 `hostApi`，再查字段形状。清单版本按整数分档。清单版本不受支持时报 `E_VERSION_SCHEMA`，宿主接口版本不受支持时报 `E_VERSION_HOST`。
 
