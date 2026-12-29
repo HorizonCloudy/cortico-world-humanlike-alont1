@@ -77,7 +77,7 @@ export async function run(context) {
 
 `runState` 只允许出现在第 2 版的 `implementation: pack.run` 实现绑定上。形状严格为 `{name: string, access: "read" | "update"}`，每个工具最多绑定同模块一个已声明的状态。实现绑定继续拒绝声明式工具的 `actions`、`result` 和 `description`，也不借既有 `output` 反推写权限。已有 `output` 与 `runState` 同时声明时拒绝，避免两套输出约定。
 
-**版本边界。** 现行第 1 版校验器按[流程触发与执行 #73](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/73#issuecomment-8014111525)和[调用方与工具可见性 #74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74#issuecomment-8086104982)拒绝根清单或模块清单的 `flows` 和工具声明里的 `callers`，扩展数据里的同名键按数据处理。基线对工具绑定的 `runState` 无专门处理。[#80](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/80#issuecomment-8135409721) 已确定第 2 版落地时退役第 1 版。届时先核对版本，第 1 版包只可查看和原样另存，安装或启用时提示先升级。
+**版本边界。** 清单格式第 1 版已退役，现行校验器只支持第 2 版。文件收集与 YAML 解析后，根清单先检查 `schemaVersion`：非正整数报 `E_ROOT_FIELD`；第 1 版与更高或未知版本报 `E_VERSION_SCHEMA`，并跳过当前版本的逐字段形状校验；此前发现的文件错误（如重复路径或路径越界）仍会一并返回。第 1 版包只可查看，或用 `workshop_export` 的 `verbatim` 按原字节另存为只读备份（不改写、不重签，也不能安装）；`verbatim` 只在整包校验仅剩 `E_VERSION_SCHEMA` 且根清单的 `id`、`version`、`schemaVersion`、`hostApi` 可读时可用，其它错误（包括缺少根清单）报 `E_BUNDLE_PACK`，根清单存在但读不到可用的 `id`、`version`、`schemaVersion`、`hostApi` 时报 `E_BUNDLE_SHAPE`。安装或启用被拒，并提示先升级到第 2 版。第 1 版按[流程触发与执行 #73](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/73#issuecomment-8014111525)和[调用方与工具可见性 #74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74#issuecomment-8086104982)对根/模块清单 `flows` 与工具 `callers` 的显式拒绝随之退场。见[版本及字段规则 #80](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/80#issuecomment-8135409721)与[清单格式第 2 版 #114](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/114)。
 
 ## 原提案的字段与能力
 
