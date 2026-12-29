@@ -206,18 +206,23 @@ function upgradeSpace(t: TestContext): UpgradeSpace {
     }),
   );
   // 旧类型 settings：无签名台账 + 默认包的记忆只读授权（升级后包 id 是默认包）。
-  writeSettings(join(dataDir, 'humanlike-remake', 'settings.json'), {
-    grants: [
-      {
-        packId: DEFAULT_PACK_ID,
-        packVersion: '0.1.0',
-        toolId: 'memory_recall',
-        moduleId: 'memory',
-        scope: sessionScope('sess-a'),
-        level: 'A',
-      },
-    ],
-  });
+  // 授权时间钉在世界 ManualClock 同一时刻，避免偏移时钟下 grantedAt 落到未来。
+  writeSettings(
+    join(dataDir, 'humanlike-remake', 'settings.json'),
+    {
+      grants: [
+        {
+          packId: DEFAULT_PACK_ID,
+          packVersion: '0.1.0',
+          toolId: 'memory_recall',
+          moduleId: 'memory',
+          scope: sessionScope('sess-a'),
+          level: 'A',
+        },
+      ],
+    },
+    new Date('2026-12-29T00:00:00Z'),
+  );
 
   const memory = emptyMemoryData();
   memory.records = [
