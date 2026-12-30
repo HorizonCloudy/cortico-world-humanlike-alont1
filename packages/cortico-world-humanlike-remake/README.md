@@ -263,9 +263,29 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 - A 级授予：工具、会话 id、期限；
 - 导出备份（设置与待确认队列的 JSON）。
 
-面板 RPC 方法：`state`、`pending`、`grants`、`tools`、`confirm`、`deny`、`revoke`、`grant`、`export`、`modules`、`setModule`，以及 #14 的预设与偏好方法 `panel`、`previewPreset`、`applyPreset`、`undoPreset`、`setPanelValue`、`resetPanelValue`（成本预览随 `panel` 返回，不单设 RPC），和 #15 的旧档导入方法 `previewLegacyImport`、`importLegacy`、`rollbackLegacy`（见下节）。写方法都过写权闸；只读时 confirm/deny/revoke/grant/setModule/applyPreset/undoPreset/setPanelValue/resetPanelValue/importLegacy/rollbackLegacy 被拒且不落盘。备份的恢复（restore）推迟到 #27「交付记录与回滚文档」。
+面板 RPC 方法：`state`、`pending`、`grants`、`tools`、`confirm`、`deny`、`revoke`、`grant`、`export`、`modules`、`setModule`，以及 #14 的预设与偏好方法 `panel`、`previewPreset`、`applyPreset`、`undoPreset`、`setPanelValue`、`resetPanelValue`（成本预览随 `panel` 返回，不单设 RPC），#118 的只读启停方法 `moduleViews`、`settingsViews`、`previewModuleChange`，和 #15 的旧档导入方法 `previewLegacyImport`、`importLegacy`、`rollbackLegacy`（见下节）。写方法都过写权闸；只读时 confirm/deny/revoke/grant/setModule/applyPreset/undoPreset/setPanelValue/resetPanelValue/importLegacy/rollbackLegacy 被拒且不落盘。备份的恢复（restore）推迟到 #27「交付记录与回滚文档」。
 
 另有 `receipts` 回执面板（只读，不过写权闸）：`state`（路径、条数、读取错误）、`recent([limit])`（最近若干条，含状态/时间/摘要）、`get(operationId[, sessionId])`（带完整结果正文与错误）。状态标签与壳的 `RECEIPT_STATUS_POLICY` 同一文案；浏览器端产物不能 import 壳代码，改动时两边一起改。
+
+## 启停与依赖（清单第 2 版，#118）
+
+模块可声明四个互不相同的东西，别混用：
+
+- `requires`（模块依赖）：本轮必须先挂载的依赖；缺失或成环拒包，本轮依赖未挂载时依赖方不挂、不补位。
+- `startup`（启动策略）：`{ mode: required }` 必启（显示原因，不能单关，仍须过授权与本轮触发）或 `{ mode: optional, defaultEnabled }` 可选（默认开关）。
+- `group`（同启停组）：同组模块共用一份开关意愿、同开同关；组内 `startup` 模式与默认值必须一致。
+- `usesIfActive`（弱关联）：对方本轮已挂载才配合；不在时本模块照常挂载，不自动拉起、不摘除。与 `requires` 一起查环（先组内缩点、去组内边，再查组间环；自环也拒）。
+- `conflictGroup` 仍只管每轮互斥（按优先级选一个挂载），不表示同启停。
+
+**开关意愿与本轮挂载分开算。** 共享纯函数 `resolveStartup`（在 `humanlike-playbook-schema`）按「声明 + 预设 + 使用者设置里的意愿」算出每模块是否启用与原因；`planTurn` 再按本轮触发、授权与互斥算挂载。用户意愿有三态：`on`（开）、`off`（关）、`default`（跟随默认，即设置档 `modules` 段不写该键）。`defaultEnabled` 显式值与 `enabledBy` 面板 `default` 冲突、同组模式/默认值不一致都会在装包与工坊保存前被拒。
+
+**面板开关的预览与确认（`setModule`）：**
+
+- 参数 `{ key, enabled }` 照旧兼容；也可传 `{ moduleId | key, requested: 'on' | 'off' | 'default' }` 三态意愿，`'default'` 会删掉显式开关回到默认。
+- 纯可选项改动直接写；若会引发**可选项连带停用**，或开启时需要把「用户明确关闭 / 预设未选」的依赖改为开启，先返回 `{ ok: false, needsConfirm: true, saved: false, preview, text }`，**不写盘**；再次调用带 `confirm: true` 时壳重算并**一次写入**（同组各成员意愿一起写）。取消就是不带 `confirm` 不再调用，什么都不会变。
+- 必启链阻止单关（如 `R` 依赖 `A`、`A` 依赖 `D` 时单关 `D`）：`previewModuleChange` 返回 `blocked: true`、`blockedPath: ['R', 'A', 'D']`（展示 `R → A → D`）；`setModule` 直接报错拒绝，任何一项都不变。
+- 自动拉起的依赖不写进显式设置（不冒充「用户明确保留」）：仍有人需要时保留、无人需要且非必启非明确开启时随之停。
+- 只读视图：`moduleViews`（或 `panel` 的 `moduleViews`）每项 `{ moduleId, requested, effective, reasons, dependents }`；`settingsViews`（或 `panel` 的 `settingsViews`）每项 `{ fieldRef, fieldSchema, defaultValue, effectiveValue, source, editable }`，`source` 只有 `user` / `default`。`humanlike_list` 与 `humanlike_exec` 对停用、依赖未挂载的回执与提示走同一判据与同一文案（`requiresUnmetHint`）。
 
 ## 写权（#7）
 

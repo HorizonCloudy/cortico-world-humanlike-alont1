@@ -229,7 +229,8 @@ function mount(ctx) {
     '停用后不再挂载模块，保留档案和授权记录。若显示「预设未选」，可到「设置」里的「场景与面板」切换预设。',
   );
   const modulesList = ui.h('div');
-  modulesSection.append(modulesList);
+  const moduleConfirmBox = ui.h('div');
+  modulesSection.append(modulesList, moduleConfirmBox);
 
   // #14：八预设与面板偏好。预设只改有效选择，切换前先预览，确认后可撤销。
   const scenesSection = ui.section(
@@ -498,8 +499,41 @@ function mount(ctx) {
     for (const line of lines) migrationList.append(ui.placeholder(line));
   }
 
+  // #118 启停连带确认：壳返回 needsConfirm 时不落盘，面板渲染「确认变更 / 取消」；取消只清提示、不写盘。
+  function renderModuleConfirm(item, previewText) {
+    moduleConfirmBox.replaceChildren();
+    const box = ui.rowbar();
+    box.append(ui.placeholder(previewText || `变更 ${item.key} 会影响其它模块，确认后继续？`));
+    const confirmButton = ui.button('确认变更', {
+      size: 'sm',
+      variant: 'primary',
+      onClick: () =>
+        act(confirmButton, async () => {
+          const result = await call('setModule', [
+            { key: item.key, enabled: !item.enabled, confirm: true },
+          ]);
+          if (result && result.ok === false) {
+            showError(result.text || '未保存：变更被阻止。');
+            return;
+          }
+          showOk(result && result.text ? result.text : `${item.key} 已${item.enabled ? '停用' : '启用'}`);
+          await load();
+        }),
+    });
+    const cancelButton = ui.button('取消', {
+      size: 'sm',
+      onClick: () => {
+        moduleConfirmBox.replaceChildren();
+        showOk('已取消，模块开关与设置均未改动。');
+      },
+    });
+    box.append(confirmButton, cancelButton);
+    moduleConfirmBox.append(box);
+  }
+
   function renderModules(list) {
     modulesList.replaceChildren();
+    moduleConfirmBox.replaceChildren();
     if (list.length === 0) {
       modulesList.append(ui.placeholder('当前包没有可停用的模块。'));
       return;
@@ -525,7 +559,11 @@ function mount(ctx) {
         size: 'sm',
         onClick: () =>
           act(toggle, async () => {
-            await call('setModule', [{ key: item.key, enabled: !item.enabled }]);
+            const result = await call('setModule', [{ key: item.key, enabled: !item.enabled }]);
+            if (result && result.needsConfirm === true) {
+              renderModuleConfirm(item, result.text);
+              return;
+            }
             showOk(`${item.key} 已${item.enabled ? '停用' : '启用'}`);
             await load();
           }),

@@ -22,7 +22,7 @@ import {
   metaTextLength,
   type PackMeta,
 } from './meta.ts'
-import { panelEntries } from './panel.ts'
+import { panelDefaults, panelEntries } from './panel.ts'
 import {
   MACHINE_STATE_PREFIX,
   machineStateDeclaration,
@@ -97,7 +97,7 @@ import {
 } from './templates.ts'
 import type { ErrorCode, FileKind, InjectionChannel } from './constants.ts'
 import { utf8Length } from './measure.ts'
-import { requiresIssues } from './requires.ts'
+import { startupGraphIssues, type ModuleStartup } from './startup.ts'
 import type {
   HostApi,
   ImplementationInfo,
@@ -125,6 +125,8 @@ interface RootInfo {
   playbook: Playbook
   modulePaths: string[]
   panelKeys: Set<string>
+  panelPath: string | undefined
+  panelDefaultsMap: ReadonlyMap<string, unknown>
   codeFiles: Set<string>
   scriptFiles: Set<string>
   uiFiles: Set<string>
@@ -685,6 +687,7 @@ function validateModules(
   const { modulePaths: paths, panelKeys, codeFiles, uiFiles } = root
   const modules: ModuleManifest[] = []
   const moduleIds = new Set<string>()
+  const moduleFiles: Record<string, string> = {}
   const toolIds = new Set<string>()
   // 事件名跨模块唯一：同一包里任何一个模块声明过就不再允许重复。
   const eventNames = new Set<string>()
@@ -772,6 +775,28 @@ function validateModules(
     const declarations = new Map(state.map((item) => [item.name, item] as const))
 
     const requires = validateIdList(doc.requires, 'requires', path, ERROR_CODES.REQUIRES_SHAPE, ctx)
+    const usesIfActive =
+      doc.usesIfActive === undefined
+        ? []
+        : validateIdList(doc.usesIfActive, 'usesIfActive', path, ERROR_CODES.REQUIRES_SHAPE, ctx)
+    if (moduleId !== '') moduleFiles[moduleId] = path
+
+    const startup = validateStartupSpec(
+      doc.startup,
+      enabledBy,
+      root.panelDefaultsMap,
+      path,
+      root.panelPath,
+      ctx,
+    )
+    let group: string | undefined
+    if (doc.group !== undefined) {
+      if (typeof doc.group !== 'string' || doc.group.trim() === '') {
+        ctx.add(ERROR_CODES.GROUP_CONFLICT, 'group（同启停组）必须是非空字符串', path, 'group')
+      } else {
+        group = doc.group
+      }
+    }
 
     let moduleCode: string | undefined
     if (doc.code !== undefined) {
@@ -916,6 +941,9 @@ function validateModules(
       ...(enabledBy === undefined ? {} : { enabledBy }),
       ...(reads.length === 0 ? {} : { reads }),
       ...(requires.length === 0 ? {} : { requires }),
+      ...(usesIfActive.length === 0 ? {} : { usesIfActive }),
+      ...(startup === undefined ? {} : { startup }),
+      ...(group === undefined ? {} : { group }),
       ...(moduleCode === undefined ? {} : { code: moduleCode }),
       ...(moduleUi === undefined ? {} : { ui: moduleUi }),
       ...(moduleUiScript === undefined ? {} : { uiScript: moduleUiScript }),
@@ -951,23 +979,22 @@ function validateModules(
     }
   }
 
-  // 依赖图在所有模块读完后统一判定：缺失与成环都是包级错误，不留给运行期。
-  for (const issue of requiresIssues(modules)) {
-    if (issue.kind === 'missing') {
-      ctx.add(
-        ERROR_CODES.REQUIRES_MISSING,
-        `模块 ${issue.moduleId} 依赖的模块不存在：${issue.detail.join('、')}`,
-        paths[0],
-        'requires',
-      )
-    } else {
-      ctx.add(
-        ERROR_CODES.REQUIRES_CYCLE,
-        `模块依赖成环：${issue.detail.join(' → ')}`,
-        paths[0],
-        'requires',
-      )
-    }
+  // 依赖图在所有模块读完后统一判定：缺失、合并环（含组缩点）与组冲突都是包级错误，不留给运行期。
+  for (const issue of startupGraphIssues(modules, {
+    defaults: root.panelDefaultsMap,
+    panelFile: root.panelPath,
+    moduleFiles,
+    ...(paths[0] === undefined ? {} : { defaultModuleFile: paths[0] }),
+  })) {
+    ctx.issues.push({
+      code: issue.code,
+      message: issue.message,
+      ...(issue.file === undefined ? {} : { file: issue.file }),
+      field: issue.field,
+      severity: 'error',
+      relatedIds: [...issue.moduleIds],
+      remedy: issue.remedy,
+    })
   }
 
   // 声明式 UI（#55）：全部模块读完后统一解析绑定。
@@ -1001,10 +1028,10 @@ function validateModules(
   return modules
 }
 
-/** 可选字符串 id 列表（reads / requires 共用）：去重、非空、报形状错误。 */
+/** 可选字符串 id 列表（reads / requires / usesIfActive 共用）：去重、非空、报形状错误。 */
 function validateIdList(
   value: unknown,
-  field: 'reads' | 'requires',
+  field: 'reads' | 'requires' | 'usesIfActive',
   file: string,
   shapeCode: ErrorCode,
   ctx: Ctx,
@@ -1027,6 +1054,72 @@ function validateIdList(
     out.push(item)
   }
   return out
+}
+
+/**
+ * startup 声明（#76）：封闭键表 mode / defaultEnabled；optional 的 defaultEnabled 省略时按 true。
+ * 显式写出的 defaultEnabled 若与 enabledBy 面板 default 冲突，指出两处位置并拒包。
+ */
+function validateStartupSpec(
+  value: unknown,
+  enabledBy: string | undefined,
+  panelDefaultsMap: ReadonlyMap<string, unknown>,
+  file: string,
+  panelFile: string | undefined,
+  ctx: Ctx,
+): ModuleStartup | undefined {
+  if (value === undefined) return undefined
+  const bad = (message: string, field: string): undefined => {
+    ctx.issues.push({
+      code: ERROR_CODES.STARTUP_SHAPE,
+      message,
+      file,
+      field,
+      severity: 'error',
+      remedy: '写成 startup: { mode: required } 或 startup: { mode: optional, defaultEnabled: true/false }。',
+    })
+    return undefined
+  }
+  if (!isRecord(value)) return bad('startup 必须是对象', 'startup')
+  for (const key of Object.keys(value)) {
+    if (key !== 'mode' && key !== 'defaultEnabled') {
+      return bad(`startup 不支持字段「${key}」，只接受 mode 与 defaultEnabled`, `startup.${key}`)
+    }
+  }
+  if (value['mode'] !== 'required' && value['mode'] !== 'optional') {
+    return bad('startup.mode 只能是 required（必启）或 optional（可选）', 'startup.mode')
+  }
+  if (value['mode'] === 'required') {
+    if (value['defaultEnabled'] !== undefined && value['defaultEnabled'] !== true) {
+      return bad('必启模块（mode: required）不能设置 defaultEnabled: false', 'startup.defaultEnabled')
+    }
+    return { mode: 'required' }
+  }
+  if (value['defaultEnabled'] !== undefined && typeof value['defaultEnabled'] !== 'boolean') {
+    return bad('startup.defaultEnabled 必须是布尔值（true 或 false）', 'startup.defaultEnabled')
+  }
+  const defaultEnabled = value['defaultEnabled'] === undefined ? true : value['defaultEnabled']
+  if (
+    value['defaultEnabled'] !== undefined &&
+    enabledBy !== undefined &&
+    typeof panelDefaultsMap.get(enabledBy) === 'boolean' &&
+    panelDefaultsMap.get(enabledBy) !== defaultEnabled
+  ) {
+    const panelLoc = `${panelFile ?? 'panel'} 的 ${enabledBy}.default`
+    const moduleLoc = `${file} 的 startup.defaultEnabled`
+    ctx.issues.push({
+      code: ERROR_CODES.STARTUP_SHAPE,
+      file,
+      field: 'startup.defaultEnabled',
+      severity: 'error',
+      fieldPath: ['startup', 'defaultEnabled'],
+      relatedIds: [`${file}#startup.defaultEnabled`, `${panelFile ?? 'panel'}#${enabledBy}.default`, enabledBy],
+      message: `defaultEnabled（${String(defaultEnabled)}）与面板 default（${String(panelDefaultsMap.get(enabledBy))}）不一致：位置一 ${moduleLoc}，位置二 ${panelLoc}`,
+      remedy: `把 ${moduleLoc} 与 ${panelLoc} 改成同一个布尔值（两者只能留一处说法，或改成一致）。`,
+    })
+    return { mode: 'optional', defaultEnabled }
+  }
+  return { mode: 'optional', defaultEnabled }
 }
 
 /** reads：每个键都必须存在，且必须是合法面板键。 */
@@ -1872,7 +1965,16 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     ...(templates.length === 0 ? {} : { templates }),
     testsSyntax,
   }
-  return { playbook, modulePaths, panelKeys, codeFiles, scriptFiles, uiFiles }
+  return {
+    playbook,
+    modulePaths,
+    panelKeys,
+    panelPath,
+    panelDefaultsMap: panelDefaults(files, panelPath),
+    codeFiles,
+    scriptFiles,
+    uiFiles,
+  }
 }
 
 export function validatePack(source: PackSource, options: ValidateOptions): ValidationResult {

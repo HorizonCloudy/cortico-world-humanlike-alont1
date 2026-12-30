@@ -164,7 +164,10 @@ const PANEL_METHODS: Readonly<Record<string, PanelMethod>> = {
   },
   setModule: {
     write: true,
-    run: (service, env, args) => service.setModule(args, env.pack(), env.moduleKeys(), env.moduleOwner),
+    run: (service, env, args) =>
+      env.moduleChange !== undefined
+        ? env.moduleChange(args)
+        : service.setModule(args, env.pack(), env.moduleKeys(), env.moduleOwner),
   },
 };
 

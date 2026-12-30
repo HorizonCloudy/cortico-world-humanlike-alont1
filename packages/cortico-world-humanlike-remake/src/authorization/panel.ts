@@ -14,6 +14,10 @@ export const AUTHORIZATION_PANEL = 'authorization';
  */
 export const PRESET_PANEL_METHOD_NAMES = [
   'panel',
+  // #118 启停意愿：只读视图与开关变更预览（不写盘）。
+  'moduleViews',
+  'settingsViews',
+  'previewModuleChange',
   'previewPreset',
   'applyPreset',
   'undoPreset',
@@ -71,6 +75,8 @@ export interface PanelEnvironment {
   readonly moduleBlocked: (moduleId: string) => string | undefined;
   /** 写权不在本世界时抛错。 */
   readonly assertWritable: () => void;
+  /** #118 启停感知的模块开关入口：设置后走壳按包声明与依赖重算并一次写入。 */
+  readonly moduleChange?: (args: unknown[]) => unknown;
 }
 
 /** A 级授予的参数：范围必须显式给会话，不默认全放行。 */
