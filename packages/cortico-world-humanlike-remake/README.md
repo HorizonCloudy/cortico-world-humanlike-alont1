@@ -292,18 +292,18 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 
 第 2 版 `pack.run` 工具在「写受审代码」之外有两条受控状态/数据通道，详细设计见 `docs/author-sdk.md`（相对仓库根）与 `packages/humanlike-playbook-schema/src/sdk.ts`：
 
-- **`runState`（受控状态替换）**：在 `tools` 的 `pack.run` 绑定上写 `runState: { name, access: read | update }`（严格只允许 `name`、`access` 两个键，每工具一个，与 `output` 互斥）。`name` 必须是本模块 `state` 里已声明的名字，不能跨模块或换名。校验期要求 `permissions` 覆盖 `session.read.<模块>`（update 还需 `state.write.<模块>`）。声明了 `runState` 的工具按声明权限的最宽项判授权级别（与声明式工具同口径）：只读绑定判 A 级（会话授权），update 绑定判 B 级（启用期确认一次）；未声明 `runState` 的旧 `pack.run` 工具仍判 C 级不变。
+- **`runState`（受控状态替换）**：在 `tools` 的 `pack.run` 绑定上写 `runState: { name, access: read | update }`（严格只允许 `name`、`access` 两个键，每工具一个，与 `output` 互斥）。`name` 必须是本模块 `state` 里已声明的名字，不能跨模块或换名。校验期要求 `permissions` 覆盖 `session.read.<模块>`（update 还需 `state.write.<模块>`）。数据授权取声明权限中的最高级别。例如，只读会话数据用 A 级，写自身状态用 B 级。模型每次实际执行包代码都要用户在面板确认。初次使用时，先确认数据权限，下一次请求再确认本次执行。已有有效 A/B 级授权时只问本次执行。原本就需要 C 级的工具只确认一次。
   - 传给包代码的 `context.state.value` 是启动前读出的只读快照：缺作用域轴、未授权读、墓碑压制、当前范围不可见或存档损坏都会在代码启动前按**确定失败**拒绝，不拿默认值当初值；合法范围内首次未建档给声明默认值（不预写盘）。
   - `run` 返回值**只接受** `{ op: "keep", text? }` 或 `{ op: "replace", value }`（标量值，严格只允许对应键）：`read` 绑定返回 `replace`、多余键、字符串伪 JSON、非标量 value 均拒收且不写状态，按启动后失败落「结果未知」。
-  - 提交时壳同步复核写权（`writeThrough`）、模块未停用、包哈希未变与旧值版本 `at`（并发替换时后提交的旧快照因版本过期被拒，不覆盖新值）；数值沿用声明的 min/max 夹取并回报夹取说明，状态经原 `DeclarativeStateStore.write` 签名、封装与通知路径保存。同一 `operationId` 或内容重复投递（含重启后重投）由回执账本去重，不重复写状态。
-- **`context.data`（每包 data 空间）**：`pack.run` 工具调用时沙箱内都有 `context.data` 四方法（启用检查只有 `{ panel }`，不给 `state` 或 `data`）：
+  - 返回前，壳复核授权、谈话范围、工作场景、写权、模块、包内容及状态的时间戳和原值。期间换人、撤销授权或面板改值时，壳丢弃迟到的结果；数值沿用声明的 min/max 夹取并回报夹取说明，状态经原 `DeclarativeStateStore.write` 签名、封装与通知路径保存。同一 `operationId` 或内容重复投递（含重启后重投）由回执账本去重，不重复写状态。
+- **`context.data`（每包 data 空间）**：`pack.run` 工具调用时可使用 `context.data` 四方法（启用检查只有 `{ panel }`，不给 `state` 或 `data`）：
   - `get(key)` / `list()`：读当前谈话面作用域内可见的档案值（文本原样返回文本、JSON 返回深冻结副本）与键列表；
   - `set(key, value)`：写文本或纯 JSON（单条 ≤ 16 KiB）；
   - `delete(key)`：删除当前作用域内档案。
   - 隔离与归属：存储在独立的 `data-space/<包 id>/` 目录（不与模块状态目录混用），按包隔离、包内模块互通（例如模块 A 写的档案模块 B 能读），档案记录里记 `writtenBy`（写入模块 id）与时间；壳按当前请求的 `pack / group / private / session / person` 实际轴自动划作用域，换会话、换群、换人互不可见，并经数据面 `decide` 判定工作场景裁剪。
-  - 权限：`get`/`list` 需声明覆盖 `session.read.<模块>` 且有效授权级别 ≥ A；`set` 需 `state.write.<模块>` 且级别 ≥ B；`delete` 需 `data.delete.<模块>` 且本次为已焚毁令牌的 C 级逐次确认。权限不足时沙箱内同步抛错、壳提交端二次复核，绝不落盘。
-  - 上限与失败：壳硬上限 `SDK_DATA_LIMITS`（键长 64、单条 16 KiB、每作用域 200 条、每作用域 512 KiB、单次最多暂存 1000 条操作），超限拒绝。沙箱先读快照并暂存 `dataOps`，`run` 成功后由壳先全量预检再统一原子写文件；启动后任何写入失败按**结果未知**处理、不回滚不重试。
-- **沙箱传输安全**：子进程上下文从 `argv` 改为 **stdin** 传入（状态/data 快照不进进程列表命令行），子进程协议结果与包代码 `console.log` 分流；worker 与子进程都在沙箱内反序列化后递归深冻结上下文再调用 `run(context)`，返回值与 `dataOps` 回传后仍按不可信输入由壳复核。工坊校验与壳安装/加载共用同一 `validatePack`，保存闸自动拦截非法 `runState`。
+  - 权限：`get`/`list` 需声明覆盖 `session.read.<模块>` 且有效授权级别 ≥ A；`set` 需 `state.write.<模块>` 且级别 ≥ B；`delete` 需 `data.delete.<模块>` 且本次为已焚毁令牌的 C 级逐次确认。权限不足时数据端口同步报错，壳在提交前再次复核。
+  - 上限与失败：壳硬上限 `SDK_DATA_LIMITS`（键长 64、单条 16 KiB、每作用域 200 条、每作用域 512 KiB、单次最多暂存 1000 条操作），超限拒绝。数据端口先读快照并暂存 `dataOps`。`run` 成功后，壳先预检全部变更，再分别写入状态和数据文件。写入失败时返回**结果未知**，已写入的文件不会自动回滚，请勿自动重试。
+- **执行环境**。子进程从标准输入接收上下文，命令行里不带状态和档案。协议结果与包代码日志分开传输。worker 和子进程都在调用 `run(context)` 前递归冻结上下文，回传的结果与 `dataOps` 由壳复核。worker 只提供有限的故障隔离。两档的具体限制见源码仓库的 `docs/adr/0010-isolation-default-to-block.md`。工坊校验与壳安装/加载共用同一 `validatePack`，保存闸自动拦截非法 `runState`。
 
 ## 写权（#7）
 

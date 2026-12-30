@@ -5,10 +5,10 @@
  * - 入口只从 module.code 取，经 resolveReviewedEntry 的 realpath / 符号链接 / 类型守卫；
  * - runReviewed 在加载前复核整张模块图的 sha256；
  * - 隔离级别仍由用户选：block 不跑，没确认过（needsPrompt）也不跑；
- * - 传给包代码的只有 panel 只读值加本次的 tool 与 args，没有宿主对象、密钥与网络。
+ * - 工具调用在 panel、tool 与 args 之外可用受控的 data 端口，绑定 runState 时还可读 state 快照。
  *
- * 包代码只做计算。写状态由同一条工具声明的声明式动作与规则负责，
- * 由 implementationWithRules 在本实现之后执行，这里不开第二条写路径。
+ * 包代码提出变更，壳通过 SDK 端口复核并提交。绑定上的声明式动作与规则由
+ * implementationWithRules 在本实现之后执行。worker 只提供有限的故障隔离。
  *
  * 失败语义：
  * - 跑之前就拒（隔离级别、参数、入口、清单）：确定失败、没有副作用，允许换 operationId 重试；
@@ -40,7 +40,8 @@ export interface PackCodeSdkPorts {
     | { readonly ok: false; readonly reason: string };
   /**
    * run 成功返回之后调用：严格解析返回值与 dataOps，全量预检后在写权闸内提交。
-   * 任何越权、非法形状、版本过期或写入失败都抛 IndeterminateExecutionError（结果未知，不提交半份）。
+   * 越权、非法形状或版本过期均在写入前拦截。写入失败抛 IndeterminateExecutionError，
+   * 已写入的文件不会自动回滚，不能据此重试。
    * text 为空时由本实现按旧规则把 output 转文本；dataSummary 非空时附上 data 变更摘要。
    */
   commit(input: { readonly output: unknown; readonly dataOps?: unknown }): {

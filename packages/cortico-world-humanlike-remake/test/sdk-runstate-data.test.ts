@@ -12,11 +12,12 @@ import {
 import { readPackDirectory } from '../src/index.ts';
 import { HumanlikeRemakeWorld } from '../src/world.ts';
 import { contentHashOf } from '../src/reviewed/manifest.ts';
+import { ManualClock } from './helpers/clock.ts';
 import { SESSION_A, SENDER_A, askPrivate, invokePanel } from './helpers/default-pack.ts';
 import { packHarness, type PackHarness } from './helpers/pack-harness.ts';
 import { writePack } from './helpers/pack.ts';
 import { writeWritableGate } from './helpers/pack-harness.ts';
-import { ask, callExec, isFailed, PACKAGE_DIR, textOf } from './helpers/world.ts';
+import { ask, callExec, callList, isFailed, PACKAGE_DIR, textOf } from './helpers/world.ts';
 
 const PACK = 'sdk-state-pack';
 const VERSION = '0.1.0';
@@ -58,11 +59,12 @@ const CODE = [
   '    if (args.waitMs) await new Promise((r) => setTimeout(r, args.waitMs));',
   '    return { op: "replace", value: before + (args.delta ?? 2) };',
   '  }',
-  '  if (id === "peek_bond") { if (args.empty) return { op: "keep" }; return { op: "keep", text: "bond=" + context.state.value }; }',
+  '  if (id === "peek_bond") { if (args.waitMs) await new Promise((r) => setTimeout(r, args.waitMs)); if (args.empty) return { op: "keep" }; return { op: "keep", text: "bond=" + context.state.value }; }',
   '  if (id === "try_replace") return { op: "replace", value: args.value ?? 88 };',
   '  if (id === "try_replace_with_write_perm") return { op: "replace", value: args.value ?? 99 };',
-  '  if (id === "unbound_replace") return { op: "replace", value: 777 };',
+  '  if (id === "unbound_replace") return args.keys ? Object.keys(context) : { op: "replace", value: 777 };',
   '  if (id === "bad_output") {',
+  '    if (args.kind === "omitted") return { op: "replace", value: 88, extra: undefined };',
   '    if (args.kind === "extra") return { op: "replace", value: 88, extra: 1 };',
   '    if (args.kind === "missing") return { op: "replace" };',
   '    if (args.kind === "string") return "{\\"op\\":\\"replace\\",\\"value\\":66}";',
@@ -120,6 +122,7 @@ const OTHER_CODE = [
 ].join('\n');
 
 interface HarnessOpts {
+  readonly clock?: ManualClock;
   readonly code?: string;
   readonly stateScope?: readonly string[];
   readonly isolation?: 'worker' | 'subprocess';
@@ -137,7 +140,7 @@ function packSpec(options: HarnessOpts = {}) {
         inject: ['tool_receipt'],
         code: CODE_FILE,
         state: [
-          { name: 'bond', type: 'number', default: 0, min: 0, max: 100, scope: [...(options.stateScope ?? SCOPE_PERSON_SESSION)] },
+          { name: 'bond', type: 'number', default: 0, min: 0, max: 100, panel: true, scope: [...(options.stateScope ?? SCOPE_PERSON_SESSION)] },
         ],
         tools: [
           { id: 'inc_bond', implementation: PACK_IMPLEMENTATION, permissions: ['session.read.garden', 'state.write.garden'], runState: { name: 'bond', access: 'update' } },
@@ -180,6 +183,7 @@ async function sdkHarness(t: TestContext, options: HarnessOpts = {}): Promise<Pa
     cfg: { enabled: true, activePack: PACK, packsRoot: '' },
     writeSettings: () => {},
     start: false,
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
   });
   writePack(join(h.dataDir, 'humanlike-remake', 'packs'), packSpec(options));
   h.world.refresh();
@@ -210,14 +214,20 @@ async function confirmToolOnce(h: PackHarness, toolId: string): Promise<void> {
 }
 
 async function runAuthorized(h: PackHarness, toolId: string, args: Record<string, unknown> = {}, session = SESSION_A): Promise<string> {
-  const first = await execTool(h, MODULE, toolId, args, session);
-  if (!isFailed(first)) return textOf(first);
-  const pending = (await invokePanel(h, 'pending')) as Array<{ id: string; tool: { toolId: string }; status: string }>;
-  const req = pending.find((item) => item.tool.toolId === toolId && item.status === 'pending');
-  if (req === undefined) return textOf(first);
-  await invokePanel(h, 'confirm', [req.id]);
-  const second = await execTool(h, MODULE, toolId, args, session);
-  return textOf(second);
+  // 数据许可与本次模型执行是两项独立确认。未绑定或本就需要 C 的工具只会问一次。
+  for (let i = 0; i <= 2; i++) {
+    const result = await execTool(h, MODULE, toolId, args, session);
+    if (!isFailed(result) || !textOf(result).includes('未授权') || i === 2) return textOf(result);
+    await confirmToolOnce(h, toolId);
+  }
+  assert.fail('包代码确认次数超出预期');
+}
+
+async function allowNextRun(h: PackHarness, toolId: string, session = SESSION_A): Promise<void> {
+  const ask = await execTool(h, MODULE, toolId, {}, session);
+  assert.ok(isFailed(ask), textOf(ask));
+  assert.match(textOf(ask), /未授权.*C 级/);
+  await confirmToolOnce(h, toolId);
 }
 
 function dataSpaceFiles(h: PackHarness): string[] {
@@ -230,7 +240,7 @@ function dataSpaceFiles(h: PackHarness): string[] {
 }
 
 for (const isolation of ['worker', 'subprocess'] as const) {
-  test(`[${isolation}] runState 基础闭环：B 级写授权一次后多次 replace，A 级读授权 keep 不改状态`, async (t) => {
+  test(`[${isolation}] runState 数据授权保留，模型每次运行包代码仍需单独确认`, async (t) => {
     const h = await sdkHarness(t, { isolation });
 
     // 1. A 级只读 runState 工具（peek_bond）：初值读声明默认 0，首次不落盘。
@@ -246,19 +256,92 @@ for (const isolation of ['worker', 'subprocess'] as const) {
     assert.equal(bReq.level, 'B', `声明 session.read + state.write 的 runState 工具应判 B 级，实际 ${bReq.level}`);
     await invokePanel(h, 'confirm', [bReq.id]);
 
+    await allowNextRun(h, 'inc_bond');
     const inc1 = await execTool(h, MODULE, 'inc_bond', { delta: 2 });
     assert.ok(!isFailed(inc1) && !textOf(inc1).includes('结果未知'), textOf(inc1));
-     assert.match(textOf(inc1), /已更新为 2/, textOf(inc1));
+    assert.match(textOf(inc1), /已更新为 2/, textOf(inc1));
 
-    // 第二次不再弹授权，直接成功加到 4；A 级 read 绑定读到 4。
+    // B 级数据许可仍在，但下一次模型调用必须先确认新的 C 级请求。
+    await allowNextRun(h, 'inc_bond');
     const inc2 = await execTool(h, MODULE, 'inc_bond', { delta: 2 });
-     assert.ok(!isFailed(inc2), textOf(inc2));
-
-      
+    assert.match(textOf(inc2), /已更新为 4/);
+    await allowNextRun(h, 'peek_bond');
     // keep 不带 text 也能正常返回且不写状态。
     const k = await runAuthorized(h, 'peek_bond', { empty: true });
     assert.ok(!isFailed(k) && k.length > 0, k);
     assert.match(await runAuthorized(h, 'peek_bond'), /bond=4/);
+  });
+
+  test(`[${isolation}] 传输前拒收值为 undefined 的额外键，不能丢键后替换状态`, async (t) => {
+    const h = await sdkHarness(t, { isolation });
+    assert.match(await runAuthorized(h, 'bad_output', { kind: 'omitted' }), /未知/);
+    assert.match(await runAuthorized(h, 'peek_bond'), /bond=0/);
+  });
+
+  test(`[${isolation}] 面板同毫秒更改原值，拒绝用迟到的替换覆盖它`, async (t) => {
+    const h = await sdkHarness(t, { isolation, clock: new ManualClock(new Date()) });
+    const scope = {
+      pack: PACK, location: { kind: 'private', id: 'u-a' }, session: SESSION_A, subject: 'u-a',
+    };
+    const set = (value: number) => h.world.webUi().invoke!('state', 'set', [
+      { module: MODULE, name: 'bond', value, scope },
+    ]);
+    await set(1);
+    await runAuthorized(h, 'inc_bond', { delta: 0 });
+    // 让面板的两次写入和调用的起点都落在同一个时钟刻度。
+    await set(1);
+    await allowNextRun(h, 'inc_bond');
+    const slow = execTool(h, MODULE, 'inc_bond', { delta: 8, waitMs: 150 });
+    await set(43);
+    assert.match(textOf(await slow), /旧值版本/);
+    assert.match(await runAuthorized(h, 'peek_bond'), /bond=43/);
+  });
+
+  test(`[${isolation}] 同一会话换了发言人，旧建议不能写入，也不能转给新发言人`, async (t) => {
+    const h = await sdkHarness(t, { isolation, stateScope: ['group', 'session', 'person'] });
+    const group = 'group:g1';
+    const say = (openid: string) =>
+      ask(h.host, '你好', { sessionKey: group, senderKey: group, meta: { sender: { openid } } });
+    await say('u-a');
+    assert.match(await runAuthorized(h, 'inc_bond', { delta: 1 }, group), /更新为 1/);
+    await allowNextRun(h, 'inc_bond', group);
+    const slow = execTool(h, MODULE, 'inc_bond', { delta: 8, waitMs: 150 }, group);
+    await say('u-b');
+    assert.match(textOf(await slow), /范围.*变化/);
+    assert.match(await runAuthorized(h, 'peek_bond', {}, group), /bond=0/);
+    await say('u-a');
+    assert.match(await runAuthorized(h, 'peek_bond', {}, group), /bond=1/);
+  });
+
+  test(`[${isolation}] 同范围续聊或别的会话来信不打断提交，切到工作场景则拒绝`, async (t) => {
+    const h = await sdkHarness(t, { isolation });
+    await runAuthorized(h, 'inc_bond', { delta: 1 });
+    await allowNextRun(h, 'inc_bond');
+    const ok = execTool(h, MODULE, 'inc_bond', { delta: 2, waitMs: 150 });
+    await askPrivate(h, '接着说');
+    await ask(h.host, '早', { sessionKey: 'group:else', senderKey: 'group:else', meta: { sender: { openid: 'u-b' } } });
+    assert.match(textOf(await ok), /更新为 3/);
+    await allowNextRun(h, 'inc_bond');
+    const blocked = execTool(h, MODULE, 'inc_bond', { delta: 8, waitMs: 150 });
+    await askPrivate(h, '请帮忙写一个单元测试');
+    assert.match(textOf(await blocked), /场景.*变化/);
+    await askPrivate(h, '晚安');
+    assert.match(await runAuthorized(h, 'peek_bond'), /bond=3/);
+  });
+
+  test(`[${isolation}] 运行中撤销读权限，不再交付 keep 的旧内容`, async (t) => {
+    const h = await sdkHarness(t, { isolation });
+    await runAuthorized(h, 'inc_bond', { delta: 2 });
+    assert.match(await runAuthorized(h, 'peek_bond'), /bond=2/);
+    await allowNextRun(h, 'peek_bond');
+    const reading = execTool(h, MODULE, 'peek_bond', { waitMs: 150 });
+    const state = await invokePanel(h, 'state') as { grants: Array<{ key: string; tool: { toolId: string }; level: string }> };
+    const read = state.grants.find((g) => g.tool.toolId === 'peek_bond' && g.level === 'A');
+    assert.ok(read);
+    await invokePanel(h, 'revoke', [read.key]);
+    const result = textOf(await reading);
+    assert.match(result, /撤销/);
+    assert.doesNotMatch(result, /bond=2/);
   });
 
   test(`[${isolation}] runState 上下文深冻结与封闭键：只有声明允许的键，没有 env/log/secret/句柄`, async (t) => {
@@ -280,8 +363,8 @@ for (const isolation of ['worker', 'subprocess'] as const) {
     assert.equal(info['hasSignal'], false);
 
     // 未绑定 runState 的普通 pack.run 工具运行时多 data 端口、无 state 键（读不到 context.state）。
-    const unbound = await execTool(h, MODULE, 'unbound_replace');
-    assert.ok(!textOf(unbound).includes('结果未知'), textOf(unbound));
+    const unbound = await runAuthorized(h, 'unbound_replace', { keys: true });
+    assert.ok(unbound.includes(JSON.stringify(REVIEWED_TOOL_RUNTIME_KEYS)), unbound);
   });
 }
 
@@ -333,9 +416,11 @@ test('旧值版本过期：两个并发 replace 基于同一快照，后提交�
   const h = await sdkHarness(t);
   await runAuthorized(h, 'inc_bond', { delta: 1, waitMs: 0 }); // 先完成 B 授权，初值变 1
 
-  // 并发发起：快者 30ms 后提交 +7，慢者 160ms 后基于旧快照提交 +5。
+  // 并发发起：先启动慢调用，再确认快调用，两次各自消费一次执行许可。
+  await allowNextRun(h, 'inc_bond');
+  const slow = execTool(h, MODULE, 'inc_bond', { delta: 5, waitMs: 500 });
+  await allowNextRun(h, 'inc_bond');
   const fast = execTool(h, MODULE, 'inc_bond', { delta: 7, waitMs: 30 });
-  const slow = execTool(h, MODULE, 'inc_bond', { delta: 5, waitMs: 160 });
   const [fastOut, slowOut] = await Promise.all([fast, slow]);
 
   const texts = [textOf(fastOut), textOf(slowOut)];
@@ -411,28 +496,28 @@ test('context.data 四操作：文本/JSON 原样存取、list、delete、包内
   assert.ok(!afterDel.keys.includes('note'), 'list 里也不再含 note');
 });
 
-test('context.data 权限分级生效：A 级只能读不能写/删，B 级能写不能删', async (t) => {
+test('context.data 仍按声明限制读写，包代码的 C 级执行许可不额外授予写入或删除', async (t) => {
   const h = await sdkHarness(t);
   await runAuthorized(h, 'data_set_text', { value: '保留我' });
 
-  // 只声明 session.read 的 A 级工具：能读，尝试 set / delete 均失败且不影响已有数据。
+  // 只声明 session.read 的工具：能读，尝试 set / delete 均失败且不影响已有数据。
   const forbiddenRaw = await runAuthorized(h, 'data_try_forbidden');
   const fs = forbiddenRaw.indexOf('{');
   const verdict = JSON.parse(forbiddenRaw.slice(fs, forbiddenRaw.lastIndexOf('}') + 1)) as { readNote: unknown; listed: string[]; setOk: boolean; delOk: boolean };
-  assert.equal(verdict.readNote, '保留我', 'A 级工具可以 data.get 读到档案');
-  assert.ok(verdict.listed.includes('note'), 'A 级工具可以 data.list');
-  assert.equal(verdict.setOk, false, 'A 级工具不能 data.set');
-  assert.equal(verdict.delOk, false, 'A 级工具不能 data.delete');
-  assert.ok(!(await runAuthorized(h, 'data_read_all')).includes('forbidden'), 'A 级越权写入未落盘');
+  assert.equal(verdict.readNote, '保留我', '只读声明允许 data.get 读到档案');
+  assert.ok(verdict.listed.includes('note'), '只读声明允许 data.list');
+  assert.equal(verdict.setOk, false, '只读声明不允许 data.set');
+  assert.equal(verdict.delOk, false, '只读声明不允许 data.delete');
+  assert.ok(!(await runAuthorized(h, 'data_read_all')).includes('forbidden'), '未声明的写入未落盘');
   assert.match(await runAuthorized(h, 'data_read_all'), /保留我/);
 
-  // B 级工具（声明 session.read + state.write）可以 set，但不能 delete（B 权限等级 < C）。
+  // 声明 session.read 和 state.write 可以 set，没有声明 data.delete 就不能删。
   const bRaw = await runAuthorized(h, 'data_b_scope');
   const bs = bRaw.indexOf('{');
   const bVerdict = JSON.parse(bRaw.slice(bs, bRaw.lastIndexOf('}') + 1)) as { setOk: boolean; delOk: boolean };
-  assert.equal(bVerdict.setOk, true, `B 级工具可写 data.set：${bRaw}`);
-  assert.equal(bVerdict.delOk, false, `B 级工具不能 data.delete（需 C 级每次确认）：${bRaw}`);
-  assert.match(await runAuthorized(h, 'data_read_all'), /保留我/, 'B 级删 C 失败后原档案仍在');
+  assert.equal(bVerdict.setOk, true, `有写权限可用 data.set：${bRaw}`);
+  assert.equal(bVerdict.delOk, false, `未声明 data.delete 不可删除：${bRaw}`);
+  assert.match(await runAuthorized(h, 'data_read_all'), /保留我/, '删除被拒后原档案仍在');
 });
 
 test('context.data 五词作用域自动隔离：同一人两个不同 session 互不可见，跨会话隔离真实生效', async (t) => {
@@ -489,6 +574,25 @@ test('revoke 撤销写授权后：runState 写入立即被重新拦截，不继�
   assert.match(await runAuthorized(h, 'peek_bond'), /bond=3/);
 });
 
+test('已有 B 级许可时，目录仍提示逐次确认，拒绝 C 不写状态也不反复申请', async (t) => {
+  const h = await sdkHarness(t);
+  await runAuthorized(h, 'inc_bond', { delta: 1 });
+  const list = textOf(await callList(h.world, SESSION_A));
+  assert.match(list, /garden\/inc_bond[^\n]*C 级[^\n]*每次调用/);
+  assert.match(textOf(await execTool(h, MODULE, 'inc_bond', { delta: 50 })), /未授权.*C 级/);
+  const requests = async () => (await invokePanel(h, 'pending')) as Array<{
+    id: string; level: string; status: string; tool: { toolId: string };
+  }>;
+  const req = (await requests()).find((p) => p.tool.toolId === 'inc_bond' && p.status === 'pending');
+  assert.equal(req?.level, 'C');
+  assert.ok(req);
+  await invokePanel(h, 'deny', [req.id]);
+  assert.match(textOf(await execTool(h, MODULE, 'inc_bond', { delta: 50 })), /已被拒绝/);
+  const remaining = (await requests()).filter((p) => p.tool.toolId === 'inc_bond');
+  assert.deepEqual(remaining.map((p) => [p.id, p.status]), [[req.id, 'denied']]);
+  assert.match(await runAuthorized(h, 'peek_bond'), /bond=1/);
+});
+
 test('重复投递不重复写：同一 operationId 同参数重投与重启后再投，值只加一次', async (t) => {
   const h = await sdkHarness(t, { isolation: 'subprocess' });
   await runAuthorized(h, 'inc_bond', { delta: 0 }); // 先完成 B 级授权
@@ -499,6 +603,7 @@ test('重复投递不重复写：同一 operationId 同参数重投与重启后�
       { operationId: 'op-idempotent-runstate', packVersion: VERSION, moduleId: MODULE, toolId: 'inc_bond', args: { delta: 3 } },
       SESSION_A,
     );
+  await allowNextRun(h, 'inc_bond');
   const r1 = await callFixed();
   assert.ok(!isFailed(r1), textOf(r1));
   assert.match(textOf(r1), /已更新为 3/, textOf(r1));
@@ -507,6 +612,12 @@ test('重复投递不重复写：同一 operationId 同参数重投与重启后�
   const r2 = await callFixed();
   assert.match(textOf(r2), /已更新为 3/, textOf(r2));
   assert.match(await runAuthorized(h, 'peek_bond'), /bond=3/);
+
+  // 回放旧回执也不能用掉用户刚确认的下一次执行许可。
+  await allowNextRun(h, 'inc_bond');
+  assert.match(textOf(await callFixed()), /已更新为 3/);
+  assert.match(textOf(await execTool(h, MODULE, 'inc_bond', { delta: 0 })), /已更新为 3/);
+  assert.match(textOf(await execTool(h, MODULE, 'inc_bond')), /未授权.*C 级/);
 
   // 模拟重启：停止原世界，在同一 botDir/dataDir 上起一个新 World 实例。
   await h.world.stop();
@@ -552,12 +663,8 @@ test('重复投递不重复写：同一 operationId 同参数重投与重启后�
     out = textOf(await callOnW2());
   }
   assert.ok(!out.includes('已更新为 6'), `重启后同 operationId 重投绝不能重复加值：${out}`);
-  const peek2 = await callExec(
-    w2,
-    { operationId: 'op-peek-after-restart', packVersion: VERSION, moduleId: MODULE, toolId: 'peek_bond', args: { nonce: 1 } },
-    SESSION_A,
-  );
-  assert.match(textOf(peek2), /bond=3/, `重启后持久化值仍是 3：${textOf(peek2)}`);
+  const peek2 = await runAuthorized({ ...h, world: w2 }, 'peek_bond');
+  assert.match(peek2, /bond=3/, `重启后持久化值仍是 3：${peek2}`);
 });
 
 test('写失败按结果未知处理、不重试：包代码运行中失去写权，提交被拒、状态未写、同号不重试', async (t) => {
@@ -566,6 +673,7 @@ test('写失败按结果未知处理、不重试：包代码运行中失去写�
   assert.match(await runAuthorized(h, 'peek_bond'), /bond=1/);
 
   const opId = 'op-writer-lost-midrun';
+  await allowNextRun(h, 'inc_bond');
   const pendingRun = callExec(
     h.world,
     { operationId: opId, packVersion: VERSION, moduleId: MODULE, toolId: 'inc_bond', args: { delta: 50, waitMs: 200, nonce: 777 } },
@@ -649,6 +757,7 @@ test('CR-4 运行期间用户撤销 B 级常驻授权：提交前复核拒绝，
   await runAuthorized(h, 'inc_bond', { delta: 1 });
   assert.match(await runAuthorized(h, 'peek_bond'), /bond=1/);
 
+  await allowNextRun(h, 'inc_bond');
   const runPromise = execTool(h, MODULE, 'inc_bond', { delta: 50, waitMs: 300, nonce: 'revoke-mid' });
   setTimeout(async () => {
     const st = (await invokePanel(h, 'state')) as { grants: Array<{ key: string; tool: { toolId: string } }> };
@@ -659,7 +768,7 @@ test('CR-4 运行期间用户撤销 B 级常驻授权：提交前复核拒绝，
   const out = textOf(await runPromise);
   assert.ok(out.includes('未知'), `运行中撤销授权后提交必须按结果未知拒绝：${out}`);
 
-  // 重新授权 peek 读取（A 级授权独立未撤，直接读）确认原值未变。
+  // peek 的 A 级授权独立未撤，再确认本次执行并核对原值。
   const peekOut = await runAuthorized(h, 'peek_bond');
   assert.match(peekOut, /bond=1/, `撤销授权后未提交的值仍是 1，不能变成 51 或 3：${peekOut}`);
 });
@@ -672,6 +781,7 @@ test('CR-5 运行期间改包代码并 refresh 重挂载：旧执行不得基于
   const codePath = join(h.dataDir, 'humanlike-remake', 'packs', PACK, CODE_FILE);
   const packDir = join(h.dataDir, 'humanlike-remake', 'packs', PACK);
   const origCode = readFileSync(codePath, 'utf8');
+  await allowNextRun(h, 'inc_bond');
   const runPromise = execTool(h, MODULE, 'inc_bond', { delta: 90, waitMs: 450, nonce: 'hash-change' });
   setTimeout(() => {
     void (async () => {

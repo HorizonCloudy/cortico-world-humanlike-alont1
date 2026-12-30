@@ -10,6 +10,9 @@ import { commitDraft } from '../src/editor.ts'
 import { resolveWorkshopPaths } from '../src/config.ts'
 import { harness } from './helpers/harness.ts'
 import { writeDraft } from './helpers/draft.ts'
+import { filesIn, rpc } from './helpers/common.ts'
+import { flush, makePanelContext } from './helpers/panel-ctx.ts'
+import client from '../webui/client.js'
 
 function packFiles(runStateExtra: Record<string, unknown>, permissions: readonly string[]): PackFile[] {
   const root = {
@@ -59,6 +62,56 @@ function packFiles(runStateExtra: Record<string, unknown>, permissions: readonly
     },
   ]
 }
+
+test('写错 runState.access 时，预览和保存均不允许把整个绑定当成未知字段删除', async t => {
+  const h = await harness(t)
+  const name = 'bad-access'
+  const files = packFiles({ runState: { name: 'bond', access: 'write' } }, ['session.read.garden'])
+  const dir = writeDraft(h.draftsRoot, name, files)
+  const call = rpc(h.world, 'editor')
+  const before = filesIn(dir)
+  const { hash } = await call('read', [{ name }]) as { hash: string }
+  const removeUnknown = [JSON.stringify(['modules/garden/module.yaml', 'tools', 0, 'runState'])]
+  for (const method of ['preview', 'save']) {
+    const result = await call(method, [{ name, expectedHash: hash, removeUnknown }]) as { code?: string }
+    assert.equal(result.code, 'E_EDITOR_ARG', method)
+    assert.deepEqual(filesIn(dir), before)
+  }
+})
+
+test('工坊逐个列出 runState 多余键，可撤销、预览、保存并保留原绑定', async t => {
+  const h = await harness(t)
+  const binding = { name: 'bond', access: 'read' }
+  const files = packFiles({ runState: { ...binding, 'bad.key': true, acces: 'read' } }, ['session.read.garden'])
+  const name = 'repair-sdk'
+  const dir = writeDraft(h.draftsRoot, name, files)
+  const before = filesIn(dir)
+  const call = rpc(h.world, 'editor')
+  const ctx = makePanelContext({ invoke: call })
+  const click = async (label: string) => {
+    const button = ctx.root.find(el => el.tag === 'button' && (el.textContent || el.label) === label)
+    assert.ok(button, label)
+    button.onClick?.()
+    await flush()
+  }
+  client.panels.editor.mount(ctx)
+  await flush()
+  assert.match(ctx.root.text, /runState › bad\.key/)
+  assert.match(ctx.root.text, /runState › acces/)
+  await click('标记删除')
+  await click('撤销删除')
+  assert.equal(ctx.guards[0](), null)
+  await click('标记删除')
+  await click('标记删除')
+  await click('预览（不落盘）')
+  assert.match(ctx.root.text, /校验通过/)
+  assert.deepEqual(filesIn(dir), before)
+  await click('保存')
+  await click('刷新草稿')
+  assert.doesNotMatch(ctx.root.text, /标记删除|撤销删除/)
+  const expected = packFiles({ runState: binding }, ['session.read.garden'])
+  assert.deepEqual(filesIn(dir), expected.sort((a, b) => a.path.localeCompare(b.path)))
+})
 
 function writeFilesToDir(dir: string, files: readonly PackFile[]): void {
   for (const file of files) {
