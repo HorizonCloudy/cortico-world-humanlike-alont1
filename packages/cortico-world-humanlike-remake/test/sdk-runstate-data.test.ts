@@ -112,6 +112,8 @@ const OTHER_CODE = [
   '    return JSON.stringify({ profile: context.data.get("profile") ?? null, keys: context.data.list() });',
   '  }',
   '  if (context.tool === "data_writer_b") { context.data.set("shared", "from-b"); return "b-ok"; }',
+  '  if (context.tool === "data_emoji") { for (let i = 0; i < 12; i++) context.data.set("emoji-" + i, "x" + String.fromCodePoint(128512).repeat(3500) + "-" + i); return "done"; }',
+  '  if (context.tool === "data_quota_sync") { let ok = 0, caught = 0, firstErr = ""; const unit = "a" + String.fromCharCode(34) + String.fromCharCode(92); for (let i = 0; i < 40; i++) { const val = unit.repeat(3000) + i; try { context.data.set("q-" + i, val); ok++; } catch (e) { caught++; if (!firstErr) firstErr = String(e.message || e); } } return JSON.stringify({ ok, caught, firstErr }); }',
   '  return "b-other";',
   '}',
   '',
@@ -163,6 +165,8 @@ function packSpec(options: HarnessOpts = {}) {
         tools: [
           { id: 'data_read_all_b', implementation: PACK_IMPLEMENTATION, permissions: ['session.read.writer'] },
           { id: 'data_writer_b', implementation: PACK_IMPLEMENTATION, permissions: ['session.read.writer', 'state.write.writer'] },
+          { id: 'data_emoji', implementation: PACK_IMPLEMENTATION, permissions: ['state.write.writer'] },
+          { id: 'data_quota_sync', implementation: PACK_IMPLEMENTATION, permissions: ['session.read.writer', 'state.write.writer'] },
         ],
       },
     ],
@@ -590,4 +594,102 @@ test('写失败按结果未知处理、不重试：包代码运行中失去写�
   ));
   assert.ok(retrySame.includes('未知') || retrySame.includes('核对'), `同号重投只能提示核对/未知，不得重跑：${retrySame}`);
   assert.match(await runAuthorized(h, 'peek_bond'), /bond=1/, '未提交的那次 +50 在任何情况下都不得补写');
+});
+
+/* ── CodeRabbit #144 评审回归 ───────────────────────────────────── */
+
+test('CR-3 子进程 UTF-8 跨 chunk 解码：多字节 emoji 完整落盘，不产生 U+FFFD 损坏字符', async (t) => {
+  const h = await sdkHarness(t, { isolation: 'subprocess' });
+  await execTool(h, OTHER_MODULE, 'data_emoji');
+  await confirmToolOnce(h, 'data_emoji');
+  const wRun = textOf(await execTool(h, OTHER_MODULE, 'data_emoji', { nonce: 'run2' }));
+  assert.ok(!wRun.includes('未知') && wRun.includes('done'), `emoji 写入应成功：${wRun}`);
+
+  // 直接核对磁盘持久化 JSON 中的值：必须与期望逐字节相等，无 U+FFFD。
+  const files = dataSpaceFiles(h);
+  const found = new Map<string, unknown>();
+  for (const f of files) {
+    const raw = JSON.parse(readFileSync(f, 'utf8')) as { records?: Array<{ key: string; value: unknown }> };
+    for (const rec of raw.records ?? []) {
+      if (rec.key.startsWith('emoji-')) found.set(rec.key, rec.value);
+    }
+  }
+  assert.equal(found.size, 12, `应有 12 条 emoji 档案，实际 ${found.size}`);
+  for (let i = 0; i < 12; i += 1) {
+    const expected = 'x' + '😀'.repeat(3500) + '-' + i;
+    const got = found.get('emoji-' + i);
+    assert.equal(typeof got === 'string' && got.includes('\uFFFD'), false, `emoji-${i} 不得含 U+FFFD`);
+    assert.equal(got, expected, `emoji-${i} 必须与原字符串完全相等`);
+  }
+});
+
+test('CR-2 沙箱与壳配额字节口径一致：贴边大批次在沙箱内同步被 catch，落盘条数与沙箱接受数一致', async (t) => {
+  const h = await sdkHarness(t, { isolation: 'worker' });
+  const first = await execTool(h, OTHER_MODULE, 'data_quota_sync');
+  if (isFailed(first)) await confirmToolOnce(h, 'data_quota_sync');
+  const raw = textOf(await execTool(h, OTHER_MODULE, 'data_quota_sync', { nonce: 'run-main' }));
+  assert.ok(!raw.includes('未知'), `沙箱应同步拒绝超限部分而不是整批 unknown：${raw}`);
+  const m = raw.match(/\{[^{}]*"ok"\s*:\s*\d+[^{}]*\}/);
+  assert.ok(m !== null, `回执应含计数 JSON：${raw}`);
+  const info = JSON.parse(m![0]) as { ok: number; caught: number; firstErr?: string };
+  assert.ok(info.caught >= 1, `贴边大批次应触发沙箱同步配额拒绝：${JSON.stringify(info)}`);
+  assert.ok(info.firstErr?.includes('总字节'), `触发的应是作用域总字节配额（而非单条上限）：${info.firstErr}`);
+  assert.ok(info.ok >= 10, `至少应有一部分写入成功：${JSON.stringify(info)}`);
+
+  const found = new Set<string>();
+  for (const f of dataSpaceFiles(h)) {
+    const data = JSON.parse(readFileSync(f, 'utf8')) as { records?: Array<{ key: string }> };
+    for (const rec of data.records ?? []) if (rec.key.startsWith('q-')) found.add(rec.key);
+  }
+  assert.equal(found.size, info.ok, `壳实际落盘的 q-* 条数 (${found.size}) 必须等于沙箱内接受的条数 (${info.ok})`);
+});
+
+test('CR-4 运行期间用户撤销 B 级常驻授权：提交前复核拒绝，落结果未知且不写入新值', async (t) => {
+  const h = await sdkHarness(t);
+  await runAuthorized(h, 'inc_bond', { delta: 1 });
+  assert.match(await runAuthorized(h, 'peek_bond'), /bond=1/);
+
+  const runPromise = execTool(h, MODULE, 'inc_bond', { delta: 50, waitMs: 300, nonce: 'revoke-mid' });
+  setTimeout(async () => {
+    const st = (await invokePanel(h, 'state')) as { grants: Array<{ key: string; tool: { toolId: string } }> };
+    for (const g of st.grants.filter((item) => item.tool.toolId === 'inc_bond')) {
+      await invokePanel(h, 'revoke', [g.key]);
+    }
+  }, 60);
+  const out = textOf(await runPromise);
+  assert.ok(out.includes('未知'), `运行中撤销授权后提交必须按结果未知拒绝：${out}`);
+
+  // 重新授权 peek 读取（A 级授权独立未撤，直接读）确认原值未变。
+  const peekOut = await runAuthorized(h, 'peek_bond');
+  assert.match(peekOut, /bond=1/, `撤销授权后未提交的值仍是 1，不能变成 51 或 3：${peekOut}`);
+});
+
+test('CR-5 运行期间改包代码并 refresh 重挂载：旧执行不得基于过期挂载提交新状态', async (t) => {
+  const h = await sdkHarness(t);
+  await runAuthorized(h, 'inc_bond', { delta: 6 });
+  assert.match(await runAuthorized(h, 'peek_bond'), /bond=6/);
+
+  const codePath = join(h.dataDir, 'humanlike-remake', 'packs', PACK, CODE_FILE);
+  const packDir = join(h.dataDir, 'humanlike-remake', 'packs', PACK);
+  const origCode = readFileSync(codePath, 'utf8');
+  const runPromise = execTool(h, MODULE, 'inc_bond', { delta: 90, waitMs: 450, nonce: 'hash-change' });
+  setTimeout(() => {
+    void (async () => {
+      writeFileSync(codePath, `${origCode}\n// changed during run\n`, 'utf8');
+      h.world.refresh();
+      // 同时把新内容的隔离级别经官方面板确认好：排除隔离未确认拦截的干扰，
+      // 使「唯一」还能拒绝旧调用的就是包哈希与挂载一致性复核本身。
+      const newHash = contentHashOf(readPackDirectory(packDir));
+      await invokePanel(h, 'setIsolation', [{ packId: PACK, hash: newHash, level: 'worker' }]);
+    })();
+  }, 40);
+  const out = textOf(await runPromise);
+  assert.ok(out.includes('未知'), `包内容与挂载已变时旧调用必须按结果未知拒绝：${out}`);
+
+  // 直接核对磁盘上的状态存档值仍是 6（未被改写为 96 或其它）。
+  const stateDir = join(h.dataDir, 'humanlike-remake', 'state', PACK, MODULE);
+  const values = readdirSync(stateDir)
+    .filter((n) => n.startsWith('state-bond-') && !n.endsWith('-index.json'))
+    .map((n) => (JSON.parse(readFileSync(join(stateDir, n), 'utf8')) as { value?: { value?: number } }).value?.value);
+  assert.ok(values.length > 0 && values.every((v) => v === 6), `磁盘状态仍须保持 6，实际 ${JSON.stringify(values)}`);
 });

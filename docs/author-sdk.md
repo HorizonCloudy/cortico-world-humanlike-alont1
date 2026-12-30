@@ -33,7 +33,7 @@
 
 作者希望在本人私聊时把本模块的好感值加 2。模块先声明 `bond` 为 0 到 100 的数字，按私聊位置和本人保存。工具只绑定这个状态。壳确认这次调用确实属于这个人、这个包、这个模块，读取快照交给包。包返回新值，壳再次核对后保存。即便作者把字段也叫 `bond`，它也没有修改内置交情档案的权限。
 
-以下是第 2 版 `runState` 清单的局部示例（该字段已可用）。它假定已经具备合法的包元数据、版本、文件清单和模块入口（`callers` 字段属后续工单，现行包先不写）。
+以下是第 2 版 `runState` 清单的局部示例（该字段已可用）。它假定包本身已具备合法的元数据、版本、文件清单和模块入口（`callers` 字段属后续工单，现行包先不写）。
 
 ```yaml
 id: garden
@@ -48,7 +48,6 @@ state:
 tools:
   - id: mark_visit
     implementation: pack.run
-    callers: [model]
     permissions: [session.read.garden, state.write.garden]
     runState: { name: bond, access: update }
 ```

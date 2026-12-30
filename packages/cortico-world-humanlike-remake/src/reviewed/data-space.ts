@@ -78,6 +78,14 @@ export function dataValueBytes(value: unknown): number {
   return Buffer.byteLength(typeof value === 'string' ? value : JSON.stringify(value), 'utf8');
 }
 
+/**
+ * 命名空间条目的计费字节：沙箱 `data.set` 预检与壳 `planOps` 用同一公式
+ * JSON.stringify([key, value]) 的 UTF-8 字节数，保证两边在同一条目触发同一个上限。
+ */
+export function dataEntryBytes(key: string, value: unknown): number {
+  return Buffer.byteLength(JSON.stringify([key, value]), 'utf8');
+}
+
 export function keyProblem(key: unknown, maxKeyLength: number = SDK_DATA_LIMITS.maxKeyLength): string | undefined {
   if (typeof key !== 'string' || key.length === 0 || key.length > maxKeyLength || key.includes('\u0000')) {
     return `data 键必须是 1–${maxKeyLength} 字符的非空字符串且不含 NUL`;
@@ -168,6 +176,9 @@ export class PackDataSpaceStore {
     }
     const nextRecords = new Map<string, DataRecord>();
     for (const [key, record] of base.records) nextRecords.set(key, { ...record });
+    // 计费字节只累计 dataEntryBytes（key + value 编码），与沙箱增量公式完全一致。
+    let totalBytes = 0;
+    for (const [key, record] of nextRecords) totalBytes += dataEntryBytes(key, record.value);
 
     let written = 0;
     let deleted = 0;
@@ -189,9 +200,14 @@ export class PackDataSpaceStore {
         if (prev === undefined && nextRecords.size + 1 > limits.maxEntriesPerScope) {
           return { ok: false, reason: `data 条数超过当前作用域上限 ${limits.maxEntriesPerScope}` };
         }
+        const nextTotal = totalBytes - (prev === undefined ? 0 : dataEntryBytes(op.key, prev.value)) + dataEntryBytes(op.key, op.value);
+        if (nextTotal > limits.maxBytesPerScope) {
+          return { ok: false, reason: `data 当前作用域总字节超过上限（${nextTotal} > ${limits.maxBytesPerScope}）` };
+        }
         const denied = options.decide('write', prev?.at);
         if (denied !== undefined) return { ok: false, reason: `写 data 被作用域判定拒绝：${denied}` };
         nextRecords.set(op.key, { value: cloneValue(op.value), writtenBy: options.moduleId, at: options.now });
+        totalBytes = nextTotal;
         written += 1;
       } else if (op.op === 'delete') {
         if (!options.canDelete) {
@@ -200,13 +216,16 @@ export class PackDataSpaceStore {
         const prev = nextRecords.get(op.key);
         const denied = options.decide('delete', prev?.at);
         if (denied !== undefined) return { ok: false, reason: `删 data 被作用域判定拒绝：${denied}` };
-        if (nextRecords.delete(op.key)) deleted += 1;
+        if (nextRecords.delete(op.key)) {
+          deleted += 1;
+          if (prev !== undefined) totalBytes -= dataEntryBytes(op.key, prev.value);
+        }
       } else {
         return { ok: false, reason: '不支持的 data 操作（只允许 set / delete）' };
       }
     }
 
-    const bodyBytes = Buffer.byteLength(JSON.stringify([...nextRecords.entries()]), 'utf8');
+    const bodyBytes = totalBytes;
     if (bodyBytes > limits.maxBytesPerScope) {
       return { ok: false, reason: `data 当前作用域总字节超过上限（${bodyBytes} > ${limits.maxBytesPerScope}）` };
     }

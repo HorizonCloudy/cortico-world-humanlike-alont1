@@ -11,6 +11,7 @@
  * 传给包代码的上下文只有 reviewedContext 造出的只读面板值，没有 secret 与 env。
  */
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -142,7 +143,7 @@ const REVIEWED_SANDBOX_PRELUDE = [
   '  const byteSizes = new Map();',
   '  for (const item of (dataSpec.initialEntries || [])) {',
   '    entries.set(item.key, item.value);',
-  '    byteSizes.set(item.key, Buffer.byteLength(typeof item.value === "string" ? item.value : JSON.stringify(item.value), "utf8"));',
+  '    byteSizes.set(item.key, Buffer.byteLength(JSON.stringify([item.key, item.value]), "utf8"));',
   '  }',
   '  const ops = [];',
   '  let totalBytes = 0;',
@@ -168,8 +169,10 @@ const REVIEWED_SANDBOX_PRELUDE = [
   '    if (value === undefined || (typeof value !== "string" && !__isJsonData(value))) {',
   '      throw new Error("data.set 的值必须是文本或纯 JSON（不能含函数、NaN 或超深嵌套）");',
   '    }',
-  '    const bytes = Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value), "utf8");',
-  '    if (bytes > limits.maxValueBytes) throw new Error("data.set 单条超过字节上限 " + limits.maxValueBytes);',
+  '    const valueBytes = Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value), "utf8");',
+  '    if (valueBytes > limits.maxValueBytes) throw new Error("data.set 单条超过字节上限 " + limits.maxValueBytes);',
+  '    // 与壳 data-space.ts 的 dataEntryBytes 完全同口径：JSON.stringify([key, value]) 的 UTF-8 字节。',
+  '    const bytes = Buffer.byteLength(JSON.stringify([key, value]), "utf8");',
   '    const prevBytes = byteSizes.get(key) || 0;',
   '    const nextCount = entries.has(key) ? entries.size : entries.size + 1;',
   '    if (nextCount > limits.maxEntriesPerScope) throw new Error("data.set 条数超过当前作用域上限 " + limits.maxEntriesPerScope);',
@@ -513,8 +516,18 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
       finish({ ran: false, reason: `子进程超时（${timeoutMs}ms），已终止`, notice: isolationNotice('subprocess') });
     }, timeoutMs);
     timer.unref?.();
-    // stdout / stderr 累计有上限：超了就杀进程并按失败回执，不把整段输出留在内存。
-    const append = (current: string, chunk: Buffer): string | undefined => {
+    // stdout / stderr 累计有上限：按原始字节数检查（解码前），超了就杀进程并按失败回执；
+    // 用 StringDecoder 跨 chunk 保留未凑齐的 UTF-8 多字节序列，结束 flush，避免 emoji 等变成 U+FFFD 损坏持久化数据。
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+    let flushed = false;
+    const flushStreams = (): void => {
+      if (flushed) return;
+      flushed = true;
+      stdout += stdoutDecoder.end();
+      stderr += stderrDecoder.end();
+    };
+    const noteChunk = (chunk: Buffer): boolean => {
       output += chunk.length;
       if (output > REVIEWED_LIMITS.maxOutputBytes) {
         clearTimeout(timer);
@@ -524,20 +537,19 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
           reason: `子进程输出超过上限（> ${REVIEWED_LIMITS.maxOutputBytes} 字节），已终止`,
           notice: isolationNotice('subprocess'),
         });
-        return undefined;
+        return false;
       }
-      return current + chunk.toString('utf8');
+      return true;
     };
     child.stdout?.on('data', (chunk: Buffer) => {
-      const next = append(stdout, chunk);
-      if (next !== undefined) stdout = next;
+      if (noteChunk(chunk)) stdout += stdoutDecoder.write(chunk);
     });
     child.stderr?.on('data', (chunk: Buffer) => {
-      const next = append(stderr, chunk);
-      if (next !== undefined) stderr = next;
+      if (noteChunk(chunk)) stderr += stderrDecoder.write(chunk);
     });
     child.once('error', (error: unknown) => {
       clearTimeout(timer);
+      flushStreams();
       finish({
         ran: false,
         reason: `子进程错误：${error instanceof Error ? error.message : String(error)}`,
@@ -546,6 +558,7 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
     });
     child.once('close', (code: number | null) => {
       clearTimeout(timer);
+      flushStreams();
       if (code !== 0) {
         finish({
           ran: false,

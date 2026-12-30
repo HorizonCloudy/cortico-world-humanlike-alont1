@@ -87,10 +87,15 @@ test('#123 工坊保存闸：runState 权限缺失或未声明状态拒存且不
   const loaded = loadPack({ dataDir: shellDataDir, packsRoot: '', activePack: 'rs-workshop' })
   assert.equal(loaded.ok, true, loaded.ok ? '' : JSON.stringify(loaded))
 
+  // 对同一个已存在的合法草稿 rs-target 提交非法新版本：必须拒绝，且目标草稿每个文件字节原样不变。
+  writeDraft(h.draftsRoot, 'rs-target', good)
+  const targetDir = join(h.draftsRoot, 'rs-target')
+  const beforeSnapshot = new Map(good.map((f) => [f.path, readFileSync(join(targetDir, f.path), 'utf8')] as const))
+  const beforeHash = packContentHash(good)
+
   // 坏 1：update 缺 state.write 权限。
   const noWritePerm = packFiles({ runState: { name: 'bond', access: 'update' } }, ['session.read.garden'])
-  writeDraft(h.draftsRoot, 'rs-bad-perm', noWritePerm)
-  const badPermSave = commitDraft(paths.paths, 'rs-bad-perm', noWritePerm, noWritePerm, packContentHash(noWritePerm))
+  const badPermSave = commitDraft(paths.paths, 'rs-target', good, noWritePerm, beforeHash)
   assert.equal(badPermSave.ok, false)
   if (!badPermSave.ok) {
     assert.ok(badPermSave.issues?.some((i) => i.code === 'E_PERMISSION_MISSING'))
@@ -98,16 +103,13 @@ test('#123 工坊保存闸：runState 权限缺失或未声明状态拒存且不
 
   // 坏 2：绑定未声明的状态名（换名）→ 拒绝。
   const wrongName = packFiles({ runState: { name: 'other_bond', access: 'read' } }, ['session.read.garden'])
-  writeDraft(h.draftsRoot, 'rs-bad-name', wrongName)
-  const badNameSave = commitDraft(paths.paths, 'rs-bad-name', wrongName, wrongName, packContentHash(wrongName))
+  const badNameSave = commitDraft(paths.paths, 'rs-target', good, wrongName, beforeHash)
   assert.equal(badNameSave.ok, false)
   if (!badNameSave.ok) {
     assert.ok(badNameSave.issues?.some((i) => i.code === 'E_STATE_NAME' && (i.field ?? '').includes('runState')))
   }
 
-  // 坏 3：既有草稿未被失败保存覆盖（commitDraft 失败不落盘）。
-  assert.equal(
-    readFileSync(join(h.draftsRoot, 'rs-good', 'modules/garden/module.yaml'), 'utf8'),
-    good.find((f) => f.path === 'modules/garden/module.yaml')?.text,
-  )
+  for (const [relPath, origText] of beforeSnapshot) {
+    assert.equal(readFileSync(join(targetDir, relPath), 'utf8'), origText, `被拒绝的保存不得改动草稿文件 ${relPath}`)
+  }
 })

@@ -93,7 +93,7 @@ import { checkArgs, oneStringArg } from './args.ts';
 import { modulePromptText, mountedModulesOfChannel } from './channels.ts';
 import { HUMANLIKE_REMAKE_CONFIG_GROUP, HUMANLIKE_REMAKE_DEFAULTS, type HumanlikeRemakeSection } from './config.ts';
 import { DATA_NAMESPACE, ENV_PROMPT_KEY, WORLD_ID, toolIdProblem, toolRef as makeToolRef, type PackIdentity, type ToolRef } from './identity.ts';
-import { AuthorizationLedger } from './ledger.ts';
+import { AuthorizationLedger, type AuthorizationGrant } from './ledger.ts';
 import {
   DEFAULT_PACK_ID,
   MODULE_IDS,
@@ -2684,6 +2684,10 @@ export class HumanlikeRemakeWorld implements World {
               level: decision.level,
               scope: scopeFacts.scope,
               dataPlane,
+              sessionId: session.id,
+              toolRef: this.toolRefOf(pack, availability.binding, availability.module),
+              targetLevel: this.levelOf(availability.binding),
+              ...(token === undefined ? {} : { token }),
               ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
             }) ?? availability.implementation
           : availability.implementation;
@@ -5235,6 +5239,10 @@ export class HumanlikeRemakeWorld implements World {
       readonly level: AuthLevel;
       readonly scope: ScopeDescriptor;
       readonly dataPlane: DataPlanePort;
+      readonly sessionId: string;
+      readonly toolRef: ToolRef;
+      readonly targetLevel: AuthLevel;
+      readonly token?: AuthorizationGrant;
       readonly signal?: AbortSignal;
     },
   ): RegisteredImplementation | undefined {
@@ -5273,6 +5281,10 @@ export class HumanlikeRemakeWorld implements World {
       readonly level: AuthLevel;
       readonly scope: ScopeDescriptor;
       readonly dataPlane: DataPlanePort;
+      readonly sessionId: string;
+      readonly toolRef: ToolRef;
+      readonly targetLevel: AuthLevel;
+      readonly token?: AuthorizationGrant;
       readonly signal?: AbortSignal;
     },
   ): PackCodeSdkPorts {
@@ -5283,7 +5295,11 @@ export class HumanlikeRemakeWorld implements World {
     const canRead = permissionCovered(binding.permissions, dataReadPermission(moduleId)) && rank >= LEVEL_POLICY.A.rank;
     const canWrite = permissionCovered(binding.permissions, dataWritePermission(moduleId)) && rank >= LEVEL_POLICY.B.rank;
     const canDelete = permissionCovered(binding.permissions, dataDeletePermission(moduleId)) && rank >= LEVEL_POLICY.C.rank;
-    const hashAtStart = this.packContentHash(pack);
+    // 提交比对用不经缓存的文件哈希（启动前从磁盘现读清单），不复用按 pack.files 身份缓存的 packContentHash。
+    let diskHashAtStart = '';
+    const manifestHashOfFiles = (files: ReadonlyMap<string, string>): string =>
+      contentHashOf([...files].map(([path, text]) => ({ path, text })));
+    let manifestHashAtStart = manifestHashOfFiles(pack.files);
     const retention = this.panelDocumentOf(pack).defaults.get('retentionDays');
     const guard = this.engineWriteGuard(runtime.signal);
 
@@ -5327,6 +5343,15 @@ export class HumanlikeRemakeWorld implements World {
 
     return {
       beforeRun: () => {
+        try {
+          diskHashAtStart = contentHashOf(readPackDirectory(pack.dir));
+        } catch (error) {
+          return {
+            ok: false as const,
+            reason: `读取包目录失败（未启动代码）：${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+        manifestHashAtStart = manifestHashOfFiles(pack.files);
         let stateValue: { readonly value: unknown } | undefined;
         if (runState !== undefined) {
           if (
@@ -5389,6 +5414,7 @@ export class HumanlikeRemakeWorld implements World {
             if (runState.access !== 'update') {
               throw new IndeterminateExecutionError('runState 提交被拒：access=read 的只读绑定不允许 replace');
             }
+            // 此处先做声明覆盖与入口级别核对；写权与「提交时授权仍有效」在下方 willReplace 预检段统一复核。
             if (!permissionCovered(binding.permissions, runStateWritePermission(moduleId)) || rank < LEVEL_POLICY.B.rank) {
               throw new IndeterminateExecutionError(
                 `runState 提交被拒：缺少 ${runStateWritePermission(moduleId)}（B 级）有效授权`,
@@ -5418,16 +5444,58 @@ export class HumanlikeRemakeWorld implements World {
           if (writerReason !== undefined) {
             throw new IndeterminateExecutionError(`提交被拒（无写权）：${writerReason}`);
           }
-          const disabledReason = this.moduleDisabledReason(pack, module);
-          if (disabledReason !== undefined) {
-            throw new IndeterminateExecutionError(`提交被拒（模块已停用）：${disabledReason}`);
+
+          // 复核本次调用的授权在运行期间未被撤销/过期（只读检查，不登记新的待确认请求、不消费令牌）：
+          // A/B 复核常驻 grant 仍在台账；C 的令牌在启动前已被 journal 焚毁，凭已消费的令牌凭据与启用期核对。
+          let effectiveRank = 0;
+          if (runtime.targetLevel === 'C') {
+            if (
+              runtime.token === undefined ||
+              (runtime.token.enablementId !== undefined && runtime.token.enablementId !== this.enablement.id())
+            ) {
+              throw new IndeterminateExecutionError('提交被拒：本次 C 级调用的确认凭据无效或启用期已变化');
+            }
+            effectiveRank = LEVEL_POLICY.C.rank;
+          } else {
+            if (!this.authorization.hasStandingGrant(runtime.toolRef, runtime.targetLevel, runtime.sessionId)) {
+              throw new IndeterminateExecutionError('提交被拒：本次调用的授权在运行期间已被撤销、过期或启用期已结束');
+            }
+            effectiveRank = LEVEL_POLICY[runtime.targetLevel].rank;
           }
-          if (this.packContentHash(pack) !== hashAtStart) {
-            throw new IndeterminateExecutionError('提交被拒：包内容哈希在调用期间变化');
+          const commitCanWrite =
+            permissionCovered(binding.permissions, dataWritePermission(moduleId)) && effectiveRank >= LEVEL_POLICY.B.rank;
+          const commitCanDelete =
+            permissionCovered(binding.permissions, dataDeletePermission(moduleId)) && effectiveRank >= LEVEL_POLICY.C.rank;
+
+          // 解析当前挂载集合里的包与模块（不能拿闭包里旧的 pack 对象自比），并现算磁盘与清单哈希。
+          const livePack = this.mounts.mounted.find((item) => item.playbook.id === packId);
+          if (livePack === undefined || livePack.playbook.version !== pack.playbook.version) {
+            throw new IndeterminateExecutionError('提交被拒：包已不在当前挂载集合中或包版本已变化');
+          }
+          const liveModule = livePack.modules.find((item) => item.id === moduleId);
+          if (liveModule === undefined || this.moduleDisabledReason(livePack, liveModule) !== undefined) {
+            throw new IndeterminateExecutionError('提交被拒：模块在当前挂载中已停用或不可用');
+          }
+          let liveDiskHash = '';
+          try {
+            liveDiskHash = contentHashOf(readPackDirectory(livePack.dir));
+          } catch (error) {
+            throw new IndeterminateExecutionError(`提交被拒：读取当前包目录哈希失败（${error instanceof Error ? error.message : String(error)}）`);
+          }
+          const liveManifestHash = manifestHashOfFiles(livePack.files);
+          if (liveDiskHash !== diskHashAtStart || liveManifestHash !== manifestHashAtStart) {
+            throw new IndeterminateExecutionError('提交被拒：包内容哈希在运行期间已变化（文件修改或包已重新装载）');
+          }
+          const isoNow = this.isolationStore().lookup(packId, liveManifestHash);
+          if (isoNow.level === 'block' || isoNow.needsPrompt) {
+            throw new IndeterminateExecutionError('提交被拒：隔离级别已变为阻断或待重新确认');
           }
 
           if (willReplace && runState !== undefined) {
-            const decl = snapshotDeclaration ?? (module.state ?? []).find((s) => s.name === runState.name);
+            if (!permissionCovered(binding.permissions, runStateWritePermission(moduleId)) || effectiveRank < LEVEL_POLICY.B.rank) {
+              throw new IndeterminateExecutionError(`runState 提交被拒：当前授权级别不足以写 ${runStateWritePermission(moduleId)}`);
+            }
+            const decl = snapshotDeclaration ?? liveModule.state?.find((s) => s.name === runState.name) ?? (module.state ?? []).find((s) => s.name === runState.name);
             if (decl === undefined) throw new IndeterminateExecutionError('runState 提交被拒：状态声明不存在');
             coercedDeclaration = decl;
             try {
@@ -5450,8 +5518,8 @@ export class HumanlikeRemakeWorld implements World {
               plan = dataSpace.planOps(baseNs, parsedOps.ops, {
                 moduleId,
                 now: nowMs,
-                canWrite,
-                canDelete,
+                canWrite: commitCanWrite,
+                canDelete: commitCanDelete,
                 decide: (action, at) => scopeDecide(action, at),
               });
             } catch (error) {

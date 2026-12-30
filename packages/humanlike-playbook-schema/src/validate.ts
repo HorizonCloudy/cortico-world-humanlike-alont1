@@ -1526,6 +1526,9 @@ function checkMachineReserved(
   })
   tools.forEach((tool, index) => {
     if (isDeclarativeTool(tool)) checkActions(tool.actions, `tools[${index}].actions`)
+    else if (tool.runState?.access === 'update' && tool.runState.name === stateName) {
+      reject(`tools[${index}].runState`, 'runState update 不能直接替换它（只由机器迁移写入）')
+    }
   })
   handlers.forEach((handler, index) => {
     checkActions(handler.actions, `events.on[${index}].actions`)

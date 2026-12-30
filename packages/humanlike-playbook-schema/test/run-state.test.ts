@@ -188,3 +188,80 @@ test('SDK 文档与上限常量如实描述 runState 与 context.data（值与�
   assert.ok(SDK_DATA_LIMITS.maxEntriesPerScope > 0)
   assert.ok(SDK_DATA_LIMITS.maxBytesPerScope >= SDK_DATA_LIMITS.maxValueBytes)
 })
+
+test('CR-7 runState 绑机器保留状态：access=update 报 E_MACHINE_RESERVED，access=read 允许', () => {
+  const build = (access: 'read' | 'update', permissions: string[]) =>
+    packWithTools([{ extra: `runState: { name: machine.bond, access: ${access} }`, permissions }]).map((file) => {
+      if (file.path !== 'modules/lookup/module.yaml') return file
+      const doc = parse(file.text) as Record<string, unknown>
+      doc['machine'] = {
+        id: 'bond',
+        initial: 'stranger',
+        states: ['stranger', 'friend'],
+        transitions: [
+          {
+            id: 'meet',
+            from: 'stranger',
+            to: 'friend',
+            when: { state: 'machine.bond', op: 'eq', value: 'stranger' },
+            actions: [{ type: 'set', state: 'mood', value: 'tired' }],
+          },
+        ],
+      }
+      doc['state'] = [
+        { name: 'mood', type: 'enum', default: 'calm', values: ['calm', 'tired'] },
+      ]
+      return { ...file, text: stringify(doc) }
+    })
+
+  const updateRes = validatePack({ files: build('update', ['session.read.lookup', 'state.write.lookup']) }, { implementations: registry })
+  assert.equal(updateRes.ok, false, 'update 绑机器状态必须拒绝')
+  if (!updateRes.ok) {
+    assert.ok(updateRes.issues.some((i) => i.code === ERROR_CODES.MACHINE_RESERVED), JSON.stringify(updateRes.issues))
+  }
+
+  const readRes = validatePack({ files: build('read', ['session.read.lookup']) }, { implementations: registry })
+  assert.equal(readRes.ok, true, readRes.ok ? '' : JSON.stringify(readRes.issues))
+})
+
+test('CR-8 声明式工具基线本身合法（无 runState 通过），仅加上 runState 才报指向 runState 的错误', () => {
+  const makeFiles = (withRunState: boolean): PackFile[] =>
+    packWithTools([]).map((file) => {
+      if (file.path !== 'modules/lookup/module.yaml') return file
+      const doc = parse(file.text) as Record<string, unknown>
+      doc['tools'] = [
+        {
+          id: 'd1',
+          description: '把好感设为指定值',
+          permissions: ['state.write.lookup'],
+          actions: [{ type: 'set', state: 'bond', value: 1 }],
+          result: '已设置好感',
+          ...(withRunState ? { runState: { name: 'bond', access: 'read' } } : {}),
+        },
+      ]
+      return { ...file, text: stringify(doc) }
+    })
+
+  const base = validatePack({ files: makeFiles(false) }, { implementations: registry })
+  assert.equal(base.ok, true, `基线声明式工具必须本身合法：${base.ok ? '' : JSON.stringify(base.issues)}`)
+
+  const withRs = validatePack({ files: makeFiles(true) }, { implementations: registry })
+  assert.equal(withRs.ok, false)
+  if (!withRs.ok) {
+    assert.ok(
+      withRs.issues.some((i) => (i.field ?? '').includes('runState') || i.message.includes('runState')),
+      `错误必须指向 runState 字段：${JSON.stringify(withRs.issues)}`,
+    )
+  }
+})
+
+test('CR-1 文档 author-sdk.md 现行 runState 示例不含校验器尚未放行的 callers 字段', async () => {
+  const { readFileSync } = await import('node:fs')
+  const md = readFileSync(new URL('../../../docs/author-sdk.md', import.meta.url), 'utf8')
+  const section = md.split('## 一个例子')[1]?.split('```js')[0] ?? ''
+  const m = section.match(/```yaml\n([\s\S]*?)```/)
+  assert.ok(m !== null, '示例应含 yaml 代码块')
+  const doc = parse(m![1]!) as { tools?: Array<Record<string, unknown>> }
+  assert.ok(doc.tools && doc.tools.length > 0)
+  assert.equal(Object.hasOwn(doc.tools![0]!, 'callers'), false, '示例里的工具不应写现行校验器会拒绝的 callers')
+})
