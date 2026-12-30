@@ -8,7 +8,7 @@ import { dirname } from 'node:path';
 import { messageOf } from './util.ts';
 
 type JsonReadResult =
-  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: true; readonly value: unknown; readonly text: string }
   | { readonly ok: false; readonly missing: boolean; readonly reason: string };
 
 export function readJsonFile(path: string): JsonReadResult {
@@ -20,7 +20,7 @@ export function readJsonFile(path: string): JsonReadResult {
     return { ok: false, missing, reason: `读不到 ${path}：${messageOf(error)}` };
   }
   try {
-    return { ok: true, value: JSON.parse(text) as unknown };
+    return { ok: true, value: JSON.parse(text) as unknown, text };
   } catch (error) {
     return { ok: false, missing: false, reason: `${path} 不是合法 JSON：${messageOf(error)}` };
   }
@@ -49,10 +49,15 @@ export function readBytesOrNull(path: string): Buffer | null {
 }
 
 export function writeJsonFile(path: string, value: unknown): void {
+  writeJsonData(path, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+/** 已按容量预算编码的 JSON 也走同一条临时文件、原子替换路径。 */
+export function writeJsonData(path: string, text: string | Buffer): void {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   try {
-    writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+    writeFileSync(tmp, text, 'utf8');
     renameSync(tmp, path);
   } catch (error) {
     try {

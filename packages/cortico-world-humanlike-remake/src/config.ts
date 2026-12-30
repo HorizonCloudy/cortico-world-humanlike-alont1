@@ -20,6 +20,8 @@ export interface HumanlikeRemakeSection {
   /** 仅在首次升级时读取旧档。迁移标记与当前包一起持久化。 */
   compositionFile?: string;
   compositionMigrated?: boolean;
+  /** 账本容量倍数，重启时读取。完整终态和核对审计窗口各自固定为 500 条。 */
+  receiptCapacityScale?: number;
   /** 主动联系的硬限制；缺省由 defaults() 补齐，运行期每次判定都重读。 */
   proactive?: ProactiveConfig;
   /** FFA 安装配对与内容分发；缺省全关，运行期每次操作都重读。 */
@@ -32,6 +34,7 @@ export const HUMANLIKE_REMAKE_DEFAULTS: HumanlikeRemakeSection = {
   activePack: 'humanlike-default',
   packsRoot: '',
   compositionFile: '',
+  receiptCapacityScale: 1,
   proactive: { ...PROACTIVE_DEFAULTS },
   ffaPairing: { ...FFA_PAIRING_DEFAULTS },
 };
@@ -55,6 +58,16 @@ export const HUMANLIKE_REMAKE_CONFIG_GROUP: ConfigGroup = {
         title: '包目录',
         description: '留空时用数据目录下的 humanlike-remake/packs；相对路径按数据目录解析，必须位于数据目录内。',
         'x-hot': true,
+      },
+      [configKey('receiptCapacityScale')]: {
+        type: 'integer',
+        title: '回执容量倍数',
+        description:
+          '每倍可保护 10,000 笔写入、保留 256 条未决，精简记录 16 MiB、其余 48 MiB。默认 1 倍，重启生效。' +
+          '调小后若原账本超额，将保留原件供查询，暂停新执行。请先在回执面板查看用量。',
+        minimum: 1,
+        maximum: 4,
+        'x-hot': false,
       },
       [configKey('proactive.enabled')]: {
         type: 'boolean',

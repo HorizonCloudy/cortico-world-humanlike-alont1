@@ -14,7 +14,7 @@
  * 下拉选项、可恢复键与默认值都由 panel 下发，浏览器端不另抄一份。
  * 旧配置与旧档导入（由壳的 LegacyImporter 提供）：previewLegacyImport / importLegacy /
  * rollbackLegacy。预览只读；导入必须带预览令牌；回滚撤销上一次导入。
- * 回执面板方法（由壳的 ReceiptStore 查询提供）：state / recent / get。
+ * 回执面板查询完整与精简回执，核对未决、导出核对记录都须先预览再确认。
  * 主动联系面板方法（由壳的 invokeProactive 提供）：state / pending / history /
  * feedback / cancel。反馈只从这里进，模型文本改不了退避计数；
  * feedback 与 cancel 返回 {ok, text}，失败时按 ok=false 显示错误，不冒充成功。
@@ -1112,104 +1112,273 @@ function mountReceipts(ctx) {
   const { ui, root } = ctx;
   const sheet = ui.sheet({
     title: '回执',
-    desc: '按 operationId 查回执（状态、时间、摘要），并列出最近若干条。结果未知的操作不会重发副作用。',
+    desc: '按原操作号查询结果。未决的操作请先查实际执行情况，无法确认就留在待核对里。',
   });
   root.append(sheet.el);
-
   const status = ui.msgline();
+  const capacity = ui.h('div', 'bd-receipt-capacity');
   const list = ui.h('div');
-  let operationId = '';
-
-  const { showOk, call, act } = panelKit(ctx, status);
-
-  /**
-   * 与壳的 RECEIPT_STATUS_POLICY（src/receipts.ts）同一文案。
-   * 浏览器端产物不能 import 壳代码，改动时两边一起改。
-   */
+  const { showOk, showError, call, act } = panelKit(ctx, status);
   const STATUS_TEXT = { succeeded: '成功', failed: '确定失败', unknown: '结果未知', running: '未完成' };
   const statusText = (value) => STATUS_TEXT[value] ?? String(value);
+  let operationId = '';
+  let generation = 0;
+  let busy = false;
 
-  /** 一行回执：时间、做了什么、成没成；摘要与结果正文可展开，原样不截断。 */
-  function receiptRow(row) {
+  function renderCapacity(c) {
+    capacity.replaceChildren();
+    if (!c) return;
+    const amount = (n) => n.toLocaleString('zh-CN');
+    const quota = (q, unit = '') => `${amount(q.used)} / ${amount(q.limit)}${unit}，剩 ${amount(q.remaining)}${unit}`;
+    const totals = ui.h('div', 'bd-receipt-title',
+      `完整终态 ${amount(c.full)} 条 · 精简记录 ${amount(c.compact)} 条 · 未决 ${amount(c.pending.used)} 条`);
+    capacity.append(totals, deskRow(ui, '写入名额', quota(c.writes)), deskRow(ui, '未决名额', quota(c.pending)));
+    const details = ui.h('details', 'bd-rules');
+    details.append(
+      ui.h('summary', null, `容量明细与扩容（当前 ${c.scale} 倍）`),
+      deskRow(ui, '精简记录', quota(c.compactBytes, ' 字节')),
+      deskRow(ui, '完整及其他', quota(c.fullBytes, ' 字节')),
+      ui.h('p', 'bd-receipt-sub', '用量包含在途、收尾和精简记录的预留空间。剩余字节放不下新操作时，会在执行前拒绝。完整终态和核对记录各留最近 500 条。'),
+      ui.h('p', 'bd-receipt-sub', '在宿主配置 → 人味·重制 → 回执容量倍数中选择 1 到 4 的整数，重启生效。每倍可保护 10,000 笔写入，保留 256 条未决，精简记录 16 MiB，其余 48 MiB。'),
+    );
+    const stop = c.over ? `存量已超额：保留原件供查询，暂停新执行与结单。${c.over}`
+      : !c.pending.remaining || !c.fullBytes.remaining ? '暂停新执行。已有回执仍可查，有未决记录时请先核对。'
+      : !c.writes.remaining || !c.compactBytes.remaining ? '暂停新写入。已有结果仍可回放，可继续核对和只读查询。'
+      : '';
+    if (stop) {
+      const help = c.over ? '' : c.scale < 4 ? '需要更多空间时，可在宿主配置中提高回执容量倍数并重启。'
+        : '当前已达最高倍数。空间不足时继续暂停，不会删除写入保护。';
+      capacity.append(ui.h('p', 'bd-receipt-notice', stop + help));
+    }
+    capacity.append(details);
+  }
+
+  /** 宿主确认框显示目标和后果。关闭、取消、切页均不提交旧预览。 */
+  async function confirm(button, method, args, describe, submit, onStale) {
+    if (busy) return;
+    busy = true;
+    const current = generation;
+    const valid = () => !ctx.signal?.aborted && current === generation;
+    try {
+      await act(button, async () => {
+        let plan;
+        try {
+          plan = await call(method, args);
+        } catch (error) {
+          // 预览因记录已变化被拒：刷新列表，别让用户对着旧行再点。
+          if (onStale !== undefined && valid()) {
+            await onStale(String(error?.message ?? error));
+            return;
+          }
+          throw error;
+        }
+        const ok = valid() && await ui.confirm(describe(plan));
+        if (!ok || !valid()) {
+          if (!ctx.signal?.aborted) await call('cancelPreview', [plan.token]);
+          if (valid()) showOk('已取消，记录未变。');
+          return;
+        }
+        await submit(plan.token);
+      });
+    } finally {
+      busy = false;
+    }
+  }
+
+  const toolName = (tool) => [tool?.moduleId, tool?.toolId].filter(Boolean).join('/') || '旧档未记录工具';
+  const packName = (tool) => tool?.pack?.id ? `${tool.pack.id}@${tool.pack.version || '?'}` : '旧档未记录包';
+
+  const dateFormat = new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+    second: '2-digit', hourCycle: 'h23', timeZoneName: 'short',
+  });
+  const clockFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  function time(value, format = dateFormat) {
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) ? format.format(date) : String(value ?? '—');
+  }
+
+  function confirmationText(...lines) {
+    const body = ui.h('div', 'bd-receipt-confirm');
+    for (const line of lines) body.append(ui.h('p', null, line));
+    return body;
+  }
+
+  function reviewActions(row, blocked) {
+    const actions = ui.rowbar();
+    const inspect = ui.button('查看详情', {
+      size: 'sm',
+      onClick: () => act(inspect, async () => {
+        const [hit] = await call('get', [row.operationId, row.sessionId]);
+        if (!hit) throw new Error('回执已变化，请刷新待核对列表。');
+        await ui.confirm({
+          title: `${toolName(hit.tool)} · ${hit.operationId}`,
+          body: confirmationText(statusText(hit.status), ...new Set([hit.summary, hit.text, hit.error].filter(Boolean))),
+          ok: '关闭',
+        });
+      }),
+    });
+    actions.append(inspect);
+    if (row.active || blocked) {
+      actions.append(ui.h('span', 'bd-receipt-sub', row.active ? '仍在执行，结束后刷新再核对。' : '容量已超额，暂不能结单；请先恢复原容量倍数并重启。'));
+      return actions;
+    }
+    for (const decision of ['executed', 'not-executed']) {
+      const label = decision === 'executed' ? '已执行' : '未执行';
+      const button = ui.button('预览' + label, {
+        size: 'sm', variant: decision === 'executed' ? 'plain' : 'danger',
+        onClick: () => confirm(button, 'previewReview', [row.sessionId, row.operationId, decision, row.version],
+          (plan) => {
+            // 确认框只展示服务端本次绑定的目标，不用浏览器缓存的旧行。
+            const target = plan && typeof plan.target === 'object' && plan.target !== null ? plan.target : row;
+            return {
+              title: `核对为${label}？`, ok: '确认' + label, danger: true,
+              body: confirmationText(
+                `${packName(target.tool)} · ${toolName(target.tool)} · ${statusText(target.status)}`,
+                `会话 ${target.sessionId}\n操作号 ${target.operationId}\n更新于 ${time(target.updatedAt)}`,
+                plan.impact, '本次只记录结论，不会调用工具。仍不确定请取消。',
+              ),
+            };
+          },
+          async (token) => {
+            const saved = await call('confirmReview', [token]);
+            await load('pending', [], `已核对为${label}，核对编号 ${saved.id}。`);
+          },
+          async (reason) => {
+            // 旧页的版本失配：刷新待核对列表并如实说明原因。
+            await load('pending', [], `待核对列表已刷新（${reason}）。`);
+          }),
+      });
+      actions.append(button);
+    }
+    return actions;
+  }
+
+  function receiptRow(row, reviewing, blocked) {
     const line = ui.h('div', 'bd-receipt');
-    const tool = row.tool ?? {};
-    const pack = tool.pack ?? {};
-    const modulePrefix = tool.moduleId === undefined ? '' : `${tool.moduleId}/`;
     const updated = String(row.updatedAt ?? row.createdAt ?? '');
     const main = ui.h('div');
     main.append(
-      ui.h('div', 'bd-receipt-title', `${modulePrefix}${tool.toolId ?? '?'} · ${row.operationId}`),
-      ui.h(
-        'div',
-        'bd-receipt-sub',
-        `会话 ${row.sessionId} · ${pack.id ?? '未知包'}@${pack.version ?? '?'} · 创建 ${row.createdAt} · 更新 ${row.updatedAt}`,
-      ),
+      ui.h('div', 'bd-receipt-title', `${toolName(row.tool)} · ${row.operationId}`),
+      ui.h('div', 'bd-receipt-sub', `会话 ${row.sessionId} · ${packName(row.tool)}`),
+      ui.h('div', 'bd-receipt-sub', `创建 ${time(row.createdAt)} · 更新 ${time(updated)}`),
     );
+    if (row.reviewId) main.append(ui.h('div', 'bd-receipt-sub', '人工核对编号 ' + row.reviewId));
     line.append(
-      ui.h('span', 'bd-receipt-at', updated.slice(11, 16) || '—'),
-      main,
-      ui.pill(statusText(row.status), row.status === 'succeeded' ? 'on' : 'off'),
+      ui.h('span', 'bd-receipt-at', time(updated, clockFormat)),
+      main, ui.pill(statusText(row.status), row.status === 'succeeded' ? 'on' : 'off'),
     );
     const body = ui.h('div', 'bd-receipt-body');
-    if (typeof row.summary === 'string' && row.summary !== '') {
-      body.append(detailBlock(ui, '摘要', row.summary));
-    }
-    if (typeof row.text === 'string' && row.text !== '') {
-      body.append(detailBlock(ui, '结果正文', row.text));
-    }
-    if (typeof row.error === 'string' && row.error !== '') {
-      body.append(detailBlock(ui, '错误', row.error));
+    if (reviewing) body.append(reviewActions(row, blocked));
+    else if (row.compact || row.reviewId) body.append(ui.h('div', null, row.summary));
+    else {
+      if (row.summary) body.append(detailBlock(ui, '摘要', row.summary));
+      if (row.text) body.append(detailBlock(ui, '结果正文', row.text));
+      if (row.error) body.append(detailBlock(ui, '错误', row.error));
     }
     if (body.childNodes.length > 0) line.append(body);
     return line;
   }
 
-  function render(rows, note) {
-    list.replaceChildren();
-    showOk(note);
-    if (rows.length === 0) {
-      list.append(ui.placeholder('没有回执。'));
-      return;
+  function exportActions(rows) {
+    const bar = ui.rowbar();
+    for (const pack of new Set(rows.map((item) => item.tool.pack.id).filter(Boolean))) {
+      const button = ui.button('导出 ' + pack, {
+        size: 'sm',
+        onClick: () => confirm(button, 'previewExport', [pack], (plan) => ({
+          title: '导出核对记录？', ok: '确认导出',
+          body: confirmationText(
+            `导出 ${plan.pack} 的 ${plan.count} 条核对元数据。`,
+            '包含核对编号、时间、工具、原状态、结论和来源。不会导出会话、操作号、正文或参数。',
+            '此次导出将记入审计。',
+          ),
+        }), async (token) => {
+          const data = await call('confirmExport', [token]);
+          download(`humanlike-receipt-reviews-${Date.now()}.json`, data);
+          showOk(`已生成 ${data.pack} 的 ${data.records.length} 条核对记录。`);
+        }),
+      });
+      bar.append(button);
     }
-    for (const row of rows) list.append(receiptRow(row));
+    return bar;
   }
 
-  async function loadRecent() {
+  function reviewRow(row, linked) {
+    const line = ui.h('div', 'bd-receipt');
+    const main = ui.h('div');
+    main.append(
+      ui.h('div', 'bd-receipt-title', `${packName(row.tool)} · ${toolName(row.tool)}`),
+      ui.h('div', 'bd-receipt-sub', `${time(row.at)} · 面板核对 · 原状态 ${statusText(row.previous)} · 编号 ${row.id}`),
+    );
+    if (linked === null || linked === undefined) {
+      main.append(ui.h('div', 'bd-receipt-sub', '对应回执已轮换或已淘汰，仅保留本条核对审计；导出字段不变。'));
+    } else {
+      main.append(ui.h('div', 'bd-receipt-sub',
+        `对应回执仍可关联：${toolName(linked.tool)} · 会话 ${linked.sessionId} · 操作号 ${linked.operationId} · ${statusText(linked.status)}`));
+    }
+    const done = row.decision === 'executed';
+    line.append(ui.h('span', 'bd-receipt-at', time(row.at, clockFormat)), main, ui.pill(done ? '已执行' : '未执行', done ? 'on' : 'off'));
+    return line;
+  }
+
+  async function load(method, args, note = '') {
+    const current = ++generation;
     try {
-      const rows = await call('recent', [20]);
-      render(rows, `最近 ${rows.length} 条回执。`);
+      const reviewing = method === 'pending';
+      const audit = method === 'reviews';
+      const [state, rows, links] = await Promise.all([
+        call('state'),
+        call(method, args),
+        audit ? call('reviewLinks') : Promise.resolve(null),
+      ]);
+      if (current !== generation || ctx.signal?.aborted) return;
+      if (state.error) throw new Error(state.error);
+      renderCapacity(state.capacity);
+      const title = reviewing ? '待核对' : audit ? '核对记录' : method === 'get' ? `操作号 ${args[0]} 命中` : '最近';
+      list.replaceChildren();
+      showOk(note + `${title} ${rows.length} 条。`);
+      if (!rows.length) {
+        list.append(ui.placeholder(reviewing ? '没有待核对的操作。' : audit ? '没有核对记录。' : '没有回执。'));
+        return;
+      }
+      if (reviewing) list.append(ui.h('p', 'bd-stacked-note', '先查看详情并核实实际结果。仍然不确定就保留未决，不能仅凭超时认定未执行。'));
+      if (audit) list.append(exportActions(rows));
+      const linkOf = new Map(Array.isArray(links) ? links.map((item) => [item.id, item.receipt]) : []);
+      const items = ui.h('div');
+      list.append(items);
+      let shown = 0;
+      const more = ui.button('再显示 20 条', { size: 'sm', onClick: () => appendPage() });
+      function appendPage() {
+        for (const row of rows.slice(shown, shown + 20)) {
+          items.append(audit ? reviewRow(row, linkOf.get(row.id) ?? null) : receiptRow(row, reviewing, !!state.capacity?.over));
+        }
+        shown += 20;
+        more.hidden = shown >= rows.length;
+      }
+      appendPage();
+      if (rows.length > shown) list.append(more);
     } catch (error) {
+      if (current !== generation || ctx.signal?.aborted) return;
+      capacity.replaceChildren();
+      list.replaceChildren();
       showError(error);
     }
   }
 
+  const recent = () => load('recent', [20]);
   const input = ui.input({
-    value: '',
-    placeholder: 'operationId',
-    onInput: (value) => {
-      operationId = value;
-    },
+    value: '', placeholder: 'operationId', onInput: (value) => { operationId = value; },
   });
   const query = ui.button('查询', {
-    variant: 'primary',
-    size: 'sm',
-    onClick: () =>
-      act(query, async () => {
-        const id = operationId.trim();
-        if (id === '') {
-          await loadRecent();
-          return;
-        }
-        const rows = await call('get', [id]);
-        render(rows, `operationId ${id} 命中 ${rows.length} 条。`);
-      }),
+    variant: 'primary', size: 'sm',
+    onClick: () => operationId.trim() ? load('get', [operationId.trim()]) : recent(),
   });
-  const refresh = ui.button('最近 20 条', { size: 'sm', onClick: () => void loadRecent() });
   const actions = ui.rowbar();
-  actions.append(input, query, refresh, status);
-  sheet.body.append(actions, list);
-
-  void loadRecent();
+  actions.append(input, query, ui.button('最近 20 条', { size: 'sm', onClick: recent }),
+    ui.button('待核对', { size: 'sm', onClick: () => load('pending', []) }),
+    ui.button('核对记录', { size: 'sm', onClick: () => load('reviews', []) }));
+  sheet.body.append(capacity, actions, status, list);
+  void recent();
 }
 
 function mountProactive(ctx) {
