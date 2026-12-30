@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { Clock } from './clock.ts';
 import type { ExportAuditStore } from './export-audit.ts';
 import type { OperationJournal } from './operation-journal.ts';
@@ -121,7 +122,8 @@ export class ReceiptReviewPanel {
 
   private check(row: Receipt): void {
     const { store, journal } = this.deps;
-    if (row !== store.get(row.sessionId, row.operationId) || !pending(row)) {
+    const current = store.get(row.sessionId, row.operationId);
+    if (current === undefined || !isDeepStrictEqual(current, row) || !pending(current)) {
       throw new Error('未决记录已变化，请重新核对');
     }
     if (journal.isActive(row)) throw new Error('工具仍在执行，暂时不能结单');
@@ -208,7 +210,7 @@ export class ReceiptReviewPanel {
         store.assertCurrent();
         const { pack, records } = action;
         const current = store.recentReviews().filter((record) => record.tool.pack.id === pack);
-        if (current.length !== records.length || current.some((row, i) => row !== records[i])) {
+        if (current.length !== records.length || current.some((row, i) => !isDeepStrictEqual(row, records[i]))) {
           throw new Error('核对记录已变化，请重新预览');
         }
         const count = records.length;

@@ -483,16 +483,32 @@ export class ReceiptStore {
     return [...this.reviews].reverse();
   }
 
-  /** 人工结单前重新校验磁盘上的整份记录，防止旧预览覆盖后来补入或修复的账本。 */
+  /**
+   * 导出核对记录前重读磁盘：导出只含核对审计（reviews），无关回执行的增删不影响导出内容。
+   * 核对审计变了则同步缓存并抛错；只有普通回执行变化时只同步缓存，不误拒导出预览。
+   */
   assertCurrent(): void {
     const read = this.readLedgerState();
     if ('error' in read) throw new Error(read.error);
     const fresh = read.state;
-    if (!isDeepStrictEqual(this.entries, fresh.entries) || !isDeepStrictEqual(this.reviews, fresh.reviews)) {
-      // 磁盘已经更新：同步进程内缓存，方便用户重新载入后看到最新记录。
+    if (!isDeepStrictEqual(this.reviews, fresh.reviews)) {
       this.adopt(fresh, fresh.entries, fresh.reviews, fresh.legacy);
-      throw new Error('回执账本已变化，请重新载入后核对');
+      throw new Error('核对记录已变化，请重新预览');
     }
+    if (!isDeepStrictEqual(this.entries, fresh.entries)) {
+      this.adopt(fresh, fresh.entries, fresh.reviews, fresh.legacy);
+    }
+  }
+
+  /** 重读磁盘最新账本并同步缓存后取单条记录；读盘失败返回 undefined（调用方保持保守阻断）。 */
+  latestReceipt(sessionId: string, operationId: string): Receipt | undefined {
+    const read = this.readLedgerState();
+    if ('error' in read) return undefined;
+    const fresh = read.state;
+    if (!isDeepStrictEqual(this.entries, fresh.entries) || !isDeepStrictEqual(this.reviews, fresh.reviews)) {
+      this.adopt(fresh, fresh.entries, fresh.reviews, fresh.legacy);
+    }
+    return this.get(sessionId, operationId);
   }
 
   /**
@@ -502,7 +518,12 @@ export class ReceiptStore {
   review(row: Receipt, decision: ReceiptReview['decision']): ReceiptReview {
     const key = receiptKey(row.sessionId, row.operationId);
     return this.transact((state, priorCapacity) => {
-      if (row !== this.get(row.sessionId, row.operationId) || (row.status !== 'running' && row.status !== 'unknown')) {
+      const cached = this.get(row.sessionId, row.operationId);
+      if (
+        cached === undefined ||
+        !isDeepStrictEqual(cached, row) ||
+        (row.status !== 'running' && row.status !== 'unknown')
+      ) {
         throw new Error('未决记录已变化，请重新核对');
       }
       const current = state.entries.get(key);
@@ -600,7 +621,15 @@ export class ReceiptStore {
         }
         const state = read.state;
         const priorCapacity = read.capacity ?? this.prepare(state.entries, state.reviews, true).capacity;
-        const outcome = build(state, priorCapacity);
+        let outcome: Change<T>;
+        try {
+          outcome = build(state, priorCapacity);
+        } catch (error) {
+          // 已读到最新磁盘状态才进入 build：拒绝旧预览/旧版本时同步刷新进程内缓存再抛，
+          // 避免 loaded 标记把旧缓存留在内存里导致后续 pending 反复拿到旧行。
+          this.adopt(state, state.entries, state.reviews, state.legacy);
+          throw error;
+        }
         if (outcome.prepared === undefined) {
           this.adopt(state, state.entries, state.reviews, state.legacy);
           return outcome.result;
@@ -626,11 +655,23 @@ export class ReceiptStore {
         this.canReuseSignedRows = this.sawSigned && outcome.rowsRoundTrip === true;
         this.loaded = true;
         this.loadError = undefined;
-        this.onWrite?.();
+        this.notifyWrite();
         return outcome.result;
       }
       throw new Error('回执账本正被其他写入方修改，请稍后重试');
     });
+  }
+
+  /**
+   * 落盘已成功后的基线通知：它失败不能把已提交的事务报成失败（与 AuthorizationLedger 同口径）。
+   * 基线没记上时守卫下次会看到指纹不符并转只读（fail-closed），不回滚已落盘的内容。
+   */
+  private notifyWrite(): void {
+    try {
+      this.onWrite?.();
+    } catch {
+      // 只影响基线记录，不影响这笔已经落盘并写入缓存的事务。
+    }
   }
 
   /** 在最新账本上规划单行写入：候选超额时，已有未决的长结果退回短收尾；其余情况如实拒绝。 */

@@ -193,10 +193,23 @@ export class OperationJournal {
 
   /** 本次运行里「执行过、结果没落账」的 operationId：只回人工核对，绝不再执行。 */
   unresolved(base: ReceiptBase): ToolOutcome | undefined {
-    const known = this.unresolvedOperations.get(receiptKey(base.sessionId, base.operationId));
+    const key = receiptKey(base.sessionId, base.operationId);
+    const known = this.unresolvedOperations.get(key);
     if (known === undefined) return undefined;
     if (!sameDedupe(base, known)) {
       return execRejection(`operationId ${base.operationId} 已用于另一次调用（去重键不同），拒绝执行`);
+    }
+    // 另一个 World（或本 World 的另一面板实例）可能已在账本里落盘了人工核对结论：
+    // 已落盘的核对终态优先于内存标记，对齐后放行正常回放；没落盘时保留标记继续挡住重投。
+    const persisted = this.deps.receipts.latestReceipt(base.sessionId, base.operationId);
+    if (
+      persisted !== undefined &&
+      persisted.reviewId !== undefined &&
+      (persisted.status === 'succeeded' || persisted.status === 'failed') &&
+      !this.isActive(persisted)
+    ) {
+      this.unresolvedOperations.delete(key);
+      return undefined;
     }
     return execFailure(
       '上一次调用结果未知（工具已执行，未落回执）。同一 operationId 不再执行副作用，请先人工核对。',
