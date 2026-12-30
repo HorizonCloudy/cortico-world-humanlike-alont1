@@ -98,6 +98,7 @@ export type {
   ToolInputField,
   ToolInputSchema,
   ValidationIssue,
+  ValidationIssue as Diagnostic,
   ValidationResult,
   WhenExpr,
   WhenNode,

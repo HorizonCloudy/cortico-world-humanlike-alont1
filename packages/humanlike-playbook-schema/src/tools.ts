@@ -119,6 +119,7 @@ export interface ToolProblem {
   readonly code: ErrorCode
   readonly message: string
   readonly field?: string
+  readonly unknownKey?: string
 }
 
 /**
@@ -657,6 +658,7 @@ export function readDeclarativeTool(
         code: ERROR_CODES.TOOL_SHAPE,
         message: `声明式工具不支持字段 ${key}（可用：${DECLARATIVE_TOOL_KEYS.join('、')}）`,
         field,
+        unknownKey: key,
       })
     }
   }

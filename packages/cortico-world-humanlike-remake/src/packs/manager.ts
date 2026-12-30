@@ -77,7 +77,7 @@ import type { FetchPort } from '../registry.ts';
 import { IMPLEMENTATION_INFOS } from '../registry.ts';
 import type { ResolveHost } from '../implementations/corpus/url.ts';
 import { compareCodePoints } from 'humanlike-playbook-schema';
-import { TOKEN_TTL_MS, messageOf } from '../util.ts';
+import { TOKEN_TTL_MS, firstIssueDetail, messageOf } from '../util.ts';
 import { diffLines, diffPacks, summarizePack } from './diff.ts';
 import type { PackPermissionDiff, PackSummary } from './diff.ts';
 import { fingerprintFiles, sameStamp } from './fingerprint.ts';
@@ -652,10 +652,9 @@ export class PackManager {
 
     const validation = validatePack({ files }, { implementations: this.implementations });
     if (!validation.ok) {
-      const first = validation.issues[0];
       return reject(
         'invalid-pack',
-        `来源包校验失败（${validation.issues.length} 处）${first === undefined ? '' : `：${first.message}`}`,
+        `来源包校验失败（${validation.issues.length} 处）${firstIssueDetail(validation.issues)}`,
         validation.issues,
       );
     }

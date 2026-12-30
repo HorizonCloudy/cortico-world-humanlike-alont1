@@ -11,6 +11,7 @@
 import { readdirSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import {
+  ERROR_CODES,
   FORM_EDIT_LIMIT,
   FORM_ERROR_CODES,
   FORM_VALUE_BYTES,
@@ -18,8 +19,10 @@ import {
   NODE_ERROR_CODES,
   NODE_PATH_MAX,
   NODE_VALUE_BYTES,
+  SOURCE_EDIT_LIMIT,
   applyFormEdits,
   applyNodeEdits,
+  applySourceEdits,
   buildFormModel,
   buildNodeModel,
   declaredModulePaths,
@@ -39,6 +42,8 @@ import {
   type NodePath,
   type NodeProblem,
   type PackFile,
+  type SourceEdit,
+  type SourceProblem,
   type ValidationIssue,
 } from 'humanlike-playbook-schema'
 import { BUNDLE_ERROR_CODES, bundleFailure } from './bundle.ts'
@@ -66,7 +71,7 @@ export const EDITOR_ERROR_CODES = {
 } as const
 
 /** 面板回执里的一处问题：表单问题与节点问题同形展示（code + reason + 定位）。 */
-export type EditorProblem = FormProblem | NodeProblem
+export type EditorProblem = FormProblem | NodeProblem | SourceProblem
 
 /** 面板 RPC 的失败回执：码 + 原因，能带上就带上当前哈希与逐条问题。 */
 export interface EditorFailure {
@@ -358,6 +363,7 @@ export function previewDraftForm(
   name: unknown,
   edits: unknown,
   nodeEdits?: unknown,
+  removeUnknown?: unknown,
 ): DraftPreview | EditorFailure {
   const checked = checkDraftName(name)
   if (typeof checked !== 'string') return checked
@@ -368,7 +374,8 @@ export function previewDraftForm(
   const read = readForEditor(paths, checked)
   if (!read.ok) return read
   const hash = packContentHash(read.files)
-  const applied = applyBatch(read.files, parsed.edits, parsedNodes.edits)
+  const applied = applyBatch(read.files, parsed.edits, parsedNodes.edits, removeUnknown)
+  if (!applied.ok && 'reason' in applied) return applied
   if (!applied.ok) {
     return {
       ok: false,
@@ -405,6 +412,7 @@ export function saveDraftForm(
   edits: unknown,
   expectedHash: unknown,
   nodeEdits?: unknown,
+  removeUnknown?: unknown,
 ): DraftSaved | EditorFailure {
   const checked = checkDraftName(name)
   if (typeof checked !== 'string') return checked
@@ -428,7 +436,8 @@ export function saveDraftForm(
     )
   }
 
-  const applied = applyBatch(read.files, parsed.edits, parsedNodes.edits)
+  const applied = applyBatch(read.files, parsed.edits, parsedNodes.edits, removeUnknown)
+  if (!applied.ok && 'reason' in applied) return applied
   if (!applied.ok) {
     const first = applied.problems[0]
     return failure(first?.code ?? FORM_ERROR_CODES.TYPE, first?.reason ?? '改动无法写回', {
@@ -676,13 +685,50 @@ type AppliedBatch =
   | { readonly ok: true; readonly files: PackFile[] }
   | { readonly ok: false; readonly problems: readonly EditorProblem[] }
 
-/** 同一批里先应用表单改动，再应用节点改动：两种视图共用一条保存通道。 */
+/** 只按这份原稿的校验结果生成删除操作，不把浏览器传来的字符串当作路径。 */
+function removeUnknownFields(files: readonly PackFile[], keys: unknown): AppliedBatch | EditorFailure {
+  if (!Array.isArray(keys)) {
+    return failure(EDITOR_ERROR_CODES.ARG, 'removeUnknown 必须是未知字段标识的数组')
+  }
+  if (keys.some(key => typeof key !== 'string')) {
+    return failure(EDITOR_ERROR_CODES.ARG, '未知字段标识必须是字符串')
+  }
+  if (utf8Length(JSON.stringify(keys)) > FORM_VALUE_BYTES) {
+    return failure(EDITOR_ERROR_CODES.LIMIT, '同时删除的字段过多或键名过长')
+  }
+  const requested = new Set<string>(keys)
+  const validation = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS })
+  const removals: SourceEdit[] = []
+  for (const issue of validation.ok ? [] : validation.issues) {
+    if (issue.code !== ERROR_CODES.UNKNOWN_FIELD && issue.code !== ERROR_CODES.TOOL_SHAPE) continue
+    if (!issue.file || !issue.fieldPath) continue
+    if (requested.delete(JSON.stringify([issue.file, ...issue.fieldPath]))) {
+      removals.push({ file: issue.file, path: issue.fieldPath, op: 'remove' })
+    }
+  }
+  if (removals.length !== keys.length) {
+    return failure(EDITOR_ERROR_CODES.ARG, '只能删除当前草稿中校验器明确指出的未知字段，请重新核对。')
+  }
+  // 单次源码改动仍限 SOURCE_EDIT_LIMIT 条；超出就在内存里分批删完，落盘仍只有 commitDraft 那一次。
+  let current: readonly PackFile[] = files
+  for (let index = 0; index < removals.length; index += SOURCE_EDIT_LIMIT) {
+    const applied = applySourceEdits(current, removals.slice(index, index + SOURCE_EDIT_LIMIT))
+    if (!applied.ok) return applied
+    current = applied.files
+  }
+  return { ok: true, files: [...current] }
+}
+
+/** 预览和保存都在原稿上核对删除位置，再应用表单与节点改动。 */
 function applyBatch(
   files: readonly PackFile[],
   edits: readonly FormEdit[],
   nodeEdits: readonly NodeEdit[],
-): AppliedBatch {
-  const formApplied = applyFormEdits(files, edits)
+  removeUnknown?: unknown,
+): AppliedBatch | EditorFailure {
+  const cleaned = removeUnknown === undefined ? undefined : removeUnknownFields(files, removeUnknown)
+  if (cleaned && !cleaned.ok) return cleaned
+  const formApplied = applyFormEdits(cleaned?.files ?? files, edits)
   if (!formApplied.ok) return formApplied
   if (nodeEdits.length === 0) return formApplied
   return applyNodeEdits(formApplied.files, nodeEdits)

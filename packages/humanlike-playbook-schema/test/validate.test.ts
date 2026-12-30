@@ -552,7 +552,50 @@ test('number 面板字段拒绝 .nan / .inf：夹取不会把合法存量算成 
   assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
 })
 
-test('第 1 版特判退场：第 2 版包的根/模块 flows 与工具 callers 不再报第 1 版错误', () => {
+test('第 2 版只按当前字段表准入，拼错的顶层键指出文件、字段与修复办法', () => {
+  const root = edit(base(), 'playbook.yaml', 'id:', 'flowz: []\nid:')
+  const result = run(edit(root, 'modules/lookup/module.yaml', 'id:', 'prioritY: 2\nid:'))
+  assert.ok(!result.ok)
+  assert.deepEqual(result.issues.map(({ file, field }) => [file, field]), [
+    ['playbook.yaml', 'flowz'],
+    ['modules/lookup/module.yaml', 'prioritY'],
+  ])
+  for (const issue of result.issues) {
+    assert.equal(issue.severity ?? 'error', 'error')
+    assert.match(issue.remedy ?? '', /删除.*x-/)
+  }
+})
+
+test('工具绑定和面板字段只认声明键，x- 也不能嵌套。输入输出里的自定义名字照常用', () => {
+  const file = 'modules/lookup/module.yaml'
+  const panel = 'panel/fields.yaml'
+  const binding = edit(base(), file, '    input:', '    permisions: []\n    x-note: demo\n    input:')
+  const result = run(edit(binding, panel, '  label:', '  defaut: off\n  x-note: demo\n  label:'))
+  assert.ok(!result.ok)
+  assert.deepEqual(result.issues.map(i => [i.file, i.field]), [
+    [panel, 'lookup.enabled.defaut'], [panel, 'lookup.enabled.x-note'],
+    [file, 'tools[0].permisions'], [file, 'tools[0].x-note'],
+  ])
+  for (const issue of result.issues) assert.match(issue.remedy ?? '', /删除/)
+  assert.ok(run(edit(base(), file, 'term: string', 'x-note: string, callers: string')).ok)
+})
+
+test('备注前缀不放宽状态声明的字段表', () => {
+  const files = edit(base(), 'modules/lookup/module.yaml', 'id: lookup',
+    'id: lookup\nstate: [{name: energy, type: number, default: 50, x-note: 1}]')
+  assert.deepEqual(codes(run(files)), [ERROR_CODES.STATE_SHAPE])
+})
+
+test('拼错 implementation 时即使走到声明式工具分支，也给出具体位置与建议', () => {
+  const file = 'modules/lookup/module.yaml'
+  const result = run(edit(base(), file, 'implementation:', 'implementaton:'))
+  assert.ok(!result.ok)
+  const typo = result.issues.find(issue => issue.field === 'tools[0].implementaton')
+  assert.equal(typo?.file, file)
+  assert.match(typo?.remedy ?? '', /拼写/)
+})
+
+test('未开放的流程和调用方声明也按当前字段表报错，不再报第 1 版错误', () => {
   for (const value of ['[]', 'null', '[{id: nightly}]']) {
     const root = edit(base(), 'playbook.yaml', 'id:', 'flows: ' + value + '\nid:')
     const module = edit(root, 'modules/lookup/module.yaml', 'id:', 'flows: ' + value + '\nid:')
@@ -563,7 +606,9 @@ test('第 1 版特判退场：第 2 版包的根/模块 flows 与工具 callers 
     assert.ok(moduleText.includes(`flows: ${value}\n`), `模块清单应插进 flows：${value}`)
     assert.ok(moduleText.includes('    callers: [flow]\n    implementation:'), `工具条目应插进 callers：${value}`)
     const result = run(files)
-    assert.equal(result.ok, true, value + ' ' + (result.ok ? '' : JSON.stringify(result.issues)))
+    assert.ok(!result.ok)
+    assert.deepEqual(result.issues.map((issue) => issue.field), ['flows', 'flows', 'tools[0].callers'])
+    for (const issue of result.issues) assert.doesNotMatch(issue.message, /第 1 版/)
   }
 })
 
@@ -666,6 +711,86 @@ test('schemaVersion 非法：只报一条 E_ROOT_FIELD，不继续校验形状',
     assert.equal(issue.code, ERROR_CODES.ROOT_FIELD, name)
     assert.equal(issue.field, 'schemaVersion', name)
     assert.match(issue.message, /正整数/, name)
+  }
+})
+
+test('备注只容纳有界的纯数据，不能通过 YAML 别名决定模块何时挂载', () => {
+  const file = 'modules/lookup/module.yaml'
+  const replace = (line: string) => run(edit(base(), file, 'when: direct_request', line))
+  const ordinary = run(base())
+  const inert = replace([
+    'x-note: [&a {flows: [], callers: null, implementation: pack.run}, *a]',
+    'when: direct_request',
+  ].join('\n'))
+  assert.deepEqual(inert, ordinary)
+  for (const note of [
+    '.inf', '{score: .nan}', '!!timestamp 2026-08-02', '!!set {a: null}', '{1: a, "1": b}',
+    '&loop [*loop]', '['.repeat(18) + '0' + ']'.repeat(18),
+    JSON.stringify(Array(501).fill(1)), '字'.repeat(22000),
+  ]) {
+    const result = replace(`x-note: ${note}\nwhen: direct_request`)
+    assert.ok(!result.ok, note.slice(0, 30))
+    assert.equal(result.issues[0]?.field, 'x-note')
+    assert.ok(result.issues[0]?.remedy)
+  }
+  const linked = replace('x-note: &sample direct_request\nwhen: *sample')
+  assert.ok(!linked.ok)
+  assert.equal(linked.issues[0]?.field, 'x-note')
+  assert.match(linked.issues[0]!.message, /别名/)
+})
+
+test('用别名当顶层键写的备注也算备注：声明不能借别名引用它的值', () => {
+  const file = 'modules/lookup/module.yaml'
+  const withModule = (text: string) =>
+    run(base().map((item) => (item.path === file ? { ...item, text } : item)))
+  const tail = 'inject: [turn_event]\nprompt: modules/lookup/prompt.md\n'
+  const direct = withModule(`id: lookup\nx-mode: &value always\nwhen: [*value]\n${tail}`)
+  const aliasKey = withModule(`id: &field x-mode\n? *field\n: &value always\nwhen: [*value]\n${tail}`)
+  for (const [name, result] of [['直接写键名', direct], ['别名作键名', aliasKey]] as const) {
+    assert.ok(!result.ok, name)
+    if (result.ok) continue
+    const note = result.issues.find((issue) => issue.code === ERROR_CODES.NOTE_DATA)
+    assert.ok(note, `${name}: ${JSON.stringify(result.issues)}`)
+    assert.equal(note?.field, 'x-mode', name)
+    assert.match(note?.message ?? '', /别名/, name)
+  }
+  // 备注里只是叫 flows / callers 的数据仍然只是数据。
+  const inert = withModule(`id: &field x-mode\n? *field\n: {flows: [1], callers: []}\nwhen: direct_request\n${tail}`)
+  assert.equal(inert.ok, true, inert.ok ? '' : JSON.stringify(inert.issues))
+})
+
+test('备注的 64 KiB 按标量原文计：长数字字面量与长文本一样被拦', () => {
+  const file = 'modules/lookup/module.yaml'
+  const replace = (note: string) =>
+    run(base().map((item) => (item.path === file
+      ? { ...item, text: item.text.replace('when: direct_request', `x-note: ${note}\nwhen: direct_request`) }
+      : item)))
+  const budget = 64 * 1024 - 'x-note'.length
+  assert.equal(replace('x'.repeat(budget)).ok, true, '刚好占满额度应通过')
+  assert.ok(!replace('x'.repeat(budget + 1)).ok, '超一字节应拒绝')
+  assert.ok(!replace(`1.${'0'.repeat(budget - 1)}`).ok, '解析后只是一个数字不等于原文没超限')
+  assert.ok(!replace('字'.repeat(22000)).ok)
+  assert.equal(replace('1.5').ok, true)
+  assert.equal(replace('{a: 1, b: [2, 3]}').ok, true)
+})
+
+test('宿主接口不受支持时先报升级，再谈未知字段', () => {
+  const withRoot = (text: string) =>
+    run(base().map((item) => (item.path === 'playbook.yaml' ? { ...item, text } : item)))
+  const future = withRoot('id: idiom-local\nversion: 0.1.0\nschemaVersion: 2\nhostApi: 7\nflowz: []\nmodules: [modules/lookup/module.yaml]\npanel: panel/fields.yaml\ntests: tests/cases.yaml\n')
+  assert.ok(!future.ok)
+  assert.equal(future.ok ? '' : future.issues[0]?.code, ERROR_CODES.VERSION_HOST, '第一项必须是升级提示')
+  assert.ok(!future.ok && future.issues.some((issue) => issue.code === ERROR_CODES.UNKNOWN_FIELD))
+  const current = withRoot('id: idiom-local\nversion: 0.1.0\nschemaVersion: 2\nhostApi: 6\nflowz: []\nmodules: [modules/lookup/module.yaml]\npanel: panel/fields.yaml\ntests: tests/cases.yaml\n')
+  assert.ok(!current.ok)
+  assert.equal(current.ok ? '' : current.issues[0]?.code, ERROR_CODES.UNKNOWN_FIELD)
+  for (const version of [1, 3]) {
+    const files = base().map((item) => (item.path === 'playbook.yaml'
+      ? { ...item, text: item.text.replace('schemaVersion: 2', `schemaVersion: ${version}`).replace('hostApi: 6', 'hostApi: 7') }
+      : item))
+    const result = run(files)
+    assert.ok(!result.ok, String(version))
+    assert.deepEqual(result.ok ? [] : result.issues.map((issue) => issue.code), [ERROR_CODES.VERSION_SCHEMA], String(version))
   }
 })
 

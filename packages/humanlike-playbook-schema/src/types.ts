@@ -238,6 +238,12 @@ export interface ValidationIssue {
   message: string
   file?: string
   field?: string
+  /** 未给出时按错误处理，兼容已有调用方。 */
+  severity?: 'error' | 'warning'
+  relatedIds?: readonly string[]
+  remedy?: string
+  /** 未知键的原始路径段。面板键可以含点，不能从给人看的 field 反推删除路径。 */
+  fieldPath?: readonly (string | number)[]
 }
 
 export type ValidationResult =

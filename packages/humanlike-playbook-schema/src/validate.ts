@@ -2,7 +2,7 @@
  * Playbook 静态校验：只看文件集合的路径、大小、引用与声明，不执行包内任何内容。
  * 文件读取由调用方注入（壳用 node:fs，工坊用用户选择的目录/文件），本文件保持浏览器安全。
  */
-import { parse } from 'yaml'
+import { parseDocument, type Document } from 'yaml'
 import {
   DEFAULT_TEST_CASE_SYNTAX,
   TEST_CASE_SYNTAXES,
@@ -12,6 +12,7 @@ import {
 } from './cases.ts'
 import { isNonEmptyString, isRecord, isStringArray, isUnsafePanelKey } from './guards.ts'
 import { PACK_IMPLEMENTATION } from './implementations.ts'
+import { checkFields, checkNotes, unknownField } from './manifest-fields.ts'
 import { readDerivation, type DerivationRecord } from './derivation.ts'
 import {
   PACK_META_FIELDS,
@@ -244,11 +245,17 @@ function pathsOfKind(files: ReadonlyMap<string, string>, kind: FileKind): string
     .sort()
 }
 
-function readYaml(files: Map<string, string>, path: string, ctx: Ctx): unknown {
+function readYaml(
+  files: Map<string, string>,
+  path: string,
+  ctx: Ctx,
+): { value: unknown; doc: Document; text: string } | undefined {
   const text = files.get(path)
   if (text === undefined) return undefined
   try {
-    return parse(text)
+    const doc = parseDocument(text)
+    if (doc.errors.length) throw doc.errors[0]
+    return { value: doc.toJS(), doc, text }
   } catch (error) {
     ctx.add(ERROR_CODES.YAML_PARSE, error instanceof Error ? error.message : String(error), path)
     return undefined
@@ -426,6 +433,10 @@ function validateInject(value: unknown, file: string, ctx: Ctx): InjectionChanne
 }
 
 function validatePanelField(field: JsonObject, file: string, key: string, ctx: Ctx): void {
+  checkFields(field, 'panel', file, ctx.issues, key)
+  if (field.default_reason !== undefined && !isNonEmptyString(field.default_reason)) {
+    ctx.add(ERROR_CODES.PANEL_FIELD, 'default_reason 必须是非空字符串', file, `${key}.default_reason`)
+  }
   const type = field.type
   if (typeof type !== 'string' || !(PANEL_FIELD_TYPES as readonly string[]).includes(type)) {
     ctx.add(ERROR_CODES.PANEL_FIELD, `type 必须是 ${PANEL_FIELD_TYPES.join('、')}`, file, key)
@@ -470,7 +481,7 @@ function validatePanelField(field: JsonObject, file: string, key: string, ctx: C
 
 function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): Set<string> {
   const keys = new Set<string>()
-  const entries = panelEntries(readYaml(files, path, ctx))
+  const entries = panelEntries(readYaml(files, path, ctx)?.value)
   if (entries === undefined) {
     ctx.add(ERROR_CODES.PANEL_SHAPE, '面板必须是「键 → 字段声明」的对象', path)
     return keys
@@ -514,7 +525,7 @@ function validateTestCases(
   ctx: Ctx,
   syntax: TestCaseSyntax,
 ): void {
-  const cases = readYaml(files, path, ctx)
+  const cases = readYaml(files, path, ctx)?.value
   if (!Array.isArray(cases)) {
     ctx.add(ERROR_CODES.TESTS_SHAPE, '测试用例必须是数组', path)
     return
@@ -575,6 +586,7 @@ function validateTools(
     const raw = entry
     const hasImplementation = Object.hasOwn(raw, 'implementation')
     if (hasImplementation) {
+      checkFields(raw, 'binding', file, ctx.issues, index)
       const declarativeOnly = ['description', 'actions', 'result'].filter((key) =>
         Object.hasOwn(raw, key),
       )
@@ -652,6 +664,11 @@ function validateTools(
 
     const result = readDeclarativeTool(raw, toolIds, declarations, moduleId, limits, 'tools', emit, collections)
     for (const problem of result.problems) {
+      if (problem.unknownKey !== undefined) {
+        // 保留原有声明式工具的错误码，给普通表单同样的修复入口。
+        ctx.issues.push({ ...unknownField(file, problem.unknownKey, index), code: problem.code, message: problem.message })
+        continue
+      }
       ctx.add(problem.code, problem.message, file, problem.field ?? 'tools')
     }
     if (result.tool !== undefined) tools.push(result.tool)
@@ -679,12 +696,15 @@ function validateModules(
     path: string
   }> = []
   for (const path of paths) {
-    const doc = readYaml(files, path, ctx)
-    if (!isRecord(doc)) {
+    const parsed = readYaml(files, path, ctx)
+    if (!parsed || !isRecord(parsed.value)) {
       ctx.add(ERROR_CODES.MODULE_SHAPE, '模块声明必须是对象', path)
       continue
     }
 
+    const doc = parsed.value
+    checkFields(doc, 'module', path, ctx.issues)
+    checkNotes(parsed.doc, doc, path, ctx.issues, parsed.text)
     let moduleId = ''
     if (typeof doc.id !== 'string' || !PACK_ID_PATTERN.test(doc.id)) {
       ctx.add(ERROR_CODES.ID_PATTERN, '模块 id 不合法', path, 'id')
@@ -1709,13 +1729,14 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     ctx.add(ERROR_CODES.ROOT_MISSING, `包根必须有 ${ROOT_FILE}`, ROOT_FILE)
     return undefined
   }
-  const root = readYaml(files, ROOT_FILE, ctx)
-  if (!isRecord(root)) {
+  const parsed = readYaml(files, ROOT_FILE, ctx)
+  if (!parsed || !isRecord(parsed.value)) {
     ctx.add(ERROR_CODES.ROOT_SHAPE, `${ROOT_FILE} 必须是对象`, ROOT_FILE)
     return undefined
   }
 
   // 清单格式版本先于根清单形状校验（文件收集与 YAML 解析之后）：已退役或未受支持的版本只报版本错误，不按当前形状逐字段报错。
+  const root = parsed.value
   const schemaVersion = root.schemaVersion
   if (typeof schemaVersion !== 'number' || !Number.isInteger(schemaVersion) || schemaVersion < 1) {
     ctx.add(ERROR_CODES.ROOT_FIELD, 'schemaVersion 必须是正整数', ROOT_FILE, 'schemaVersion')
@@ -1742,16 +1763,10 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     return undefined
   }
 
-  if (typeof root.id !== 'string' || !PACK_ID_PATTERN.test(root.id)) {
-    ctx.add(ERROR_CODES.ID_PATTERN, 'id 必须是 1–64 位小写字母、数字、点、下划线或连字符，且以字母或数字开头', ROOT_FILE, 'id')
-  }
+  const versionLabel =
+    typeof root.version === 'string' && root.version !== '' ? root.version : '未知版本'
 
-  const version = typeof root.version === 'string' ? root.version : ''
-  if (!SEMVER_PATTERN.test(version)) {
-    ctx.add(ERROR_CODES.VERSION_PACK, 'version 必须是 semver（如 0.1.0）', ROOT_FILE, 'version')
-  }
-  const versionLabel = version || '未知版本'
-
+  // 宿主版本先于字段检查：未来版本或旧宿主不支持的包，先提示升级，不按当前字段表建议改拼写。
   if (!hostApiSupported(root.hostApi)) {
     ctx.add(
       ERROR_CODES.VERSION_HOST,
@@ -1759,6 +1774,17 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
       ROOT_FILE,
       'hostApi',
     )
+  }
+
+  checkFields(root, 'root', ROOT_FILE, ctx.issues)
+  checkNotes(parsed.doc, root, ROOT_FILE, ctx.issues, parsed.text)
+  if (typeof root.id !== 'string' || !PACK_ID_PATTERN.test(root.id)) {
+    ctx.add(ERROR_CODES.ID_PATTERN, 'id 必须是 1–64 位小写字母、数字、点、下划线或连字符，且以字母或数字开头', ROOT_FILE, 'id')
+  }
+
+  const version = typeof root.version === 'string' ? root.version : ''
+  if (!SEMVER_PATTERN.test(version)) {
+    ctx.add(ERROR_CODES.VERSION_PACK, 'version 必须是 semver（如 0.1.0）', ROOT_FILE, 'version')
   }
 
   const modulePaths: string[] = []

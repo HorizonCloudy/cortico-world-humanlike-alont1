@@ -1,12 +1,21 @@
 /** 壳内共用的小判定与排序，不依赖宿主。 */
 import { createHash } from 'node:crypto';
-import { compareCodePoints, type CompositionIssue } from 'humanlike-playbook-schema';
+import { compareCodePoints, type CompositionIssue, type ValidationIssue } from 'humanlike-playbook-schema';
 
 /** 一天的毫秒数：保留期、周快照与半衰期共用这一份，不各写一个魔法数。 */
 export const DAY_MS = 86_400_000;
 
 /** 一次性预览与确认令牌的有效期（5 分钟）：过期后必须重新预览或确认。 */
 export const TOKEN_TTL_MS = 5 * 60 * 1000;
+
+/** 安装预览和实际加载只展示第一处错误时，也要让作者知道去哪里改。 */
+export function firstIssueDetail(issues: readonly ValidationIssue[]): string {
+  const first = issues[0];
+  if (!first) return '';
+  if (!first.remedy) return `：${first.message}`;
+  const where = [first.file, first.field].filter(Boolean).join(' · ');
+  return `：${where} ${first.message}${first.remedy}`;
+}
 
 /** 校验问题压成一行回执。 */
 export function issuesText(issues: readonly CompositionIssue[]): string {

@@ -146,6 +146,54 @@ test('samePackMeta：credits 按集合比较，author 仍按顺序', () => {
   assert.equal(samePackMeta({ license: 'MIT ' }, { license: 'MIT' }), true);
 });
 
+test('写署名不吞掉中文、显式或带引号的备注，备注后的署名也只更新一次', () => {
+  for (const note of ['x-备注: {flows: [a,b]}   # 留下', '? x-note\n: {callers: [ok]}', '"x-note": 9007199254740993']) {
+    for (const fields of [[note, 'author: A'], ['author: A', note]]) {
+      const input = ['id: x', ...fields, 'credits: []', ''].join('\n');
+      const result = writePackMeta(onlyRoot(input), { author: 'B', credits: [] });
+      assert.ok(result.ok);
+      assert.equal(rootText(result.files), input.replace('author: A', 'author: B'));
+    }
+  }
+});
+
+test('行内清单更新署名和补入致谢仍保留备注原文', () => {
+  const note = '"x-note": {flows: [x,y], callers: [a], record: 9007199254740993}';
+  for (const text of [`{id: x, ${note}, author: old}`, `{id: x, ${note},} # 注释`]) {
+    const result = writePackMeta(onlyRoot(text), { author: 'A', credits: ['B'] });
+    assert.ok(result.ok);
+    assert.ok(rootText(result.files).includes(note));
+    assert.deepEqual(readPackMeta(result.files), { author: 'A', credits: ['B'] });
+    const again = writePackMeta(result.files, { author: 'A', credits: ['B'] });
+    assert.deepEqual(again, result);
+  }
+});
+
+test('写署名不能把备注里的别名改指到别的值，也留不下半成品', () => {
+  // 同名锚点写了两处：替换 author 那一行会让 *m 改指 license。
+  const shared = 'id: x\nlicense: &m MIT\nauthor: &m Alice\nx-note: {author: *m}\n';
+  const rebinding = writePackMeta(onlyRoot(shared), { author: 'Bob', credits: [] });
+  assert.equal(rebinding.ok, false, '别名重绑定必须拒绝，不能悄悄改写未编辑内容');
+  assert.match(rebinding.ok ? '' : rebinding.reason, /x-note\.author/);
+  assert.deepEqual(readPackMeta(onlyRoot(shared)), { author: 'Alice', license: 'MIT' });
+
+  // author 那一行是唯一带锚点的一行：替换后别名解析不了，同样拒绝。
+  const single = 'id: x\nlicense: MIT\nauthor: &m Alice\nx-note: {author: *m}\n';
+  const dangling = writePackMeta(onlyRoot(single), { author: 'Bob', credits: [] });
+  assert.equal(dangling.ok, false);
+  assert.match(dangling.ok ? '' : dangling.reason, /别名/);
+
+  // 锚点留在不动的行上时照常写入，原文与引用都不变。
+  const kept = writePackMeta(onlyRoot('id: x\nlicense: &m MIT\nauthor: Alice\nx-note: {license: *m}\n'), {
+    author: 'Bob',
+    credits: [],
+  });
+  assert.equal(kept.ok, true, JSON.stringify(kept));
+  if (!kept.ok) return;
+  assert.match(rootText(kept.files), /license: &m MIT/);
+  assert.match(rootText(kept.files), /x-note: \{license: \*m\}/);
+  assert.deepEqual(readPackMeta(kept.files), { author: 'Bob', license: 'MIT' });
+});
 
 test('writePackMeta：字段区间不越文档、不吞引号键（审查 M54）', () => {
   const multi = 'id: x\nauthor: A\ncredits: []\n...\nlicense: MIT\nhomepage: https://e.x\n';
