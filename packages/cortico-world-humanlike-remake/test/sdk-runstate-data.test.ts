@@ -12,16 +12,17 @@ import {
 import { readPackDirectory } from '../src/index.ts';
 import { HumanlikeRemakeWorld } from '../src/world.ts';
 import { contentHashOf } from '../src/reviewed/manifest.ts';
-import { SESSION_A, askPrivate, invokePanel } from './helpers/default-pack.ts';
+import { SESSION_A, SENDER_A, askPrivate, invokePanel } from './helpers/default-pack.ts';
 import { packHarness, type PackHarness } from './helpers/pack-harness.ts';
 import { writePack } from './helpers/pack.ts';
 import { writeWritableGate } from './helpers/pack-harness.ts';
-import { callExec, isFailed, PACKAGE_DIR, textOf } from './helpers/world.ts';
+import { ask, callExec, isFailed, PACKAGE_DIR, textOf } from './helpers/world.ts';
 
 const PACK = 'sdk-state-pack';
 const VERSION = '0.1.0';
 const MODULE = 'garden';
 const OTHER_MODULE = 'writer';
+const SESSION_C = 'sess-c-same-person';
 const CODE_FILE = 'modules/garden/run.mjs';
 const OTHER_CODE_FILE = 'modules/writer/run.mjs';
 
@@ -59,6 +60,7 @@ const CODE = [
   '  }',
   '  if (id === "peek_bond") { if (args.empty) return { op: "keep" }; return { op: "keep", text: "bond=" + context.state.value }; }',
   '  if (id === "try_replace") return { op: "replace", value: args.value ?? 88 };',
+  '  if (id === "try_replace_with_write_perm") return { op: "replace", value: args.value ?? 99 };',
   '  if (id === "unbound_replace") return { op: "replace", value: 777 };',
   '  if (id === "bad_output") {',
   '    if (args.kind === "extra") return { op: "replace", value: 88, extra: 1 };',
@@ -139,6 +141,7 @@ function packSpec(options: HarnessOpts = {}) {
           { id: 'inc_bond', implementation: PACK_IMPLEMENTATION, permissions: ['session.read.garden', 'state.write.garden'], runState: { name: 'bond', access: 'update' } },
           { id: 'peek_bond', implementation: PACK_IMPLEMENTATION, permissions: ['session.read.garden'], runState: { name: 'bond', access: 'read' } },
           { id: 'try_replace', implementation: PACK_IMPLEMENTATION, permissions: ['session.read.garden'], runState: { name: 'bond', access: 'read' } },
+          { id: 'try_replace_with_write_perm', implementation: PACK_IMPLEMENTATION, permissions: ['session.read.garden', 'state.write.garden'], runState: { name: 'bond', access: 'read' } },
           { id: 'inspect_ctx', implementation: PACK_IMPLEMENTATION, permissions: ['session.read.garden'], runState: { name: 'bond', access: 'read' } },
           { id: 'unbound_replace', implementation: PACK_IMPLEMENTATION, permissions: [] },
           { id: 'bad_output', implementation: PACK_IMPLEMENTATION, permissions: ['session.read.garden', 'state.write.garden'], runState: { name: 'bond', access: 'update' } },
@@ -304,6 +307,10 @@ test('read 绑定返回 replace 被拒（不提交）；非法返回值形状全
   await runAuthorized(h, 'inc_bond', { delta: 10 });
   assert.match(await runAuthorized(h, 'peek_bond'), /bond=10/);
 
+  // 关键：try_replace_with_write_perm 声明了 state.write（B 级授权可通过权限与级别检查），
+  // 唯一拦截它 replace 的就是 runState.access === 'read' 这道绑定语义本身。
+  assert.match(await runAuthorized(h, 'try_replace_with_write_perm', { value: 77 }), /未知/, '即使持有 B 级写权限，access=read 的 runState 绑定也不能 replace');
+
   const cases: Array<[string, Record<string, unknown>]> = [
     ['try_replace', { value: 88 }],
     ['bad_output', { kind: 'extra' }],
@@ -424,9 +431,18 @@ test('context.data 权限分级生效：A 级只能读不能写/删，B 级能�
   assert.match(await runAuthorized(h, 'data_read_all'), /保留我/, 'B 级删 C 失败后原档案仍在');
 });
 
-test('context.data 五词作用域自动隔离：不同会话写入互不可见，回到原会话仍能读到', async (t) => {
+test('context.data 五词作用域自动隔离：同一人两个不同 session 互不可见，跨会话隔离真实生效', async (t) => {
   const h = await sdkHarness(t);
-  const sessionB = 'sess-b-isolated';
+  // 关键：两个会话都是同一个发言人 u-a、同一个私聊位置，只有 sessionKey 不同——
+  // 这样 location 与 subject 完全相同，只有 session 轴不同；能拦住串读的只有 session 隔离本身。
+  await ask(h.host, '同一个人在第二个会话发消息', {
+    senderKey: SENDER_A,
+    sessionKey: SESSION_C,
+    meta: { sender: { openid: 'u-a' } },
+  });
+  await askPrivate(h, '本人回到原会话再发一句');
+
+  const sessionB = SESSION_C;
   await runAuthorized(h, 'data_set_text', { value: '只属于 A 会话的秘密' }, SESSION_A);
 
   // 会话 B 读：get 是 undefined、list 为空。

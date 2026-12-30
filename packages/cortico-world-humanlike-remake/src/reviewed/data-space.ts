@@ -85,6 +85,14 @@ export function keyProblem(key: unknown, maxKeyLength: number = SDK_DATA_LIMITS.
   return undefined;
 }
 
+export interface DataSpaceLimits {
+  readonly maxKeyLength: number;
+  readonly maxValueBytes: number;
+  readonly maxEntriesPerScope: number;
+  readonly maxBytesPerScope: number;
+  readonly maxOpsPerRun: number;
+}
+
 export interface DataPlanOptions {
   readonly moduleId: string;
   readonly now: number;
@@ -92,7 +100,7 @@ export interface DataPlanOptions {
   readonly canDelete: boolean;
   /** 作用域/工作场景判定：返回 undefined 表示放行，否则返回拒绝原因。 */
   readonly decide: (action: 'write' | 'delete', at?: number) => string | undefined;
-  readonly limits?: typeof SDK_DATA_LIMITS;
+  readonly limits?: DataSpaceLimits;
 }
 
 export class PackDataSpaceStore {
