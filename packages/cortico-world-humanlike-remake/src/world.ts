@@ -191,6 +191,7 @@ import {
   invokeReceipts,
   type ReceiptBase,
 } from './receipts.ts';
+import { ReceiptReviewPanel } from './receipt-panel.ts';
 import { OperationJournal, PartialExecutionError, execFailure, execRejection } from './operation-journal.ts';
 import {
   IMPLEMENTATIONS,
@@ -394,6 +395,8 @@ export interface HumanlikeRemakeOptions {
    * 只在测试里用来模拟 B/C 级实现，生产不传。
    */
   readonly levelOfTool?: (binding: ToolBinding) => AuthLevel;
+  /** @internal 测试用的小窗口。生产保留最近 500 条完整终态回执。 */
+  readonly receiptWindow?: number;
   /**
    * @internal 测试缝：实现目录；缺省用预审实现。
    * 只在测试里用来模拟慢实现/超时，生产不传。
@@ -566,6 +569,7 @@ export class HumanlikeRemakeWorld implements World {
   private lastGuardCursor = 0;
   /** 回执生命周期（在途、去重、结果未知）全在日志里；本类只编排入口。 */
   private readonly journal: OperationJournal;
+  private readonly receiptPanel: ReceiptReviewPanel;
   /** 主动联系调度：唯一持有 pushEvent 的地方（见 proactive/scheduler.ts）。 */
   private readonly proactive: ProactiveScheduler;
   /** 时间规则（#59）：实例级解释器，只在现有 tick 里求值并登记意图。 */
@@ -733,6 +737,8 @@ export class HumanlikeRemakeWorld implements World {
       onSettingsRemoved: () => this.baseline.noteWrite(['settings']),
     });
     this.receipts = new ReceiptStore(join(dir, 'receipts.json'), {
+      limit: opts.receiptWindow,
+      scale: opts.cfg.receiptCapacityScale,
       now: () => this.clock.wallNow(),
       integrity,
       onWrite: () => this.baseline.noteWrite(['receipts']),
@@ -802,6 +808,10 @@ export class HumanlikeRemakeWorld implements World {
       integrity,
       now: () => this.clock.wallNow(),
       onWrite: () => this.baseline.noteWrite(['audit']),
+    });
+    this.receiptPanel = new ReceiptReviewPanel({
+      store: this.receipts, journal: this.journal, clock: this.clock, audit: this.exportAudit,
+      write: (what, save) => this.writeThrough(what, 'panel', save),
     });
     this.deletionCascade = new DeletionCascade({
       tombstones: this.tombstones,
@@ -961,7 +971,12 @@ export class HumanlikeRemakeWorld implements World {
     ];
     for (const [what, store] of stores) {
       try {
-        if (store.sealLegacy()) host.log.info(`人味·重制：${what}的旧档已一次性导入并签名`);
+        if (store.sealLegacy()) {
+          host.log.info(`人味·重制：${what}的旧档已一次性导入并签名`);
+        } else if (store === this.receipts) {
+          const reason = this.receipts.legacyMigrationBlock();
+          if (reason !== undefined) host.log.warn(`人味·重制：回执账本旧档暂停迁移，已保留原件。${reason}`);
+        }
       } catch (error) {
         host.log.warn(`人味·重制：${what}的旧档迁移失败：${messageOf(error)}`);
       }
@@ -2610,9 +2625,8 @@ export class HumanlikeRemakeWorld implements World {
     if (replay !== undefined) return replay;
     // 同一内容换了新 operationId：同范围成功直接复用，未完成/未知拒绝，不重发副作用；
     // 范围对不上时只读工具（A 级）放行重新执行，会写入的工具照旧拒绝。
-    const duplicate = this.journal.duplicate(base, {
-      readonly: this.levelOf(availability.binding) === 'A',
-    });
+    const readonlyCall = this.levelOf(availability.binding) === 'A';
+    const duplicate = this.journal.duplicate(base, { readonly: readonlyCall });
     if (duplicate !== undefined) return duplicate;
 
     const detail = availability.module.inject.includes('tool_receipt')
@@ -2690,7 +2704,7 @@ export class HumanlikeRemakeWorld implements World {
     // 令牌的焚毁与写权复读在日志里：先落「执行中」，再复读，最后才 consume。
     try {
       return await this.journal.execute({
-        base,
+        base: { ...base, access: readonlyCall ? 'read' : 'write' },
         implementation,
         args: innerArgs,
         store: host.store,
@@ -3366,7 +3380,7 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /**
-   * 面板 RPC 分派：回执面板只读查询；其余交给 AuthorizationService
+   * 面板 RPC 分派：回执查询只读，人工核对与导出另过写权闸。授权交给 AuthorizationService
    * （含 grants、confirm、grant 等）。B/C 级确认的唯一入口也在那边：
    * 没有从模型文本到这里的路径。
    */
@@ -3377,7 +3391,7 @@ export class HumanlikeRemakeWorld implements World {
     // 装订台抽屉：只读文案与快照，加一个转发。转发原样交回本方法，
     // 所以 ledger.refresh 与下面每一道闸都照跑，没有旁路。
     if (isDeskPanel(panel)) return this.invokeDesk(method, args);
-    if (panel === RECEIPTS_PANEL) return invokeReceipts(this.receipts, method, args);
+    if (panel === RECEIPTS_PANEL) return invokeReceipts(this.receipts, method, args, this.receiptPanel);
     if (panel === PROACTIVE_PANEL) {
       return invokeProactive(
         this.proactive,
@@ -5512,6 +5526,7 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   async stop(): Promise<void> {
+    this.receiptPanel.clear();
     this.startGeneration += 1;
     this.codeBatch = undefined;
     this.ticker.stop();
