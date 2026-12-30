@@ -50,6 +50,8 @@ import {
   type EventHandlerDeclaration,
   type EventLimits,
 } from './events.ts'
+import { RUN_STATE_ACCESSES, RUN_STATE_KEYS, runStateReadPermission, runStateWritePermission } from './sdk.ts'
+import { permissionCovered } from './rules.ts'
 import { STATE_MAX_PER_MODULE, readStateDeclaration } from './state.ts'
 import type { StateDeclaration } from './state.ts'
 import { COLLECTION_MAX_PER_MODULE, readCollectionDeclaration } from './collections.ts'
@@ -104,6 +106,8 @@ import type {
   JsonObject,
   ModuleManifest,
   ModuleTool,
+  RunStateAccess,
+  RunStateBinding,
   PackSource,
   Playbook,
   ToolBinding,
@@ -553,6 +557,88 @@ function validateTestCases(
  * 两种条目共用同一个 pack 级 id 集合与同一套 id 规则：内层 id 不能占用
  * humanlike_list / humanlike_exec 的名字或 humanlike_ 前缀。
  */
+/** runState 声明校验：位置、封闭键形状、互斥字段、本模块状态归属与声明权限。 */
+function validateRunState(
+  rawTool: Record<string, unknown>,
+  permissions: readonly string[],
+  implementation: string,
+  declarations: ReadonlyMap<string, StateDeclaration>,
+  moduleId: string,
+  index: number,
+  file: string,
+  ctx: Ctx,
+): RunStateBinding | undefined {
+  if (!Object.hasOwn(rawTool, 'runState')) return undefined
+  const baseField = `tools[${index}].runState`
+  const report = (code: ErrorCode, message: string, subField?: string, extraKey?: string): void => {
+    ctx.issues.push({
+      code,
+      message,
+      file,
+      field: subField === undefined ? baseField : `${baseField}.${subField}`,
+      fieldPath: extraKey === undefined ? ['tools', index, 'runState'] : ['tools', index, 'runState', extraKey],
+    })
+  }
+
+  if (implementation !== PACK_IMPLEMENTATION) {
+    report(ERROR_CODES.TOOL_SHAPE, `runState 只允许声明在 implementation: ${PACK_IMPLEMENTATION} 的工具绑定上`)
+    return undefined
+  }
+  const raw = rawTool['runState']
+  if (!isRecord(raw)) {
+    report(ERROR_CODES.TOOL_SHAPE, 'runState 必须是对象 { name, access }，每个工具最多绑定一个状态')
+    return undefined
+  }
+  const unknown = Object.keys(raw).filter((key) => !(RUN_STATE_KEYS as readonly string[]).includes(key))
+  if (unknown.length > 0) {
+    report(
+      ERROR_CODES.TOOL_SHAPE,
+      `runState 不支持字段 ${unknown.join('、')}：只允许 { name, access }，不能指定删档、批量或额外路径`,
+      undefined,
+      unknown[0],
+    )
+  }
+  const name = raw['name']
+  const access = raw['access']
+  let shapeOk = true
+  if (typeof name !== 'string' || name.trim() === '') {
+    report(ERROR_CODES.TOOL_SHAPE, 'runState.name 必须是非空字符串（本模块声明过的状态名）', 'name')
+    shapeOk = false
+  }
+  if (access !== 'read' && access !== 'update') {
+    report(ERROR_CODES.TOOL_SHAPE, `runState.access 只能是 read 或 update，现在是 ${JSON.stringify(access)}`, 'access')
+    shapeOk = false
+  }
+  if (Object.hasOwn(rawTool, 'output')) {
+    report(ERROR_CODES.TOOL_SHAPE, 'runState 与 output 不能同时声明：避免文本输出与状态替换两套约定混用', 'output')
+    shapeOk = false
+  }
+  if (!shapeOk || typeof name !== 'string' || (access !== 'read' && access !== 'update')) return undefined
+
+  if (!declarations.has(name)) {
+    report(
+      ERROR_CODES.STATE_NAME,
+      `runState 绑定的状态 ${name} 未在本模块 state 中声明：只能绑定本模块已声明的状态，不能换名或跨模块`,
+      'name',
+    )
+    return undefined
+  }
+  // 权限数组本身不合法时 PERMISSION_MISSING 已由上面报过，这里只在数组有效时查覆盖。
+  if (isStringArray(rawTool['permissions'])) {
+    const readPerm = runStateReadPermission(moduleId)
+    if (!permissionCovered(permissions, readPerm)) {
+      report(ERROR_CODES.PERMISSION_MISSING, `runState 读取状态需要声明权限 ${readPerm}（A 级），请在 permissions 中声明`)
+    }
+    if (access === 'update') {
+      const writePerm = runStateWritePermission(moduleId)
+      if (!permissionCovered(permissions, writePerm)) {
+        report(ERROR_CODES.PERMISSION_MISSING, `runState access=update 需要声明权限 ${writePerm}（B 级），请在 permissions 中声明`)
+      }
+    }
+  }
+  return { name, access: access as RunStateAccess }
+}
+
 function validateTools(
   value: unknown,
   file: string,
@@ -654,12 +740,24 @@ function validateTools(
         }
       }
 
+      const runState = validateRunState(
+        raw,
+        permissions,
+        implementation,
+        declarations,
+        moduleId,
+        index,
+        file,
+        ctx,
+      )
+
       tools.push({
         id,
         implementation,
         permissions,
         ...(isRecord(raw.input) ? { input: raw.input } : {}),
         ...(isRecord(raw.output) ? { output: raw.output } : {}),
+        ...(runState === undefined ? {} : { runState }),
       })
       continue
     }

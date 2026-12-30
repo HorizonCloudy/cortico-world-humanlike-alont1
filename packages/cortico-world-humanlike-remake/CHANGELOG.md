@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- #123 作者 SDK 状态两路：第 2 版 `pack.run` 工具可用 `runState: { name, access: "read" | "update" }` 绑定本模块一个已声明状态；包代码返回 `{op:"keep", text?}` 或 `{op:"replace", value}`，壳复核授权、范围、写权与旧值版本（CAS）后走原声明式状态写入路径保存，重复投递与重启重投不重复写。`context.data`（get / set / list / delete）提供每包互通的文本/JSON 档案空间，按当前谈话面五词作用域自动隔离、记录写入模块，读需 `session.read.<模块>`（A）、写需 `state.write.<模块>`（B）、删需 `data.delete.<模块>`（C 每次确认），受条数与字节硬上限约束；启动后写失败按结果未知处理、不重试。
+- #123 受审代码子进程传输：上下文改经 stdin 传入（不再放命令行 argv），沙箱内反序列化后递归深冻结并挂载 `context.data`；子进程协议输出与包代码 stdout 分离，避免包代码 `console.log` 干扰协议解析。声明了 `runState` 的工具按声明权限的最宽项定授权级别（与声明式工具一致）；未声明 `runState` 的旧 `pack.run` 工具仍判 C 级、返回一律按文本处理。
+
 - #118 清单第 2 版启停与依赖：`startup`（必启 / 可选默认开关）、`group`（同启停组，共用一份意愿）、`usesIfActive`（弱关联，与 `requires` 合并查环、支持组缩点查环，不拉起不摘除）接入共享校验器与壳的挂载判定；`ModuleView` / `SettingsView` 只读视图随 `panel` 及 `moduleViews` / `settingsViews` 方法提供。
 - #118 开关预览与确认分离：可选项连带停用需 `confirm` 后才一次写入；必启链阻止单关并给出完整路径（如 `R → A → D`）；三态意愿 `requested`（`on` / `off` / `default`）落 `settings.json` 的 `modules` 段（跟随默认即删键），自动拉起不写显式设置。浏览器面板对连带停用提供「确认变更 / 取消」，取消不写盘。
 

@@ -86,32 +86,160 @@ export class IsolationStore {
   }
 }
 
+/** 沙箱内 context.data 端口的纯 JSON 规格（由壳生成，不含函数与宿主对象）。 */
+export interface ReviewedDataSpec {
+  readonly canRead: boolean;
+  readonly canWrite: boolean;
+  readonly canDelete: boolean;
+  readonly permissions: {
+    readonly read: string;
+    readonly write: string;
+    readonly delete: string;
+  };
+  /** 仅放当前作用域内已通过可见性判定的档案值：跨作用域数据物理上不进沙箱。 */
+  readonly initialEntries: readonly { readonly key: string; readonly value: unknown }[];
+  readonly limits: {
+    readonly maxKeyLength: number;
+    readonly maxValueBytes: number;
+    readonly maxEntriesPerScope: number;
+    readonly maxBytesPerScope: number;
+    readonly maxOpsPerRun: number;
+  };
+}
+
 /**
- * worker 的引导代码。只从 workerData 取入口与上下文：
+ * worker 与子进程共用的沙箱上下文构建代码（一份源码字符串，两处引导代码各自拼入，不漂移）。
+ * - 先 JSON 深拷贝再递归深冻结（接收端在反序列化之后才冻结）；
+ * - context.data 方法只操作沙箱内的暂存 Map 与闭包 ops 日志，读己之写立即可见；
+ * - 真正落盘在壳收到回传后复核提交，沙箱内不接触任何文件或存储端口。
+ */
+const REVIEWED_SANDBOX_PRELUDE = [
+  'const __deepFreeze = (value) => {',
+  '  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;',
+  '  for (const key of Object.getOwnPropertyNames(value)) __deepFreeze(value[key]);',
+  '  return Object.freeze(value);',
+  '};',
+  'const __cloneJson = (value) => JSON.parse(JSON.stringify(value));',
+  'const __isJsonData = (value, depth = 0) => {',
+  '  if (depth > 16) return false;',
+  '  if (value === null || typeof value === "boolean" || typeof value === "string") return true;',
+  '  if (typeof value === "number") return Number.isFinite(value);',
+  '  if (Array.isArray(value)) return value.every((item) => __isJsonData(item, depth + 1));',
+  '  if (typeof value !== "object") return false;',
+  '  const proto = Object.getPrototypeOf(value);',
+  '  if (proto !== Object.prototype && proto !== null) return false;',
+  '  for (const key of Object.keys(value)) {',
+  '    if (key === "__proto__" || key === "prototype" || key === "constructor") return false;',
+  '    if (!__isJsonData(value[key], depth + 1)) return false;',
+  '  }',
+  '  return true;',
+  '};',
+  'function __makeSandbox(rawContext, dataSpec) {',
+  '  const frozenBase = __deepFreeze(__cloneJson(rawContext));',
+  '  if (!dataSpec) return { context: frozenBase, ops: null };',
+  '  const limits = dataSpec.limits;',
+  '  const entries = new Map();',
+  '  const byteSizes = new Map();',
+  '  for (const item of (dataSpec.initialEntries || [])) {',
+  '    entries.set(item.key, item.value);',
+  '    byteSizes.set(item.key, Buffer.byteLength(typeof item.value === "string" ? item.value : JSON.stringify(item.value), "utf8"));',
+  '  }',
+  '  const ops = [];',
+  '  let totalBytes = 0;',
+  '  for (const size of byteSizes.values()) totalBytes += size;',
+  '  const checkKey = (key) => {',
+  '    if (typeof key !== "string" || key.length === 0 || key.length > limits.maxKeyLength || key.includes("\\u0000")) {',
+  '      throw new Error("data 键必须是 1–" + limits.maxKeyLength + " 字符的非空字符串且不含 NUL");',
+  '    }',
+  '  };',
+  '  const get = (key) => {',
+  '    if (!dataSpec.canRead) throw new Error("未授权：data.get 需要 " + dataSpec.permissions.read + "（A 级）");',
+  '    checkKey(key);',
+  '    if (!entries.has(key)) return undefined;',
+  '    return __deepFreeze(__cloneJson(entries.get(key)));',
+  '  };',
+  '  const list = () => {',
+  '    if (!dataSpec.canRead) throw new Error("未授权：data.list 需要 " + dataSpec.permissions.read + "（A 级）");',
+  '    return Object.freeze([...entries.keys()].sort());',
+  '  };',
+  '  const set = (key, value) => {',
+  '    if (!dataSpec.canWrite) throw new Error("未授权：data.set 需要 " + dataSpec.permissions.write + "（B 级）");',
+  '    checkKey(key);',
+  '    if (value === undefined || (typeof value !== "string" && !__isJsonData(value))) {',
+  '      throw new Error("data.set 的值必须是文本或纯 JSON（不能含函数、NaN 或超深嵌套）");',
+  '    }',
+  '    const bytes = Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value), "utf8");',
+  '    if (bytes > limits.maxValueBytes) throw new Error("data.set 单条超过字节上限 " + limits.maxValueBytes);',
+  '    const prevBytes = byteSizes.get(key) || 0;',
+  '    const nextCount = entries.has(key) ? entries.size : entries.size + 1;',
+  '    if (nextCount > limits.maxEntriesPerScope) throw new Error("data.set 条数超过当前作用域上限 " + limits.maxEntriesPerScope);',
+  '    if (totalBytes - prevBytes + bytes > limits.maxBytesPerScope) throw new Error("data.set 总字节超过当前作用域上限 " + limits.maxBytesPerScope);',
+  '    if (ops.length + 1 > limits.maxOpsPerRun) throw new Error("data 暂存操作次数超过单次上限 " + limits.maxOpsPerRun);',
+  '    const cloned = __cloneJson(value);',
+  '    entries.set(key, cloned);',
+  '    byteSizes.set(key, bytes);',
+  '    totalBytes = totalBytes - prevBytes + bytes;',
+  '    ops.push({ op: "set", key, value: cloned });',
+  '    return true;',
+  '  };',
+  '  const remove = (key) => {',
+  '    if (!dataSpec.canDelete) throw new Error("未授权：data.delete 需要 " + dataSpec.permissions.delete + "（C 级，每次确认）");',
+  '    checkKey(key);',
+  '    if (ops.length + 1 > limits.maxOpsPerRun) throw new Error("data 暂存操作次数超过单次上限 " + limits.maxOpsPerRun);',
+  '    const had = entries.has(key);',
+  '    if (had) { totalBytes -= (byteSizes.get(key) || 0); entries.delete(key); byteSizes.delete(key); }',
+  '    ops.push({ op: "delete", key });',
+  '    return had;',
+  '  };',
+  '  const data = Object.freeze({ get, set, list, delete: remove });',
+  '  const context = Object.hasOwn(frozenBase, "state")',
+  '    ? { panel: frozenBase.panel, tool: frozenBase.tool, args: frozenBase.args, state: frozenBase.state, data }',
+  '    : { panel: frozenBase.panel, tool: frozenBase.tool, args: frozenBase.args, data };',
+  '  return { context: Object.freeze(context), ops };',
+  '}',
+].join('\n');
+
+/**
+ * worker 的引导代码。只从 workerData 取入口与上下文（纯 JSON）：
  * 不读 process.env、不把宿主对象带进去。
  */
 export const REVIEWED_WORKER_BOOTSTRAP = [
   "import { parentPort, workerData } from 'node:worker_threads';",
+  REVIEWED_SANDBOX_PRELUDE,
   'try {',
+  '  const sb = __makeSandbox(workerData.context, workerData.dataPort);',
   '  const mod = await import(workerData.entry);',
-  '  const output = typeof mod.run === "function" ? await mod.run(workerData.context) : undefined;',
-  '  parentPort.postMessage({ ok: true, output: output ?? null });',
+  '  const output = typeof mod.run === "function" ? await mod.run(sb.context) : undefined;',
+  '  parentPort.postMessage({ ok: true, output: output ?? null, ...(sb.ops !== null && sb.ops.length > 0 ? { dataOps: sb.ops } : {}) });',
   '} catch (error) {',
   '  parentPort.postMessage({ ok: false, error: String((error && error.stack) || error) });',
   '}',
 ].join('\n');
 
-/** 子进程的引导代码：入口与上下文只从 argv 取。 */
+/**
+ * 子进程的引导代码：入口与上下文经 stdin 一次性 JSON 传入（不进 argv，防进程列表泄露状态快照）；
+ * stdout 只走协议 JSON，包代码的 console.log / stdout 重定向到 stderr（受输出字节上限约束）。
+ */
 export const REVIEWED_SUBPROCESS_BOOTSTRAP = [
-  'const entry = process.argv[1];',
-  'const context = JSON.parse(process.argv[2] || "{}");',
-  'import("node:url").then(async ({ pathToFileURL }) => {',
-  '  const mod = await import(entry.startsWith("file:") ? entry : pathToFileURL(entry).href);',
-  '  const output = typeof mod.run === "function" ? await mod.run(context) : undefined;',
-  '  process.stdout.write(JSON.stringify({ ok: true, output: output ?? null }));',
-  '}).catch((error) => {',
-  '  process.stderr.write(String((error && error.stack) || error));',
-  '  process.exit(1);',
+  REVIEWED_SANDBOX_PRELUDE,
+  'const __writeProtocol = process.stdout.write.bind(process.stdout);',
+  'process.stdout.write = process.stderr.write.bind(process.stderr);',
+  'let __rawInput = "";',
+  'process.stdin.setEncoding("utf8");',
+  'process.stdin.on("data", (chunk) => { __rawInput += chunk; });',
+  'process.stdin.on("end", () => {',
+  '  Promise.resolve().then(async () => {',
+  '    const payload = JSON.parse(__rawInput || "{}");',
+  '    const entry = String(payload.entry || "");',
+  '    const sb = __makeSandbox(payload.context || { panel: {} }, payload.dataPort);',
+  '    const { pathToFileURL } = await import("node:url");',
+  '    const mod = await import(entry.startsWith("file:") ? entry : pathToFileURL(entry).href);',
+  '    const output = typeof mod.run === "function" ? await mod.run(sb.context) : undefined;',
+  '    __writeProtocol(JSON.stringify({ ok: true, output: output ?? null, ...(sb.ops !== null && sb.ops.length > 0 ? { dataOps: sb.ops } : {}) }));',
+  '  }).catch((error) => {',
+  '    process.stderr.write(String((error && error.stack) || error));',
+  '    process.exit(1);',
+  '  });',
   '});',
 ].join('\n');
 
@@ -154,6 +282,8 @@ interface RunReviewedOptions {
   readonly files: readonly FileManifestEntry[];
   /** 只读上下文：由 reviewedContext 生成，不含 secret 与 env。 */
   readonly context: Readonly<Record<string, unknown>>;
+  /** 给了就在沙箱内挂载 context.data 端口（工具调用）；启用检查不传。 */
+  readonly dataPort?: ReviewedDataSpec;
   readonly timeoutMs?: number;
 }
 
@@ -167,6 +297,8 @@ type RunReviewedResult =
   | {
       readonly ran: true;
       readonly output?: unknown;
+      /** 沙箱暂存的 context.data 操作日志（未调用则为 undefined）；壳提交前仍需严格解析复核。 */
+      readonly dataOps?: unknown;
       /** 该级别如实说明（worker 的回执必须带「不隔离文件、网络、密钥」）。 */
       readonly notice: string;
     };
@@ -254,6 +386,7 @@ function runInWorker(options: RunReviewedOptions, timeoutMs: number): Promise<Ru
           workerData: {
             entry: pathToFileURL(options.entry.path).href,
             context: options.context,
+            ...(options.dataPort === undefined ? {} : { dataPort: options.dataPort }),
           },
           // 不继承 process.env：worker 与子进程同一份白名单清洗，密钥类变量一律不传。
           env: sanitizedEnv(),
@@ -308,7 +441,12 @@ function runInWorker(options: RunReviewedOptions, timeoutMs: number): Promise<Ru
       const record =
         typeof message === 'object' && message !== null ? (message as Record<string, unknown>) : {};
       if (record['ok'] === true) {
-        finish({ ran: true, output: record['output'], notice: WORKER_ISOLATION_NOTICE });
+        finish({
+          ran: true,
+          output: record['output'],
+          ...(record['dataOps'] === undefined ? {} : { dataOps: record['dataOps'] }),
+          notice: WORKER_ISOLATION_NOTICE,
+        });
       } else {
         finish({
           ran: false,
@@ -336,16 +474,23 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
       '--no-warnings',
       '-e',
       REVIEWED_SUBPROCESS_BOOTSTRAP,
-      options.entry.path,
-      JSON.stringify(options.context),
     ];
     let child;
     try {
       child = spawn(process.execPath, args, {
         env: sanitizedEnv(),
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
+      // 上下文只走 stdin，不写命令行 argv（避免状态/data 快照泄露进进程列表）。
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(
+        JSON.stringify({
+          entry: options.entry.path,
+          context: options.context,
+          ...(options.dataPort === undefined ? {} : { dataPort: options.dataPort }),
+        }),
+      );
     } catch (error) {
       resolve({
         ran: false,
@@ -411,7 +556,12 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
       }
       try {
         const parsed = JSON.parse(stdout) as Record<string, unknown>;
-        finish({ ran: true, output: parsed['output'], notice: isolationNotice('subprocess') });
+        finish({
+          ran: true,
+          output: parsed['output'],
+          ...(parsed['dataOps'] === undefined ? {} : { dataOps: parsed['dataOps'] }),
+          notice: isolationNotice('subprocess'),
+        });
       } catch {
         finish({
           ran: false,

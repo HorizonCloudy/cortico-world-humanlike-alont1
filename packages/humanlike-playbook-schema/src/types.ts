@@ -82,12 +82,23 @@ export interface Playbook extends PackMeta {
   templates?: readonly TemplateDeclaration[]
 }
 
+/** runState 的访问模式：read 只能 keep；update 才可 replace。 */
+export type RunStateAccess = 'read' | 'update'
+
+/** 受控状态替换绑定：绑本模块一个已声明的声明式状态。 */
+export interface RunStateBinding {
+  readonly name: string
+  readonly access: RunStateAccess
+}
+
 export interface ToolBinding {
   id: string
   implementation: string
   permissions: readonly string[]
   input?: JsonObject
   output?: JsonObject
+  /** 仅 pack.run 绑定：每次调用最多绑定并替换本模块这一个声明式状态。 */
+  runState?: RunStateBinding
 }
 
 /** 声明式工具的一个参数：type 是 checkArgs 会执行的类型名（可用 | 组合）。 */

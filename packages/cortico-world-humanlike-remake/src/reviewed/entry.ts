@@ -369,8 +369,13 @@ export function walkModuleGraph(entry: ResolvedEntry, packDir: string): ModuleGr
  */
 export function reviewedContext(
   panel: Readonly<Record<string, unknown>> = {},
-  call?: { readonly tool: string; readonly args: Readonly<Record<string, unknown>> },
-): ReviewedContext | ReviewedToolContext {
+  call?: {
+    readonly tool: string;
+    readonly args: Readonly<Record<string, unknown>>;
+    /** runState 绑定时的只读当前值；给了才在 context 上带 state 键。 */
+    readonly state?: { readonly value: unknown };
+  },
+): ReviewedContext | ReviewedToolContext | { panel: Readonly<Record<string, unknown>>; tool: string; args: Readonly<Record<string, unknown>>; state: { readonly value: unknown } } {
   const copy = (value: unknown): unknown => {
     if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
       return value;
@@ -389,6 +394,14 @@ export function reviewedContext(
   };
   const base = Object.freeze({ panel: copy(panel) as Readonly<Record<string, unknown>> });
   if (call === undefined) return base;
+  if (call.state !== undefined) {
+    return Object.freeze({
+      ...base,
+      tool: call.tool,
+      args: copy(call.args) as Readonly<Record<string, unknown>>,
+      state: Object.freeze({ value: copy(call.state.value) }),
+    });
+  }
   return Object.freeze({
     ...base,
     tool: call.tool,
