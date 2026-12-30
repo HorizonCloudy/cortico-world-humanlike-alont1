@@ -107,6 +107,10 @@ export interface StartupChangePreview {
     readonly text: string
   }[]
   readonly consentNeeded: readonly string[]
+  /** 靠开关意愿 consent 打不开的预设排除依赖（须先调整预设或豁免）。 */
+  readonly presetBlocked: readonly string[]
+  /** 本次请求开启（intent='on'）但在候选计算后仍未启用的模块（例如受 presetBlocked 阻塞）。 */
+  readonly unresolvedTargets: readonly string[]
   /** 确认时要显式写入的意愿（moduleId → intent）。只含用户改的项与已同意的项，不含自动拉起。 */
   readonly explicitChanges: Readonly<Record<string, ModuleIntent>>
   readonly reasons: readonly string[]
@@ -167,6 +171,71 @@ export function normalizeIntent(value: unknown): ModuleIntent {
   return 'default'
 }
 
+/** 模块在设置档里持久化开关意愿的面板键：enabledBy 优先，否则 <模块 id>.enabled（壳与 schema 共用）。 */
+export function switchKeyOf(module: Pick<StartupModule, 'id' | 'enabledBy'>): string {
+  return module.enabledBy ?? `${module.id}.enabled`
+}
+
+/**
+ * 把「同组（group）」与「共用同一面板开关键（enabledBy）」两种关联合并成等价类（并查集）。
+ * 一个模块的开关意愿改动必须传播到整个等价类，保证预览与持久化、同组意愿一致。
+ */
+function buildSwitchClasses(modules: readonly StartupModule[]): Map<string, string[]> {
+  const parent = new Map<string, string>()
+  const find = (x: string): string => {
+    let root = x
+    while (parent.get(root) !== root) root = parent.get(root) as string
+    let cur = x
+    while (cur !== root) {
+      const next = parent.get(cur) as string
+      parent.set(cur, root)
+      cur = next
+    }
+    return root
+  }
+  const union = (a: string, b: string): void => {
+    const ra = find(a)
+    const rb = find(b)
+    if (ra === rb) return
+    // 码点较小者作根，保证组件代表稳定。
+    if (compareId(ra, rb) < 0) parent.set(rb, ra)
+    else parent.set(ra, rb)
+  }
+
+  const seenIds: string[] = []
+  const bySwitchKey = new Map<string, string>()
+  const byGroup = new Map<string, string>()
+  for (const module of modules) {
+    if (parent.has(module.id)) continue
+    seenIds.push(module.id)
+    parent.set(module.id, module.id)
+    const sk = switchKeyOf(module)
+    const prevSk = bySwitchKey.get(sk)
+    if (prevSk === undefined) bySwitchKey.set(sk, module.id)
+    else union(module.id, prevSk)
+    if (module.group !== undefined && module.group !== '') {
+      const prevG = byGroup.get(module.group)
+      if (prevG === undefined) byGroup.set(module.group, module.id)
+      else union(module.id, prevG)
+    }
+  }
+
+  const classes = new Map<string, string[]>()
+  for (const id of seenIds) {
+    const root = find(id)
+    const list = classes.get(root) ?? []
+    list.push(id)
+    classes.set(root, list)
+  }
+  // 返回 moduleId → 所属等价类全部 moduleId（升序）。
+  const result = new Map<string, string[]>()
+  for (const members of classes.values()) {
+    members.sort(compareId)
+    for (const id of members) result.set(id, members)
+  }
+  return result
+}
+
 function moduleDefaultOn(module: StartupModule, defaults: ResolveStartupInput['defaults']): boolean {
   if (module.startup?.mode === 'required') return true
   if (module.startup?.mode === 'optional') return module.startup.defaultEnabled !== false
@@ -177,11 +246,12 @@ function moduleDefaultOn(module: StartupModule, defaults: ResolveStartupInput['d
   return true
 }
 
-/** 依赖未满足时拒绝的模块 id 集合：沿 requires 从显式关闭/预设排除项向下游传播。 */
+/** 依赖未满足时拒绝的模块 id 集合：沿 requires 与 group 同组成员一起传播到闭包。 */
 function computeCannotEnable(
   modules: readonly StartupModule[],
   byId: ReadonlyMap<string, StartupModule>,
   baseReason: ReadonlyMap<string, StartupReason>,
+  groupMembers: ReadonlyMap<string, readonly StartupModule[]>,
 ): Set<string> {
   const cannot = new Set<string>()
   for (const module of modules) {
@@ -191,12 +261,22 @@ function computeCannotEnable(
   for (let changed = true; changed; ) {
     changed = false
     for (const module of modules) {
-      if (cannot.has(module.id)) continue
-      for (const dep of module.requires ?? []) {
-        if (byId.has(dep) && cannot.has(dep)) {
-          cannot.add(module.id)
-          changed = true
-          break
+      if (!cannot.has(module.id)) {
+        for (const dep of module.requires ?? []) {
+          if (byId.has(dep) && cannot.has(dep)) {
+            cannot.add(module.id)
+            changed = true
+            break
+          }
+        }
+      }
+      // 同组任一成员无法启用时，整组不能脱离它单独开启。
+      if (cannot.has(module.id) && module.group !== undefined) {
+        for (const sibling of groupMembers.get(module.group) ?? []) {
+          if (!cannot.has(sibling.id)) {
+            cannot.add(sibling.id)
+            changed = true
+          }
         }
       }
     }
@@ -288,13 +368,22 @@ export function resolveStartup(input: ResolveStartupInput): StartupDecision[] {
     baseReason.set(module.id, def ? 'default_on' : 'default_off')
   }
 
-  const cannotEnable = computeCannotEnable(unique, byId, baseReason)
+  const cannotEnable = computeCannotEnable(unique, byId, baseReason, groupMembers)
   const active = new Set<string>()
   const queue: string[] = []
+  const activateWithGroup = (id: string): void => {
+    if (!byId.has(id) || cannotEnable.has(id) || active.has(id)) return
+    active.add(id)
+    queue.push(id)
+    // 组同开同关：一个成员被启用时，整个同组成员一起进 active（它们的 requires 也会在队列里继续传递）。
+    const group = byId.get(id)?.group
+    if (group !== undefined) {
+      for (const sibling of groupMembers.get(group) ?? []) activateWithGroup(sibling.id)
+    }
+  }
   for (const module of unique) {
     if (!cannotEnable.has(module.id) && baseOn.get(module.id) === true) {
-      active.add(module.id)
-      queue.push(module.id)
+      activateWithGroup(module.id)
     }
   }
   // 沿 requires 拉起依赖（向上闭包）：active 中每项的每个 requires 都在 active 中，自洽且最小。
@@ -302,9 +391,7 @@ export function resolveStartup(input: ResolveStartupInput): StartupDecision[] {
     const id = queue.shift() as string
     const module = byId.get(id)
     for (const dep of module?.requires ?? []) {
-      if (!byId.has(dep) || cannotEnable.has(dep) || active.has(dep)) continue
-      active.add(dep)
-      queue.push(dep)
+      activateWithGroup(dep)
     }
   }
 
@@ -346,7 +433,7 @@ export function resolveStartup(input: ResolveStartupInput): StartupDecision[] {
       case 'pulled':
         reasons = neededBy.length > 0
           ? [`被依赖自动拉起：${neededBy.join('、')}`, `${neededBy.join('、')} 仍在使用它`]
-          : ['被依赖自动拉起']
+          : ['随同启停组或依赖自动拉起']
         break
       case 'user_off':
         reasons = ['用户明确关闭']
@@ -402,25 +489,31 @@ export function previewStartupChange(input: PreviewStartupInput): StartupChangeP
     baseIntent[module.id] = normalizeIntent(lookup(input.intent, module.id))
   }
 
-  const expanded: Record<string, ModuleIntent> = {}
-  for (const key of Object.keys(input.changes).sort(compareId)) {
-    const target = byId.get(key)
-    if (target === undefined) continue
-    const intent = normalizeIntent(input.changes[key])
-    if (target.group !== undefined) {
-      for (const other of byId.values()) {
-        if (other.group === target.group) expanded[other.id] = intent
+  // 等价类（同组 ∪ 同一持久化开关键）展开：预览、consent 与最终落盘键集合完全同源。
+  const classes = buildSwitchClasses([...byId.values()])
+  const expandByClass = (raw: Record<string, ModuleIntent>): Record<string, ModuleIntent> => {
+    const out: Record<string, ModuleIntent> = {}
+    for (const key of Object.keys(raw).sort(compareId)) {
+      const value = normalizeIntent(raw[key])
+      for (const id of classes.get(key) ?? [key]) {
+        if (byId.has(id)) out[id] = value
       }
-    } else {
-      expanded[target.id] = intent
     }
+    return out
   }
+
+  const rawChanges: Record<string, ModuleIntent> = {}
+  for (const key of Object.keys(input.changes).sort(compareId)) {
+    rawChanges[key] = normalizeIntent(input.changes[key])
+  }
+  const expanded = expandByClass(rawChanges)
   const targetIds = Object.keys(expanded).sort(compareId)
 
-  const consentInput: Record<string, ModuleIntent> = {}
+  const rawConsent: Record<string, ModuleIntent> = {}
   for (const key of Object.keys(input.consent ?? {}).sort(compareId)) {
-    if (byId.has(key)) consentInput[key] = normalizeIntent(input.consent?.[key])
+    rawConsent[key] = normalizeIntent(input.consent?.[key])
   }
+  const consentInput = expandByClass(rawConsent)
 
   const intentWithoutConsent = { ...baseIntent, ...expanded }
   const before = resolveStartup({ ...input, intent: baseIntent })
@@ -428,10 +521,19 @@ export function previewStartupChange(input: PreviewStartupInput): StartupChangeP
   const withoutConsent = resolveStartup({ ...input, intent: intentWithoutConsent })
   const withoutById = new Map(withoutConsent.map((row) => [row.moduleId, row] as const))
 
-  // 开启前需先同意的依赖：沿 requires 穿过未启用链，找到被显式关闭或预设排除的源头。
+  const afterWithConsent = resolveStartup({
+    ...input,
+    intent: { ...intentWithoutConsent, ...consentInput },
+  })
+  const afterById = new Map(afterWithConsent.map((row) => [row.moduleId, row] as const))
+
+  // 开启前仍需处理的事项按「施加已给 consent 后的状态」判定：
+  // - user_off 依赖穿过多层关闭链继续找全（进 consentNeeded），并把它也加进队列继续往上游找；
+  // - preset_excluded 依赖放进 presetBlocked（不能靠 consent 打开），不穿过去误拉它的内部依赖。
   const consentSet = new Set<string>()
+  const presetBlockedSet = new Set<string>()
   for (const id of targetIds) {
-    if (expanded[id] !== 'on' || withoutById.get(id)?.effective !== false) continue
+    if (expanded[id] !== 'on' || afterById.get(id)?.effective !== false) continue
     const seen = new Set<string>([id])
     const queue = [id]
     while (queue.length > 0) {
@@ -440,24 +542,21 @@ export function previewStartupChange(input: PreviewStartupInput): StartupChangeP
       for (const dep of currentModule?.requires ?? []) {
         if (!byId.has(dep) || seen.has(dep)) continue
         seen.add(dep)
-        const depDecision = withoutById.get(dep)
-        if (depDecision?.reason === 'user_off' || depDecision?.reason === 'preset_excluded') {
-          consentSet.add(dep)
-        } else if (depDecision?.effective === false) {
-          queue.push(dep)
+        const depDecision = afterById.get(dep)
+        if (depDecision?.reason === 'preset_excluded') {
+          presetBlockedSet.add(dep)
+          continue
         }
+        if (depDecision?.reason === 'user_off') consentSet.add(dep)
+        if (depDecision?.effective === false) queue.push(dep)
       }
     }
   }
-  const consentNeeded = [...consentSet]
-    .filter((id) => consentInput[id] !== 'on')
+  const consentNeeded = [...consentSet].sort(compareId)
+  const presetBlocked = [...presetBlockedSet].sort(compareId)
+  const unresolvedTargets = targetIds
+    .filter((id) => expanded[id] === 'on' && afterById.get(id)?.effective !== true)
     .sort(compareId)
-
-  const afterWithConsent = resolveStartup({
-    ...input,
-    intent: { ...intentWithoutConsent, ...consentInput },
-  })
-  const afterById = new Map(afterWithConsent.map((row) => [row.moduleId, row] as const))
 
   const enabled = [...byId.keys()]
     .filter((id) => beforeById.get(id)?.effective !== true && afterById.get(id)?.effective === true)
@@ -471,38 +570,67 @@ export function previewStartupChange(input: PreviewStartupInput): StartupChangeP
     .sort(compareId)
     .filter((id) => {
       const after = afterById.get(id)
-      return beforeById.get(id)?.effective === true && after?.effective === true && after.reason === 'pulled'
+      return (
+        beforeById.get(id)?.effective === true &&
+        after?.effective === true &&
+        after.reason === 'pulled' &&
+        after.neededBy.length > 0
+      )
     })
     .map((id) => {
       const neededBy = afterById.get(id)?.neededBy ?? []
       return { moduleId: id, neededBy: [...neededBy], text: `${neededBy.join('、')} 仍在使用它` }
     })
 
-  // 必启链阻止单关：找出所有必启模块在停用集里沿 requires 向下的完整路径（R → A → D）。
-  const disabledSet = new Set(disabled)
+  // 必启链阻止单关：
+  // - 终点是本次显式改意愿后将被关闭、且原本启用的模块（expanded[id] !== 'on'）；
+  // - 从每个必启模块出发做 BFS 最短路径（线性 O(V+E)，不枚举组合，不做指数级路径保存）；
+  // - 不限制「必启模块本身新变成停用」，原本已被其它依赖挡住的必启模块其链路同样受保护。
+  const offTargets = new Set(
+    targetIds.filter(
+      (id) =>
+        expanded[id] !== 'on' &&
+        beforeById.get(id)?.effective === true &&
+        withoutById.get(id)?.effective === false,
+    ),
+  )
   const pathMap = new Map<string, string[]>()
   for (const id of targetIds) {
     const module = byId.get(id)
     if (module?.startup?.mode === 'required' && expanded[id] === 'off') {
-      pathMap.set(id, [id])
+      pathMap.set(`self:${id}`, [id])
     }
   }
   const requiredModules = [...byId.values()]
     .filter((module) => module.startup?.mode === 'required')
     .map((module) => module.id)
     .sort(compareId)
-  const walkDisabled = (node: string, chain: string[]): void => {
-    const next = (byId.get(node)?.requires ?? [])
-      .filter((dep) => disabledSet.has(dep) && !chain.includes(dep))
-      .sort(compareId)
-    if (next.length === 0) {
-      if (chain.length > 1) pathMap.set(chain.join(' '), [...chain])
-      return
+  for (const root of requiredModules) {
+    const visited = new Set<string>([root])
+    const parent = new Map<string, string>()
+    const queue = [root]
+    let foundPath: string[] | undefined
+    while (queue.length > 0) {
+      const current = queue.shift() as string
+      if (offTargets.has(current)) {
+        const chain = [current]
+        let cursor = current
+        while (cursor !== root) {
+          cursor = parent.get(cursor) as string
+          chain.push(cursor)
+        }
+        chain.reverse()
+        foundPath = chain
+        break
+      }
+      for (const dep of (byId.get(current)?.requires ?? []).slice().sort(compareId)) {
+        if (!byId.has(dep) || visited.has(dep)) continue
+        visited.add(dep)
+        parent.set(dep, current)
+        queue.push(dep)
+      }
     }
-    for (const item of next) walkDisabled(item, [...chain, item])
-  }
-  for (const id of requiredModules) {
-    if (disabledSet.has(id)) walkDisabled(id, [id])
+    if (foundPath !== undefined) pathMap.set(root, foundPath)
   }
   const blockedPaths = [...pathMap.values()]
   const blocked = blockedPaths.length > 0
@@ -531,6 +659,11 @@ export function previewStartupChange(input: PreviewStartupInput): StartupChangeP
     if (disabled.length > 0) parts.push(`停用：${disabled.join('、')}`)
     if (cascadeDisabled.length > 0) parts.push(`连带停用（需确认）：${cascadeDisabled.join('、')}`)
     if (needsConsent) parts.push(`开启前需征得同意并改为开启：${consentNeeded.join('、')}`)
+    if (presetBlocked.length > 0) {
+      parts.push(
+        `预设未选中的依赖无法靠开关意愿打开：${presetBlocked.join('、')}${unresolvedTargets.length > 0 ? `（开启后仍不生效：${unresolvedTargets.join('、')}；请先切换预设或调整豁免）` : ''}`,
+      )
+    }
     if (kept.length > 0) parts.push(`保留：${kept.map((k) => `${k.moduleId}（${k.text}）`).join('、')}`)
     text = parts.length > 0 ? parts.join('；') : '无改动'
   }
@@ -546,6 +679,8 @@ export function previewStartupChange(input: PreviewStartupInput): StartupChangeP
     cascadeDisabled: blocked ? [] : cascadeDisabled,
     kept: blocked ? [] : kept,
     consentNeeded: blocked ? [] : consentNeeded,
+    presetBlocked: blocked ? [] : presetBlocked,
+    unresolvedTargets: blocked ? [] : unresolvedTargets,
     explicitChanges: blocked ? {} : explicitChanges,
     reasons,
     text,

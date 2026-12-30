@@ -94,6 +94,7 @@ export {
   settingsViewsOf,
   startupAuthorHints,
   startupGraphIssues,
+  switchKeyOf,
 } from './startup.ts'
 export type {
   ModuleIntent,

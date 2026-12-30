@@ -282,7 +282,7 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 **面板开关的预览与确认（`setModule`）：**
 
 - 参数 `{ key, enabled }` 照旧兼容；也可传 `{ moduleId | key, requested: 'on' | 'off' | 'default' }` 三态意愿，`'default'` 会删掉显式开关回到默认。
-- 纯可选项改动直接写；若会引发**可选项连带停用**，或开启时需要把「用户明确关闭 / 预设未选」的依赖改为开启，先返回 `{ ok: false, needsConfirm: true, saved: false, preview, text }`，**不写盘**；再次调用带 `confirm: true` 时壳重算并**一次写入**（同组各成员意愿一起写）。取消就是不带 `confirm` 不再调用，什么都不会变。
+- 纯可选项改动直接写；若会引发**可选项连带停用**，或开启时需要把「用户明确关闭」的依赖改为开启（预设排除的依赖列在 `preview.presetBlocked`，须先调预设，不靠开关意愿冒充已解决），先返回 `{ ok: false, needsConfirm: true, saved: false, preview, text }`，**不写盘**；再次调用带 `confirm: true` 时壳重算并**一次写入**（同组与共用同一 `enabledBy` 的模块按等价类一起展开，自动拉起的 `default_off` 不写）。确认时可附预览时看到的 `shownConsent`（数组）与 `shownAffected`（`{enabled, disabled}`）做一致性核对：若预览后集合已变化，壳返回 `needsConfirm` 重新给清单、一行不写。取消就是不带 `confirm` 不再调用，什么都不会变。
 - 必启链阻止单关（如 `R` 依赖 `A`、`A` 依赖 `D` 时单关 `D`）：`previewModuleChange` 返回 `blocked: true`、`blockedPath: ['R', 'A', 'D']`（展示 `R → A → D`）；`setModule` 直接报错拒绝，任何一项都不变。
 - 自动拉起的依赖不写进显式设置（不冒充「用户明确保留」）：仍有人需要时保留、无人需要且非必启非明确开启时随之停。
 - 只读视图：`moduleViews`（或 `panel` 的 `moduleViews`）每项 `{ moduleId, requested, effective, reasons, dependents }`；`settingsViews`（或 `panel` 的 `settingsViews`）每项 `{ fieldRef, fieldSchema, defaultValue, effectiveValue, source, editable }`，`source` 只有 `user` / `default`。`humanlike_list` 与 `humanlike_exec` 对停用、依赖未挂载的回执与提示走同一判据与同一文案（`requiresUnmetHint`）。

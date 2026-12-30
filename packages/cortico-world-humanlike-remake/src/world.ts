@@ -4216,9 +4216,6 @@ export class HumanlikeRemakeWorld implements World {
     if (ledgerError !== undefined) {
       return `授权台账不可读，模块一律按停用处理：${ledgerError}`;
     }
-    if (module.enabledBy === undefined && module.startup === undefined && module.group === undefined) {
-      return undefined;
-    }
     const hit = this.resolvePackStartup(pack, defaults, preset).find((d) => d.moduleId === module.id);
     if (hit !== undefined && hit.effective) return undefined;
     const why = hit !== undefined && (module.startup !== undefined || module.group !== undefined || hit.reason === 'dep_blocked')
@@ -4393,9 +4390,7 @@ export class HumanlikeRemakeWorld implements World {
     const effectiveModules: Record<string, boolean | undefined> = {};
     for (const key of Object.keys(specs)) {
       if (!Object.hasOwn(specs, key)) continue;
-      const isSwitch = pack.modules.some(
-        (module) => module.enabledBy === key || (module.startup !== undefined || module.group !== undefined) && intentKeyOf(module) === key,
-      );
+      const isSwitch = pack.modules.some((module) => intentKeyOf(module) === key);
       if (isSwitch) {
         explicitModules[key] = this.ledger.moduleSetting(pack.playbook.id, key);
         effectiveModules[key] = this.moduleEnabled(pack, key, defaults);
@@ -4484,9 +4479,19 @@ export class HumanlikeRemakeWorld implements World {
     const { pack, module, intent } = this.startupChangeRequest(args);
     this.requireLedgerReadable();
     const input = isRecord(args[0]) ? args[0] : {};
+    const baseInput = buildResolveInput(this.startupArgsOf(pack));
+    const changes = { [module.id]: intent };
+    const callerConsent: Record<string, ModuleIntent> = {};
+    if (isRecord(input['consent'])) {
+      for (const [id, raw] of Object.entries(input['consent'])) {
+        const parsed = parseModuleIntent(raw);
+        if (parsed !== undefined) callerConsent[id] = parsed;
+      }
+    }
     const preview = previewStartupChange({
-      ...buildResolveInput(this.startupArgsOf(pack)),
-      changes: { [module.id]: intent },
+      ...baseInput,
+      changes,
+      ...(Object.keys(callerConsent).length === 0 ? {} : { consent: callerConsent }),
     });
 
     if (input['preview'] === true) {
@@ -4521,13 +4526,70 @@ export class HumanlikeRemakeWorld implements World {
       };
     }
 
-    // 确认时重算：把目标（同组已展开）与已同意的依赖一并组装，自动拉起的 default_off 不写入。
-    const explicitToPersist: Record<string, ModuleIntent> = { ...preview.explicitChanges };
+    // 确认时重算：带上当前重算出的 consentNeeded（也允许调用方显式传 consent 覆盖），
+    // 由共享 previewStartupChange 按等价类（组 ∪ 共享开关键）展开 explicitChanges 后再一次写入。
+    const consentForFinal: Record<string, ModuleIntent> = { ...callerConsent };
     if (input['confirm'] === true) {
-      for (const id of preview.consentNeeded) explicitToPersist[id] = 'on';
+      for (const id of preview.consentNeeded) consentForFinal[id] = 'on';
     }
+
+    const previewFinal =
+      Object.keys(consentForFinal).length === 0
+        ? preview
+        : previewStartupChange({ ...baseInput, changes, consent: consentForFinal });
+
+    if (previewFinal.blocked) throw new Error(previewFinal.text);
+
+    // 防「确认写了用户没见过的改动」：调用方带来预览时看到的 consentNeeded / enabled / disabled，
+    // 与当前重算结果不一致就退回重新要确认，一行都不写。
+    const rePrompt = (): Record<string, unknown> => ({
+      ok: false,
+      needsConfirm: true,
+      saved: false,
+      preview: previewFinal.needsConfirm ? previewFinal : preview,
+      text: `设置状态在预览之后已变化，请重新确认：${preview.text}`,
+      key: intentKeyOf(module),
+      enabled: intent === 'on',
+      packId: pack.playbook.id,
+    });
+    if (input['confirm'] === true) {
+      if (Array.isArray(input['shownConsent'])) {
+        const shown = input['shownConsent'].map((v) => String(v)).sort();
+        const now = [...preview.consentNeeded].sort();
+        if (JSON.stringify(shown) !== JSON.stringify(now)) return rePrompt();
+      }
+      if (isRecord(input['shownAffected'])) {
+        const shownAffected = input['shownAffected'];
+        const sortedIds = (value: unknown): string[] =>
+          Array.isArray(value) ? value.map((v) => String(v)).sort() : [];
+        if (Array.isArray(shownAffected['enabled']) &&
+          JSON.stringify(sortedIds(shownAffected['enabled'])) !== JSON.stringify([...preview.enabled].sort())) {
+          return rePrompt();
+        }
+        if (Array.isArray(shownAffected['disabled']) &&
+          JSON.stringify(sortedIds(shownAffected['disabled'])) !== JSON.stringify([...preview.disabled].sort())) {
+          return rePrompt();
+        }
+      }
+      // 已确认过的连带停用不再反复要求确认；只拦「确认后又冒出了用户没同意的依赖意愿」。
+      if (previewFinal.needsConsent) {
+        return {
+          ok: false,
+          needsConfirm: true,
+          saved: false,
+          preview: previewFinal,
+          text: `确认后仍有未同意的依赖改动，请重新确认：${previewFinal.text}`,
+          key: intentKeyOf(module),
+          enabled: intent === 'on',
+          packId: pack.playbook.id,
+        };
+      }
+    }
+
+    // 确认时重算并一次写入：explicitChanges 已在共享层按组与共享开关键展开，
+    // 自动拉起的 default_off 不在其中（不会把自动拉起记成用户保留）。
     const patch: Record<string, boolean | null> = {};
-    for (const [id, value] of Object.entries(explicitToPersist)) {
+    for (const [id, value] of Object.entries(previewFinal.explicitChanges)) {
       const target = pack.modules.find((m) => m.id === id);
       if (target === undefined) continue;
       patch[intentKeyOf(target)] = value === 'on' ? true : value === 'off' ? false : null;
@@ -4543,9 +4605,9 @@ export class HumanlikeRemakeWorld implements World {
       enabled: targetAfter?.effective ?? false,
       requested: intent,
       packId: pack.playbook.id,
-      applied: preview.text,
+      applied: previewFinal.text,
       moduleViews: moduleViewsOf(afterDecisions),
-      text: `已保存：${module.id} ${intent === 'on' ? '开启' : intent === 'off' ? '关闭' : '跟随默认'}${preview.text === '无改动' ? '' : `（${preview.text}）`}`,
+      text: `已保存：${module.id} ${intent === 'on' ? '开启' : intent === 'off' ? '关闭' : '跟随默认'}${previewFinal.text === '无改动' ? '' : `（${previewFinal.text}）`}`,
     };
   }
 

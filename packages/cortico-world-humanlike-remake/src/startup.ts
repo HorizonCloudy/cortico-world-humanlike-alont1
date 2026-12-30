@@ -6,6 +6,7 @@
 import {
   MODULE_INTENTS,
   resolveStartup,
+  switchKeyOf,
   type ModuleIntent,
   type ModuleManifest,
   type StartupDecision,
@@ -13,9 +14,9 @@ import {
 } from 'humanlike-playbook-schema';
 import { PRESET_MODULES, exemptModuleIdsOf, type PresetName } from './presets.ts';
 
-/** 模块在 settings.json modules 段的面板键：优先 enabledBy，缺省 <模块 id>.enabled。 */
+/** 模块在 settings.json modules 段的面板键：与共享 switchKeyOf 同源。 */
 export function intentKeyOf(module: Pick<ModuleManifest, 'id' | 'enabledBy'>): string {
-  return module.enabledBy ?? `${module.id}.enabled`;
+  return switchKeyOf(module);
 }
 
 export function intentFromSetting(value: boolean | undefined): ModuleIntent {

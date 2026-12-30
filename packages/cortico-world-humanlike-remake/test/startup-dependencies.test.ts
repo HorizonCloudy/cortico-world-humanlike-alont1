@@ -381,7 +381,11 @@ interface MountedUi {
   readonly waitFor: (pred: () => boolean, label: string) => Promise<void>;
 }
 
-async function mountAuthUi(t: TestContext, h: Harness): Promise<MountedUi> {
+async function mountAuthUi(
+  t: TestContext,
+  h: Harness,
+  intercept?: (method: string, args: unknown[]) => Promise<unknown> | undefined,
+): Promise<MountedUi> {
   const dom = new JSDOM('<!doctype html><body></body>');
   t.after(() => dom.window.close());
   const doc = dom.window.document;
@@ -463,7 +467,8 @@ async function mountAuthUi(t: TestContext, h: Harness): Promise<MountedUi> {
   const ctx = {
     ui,
     root,
-    invoke: (method: string, args: unknown[] = []) => invoke('authorization', method, args),
+    invoke: (method: string, args: unknown[] = []) =>
+      intercept?.(method, args) ?? invoke('authorization', method, args),
   };
   const panel = client.panels['authorization'] as { mount(c: unknown): { dispose(): void } | void };
   const handle = panel.mount(ctx);
@@ -552,4 +557,223 @@ test('UI 端到端（H04）：必启链单关 D 被拒，完整路径 r → a �
   await ui.waitFor(() => ui.statusText().includes('r → a → d'), '状态行显示必启链 r → a → d');
   assert.equal(readFileSync(h.settingsPath, 'utf8'), before, '必启链被拒后设置文件未变');
   assert.equal(findButton(ui.doc, '确认变更'), undefined, '被阻止时不给确认放行按钮');
+});
+
+/* ── CodeRabbit #142 评审回归（壳侧） ───────────────────────────── */
+
+async function harnessCustom(
+  t: TestContext,
+  specs: readonly ModuleSpec[],
+  panelEntries: readonly string[],
+  initialSwitches: Readonly<Record<string, boolean>> = {},
+): Promise<Harness> {
+  const dataDir = tempDir('humanlike-cr-shell-');
+  const botDir = tempDir('humanlike-cr-shell-bot-');
+  t.after(() => {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(botDir, { recursive: true, force: true });
+  });
+
+  const files = [
+    {
+      path: 'playbook.yaml',
+      text: [
+        `id: ${PACK_ID}`,
+        `version: '${PACK_VERSION}'`,
+        'schemaVersion: 2',
+        'hostApi: 6',
+        `modules: [${specs.map((s) => `modules/${s.id}/module.yaml`).join(', ')}]`,
+        'panel: panel/fields.yaml',
+        '',
+      ].join('\n'),
+    },
+    ...specs.flatMap((s) => [
+      { path: `modules/${s.id}/module.yaml`, text: moduleYaml(s) },
+      { path: `modules/${s.id}/prompt.md`, text: `${s.id} 提示词正文\n` },
+    ]),
+    { path: 'panel/fields.yaml', text: `${[...panelEntries, panelField('scene', 'day')].join('\n')}\n` },
+  ];
+  for (const file of files) {
+    const target = join(dataDir, 'humanlike-remake', 'packs', PACK_ID, file.path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, file.text, 'utf8');
+  }
+
+  const cfg: HumanlikeRemakeSection = { enabled: true, activePack: PACK_ID, packsRoot: '' };
+  writeFileSync(
+    join(botDir, 'config.json'),
+    JSON.stringify({ worlds: { humanlike: { enabled: false }, 'humanlike-remake': cfg } }),
+    'utf8',
+  );
+
+  const settingsPath = join(dataDir, 'humanlike-remake', 'settings.json');
+  const toolIds = specs.flatMap((s) => (s.tool === undefined ? [] : [s.tool]));
+  writeSettings(settingsPath, {
+    grants: toolIds.map((toolId) => ({
+      packId: PACK_ID,
+      packVersion: PACK_VERSION,
+      toolId,
+      scope: { kind: 'session', sessionId: SESSION } as const,
+      level: 'A' as const,
+    })),
+    ...(Object.keys(initialSwitches).length > 0
+      ? {
+          modules: Object.fromEntries(
+            Object.entries(initialSwitches).map(([k, v]) => [moduleSwitchKey(PACK_ID, k), v]),
+          ),
+        }
+      : {}),
+  });
+
+  const world = new HumanlikeRemakeWorld({ cfg, botDir, dataDir, packageDir: PACKAGE_DIR, timezone: 'UTC' });
+  t.after(async () => {
+    await world.stop();
+  });
+  await world.start(makeFakeHost([]));
+  const invokeRaw = world.webUi().invoke!;
+  return {
+    world,
+    host: makeFakeHost([]),
+    dataDir,
+    botDir,
+    settingsPath,
+    invoke: (method, args = []) => invokeRaw.call(world.webUi(), 'authorization', method, args),
+    settings: () => JSON.parse(readFileSync(settingsPath, 'utf8')) as { modules?: Record<string, boolean> },
+  };
+}
+
+test('CR-1 无 startup / enabledBy 的 plain 模块写入关闭意愿后，exec 与 list 同样尊重停用（不各判一套）', async (t) => {
+  const h = await harnessCustom(t, [{ id: 'plain', extra: '', tool: 'plain_tool' }], []);
+
+  const beforeList = textOf(await callList(h.world, SESSION));
+  assert.ok(beforeList.includes('plain_tool'), '初始 plain_tool 可用');
+
+  await h.invoke('setModule', [{ moduleId: 'plain', requested: 'off' }]);
+  assert.equal((await viewOf(h, 'plain')).effective, false, 'moduleViews 显示已停用');
+
+  const afterList = textOf(await callList(h.world, SESSION));
+  assert.ok(!afterList.includes('plain_tool'), 'list 里也不应再列 plain_tool');
+  const execOut = await execTool(h, 'plain', 'plain_tool', 'op-plain-after-off');
+  assert.equal(isFailed(execOut), true, '停用后 exec 必须拒绝');
+  assert.ok(textOf(execOut).includes('停用期间不执行'), `必须由 moduleDisabledReason 停用闸拒绝而非后续挂载兜底：${textOf(execOut)}`);
+});
+
+test('CR-2 壳层：共享同一 enabledBy 键的模块预览即展开，关 x 同样触发 r → d 必启链拦截', async (t) => {
+  const h = await harnessCustom(t, [
+    { id: 'r', extra: 'startup: { mode: required }\nrequires: [d]' },
+    { id: 'd', extra: 'startup: { mode: optional, defaultEnabled: true }\nenabledBy: shared.enabled' },
+    { id: 'x', extra: 'startup: { mode: optional, defaultEnabled: true }\nenabledBy: shared.enabled' },
+  ], [panelField('shared.enabled', true)]);
+
+  const preview = (await h.invoke('previewModuleChange', [{ moduleId: 'x', requested: 'off' }])) as {
+    blocked: boolean;
+    blockedPath: string[];
+  };
+  assert.equal(preview.blocked, true);
+  assert.deepEqual(preview.blockedPath, ['r', 'd']);
+
+  const before = readFileSync(h.settingsPath, 'utf8');
+  await assert.rejects(h.invoke('setModule', [{ moduleId: 'x', requested: 'off' }]), /r → d/);
+  assert.equal(readFileSync(h.settingsPath, 'utf8'), before);
+});
+
+test('CR-3 壳层确认绑定用户看过的同意集：预览后同意集变大时重新要确认，不把没见过的依赖写开', async (t) => {
+  const h = await harnessCustom(t, [
+    { id: 'a', extra: 'startup: { mode: optional, defaultEnabled: false }\nrequires: [d, e]\nenabledBy: a.enabled' },
+    { id: 'd', extra: 'startup: { mode: optional, defaultEnabled: true }\nenabledBy: d.enabled' },
+    { id: 'e', extra: 'startup: { mode: optional, defaultEnabled: true }\nenabledBy: e.enabled' },
+  ], [panelField('a.enabled', false), panelField('d.enabled', true), panelField('e.enabled', true)], { 'd.enabled': false });
+  const sk = (key: string) => moduleSwitchKey(PACK_ID, key);
+
+  const p1 = (await h.invoke('previewModuleChange', [{ moduleId: 'a', requested: 'on' }])) as {
+    consentNeeded: string[];
+  };
+  assert.deepEqual(p1.consentNeeded, ['d']);
+
+  // 预览后另一个操作把 e 也显式关了：走正式面板 setModule（带签名落盘），模拟两次调用间的合法状态变化。
+  const closeE = (await h.invoke('setModule', [{ key: 'e.enabled', enabled: false }])) as { saved?: boolean };
+  assert.notEqual(closeE.saved, false, 'e 本身被明确关闭应可直接保存（a 原本就已停用，不产生额外连带）');
+  assert.equal(h.settings().modules?.[sk('e.enabled')], false);
+
+  const confirmStale = (await h.invoke('setModule', [
+    { moduleId: 'a', requested: 'on', confirm: true, shownConsent: ['d'] },
+  ])) as { ok: boolean; needsConfirm: boolean; saved: boolean; preview: { consentNeeded: string[] } };
+  assert.equal(confirmStale.ok, false);
+  assert.equal(confirmStale.needsConfirm, true);
+  assert.equal(confirmStale.saved, false);
+  assert.deepEqual([...confirmStale.preview.consentNeeded].sort(), ['d', 'e']);
+  assert.equal(h.settings().modules?.[sk('d.enabled')], false, '过期确认未把 d 写为 true');
+
+  // 同意集对得上时正常写入。
+  const confirmFresh = (await h.invoke('setModule', [
+    { moduleId: 'a', requested: 'on', confirm: true, shownConsent: ['d', 'e'] },
+  ])) as { ok: boolean; saved: boolean; enabled: boolean };
+  assert.equal(confirmFresh.saved, true);
+  assert.equal(confirmFresh.enabled, true);
+  assert.equal(h.settings().modules?.[sk('d.enabled')], true);
+  assert.equal(h.settings().modules?.[sk('e.enabled')], true);
+});
+
+test('CR-4 壳层确认展开依赖所在组：依赖 g2（属组 gg）同意后，同组 g1、g2 一起写成开，目标模块真正启用', async (t) => {
+  const h = await harnessCustom(t, [
+    { id: 'g1', extra: 'group: gg\nstartup: { mode: optional, defaultEnabled: false }\nenabledBy: g1.enabled' },
+    { id: 'g2', extra: 'group: gg\nstartup: { mode: optional, defaultEnabled: false }\nenabledBy: g2.enabled' },
+    { id: 'a', extra: 'startup: { mode: optional, defaultEnabled: true }\nrequires: [g2]\nenabledBy: a.enabled' },
+  ], [panelField('g1.enabled', false), panelField('g2.enabled', false), panelField('a.enabled', true)], {
+    'g1.enabled': false,
+    'g2.enabled': false,
+  });
+  const sk = (key: string) => moduleSwitchKey(PACK_ID, key);
+  assert.equal((await viewOf(h, 'a')).effective, false);
+
+  const preview = (await h.invoke('setModule', [{ moduleId: 'a', requested: 'on' }])) as {
+    needsConfirm: boolean;
+  };
+  assert.equal(preview.needsConfirm, true);
+
+  const saved = (await h.invoke('setModule', [{ moduleId: 'a', requested: 'on', confirm: true }])) as {
+    enabled: boolean;
+  };
+  assert.equal(h.settings().modules?.[sk('g1.enabled')], true, '组内 g1 也必须写成开，否则组意愿仍是关');
+  assert.equal(h.settings().modules?.[sk('g2.enabled')], true);
+  assert.equal(saved.enabled, true, '保存结果里目标模块确实已启用，不能 saved=true 却还关着');
+  assert.equal((await viewOf(h, 'a')).effective, true);
+});
+
+test('CR-5 UI：确认提交进行中时「取消」被禁用且点击不发出取消提示，确认完成后正常落盘', async (t) => {
+  const h = await harness(t, 't05');
+  await h.invoke('setModule', [{ key: 'a.enabled', enabled: false }]);
+  const skB = moduleSwitchKey(PACK_ID, 'b.enabled');
+
+  let releaseConfirm: (() => Promise<void>) | undefined;
+  let confirmCalls = 0;
+  const ui = await mountAuthUi(t, h, (method, args) => {
+    if (method !== 'setModule') return undefined;
+    const arg = args[0] as { confirm?: boolean } | undefined;
+    if (arg?.confirm !== true) return undefined;
+    confirmCalls += 1;
+    return new Promise<unknown>((resolve, reject) => {
+      releaseConfirm = () =>
+        h.world.webUi().invoke!('authorization', 'setModule', args).then(resolve, reject);
+    });
+  });
+
+  await ui.waitFor(() => findToggle(ui.doc, 'b.enabled', '停用') !== undefined, 'b.enabled 停用按钮就绪');
+  findToggle(ui.doc, 'b.enabled', '停用')!.click();
+  await ui.waitFor(() => findButton(ui.doc, '确认变更') !== undefined, '确认按钮出现');
+  findButton(ui.doc, '确认变更')!.click();
+  await ui.flush();
+
+  assert.equal(confirmCalls, 1, '已发出一次确认请求（尚未返回）');
+  const cancelBtn = findButton(ui.doc, '取消') ?? (Array.from(ui.doc.querySelectorAll('button')) as HTMLButtonElement[]).find((b) => b.textContent === '取消');
+  assert.ok(cancelBtn, '确认框仍在');
+  assert.equal(cancelBtn.disabled, true, '确认在途时「取消」按钮必须禁用');
+  cancelBtn.click();
+  await ui.flush();
+  assert.ok(!ui.statusText().includes('已取消，模块开关与设置均未改动'), '在途确认不能被「取消」冒充成未改动');
+  assert.equal(h.settings().modules?.[skB], undefined, '在途时还未落盘');
+
+  assert.ok(releaseConfirm, '释放了确认请求');
+  await releaseConfirm();
+  await ui.waitFor(() => h.settings().modules?.[skB] === false, '确认完成后 b.enabled 落盘为 false');
 });

@@ -500,29 +500,60 @@ function mount(ctx) {
   }
 
   // #118 启停连带确认：壳返回 needsConfirm 时不落盘，面板渲染「确认变更 / 取消」；取消只清提示、不写盘。
-  function renderModuleConfirm(item, previewText) {
+  // 确认提交期间同时禁掉「取消」，并带上用户看到的 shownConsent / shownAffected 供壳核对。
+  function renderModuleConfirm(item, previewText, preview) {
     moduleConfirmBox.replaceChildren();
+    const shownConsent =
+      preview && Array.isArray(preview.consentNeeded) ? preview.consentNeeded.slice() : [];
+    const shownAffected =
+      preview && (Array.isArray(preview.enabled) || Array.isArray(preview.disabled))
+        ? {
+            enabled: Array.isArray(preview.enabled) ? preview.enabled.slice() : [],
+            disabled: Array.isArray(preview.disabled) ? preview.disabled.slice() : [],
+          }
+        : undefined;
     const box = ui.rowbar();
     box.append(ui.placeholder(previewText || `变更 ${item.key} 会影响其它模块，确认后继续？`));
+    let submitting = false;
     const confirmButton = ui.button('确认变更', {
       size: 'sm',
       variant: 'primary',
-      onClick: () =>
-        act(confirmButton, async () => {
-          const result = await call('setModule', [
-            { key: item.key, enabled: !item.enabled, confirm: true },
-          ]);
-          if (result && result.ok === false) {
-            showError(result.text || '未保存：变更被阻止。');
-            return;
+      onClick: () => {
+        if (submitting) return;
+        return act(confirmButton, async () => {
+          submitting = true;
+          cancelButton.disabled = true;
+          try {
+            const result = await call('setModule', [
+              {
+                key: item.key,
+                enabled: !item.enabled,
+                confirm: true,
+                shownConsent,
+                ...(shownAffected === undefined ? {} : { shownAffected }),
+              },
+            ]);
+            if (result && result.needsConfirm === true) {
+              renderModuleConfirm(item, result.text, result.preview);
+              return;
+            }
+            if (result && result.ok === false) {
+              showError(result.text || '未保存：变更被阻止。');
+              return;
+            }
+            showOk(result && result.text ? result.text : `${item.key} 已${item.enabled ? '停用' : '启用'}`);
+            await load();
+          } finally {
+            submitting = false;
+            cancelButton.disabled = false;
           }
-          showOk(result && result.text ? result.text : `${item.key} 已${item.enabled ? '停用' : '启用'}`);
-          await load();
-        }),
+        });
+      },
     });
     const cancelButton = ui.button('取消', {
       size: 'sm',
       onClick: () => {
+        if (submitting || confirmButton.disabled) return;
         moduleConfirmBox.replaceChildren();
         showOk('已取消，模块开关与设置均未改动。');
       },
@@ -561,7 +592,7 @@ function mount(ctx) {
           act(toggle, async () => {
             const result = await call('setModule', [{ key: item.key, enabled: !item.enabled }]);
             if (result && result.needsConfirm === true) {
-              renderModuleConfirm(item, result.text);
+              renderModuleConfirm(item, result.text, result.preview);
               return;
             }
             showOk(`${item.key} 已${item.enabled ? '停用' : '启用'}`);

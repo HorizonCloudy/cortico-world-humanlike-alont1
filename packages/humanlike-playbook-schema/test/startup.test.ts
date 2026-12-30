@@ -541,3 +541,140 @@ test('#118 类型锚点自检（ModuleStartup / ModuleIntent 可用）', () => {
   assert.equal(s.mode, 'optional')
   assert.equal(i, 'default')
 })
+
+/* ── CodeRabbit #142 评审回归（组一致性 / 确认展开 / 路径保护） ───────────── */
+
+test('CR-7 组不能半开：组内任一成员因 requires 无法启用时，整组不能启用且 preview 列出连带成员', () => {
+  const modules: readonly StartupModule[] = [
+    { id: 'a', group: 'g', startup: { mode: 'optional', defaultEnabled: true }, requires: ['d'] },
+    { id: 'b', group: 'g', startup: { mode: 'optional', defaultEnabled: true } },
+    { id: 'd', startup: { mode: 'optional', defaultEnabled: true } },
+  ]
+  const rows = resolveStartup({ modules, intent: { d: 'off' } })
+  assert.equal(byId(rows, 'a').effective, false)
+  assert.equal(byId(rows, 'b').effective, false, '同组 b 不能脱离 a 单独保持启用')
+
+  const preview = previewStartupChange({ modules, intent: {}, changes: { d: 'off' } })
+  assert.ok(preview.cascadeDisabled.includes('a') && preview.cascadeDisabled.includes('b'))
+})
+
+test('CR-8 依赖拉起组时整组拉起：被 requires 的是组内一个成员，组内其他成员一起生效且 requested 仍为 default', () => {
+  const modules: readonly StartupModule[] = [
+    { id: 'a', startup: { mode: 'optional', defaultEnabled: true }, requires: ['b'] },
+    { id: 'b', group: 'g', startup: { mode: 'optional', defaultEnabled: false } },
+    { id: 'c', group: 'g', startup: { mode: 'optional', defaultEnabled: false } },
+  ]
+  const rows = resolveStartup({ modules, intent: {} })
+  assert.equal(byId(rows, 'a').effective, true)
+  assert.equal(byId(rows, 'b').effective, true)
+  assert.equal(byId(rows, 'c').effective, true, '同组 c 随组一起被拉起')
+  assert.equal(byId(rows, 'c').requested, 'default')
+})
+
+test('CR-9 consent 也按组展开：只同意组内一个成员，整组意愿统一并在 explicitChanges 中写全', () => {
+  const modules: readonly StartupModule[] = [
+    { id: 'a', startup: { mode: 'optional', defaultEnabled: true }, requires: ['g2'] },
+    { id: 'g1', group: 'g', startup: { mode: 'optional', defaultEnabled: true } },
+    { id: 'g2', group: 'g', startup: { mode: 'optional', defaultEnabled: true } },
+  ]
+  // 组当前整体为 off（intent 给 g1: off）。
+  const p = previewStartupChange({
+    modules,
+    intent: { g1: 'off' },
+    changes: { a: 'on' },
+    consent: { g2: 'on' },
+  })
+  assert.equal(p.needsConsent, false)
+  assert.equal(p.explicitChanges.g1, 'on')
+  assert.equal(p.explicitChanges.g2, 'on')
+  assert.equal(byId(p.after, 'g1').effective, true)
+  assert.equal(byId(p.after, 'g2').effective, true)
+  assert.equal(byId(p.after, 'a').effective, true)
+})
+
+test('CR-10 consent 发现穿过多层关闭依赖：a → b → c（b、c 都显式关）一次找全 b 与 c', () => {
+  const modules: readonly StartupModule[] = [
+    { id: 'a', startup: { mode: 'optional', defaultEnabled: false }, requires: ['b'] },
+    { id: 'b', startup: { mode: 'optional', defaultEnabled: true }, requires: ['c'] },
+    { id: 'c', startup: { mode: 'optional', defaultEnabled: true } },
+  ]
+  const p = previewStartupChange({ modules, intent: { b: 'off', c: 'off' }, changes: { a: 'on' } })
+  assert.deepEqual([...p.consentNeeded].sort(), ['b', 'c'])
+  const done = previewStartupChange({
+    modules,
+    intent: { b: 'off', c: 'off' },
+    changes: { a: 'on' },
+    consent: { b: 'on', c: 'on' },
+  })
+  assert.equal(done.needsConsent, false)
+  assert.equal(byId(done.after, 'a').effective, true)
+  assert.equal(byId(done.after, 'b').effective, true)
+  assert.equal(byId(done.after, 'c').effective, true)
+})
+
+test('CR-11 预设排除的依赖不能靠开关意愿同意冒充已解决：列出 presetBlocked 且文案如实说明', () => {
+  const modules: readonly StartupModule[] = [
+    { id: 'a', startup: { mode: 'optional', defaultEnabled: false }, requires: ['b'] },
+    { id: 'b', startup: { mode: 'optional', defaultEnabled: true } },
+  ]
+  const input = { modules, intent: { a: 'off' }, changes: { a: 'on' }, preset: { selected: ['a'], exempt: [] } } as const
+  const p1 = previewStartupChange(input)
+  assert.ok(p1.presetBlocked.includes('b'), `presetBlocked 应含 b：${JSON.stringify(p1)}`)
+  assert.ok(p1.text.includes('预设'), p1.text)
+
+  const p2 = previewStartupChange({ ...input, consent: { b: 'on' } })
+  assert.equal(byId(p2.after, 'b').effective, false, '预设排除的 b 不会因 consent 打开')
+  assert.ok(p2.presetBlocked.includes('b') || p2.unresolvedTargets.includes('a'))
+  assert.ok(p2.text.includes('预设'), `同意后仍受预设限制的说明不能丢：${p2.text}`)
+})
+
+test('CR-12 必启受阻路径搜索线性可控：稠密多层依赖不会枚举指数级路径', () => {
+  // 12 层，每层 4 个节点互相全连下一层：朴素枚举路径数为 4^11 ≈ 4.2×10^6 以上。
+  const modules: { id: string; startup?: ModuleStartup; requires?: string[] }[] = []
+  modules.push({ id: 'r', startup: { mode: 'required' }, requires: ['m0_0', 'm0_1', 'm0_2', 'm0_3'] })
+  for (let layer = 0; layer < 12; layer += 1) {
+    for (let i = 0; i < 4; i += 1) {
+      const next = layer === 11
+        ? ['t']
+        : [0, 1, 2, 3].map((k) => `m${layer + 1}_${k}`)
+      modules.push({
+        id: `m${layer}_${i}`,
+        startup: { mode: 'optional', defaultEnabled: true },
+        requires: next,
+      })
+    }
+  }
+  modules.push({ id: 't', startup: { mode: 'optional', defaultEnabled: true } })
+
+  const started = Date.now()
+  const p = previewStartupChange({ modules, intent: {}, changes: { t: 'off' } })
+  const elapsed = Date.now() - started
+  assert.equal(p.blocked, true)
+  assert.equal(p.blockedPath[0], 'r')
+  assert.equal(p.blockedPath[p.blockedPath.length - 1], 't')
+  assert.ok(p.blockedPaths.length <= 4, `只保留每个必启源的最短路径，不存全部组合：${p.blockedPaths.length}`)
+  assert.ok(elapsed < 2000, `路径搜索不应耗时过长（${elapsed}ms）`)
+})
+
+test('CR-13 必启模块原本已被其它依赖挡住时，仍保护通往它其它依赖的路径（r requires [a,b]，a 已关，禁关 b）', () => {
+  const modules: readonly StartupModule[] = [
+    { id: 'r', startup: { mode: 'required' }, requires: ['a', 'b'] },
+    { id: 'a', startup: { mode: 'optional', defaultEnabled: true } },
+    { id: 'b', startup: { mode: 'optional', defaultEnabled: true } },
+  ]
+  const p = previewStartupChange({ modules, intent: { a: 'off' }, changes: { b: 'off' } })
+  assert.equal(p.blocked, true)
+  assert.ok(p.text.includes('r → b'), p.text)
+  assert.deepEqual(p.after, p.before)
+})
+
+test('CR-2 共享同一个 enabledBy 开关键的模块在预览中同步展开，不绕过必启链保护', () => {
+  const modules: readonly StartupModule[] = [
+    { id: 'r', startup: { mode: 'required' }, requires: ['d'] },
+    { id: 'd', enabledBy: 'shared.enabled', startup: { mode: 'optional', defaultEnabled: true } },
+    { id: 'x', enabledBy: 'shared.enabled', startup: { mode: 'optional', defaultEnabled: true } },
+  ]
+  const p = previewStartupChange({ modules, intent: {}, changes: { x: 'off' } })
+  assert.equal(p.blocked, true, 'x 与 d 共用 shared.enabled，关 x 实际也关 d，须触发 r → d 保护')
+  assert.ok(p.text.includes('r → d'), p.text)
+})

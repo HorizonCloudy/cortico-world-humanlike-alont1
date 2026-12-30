@@ -259,3 +259,15 @@ test('W03 工坊 validate 与 debug 给出 usesIfActive 弱关联提示与 Modul
   assert.equal(isFailed(toolOutcome), false, textOf(toolOutcome))
   assert.ok(textOf(toolOutcome).includes('启停与弱关联'), textOf(toolOutcome).slice(0, 500))
 })
+
+test('CR-6 工坊 debug：启停纯函数判为 defaultEnabled=false 的模块，在挂载计划段同样显示未挂载而不是自相矛盾', () => {
+  const files = filesOf([
+    { id: 'm', extra: 'startup: { mode: optional, defaultEnabled: false }' },
+  ])
+  const result = debugWorkshopPack({ files, triggers: ['always'] })
+  assert.equal(result.ok, true)
+  if (!result.ok) return
+  assert.ok(result.document.text.includes('挂载 0 个'), result.document.text.slice(0, 600))
+  assert.ok(result.document.text.includes('- m：跳过（'), result.document.text.slice(0, 600))
+  assert.ok(result.document.text.includes('effective=false'), result.document.text.slice(0, 800))
+})
