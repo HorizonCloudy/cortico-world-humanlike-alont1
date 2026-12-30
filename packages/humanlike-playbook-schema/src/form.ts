@@ -320,6 +320,7 @@ const INJECT_FIELD = field({
  * covered:false 的字段也会进模型（存在时列在「未覆盖字段」里），不会静默消失。
  */
 const MODULE_ADVANCED_FIELDS: readonly FormFieldSpec[] = [
+  field({ key: 'startup', label: '启动策略', description: '必启或可选默认开关：{ mode: required } 或 { mode: optional, defaultEnabled: true/false }。', type: 'textarea', covered: false }),
   field({ key: 'state', label: '声明式状态', description: '状态变量声明。', type: 'textarea', covered: false }),
   field({ key: 'collections', label: '数据集合', description: '表结构、操作与保留期。', type: 'textarea', covered: false }),
   field({ key: 'rules', label: '声明式规则', description: '条件命中时执行的动作序列。', type: 'textarea', covered: false }),
@@ -349,6 +350,7 @@ export const MODULE_FORM_SECTION: FormSectionSpec = {
         MODULE_ID_FIELD,
         field({ key: 'priority', label: '优先级', description: '整数；越大越先规划。', type: 'number', integer: true }),
         field({ key: 'conflictGroup', label: '冲突组', description: '同组模块同一轮只能挂一个。', type: 'text' }),
+        field({ key: 'group', label: '同启停组', description: '同组模块共用一份开关意愿、同开同关；与互斥的冲突组不同。', type: 'text' }),
         field({ key: 'enabledBy', label: '启用开关', description: '面板字段键；它关闭时本模块不挂载。', type: 'text', pattern: PANEL_KEY_PATTERN.source }),
       ],
     },
@@ -368,6 +370,7 @@ export const MODULE_FORM_SECTION: FormSectionSpec = {
       fields: [
         field({ key: 'reads', label: '读取的面板键', description: '模块读取的面板字段键，每行一个。', type: 'list', itemPattern: PANEL_KEY_PATTERN.source }),
         field({ key: 'requires', label: '依赖模块', description: '必须先挂载的模块 id，每行一个。', type: 'list', itemPattern: PACK_ID_PATTERN.source }),
+        field({ key: 'usesIfActive', label: '弱关联模块', description: '对方本轮已挂载时配合使用；不在时本模块照常挂载、不自动拉起，每行一个模块 id。', type: 'list', itemPattern: PACK_ID_PATTERN.source }),
         field({ key: 'code', label: '代码入口', description: '包内 .js/.mjs，必须在根清单 code 里声明。', type: 'text', path: true }),
         field({ key: 'ui', label: '沙箱 UI', description: '包内 .html/.svg，必须在根清单 ui 里声明。', type: 'text', path: true }),
         field({ key: 'uiScript', label: 'UI 脚本', description: '包内 .js/.mjs，必须在根清单 code 里声明。', type: 'text', path: true }),

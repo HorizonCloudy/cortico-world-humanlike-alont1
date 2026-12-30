@@ -13,7 +13,8 @@ const ROOT_KEYS = [
 
 const MODULE_KEYS = [
   'id', 'when', 'unless', 'inject', 'priority', 'conflictGroup', 'prompt', 'enabledBy',
-  'reads', 'requires', 'code', 'ui', 'uiScript', 'state', 'collections', 'rules', 'ruleLimits',
+  'reads', 'requires', 'startup', 'group', 'usesIfActive',
+  'code', 'ui', 'uiScript', 'state', 'collections', 'rules', 'ruleLimits',
   'machine', 'machineLimits', 'events', 'eventLimits', 'timeRules', 'timeLimits', 'tools',
   'toolLimits', 'uiView', 'uiLimits',
 ] satisfies (keyof ModuleManifest)[]

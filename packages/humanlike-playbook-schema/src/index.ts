@@ -85,6 +85,33 @@ export {
 } from './implementations.ts'
 export { minimalPackFiles } from './samples.ts'
 export { evaluateWhen, planTurn, triggerTokensOf, walkWhen } from './plan.ts'
+export {
+  MODULE_INTENTS,
+  moduleViewsOf,
+  normalizeIntent,
+  previewStartupChange,
+  resolveStartup,
+  settingsViewsOf,
+  startupAuthorHints,
+  startupGraphIssues,
+  switchKeyOf,
+} from './startup.ts'
+export type {
+  ModuleIntent,
+  ModuleStartup,
+  ModuleView,
+  PreviewStartupInput,
+  ResolveStartupInput,
+  SettingsView,
+  SettingsViewsInput,
+  StartupChangePreview,
+  StartupDecision,
+  StartupGraphIssue,
+  StartupGraphOptions,
+  StartupModule,
+  StartupPreset,
+  StartupReason,
+} from './startup.ts'
 export type { PlanConflict, SkippedModule, TurnFacts, TurnPlan, WhenNodeKind, WhenVisit } from './plan.ts'
 export type {
   HostApi,

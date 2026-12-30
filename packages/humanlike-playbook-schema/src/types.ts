@@ -7,6 +7,7 @@ import type { MachineDeclaration } from './machine.ts'
 import type { PackMeta } from './meta.ts'
 import type { RuleAction, RuleDeclaration, RuleLimits } from './rules.ts'
 import type { StateDeclaration } from './state.ts'
+import type { ModuleStartup } from './startup.ts'
 import type { TemplateDeclaration } from './templates.ts'
 import type { TimeLimits, TimeRule } from './time.ts'
 import type { ToolLimits } from './tools.ts'
@@ -147,6 +148,15 @@ export interface ModuleManifest {
    * 依赖成环是校验错误。
    */
   requires?: readonly string[]
+  /**
+   * 启动策略（清单第 2 版）：必启 required（不能单关，仍需过授权与本轮触发）或
+   * 可选 optional + defaultEnabled。未声明时按 enabledBy 面板默认或启用。
+   */
+  startup?: ModuleStartup
+  /** 同启停组：同组模块共用一份开关意愿、同开同关；与互斥的 conflictGroup 分开。 */
+  group?: string
+  /** 弱关联：对方本轮已挂载才配合；缺失时不摘除、不拉起、不挽留。与 requires 一起查环。 */
+  usesIfActive?: readonly string[]
   /** 模块的受审代码入口（包内 .js/.mjs，必须在根清单 code 里声明）。 */
   code?: string
   /**

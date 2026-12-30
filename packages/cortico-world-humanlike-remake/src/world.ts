@@ -61,12 +61,18 @@ import {
   machineStateName,
   toolLimitsOf,
   truncateText,
+  moduleViewsOf,
+  previewStartupChange,
+  settingsViewsOf,
   TOOL_HARD_LIMITS,
 } from 'humanlike-playbook-schema';
 import type {
   DeclarativeTool,
   EventEmission,
+  ModuleIntent,
   ModuleManifest,
+  ModuleView,
+  SettingsView,
   ModuleTool,
   PanelFieldSpec,
   ScopeDescriptor,
@@ -112,6 +118,7 @@ import {
 } from './panel-settings.ts';
 import { rpBoostEffect, staticPrefixParts, staticPrefixText } from './style.ts';
 import { previewPreset, type PresetPreview } from './preset-preview.ts';
+import { buildResolveInput, computePackStartup, intentKeyOf, parseModuleIntent } from './startup.ts';
 import { AuthorizationService, type AuthorizationTarget } from './authorization/service.ts';
 import { GrantMigrationTracker, type GrantMigrationPreview } from './authorization/migration.ts';
 import { summarizePack } from './packs/diff.ts';
@@ -1674,13 +1681,15 @@ export class HumanlikeRemakeWorld implements World {
     // 台账读不了：所有模块一律按停用处理（fail-closed）。没有 enabledBy 的模块也不能例外：
     // 「读不到停用记录」不等于「全部启用」。
     const ledgerError = this.ledger.error();
+    // 开关意愿与本轮挂载分开（#76）：先算启停纯函数（含 startup / group / requires 自动拉起与停止），
+    // 再交给 planTurn 判本轮触发、授权与落选摘除。
+    const startupEnabled = new Map(
+      ledgerError === undefined
+        ? this.resolvePackStartup(pack, defaults, preset).map((d) => [d.moduleId, d.effective] as const)
+        : [],
+    );
     for (const module of pack.modules) {
-      if (ledgerError !== undefined) {
-        disabledModules.add(module.id);
-        continue;
-      }
-      // 开关按包分层：同名面板键在别的包里被停用，不影响本包。
-      if (module.enabledBy !== undefined && !this.moduleEnabled(pack, module.enabledBy, defaults, preset)) {
+      if (ledgerError !== undefined || !startupEnabled.get(module.id)) {
         disabledModules.add(module.id);
         continue;
       }
@@ -3450,6 +3459,9 @@ export class HumanlikeRemakeWorld implements World {
     // 预设与面板偏好由壳自己处理（读写设置文件的 panel 段），不经过授权服务。
     if (panel === AUTHORIZATION_PANEL && PRESET_PANEL_METHODS.has(method)) {
       if (method === 'panel') return this.panelSnapshot();
+      if (method === 'moduleViews') return this.moduleViewsRpc();
+      if (method === 'settingsViews') return this.settingsViewsRpc();
+      if (method === 'previewModuleChange') return this.previewModuleChangeRpc(args);
       if (method === 'previewPreset') return this.previewPresetRpc(args);
       if (method === 'applyPreset') return this.applyPresetRpc(args);
       if (method === 'undoPreset') return this.undoPresetRpc();
@@ -3493,6 +3505,7 @@ export class HumanlikeRemakeWorld implements World {
           const blocked = this.writerBlocked('panel');
           if (blocked !== undefined) throw new Error(`授权操作被拒：${blocked}`);
         },
+        moduleChange: (args) => this.setModuleChangeRpc(args),
       },
       panel,
       method,
@@ -4166,6 +4179,15 @@ export class HumanlikeRemakeWorld implements World {
     preset: PresetName = this.presetOf(pack),
   ): boolean {
     if (this.ledger.error() !== undefined) return false;
+    const module =
+      pack.modules.find((item) => item.enabledBy === panelKey) ??
+      pack.modules.find((item) => item.id === moduleIdOf(panelKey));
+    if (module !== undefined) {
+      const hit = this.resolvePackStartup(pack, defaults, preset).find(
+        (d) => d.moduleId === module.id,
+      );
+      if (hit !== undefined) return hit.effective;
+    }
     const explicit = this.ledger.moduleSetting(pack.playbook.id, panelKey);
     const moduleId = moduleIdOf(panelKey);
     if (preset !== 'custom' && moduleId !== undefined) {
@@ -4194,9 +4216,12 @@ export class HumanlikeRemakeWorld implements World {
     if (ledgerError !== undefined) {
       return `授权台账不可读，模块一律按停用处理：${ledgerError}`;
     }
-    if (module.enabledBy === undefined) return undefined;
-    if (this.moduleEnabled(pack, module.enabledBy, defaults, preset)) return undefined;
-    return `模块 ${module.id} 已停用（开关 ${module.enabledBy} 为关，或当前预设未选中它）：不挂载、不可用`;
+    const hit = this.resolvePackStartup(pack, defaults, preset).find((d) => d.moduleId === module.id);
+    if (hit !== undefined && hit.effective) return undefined;
+    const why = hit !== undefined && (module.startup !== undefined || module.group !== undefined || hit.reason === 'dep_blocked')
+      ? hit.reasons.join('；')
+      : `开关 ${module.enabledBy ?? intentKeyOf(module)} 为关，或当前预设未选中它`;
+    return `模块 ${module.id} 已停用（${why}）：不挂载、不可用`;
   }
 
   /* ── 预设与面板偏好 ───────────────────────────────────────────── */
@@ -4320,6 +4345,272 @@ export class HumanlikeRemakeWorld implements World {
     );
   }
 
+  /* ── 启停意愿与视图（#118：共享纯函数 resolveStartup 的壳内接线） ───────────── */
+
+  private startupArgsOf(
+    pack: LoadedPack,
+    defaults: ReadonlyMap<string, unknown> = panelDefaults(pack.files, pack.playbook.panel),
+    preset: PresetName = this.presetOf(pack),
+  ) {
+    return {
+      packId: pack.playbook.id,
+      modules: pack.modules,
+      defaults,
+      preset,
+      presetSupported: this.presetSupported(pack),
+      moduleSetting: (panelKey: string) => this.ledger.moduleSetting(pack.playbook.id, panelKey),
+    };
+  }
+
+  private resolvePackStartup(
+    pack: LoadedPack,
+    defaults: ReadonlyMap<string, unknown> = panelDefaults(pack.files, pack.playbook.panel),
+    preset: PresetName = this.presetOf(pack),
+  ) {
+    return computePackStartup(this.startupArgsOf(pack, defaults, preset));
+  }
+
+  /** 只读 ModuleView 列表：形状与 #78 契约一致，reasons 附上静态规划里的依赖未挂载提示。 */
+  private moduleViewsRpc(): ModuleView[] {
+    const pack = this.requirePack();
+    this.requireLedgerReadable();
+    const unmet = new Map(this.requiresUnmetOf(pack).map((item) => [item.id, item.hint] as const));
+    return moduleViewsOf(this.resolvePackStartup(pack)).map((view) => {
+      const extra = unmet.get(view.moduleId);
+      return extra === undefined ? view : { ...view, reasons: [...view.reasons, extra] };
+    });
+  }
+
+  /** 只读 SettingsView 列表：面板字段的 user / default 来源与壳实际有效值。 */
+  private settingsViewsRpc(): SettingsView[] {
+    const pack = this.requirePack();
+    this.requireLedgerReadable();
+    const { specs, defaults } = this.panelDocumentOf(pack);
+    const explicitModules: Record<string, boolean | undefined> = {};
+    const effectiveModules: Record<string, boolean | undefined> = {};
+    for (const key of Object.keys(specs)) {
+      if (!Object.hasOwn(specs, key)) continue;
+      const isSwitch = pack.modules.some((module) => intentKeyOf(module) === key);
+      if (isSwitch) {
+        explicitModules[key] = this.ledger.moduleSetting(pack.playbook.id, key);
+        effectiveModules[key] = this.moduleEnabled(pack, key, defaults);
+      }
+    }
+    return settingsViewsOf({
+      packId: pack.playbook.id,
+      specs,
+      storedPanel: this.ledger.panelValues(pack.playbook.id),
+      defaults,
+      explicitModules,
+      effectiveModules,
+      editable: this.ledger.error() === undefined,
+    });
+  }
+
+  /** 解析 setModule / previewModuleChange 参数：定位模块与目标三态意愿。 */
+  private startupChangeRequest(args: readonly unknown[]): {
+    pack: LoadedPack;
+    module: ModuleManifest;
+    intent: ModuleIntent;
+  } {
+    if (args.length !== 1 || !isRecord(args[0])) {
+      throw new Error('参数错误：setModule 只接受一个对象参数');
+    }
+    const input = args[0];
+    const pack = this.requirePack();
+    const key = input['key'];
+    const moduleId = input['moduleId'];
+    const module =
+      (typeof moduleId === 'string' ? pack.modules.find((m) => m.id === moduleId) : undefined) ??
+      (typeof key === 'string'
+        ? pack.modules.find((m) => m.enabledBy === key || intentKeyOf(m) === key)
+        : undefined);
+    if (module === undefined) {
+      throw new Error(`当前包没有这个模块开关：${String(key ?? moduleId ?? '')}`);
+    }
+    const requestedRaw = input['requested'];
+    const enabledRaw = input['enabled'];
+    const fromRequested = requestedRaw === undefined ? undefined : parseModuleIntent(requestedRaw);
+    if (requestedRaw !== undefined && fromRequested === undefined) {
+      throw new Error(`参数错误：requested 只能是 on、off 或 default，收到 ${JSON.stringify(requestedRaw)}`);
+    }
+    if (enabledRaw !== undefined && typeof enabledRaw !== 'boolean') {
+      throw new Error('参数错误：enabled 必须是布尔值');
+    }
+    const intent = fromRequested ?? (enabledRaw !== undefined ? parseModuleIntent(enabledRaw) : undefined);
+    if (intent === undefined) {
+      throw new Error('参数错误：请给出 enabled（布尔）或 requested（on / off / default）');
+    }
+    if (fromRequested !== undefined && enabledRaw !== undefined) {
+      const fromEnabled = enabledRaw ? 'on' : 'off';
+      if (fromRequested !== 'default' && fromRequested !== fromEnabled) {
+        throw new Error(`参数错误：enabled 与 requested 指向不同意愿（${fromEnabled} 与 ${fromRequested}）`);
+      }
+    }
+    return { pack, module, intent };
+  }
+
+  /** 只读预览 RPC：计算变更影响，不写盘。 */
+  private previewModuleChangeRpc(args: unknown[]) {
+    const { pack, module, intent } = this.startupChangeRequest(args);
+    this.requireLedgerReadable();
+    const input = isRecord(args[0]) ? args[0] : {};
+    const consent: Record<string, ModuleIntent> = {};
+    if (isRecord(input['consent'])) {
+      for (const [id, value] of Object.entries(input['consent'] as Record<string, unknown>)) {
+        const parsed = parseModuleIntent(value);
+        if (parsed !== undefined) consent[id] = parsed;
+      }
+    }
+    return previewStartupChange({
+      ...buildResolveInput(this.startupArgsOf(pack)),
+      changes: { [module.id]: intent },
+      ...(Object.keys(consent).length === 0 ? {} : { consent }),
+    });
+  }
+
+  /**
+   * 开关写入口（经授权面板 setModule）：预览与确认各算一次。
+   * - 必启链受阻：抛错，一行都不写；
+   * - 连带停用或需同意改依赖意愿：未带 confirm 时返回预览，不写盘；带 confirm 时重算并一次写入；
+   * - 自动拉起的依赖不写进显式设置，不把自动拉起记成用户保留。
+   */
+  private setModuleChangeRpc(args: unknown[]): Record<string, unknown> {
+    const { pack, module, intent } = this.startupChangeRequest(args);
+    this.requireLedgerReadable();
+    const input = isRecord(args[0]) ? args[0] : {};
+    const baseInput = buildResolveInput(this.startupArgsOf(pack));
+    const changes = { [module.id]: intent };
+    const callerConsent: Record<string, ModuleIntent> = {};
+    if (isRecord(input['consent'])) {
+      for (const [id, raw] of Object.entries(input['consent'])) {
+        const parsed = parseModuleIntent(raw);
+        if (parsed !== undefined) callerConsent[id] = parsed;
+      }
+    }
+    const preview = previewStartupChange({
+      ...baseInput,
+      changes,
+      ...(Object.keys(callerConsent).length === 0 ? {} : { consent: callerConsent }),
+    });
+
+    if (input['preview'] === true) {
+      return { ...preview, ok: !preview.blocked, saved: false };
+    }
+    if (preview.blocked) {
+      throw new Error(preview.text);
+    }
+
+    // 兼容旧调用：无 startup/group、未显式传 requested/confirm、无连带影响时沿用原单键写法与原返回形状。
+    if (
+      module.startup === undefined &&
+      module.group === undefined &&
+      input['requested'] === undefined &&
+      input['confirm'] === undefined &&
+      !preview.needsConfirm
+    ) {
+      this.ledger.setModule(pack.playbook.id, intentKeyOf(module), intent === 'on', this.clock.wallNow());
+      return { key: intentKeyOf(module), enabled: intent === 'on', packId: pack.playbook.id };
+    }
+
+    if (preview.needsConfirm && input['confirm'] !== true) {
+      return {
+        ok: false,
+        needsConfirm: true,
+        saved: false,
+        preview,
+        text: preview.text,
+        key: intentKeyOf(module),
+        enabled: intent === 'on',
+        packId: pack.playbook.id,
+      };
+    }
+
+    // 确认时重算：带上当前重算出的 consentNeeded（也允许调用方显式传 consent 覆盖），
+    // 由共享 previewStartupChange 按等价类（组 ∪ 共享开关键）展开 explicitChanges 后再一次写入。
+    const consentForFinal: Record<string, ModuleIntent> = { ...callerConsent };
+    if (input['confirm'] === true) {
+      for (const id of preview.consentNeeded) consentForFinal[id] = 'on';
+    }
+
+    const previewFinal =
+      Object.keys(consentForFinal).length === 0
+        ? preview
+        : previewStartupChange({ ...baseInput, changes, consent: consentForFinal });
+
+    if (previewFinal.blocked) throw new Error(previewFinal.text);
+
+    // 防「确认写了用户没见过的改动」：调用方带来预览时看到的 consentNeeded / enabled / disabled，
+    // 与当前重算结果不一致就退回重新要确认，一行都不写。
+    const rePrompt = (): Record<string, unknown> => ({
+      ok: false,
+      needsConfirm: true,
+      saved: false,
+      preview: previewFinal.needsConfirm ? previewFinal : preview,
+      text: `设置状态在预览之后已变化，请重新确认：${preview.text}`,
+      key: intentKeyOf(module),
+      enabled: intent === 'on',
+      packId: pack.playbook.id,
+    });
+    if (input['confirm'] === true) {
+      if (Array.isArray(input['shownConsent'])) {
+        const shown = input['shownConsent'].map((v) => String(v)).sort();
+        const now = [...preview.consentNeeded].sort();
+        if (JSON.stringify(shown) !== JSON.stringify(now)) return rePrompt();
+      }
+      if (isRecord(input['shownAffected'])) {
+        const shownAffected = input['shownAffected'];
+        const sortedIds = (value: unknown): string[] =>
+          Array.isArray(value) ? value.map((v) => String(v)).sort() : [];
+        if (Array.isArray(shownAffected['enabled']) &&
+          JSON.stringify(sortedIds(shownAffected['enabled'])) !== JSON.stringify([...preview.enabled].sort())) {
+          return rePrompt();
+        }
+        if (Array.isArray(shownAffected['disabled']) &&
+          JSON.stringify(sortedIds(shownAffected['disabled'])) !== JSON.stringify([...preview.disabled].sort())) {
+          return rePrompt();
+        }
+      }
+      // 已确认过的连带停用不再反复要求确认；只拦「确认后又冒出了用户没同意的依赖意愿」。
+      if (previewFinal.needsConsent) {
+        return {
+          ok: false,
+          needsConfirm: true,
+          saved: false,
+          preview: previewFinal,
+          text: `确认后仍有未同意的依赖改动，请重新确认：${previewFinal.text}`,
+          key: intentKeyOf(module),
+          enabled: intent === 'on',
+          packId: pack.playbook.id,
+        };
+      }
+    }
+
+    // 确认时重算并一次写入：explicitChanges 已在共享层按组与共享开关键展开，
+    // 自动拉起的 default_off 不在其中（不会把自动拉起记成用户保留）。
+    const patch: Record<string, boolean | null> = {};
+    for (const [id, value] of Object.entries(previewFinal.explicitChanges)) {
+      const target = pack.modules.find((m) => m.id === id);
+      if (target === undefined) continue;
+      patch[intentKeyOf(target)] = value === 'on' ? true : value === 'off' ? false : null;
+    }
+    this.ledger.setModuleIntents(pack.playbook.id, patch, this.clock.wallNow());
+
+    const afterDecisions = this.resolvePackStartup(pack);
+    const targetAfter = afterDecisions.find((d) => d.moduleId === module.id);
+    return {
+      ok: true,
+      saved: true,
+      key: intentKeyOf(module),
+      enabled: targetAfter?.effective ?? false,
+      requested: intent,
+      packId: pack.playbook.id,
+      applied: previewFinal.text,
+      moduleViews: moduleViewsOf(afterDecisions),
+      text: `已保存：${module.id} ${intent === 'on' ? '开启' : intent === 'off' ? '关闭' : '跟随默认'}${previewFinal.text === '无改动' ? '' : `（${previewFinal.text}）`}`,
+    };
+  }
+
   /** 预设策略是否拦下这个工具；放行时 undefined。 */
   private presetBlockReason(
     pack: LoadedPack,
@@ -4335,7 +4626,11 @@ export class HumanlikeRemakeWorld implements World {
    */
   private panelModuleKeys(): readonly string[] {
     const keys = this.mounts.mounted.flatMap((pack) =>
-      pack.modules.flatMap((module) => (module.enabledBy === undefined ? [] : [module.enabledBy])),
+      pack.modules.flatMap((module) =>
+        module.enabledBy !== undefined || module.startup !== undefined || module.group !== undefined
+          ? [intentKeyOf(module)]
+          : [],
+      ),
     );
     return [...new Set(keys)];
   }
@@ -4438,6 +4733,8 @@ export class HumanlikeRemakeWorld implements World {
         settings,
         rpBoostEffect: rpBoostEffect(settings.rpBoost, settings.preset, settings.customPrompt),
         modules: [],
+        moduleViews: [],
+        settingsViews: [],
         unavailableModules: [],
         effective: [],
         policy: presetPolicy('custom'),
@@ -4499,6 +4796,8 @@ export class HumanlikeRemakeWorld implements World {
       effective: pack.modules
         .map((module) => module.id)
         .filter((moduleId) => selection[moduleId] === true),
+      moduleViews: this.moduleViewsRpc(),
+      settingsViews: this.settingsViewsRpc(),
       // 依赖未满足的模块：面板显示「暂时无法加载」与解决办法，不静默消失。
       unavailableModules: this.requiresUnmetOf(pack),
       policy: presetPolicy(settings.preset),

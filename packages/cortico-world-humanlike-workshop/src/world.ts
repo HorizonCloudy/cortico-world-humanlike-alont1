@@ -49,6 +49,7 @@ import {
   isRecord,
   parseComposition,
   resolveComposition,
+  startupAuthorHints,
   validatePack,
 } from 'humanlike-playbook-schema';
 import type { CompositionIssue, PackClaims, PackFile, TurnFacts } from 'humanlike-playbook-schema';
@@ -573,7 +574,9 @@ export class HumanlikeWorkshopWorld implements World {
       // 方言来自包根清单（testsSyntax）：这里不传任何覆盖，壳与工坊同一入口同一结果。
       const result = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS });
       if (!result.ok) return failed(failureText(result.issues));
-      packLine = `通过：包 ${result.playbook.id}@${result.playbook.version}，模块 ${result.modules.length} 个，文件 ${files.length} 个。`;
+      const baseLine = `通过：包 ${result.playbook.id}@${result.playbook.version}，模块 ${result.modules.length} 个，文件 ${files.length} 个。`;
+      const hints = startupAuthorHints(result.modules);
+      packLine = hints.length === 0 ? baseLine : `${baseLine}\n启停提示：\n${hints.map((line) => `- ${line}`).join('\n')}`;
       pack = {
         id: result.playbook.id,
         version: result.playbook.version,
