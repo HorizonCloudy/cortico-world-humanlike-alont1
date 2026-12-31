@@ -70,14 +70,26 @@ export interface ImplementationState {
 /** 写状态前的守卫：返回原因即拒写（写权不在本世界、调用已中止时由壳传入）。 */
 export type StateWriteGuard = () => string | undefined;
 
+/** 需要裁剪时返回一份新档案；其余场合返回原值，保留旧 JSON 的字节。 */
+export type LegacyRecovery = (value: unknown) => unknown;
+
+/** 宿主只给需要核对的旧档提供恢复检查。独立存储与集合沿用纯路径。 */
+export interface ModuleStateRoot {
+  readonly directory: string;
+  readonly recoveryFor: (moduleId: string, name: string) => LegacyRecovery | undefined;
+}
+
 export class ModuleStateStore implements ImplementationState {
   /** 本模块的状态目录；只用于诊断与测试断言，不交给实现。 */
   private readonly dir: string;
   /** #117：默认包五个并入模块的旧命名空间目录；只在读兜底与删除时使用。 */
   private readonly legacyDir: string | undefined;
   private readonly guard: StateWriteGuard;
+  private readonly recoveryFor?: (name: string) => LegacyRecovery | undefined;
 
-  constructor(rootDir: string, packId: string, moduleId: string, guard: StateWriteGuard) {
+  constructor(root: string | ModuleStateRoot, packId: string, moduleId: string, guard: StateWriteGuard) {
+    const rootDir = typeof root === 'string' ? root : root.directory;
+    if (typeof root !== 'string') this.recoveryFor = (name) => root.recoveryFor(moduleId, name);
     this.dir = join(rootDir, ...moduleNamespace(packId, moduleId).split('/'));
     const legacy = legacyFamilyNamespaceOf(packId, moduleId);
     this.legacyDir = legacy === undefined ? undefined : join(rootDir, ...legacy.split('/'));
@@ -107,7 +119,10 @@ export class ModuleStateStore implements ImplementationState {
     const legacyPath = this.legacyPathOf(name);
     if (legacyPath === undefined) return undefined;
     const legacy = readJsonFile(legacyPath);
-    if (legacy.ok) return legacy.value;
+    if (legacy.ok) {
+      const recover = this.recoveryFor?.(name);
+      return recover === undefined ? legacy.value : recover(legacy.value);
+    }
     if (legacy.missing) return undefined;
     throw new Error(legacy.reason);
   }
@@ -155,7 +170,7 @@ const isoTimeOf = (now: Date | number): string => {
  *
  * 规则（#117）：
  * - 只在基线已确认后由 World 调用；本函数自身不读写 config、不更新基线；
- * - 目标新文件已存在时不覆盖（新键优先）；源文件原字节复制；
+ * - 目标新文件已存在时不覆盖（新键优先）；除需按删除记录裁剪的旧资料外，保留原始字节；
  * - 原子发布：先写目标目录下的唯一临时文件，再用 linkSync 原子创建目标硬链接；
  *   目标已存在（含并发竞争）得到 EEXIST，按 skipped 处理、绝不覆盖；临时文件在
  *   finally 里清理，进程中途终止也不会留下截断的目标文件冒充完成；
@@ -167,10 +182,11 @@ const isoTimeOf = (now: Date | number): string => {
  * - 中途失败不写标记，下次可续做且幂等（已复制的目标成为 skipped）。
  */
 export function migrateLegacyFamilyState(
-  stateRoot: string,
+  root: string | ModuleStateRoot,
   now: Date | number = Date.now(),
   guard?: StateWriteGuard,
 ): LegacyFamilyStateMigrationResult {
+  const stateRoot = typeof root === 'string' ? root : root.directory;
   const markerPath = join(stateRoot, LEGACY_FAMILY_STATE_MARKER);
   if (existsSync(markerPath)) {
     return { alreadyMigrated: true, migrated: [], skipped: [] };
@@ -218,6 +234,21 @@ export function migrateLegacyFamilyState(
         const blockedBeforeCopy = guard?.();
         if (blockedBeforeCopy !== undefined) return stopped(blockedBeforeCopy);
         copyFileSync(join(legacyDir, file), temp);
+        // 标记和新档一起缺失时也会进入这里。核对将要发布的临时副本，
+        // 避免补迁移绕开读旧兜底时的删除保护。无需裁剪时保留原始字节。
+        const recover = typeof root === 'string'
+          ? undefined
+          : root.recoveryFor(moduleId, file.slice(0, -'.json'.length));
+        if (recover !== undefined) {
+          const copied = readJsonFile(temp);
+          if (!copied.ok) throw new Error(copied.reason);
+          const checked = recover(copied.value);
+          if (checked !== copied.value) {
+            const blockedBeforeFilter = guard?.();
+            if (blockedBeforeFilter !== undefined) return stopped(blockedBeforeFilter);
+            writeJsonFile(temp, checked);
+          }
+        }
         const blockedBeforeLink = guard?.();
         if (blockedBeforeLink !== undefined) return stopped(blockedBeforeLink);
         try {
