@@ -152,7 +152,8 @@ test('回执损坏 fail-closed：不当作空账本，写入与查询都拒绝',
   const cases: Array<{ name: string; text: string }> = [
     { name: '不是 JSON', text: '{ not json' },
     { name: '顶层不是对象', text: 'null' },
-    { name: '版本不支持', text: JSON.stringify({ version: 3, receipts: [] }) },
+    // v3 已可读，用 v4 验证未知版本仍被拒绝。
+    { name: '版本不支持', text: JSON.stringify({ version: 4, receipts: [] }) },
     {
       name: 'v2 缺状态',
       text: JSON.stringify({ version: 2, receipts: [{ ...valid, status: undefined }] }),
@@ -222,8 +223,9 @@ test('回执上限只淘汰终态：running/unknown 永远保留', (t) => {
   const { store } = tempStore(t, 'humanlike-receipts-', { limit: 2 });
   store.put(receipt({ operationId: 'run-1', dedupeKey: 'k-run', status: 'running' }));
   store.put(receipt({ operationId: 'unk-1', dedupeKey: 'k-unk', status: 'unknown' }));
+  // 这里验证可淘汰的只读成功记录。写入或读写类别不明的成功记录需要保留去重保护。
   for (const id of ['ok-1', 'ok-2', 'ok-3']) {
-    store.put(receipt({ operationId: id, dedupeKey: `k-${id}`, status: 'succeeded' }));
+    store.put(receipt({ operationId: id, dedupeKey: `k-${id}`, status: 'succeeded', access: 'read' }));
   }
   const ids = store.all().map((item) => item.operationId);
   assert.ok(ids.includes('run-1'), 'running 不被淘汰');
@@ -317,4 +319,13 @@ test('回执范围：重开仍能核对范围，但列表和详情都不展示�
   for (const view of [invokeReceipts(reopened, 'recent', []), invokeReceipts(reopened, 'get', ['op-1'])]) {
     assert.doesNotMatch(JSON.stringify(view), /replayScope|dedupeKey|legacyDedupeKey/);
   }
+});
+
+test('回执核对：详情按原会话和操作号精确匹配，不展示去掉空白后另一条记录的正文', (t) => {
+  const { store } = tempStore(t);
+  store.put(receipt({ sessionId: 's', operationId: 'x', text: '另一条结果' }));
+  store.put(receipt({ sessionId: ' s ', operationId: ' x ', status: 'unknown', text: '待核对的结果' }));
+  const hits = invokeReceipts(store, 'get', [' x ', ' s ']) as { text: string }[];
+  assert.deepEqual(hits.map((row) => row.text), ['待核对的结果']);
+  assert.deepEqual(invokeReceipts(store, 'get', ['x', ' s ']), []);
 });

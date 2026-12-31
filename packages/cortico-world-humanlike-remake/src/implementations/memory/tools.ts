@@ -29,7 +29,7 @@ import {
   permissionsOf,
   timezoneOf,
 } from '../shared.ts';
-import { buildScopeExportManifest, decideScope, type ScopeAxes, type ScopeDescriptor } from 'humanlike-playbook-schema';
+import { buildScopeExportManifest, decideScope, scopeWithPack, type ScopeAxes, type ScopeDescriptor } from 'humanlike-playbook-schema';
 import { clipText, compareId, importanceOf, memoryHash, normalizeImportance, normalizeMime, redactMemoryText } from './embedding.ts';
 import { imageDescriptor, latestImageBlob, resolveBlob } from './images.ts';
 import { dateStamp, whoTag } from './note.ts';
@@ -55,6 +55,7 @@ import {
   MEMORY_TAG_ITEMS_MAX,
   MEMORY_TAG_MAX,
   MEMORY_TEXT_MAX,
+  allocateMemoryId,
   compactMemory,
   deleteGroup,
   deleteMemory,
@@ -313,12 +314,13 @@ const MEMORY_REMEMBER: RegisteredImplementation = {
       return { text: `这条已经记过 [${existing.id}]：${existing.summary}${notice}` };
     }
 
+    const axes = dataScopeOf(scope, personId, group);
     const record = newMemoryRecord({
-      id: `m${data.nextId}`,
+      id: allocateMemoryId(data, scopeWithPack(scope.pack, axes), scope.dataPlane?.suppression),
       text: clean,
       at: now,
       sessionKey,
-      scope: dataScopeOf(scope, personId, group),
+      scope: axes,
       ...(image ? { kind: 'image' as const } : {}),
       ...(media === undefined ? {} : { media }),
       importance: rawImportance ?? importanceOf(clean),
@@ -327,7 +329,6 @@ const MEMORY_REMEMBER: RegisteredImplementation = {
       mentions,
       ...(replyTo === '' ? {} : { replyTo }),
     });
-    data.nextId += 1;
     const outcome = rememberRecord(data, record, MEMORY_MAX_RECORDS, now);
     rebuildDerived(data, now);
     if (outcome.kept) generateCandidates(data, record, now);

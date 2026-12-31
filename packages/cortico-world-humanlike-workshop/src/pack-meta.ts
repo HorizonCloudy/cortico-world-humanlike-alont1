@@ -15,9 +15,10 @@
  * 文档结束符之前，或追加到末尾，其余字节原样保留：逐行保留各自的换行符（混合 CRLF / LF
  * 不被统一），也不改变「末尾有没有换行」。写入结果可被本文件的读取器逐字读回（幂等）。
  */
-import { parseAllDocuments } from 'yaml';
+import { isMap, isNode, isScalar, LineCounter, parseAllDocuments } from 'yaml';
 import {
   PACK_META_FIELDS,
+  applySourceEdits,
   listOf,
   metaValueOf,
   type PackMeta,
@@ -167,61 +168,25 @@ function dominantEol(lines: readonly TextLine[]): string {
   return lines.find((line) => line.eol !== '')?.eol ?? '\n';
 }
 
-const TOP_KEY = /^([A-Za-z0-9_][A-Za-z0-9_.-]*)[ \t]*:(?:[ \t]|$)/;
-
 interface FieldSpan {
   readonly start: number;
   readonly end: number;
 }
 
-/**
- * 顶层字段的行区间：从键行到下一个顶层键之前，去掉尾部的空行、顶格注释与文档标记。
- * 只读第一份文档：`...` 之后是另一份文档。
- */
+/** 按第一份 YAML 文档的字段位置换行，不能由下一行的键名猜边界。 */
 function fieldSpans(lines: readonly TextLine[]): Map<string, FieldSpan> {
-  const keys: Array<{ key: string; index: number }> = [];
-  // 硬边界：第一份文档到此为止，引号写法的顶层键也是下一个字段，不能被上一个吞掉。
-  let limit = lines.length;
-  for (const [index, line] of lines.entries()) {
-    const trimmed = line.text.trim();
-    const indent = line.text.length - line.text.trimStart().length;
-    if (indent === 0 && (trimmed === '---' || trimmed === '...')) {
-      if (keys.length > 0) {
-        limit = index;
-        break;
-      }
-      continue;
-    }
-    if (indent !== 0) continue;
-    const match = TOP_KEY.exec(line.text);
-    if (match !== null) {
-      keys.push({ key: match[1] ?? '', index });
-      continue;
-    }
-    if (keys.length > 0 && /^['"][^'"]+['"][ \t]*:(?:[ \t]|$)/.test(line.text)) {
-      limit = index;
-      break;
-    }
-  }
-
   const spans = new Map<string, FieldSpan>();
-  for (const [position, entry] of keys.entries()) {
-    let end = Math.min(keys[position + 1]?.index ?? limit, limit);
-    while (end > entry.index + 1) {
-      const line = lines[end - 1];
-      const trimmed = line.text.trim();
-      const indent = line.text.length - line.text.trimStart().length;
-      if (
-        trimmed === '' ||
-        (indent === 0 && trimmed.startsWith('#')) ||
-        (indent === 0 && (trimmed === '...' || trimmed === '---'))
-      ) {
-        end -= 1;
-        continue;
-      }
-      break;
-    }
-    spans.set(entry.key, { start: entry.index, end });
+  const counter = new LineCounter();
+  const doc = parseAllDocuments(joinLines(lines), { lineCounter: counter, keepSourceTokens: true })[0];
+  if (!isMap(doc?.contents) || doc.contents.flow) return spans;
+  for (const { key, value, srcToken } of doc.contents.items) {
+    if (!isScalar(key) || typeof key.value !== 'string' || !key.range) continue;
+    const start = srcToken?.start.find(token => token.type === 'explicit-key-ind')?.offset ?? key.range[0];
+    const end = isNode(value) && value.range ? value.range[1] : key.range[1];
+    spans.set(key.value, {
+      start: counter.linePos(start).line - 1,
+      end: counter.linePos(Math.max(start, end - 1)).line,
+    });
   }
   return spans;
 }
@@ -277,14 +242,107 @@ function setField(lines: TextLine[], key: string, block: readonly string[]): Tex
   return [...result, ...added];
 }
 
+/** 逐文档展开根清单；读不出来返回 undefined。 */
+function expandedDocuments(text: string): unknown[] | undefined {
+  try {
+    return parseAllDocuments(text).map((doc) => doc.toJS({ maxAliasCount: 100 }));
+  } catch {
+    return undefined;
+  }
+}
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null &&
+  typeof value === 'object' &&
+  !Array.isArray(value) &&
+  (value instanceof Date || Object.getPrototypeOf(value) === Object.prototype);
+
+function sameExpanded(a: unknown, b: unknown): boolean {
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+  }
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((item, index) => sameExpanded(item, b[index]))
+    );
+  }
+  if (isPlainRecord(a) && isPlainRecord(b)) {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length &&
+      keys.every((key) => Object.hasOwn(b, key) && sameExpanded(a[key], b[key]));
+  }
+  return false;
+}
+
+/** 第一处展开内容不同的路径；同名锚点被删掉时别名会改指向前一个值，这里能抓到。 */
+function firstChanged(before: unknown, after: unknown, label: string): string | undefined {
+  if (sameExpanded(before, after)) return undefined;
+  if (Array.isArray(before) && Array.isArray(after)) {
+    for (let index = 0; index < Math.max(before.length, after.length); index += 1) {
+      const hit = firstChanged(before[index], after[index], `${label}[${index}]`);
+      if (hit !== undefined) return hit;
+    }
+    return label;
+  }
+  if (isPlainRecord(before) && isPlainRecord(after)) {
+    for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      const hit = firstChanged(before[key], after[key], label === '' ? key : `${label}.${key}`);
+      if (hit !== undefined) return hit;
+    }
+    return label;
+  }
+  return label;
+}
+
+/** 写回 author / credits 之后，别名重绑定是否动到了未编辑的内容。 */
+function metaWriteDrift(beforeText: string, afterText: string): string | undefined {
+  const beforeDocs = expandedDocuments(beforeText);
+  const afterDocs = expandedDocuments(afterText);
+  if (beforeDocs === undefined) return undefined;
+  if (afterDocs === undefined) return '写入后的根清单别名无法解析';
+  if (beforeDocs.length !== afterDocs.length) return '写入后的根清单文档数量变了';
+  for (const [index, before] of beforeDocs.entries()) {
+    const after = afterDocs[index];
+    if (!isPlainRecord(before) || !isPlainRecord(after)) {
+      const hit = firstChanged(before, after, '');
+      if (hit !== undefined) return hit === '' ? '（根）' : hit;
+      continue;
+    }
+    for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      if (key === 'author' || key === 'credits') continue;
+      const hit = firstChanged(before[key], after[key], key);
+      if (hit !== undefined) return hit;
+    }
+  }
+  return undefined;
+}
+
 /**
  * 把 author / credits 写进包根清单，其它内容逐字节保留。
  * 混合换行与「末尾没有换行」都按原文件保持；写入结果可被 readPackMeta 逐字读回。
+ * 替换若移除了锚点、导致别名改指或解析不了，整次写入拒绝，原文件不动。
  */
 export function writePackMeta(files: readonly PackFile[], write: PackMetaWrite): PackMetaWriteResult {
   const index = files.findIndex((file) => file.path === ROOT_FILE_PATH);
   if (index === -1) return { ok: false, reason: `包里没有 ${ROOT_FILE_PATH}，无法写作者信息` };
   const root = files[index];
+
+  const map = parseAllDocuments(root.text)[0]?.contents;
+  if (isMap(map) && map.flow) {
+    // 同行还有其它键，不能按整行替换。共享写回器只修改这两个键并读回核对。
+    const edited = applySourceEdits(files, [
+      { file: root.path, op: 'set', path: ['author'], value: write.author.trim() },
+      { file: root.path, op: 'set', path: ['credits'], value: [...write.credits] },
+    ]);
+    if (!edited.ok) return { ok: false, reason: edited.problems[0]?.reason ?? '写入作者信息失败' };
+    const writtenRoot = edited.files.find((file) => file.path === ROOT_FILE_PATH)?.text ?? '';
+    const flowDrift = metaWriteDrift(root.text, writtenRoot);
+    return flowDrift === undefined
+      ? edited
+      : { ok: false, reason: `署名写回会改写未编辑的内容：${flowDrift}。请先去掉共用的 YAML 锚点。` };
+  }
 
   const rendered = renderMetaBlock(write);
   const authorLine = rendered.slice(0, 1);
@@ -295,6 +353,10 @@ export function writePackMeta(files: readonly PackFile[], write: PackMetaWrite):
 
   const next = [...files];
   next[index] = { path: root.path, text: joinLines(lines) };
+  const drift = metaWriteDrift(root.text, next[index]!.text);
+  if (drift !== undefined) {
+    return { ok: false, reason: `署名写回会改写未编辑的内容：${drift}。请先去掉共用的 YAML 锚点。` };
+  }
   return { ok: true, files: next };
 }
 

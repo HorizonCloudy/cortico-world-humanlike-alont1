@@ -3,7 +3,8 @@
  *
  * 唯一权威是壳实际传给包代码的东西（reviewedContext）：
  * - 启用时那一次运行只有一个键 `panel`：只读、深冻结、JSON 可表示的深拷贝；
- * - 工具调用（implementation: pack.run）多 `tool` 与 `args` 两个键，同样深冻结；
+ * - 工具调用（implementation: pack.run）的纯数据部分多 `tool` 与 `args` 两个键，同样深冻结；
+ *   沙箱引导代码在工具调用时另挂载 `context.data` 端口（get/set/list/delete），绑定 `runState` 时另有 `state` 键；
  * - panel 里只含模块 `reads` 声明过的面板键，按字段类型 / 范围 / 默认值解析；
  * - 没有 ctx、env、secret、process.env、文件、网络、宿主对象或工具调用入口。
  *
@@ -22,6 +23,58 @@ export const REVIEWED_CONTEXT_KEYS = ['panel'] as const
  */
 export const REVIEWED_TOOL_CONTEXT_KEYS = ['panel', 'tool', 'args'] as const
 
+/** runState 声明允许的键：只有 name 与 access。 */
+export const RUN_STATE_KEYS = ['name', 'access'] as const
+
+/** runState 允许的访问模式。 */
+export const RUN_STATE_ACCESSES = ['read', 'update'] as const
+
+/** context.data 的四个方法。 */
+export const REVIEWED_DATA_METHODS = ['get', 'set', 'list', 'delete'] as const
+
+/** 普通 pack.run 工具运行时 context 的键（data 端口由沙箱引导代码挂载）。 */
+export const REVIEWED_TOOL_RUNTIME_KEYS = ['panel', 'tool', 'args', 'data'] as const
+
+/** 绑定 runState 的 pack.run 工具运行时 context 的键（多一个 state，仍无宿主对象与密钥）。 */
+export const REVIEWED_RUN_STATE_TOOL_KEYS = ['panel', 'tool', 'args', 'state', 'data'] as const
+
+/**
+ * 壳给每包 data 空间设的硬上限（作者只能少存，不能调高）：
+ * 键长 64 字符、单条 16 KiB、每个作用域 200 条、每个作用域序列化后 512 KiB。
+ */
+export const SDK_DATA_LIMITS = {
+  maxKeyLength: 64,
+  maxValueBytes: 16 * 1024,
+  maxEntriesPerScope: 200,
+  maxBytesPerScope: 512 * 1024,
+  maxOpsPerRun: 1000,
+} as const
+
+/** runState 读取状态所需权限：session.read.<模块 id>（A 级）。 */
+export function runStateReadPermission(moduleId: string): string {
+  return `session.read.${moduleId}`
+}
+
+/** runState replace 与 data.set 所需权限：state.write.<模块 id>（B 级）。 */
+export function runStateWritePermission(moduleId: string): string {
+  return `state.write.${moduleId}`
+}
+
+/** data.get / list 所需权限：session.read.<模块 id>（A 级）。 */
+export function dataReadPermission(moduleId: string): string {
+  return `session.read.${moduleId}`
+}
+
+/** data.set 所需权限：state.write.<模块 id>（B 级）。 */
+export function dataWritePermission(moduleId: string): string {
+  return `state.write.${moduleId}`
+}
+
+/** data.delete 所需权限：data.delete.<模块 id>（C 级，每次确认）。 */
+export function dataDeletePermission(moduleId: string): string {
+  return `data.delete.${moduleId}`
+}
+
 /**
  * 受审代码拿到的上下文类型：一个只读的 panel 值。
  * 用类型别名（不是 interface）：它才能赋给宿主要求的 Record<string, unknown>。
@@ -36,6 +89,11 @@ export type ReviewedToolContext = ReviewedContext & {
   readonly tool: string
   /** 本次入参：已过 input schema 与字节上限，深冻结的 JSON 副本。 */
   readonly args: Readonly<Record<string, unknown>>
+}
+
+/** 绑定 runState 的工具多一个只读 state 键（当前值，已深冻结）。 */
+export type ReviewedRunStateToolContext = ReviewedToolContext & {
+  readonly state: { readonly value: unknown }
 }
 
 /** 不允许出现在上下文里的东西：每项都是壳不提供的能力。 */
@@ -68,8 +126,13 @@ export interface ReviewedSdkIsolation {
 export interface ReviewedSdk {
   readonly entrypoint: string
   readonly contextKeys: readonly string[]
-  /** 工具调用（implementation: pack.run）时的上下文键。 */
+  /** 工具调用（implementation: pack.run）时的纯数据上下文键（reviewedContext 输出）。 */
   readonly toolContextKeys: readonly string[]
+  /** 普通 pack.run 工具在沙箱内实际拿到的 context 键（含 context.data 端口）。 */
+  readonly toolRuntimeKeys: readonly string[]
+  /** 绑定 runState 的工具在沙箱内实际拿到的 context 键（含 state 与 context.data）。 */
+  readonly runStateToolKeys: readonly string[]
+  readonly dataMethods: readonly string[]
   readonly context: readonly ReviewedSdkContextKey[]
   readonly unavailable: readonly string[]
   readonly isolation: readonly ReviewedSdkIsolation[]
@@ -97,11 +160,15 @@ export function reviewedSdk(): ReviewedSdk {
   }))
   const notes = [
     '返回值必须是 JSON 可表示的 output：worker 与子进程都按 JSON 回传。',
-    '同一个包的文件清单在加载前会被逐文件复核 sha256；运行中读不到 ctx.secret 或 process.env。',
+    '同一个包的文件清单在加载前会被逐文件复核 sha256；上下文不传入 ctx.secret 或 process.env。worker 只提供有限的故障隔离。',
     '隔离级别由用户在安装弹窗里选择，包自己不能选；工坊也不能替你选。',
     `模块声明 code 后，工具可以绑 ${PACK_IMPLEMENTATION}：每次调用运行同一个 run，按 context.tool 分派。`,
-    '包自带工具没有预审权限表，所以判 C 级：每次调用都要用户在面板确认。',
-    '包代码只做计算并返回 output。写状态交给同一份工具声明的声明式动作与规则。',
+    '模型每次运行包代码都判 C 级，需在面板逐次确认。runState 的 A/B 级数据授权只管数据，已有 C 级请求时只确认一次。',
+    '未绑定 runState 的工具只返回文本或 JSON 回执，即使返回形似 {op:"replace"} 的对象也只作文本，不写状态。',
+    `绑定 runState（{name, access: "read" | "update"}，只允许在第 2 版 ${PACK_IMPLEMENTATION} 工具上）时，context 多 state 键（context.state.value 为当前值），返回值只能是 {op:"keep", text?} 或 {op:"replace", value}（仅 access=update）：壳复核授权、范围、写权与旧值版本后走原声明式状态写入路径保存。`,
+    'runState 读状态需声明并有效授权 session.read.<模块>（A 级）；replace 还需 update 与 state.write.<模块>（B 级）。按声明权限的最宽项判定数据授权级别。读取失败（未授权、缺范围轴、墓碑、不可见或损坏）在代码启动前拒绝，不拿默认值当初值。',
+    'context.data 端口（get / set / list / delete，值为文本或 JSON）按每包一块空间保存，包内模块可互读并记录写入模块；壳按 pack / group / private / session / person 五词对当前谈话面自动隔离，工作场景同样裁剪。',
+    'context.data 权限：get / list 需 session.read.<模块>（A 级），set 需 state.write.<模块>（B 级），delete 需 data.delete.<模块>（C 级，每次确认）。条数与字节超壳上限即拒绝；写入失败按结果未知处理、不重试。',
   ]
   const text = [
     '受审代码 SDK（与壳实际传入的上下文一致）',
@@ -110,9 +177,11 @@ export function reviewedSdk(): ReviewedSdk {
     'context 的键：',
     ...context.map((item) => `- ${item.key}：${item.description}`),
     '',
-    `工具调用（implementation: ${PACK_IMPLEMENTATION}）多两个键：`,
+    `工具调用（implementation: ${PACK_IMPLEMENTATION}）在纯数据 panel 之外多 tool 与 args，并在执行环境中挂载 data 端口：`,
     '- tool：本次被调用的工具 id。',
     '- args：本次入参，已过 input schema 与字节上限，深冻结的 JSON 副本。',
+    '- data：context.data 端口，方法 get / set / list / delete（运行时完整键：' + REVIEWED_TOOL_RUNTIME_KEYS.join('、') + '）。',
+    `- 绑定 runState 时多 state 键（context.state.value），运行时完整键：${REVIEWED_RUN_STATE_TOOL_KEYS.join('、')}。`,
     '',
     '没有的东西（壳不提供，SDK 也不承诺）：',
     ...REVIEWED_CONTEXT_UNAVAILABLE.map((item) => `- ${item}`),
@@ -127,6 +196,9 @@ export function reviewedSdk(): ReviewedSdk {
     entrypoint: REVIEWED_ENTRYPOINT,
     contextKeys: [...REVIEWED_CONTEXT_KEYS],
     toolContextKeys: [...REVIEWED_TOOL_CONTEXT_KEYS],
+    toolRuntimeKeys: [...REVIEWED_TOOL_RUNTIME_KEYS],
+    runStateToolKeys: [...REVIEWED_RUN_STATE_TOOL_KEYS],
+    dataMethods: [...REVIEWED_DATA_METHODS],
     context,
     unavailable: [...REVIEWED_CONTEXT_UNAVAILABLE],
     isolation,

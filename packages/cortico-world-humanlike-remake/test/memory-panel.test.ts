@@ -210,6 +210,93 @@ test('维护：固定/编辑/合并/删除/重建/压缩/导出/导入/清空', 
   assert.equal(h.fetchCalls(), 0);
 });
 
+test('全部清空后连续新记的内容能从工具读回，旧备份仍被挡住', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  const remember = (text: string) => memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text });
+  await remember('书架在窗边。');
+  await remember('杯子放在桌上。');
+  const backup = await memoryPanel(h, 'export', [{ confirmPack: true }]);
+  await memoryPanel(h, 'clear', ['all']);
+  assert.deepEqual(await memoryPanel(h, 'search', ['']), []);
+  for (const text of ['花瓶里有两支腊梅。', '明天去书店。']) {
+    const { after } = await remember(text);
+    assert.match(after, /记好了/);
+    const rows = await memoryPanel(h, 'search', [text]) as Array<{ id: string; text: string }>;
+    const id = rows.find((row) => row.text === text)!.id;
+    const result = textOf(await memoryExec(h, 'memory', 'memory_inspect', { id }));
+    assert.ok(result.includes(text), [after, result].join('\n'));
+  }
+  const report = await memoryPanel(h, 'import', [backup, 'merge']) as { imported: number; suppressed: number };
+  assert.equal(report.imported, 0);
+  assert.equal(report.suppressed, 2);
+  assert.equal(readState(h).records.length, 2);
+});
+
+test('恢复旧副本后重新编号的导入记录和新记忆都避开已删编号', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  const remember = (text: string) => memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text });
+  await remember('周六去写生。');
+  const backup = await memoryPanel(h, 'export', [{ confirmPack: true }]);
+  await remember('先备好纸笔。');
+  await remember('还要带雨伞。');
+  await memoryPanel(h, 'remove', ['m2']);
+  await memoryPanel(h, 'remove', ['m3']);
+  await memoryPanel(h, 'import', [backup, 'replace']);
+
+  const imported = '山腰有个小木屋。';
+  const other = await memoryHarness(t);
+  await memoryAskPrivate(other, '在吗');
+  await memoryAuthorizeAndExec(other, 'memory', 'memory_remember', { text: imported });
+  const incoming = await memoryPanel(other, 'export', [{ confirmPack: true }]);
+  const report = await memoryPanel(h, 'import', [incoming, 'merge']) as { imported: number };
+  assert.equal(report.imported, 1);
+  const again = await memoryPanel(h, 'import', [incoming, 'merge']) as { imported: number; skipped: number };
+  assert.equal(again.imported, 0);
+  assert.equal(again.skipped, 1);
+  const added = '屋里没有桌子。';
+  await remember(added);
+  const saved = readState(h).records;
+  assert.equal(saved.length, 3);
+  assert.equal(saved.find((row) => row.id === 'm1')!.text, '周六去写生。');
+  for (const text of [imported, added]) {
+    const id = saved.find((row) => row.text === text)!.id;
+    const result = textOf(await memoryExec(h, 'memory', 'memory_inspect', { id }));
+    assert.ok(result.includes(text), result);
+  }
+});
+
+test('甲删除的编号不占用乙的私聊范围，甲仍不能读乙的记录', async (t) => {
+  const h = await memoryHarness(t, { scopes: [MEMORY_SESSION_A, MEMORY_SESSION_B] });
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '甲在看书。' });
+  await memoryPanel(h, 'clear', ['all']);
+  await memoryAskPrivateB(h, '你好');
+  const session = MEMORY_SESSION_B;
+  const text = '乙在画画。';
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text }, { session });
+  assert.equal(readState(h).records[0]!.id, 'm1');
+  const inspect = (session: string) => memoryExec(h, 'memory', 'memory_inspect', { id: 'm1' }, { session });
+  assert.ok(textOf(await inspect(session)).includes(text));
+  assert.ok(!textOf(await inspect(MEMORY_SESSION_A)).includes(text));
+});
+
+test('导入的超长编号不能让后续两条新记忆共用一个编号', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  const remember = (text: string) => memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text });
+  await remember('图书馆里很安静。');
+  const backup = await memoryPanel(h, 'export', [{ confirmPack: true }]) as { records: Array<{ id: string }> };
+  const records = [{ ...backup.records[0]!, id: 'm9007199254740992' }];
+  await memoryPanel(h, 'import', [{ ...backup, records }, 'replace']);
+  await remember('今天走路回家。');
+  await remember('明天坐公交车。');
+  const ids = readState(h).records.map((item) => item.id);
+  assert.equal(new Set(ids).size, 3);
+  assert.ok(ids.every((id) => Number.isSafeInteger(Number(id.slice(1)))));
+});
+
 test('面板 RPC 参数校验：类型、范围、未知字段与未知方法都拒绝', async (t) => {
   const h = await memoryHarness(t);
   await memoryAskPrivate(h, '在吗');

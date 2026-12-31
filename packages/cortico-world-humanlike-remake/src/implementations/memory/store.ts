@@ -5,10 +5,11 @@
  * 版本、维度或嵌入模型不符时整档丢弃，并把原因交给工具回执（不静默清空）。
  * 写入由 shared.saveState 整体替换，读路径从不写档案。
  */
+import type { SuppressionPort } from '../../data-plane.ts';
 import type { ImplementationContext } from '../../registry.ts';
 import type { ImplementationState } from '../../state.ts';
 import { isRecord } from '../../util.ts';
-import { parseScopeAxes, type ScopeAxes } from 'humanlike-playbook-schema';
+import { parseScopeAxes, type ScopeAxes, type ScopeDescriptor } from 'humanlike-playbook-schema';
 import { DAY_MS, NO_MODULE_STATE_MESSAGE, saveState } from '../shared.ts';
 import {
   MEMORY_DIM,
@@ -229,6 +230,46 @@ export interface MemoryData {
   nextReviewId: number;
   /** 最后一次派生索引重建时刻。 */
   derivedAt?: number;
+}
+
+/**
+ * 清空或恢复旧副本后，档案的计数器可能落后于独立保留的删除凭据。
+ * 只在撞号时扩大步长，避免清空大量连续编号后对每个号码都重扫抑制表。
+ * 新编号不用连续，但必须可安全递增，且不能解除原有的删除保护。
+ */
+export function allocateMemoryId(
+  data: MemoryData,
+  scope: ScopeDescriptor,
+  suppression?: SuppressionPort,
+  taken?: ReadonlySet<string>,
+): string {
+  let next = data.nextId;
+  let step = 1;
+  let occupied = taken;
+  let wrapped = false;
+  for (;;) {
+    if (!Number.isSafeInteger(next + 1)) {
+      // 高位旧档或一批导入都可能走到上限。仅回绕一次，避开仍在用的编号、
+      // 本地删除标记和本批已分配的编号，再按同一作用域复核删除记录。
+      if (wrapped) break;
+      wrapped = true;
+      next = 1;
+      step = 1;
+      occupied ??= new Set([...data.records, ...data.tombstones].map((item) => item.id));
+    }
+    const id = `m${next}`;
+    if (occupied?.has(id)) {
+      next += 1;
+      continue;
+    }
+    if (!suppression?.isSuppressed({ id, scope })) {
+      data.nextId = next + 1;
+      return id;
+    }
+    next += step;
+    step *= 2;
+  }
+  throw new Error('无法分配可用的记忆编号，未写入档案。');
 }
 
 /** 读档结果：可用档案 + 被丢弃时的原因（工具回执要说明）。 */

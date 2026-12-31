@@ -7,6 +7,7 @@ import type { MachineDeclaration } from './machine.ts'
 import type { PackMeta } from './meta.ts'
 import type { RuleAction, RuleDeclaration, RuleLimits } from './rules.ts'
 import type { StateDeclaration } from './state.ts'
+import type { ModuleStartup } from './startup.ts'
 import type { TemplateDeclaration } from './templates.ts'
 import type { TimeLimits, TimeRule } from './time.ts'
 import type { ToolLimits } from './tools.ts'
@@ -81,12 +82,23 @@ export interface Playbook extends PackMeta {
   templates?: readonly TemplateDeclaration[]
 }
 
+/** runState 的访问模式：read 只能 keep；update 才可 replace。 */
+export type RunStateAccess = 'read' | 'update'
+
+/** 受控状态替换绑定：绑本模块一个已声明的声明式状态。 */
+export interface RunStateBinding {
+  readonly name: string
+  readonly access: RunStateAccess
+}
+
 export interface ToolBinding {
   id: string
   implementation: string
   permissions: readonly string[]
   input?: JsonObject
   output?: JsonObject
+  /** 仅 pack.run 绑定：每次调用最多绑定并替换本模块这一个声明式状态。 */
+  runState?: RunStateBinding
 }
 
 /** 声明式工具的一个参数：type 是 checkArgs 会执行的类型名（可用 | 组合）。 */
@@ -147,6 +159,15 @@ export interface ModuleManifest {
    * 依赖成环是校验错误。
    */
   requires?: readonly string[]
+  /**
+   * 启动策略（清单第 2 版）：必启 required（不能单关，仍需过授权与本轮触发）或
+   * 可选 optional + defaultEnabled。未声明时按 enabledBy 面板默认或启用。
+   */
+  startup?: ModuleStartup
+  /** 同启停组：同组模块共用一份开关意愿、同开同关；与互斥的 conflictGroup 分开。 */
+  group?: string
+  /** 弱关联：对方本轮已挂载才配合；缺失时不摘除、不拉起、不挽留。与 requires 一起查环。 */
+  usesIfActive?: readonly string[]
   /** 模块的受审代码入口（包内 .js/.mjs，必须在根清单 code 里声明）。 */
   code?: string
   /**
@@ -238,6 +259,12 @@ export interface ValidationIssue {
   message: string
   file?: string
   field?: string
+  /** 未给出时按错误处理，兼容已有调用方。 */
+  severity?: 'error' | 'warning'
+  relatedIds?: readonly string[]
+  remedy?: string
+  /** 未知键的原始路径段。面板键可以含点，不能从给人看的 field 反推删除路径。 */
+  fieldPath?: readonly (string | number)[]
 }
 
 export type ValidationResult =

@@ -58,7 +58,7 @@ const BASELINE_ITEM_HINTS: Readonly<Record<BaselineItem, string>> = {
   settings: '确认这次面板/授权改动是你做的；若不是，检查 settings.json 的来源后再重建基线。',
   pending: '确认队列改动是你处理的；若不是，拒绝可疑请求并检查 pending.json。',
   overrides: '替换台账只应由包管理写入；若不是你操作，先检查用户包再重建基线。',
-  receipts: '回执只应由工具执行写入；若不是你操作，先检查回执账本与运行日志。',
+  receipts: '回执可能由工具、人工核对或删除脱敏更新。若变更不在预期内，请检查回执、核对记录和运行日志。',
   guard: '防护计数只应由本 World 累加；计数被改过说明数据目录可能被别人写过。',
   isolation: '隔离级别只应由你在面板选择；不是你的选择就先停用包，再重建基线。',
   trust: '作者公钥信任锚变了：先核对指纹，不是你的确认就不要重建基线。',

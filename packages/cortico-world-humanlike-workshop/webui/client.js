@@ -466,6 +466,7 @@ function mountEditor(ctx) {
   let current = null;
   /** 表单视图的未保存改动：editKey → FormValue。 */
   let edits = new Map();
+  const removals = new Set();
   /** 节点视图的未保存改动：按提交顺序排列的 NodeEdit。 */
   let nodeEdits = [];
   const pendingNodeFields = new Map();
@@ -497,6 +498,7 @@ function mountEditor(ctx) {
   function resetDraft(result) {
     current = result;
     edits = new Map();
+    removals.clear();
     nodeEdits = [];
     pendingNodeFields.clear();
     nodeModel = result?.nodeModel ?? { files: [] };
@@ -516,7 +518,7 @@ function mountEditor(ctx) {
   /** 当前视图：'form' | 'node'；只记在 ctx.memo，不进 Playbook。 */
   let view = memoGet(ctx, 'editor.view', 'form') === 'node' ? 'node' : 'form';
 
-  const pendingCount = () => edits.size + nodeEdits.length;
+  const pendingCount = () => edits.size + nodeEdits.length + removals.size;
 
   /** 切草稿与刷新都会丢掉未保存改动：先问一句（宿主没有 confirm 时不拦）。 */
   function confirmDiscard() {
@@ -547,6 +549,15 @@ function mountEditor(ctx) {
       const split = key.indexOf('\u0000');
       return { file: key.slice(0, split), key: key.slice(split + 1), value };
     });
+  }
+
+  function draftChanges() {
+    return {
+      name: current.name,
+      edits: editList(),
+      ...(nodeEdits.length ? { nodeEdits } : {}),
+      ...(removals.size ? { removeUnknown: [...removals] } : {}),
+    };
   }
 
   async function loadDrafts() {
@@ -627,7 +638,50 @@ function mountEditor(ctx) {
       renderNodeCanvas();
       return;
     }
+    renderRepairs();
     for (const section of current.model?.sections ?? []) renderSection(section);
+  }
+
+  function issueText(issue) {
+    const field = issue.fieldPath?.join(' › ') ?? issue.field;
+    const where = [issue.file, field].filter(Boolean).join(' · ');
+    return `${issue.code} ${where}：${issue.message}${issue.remedy ?? ''}`;
+  }
+
+  function renderRepairs() {
+    const problems = (current.issues ?? []).filter(issue => issue.remedy);
+    if (!problems.length) return;
+    const card = ui.sheet({
+      title: '需要核对的字段',
+      desc: '这里列出打开草稿时发现的问题。只有未知字段可以标记删除，保存前可预览或撤销，保存时连同内容一起删除。',
+    });
+    body.append(card.el);
+    for (const issue of problems) {
+      card.body.append(ui.h('div', 'issue', issueText(issue)));
+      if (!issue.file || !issue.fieldPath) continue;
+      // 旧版服务端没有操作标志，只在这时按它能处理的两种诊断回退。
+      const removable = issue.canRemoveUnknown ?? (issue.code === 'E_UNKNOWN_FIELD' || issue.code === 'E_TOOL_SHAPE');
+      if (!removable) continue;
+      const id = JSON.stringify([issue.file, ...issue.fieldPath]);
+      const label = () => removals.has(id) ? '撤销删除' : '标记删除';
+      const button = ui.button(label(), {
+        size: 'sm',
+        onClick: () => {
+          if (saving) return;
+          if (!removals.delete(id)) removals.add(id);
+          invalidatePreview();
+          update();
+          showOk(`已标记删除 ${removals.size} 个未知字段。保存前可预览核对。`);
+        },
+      });
+      function update() {
+        button.textContent = label();
+        button.setAttribute('aria-label', `${label()} · ${issue.file} · ${issue.fieldPath.join(' › ')}`);
+        button.setAttribute('aria-pressed', String(removals.has(id)));
+      }
+      update();
+      card.body.append(button);
+    }
   }
 
   function renderSection(section) {
@@ -807,13 +861,7 @@ function mountEditor(ctx) {
     const mine = ++nodeSequence;
     previewBody.replaceChildren(ui.placeholder('预览中…'));
     try {
-      const result = await call('preview', [
-        {
-          name: current.name,
-          edits: editList(),
-          ...(nodeEdits.length === 0 ? {} : { nodeEdits }),
-        },
-      ]);
+      const result = await call('preview', [draftChanges()]);
       if (mine !== nodeSequence) return;
       // 结构化失败既没有 problems 也没有 issues：不能落到「校验通过」那条分支。
       if (result.ok !== true && !Array.isArray(result.problems) && !Array.isArray(result.issues)) {
@@ -848,13 +896,7 @@ function mountEditor(ctx) {
         ),
       );
       for (const issue of issues) {
-        previewBody.append(
-          ui.h(
-            'div',
-            'issue',
-            `${issue.code}${issue.file ? ` ${issue.file}` : ''}${issue.field ? ` ${issue.field}` : ''}：${issue.message}`,
-          ),
-        );
+        previewBody.append(ui.h('div', 'issue', issueText(issue)));
       }
       for (const file of result.changed ?? []) {
         previewBody.append(ui.h('h4', 'mono', file.path));
@@ -870,8 +912,7 @@ function mountEditor(ctx) {
       showError('先选择一个草稿。');
       return;
     }
-    const list = editList();
-    if (list.length === 0 && nodeEdits.length === 0) {
+    if (!pendingCount()) {
       showOk('没有改动。');
       return;
     }
@@ -880,19 +921,15 @@ function mountEditor(ctx) {
     setReading(false);
     const release = ui.disable(saveButton, previewButton, draftSelect, refresh);
     try {
-      const result = await call('save', [
-        {
-          name: current.name,
-          edits: list,
-          ...(nodeEdits.length === 0 ? {} : { nodeEdits }),
-          expectedHash: current.hash,
-        },
-      ]);
+      const result = await call('save', [{ ...draftChanges(), expectedHash: current.hash }]);
       if (!result.ok) {
         if (result.code === 'E_EDITOR_CONFLICT') {
           // 冲突不覆盖，也不清掉用户的改动（表单与节点两边都留着）：重新读草稿后再决定。
           showError(`${result.code}：${result.reason}`);
           return;
+        }
+        if (result.issues?.length) {
+          previewBody.replaceChildren(...result.issues.map(issue => ui.h('div', 'issue', issueText(issue))));
         }
         throw new Error(errorText(result));
       }
@@ -1139,13 +1176,7 @@ function mountEditor(ctx) {
     if (current === null) return;
     const mine = ++nodeSequence;
     try {
-      const result = await call('preview', [
-        {
-          name: current.name,
-          edits: editList(),
-          ...(nodeEdits.length === 0 ? {} : { nodeEdits }),
-        },
-      ]);
+      const result = await call('preview', [draftChanges()]);
       if (mine !== nodeSequence) return;
       if (result.ok !== true && !Array.isArray(result.problems) && !Array.isArray(result.issues)) {
         showError(errorText(result));

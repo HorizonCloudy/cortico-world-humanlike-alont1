@@ -85,6 +85,33 @@ export {
 } from './implementations.ts'
 export { minimalPackFiles } from './samples.ts'
 export { evaluateWhen, planTurn, triggerTokensOf, walkWhen } from './plan.ts'
+export {
+  MODULE_INTENTS,
+  moduleViewsOf,
+  normalizeIntent,
+  previewStartupChange,
+  resolveStartup,
+  settingsViewsOf,
+  startupAuthorHints,
+  startupGraphIssues,
+  switchKeyOf,
+} from './startup.ts'
+export type {
+  ModuleIntent,
+  ModuleStartup,
+  ModuleView,
+  PreviewStartupInput,
+  ResolveStartupInput,
+  SettingsView,
+  SettingsViewsInput,
+  StartupChangePreview,
+  StartupDecision,
+  StartupGraphIssue,
+  StartupGraphOptions,
+  StartupModule,
+  StartupPreset,
+  StartupReason,
+} from './startup.ts'
 export type { PlanConflict, SkippedModule, TurnFacts, TurnPlan, WhenNodeKind, WhenVisit } from './plan.ts'
 export type {
   HostApi,
@@ -94,10 +121,13 @@ export type {
   ModuleTool,
   PackFile,
   Playbook,
+  RunStateAccess,
+  RunStateBinding,
   ToolBinding,
   ToolInputField,
   ToolInputSchema,
   ValidationIssue,
+  ValidationIssue as Diagnostic,
   ValidationResult,
   WhenExpr,
   WhenNode,
@@ -314,12 +344,24 @@ export type {
 export {
   REVIEWED_CONTEXT_KEYS,
   REVIEWED_CONTEXT_UNAVAILABLE,
+  REVIEWED_DATA_METHODS,
   REVIEWED_ENTRYPOINT,
+  REVIEWED_RUN_STATE_TOOL_KEYS,
   REVIEWED_TOOL_CONTEXT_KEYS,
+  REVIEWED_TOOL_RUNTIME_KEYS,
+  RUN_STATE_ACCESSES,
+  RUN_STATE_KEYS,
+  SDK_DATA_LIMITS,
+  dataDeletePermission,
+  dataReadPermission,
+  dataWritePermission,
   reviewedSdk,
+  runStateReadPermission,
+  runStateWritePermission,
 } from './sdk.ts'
 export type {
   ReviewedContext,
+  ReviewedRunStateToolContext,
   ReviewedSdk,
   ReviewedSdkContextKey,
   ReviewedSdkIsolation,

@@ -17,7 +17,11 @@ import {
   explainScope,
   explainTime,
   explainWhen,
+  moduleViewsOf,
+  panelDefaults,
   planSections,
+  resolveStartup,
+  startupAuthorHints,
   redactId,
   renderDebug,
   resolveStateValue,
@@ -69,9 +73,31 @@ export function debugWorkshopPack(input: WorkshopDebugInput): WorkshopDebugResul
   if (!validation.ok) return { ok: false, text: failureText(validation.issues) }
 
   const modules = validation.modules
+  // #118：含 startup / group / usesIfActive 的包，挂载计划段与启停段共用同一批 resolveStartup 决策，不各判一套。
+  const hasStartupDecls = modules.some(
+    (module) =>
+      module.startup !== undefined ||
+      module.group !== undefined ||
+      (module.usesIfActive?.length ?? 0) > 0,
+  )
+  let startupDecisions: ReturnType<typeof resolveStartup> | undefined
+  const disabledForPlan = new Set(input.disabled ?? [])
+  if (hasStartupDecls) {
+    const filesMap = new Map(input.files.map((file) => [file.path, file.text] as const))
+    const defaults = Object.fromEntries(panelDefaults(filesMap, validation.playbook.panel))
+    const explicitDisabled = new Set(input.disabled ?? [])
+    startupDecisions = resolveStartup({
+      modules,
+      defaults,
+      intent: Object.fromEntries(modules.map((module) => [module.id, explicitDisabled.has(module.id) ? 'off' : 'default'])),
+    })
+    for (const decision of startupDecisions) {
+      if (!decision.effective) disabledForPlan.add(decision.moduleId)
+    }
+  }
   const facts: TurnFacts = {
     triggers: new Set(input.triggers ?? []),
-    disabledModules: new Set(input.disabled ?? []),
+    disabledModules: disabledForPlan,
     unauthorizedModules: new Set(input.unauthorized ?? []),
   }
   const atMs = input.at ?? Date.now()
@@ -85,6 +111,22 @@ export function debugWorkshopPack(input: WorkshopDebugInput): WorkshopDebugResul
     },
     ...planSections(explainPlan(modules, facts, input.signal === undefined ? {} : { signal: input.signal }), DEBUG_REDACTION_OPEN),
   ]
+
+  // #118：声明了 startup / group / usesIfActive 的包，额外给作者一份启停意愿视图与弱关联提示（只读解释，不写状态）。
+  if (startupDecisions !== undefined) {
+    const views = moduleViewsOf(startupDecisions)
+    const activeIds = new Set(startupDecisions.filter((decision) => decision.effective).map((decision) => decision.moduleId))
+    sections.push({
+      title: '启停与弱关联（模块开关意愿）',
+      lines: [
+        ...views.map(
+          (view) =>
+            `- ${view.moduleId}：requested=${view.requested}，effective=${String(view.effective)}，dependents=[${view.dependents.join(', ')}]；${view.reasons.join('；')}`,
+        ),
+        ...startupAuthorHints(modules, activeIds).map((line) => `- 提示：${line}`),
+      ],
+    })
+  }
 
   const selected = input.moduleId === undefined ? undefined : modules.find((module) => module.id === input.moduleId)
   if (input.moduleId !== undefined && selected === undefined) {

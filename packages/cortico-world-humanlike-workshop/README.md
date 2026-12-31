@@ -45,6 +45,33 @@
 | `workshop_update` | 对比上游更新并三方合并：派生包没改的文件采用父包更新，父包没改的文件保留派生包改动；同文件冲突必须显式报告，绝不自动覆盖。`apply=false`（默认）只给合并计划，`apply=true` 且无冲突时写回草稿，并刷新派生记录与 credits。 |
 | `workshop_expand` | 把派生包展开成独立可安装的成品单文件包：删派生记录、确认包 id 与父包不同、重新校验后按导出管线落盘。成品运行时不读父包，出处留在 credits。展开不读取签名密钥，只产出未签名的纯数据包。含 `code` / `scripts` / `ui` 时拒绝。若要保留派生记录并签署原草稿，请在开发者模式配置签名密钥，再选「签名并打包」。 |
 
+## 在清单里留备注
+
+第 2 版包可以在 `playbook.yaml` 和每份模块清单的顶层写 `x-` 备注。例如
+
+```yaml
+x-note: {flows: [讨论稿], callers: [待确认]}
+```
+
+备注随包保存，改动会改变内容摘要。里面的名字只是资料，不会触发模块、增加权限或注册实现。
+对象只用文本键，值可以是文本、有限数字、布尔值、`null`、数组和对象。
+每份清单的备注合计最多 500 个值、16 层，键名和标量文本按 UTF-8 计最多 64 KiB。
+不要用 YAML 别名把备注接到运行声明上，也不要把备注放进工具绑定、面板字段或状态声明。
+
+拼错字段时，打开普通表单的「需要核对的字段」，根据文件名和字段位置检查原稿。
+确认多余后点「标记删除」，可随时「撤销删除」。如果要保留内容，请在源码里改正拼写或移到顶层备注。
+「预览（不落盘）」可核对改动，整包通过校验后才能保存。
+
+## 启停与依赖字段（#118）
+
+第 2 版模块除 `requires` 与 `enabledBy` 外，还支持：
+
+- `startup`：`{ mode: required }`（必启，不能单关）或 `{ mode: optional, defaultEnabled: true/false }`（可选默认开关）。`startup` 只接受 `mode` 与 `defaultEnabled` 两个键（`E_STARTUP_SHAPE`）。显式写的 `defaultEnabled` 若与 `enabledBy` 面板字段的 `default` 不同，`validate`、表单预览与保存都会报 `E_STARTUP_SHAPE`，并在 `message` / `remedy` / `relatedIds` 里同时给出模块文件 `startup.defaultEnabled` 与面板文件 `<面板键>.default` 两处位置。
+- `group`：同启停组，同组模块共用一份开关意愿；组内启动模式与默认值必须一致（不一致报 `E_GROUP_CONFLICT`，列出组内模块）。同组成员若同属 `conflictGroup`，或 `requires` 强制同挂链上有成员同处一个 `conflictGroup`，也报 `E_GROUP_CONFLICT` 并指出冲突双方。
+- `usesIfActive`：弱关联模块列表，要求模块 id 在本包存在；与 `requires` 合并查环（自环、混合环、先按 `group` 缩点去组内边再查组间环），成环报 `E_REQUIRES_CYCLE` 并列出环上模块。声明 `usesIfActive` 的包在 `workshop_validate` 与 `workshop_debug` 里会附带一句弱关联作者提示；`workshop_debug` 另附「启停与弱关联」段，列出各模块 `requested` / `effective` / `dependents` 与原因。
+
+普通表单覆盖 `group`（身份组）与 `usesIfActive`（依赖与文件组）；`startup` 在进阶字段中展示，复杂结构可用源码编辑器修改。所有声明仍须过整包校验才允许保存。
+
 ## 单文件包与跨包往返
 
 `workshop_export` 写出的是一个 JSON bundle（无外部依赖，不需要 tar / 压缩）：
@@ -282,8 +309,8 @@ FFA 另外需要 `FFA_CLIENT_SECRET`：只经 `WorldContext.secret()` 读取（�
   `E_BUNDLE_PACK`（唯一带共享校验器逐条 `issues` 的码）、`E_BUNDLE_PATH`、`E_BUNDLE_NOT_FOUND`、
   `E_BUNDLE_LIMIT`、`E_BUNDLE_TARGET`、`E_BUNDLE_UNSUPPORTED`（网址导入尚未支持）、
   `E_BUNDLE_AUTHOR`（制作者身份为空，导出前必须填写）、`E_BUNDLE_WRITE`、`E_BUNDLE_CANCELLED`。
-- 共享校验器的 `E_*`（`E_PATH_ESCAPE`、`E_FILE_TYPE`、`E_VERSION_SCHEMA` 等）只在
-  `E_BUNDLE_PACK` 之后逐条列出，不另外包一层。
+- 共享校验器的 `E_*`（`E_PATH_ESCAPE`、`E_FILE_TYPE`、`E_VERSION_SCHEMA`、`E_STARTUP_SHAPE`、`E_GROUP_CONFLICT` 等）只在
+  `E_BUNDLE_PACK` 之后逐条列出（草稿保存失败也在 `issues` 里逐条给出 `code` / `file` / `field` / `message` / `remedy` / `relatedIds`），不另外包一层。
 - `E_LOGIN_*`：账户登录（面板 RPC 与 `webUi` 状态）：
   `E_LOGIN_URL`（不在允许清单 / 非 https / IP 字面量等）、`E_LOGIN_NETWORK`、
   `E_LOGIN_HTTP`（含 404，不重试）、`E_LOGIN_TIMEOUT`、`E_LOGIN_LIMIT`（响应超上限）、

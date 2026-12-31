@@ -5,10 +5,10 @@
  * - 入口只从 module.code 取，经 resolveReviewedEntry 的 realpath / 符号链接 / 类型守卫；
  * - runReviewed 在加载前复核整张模块图的 sha256；
  * - 隔离级别仍由用户选：block 不跑，没确认过（needsPrompt）也不跑；
- * - 传给包代码的只有 panel 只读值加本次的 tool 与 args，没有宿主对象、密钥与网络。
+ * - 工具调用在 panel、tool 与 args 之外可用受控的 data 端口，绑定 runState 时还可读 state 快照。
  *
- * 包代码只做计算。写状态由同一条工具声明的声明式动作与规则负责，
- * 由 implementationWithRules 在本实现之后执行，这里不开第二条写路径。
+ * 包代码提出变更，壳通过 SDK 端口复核并提交。绑定上的声明式动作与规则由
+ * implementationWithRules 在本实现之后执行。worker 只提供有限的故障隔离。
  *
  * 失败语义：
  * - 跑之前就拒（隔离级别、参数、入口、清单）：确定失败、没有副作用，允许换 operationId 重试；
@@ -27,7 +27,28 @@ import { ImplementationArgError } from '../implementations/shared.ts';
 import { IndeterminateExecutionError } from '../operation-journal.ts';
 import type { RegisteredImplementation } from '../registry.ts';
 import { resolveReviewedEntry, reviewedContext } from './entry.ts';
-import { reviewedFilesProblem, runReviewed } from './isolation.ts';
+import { reviewedFilesProblem, runReviewed, type ReviewedDataSpec } from './isolation.ts';
+
+/** 壳为 pack.run 工具注入的 SDK 端口：启动前准备快照、启动后复核提交（#123）。 */
+export interface PackCodeSdkPorts {
+  /**
+   * 启动包代码之前调用：读 runState 快照与当前作用域可见 data。
+   * 返回 ok:false 表示确定未启动（范围不符、未授权读、存档损坏等），按确定失败回执。
+   */
+  beforeRun():
+    | { readonly ok: true; readonly stateValue?: { readonly value: unknown }; readonly dataPort: ReviewedDataSpec }
+    | { readonly ok: false; readonly reason: string };
+  /**
+   * run 成功返回之后调用：严格解析返回值与 dataOps，全量预检后在写权闸内提交。
+   * 越权、非法形状或版本过期均在写入前拦截。写入失败抛 IndeterminateExecutionError，
+   * 已写入的文件不会自动回滚，不能据此重试。
+   * text 为空时由本实现按旧规则把 output 转文本；dataSummary 非空时附上 data 变更摘要。
+   */
+  commit(input: { readonly output: unknown; readonly dataOps?: unknown }): {
+    readonly text?: string;
+    readonly dataSummary?: string;
+  };
+}
 
 /** 构建包自带工具运行时所需的环境；由 World 注入。 */
 interface PackCodeToolEnv {
@@ -44,6 +65,8 @@ interface PackCodeToolEnv {
   readonly limits: ToolLimits;
   /** 每次调用都重查隔离选择：用户可能在确认授权期间改了级别。 */
   readonly isolation: () => IsolationLookup;
+  /** 由 World 按当次 exec 授权与作用域注入的 runState / data 端口。 */
+  readonly sdk?: PackCodeSdkPorts;
 }
 
 /** 包代码的返回值转成回执照正文：字符串直接用，其余按 JSON 表示。 */
@@ -79,12 +102,22 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
       const resolved = resolveReviewedEntry(env.packDir, env.codeFile, { kind: 'code' });
       if (!resolved.ok) return { text: resolved.reason, failed: true };
 
+      const sdk = env.sdk;
+      const pre = sdk === undefined ? undefined : sdk.beforeRun();
+      if (pre !== undefined && !pre.ok) return { text: pre.reason, failed: true };
+
+      const context = reviewedContext(env.panel, {
+        tool: env.toolId,
+        args,
+        ...(pre !== undefined && pre.stateValue !== undefined ? { state: pre.stateValue } : {}),
+      });
       const options = {
         level: choice.level,
         entry: resolved.entry,
         packDir: env.packDir,
         files: env.files,
-        context: reviewedContext(env.panel, { tool: env.toolId, args }),
+        context,
+        ...(pre !== undefined ? { dataPort: pre.dataPort } : {}),
       };
       // 先自己核一次清单：不通过就是确定没跑，可以换新 operationId 重试。
       const problem = reviewedFilesProblem(options);
@@ -92,6 +125,25 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
 
       const result = await runReviewed(options);
       if (!result.ran) throw new IndeterminateExecutionError(result.reason);
+      if (sdk !== undefined) {
+        let committed: { readonly text?: string; readonly dataSummary?: string };
+        try {
+          committed = sdk.commit({
+            output: result.output,
+            ...(result.dataOps === undefined ? {} : { dataOps: result.dataOps }),
+          });
+        } catch (error) {
+          if (error instanceof IndeterminateExecutionError) throw error;
+          throw new IndeterminateExecutionError(
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        const baseText = committed.text ?? outputText(result.output);
+        const text = committed.dataSummary !== undefined && committed.dataSummary !== ''
+          ? `${baseText}（${committed.dataSummary}）`
+          : baseText;
+        return { text: truncateText(text, env.limits.maxReceiptChars) };
+      }
       return { text: truncateText(outputText(result.output), env.limits.maxReceiptChars) };
     },
   };

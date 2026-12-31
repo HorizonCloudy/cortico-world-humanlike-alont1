@@ -332,10 +332,9 @@ const declarativeLines = [
   "    result: '精力 {{state.energy}} / {{input.amount}}'",
 ]
 
-test('第 2 版不再按第 1 版特判 callers：实现绑定忽略它，声明式工具仍按自身键表拒绝', () => {
+test('第 2 版两类工具都拒绝未开放的 callers，不再按第 1 版特判', () => {
   const implementations = new Map([['builtin.local_dictionary', { permissions: [] }]])
   for (const value of ['[flow]', '[model]', '[]', 'null']) {
-    // 实现绑定条目里的 callers 不再是第 1 版声明：按当前形状忽略，包照常通过。
     const binding = validatePack(
       {
         files: packWith([
@@ -348,7 +347,9 @@ test('第 2 版不再按第 1 版特判 callers：实现绑定忽略它，声明
       },
       { implementations },
     )
-    assert.equal(binding.ok, true, value + ' ' + (binding.ok ? '' : JSON.stringify(binding.issues)))
+    assert.ok(!binding.ok)
+    assert.deepEqual(binding.issues.map(item => item.field), ['tools[0].callers'])
+    assert.match(binding.issues[0]!.remedy ?? '', /删除/)
 
     const files = packWith([
       ...declarativeLines,
@@ -362,11 +363,14 @@ test('第 2 版不再按第 1 版特判 callers：实现绑定忽略它，声明
     assert.equal(result.ok, false)
     if (result.ok) continue
     // 声明式工具仍由封闭键表拒绝 callers；第 1 版特判的报错文案已退场。
-    assert.equal(result.issues.length, 1)
+    assert.equal(result.issues.length, 2)
+    assert.equal(result.issues[1]!.field, 'tools[1].callers')
     const issue = result.issues[0]!
     assert.equal(issue.code, ERROR_CODES.TOOL_SHAPE)
     assert.equal(issue.file, 'modules/m1/module.yaml')
-    assert.equal(issue.field, 'tools')
+    assert.equal(issue.field, 'tools[0].callers')
+    assert.deepEqual(issue.fieldPath, ['tools', 0, 'callers'])
+    assert.match(issue.remedy ?? '', /删除/)
     assert.ok(issue.message.includes('声明式工具不支持字段 callers'), issue.message)
     assert.ok(!issue.message.includes('第 1 版'), issue.message)
   }

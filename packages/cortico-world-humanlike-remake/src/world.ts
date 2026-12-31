@@ -61,12 +61,26 @@ import {
   machineStateName,
   toolLimitsOf,
   truncateText,
+  moduleViewsOf,
+  previewStartupChange,
+  settingsViewsOf,
   TOOL_HARD_LIMITS,
+  SDK_DATA_LIMITS,
+  coerceStateValue,
+  permissionCovered,
+  runStateReadPermission,
+  runStateWritePermission,
+  dataReadPermission,
+  dataWritePermission,
+  dataDeletePermission,
 } from 'humanlike-playbook-schema';
 import type {
   DeclarativeTool,
   EventEmission,
+  ModuleIntent,
   ModuleManifest,
+  ModuleView,
+  SettingsView,
   ModuleTool,
   PanelFieldSpec,
   ScopeDescriptor,
@@ -79,7 +93,7 @@ import { checkArgs, oneStringArg } from './args.ts';
 import { modulePromptText, mountedModulesOfChannel } from './channels.ts';
 import { HUMANLIKE_REMAKE_CONFIG_GROUP, HUMANLIKE_REMAKE_DEFAULTS, type HumanlikeRemakeSection } from './config.ts';
 import { DATA_NAMESPACE, ENV_PROMPT_KEY, WORLD_ID, toolIdProblem, toolRef as makeToolRef, type PackIdentity, type ToolRef } from './identity.ts';
-import { AuthorizationLedger } from './ledger.ts';
+import { AuthorizationLedger, type AuthorizationGrant } from './ledger.ts';
 import {
   DEFAULT_PACK_ID,
   MODULE_IDS,
@@ -112,6 +126,7 @@ import {
 } from './panel-settings.ts';
 import { rpBoostEffect, staticPrefixParts, staticPrefixText } from './style.ts';
 import { previewPreset, type PresetPreview } from './preset-preview.ts';
+import { buildResolveInput, computePackStartup, intentKeyOf, parseModuleIntent } from './startup.ts';
 import { AuthorizationService, type AuthorizationTarget } from './authorization/service.ts';
 import { GrantMigrationTracker, type GrantMigrationPreview } from './authorization/migration.ts';
 import { summarizePack } from './packs/diff.ts';
@@ -119,9 +134,11 @@ import { IsolationStore } from './reviewed/isolation.ts';
 import { TrustStore } from './reviewed/trust.ts';
 import { runReviewed } from './reviewed/isolation.ts';
 import { resolveReviewedEntry, reviewedContext } from './reviewed/entry.ts';
-import { packCodeToolImplementation } from './reviewed/pack-tool.ts';
+import { packCodeToolImplementation, type PackCodeSdkPorts } from './reviewed/pack-tool.ts';
+import { PackDataSpaceStore, DATA_SPACE_DIR_NAME } from './reviewed/data-space.ts';
+import { parseDataOps, parseRunStateProposal, readRunStateSnapshot } from './reviewed/run-state.ts';
 import { contentHashOf } from './reviewed/manifest.ts';
-import { LEVEL_POLICY, levelOfPermission, levelPurpose, requiredLevelOf, type AuthLevel } from './authorization/levels.ts';
+import { LEVEL_POLICY, levelOfPermission, levelPurpose, maxLevel, requiredLevelOf, type AuthLevel } from './authorization/levels.ts';
 import { enablementScope, sameScope, sessionScope } from './authorization/scope.ts';
 import {
   AUTHORIZATION_PANEL,
@@ -184,7 +201,8 @@ import {
   invokeReceipts,
   type ReceiptBase,
 } from './receipts.ts';
-import { OperationJournal, PartialExecutionError, execFailure, execRejection } from './operation-journal.ts';
+import { ReceiptReviewPanel } from './receipt-panel.ts';
+import { IndeterminateExecutionError, OperationJournal, PartialExecutionError, execFailure, execRejection } from './operation-journal.ts';
 import {
   IMPLEMENTATIONS,
   MODULE_REGISTRY,
@@ -391,6 +409,8 @@ export interface HumanlikeRemakeOptions {
    * 只在测试里用来模拟 B/C 级实现，生产不传。
    */
   readonly levelOfTool?: (binding: ToolBinding) => AuthLevel;
+  /** @internal 测试用的小窗口。生产保留最近 500 条完整终态回执。 */
+  readonly receiptWindow?: number;
   /**
    * @internal 测试缝：实现目录；缺省用预审实现。
    * 只在测试里用来模拟慢实现/超时，生产不传。
@@ -426,6 +446,38 @@ type SessionCheck = { readonly ok: true; readonly id: string } | { readonly ok: 
 function sessionOf(ctx: ToolCallContext): SessionCheck {
   const id = typeof ctx.role === 'string' ? ctx.role.trim() : '';
   return id === '' ? { ok: false, reason: '没有当前会话 id，无法确定授权范围' } : { ok: true, id };
+}
+
+/** ADR-0009：模型执行包代码逐次确认。已有 C 级请求的工具沿用那一张令牌。 */
+function needsRunConfirmation(binding: ModuleTool, level: AuthLevel): boolean {
+  return isToolBinding(binding) && binding.implementation === PACK_IMPLEMENTATION &&
+    binding.runState !== undefined && LEVEL_POLICY[level].standing;
+}
+
+interface PackCodeCall {
+  readonly level: AuthLevel;
+  readonly facts: ScopeFacts;
+  readonly dataPlane: DataPlanePort;
+  readonly sessionId: string;
+  readonly toolRef: ToolRef;
+  readonly token?: AuthorizationGrant;
+  readonly signal?: AbortSignal;
+}
+
+function toolScope(pack: string, sessionId: string, turn: TurnContext | undefined): ScopeFacts {
+  return conversationScopeFacts({
+    pack,
+    sessionId,
+    senderKeys: turn?.senderKeys ?? new Set<string>(),
+    speakerIds: turn?.speakerIds ?? new Set<string>(),
+    triggers: turn?.triggers ?? new Set<string>(),
+  });
+}
+
+function sameConversation(before: ScopeFacts, after: ScopeFacts): boolean {
+  return stableJson(before.scope) === stableJson(after.scope) &&
+    before.work === after.work && before.scene === after.scene && before.plane === after.plane &&
+    before.speakers.size === after.speakers.size && [...before.speakers].every((id) => after.speakers.has(id));
 }
 
 type Availability =
@@ -563,6 +615,7 @@ export class HumanlikeRemakeWorld implements World {
   private lastGuardCursor = 0;
   /** 回执生命周期（在途、去重、结果未知）全在日志里；本类只编排入口。 */
   private readonly journal: OperationJournal;
+  private readonly receiptPanel: ReceiptReviewPanel;
   /** 主动联系调度：唯一持有 pushEvent 的地方（见 proactive/scheduler.ts）。 */
   private readonly proactive: ProactiveScheduler;
   /** 时间规则（#59）：实例级解释器，只在现有 tick 里求值并登记意图。 */
@@ -730,6 +783,8 @@ export class HumanlikeRemakeWorld implements World {
       onSettingsRemoved: () => this.baseline.noteWrite(['settings']),
     });
     this.receipts = new ReceiptStore(join(dir, 'receipts.json'), {
+      limit: opts.receiptWindow,
+      scale: opts.cfg.receiptCapacityScale,
       now: () => this.clock.wallNow(),
       integrity,
       onWrite: () => this.baseline.noteWrite(['receipts']),
@@ -799,6 +854,10 @@ export class HumanlikeRemakeWorld implements World {
       integrity,
       now: () => this.clock.wallNow(),
       onWrite: () => this.baseline.noteWrite(['audit']),
+    });
+    this.receiptPanel = new ReceiptReviewPanel({
+      store: this.receipts, journal: this.journal, clock: this.clock, audit: this.exportAudit,
+      write: (what, save) => this.writeThrough(what, 'panel', save),
     });
     this.deletionCascade = new DeletionCascade({
       tombstones: this.tombstones,
@@ -988,7 +1047,12 @@ export class HumanlikeRemakeWorld implements World {
     ];
     for (const [what, store] of stores) {
       try {
-        if (store.sealLegacy()) host.log.info(`人味·重制：${what}的旧档已一次性导入并签名`);
+        if (store.sealLegacy()) {
+          host.log.info(`人味·重制：${what}的旧档已一次性导入并签名`);
+        } else if (store === this.receipts) {
+          const reason = this.receipts.legacyMigrationBlock();
+          if (reason !== undefined) host.log.warn(`人味·重制：回执账本旧档暂停迁移，已保留原件。${reason}`);
+        }
       } catch (error) {
         host.log.warn(`人味·重制：${what}的旧档迁移失败：${messageOf(error)}`);
       }
@@ -1594,6 +1658,10 @@ export class HumanlikeRemakeWorld implements World {
   private levelOf(binding: ModuleTool): AuthLevel {
     if (!isToolBinding(binding)) return declarativeToolLevel(binding);
     if (this.opts.levelOfTool !== undefined) return this.opts.levelOfTool(binding);
+    // runState 按声明最宽项判数据许可。模型实际执行包代码时另核单次令牌（ADR-0009）。
+    if (binding.implementation === PACK_IMPLEMENTATION && binding.runState !== undefined) {
+      return binding.permissions.length === 0 ? 'C' : maxLevel(binding.permissions.map(levelOfPermission));
+    }
     return requiredLevelOf(this.implementations.get(binding.implementation));
   }
 
@@ -1710,13 +1778,15 @@ export class HumanlikeRemakeWorld implements World {
     // 台账读不了：所有模块一律按停用处理（fail-closed）。没有 enabledBy 的模块也不能例外：
     // 「读不到停用记录」不等于「全部启用」。
     const ledgerError = this.ledger.error();
+    // 开关意愿与本轮挂载分开（#76）：先算启停纯函数（含 startup / group / requires 自动拉起与停止），
+    // 再交给 planTurn 判本轮触发、授权与落选摘除。
+    const startupEnabled = new Map(
+      ledgerError === undefined
+        ? this.resolvePackStartup(pack, defaults, preset).map((d) => [d.moduleId, d.effective] as const)
+        : [],
+    );
     for (const module of pack.modules) {
-      if (ledgerError !== undefined) {
-        disabledModules.add(module.id);
-        continue;
-      }
-      // 开关按包分层：同名面板键在别的包里被停用，不影响本包。
-      if (module.enabledBy !== undefined && !this.moduleEnabled(pack, module.enabledBy, defaults, preset)) {
+      if (ledgerError !== undefined || !startupEnabled.get(module.id)) {
         disabledModules.add(module.id);
         continue;
       }
@@ -1754,6 +1824,14 @@ export class HumanlikeRemakeWorld implements World {
     );
   }
 
+  /** 目录和调试面板展示下一步要确认的级别。数据已授权时，仍需本次执行的令牌。 */
+  private nextModelLevel(tool: ModuleTool, ref: ToolRef, sessionId: string): AuthLevel {
+    const level = this.levelOf(tool);
+    return needsRunConfirmation(tool, level) && this.authorization.hasStandingGrant(ref, level, sessionId)
+      ? 'C'
+      : level;
+  }
+
   /** 一次判定的目标：身份、会话、级别与给人看的理由。 */
   private targetOf(
     pack: LoadedPack,
@@ -1763,11 +1841,14 @@ export class HumanlikeRemakeWorld implements World {
   ): AuthorizationTarget {
     const level = this.levelOf(binding);
     const what = isToolBinding(binding) ? binding.implementation : '声明式工具';
+    const purpose = needsRunConfirmation(binding, level)
+      ? `数据权限，${levelPurpose(level)}。模型每次运行代码还需单独确认。`
+      : levelPurpose(level);
     return {
       tool: this.toolRefOf(pack, binding, module),
       sessionId,
       level,
-      reason: `${module.id}/${binding.id}（${what}）需要 ${level} 级授权：${levelPurpose(level)}`,
+      reason: `${module.id}/${binding.id}（${what}）需要 ${level} 级授权：${purpose}`,
     };
   }
 
@@ -2071,13 +2152,7 @@ export class HumanlikeRemakeWorld implements World {
     const latest = incoming[incoming.length - 1];
     const latestText = latest === undefined ? '' : ownBodyOf(latest).text;
     // 附注也是读取：用与本批来信同一份当轮事实做作用域判定，不借别的会话的范围。
-    const noteFacts = conversationScopeFacts({
-      pack: pack.playbook.id,
-      sessionId: current.sessionKey,
-      senderKeys: current.senderKeys,
-      speakerIds: current.speakerIds,
-      triggers: current.triggers,
-    });
+    const noteFacts = toolScope(pack.playbook.id, current.sessionKey, current);
     const noteDataPlane = this.dataPlaneFor(noteFacts, noteFacts.scope.subject ?? 'system');
     const sections: string[] = [];
     for (const module of mountedModulesOfChannel(pack.modules, plan, 'turn_event')) {
@@ -2336,8 +2411,7 @@ export class HumanlikeRemakeWorld implements World {
     const available: string[] = [];
     const requestable: string[] = [];
 
-    const toolLine = (module: ModuleManifest, binding: ModuleTool, usable: boolean): string => {
-      const level = this.levelOf(binding);
+    const toolLine = (module: ModuleManifest, binding: ModuleTool, usable: boolean, level: AuthLevel): string => {
       const implementation = isToolBinding(binding)
         ? this.implementations.get(binding.implementation) ??
           this.packCodeRuntime(pack, module, binding)
@@ -2357,7 +2431,8 @@ export class HumanlikeRemakeWorld implements World {
                 : '需在面板授予会话范围'
               : '每次调用都要在面板确认'
           }`;
-      return `- ${module.id}/${binding.id}（${what}）：${description} 权限：${permissions}（${state}）`;
+      const extra = needsRunConfirmation(binding, level) ? '，执行包代码还需逐次确认' : '';
+      return `- ${module.id}/${binding.id}（${what}）：${description} 权限：${permissions}（${state}${extra}）`;
     };
 
     for (const mounted of plan.mounted) {
@@ -2368,8 +2443,10 @@ export class HumanlikeRemakeWorld implements World {
       for (const binding of module.tools) {
         // 预设策略拦下的工具不列、不登记：它不是「待授权」，而是这个预设不提供。
         if (this.presetBlockReason(pack, binding) !== undefined) continue;
-        const usable = this.toolUsable(pack, module, binding, sessionId);
-        (usable ? available : requestable).push(toolLine(module, binding, usable));
+        const ref = this.toolRefOf(pack, binding, module);
+        const level = this.nextModelLevel(binding, ref, sessionId);
+        const usable = this.authorization.hasUsableGrant(ref, level, sessionId);
+        (usable ? available : requestable).push(toolLine(module, binding, usable, level));
       }
     }
 
@@ -2386,7 +2463,8 @@ export class HumanlikeRemakeWorld implements World {
       }
       for (const binding of module.tools) {
         if (this.presetBlockReason(pack, binding) !== undefined) continue;
-        requestable.push(toolLine(module, binding, false));
+        const ref = this.toolRefOf(pack, binding, module);
+        requestable.push(toolLine(module, binding, false, this.nextModelLevel(binding, ref, sessionId)));
       }
     }
 
@@ -2519,13 +2597,7 @@ export class HumanlikeRemakeWorld implements World {
     );
     // 当轮事实 → 作用域：位置只从发送者键推，session 是宿主会话键，主体只认唯一发言人。
     // turn 缺失（工具入口没有当轮上下文）时按最严：没有位置、发言人未知。
-    const scopeFacts = conversationScopeFacts({
-      pack: pack.playbook.id,
-      sessionId: session.id,
-      senderKeys: turn?.senderKeys ?? new Set<string>(),
-      speakerIds: turn?.speakerIds ?? new Set<string>(),
-      triggers: turn?.triggers ?? new Set<string>(),
-    });
+    const scopeFacts = toolScope(pack.playbook.id, session.id, turn);
 
     // 去重键含会话、不含展示用文案：同一内容在任何时候都得到同一个键，
     // 面板文案改动也不会让旧回执失配。
@@ -2625,8 +2697,6 @@ export class HumanlikeRemakeWorld implements World {
         `授权请求 ${decision.request.id} 已被拒绝（${availability.binding.id}，${decision.request.level} 级）：不要重复发起，等请求过期或用户在面板重新处理。`,
       );
     }
-    const token = decision.token;
-
     // 共享在途结果也是读旧内容，须先通过本次的挂载、参数、中止与授权检查。
     // 并发重复投递：同一操作只执行一次；每个调用仍与自己的 signal 赛跑。
     const joined = this.journal.join(base, ctx.signal);
@@ -2637,10 +2707,26 @@ export class HumanlikeRemakeWorld implements World {
     if (replay !== undefined) return replay;
     // 同一内容换了新 operationId：同范围成功直接复用，未完成/未知拒绝，不重发副作用；
     // 范围对不上时只读工具（A 级）放行重新执行，会写入的工具照旧拒绝。
-    const duplicate = this.journal.duplicate(base, {
-      readonly: this.levelOf(availability.binding) === 'A',
-    });
+    const readonlyCall = this.levelOf(availability.binding) === 'A';
+    const duplicate = this.journal.duplicate(base, { readonly: readonlyCall });
     if (duplicate !== undefined) return duplicate;
+
+    // 回放与在途共享不启动新代码。确实要运行时，数据许可不替代模型的逐次确认。
+    // 只把 C 级令牌交给操作日志消费，SDK 和规则仍使用原来的数据权限级别。
+    let token = decision.token;
+    if (needsRunConfirmation(availability.binding, decision.level)) {
+      const run = this.authorization.decide({
+        tool: base.tool,
+        sessionId: session.id,
+        level: 'C',
+        reason: `${moduleId}/${toolId}：本次由模型运行包代码。数据已获 ${decision.level} 级授权，执行仍需单独确认。`,
+      });
+      if (run.state === 'pending') return execFailure(this.pendingReceipt(run.request));
+      if (run.state === 'denied') return execRejection(`本次运行包代码的请求 ${run.request.id} 已被拒绝。`);
+      if (run.state === 'rejected') return execRejection(run.reason);
+      if (run.token === undefined) return execRejection('缺少本次运行包代码的单次确认。');
+      token = run.token;
+    }
 
     const detail = availability.module.inject.includes('tool_receipt')
       ? modulePromptText(availability.module, pack.files, (item) => this.panelReadsOf(pack, item))
@@ -2675,7 +2761,19 @@ export class HumanlikeRemakeWorld implements World {
     };
     let implementation: RegisteredImplementation;
     if (isToolBinding(availability.binding)) {
-      const base = availability.implementation;
+      // pack.run 真正执行的那次实现绑定当次授权级别与范围（checkAvailability 里的探测实例不执行）。
+      const base =
+        availability.binding.implementation === PACK_IMPLEMENTATION
+          ? this.packCodeRuntime(pack, availability.module, availability.binding, {
+              level: decision.level,
+              facts: scopeFacts,
+              dataPlane,
+              sessionId: session.id,
+              toolRef: this.toolRefOf(pack, availability.binding, availability.module),
+              ...(token === undefined ? {} : { token }),
+              ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+            }) ?? availability.implementation
+          : availability.implementation;
       if (base === undefined) {
         return execRejection(`实现未登记：${availability.binding.implementation}`);
       }
@@ -2717,7 +2815,7 @@ export class HumanlikeRemakeWorld implements World {
     // 令牌的焚毁与写权复读在日志里：先落「执行中」，再复读，最后才 consume。
     try {
       return await this.journal.execute({
-        base,
+        base: { ...base, access: readonlyCall ? 'read' : 'write' },
         implementation,
         args: innerArgs,
         store: host.store,
@@ -3273,8 +3371,8 @@ export class HumanlikeRemakeWorld implements World {
     const grants: DebugToolGrant[] = [];
     for (const module of modules) {
       for (const tool of module.tools) {
-        const level = this.levelOf(tool);
         const ref = this.toolRefOf(pack, tool, module);
+        const level = this.nextModelLevel(tool, ref, sessionId);
         // 待确认请求只按本次判定会用的范围匹配：不把别人会话里的请求显示成本会话的。
         const enablement = this.enablement.id();
         const scope =
@@ -3289,6 +3387,7 @@ export class HumanlikeRemakeWorld implements World {
             item.tool.pack.id === pack.playbook.id &&
             item.tool.pack.version === pack.playbook.version &&
             item.tool.toolId === tool.id &&
+            item.level === level &&
             sameScope(item.scope, scope) &&
             (item.status === 'pending' || item.status === 'denied') &&
             !this.pending.isExpired(item, now),
@@ -3393,7 +3492,7 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /**
-   * 面板 RPC 分派：回执面板只读查询；其余交给 AuthorizationService
+   * 面板 RPC 分派：回执查询只读，人工核对与导出另过写权闸。授权交给 AuthorizationService
    * （含 grants、confirm、grant 等）。B/C 级确认的唯一入口也在那边：
    * 没有从模型文本到这里的路径。
    */
@@ -3404,7 +3503,7 @@ export class HumanlikeRemakeWorld implements World {
     // 装订台抽屉：只读文案与快照，加一个转发。转发原样交回本方法，
     // 所以 ledger.refresh 与下面每一道闸都照跑，没有旁路。
     if (isDeskPanel(panel)) return this.invokeDesk(method, args);
-    if (panel === RECEIPTS_PANEL) return invokeReceipts(this.receipts, method, args);
+    if (panel === RECEIPTS_PANEL) return invokeReceipts(this.receipts, method, args, this.receiptPanel);
     if (panel === PROACTIVE_PANEL) {
       return invokeProactive(
         this.proactive,
@@ -3486,6 +3585,9 @@ export class HumanlikeRemakeWorld implements World {
     // 预设与面板偏好由壳自己处理（读写设置文件的 panel 段），不经过授权服务。
     if (panel === AUTHORIZATION_PANEL && PRESET_PANEL_METHODS.has(method)) {
       if (method === 'panel') return this.panelSnapshot();
+      if (method === 'moduleViews') return this.moduleViewsRpc();
+      if (method === 'settingsViews') return this.settingsViewsRpc();
+      if (method === 'previewModuleChange') return this.previewModuleChangeRpc(args);
       if (method === 'previewPreset') return this.previewPresetRpc(args);
       if (method === 'applyPreset') return this.applyPresetRpc(args);
       if (method === 'undoPreset') return this.undoPresetRpc();
@@ -3529,6 +3631,7 @@ export class HumanlikeRemakeWorld implements World {
           const blocked = this.writerBlocked('panel');
           if (blocked !== undefined) throw new Error(`授权操作被拒：${blocked}`);
         },
+        moduleChange: (args) => this.setModuleChangeRpc(args),
       },
       panel,
       method,
@@ -4202,6 +4305,15 @@ export class HumanlikeRemakeWorld implements World {
     preset: PresetName = this.presetOf(pack),
   ): boolean {
     if (this.ledger.error() !== undefined) return false;
+    const module =
+      pack.modules.find((item) => item.enabledBy === panelKey) ??
+      pack.modules.find((item) => item.id === moduleIdOf(panelKey));
+    if (module !== undefined) {
+      const hit = this.resolvePackStartup(pack, defaults, preset).find(
+        (d) => d.moduleId === module.id,
+      );
+      if (hit !== undefined) return hit.effective;
+    }
     const explicit = this.ledger.moduleSetting(pack.playbook.id, panelKey);
     const moduleId = moduleIdOf(panelKey);
     if (preset !== 'custom' && moduleId !== undefined) {
@@ -4230,9 +4342,12 @@ export class HumanlikeRemakeWorld implements World {
     if (ledgerError !== undefined) {
       return `授权台账不可读，模块一律按停用处理：${ledgerError}`;
     }
-    if (module.enabledBy === undefined) return undefined;
-    if (this.moduleEnabled(pack, module.enabledBy, defaults, preset)) return undefined;
-    return `模块 ${module.id} 已停用（开关 ${module.enabledBy} 为关，或当前预设未选中它）：不挂载、不可用`;
+    const hit = this.resolvePackStartup(pack, defaults, preset).find((d) => d.moduleId === module.id);
+    if (hit !== undefined && hit.effective) return undefined;
+    const why = hit !== undefined && (module.startup !== undefined || module.group !== undefined || hit.reason === 'dep_blocked')
+      ? hit.reasons.join('；')
+      : `开关 ${module.enabledBy ?? intentKeyOf(module)} 为关，或当前预设未选中它`;
+    return `模块 ${module.id} 已停用（${why}）：不挂载、不可用`;
   }
 
   /* ── 预设与面板偏好 ───────────────────────────────────────────── */
@@ -4356,6 +4471,272 @@ export class HumanlikeRemakeWorld implements World {
     );
   }
 
+  /* ── 启停意愿与视图（#118：共享纯函数 resolveStartup 的壳内接线） ───────────── */
+
+  private startupArgsOf(
+    pack: LoadedPack,
+    defaults: ReadonlyMap<string, unknown> = panelDefaults(pack.files, pack.playbook.panel),
+    preset: PresetName = this.presetOf(pack),
+  ) {
+    return {
+      packId: pack.playbook.id,
+      modules: pack.modules,
+      defaults,
+      preset,
+      presetSupported: this.presetSupported(pack),
+      moduleSetting: (panelKey: string) => this.ledger.moduleSetting(pack.playbook.id, panelKey),
+    };
+  }
+
+  private resolvePackStartup(
+    pack: LoadedPack,
+    defaults: ReadonlyMap<string, unknown> = panelDefaults(pack.files, pack.playbook.panel),
+    preset: PresetName = this.presetOf(pack),
+  ) {
+    return computePackStartup(this.startupArgsOf(pack, defaults, preset));
+  }
+
+  /** 只读 ModuleView 列表：形状与 #78 契约一致，reasons 附上静态规划里的依赖未挂载提示。 */
+  private moduleViewsRpc(): ModuleView[] {
+    const pack = this.requirePack();
+    this.requireLedgerReadable();
+    const unmet = new Map(this.requiresUnmetOf(pack).map((item) => [item.id, item.hint] as const));
+    return moduleViewsOf(this.resolvePackStartup(pack)).map((view) => {
+      const extra = unmet.get(view.moduleId);
+      return extra === undefined ? view : { ...view, reasons: [...view.reasons, extra] };
+    });
+  }
+
+  /** 只读 SettingsView 列表：面板字段的 user / default 来源与壳实际有效值。 */
+  private settingsViewsRpc(): SettingsView[] {
+    const pack = this.requirePack();
+    this.requireLedgerReadable();
+    const { specs, defaults } = this.panelDocumentOf(pack);
+    const explicitModules: Record<string, boolean | undefined> = {};
+    const effectiveModules: Record<string, boolean | undefined> = {};
+    for (const key of Object.keys(specs)) {
+      if (!Object.hasOwn(specs, key)) continue;
+      const isSwitch = pack.modules.some((module) => intentKeyOf(module) === key);
+      if (isSwitch) {
+        explicitModules[key] = this.ledger.moduleSetting(pack.playbook.id, key);
+        effectiveModules[key] = this.moduleEnabled(pack, key, defaults);
+      }
+    }
+    return settingsViewsOf({
+      packId: pack.playbook.id,
+      specs,
+      storedPanel: this.ledger.panelValues(pack.playbook.id),
+      defaults,
+      explicitModules,
+      effectiveModules,
+      editable: this.ledger.error() === undefined,
+    });
+  }
+
+  /** 解析 setModule / previewModuleChange 参数：定位模块与目标三态意愿。 */
+  private startupChangeRequest(args: readonly unknown[]): {
+    pack: LoadedPack;
+    module: ModuleManifest;
+    intent: ModuleIntent;
+  } {
+    if (args.length !== 1 || !isRecord(args[0])) {
+      throw new Error('参数错误：setModule 只接受一个对象参数');
+    }
+    const input = args[0];
+    const pack = this.requirePack();
+    const key = input['key'];
+    const moduleId = input['moduleId'];
+    const module =
+      (typeof moduleId === 'string' ? pack.modules.find((m) => m.id === moduleId) : undefined) ??
+      (typeof key === 'string'
+        ? pack.modules.find((m) => m.enabledBy === key || intentKeyOf(m) === key)
+        : undefined);
+    if (module === undefined) {
+      throw new Error(`当前包没有这个模块开关：${String(key ?? moduleId ?? '')}`);
+    }
+    const requestedRaw = input['requested'];
+    const enabledRaw = input['enabled'];
+    const fromRequested = requestedRaw === undefined ? undefined : parseModuleIntent(requestedRaw);
+    if (requestedRaw !== undefined && fromRequested === undefined) {
+      throw new Error(`参数错误：requested 只能是 on、off 或 default，收到 ${JSON.stringify(requestedRaw)}`);
+    }
+    if (enabledRaw !== undefined && typeof enabledRaw !== 'boolean') {
+      throw new Error('参数错误：enabled 必须是布尔值');
+    }
+    const intent = fromRequested ?? (enabledRaw !== undefined ? parseModuleIntent(enabledRaw) : undefined);
+    if (intent === undefined) {
+      throw new Error('参数错误：请给出 enabled（布尔）或 requested（on / off / default）');
+    }
+    if (fromRequested !== undefined && enabledRaw !== undefined) {
+      const fromEnabled = enabledRaw ? 'on' : 'off';
+      if (fromRequested !== 'default' && fromRequested !== fromEnabled) {
+        throw new Error(`参数错误：enabled 与 requested 指向不同意愿（${fromEnabled} 与 ${fromRequested}）`);
+      }
+    }
+    return { pack, module, intent };
+  }
+
+  /** 只读预览 RPC：计算变更影响，不写盘。 */
+  private previewModuleChangeRpc(args: unknown[]) {
+    const { pack, module, intent } = this.startupChangeRequest(args);
+    this.requireLedgerReadable();
+    const input = isRecord(args[0]) ? args[0] : {};
+    const consent: Record<string, ModuleIntent> = {};
+    if (isRecord(input['consent'])) {
+      for (const [id, value] of Object.entries(input['consent'] as Record<string, unknown>)) {
+        const parsed = parseModuleIntent(value);
+        if (parsed !== undefined) consent[id] = parsed;
+      }
+    }
+    return previewStartupChange({
+      ...buildResolveInput(this.startupArgsOf(pack)),
+      changes: { [module.id]: intent },
+      ...(Object.keys(consent).length === 0 ? {} : { consent }),
+    });
+  }
+
+  /**
+   * 开关写入口（经授权面板 setModule）：预览与确认各算一次。
+   * - 必启链受阻：抛错，一行都不写；
+   * - 连带停用或需同意改依赖意愿：未带 confirm 时返回预览，不写盘；带 confirm 时重算并一次写入；
+   * - 自动拉起的依赖不写进显式设置，不把自动拉起记成用户保留。
+   */
+  private setModuleChangeRpc(args: unknown[]): Record<string, unknown> {
+    const { pack, module, intent } = this.startupChangeRequest(args);
+    this.requireLedgerReadable();
+    const input = isRecord(args[0]) ? args[0] : {};
+    const baseInput = buildResolveInput(this.startupArgsOf(pack));
+    const changes = { [module.id]: intent };
+    const callerConsent: Record<string, ModuleIntent> = {};
+    if (isRecord(input['consent'])) {
+      for (const [id, raw] of Object.entries(input['consent'])) {
+        const parsed = parseModuleIntent(raw);
+        if (parsed !== undefined) callerConsent[id] = parsed;
+      }
+    }
+    const preview = previewStartupChange({
+      ...baseInput,
+      changes,
+      ...(Object.keys(callerConsent).length === 0 ? {} : { consent: callerConsent }),
+    });
+
+    if (input['preview'] === true) {
+      return { ...preview, ok: !preview.blocked, saved: false };
+    }
+    if (preview.blocked) {
+      throw new Error(preview.text);
+    }
+
+    // 兼容旧调用：无 startup/group、未显式传 requested/confirm、无连带影响时沿用原单键写法与原返回形状。
+    if (
+      module.startup === undefined &&
+      module.group === undefined &&
+      input['requested'] === undefined &&
+      input['confirm'] === undefined &&
+      !preview.needsConfirm
+    ) {
+      this.ledger.setModule(pack.playbook.id, intentKeyOf(module), intent === 'on', this.clock.wallNow());
+      return { key: intentKeyOf(module), enabled: intent === 'on', packId: pack.playbook.id };
+    }
+
+    if (preview.needsConfirm && input['confirm'] !== true) {
+      return {
+        ok: false,
+        needsConfirm: true,
+        saved: false,
+        preview,
+        text: preview.text,
+        key: intentKeyOf(module),
+        enabled: intent === 'on',
+        packId: pack.playbook.id,
+      };
+    }
+
+    // 确认时重算：带上当前重算出的 consentNeeded（也允许调用方显式传 consent 覆盖），
+    // 由共享 previewStartupChange 按等价类（组 ∪ 共享开关键）展开 explicitChanges 后再一次写入。
+    const consentForFinal: Record<string, ModuleIntent> = { ...callerConsent };
+    if (input['confirm'] === true) {
+      for (const id of preview.consentNeeded) consentForFinal[id] = 'on';
+    }
+
+    const previewFinal =
+      Object.keys(consentForFinal).length === 0
+        ? preview
+        : previewStartupChange({ ...baseInput, changes, consent: consentForFinal });
+
+    if (previewFinal.blocked) throw new Error(previewFinal.text);
+
+    // 防「确认写了用户没见过的改动」：调用方带来预览时看到的 consentNeeded / enabled / disabled，
+    // 与当前重算结果不一致就退回重新要确认，一行都不写。
+    const rePrompt = (): Record<string, unknown> => ({
+      ok: false,
+      needsConfirm: true,
+      saved: false,
+      preview: previewFinal.needsConfirm ? previewFinal : preview,
+      text: `设置状态在预览之后已变化，请重新确认：${preview.text}`,
+      key: intentKeyOf(module),
+      enabled: intent === 'on',
+      packId: pack.playbook.id,
+    });
+    if (input['confirm'] === true) {
+      if (Array.isArray(input['shownConsent'])) {
+        const shown = input['shownConsent'].map((v) => String(v)).sort();
+        const now = [...preview.consentNeeded].sort();
+        if (JSON.stringify(shown) !== JSON.stringify(now)) return rePrompt();
+      }
+      if (isRecord(input['shownAffected'])) {
+        const shownAffected = input['shownAffected'];
+        const sortedIds = (value: unknown): string[] =>
+          Array.isArray(value) ? value.map((v) => String(v)).sort() : [];
+        if (Array.isArray(shownAffected['enabled']) &&
+          JSON.stringify(sortedIds(shownAffected['enabled'])) !== JSON.stringify([...preview.enabled].sort())) {
+          return rePrompt();
+        }
+        if (Array.isArray(shownAffected['disabled']) &&
+          JSON.stringify(sortedIds(shownAffected['disabled'])) !== JSON.stringify([...preview.disabled].sort())) {
+          return rePrompt();
+        }
+      }
+      // 已确认过的连带停用不再反复要求确认；只拦「确认后又冒出了用户没同意的依赖意愿」。
+      if (previewFinal.needsConsent) {
+        return {
+          ok: false,
+          needsConfirm: true,
+          saved: false,
+          preview: previewFinal,
+          text: `确认后仍有未同意的依赖改动，请重新确认：${previewFinal.text}`,
+          key: intentKeyOf(module),
+          enabled: intent === 'on',
+          packId: pack.playbook.id,
+        };
+      }
+    }
+
+    // 确认时重算并一次写入：explicitChanges 已在共享层按组与共享开关键展开，
+    // 自动拉起的 default_off 不在其中（不会把自动拉起记成用户保留）。
+    const patch: Record<string, boolean | null> = {};
+    for (const [id, value] of Object.entries(previewFinal.explicitChanges)) {
+      const target = pack.modules.find((m) => m.id === id);
+      if (target === undefined) continue;
+      patch[intentKeyOf(target)] = value === 'on' ? true : value === 'off' ? false : null;
+    }
+    this.ledger.setModuleIntents(pack.playbook.id, patch, this.clock.wallNow());
+
+    const afterDecisions = this.resolvePackStartup(pack);
+    const targetAfter = afterDecisions.find((d) => d.moduleId === module.id);
+    return {
+      ok: true,
+      saved: true,
+      key: intentKeyOf(module),
+      enabled: targetAfter?.effective ?? false,
+      requested: intent,
+      packId: pack.playbook.id,
+      applied: previewFinal.text,
+      moduleViews: moduleViewsOf(afterDecisions),
+      text: `已保存：${module.id} ${intent === 'on' ? '开启' : intent === 'off' ? '关闭' : '跟随默认'}${previewFinal.text === '无改动' ? '' : `（${previewFinal.text}）`}`,
+    };
+  }
+
   /** 预设策略是否拦下这个工具；放行时 undefined。 */
   private presetBlockReason(
     pack: LoadedPack,
@@ -4371,7 +4752,11 @@ export class HumanlikeRemakeWorld implements World {
    */
   private panelModuleKeys(): readonly string[] {
     const keys = this.mounts.mounted.flatMap((pack) =>
-      pack.modules.flatMap((module) => (module.enabledBy === undefined ? [] : [module.enabledBy])),
+      pack.modules.flatMap((module) =>
+        module.enabledBy !== undefined || module.startup !== undefined || module.group !== undefined
+          ? [intentKeyOf(module)]
+          : [],
+      ),
     );
     return [...new Set(keys)];
   }
@@ -4474,6 +4859,8 @@ export class HumanlikeRemakeWorld implements World {
         settings,
         rpBoostEffect: rpBoostEffect(settings.rpBoost, settings.preset, settings.customPrompt),
         modules: [],
+        moduleViews: [],
+        settingsViews: [],
         unavailableModules: [],
         effective: [],
         policy: presetPolicy('custom'),
@@ -4535,6 +4922,8 @@ export class HumanlikeRemakeWorld implements World {
       effective: pack.modules
         .map((module) => module.id)
         .filter((moduleId) => selection[moduleId] === true),
+      moduleViews: this.moduleViewsRpc(),
+      settingsViews: this.settingsViewsRpc(),
       // 依赖未满足的模块：面板显示「暂时无法加载」与解决办法，不静默消失。
       unavailableModules: this.requiresUnmetOf(pack),
       policy: presetPolicy(settings.preset),
@@ -4930,11 +5319,13 @@ export class HumanlikeRemakeWorld implements World {
     pack: LoadedPack,
     module: ModuleManifest,
     binding: ToolBinding,
+    runtime?: PackCodeCall,
   ): RegisteredImplementation | undefined {
     if (binding.implementation !== PACK_IMPLEMENTATION) return undefined;
     const codeFile = module.code;
     if (codeFile === undefined) return undefined;
     const described = binding.input?.['description'];
+    const sdk = runtime === undefined ? undefined : this.packCodeSdkPorts(pack, module, binding, runtime);
     return packCodeToolImplementation({
       toolId: binding.id,
       description:
@@ -4948,7 +5339,274 @@ export class HumanlikeRemakeWorld implements World {
       limits: toolLimitsOf(module.toolLimits),
       isolation: () =>
         this.isolationStore().lookup(pack.playbook.id, this.packContentHash(pack)),
+      ...(sdk === undefined ? {} : { sdk }),
     });
+  }
+
+  /**
+   * #123 SDK 端口：runState 受控状态替换与每包 data 空间。
+   * - 启动前读快照并核对读权限与作用域；启动后全量预检（值、权限、写权、范围、旧值版本、上限），
+   *   再在写权闸内一次落盘；启动后任何失败抛 IndeterminateExecutionError（结果未知，不重试）。
+   */
+  private packCodeSdkPorts(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    binding: ToolBinding,
+    runtime: PackCodeCall,
+  ): PackCodeSdkPorts {
+    const packId = pack.playbook.id;
+    const moduleId = module.id;
+    const runState = binding.runState;
+    const rank = LEVEL_POLICY[runtime.level].rank;
+    const canRead = permissionCovered(binding.permissions, dataReadPermission(moduleId)) && rank >= LEVEL_POLICY.A.rank;
+    const canWrite = permissionCovered(binding.permissions, dataWritePermission(moduleId)) && rank >= LEVEL_POLICY.B.rank;
+    const canDelete = permissionCovered(binding.permissions, dataDeletePermission(moduleId)) && rank >= LEVEL_POLICY.C.rank;
+    // 提交比对用不经缓存的文件哈希（启动前从磁盘现读清单），不复用按 pack.files 身份缓存的 packContentHash。
+    let diskHashAtStart = '';
+    const manifestHashOfFiles = (files: ReadonlyMap<string, string>): string =>
+      contentHashOf([...files].map(([path, text]) => ({ path, text })));
+    let manifestHashAtStart = manifestHashOfFiles(pack.files);
+    const retention = this.panelDocumentOf(pack).defaults.get('retentionDays');
+    const guard = this.engineWriteGuard(runtime.signal);
+
+    const dataSpace = new PackDataSpaceStore({
+      rootDir: join(this.opts.dataDir, DATA_NAMESPACE, DATA_SPACE_DIR_NAME),
+      packId,
+      guard,
+      ...(this.integrity === undefined ? {} : { integrity: this.integrity }),
+    });
+    const dataScope = runtime.facts.scope;
+    const scopeDecide = (action: 'read' | 'write' | 'delete', at?: number): string | undefined => {
+      const decision = runtime.dataPlane.decide(runtime.facts.scope, dataScope, action, {
+        ...(at === undefined ? {} : { dataAt: at }),
+      });
+      return decision.allowed ? undefined : decision.reason;
+    };
+
+    const makeStateStore = (nowMs: number): DeclarativeStateStore =>
+      new DeclarativeStateStore({
+        packId,
+        moduleId,
+        declarations: module.state ?? [],
+        state: new ModuleStateStore(this.stateRoot(), packId, moduleId, guard),
+        request: runtime.facts.scope,
+        dataPlane: runtime.dataPlane,
+        ...(this.integrity === undefined ? {} : { integrity: this.integrity }),
+        now: nowMs,
+        ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+        sources: [`runState:${binding.id}`],
+        observer: (notice) => this.timeRules.observeStateWrite(notice),
+      });
+
+    let snapshot: Extract<ReturnType<typeof readRunStateSnapshot>, { ok: true }> | undefined;
+
+    return {
+      beforeRun: () => {
+        try {
+          diskHashAtStart = contentHashOf(readPackDirectory(pack.dir));
+        } catch (error) {
+          return {
+            ok: false as const,
+            reason: `读取包目录失败（未启动代码）：${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+        manifestHashAtStart = manifestHashOfFiles(pack.files);
+        let stateValue: { readonly value: unknown } | undefined;
+        if (runState !== undefined) {
+          if (
+            !permissionCovered(binding.permissions, runStateReadPermission(moduleId)) ||
+            rank < LEVEL_POLICY.A.rank
+          ) {
+            return { ok: false as const, reason: `未授权：runState 读取需要 ${runStateReadPermission(moduleId)}（A 级）` };
+          }
+          const snap = readRunStateSnapshot(makeStateStore(this.clock.wallNow().getTime()), runState);
+          if (!snap.ok) return { ok: false as const, reason: snap.reason };
+          snapshot = snap;
+          stateValue = { value: snap.value };
+        }
+
+        const initialEntries: Array<{ key: string; value: unknown }> = [];
+        if (canRead) {
+          try {
+            const ns = dataSpace.readScope(dataScope);
+            for (const [key, record] of [...ns.records.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+              const denied = scopeDecide('read', record.at);
+              if (denied === undefined) initialEntries.push({ key, value: record.value });
+            }
+          } catch (error) {
+            return {
+              ok: false as const,
+              reason: `读取包 data 空间失败（未启动代码）：${error instanceof Error ? error.message : String(error)}`,
+            };
+          }
+        }
+
+        return {
+          ok: true as const,
+          ...(stateValue === undefined ? {} : { stateValue }),
+          dataPort: {
+            canRead,
+            canWrite,
+            canDelete,
+            permissions: {
+              read: dataReadPermission(moduleId),
+              write: dataWritePermission(moduleId),
+              delete: dataDeletePermission(moduleId),
+            },
+            initialEntries,
+            limits: SDK_DATA_LIMITS,
+          },
+        };
+      },
+
+      commit: ({ output, dataOps }) => {
+        const nowMs = this.clock.wallNow().getTime();
+        let proposal: ReturnType<typeof parseRunStateProposal> | undefined;
+        let coercedValue: boolean | string | number | undefined;
+        let coerceNote: string | undefined;
+
+        if (runState !== undefined) {
+          proposal = parseRunStateProposal(output);
+          if (!proposal.ok) throw new IndeterminateExecutionError(`runState 提交被拒：${proposal.reason}`);
+          if (proposal.kind === 'replace') {
+            if (runState.access !== 'update') {
+              throw new IndeterminateExecutionError('runState 提交被拒：access=read 的只读绑定不允许 replace');
+            }
+            // 此处先做声明覆盖与入口级别核对；写权与「提交时授权仍有效」在下方 willReplace 预检段统一复核。
+            if (!permissionCovered(binding.permissions, runStateWritePermission(moduleId)) || rank < LEVEL_POLICY.B.rank) {
+              throw new IndeterminateExecutionError(
+                `runState 提交被拒：缺少 ${runStateWritePermission(moduleId)}（B 级）有效授权`,
+              );
+            }
+            if (snapshot === undefined) throw new IndeterminateExecutionError('runState 缺少调用前快照');
+            const coerced = coerceStateValue(snapshot.declaration, proposal.value);
+            if (!coerced.ok) throw new IndeterminateExecutionError(`runState 提交被拒：${coerced.reason}`);
+            coercedValue = coerced.value;
+            coerceNote = coerced.note;
+          }
+        }
+
+        const parsedOps = parseDataOps(dataOps);
+        if (!parsedOps.ok) throw new IndeterminateExecutionError(`context.data 提交被拒：${parsedOps.reason}`);
+
+        const willReplace = proposal !== undefined && proposal.ok && proposal.kind === 'replace';
+        const hasDataOps = parsedOps.ops.length > 0;
+        let plan: ReturnType<PackDataSpaceStore['planOps']> | undefined;
+
+        // 只读 keep 和 data.get 也会交付内容，返回前与写入走相同的授权和范围复核。
+        if (runState !== undefined || canRead || hasDataOps) {
+          // ── 全量预检（未写盘，任何一项不过都不产生副作用） ──
+          if (runtime.signal?.aborted === true) {
+            throw new IndeterminateExecutionError('提交被拒：调用已中止，未写入状态或 data');
+          }
+          const writerReason = this.writerBlocked('implementation-write');
+          if (writerReason !== undefined) {
+            throw new IndeterminateExecutionError(`提交被拒（无写权）：${writerReason}`);
+          }
+
+          // 模型运行包代码的 C 级令牌已在启动前消费。它不能代替数据的 A/B 级授权。
+          if (
+            runtime.token === undefined ||
+            (runtime.token.enablementId !== undefined && runtime.token.enablementId !== this.enablement.id())
+          ) {
+            throw new IndeterminateExecutionError('提交被拒：本次运行包代码的确认凭据无效或启用期已变化');
+          }
+          if (
+            LEVEL_POLICY[runtime.level].standing &&
+            !this.authorization.hasStandingGrant(runtime.toolRef, runtime.level, runtime.sessionId)
+          ) {
+            throw new IndeterminateExecutionError('提交被拒：本次调用的授权在运行期间已被撤销、过期或启用期已结束');
+          }
+
+          // 只查最初那一包、那一会话。后到的消息不能把本次写入转给另一位发言人。
+          const turn = this.turns.get(this.turnKey(packId, runtime.sessionId));
+          if (!sameConversation(runtime.facts, toolScope(packId, runtime.sessionId, turn))) {
+            throw new IndeterminateExecutionError('提交被拒：运行期间谈话范围或工作场景发生变化');
+          }
+
+          // 解析当前挂载集合里的包与模块（不能拿闭包里旧的 pack 对象自比），并现算磁盘与清单哈希。
+          const livePack = this.mounts.mounted.find((item) => item.playbook.id === packId);
+          if (livePack === undefined || livePack.playbook.version !== pack.playbook.version) {
+            throw new IndeterminateExecutionError('提交被拒：包已不在当前挂载集合中或包版本已变化');
+          }
+          const liveModule = livePack.modules.find((item) => item.id === moduleId);
+          if (liveModule === undefined || this.moduleDisabledReason(livePack, liveModule) !== undefined) {
+            throw new IndeterminateExecutionError('提交被拒：模块在当前挂载中已停用或不可用');
+          }
+          let liveDiskHash = '';
+          try {
+            liveDiskHash = contentHashOf(readPackDirectory(livePack.dir));
+          } catch (error) {
+            throw new IndeterminateExecutionError(`提交被拒：读取当前包目录哈希失败（${error instanceof Error ? error.message : String(error)}）`);
+          }
+          const liveManifestHash = manifestHashOfFiles(livePack.files);
+          if (liveDiskHash !== diskHashAtStart || liveManifestHash !== manifestHashAtStart) {
+            throw new IndeterminateExecutionError('提交被拒：包内容哈希在运行期间已变化（文件修改或包已重新装载）');
+          }
+          const isoNow = this.isolationStore().lookup(packId, liveManifestHash);
+          if (isoNow.level === 'block' || isoNow.needsPrompt) {
+            throw new IndeterminateExecutionError('提交被拒：隔离级别已变为阻断或待重新确认');
+          }
+
+          if (runState !== undefined) {
+            // 时间戳精度是毫秒。面板可能在同一毫秒改值，必须同时比较实际读取的值。
+            // 复用入口的可见性检查，期间删除、不可读或已失效的旧快照也不能再交付。
+            const current = readRunStateSnapshot(makeStateStore(nowMs), runState);
+            if (!current.ok) throw new IndeterminateExecutionError(`runState 复核失败：${current.reason}`);
+            if (snapshot === undefined || current.version !== snapshot.version || current.value !== snapshot.value) {
+              throw new IndeterminateExecutionError('runState 提交被拒：旧值版本已变化，不覆盖并发写入');
+            }
+          }
+
+          if (hasDataOps) {
+            try {
+              const baseNs = dataSpace.readScope(dataScope);
+              plan = dataSpace.planOps(baseNs, parsedOps.ops, {
+                moduleId,
+                now: nowMs,
+                canWrite,
+                canDelete,
+                decide: (action, at) => scopeDecide(action, at),
+              });
+            } catch (error) {
+              throw new IndeterminateExecutionError(`context.data 提交预检读取失败：${error instanceof Error ? error.message : String(error)}`);
+            }
+            if (!plan.ok) throw new IndeterminateExecutionError(`context.data 提交被拒：${plan.reason}`);
+          }
+        }
+
+        // 两份存档各自写入。后一步失败时回报结果未知，不自动重放前一步。
+        try {
+          this.writeThrough('提交 runState / data', 'implementation-write', () => {
+            if (willReplace && snapshot !== undefined && coercedValue !== undefined) {
+              const nextAt = Math.max(nowMs, (snapshot.version ?? 0) + 1);
+              makeStateStore(nextAt).write(snapshot.declaration, coercedValue, undefined, [`runState:${binding.id}`]);
+            }
+            if (hasDataOps && plan !== undefined && plan.ok) {
+              dataSpace.saveScope(dataScope, plan.nextRecords);
+            }
+          });
+        } catch (error) {
+          throw new IndeterminateExecutionError(`写入失败（结果未知，不重试）：${error instanceof Error ? error.message : String(error)}`);
+        }
+
+        const dataSummary = plan !== undefined && plan.ok && hasDataOps
+          ? `data 写入 ${plan.written} 项、删除 ${plan.deleted} 项`
+          : undefined;
+
+        if (runState !== undefined && proposal !== undefined && proposal.ok) {
+          if (proposal.kind === 'replace') {
+            const text = `状态 ${runState.name} 已更新为 ${JSON.stringify(coercedValue)}${coerceNote !== undefined ? `（${coerceNote}）` : ''}`;
+            return { text, ...(dataSummary === undefined ? {} : { dataSummary }) };
+          }
+          return {
+            text: proposal.text !== undefined && proposal.text !== '' ? proposal.text : `状态 ${runState.name} 保持不变`,
+            ...(dataSummary === undefined ? {} : { dataSummary }),
+          };
+        }
+        return { ...(dataSummary === undefined ? {} : { dataSummary }) };
+      },
+    };
   }
 
   private hasPackCode(pack: LoadedPack): boolean {
@@ -5103,7 +5761,9 @@ export class HumanlikeRemakeWorld implements World {
             toolId: binding.id,
             level: this.levelOf(binding),
             description: isToolBinding(binding)
-              ? this.implementations.get(binding.implementation)?.description ?? '实现未登记'
+              ? needsRunConfirmation(binding, this.levelOf(binding))
+                ? '包代码的数据权限。模型每次执行还需要单次确认。'
+                : this.implementations.get(binding.implementation)?.description ?? '实现未登记'
               : binding.description,
             permissions: binding.permissions,
           });
@@ -5249,6 +5909,7 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   async stop(): Promise<void> {
+    this.receiptPanel.clear();
     this.startGeneration += 1;
     this.codeBatch = undefined;
     this.ticker.stop();

@@ -163,6 +163,69 @@ test('不单独唤醒：附注只 piggyback，除来信本身外不推任何事�
   assert.equal(h.host.pushed.length, pushedBefore + 1, '只落了来信本身，没有额外的主动联系');
 });
 
+// 最后一条正文完全相同，只换点名标记所在的消息。两种标记都应只看当条。
+for (const flag of ['atMe', 'mentioned'] as const) {
+  for (const onLast of [false, true]) {
+    const scenario = onLast ? '末条点名优先于旁听' : '前条点名不延续到回复别人';
+    test(`群聊同批（${flag}）：${scenario}`, async (t) => {
+      const h = await harness(t, { scopes: [SESSION_A, GROUP_SESSION] });
+      const before = h.host.pushed.length;
+      const group = { senderKey: GROUP_SENDER, sessionKey: GROUP_SESSION };
+      await pushIncoming(h.host, '在吗？', {
+        ...group,
+        meta: { sender: { openid: 'u-b' }, ...(!onLast ? { [flag]: true } : {}) },
+      });
+      await pushIncoming(h.host, '@小明 大家几点集合？', {
+        ...group,
+        meta: { sender: { openid: 'u-c' }, ...(onLast ? { [flag]: true } : {}) },
+      });
+      assert.equal(h.host.deferred.at(-1)?.trigger, 'piggyback');
+      const note = (await h.host.renderNext()) ?? '';
+      const addressed = /〔群聊〕这条在点你/;
+      const listen = /〔群聊〕这像是他们在彼此接话/;
+      assert.match(note, onLast ? addressed : listen);
+      assert.doesNotMatch(note, onLast ? listen : addressed);
+      assert.doesNotMatch(note, /〔群聊〕这是在群里公开问的/);
+      assert.equal(h.host.pushed.length, before + 2, '只有两条来信，没有额外事件');
+    });
+  }
+}
+
+test('群聊引用：引用里的点名不算本轮点名，自己的公开提问仍能识别', async (t) => {
+  const h = await harness(t, { scopes: [SESSION_A, GROUP_SESSION] });
+  const quote = '@你 在吗？';
+  const options = {
+    senderKey: GROUP_SENDER,
+    sessionKey: GROUP_SESSION,
+    meta: { sender: { openid: 'u-b' }, quote },
+  };
+  await pushIncoming(h.host, quote, options);
+  const quotedOnly = await h.host.renderNext();
+  assert.notEqual(quotedOnly, undefined, '确实消费了这一批来信');
+  assertNotInjected(quotedOnly ?? null, 'group');
+  assert.doesNotMatch(quotedOnly ?? '', /〔群聊〕/);
+
+  await pushIncoming(h.host, `${quote}\n大家几点集合？`, options);
+  const ownQuestion = (await h.host.renderNext()) ?? '';
+  assert.match(ownQuestion, /〔群聊〕这是在群里公开问的/);
+  assert.doesNotMatch(ownQuestion, /这条在点你|这像是他们在彼此接话/);
+});
+
+test('群聊跨批：上一批有多人发言和点名，下一批单人闲聊不沿用点名或旁听提示', async (t) => {
+  const h = await harness(t, { scopes: [SESSION_A, GROUP_SESSION] });
+  const group = { senderKey: GROUP_SENDER, sessionKey: GROUP_SESSION };
+  await pushIncoming(h.host, '我到了', { ...group, meta: { sender: { openid: 'u-b' } } });
+  await pushIncoming(h.host, '车站见', { ...group, meta: { sender: { openid: 'u-c' }, atMe: true } });
+  assert.match((await h.host.renderNext()) ?? '', /〔群聊〕这条在点你/);
+
+  await pushIncoming(h.host, '今天风挺大', { ...group, meta: { sender: { openid: 'u-b' } } });
+  const neutral = await h.host.renderNext();
+  assert.notEqual(neutral, undefined, '确实消费了下一批来信');
+  assertNotInjected(neutral ?? null, 'group');
+  assert.doesNotMatch(neutral ?? '', /〔群聊〕/);
+  assert.match((await askGroup(h, '@你 在吗？')) ?? '', /〔群聊〕这条在点你/);
+});
+
 test('一批里有多人发言：没有点到你时给旁听建议', async (t) => {
   const h = await harness(t, { scopes: [SESSION_A, GROUP_SESSION] });
   await pushIncoming(h.host, '我先说一句', {

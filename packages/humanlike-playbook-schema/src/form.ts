@@ -9,10 +9,11 @@
  *
  * 本文件不碰文件系统，也不执行包内内容：World 进程与任何纯 TS 调用方共用。
  */
-import { isMap, isScalar, isSeq, parseDocument } from 'yaml'
+import { isMap, isNode, isScalar, isSeq, parseDocument } from 'yaml'
 import { INJECTION_CHANNELS, MAX_FILES, MAX_FILE_BYTES, PACK_ID_PATTERN, PANEL_KEY_PATTERN, ROOT_FILE, SCHEMA_VERSION, SEMVER_PATTERN, TRIGGER_VOCABULARY, WORLD_API } from './constants.ts'
 import { sha256Hex, sortBundleFiles } from './hash.ts'
 import { utf8Length } from './measure.ts'
+import { hasAliasCycle, writeEditedYaml } from './yaml-write.ts'
 import { PACK_META_FIELDS, PACK_META_ITEM_MAX, PACK_META_LIST_MAX } from './meta.ts'
 import type { PackMeta } from './meta.ts'
 import { normalizePath, validatePack } from './validate.ts'
@@ -319,6 +320,7 @@ const INJECT_FIELD = field({
  * covered:false 的字段也会进模型（存在时列在「未覆盖字段」里），不会静默消失。
  */
 const MODULE_ADVANCED_FIELDS: readonly FormFieldSpec[] = [
+  field({ key: 'startup', label: '启动策略', description: '必启或可选默认开关：{ mode: required } 或 { mode: optional, defaultEnabled: true/false }。', type: 'textarea', covered: false }),
   field({ key: 'state', label: '声明式状态', description: '状态变量声明。', type: 'textarea', covered: false }),
   field({ key: 'collections', label: '数据集合', description: '表结构、操作与保留期。', type: 'textarea', covered: false }),
   field({ key: 'rules', label: '声明式规则', description: '条件命中时执行的动作序列。', type: 'textarea', covered: false }),
@@ -348,6 +350,7 @@ export const MODULE_FORM_SECTION: FormSectionSpec = {
         MODULE_ID_FIELD,
         field({ key: 'priority', label: '优先级', description: '整数；越大越先规划。', type: 'number', integer: true }),
         field({ key: 'conflictGroup', label: '冲突组', description: '同组模块同一轮只能挂一个。', type: 'text' }),
+        field({ key: 'group', label: '同启停组', description: '同组模块共用一份开关意愿、同开同关；与互斥的冲突组不同。', type: 'text' }),
         field({ key: 'enabledBy', label: '启用开关', description: '面板字段键；它关闭时本模块不挂载。', type: 'text', pattern: PANEL_KEY_PATTERN.source }),
       ],
     },
@@ -367,6 +370,7 @@ export const MODULE_FORM_SECTION: FormSectionSpec = {
       fields: [
         field({ key: 'reads', label: '读取的面板键', description: '模块读取的面板字段键，每行一个。', type: 'list', itemPattern: PANEL_KEY_PATTERN.source }),
         field({ key: 'requires', label: '依赖模块', description: '必须先挂载的模块 id，每行一个。', type: 'list', itemPattern: PACK_ID_PATTERN.source }),
+        field({ key: 'usesIfActive', label: '弱关联模块', description: '对方本轮已挂载时配合使用；不在时本模块照常挂载、不自动拉起，每行一个模块 id。', type: 'list', itemPattern: PACK_ID_PATTERN.source }),
         field({ key: 'code', label: '代码入口', description: '包内 .js/.mjs，必须在根清单 code 里声明。', type: 'text', path: true }),
         field({ key: 'ui', label: '沙箱 UI', description: '包内 .html/.svg，必须在根清单 ui 里声明。', type: 'text', path: true }),
         field({ key: 'uiScript', label: 'UI 脚本', description: '包内 .js/.mjs，必须在根清单 code 里声明。', type: 'text', path: true }),
@@ -400,7 +404,9 @@ export function declaredModulePaths(files: readonly PackFile[]): string[] {
   if (!Array.isArray(modules)) return []
   const paths: string[] = []
   for (const item of modules) {
-    if (typeof item === 'string' && !paths.includes(item)) paths.push(item)
+    if (typeof item !== 'string') continue
+    const normalized = normalizePath(item)
+    if (normalized.ok && !paths.includes(normalized.path)) paths.push(normalized.path)
   }
   return paths
 }
@@ -502,6 +508,9 @@ export function parseFormDocument(file: string, text: string): ParseResult {
       problem: { code: FORM_ERROR_CODES.YAML, reason: oneLine(first.message), file },
     }
   }
+  if (text.includes('*') && hasAliasCycle(doc)) {
+    return { ok: false, problem: { code: FORM_ERROR_CODES.LIMIT, reason: 'YAML 别名不能形成循环引用', file } }
+  }
   const duplicate = duplicateKeyProblem(doc.contents)
   if (duplicate !== undefined) {
     return {
@@ -550,11 +559,11 @@ function shapeOf(value: unknown): string {
 }
 
 /** 未覆盖字段的一行摘要：截断到 160 字符，避免把整棵规则树塞进面板。 */
-function textOfValue(value: unknown): string {
+function textOfValue(value: unknown, raw?: string): string {
   if (value === undefined) return '（未声明）'
   let text: string
   try {
-    text = JSON.stringify(value) ?? String(value)
+    text = raw ?? JSON.stringify(value) ?? String(value)
   } catch {
     text = String(value)
   }
@@ -849,10 +858,13 @@ function sectionState(file: PackFile, spec: FormSectionSpec): FormSectionState {
   for (const key of Object.keys(record)) {
     const declared = specs.get(key)
     if (declared !== undefined && declared.covered) continue
+    const note = key.startsWith('x-')
+    const node = note ? parsed.doc.get(key, true) : undefined
+    const raw = isNode(node) && node.range ? file.text.slice(node.range[0], node.range[1]) : undefined
     uncovered.push({
       key,
-      label: declared?.label ?? key,
-      valueText: textOfValue(record[key]),
+      label: note ? '备注，仅随包保存' : declared?.label ?? key,
+      valueText: textOfValue(record[key], raw),
       reason: declared === undefined ? 'unknown' : 'advanced',
     })
   }
@@ -1052,7 +1064,16 @@ export function applyFormEdits(
     }
     if (fileFailed) continue
 
-    const text = doc.toString()
+    const written = writeEditedYaml(source.text, doc, fileEdits.map(edit => ({ path: [edit.key], op: 'set' })))
+    if (!written.ok) {
+      problems.push({
+        code: FORM_ERROR_CODES.YAML,
+        reason: `写回失败：${written.reason}，已放弃`,
+        file,
+      })
+      continue
+    }
+    const text = written.text
     if (utf8Length(text) > MAX_FILE_BYTES) {
       problems.push({
         code: FORM_ERROR_CODES.LIMIT,

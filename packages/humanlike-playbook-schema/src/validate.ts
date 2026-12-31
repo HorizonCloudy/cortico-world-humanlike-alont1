@@ -2,7 +2,7 @@
  * Playbook 静态校验：只看文件集合的路径、大小、引用与声明，不执行包内任何内容。
  * 文件读取由调用方注入（壳用 node:fs，工坊用用户选择的目录/文件），本文件保持浏览器安全。
  */
-import { parse } from 'yaml'
+import { parseDocument, type Document } from 'yaml'
 import {
   DEFAULT_TEST_CASE_SYNTAX,
   TEST_CASE_SYNTAXES,
@@ -12,6 +12,7 @@ import {
 } from './cases.ts'
 import { isNonEmptyString, isRecord, isStringArray, isUnsafePanelKey } from './guards.ts'
 import { PACK_IMPLEMENTATION } from './implementations.ts'
+import { checkFields, checkNotes, unknownField } from './manifest-fields.ts'
 import { readDerivation, type DerivationRecord } from './derivation.ts'
 import {
   PACK_META_FIELDS,
@@ -21,7 +22,7 @@ import {
   metaTextLength,
   type PackMeta,
 } from './meta.ts'
-import { panelEntries } from './panel.ts'
+import { panelDefaults, panelEntries } from './panel.ts'
 import {
   MACHINE_STATE_PREFIX,
   machineStateDeclaration,
@@ -49,6 +50,8 @@ import {
   type EventHandlerDeclaration,
   type EventLimits,
 } from './events.ts'
+import { RUN_STATE_ACCESSES, RUN_STATE_KEYS, runStateReadPermission, runStateWritePermission } from './sdk.ts'
+import { permissionCovered } from './rules.ts'
 import { STATE_MAX_PER_MODULE, readStateDeclaration } from './state.ts'
 import type { StateDeclaration } from './state.ts'
 import { COLLECTION_MAX_PER_MODULE, readCollectionDeclaration } from './collections.ts'
@@ -96,13 +99,15 @@ import {
 } from './templates.ts'
 import type { ErrorCode, FileKind, InjectionChannel } from './constants.ts'
 import { utf8Length } from './measure.ts'
-import { requiresIssues } from './requires.ts'
+import { startupGraphIssues, type ModuleStartup } from './startup.ts'
 import type {
   HostApi,
   ImplementationInfo,
   JsonObject,
   ModuleManifest,
   ModuleTool,
+  RunStateAccess,
+  RunStateBinding,
   PackSource,
   Playbook,
   ToolBinding,
@@ -124,6 +129,8 @@ interface RootInfo {
   playbook: Playbook
   modulePaths: string[]
   panelKeys: Set<string>
+  panelPath: string | undefined
+  panelDefaultsMap: ReadonlyMap<string, unknown>
   codeFiles: Set<string>
   scriptFiles: Set<string>
   uiFiles: Set<string>
@@ -244,11 +251,17 @@ function pathsOfKind(files: ReadonlyMap<string, string>, kind: FileKind): string
     .sort()
 }
 
-function readYaml(files: Map<string, string>, path: string, ctx: Ctx): unknown {
+function readYaml(
+  files: Map<string, string>,
+  path: string,
+  ctx: Ctx,
+): { value: unknown; doc: Document; text: string } | undefined {
   const text = files.get(path)
   if (text === undefined) return undefined
   try {
-    return parse(text)
+    const doc = parseDocument(text)
+    if (doc.errors.length) throw doc.errors[0]
+    return { value: doc.toJS(), doc, text }
   } catch (error) {
     ctx.add(ERROR_CODES.YAML_PARSE, error instanceof Error ? error.message : String(error), path)
     return undefined
@@ -426,6 +439,10 @@ function validateInject(value: unknown, file: string, ctx: Ctx): InjectionChanne
 }
 
 function validatePanelField(field: JsonObject, file: string, key: string, ctx: Ctx): void {
+  checkFields(field, 'panel', file, ctx.issues, key)
+  if (field.default_reason !== undefined && !isNonEmptyString(field.default_reason)) {
+    ctx.add(ERROR_CODES.PANEL_FIELD, 'default_reason 必须是非空字符串', file, `${key}.default_reason`)
+  }
   const type = field.type
   if (typeof type !== 'string' || !(PANEL_FIELD_TYPES as readonly string[]).includes(type)) {
     ctx.add(ERROR_CODES.PANEL_FIELD, `type 必须是 ${PANEL_FIELD_TYPES.join('、')}`, file, key)
@@ -470,7 +487,7 @@ function validatePanelField(field: JsonObject, file: string, key: string, ctx: C
 
 function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): Set<string> {
   const keys = new Set<string>()
-  const entries = panelEntries(readYaml(files, path, ctx))
+  const entries = panelEntries(readYaml(files, path, ctx)?.value)
   if (entries === undefined) {
     ctx.add(ERROR_CODES.PANEL_SHAPE, '面板必须是「键 → 字段声明」的对象', path)
     return keys
@@ -514,7 +531,7 @@ function validateTestCases(
   ctx: Ctx,
   syntax: TestCaseSyntax,
 ): void {
-  const cases = readYaml(files, path, ctx)
+  const cases = readYaml(files, path, ctx)?.value
   if (!Array.isArray(cases)) {
     ctx.add(ERROR_CODES.TESTS_SHAPE, '测试用例必须是数组', path)
     return
@@ -540,6 +557,84 @@ function validateTestCases(
  * 两种条目共用同一个 pack 级 id 集合与同一套 id 规则：内层 id 不能占用
  * humanlike_list / humanlike_exec 的名字或 humanlike_ 前缀。
  */
+/** runState 声明校验：位置、封闭键形状、互斥字段、本模块状态归属与声明权限。 */
+function validateRunState(
+  rawTool: Record<string, unknown>,
+  permissions: readonly string[],
+  implementation: string,
+  declarations: ReadonlyMap<string, StateDeclaration>,
+  moduleId: string,
+  index: number,
+  file: string,
+  ctx: Ctx,
+): RunStateBinding | undefined {
+  if (!Object.hasOwn(rawTool, 'runState')) return undefined
+  const baseField = `tools[${index}].runState`
+  // fieldPath 会被工坊当成可删除的未知键。已知字段填错时只提供诊断位置。
+  const report = (code: ErrorCode, message: string, subField?: string): void => {
+    ctx.add(code, message, file, subField === undefined ? baseField : `${baseField}.${subField}`)
+  }
+
+  if (implementation !== PACK_IMPLEMENTATION) {
+    report(ERROR_CODES.TOOL_SHAPE, `runState 只允许声明在 implementation: ${PACK_IMPLEMENTATION} 的工具绑定上`)
+    return undefined
+  }
+  const raw = rawTool['runState']
+  if (!isRecord(raw)) {
+    report(ERROR_CODES.TOOL_SHAPE, 'runState 必须是对象 { name, access }，每个工具最多绑定一个状态')
+    return undefined
+  }
+  const unknown = Object.keys(raw).filter((key) => !(RUN_STATE_KEYS as readonly string[]).includes(key))
+  for (const key of unknown) {
+    ctx.issues.push({
+      ...unknownField(file, key, index),
+      code: ERROR_CODES.TOOL_SHAPE,
+      field: `${baseField}.${key}`,
+      fieldPath: ['tools', index, 'runState', key],
+      message: `runState 不支持字段「${key}」，只允许 name 和 access。`,
+    })
+  }
+  const name = raw['name']
+  const access = raw['access']
+  let shapeOk = true
+  if (typeof name !== 'string' || name.trim() === '') {
+    report(ERROR_CODES.TOOL_SHAPE, 'runState.name 必须是非空字符串（本模块声明过的状态名）', 'name')
+    shapeOk = false
+  }
+  if (access !== 'read' && access !== 'update') {
+    report(ERROR_CODES.TOOL_SHAPE, `runState.access 只能是 read 或 update，现在是 ${JSON.stringify(access)}`, 'access')
+    shapeOk = false
+  }
+  if (Object.hasOwn(rawTool, 'output')) {
+    report(ERROR_CODES.TOOL_SHAPE, 'runState 与 output 不能同时声明：避免文本输出与状态替换两套约定混用', 'output')
+    shapeOk = false
+  }
+  if (!shapeOk || typeof name !== 'string' || (access !== 'read' && access !== 'update')) return undefined
+
+  if (!declarations.has(name)) {
+    report(
+      ERROR_CODES.STATE_NAME,
+      `runState 绑定的状态 ${name} 未在本模块 state 中声明：只能绑定本模块已声明的状态，不能换名或跨模块`,
+      'name',
+    )
+    return undefined
+  }
+  // 权限数组本身不合法时 PERMISSION_MISSING 已由上面报过，这里只在数组有效时查覆盖。
+  if (isStringArray(rawTool['permissions'])) {
+    const readPerm = runStateReadPermission(moduleId)
+    if (!permissionCovered(permissions, readPerm)) {
+      report(ERROR_CODES.PERMISSION_MISSING, `runState 读取状态需要声明权限 ${readPerm}（A 级），请在 permissions 中声明`)
+    }
+    if (access === 'update') {
+      const writePerm = runStateWritePermission(moduleId)
+      if (!permissionCovered(permissions, writePerm)) {
+        report(ERROR_CODES.PERMISSION_MISSING, `runState access=update 需要声明权限 ${writePerm}（B 级），请在 permissions 中声明`)
+      }
+    }
+  }
+  return { name, access: access as RunStateAccess }
+}
+
 function validateTools(
   value: unknown,
   file: string,
@@ -575,6 +670,7 @@ function validateTools(
     const raw = entry
     const hasImplementation = Object.hasOwn(raw, 'implementation')
     if (hasImplementation) {
+      checkFields(raw, 'binding', file, ctx.issues, index)
       const declarativeOnly = ['description', 'actions', 'result'].filter((key) =>
         Object.hasOwn(raw, key),
       )
@@ -640,18 +736,35 @@ function validateTools(
         }
       }
 
+      const runState = validateRunState(
+        raw,
+        permissions,
+        implementation,
+        declarations,
+        moduleId,
+        index,
+        file,
+        ctx,
+      )
+
       tools.push({
         id,
         implementation,
         permissions,
         ...(isRecord(raw.input) ? { input: raw.input } : {}),
         ...(isRecord(raw.output) ? { output: raw.output } : {}),
+        ...(runState === undefined ? {} : { runState }),
       })
       continue
     }
 
     const result = readDeclarativeTool(raw, toolIds, declarations, moduleId, limits, 'tools', emit, collections)
     for (const problem of result.problems) {
+      if (problem.unknownKey !== undefined) {
+        // 保留原有声明式工具的错误码，给普通表单同样的修复入口。
+        ctx.issues.push({ ...unknownField(file, problem.unknownKey, index), code: problem.code, message: problem.message })
+        continue
+      }
       ctx.add(problem.code, problem.message, file, problem.field ?? 'tools')
     }
     if (result.tool !== undefined) tools.push(result.tool)
@@ -668,6 +781,7 @@ function validateModules(
   const { modulePaths: paths, panelKeys, codeFiles, uiFiles } = root
   const modules: ModuleManifest[] = []
   const moduleIds = new Set<string>()
+  const moduleFiles: Record<string, string> = {}
   const toolIds = new Set<string>()
   // 事件名跨模块唯一：同一包里任何一个模块声明过就不再允许重复。
   const eventNames = new Set<string>()
@@ -679,12 +793,15 @@ function validateModules(
     path: string
   }> = []
   for (const path of paths) {
-    const doc = readYaml(files, path, ctx)
-    if (!isRecord(doc)) {
+    const parsed = readYaml(files, path, ctx)
+    if (!parsed || !isRecord(parsed.value)) {
       ctx.add(ERROR_CODES.MODULE_SHAPE, '模块声明必须是对象', path)
       continue
     }
 
+    const doc = parsed.value
+    checkFields(doc, 'module', path, ctx.issues)
+    checkNotes(parsed.doc, doc, path, ctx.issues, parsed.text)
     let moduleId = ''
     if (typeof doc.id !== 'string' || !PACK_ID_PATTERN.test(doc.id)) {
       ctx.add(ERROR_CODES.ID_PATTERN, '模块 id 不合法', path, 'id')
@@ -752,6 +869,28 @@ function validateModules(
     const declarations = new Map(state.map((item) => [item.name, item] as const))
 
     const requires = validateIdList(doc.requires, 'requires', path, ERROR_CODES.REQUIRES_SHAPE, ctx)
+    const usesIfActive =
+      doc.usesIfActive === undefined
+        ? []
+        : validateIdList(doc.usesIfActive, 'usesIfActive', path, ERROR_CODES.REQUIRES_SHAPE, ctx)
+    if (moduleId !== '') moduleFiles[moduleId] = path
+
+    const startup = validateStartupSpec(
+      doc.startup,
+      enabledBy,
+      root.panelDefaultsMap,
+      path,
+      root.panelPath,
+      ctx,
+    )
+    let group: string | undefined
+    if (doc.group !== undefined) {
+      if (typeof doc.group !== 'string' || doc.group.trim() === '') {
+        ctx.add(ERROR_CODES.GROUP_CONFLICT, 'group（同启停组）必须是非空字符串', path, 'group')
+      } else {
+        group = doc.group
+      }
+    }
 
     let moduleCode: string | undefined
     if (doc.code !== undefined) {
@@ -896,6 +1035,9 @@ function validateModules(
       ...(enabledBy === undefined ? {} : { enabledBy }),
       ...(reads.length === 0 ? {} : { reads }),
       ...(requires.length === 0 ? {} : { requires }),
+      ...(usesIfActive.length === 0 ? {} : { usesIfActive }),
+      ...(startup === undefined ? {} : { startup }),
+      ...(group === undefined ? {} : { group }),
       ...(moduleCode === undefined ? {} : { code: moduleCode }),
       ...(moduleUi === undefined ? {} : { ui: moduleUi }),
       ...(moduleUiScript === undefined ? {} : { uiScript: moduleUiScript }),
@@ -931,23 +1073,22 @@ function validateModules(
     }
   }
 
-  // 依赖图在所有模块读完后统一判定：缺失与成环都是包级错误，不留给运行期。
-  for (const issue of requiresIssues(modules)) {
-    if (issue.kind === 'missing') {
-      ctx.add(
-        ERROR_CODES.REQUIRES_MISSING,
-        `模块 ${issue.moduleId} 依赖的模块不存在：${issue.detail.join('、')}`,
-        paths[0],
-        'requires',
-      )
-    } else {
-      ctx.add(
-        ERROR_CODES.REQUIRES_CYCLE,
-        `模块依赖成环：${issue.detail.join(' → ')}`,
-        paths[0],
-        'requires',
-      )
-    }
+  // 依赖图在所有模块读完后统一判定：缺失、合并环（含组缩点）与组冲突都是包级错误，不留给运行期。
+  for (const issue of startupGraphIssues(modules, {
+    defaults: root.panelDefaultsMap,
+    panelFile: root.panelPath,
+    moduleFiles,
+    ...(paths[0] === undefined ? {} : { defaultModuleFile: paths[0] }),
+  })) {
+    ctx.issues.push({
+      code: issue.code,
+      message: issue.message,
+      ...(issue.file === undefined ? {} : { file: issue.file }),
+      field: issue.field,
+      severity: 'error',
+      relatedIds: [...issue.moduleIds],
+      remedy: issue.remedy,
+    })
   }
 
   // 声明式 UI（#55）：全部模块读完后统一解析绑定。
@@ -981,10 +1122,10 @@ function validateModules(
   return modules
 }
 
-/** 可选字符串 id 列表（reads / requires 共用）：去重、非空、报形状错误。 */
+/** 可选字符串 id 列表（reads / requires / usesIfActive 共用）：去重、非空、报形状错误。 */
 function validateIdList(
   value: unknown,
-  field: 'reads' | 'requires',
+  field: 'reads' | 'requires' | 'usesIfActive',
   file: string,
   shapeCode: ErrorCode,
   ctx: Ctx,
@@ -1007,6 +1148,72 @@ function validateIdList(
     out.push(item)
   }
   return out
+}
+
+/**
+ * startup 声明（#76）：封闭键表 mode / defaultEnabled；optional 的 defaultEnabled 省略时按 true。
+ * 显式写出的 defaultEnabled 若与 enabledBy 面板 default 冲突，指出两处位置并拒包。
+ */
+function validateStartupSpec(
+  value: unknown,
+  enabledBy: string | undefined,
+  panelDefaultsMap: ReadonlyMap<string, unknown>,
+  file: string,
+  panelFile: string | undefined,
+  ctx: Ctx,
+): ModuleStartup | undefined {
+  if (value === undefined) return undefined
+  const bad = (message: string, field: string): undefined => {
+    ctx.issues.push({
+      code: ERROR_CODES.STARTUP_SHAPE,
+      message,
+      file,
+      field,
+      severity: 'error',
+      remedy: '写成 startup: { mode: required } 或 startup: { mode: optional, defaultEnabled: true/false }。',
+    })
+    return undefined
+  }
+  if (!isRecord(value)) return bad('startup 必须是对象', 'startup')
+  for (const key of Object.keys(value)) {
+    if (key !== 'mode' && key !== 'defaultEnabled') {
+      return bad(`startup 不支持字段「${key}」，只接受 mode 与 defaultEnabled`, `startup.${key}`)
+    }
+  }
+  if (value['mode'] !== 'required' && value['mode'] !== 'optional') {
+    return bad('startup.mode 只能是 required（必启）或 optional（可选）', 'startup.mode')
+  }
+  if (value['mode'] === 'required') {
+    if (value['defaultEnabled'] !== undefined && value['defaultEnabled'] !== true) {
+      return bad('必启模块（mode: required）不能设置 defaultEnabled: false', 'startup.defaultEnabled')
+    }
+    return { mode: 'required' }
+  }
+  if (value['defaultEnabled'] !== undefined && typeof value['defaultEnabled'] !== 'boolean') {
+    return bad('startup.defaultEnabled 必须是布尔值（true 或 false）', 'startup.defaultEnabled')
+  }
+  const defaultEnabled = value['defaultEnabled'] === undefined ? true : value['defaultEnabled']
+  if (
+    value['defaultEnabled'] !== undefined &&
+    enabledBy !== undefined &&
+    typeof panelDefaultsMap.get(enabledBy) === 'boolean' &&
+    panelDefaultsMap.get(enabledBy) !== defaultEnabled
+  ) {
+    const panelLoc = `${panelFile ?? 'panel'} 的 ${enabledBy}.default`
+    const moduleLoc = `${file} 的 startup.defaultEnabled`
+    ctx.issues.push({
+      code: ERROR_CODES.STARTUP_SHAPE,
+      file,
+      field: 'startup.defaultEnabled',
+      severity: 'error',
+      fieldPath: ['startup', 'defaultEnabled'],
+      relatedIds: [`${file}#startup.defaultEnabled`, `${panelFile ?? 'panel'}#${enabledBy}.default`, enabledBy],
+      message: `defaultEnabled（${String(defaultEnabled)}）与面板 default（${String(panelDefaultsMap.get(enabledBy))}）不一致：位置一 ${moduleLoc}，位置二 ${panelLoc}`,
+      remedy: `把 ${moduleLoc} 与 ${panelLoc} 改成同一个布尔值（两者只能留一处说法，或改成一致）。`,
+    })
+    return { mode: 'optional', defaultEnabled }
+  }
+  return { mode: 'optional', defaultEnabled }
 }
 
 /** reads：每个键都必须存在，且必须是合法面板键。 */
@@ -1315,6 +1522,9 @@ function checkMachineReserved(
   })
   tools.forEach((tool, index) => {
     if (isDeclarativeTool(tool)) checkActions(tool.actions, `tools[${index}].actions`)
+    else if (tool.runState?.access === 'update' && tool.runState.name === stateName) {
+      reject(`tools[${index}].runState`, 'runState update 不能直接替换它（只由机器迁移写入）')
+    }
   })
   handlers.forEach((handler, index) => {
     checkActions(handler.actions, `events.on[${index}].actions`)
@@ -1709,13 +1919,14 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     ctx.add(ERROR_CODES.ROOT_MISSING, `包根必须有 ${ROOT_FILE}`, ROOT_FILE)
     return undefined
   }
-  const root = readYaml(files, ROOT_FILE, ctx)
-  if (!isRecord(root)) {
+  const parsed = readYaml(files, ROOT_FILE, ctx)
+  if (!parsed || !isRecord(parsed.value)) {
     ctx.add(ERROR_CODES.ROOT_SHAPE, `${ROOT_FILE} 必须是对象`, ROOT_FILE)
     return undefined
   }
 
   // 清单格式版本先于根清单形状校验（文件收集与 YAML 解析之后）：已退役或未受支持的版本只报版本错误，不按当前形状逐字段报错。
+  const root = parsed.value
   const schemaVersion = root.schemaVersion
   if (typeof schemaVersion !== 'number' || !Number.isInteger(schemaVersion) || schemaVersion < 1) {
     ctx.add(ERROR_CODES.ROOT_FIELD, 'schemaVersion 必须是正整数', ROOT_FILE, 'schemaVersion')
@@ -1742,16 +1953,10 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     return undefined
   }
 
-  if (typeof root.id !== 'string' || !PACK_ID_PATTERN.test(root.id)) {
-    ctx.add(ERROR_CODES.ID_PATTERN, 'id 必须是 1–64 位小写字母、数字、点、下划线或连字符，且以字母或数字开头', ROOT_FILE, 'id')
-  }
+  const versionLabel =
+    typeof root.version === 'string' && root.version !== '' ? root.version : '未知版本'
 
-  const version = typeof root.version === 'string' ? root.version : ''
-  if (!SEMVER_PATTERN.test(version)) {
-    ctx.add(ERROR_CODES.VERSION_PACK, 'version 必须是 semver（如 0.1.0）', ROOT_FILE, 'version')
-  }
-  const versionLabel = version || '未知版本'
-
+  // 宿主版本先于字段检查：未来版本或旧宿主不支持的包，先提示升级，不按当前字段表建议改拼写。
   if (!hostApiSupported(root.hostApi)) {
     ctx.add(
       ERROR_CODES.VERSION_HOST,
@@ -1759,6 +1964,17 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
       ROOT_FILE,
       'hostApi',
     )
+  }
+
+  checkFields(root, 'root', ROOT_FILE, ctx.issues)
+  checkNotes(parsed.doc, root, ROOT_FILE, ctx.issues, parsed.text)
+  if (typeof root.id !== 'string' || !PACK_ID_PATTERN.test(root.id)) {
+    ctx.add(ERROR_CODES.ID_PATTERN, 'id 必须是 1–64 位小写字母、数字、点、下划线或连字符，且以字母或数字开头', ROOT_FILE, 'id')
+  }
+
+  const version = typeof root.version === 'string' ? root.version : ''
+  if (!SEMVER_PATTERN.test(version)) {
+    ctx.add(ERROR_CODES.VERSION_PACK, 'version 必须是 semver（如 0.1.0）', ROOT_FILE, 'version')
   }
 
   const modulePaths: string[] = []
@@ -1846,7 +2062,16 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     ...(templates.length === 0 ? {} : { templates }),
     testsSyntax,
   }
-  return { playbook, modulePaths, panelKeys, codeFiles, scriptFiles, uiFiles }
+  return {
+    playbook,
+    modulePaths,
+    panelKeys,
+    panelPath,
+    panelDefaultsMap: panelDefaults(files, panelPath),
+    codeFiles,
+    scriptFiles,
+    uiFiles,
+  }
 }
 
 export function validatePack(source: PackSource, options: ValidateOptions): ValidationResult {

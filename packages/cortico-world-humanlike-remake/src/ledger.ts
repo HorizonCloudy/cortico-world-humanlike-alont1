@@ -622,6 +622,34 @@ export class AuthorizationLedger {
   }
 
   /**
+   * 一次写入多个模块开关意愿（#118 同组/依赖确认用）：true/false 写显式值，null 删键回跟随默认。
+   * 只调用一次 writeSettings（一次原子落盘），全部键都不变化时不写盘并返回 false。
+   */
+  setModuleIntents(
+    packId: string,
+    changes: Readonly<Record<string, boolean | null>>,
+    now: Date = this.clock.wallNow(),
+  ): boolean {
+    return this.writeSettings(now, ({ modules }) => {
+      let next: Record<string, boolean> | undefined;
+      for (const [panelKey, value] of Object.entries(changes)) {
+        const key = moduleSwitchKey(packId, panelKey);
+        if (value === null) {
+          if (Object.hasOwn(modules, key)) {
+            next = next ?? { ...modules };
+            delete next[key];
+          }
+        } else if (modules[key] !== value) {
+          next = next ?? { ...modules };
+          next[key] = value;
+        }
+      }
+      if (next === undefined) return { result: false };
+      return { result: true, modules: next };
+    });
+  }
+
+  /**
    * 删掉一个模块开关（回滚到「原本没有显式值」）。
    * 键本来就不存在时不落盘；与 setModule 同一个写入口与前置检查。
    */

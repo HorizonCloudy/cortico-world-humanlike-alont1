@@ -9,6 +9,9 @@ export interface ToolFixture {
   readonly implementation?: string;
   readonly permissions?: readonly string[];
   readonly input?: Record<string, unknown>;
+  /** pack.run 的受控状态替换绑定（#123）：原样写进实现绑定。 */
+  readonly runState?: Record<string, unknown>;
+  readonly output?: Record<string, unknown>;
   /** 声明式工具：说明、动作序列与结果模板。 */
   readonly description?: string;
   readonly actions?: readonly Record<string, unknown>[];
@@ -113,6 +116,8 @@ function toolYaml(tool: ToolFixture): string[] {
     lines.push(`    implementation: ${tool.implementation ?? 'builtin.local_dictionary'}`);
   }
   if (tool.input !== undefined) lines.push(`    input: ${JSON.stringify(tool.input)}`);
+  if (tool.runState !== undefined) lines.push(`    runState: ${JSON.stringify(tool.runState)}`);
+  if (tool.output !== undefined) lines.push(`    output: ${JSON.stringify(tool.output)}`);
   return lines;
 }
 
