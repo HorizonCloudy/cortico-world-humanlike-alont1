@@ -109,10 +109,10 @@ export interface ReviewedDataSpec {
 }
 
 /**
- * worker 与子进程共用的沙箱上下文构建代码（一份源码字符串，两处引导代码各自拼入，不漂移）。
+ * worker 与子进程共用的上下文构建代码（一份源码字符串，两处引导代码各自拼入，不漂移）。
  * - 先 JSON 深拷贝再递归深冻结（接收端在反序列化之后才冻结）；
- * - context.data 方法只操作沙箱内的暂存 Map 与闭包 ops 日志，读己之写立即可见；
- * - 真正落盘在壳收到回传后复核提交，沙箱内不接触任何文件或存储端口。
+ * - context.data 方法只操作暂存 Map 与闭包 ops 日志，读己之写立即可见；
+ * - 数据端口不持有文件或存储句柄，壳收到回传后复核并写盘。
  */
 const REVIEWED_SANDBOX_PRELUDE = [
   'const __deepFreeze = (value) => {',
@@ -135,6 +135,13 @@ const REVIEWED_SANDBOX_PRELUDE = [
   '  }',
   '  return true;',
   '};',
+  // JSON 序列化会悄悄丢掉 undefined 等字段。先保住原始形状，壳再核对 keep / replace。
+  'function __result(sb, output) {',
+  '  if (sb.context.state !== undefined && !__isJsonData(output)) {',
+  '    throw new Error("runState 返回值包含无法用 JSON 表示的字段");',
+  '  }',
+  '  return { ok: true, output: output ?? null, ...(sb.ops !== null && sb.ops.length > 0 ? { dataOps: sb.ops } : {}) };',
+  '}',
   'function __makeSandbox(rawContext, dataSpec) {',
   '  const frozenBase = __deepFreeze(__cloneJson(rawContext));',
   '  if (!dataSpec) return { context: frozenBase, ops: null };',
@@ -213,7 +220,7 @@ export const REVIEWED_WORKER_BOOTSTRAP = [
   '  const sb = __makeSandbox(workerData.context, workerData.dataPort);',
   '  const mod = await import(workerData.entry);',
   '  const output = typeof mod.run === "function" ? await mod.run(sb.context) : undefined;',
-  '  parentPort.postMessage({ ok: true, output: output ?? null, ...(sb.ops !== null && sb.ops.length > 0 ? { dataOps: sb.ops } : {}) });',
+  '  parentPort.postMessage(__result(sb, output));',
   '} catch (error) {',
   '  parentPort.postMessage({ ok: false, error: String((error && error.stack) || error) });',
   '}',
@@ -238,7 +245,7 @@ export const REVIEWED_SUBPROCESS_BOOTSTRAP = [
   '    const { pathToFileURL } = await import("node:url");',
   '    const mod = await import(entry.startsWith("file:") ? entry : pathToFileURL(entry).href);',
   '    const output = typeof mod.run === "function" ? await mod.run(sb.context) : undefined;',
-  '    __writeProtocol(JSON.stringify({ ok: true, output: output ?? null, ...(sb.ops !== null && sb.ops.length > 0 ? { dataOps: sb.ops } : {}) }));',
+  '    __writeProtocol(JSON.stringify(__result(sb, output)));',
   '  }).catch((error) => {',
   '    process.stderr.write(String((error && error.stack) || error));',
   '    process.exit(1);',

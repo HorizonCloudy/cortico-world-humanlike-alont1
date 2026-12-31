@@ -570,14 +570,9 @@ function validateRunState(
 ): RunStateBinding | undefined {
   if (!Object.hasOwn(rawTool, 'runState')) return undefined
   const baseField = `tools[${index}].runState`
-  const report = (code: ErrorCode, message: string, subField?: string, extraKey?: string): void => {
-    ctx.issues.push({
-      code,
-      message,
-      file,
-      field: subField === undefined ? baseField : `${baseField}.${subField}`,
-      fieldPath: extraKey === undefined ? ['tools', index, 'runState'] : ['tools', index, 'runState', extraKey],
-    })
+  // fieldPath 会被工坊当成可删除的未知键。已知字段填错时只提供诊断位置。
+  const report = (code: ErrorCode, message: string, subField?: string): void => {
+    ctx.add(code, message, file, subField === undefined ? baseField : `${baseField}.${subField}`)
   }
 
   if (implementation !== PACK_IMPLEMENTATION) {
@@ -590,13 +585,14 @@ function validateRunState(
     return undefined
   }
   const unknown = Object.keys(raw).filter((key) => !(RUN_STATE_KEYS as readonly string[]).includes(key))
-  if (unknown.length > 0) {
-    report(
-      ERROR_CODES.TOOL_SHAPE,
-      `runState 不支持字段 ${unknown.join('、')}：只允许 { name, access }，不能指定删档、批量或额外路径`,
-      undefined,
-      unknown[0],
-    )
+  for (const key of unknown) {
+    ctx.issues.push({
+      ...unknownField(file, key, index),
+      code: ERROR_CODES.TOOL_SHAPE,
+      field: `${baseField}.${key}`,
+      fieldPath: ['tools', index, 'runState', key],
+      message: `runState 不支持字段「${key}」，只允许 name 和 access。`,
+    })
   }
   const name = raw['name']
   const access = raw['access']

@@ -444,6 +444,38 @@ function sessionOf(ctx: ToolCallContext): SessionCheck {
   return id === '' ? { ok: false, reason: '没有当前会话 id，无法确定授权范围' } : { ok: true, id };
 }
 
+/** ADR-0009：模型执行包代码逐次确认。已有 C 级请求的工具沿用那一张令牌。 */
+function needsRunConfirmation(binding: ModuleTool, level: AuthLevel): boolean {
+  return isToolBinding(binding) && binding.implementation === PACK_IMPLEMENTATION &&
+    binding.runState !== undefined && LEVEL_POLICY[level].standing;
+}
+
+interface PackCodeCall {
+  readonly level: AuthLevel;
+  readonly facts: ScopeFacts;
+  readonly dataPlane: DataPlanePort;
+  readonly sessionId: string;
+  readonly toolRef: ToolRef;
+  readonly token?: AuthorizationGrant;
+  readonly signal?: AbortSignal;
+}
+
+function toolScope(pack: string, sessionId: string, turn: TurnContext | undefined): ScopeFacts {
+  return conversationScopeFacts({
+    pack,
+    sessionId,
+    senderKeys: turn?.senderKeys ?? new Set<string>(),
+    speakerIds: turn?.speakerIds ?? new Set<string>(),
+    triggers: turn?.triggers ?? new Set<string>(),
+  });
+}
+
+function sameConversation(before: ScopeFacts, after: ScopeFacts): boolean {
+  return stableJson(before.scope) === stableJson(after.scope) &&
+    before.work === after.work && before.scene === after.scene && before.plane === after.plane &&
+    before.speakers.size === after.speakers.size && [...before.speakers].every((id) => after.speakers.has(id));
+}
+
 type Availability =
   | {
       readonly ok: true;
@@ -1590,8 +1622,7 @@ export class HumanlikeRemakeWorld implements World {
   private levelOf(binding: ModuleTool): AuthLevel {
     if (!isToolBinding(binding)) return declarativeToolLevel(binding);
     if (this.opts.levelOfTool !== undefined) return this.opts.levelOfTool(binding);
-    // #123：显式声明 runState 的 pack.run 工具按声明权限的最宽级别定级（session.read→A、state.write→B、
-    // data.delete→C），与声明式工具同口径；未声明 runState 的旧 pack.run 工具保持原 C 级不变。
+    // runState 按声明最宽项判数据许可。模型实际执行包代码时另核单次令牌（ADR-0009）。
     if (binding.implementation === PACK_IMPLEMENTATION && binding.runState !== undefined) {
       return binding.permissions.length === 0 ? 'C' : maxLevel(binding.permissions.map(levelOfPermission));
     }
@@ -1757,6 +1788,14 @@ export class HumanlikeRemakeWorld implements World {
     );
   }
 
+  /** 目录和调试面板展示下一步要确认的级别。数据已授权时，仍需本次执行的令牌。 */
+  private nextModelLevel(tool: ModuleTool, ref: ToolRef, sessionId: string): AuthLevel {
+    const level = this.levelOf(tool);
+    return needsRunConfirmation(tool, level) && this.authorization.hasStandingGrant(ref, level, sessionId)
+      ? 'C'
+      : level;
+  }
+
   /** 一次判定的目标：身份、会话、级别与给人看的理由。 */
   private targetOf(
     pack: LoadedPack,
@@ -1766,11 +1805,14 @@ export class HumanlikeRemakeWorld implements World {
   ): AuthorizationTarget {
     const level = this.levelOf(binding);
     const what = isToolBinding(binding) ? binding.implementation : '声明式工具';
+    const purpose = needsRunConfirmation(binding, level)
+      ? `数据权限，${levelPurpose(level)}。模型每次运行代码还需单独确认。`
+      : levelPurpose(level);
     return {
       tool: this.toolRefOf(pack, binding, module),
       sessionId,
       level,
-      reason: `${module.id}/${binding.id}（${what}）需要 ${level} 级授权：${levelPurpose(level)}`,
+      reason: `${module.id}/${binding.id}（${what}）需要 ${level} 级授权：${purpose}`,
     };
   }
 
@@ -2074,13 +2116,7 @@ export class HumanlikeRemakeWorld implements World {
     const latest = incoming[incoming.length - 1];
     const latestText = latest === undefined ? '' : ownBodyOf(latest).text;
     // 附注也是读取：用与本批来信同一份当轮事实做作用域判定，不借别的会话的范围。
-    const noteFacts = conversationScopeFacts({
-      pack: pack.playbook.id,
-      sessionId: current.sessionKey,
-      senderKeys: current.senderKeys,
-      speakerIds: current.speakerIds,
-      triggers: current.triggers,
-    });
+    const noteFacts = toolScope(pack.playbook.id, current.sessionKey, current);
     const noteDataPlane = this.dataPlaneFor(noteFacts, noteFacts.scope.subject ?? 'system');
     const sections: string[] = [];
     for (const module of mountedModulesOfChannel(pack.modules, plan, 'turn_event')) {
@@ -2339,8 +2375,7 @@ export class HumanlikeRemakeWorld implements World {
     const available: string[] = [];
     const requestable: string[] = [];
 
-    const toolLine = (module: ModuleManifest, binding: ModuleTool, usable: boolean): string => {
-      const level = this.levelOf(binding);
+    const toolLine = (module: ModuleManifest, binding: ModuleTool, usable: boolean, level: AuthLevel): string => {
       const implementation = isToolBinding(binding)
         ? this.implementations.get(binding.implementation) ??
           this.packCodeRuntime(pack, module, binding)
@@ -2360,7 +2395,8 @@ export class HumanlikeRemakeWorld implements World {
                 : '需在面板授予会话范围'
               : '每次调用都要在面板确认'
           }`;
-      return `- ${module.id}/${binding.id}（${what}）：${description} 权限：${permissions}（${state}）`;
+      const extra = needsRunConfirmation(binding, level) ? '，执行包代码还需逐次确认' : '';
+      return `- ${module.id}/${binding.id}（${what}）：${description} 权限：${permissions}（${state}${extra}）`;
     };
 
     for (const mounted of plan.mounted) {
@@ -2371,8 +2407,10 @@ export class HumanlikeRemakeWorld implements World {
       for (const binding of module.tools) {
         // 预设策略拦下的工具不列、不登记：它不是「待授权」，而是这个预设不提供。
         if (this.presetBlockReason(pack, binding) !== undefined) continue;
-        const usable = this.toolUsable(pack, module, binding, sessionId);
-        (usable ? available : requestable).push(toolLine(module, binding, usable));
+        const ref = this.toolRefOf(pack, binding, module);
+        const level = this.nextModelLevel(binding, ref, sessionId);
+        const usable = this.authorization.hasUsableGrant(ref, level, sessionId);
+        (usable ? available : requestable).push(toolLine(module, binding, usable, level));
       }
     }
 
@@ -2389,7 +2427,8 @@ export class HumanlikeRemakeWorld implements World {
       }
       for (const binding of module.tools) {
         if (this.presetBlockReason(pack, binding) !== undefined) continue;
-        requestable.push(toolLine(module, binding, false));
+        const ref = this.toolRefOf(pack, binding, module);
+        requestable.push(toolLine(module, binding, false, this.nextModelLevel(binding, ref, sessionId)));
       }
     }
 
@@ -2522,13 +2561,7 @@ export class HumanlikeRemakeWorld implements World {
     );
     // 当轮事实 → 作用域：位置只从发送者键推，session 是宿主会话键，主体只认唯一发言人。
     // turn 缺失（工具入口没有当轮上下文）时按最严：没有位置、发言人未知。
-    const scopeFacts = conversationScopeFacts({
-      pack: pack.playbook.id,
-      sessionId: session.id,
-      senderKeys: turn?.senderKeys ?? new Set<string>(),
-      speakerIds: turn?.speakerIds ?? new Set<string>(),
-      triggers: turn?.triggers ?? new Set<string>(),
-    });
+    const scopeFacts = toolScope(pack.playbook.id, session.id, turn);
 
     // 去重键含会话、不含展示用文案：同一内容在任何时候都得到同一个键，
     // 面板文案改动也不会让旧回执失配。
@@ -2628,8 +2661,6 @@ export class HumanlikeRemakeWorld implements World {
         `授权请求 ${decision.request.id} 已被拒绝（${availability.binding.id}，${decision.request.level} 级）：不要重复发起，等请求过期或用户在面板重新处理。`,
       );
     }
-    const token = decision.token;
-
     // 共享在途结果也是读旧内容，须先通过本次的挂载、参数、中止与授权检查。
     // 并发重复投递：同一操作只执行一次；每个调用仍与自己的 signal 赛跑。
     const joined = this.journal.join(base, ctx.signal);
@@ -2643,6 +2674,23 @@ export class HumanlikeRemakeWorld implements World {
     const readonlyCall = this.levelOf(availability.binding) === 'A';
     const duplicate = this.journal.duplicate(base, { readonly: readonlyCall });
     if (duplicate !== undefined) return duplicate;
+
+    // 回放与在途共享不启动新代码。确实要运行时，数据许可不替代模型的逐次确认。
+    // 只把 C 级令牌交给操作日志消费，SDK 和规则仍使用原来的数据权限级别。
+    let token = decision.token;
+    if (needsRunConfirmation(availability.binding, decision.level)) {
+      const run = this.authorization.decide({
+        tool: base.tool,
+        sessionId: session.id,
+        level: 'C',
+        reason: `${moduleId}/${toolId}：本次由模型运行包代码。数据已获 ${decision.level} 级授权，执行仍需单独确认。`,
+      });
+      if (run.state === 'pending') return execFailure(this.pendingReceipt(run.request));
+      if (run.state === 'denied') return execRejection(`本次运行包代码的请求 ${run.request.id} 已被拒绝。`);
+      if (run.state === 'rejected') return execRejection(run.reason);
+      if (run.token === undefined) return execRejection('缺少本次运行包代码的单次确认。');
+      token = run.token;
+    }
 
     const detail = availability.module.inject.includes('tool_receipt')
       ? modulePromptText(availability.module, pack.files, (item) => this.panelReadsOf(pack, item))
@@ -2682,11 +2730,10 @@ export class HumanlikeRemakeWorld implements World {
         availability.binding.implementation === PACK_IMPLEMENTATION
           ? this.packCodeRuntime(pack, availability.module, availability.binding, {
               level: decision.level,
-              scope: scopeFacts.scope,
+              facts: scopeFacts,
               dataPlane,
               sessionId: session.id,
               toolRef: this.toolRefOf(pack, availability.binding, availability.module),
-              targetLevel: this.levelOf(availability.binding),
               ...(token === undefined ? {} : { token }),
               ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
             }) ?? availability.implementation
@@ -3288,8 +3335,8 @@ export class HumanlikeRemakeWorld implements World {
     const grants: DebugToolGrant[] = [];
     for (const module of modules) {
       for (const tool of module.tools) {
-        const level = this.levelOf(tool);
         const ref = this.toolRefOf(pack, tool, module);
+        const level = this.nextModelLevel(tool, ref, sessionId);
         // 待确认请求只按本次判定会用的范围匹配：不把别人会话里的请求显示成本会话的。
         const enablement = this.enablement.id();
         const scope =
@@ -3304,6 +3351,7 @@ export class HumanlikeRemakeWorld implements World {
             item.tool.pack.id === pack.playbook.id &&
             item.tool.pack.version === pack.playbook.version &&
             item.tool.toolId === tool.id &&
+            item.level === level &&
             sameScope(item.scope, scope) &&
             (item.status === 'pending' || item.status === 'denied') &&
             !this.pending.isExpired(item, now),
@@ -5235,16 +5283,7 @@ export class HumanlikeRemakeWorld implements World {
     pack: LoadedPack,
     module: ModuleManifest,
     binding: ToolBinding,
-    runtime?: {
-      readonly level: AuthLevel;
-      readonly scope: ScopeDescriptor;
-      readonly dataPlane: DataPlanePort;
-      readonly sessionId: string;
-      readonly toolRef: ToolRef;
-      readonly targetLevel: AuthLevel;
-      readonly token?: AuthorizationGrant;
-      readonly signal?: AbortSignal;
-    },
+    runtime?: PackCodeCall,
   ): RegisteredImplementation | undefined {
     if (binding.implementation !== PACK_IMPLEMENTATION) return undefined;
     const codeFile = module.code;
@@ -5277,16 +5316,7 @@ export class HumanlikeRemakeWorld implements World {
     pack: LoadedPack,
     module: ModuleManifest,
     binding: ToolBinding,
-    runtime: {
-      readonly level: AuthLevel;
-      readonly scope: ScopeDescriptor;
-      readonly dataPlane: DataPlanePort;
-      readonly sessionId: string;
-      readonly toolRef: ToolRef;
-      readonly targetLevel: AuthLevel;
-      readonly token?: AuthorizationGrant;
-      readonly signal?: AbortSignal;
-    },
+    runtime: PackCodeCall,
   ): PackCodeSdkPorts {
     const packId = pack.playbook.id;
     const moduleId = module.id;
@@ -5309,15 +5339,9 @@ export class HumanlikeRemakeWorld implements World {
       guard,
       ...(this.integrity === undefined ? {} : { integrity: this.integrity }),
     });
-    // 当前请求实际拥有的轴构成 data 作用域：每次调用现取，不借上一轮的会话或人物。
-    const dataScope: ScopeDescriptor = {
-      pack: packId,
-      ...(runtime.scope.location === undefined ? {} : { location: { ...runtime.scope.location } }),
-      ...(runtime.scope.session === undefined ? {} : { session: runtime.scope.session }),
-      ...(runtime.scope.subject === undefined ? {} : { subject: runtime.scope.subject }),
-    };
+    const dataScope = runtime.facts.scope;
     const scopeDecide = (action: 'read' | 'write' | 'delete', at?: number): string | undefined => {
-      const decision = runtime.dataPlane.decide(runtime.scope, dataScope, action, {
+      const decision = runtime.dataPlane.decide(runtime.facts.scope, dataScope, action, {
         ...(at === undefined ? {} : { dataAt: at }),
       });
       return decision.allowed ? undefined : decision.reason;
@@ -5329,7 +5353,7 @@ export class HumanlikeRemakeWorld implements World {
         moduleId,
         declarations: module.state ?? [],
         state: new ModuleStateStore(this.stateRoot(), packId, moduleId, guard),
-        request: runtime.scope,
+        request: runtime.facts.scope,
         dataPlane: runtime.dataPlane,
         ...(this.integrity === undefined ? {} : { integrity: this.integrity }),
         now: nowMs,
@@ -5338,8 +5362,7 @@ export class HumanlikeRemakeWorld implements World {
         observer: (notice) => this.timeRules.observeStateWrite(notice),
       });
 
-    let snapshotVersion: number | undefined;
-    let snapshotDeclaration: StateDeclaration | undefined;
+    let snapshot: Extract<ReturnType<typeof readRunStateSnapshot>, { ok: true }> | undefined;
 
     return {
       beforeRun: () => {
@@ -5362,8 +5385,7 @@ export class HumanlikeRemakeWorld implements World {
           }
           const snap = readRunStateSnapshot(makeStateStore(this.clock.wallNow().getTime()), runState);
           if (!snap.ok) return { ok: false as const, reason: snap.reason };
-          snapshotVersion = snap.version;
-          snapshotDeclaration = snap.declaration;
+          snapshot = snap;
           stateValue = { value: snap.value };
         }
 
@@ -5420,7 +5442,8 @@ export class HumanlikeRemakeWorld implements World {
                 `runState 提交被拒：缺少 ${runStateWritePermission(moduleId)}（B 级）有效授权`,
               );
             }
-            const coerced = coerceStateValue(snapshotDeclaration ?? (module.state ?? []).find((s) => s.name === runState.name)!, proposal.value);
+            if (snapshot === undefined) throw new IndeterminateExecutionError('runState 缺少调用前快照');
+            const coerced = coerceStateValue(snapshot.declaration, proposal.value);
             if (!coerced.ok) throw new IndeterminateExecutionError(`runState 提交被拒：${coerced.reason}`);
             coercedValue = coerced.value;
             coerceNote = coerced.note;
@@ -5433,9 +5456,9 @@ export class HumanlikeRemakeWorld implements World {
         const willReplace = proposal !== undefined && proposal.ok && proposal.kind === 'replace';
         const hasDataOps = parsedOps.ops.length > 0;
         let plan: ReturnType<PackDataSpaceStore['planOps']> | undefined;
-        let coercedDeclaration: StateDeclaration | undefined;
 
-        if (willReplace || hasDataOps) {
+        // 只读 keep 和 data.get 也会交付内容，返回前与写入走相同的授权和范围复核。
+        if (runState !== undefined || canRead || hasDataOps) {
           // ── 全量预检（未写盘，任何一项不过都不产生副作用） ──
           if (runtime.signal?.aborted === true) {
             throw new IndeterminateExecutionError('提交被拒：调用已中止，未写入状态或 data');
@@ -5445,27 +5468,25 @@ export class HumanlikeRemakeWorld implements World {
             throw new IndeterminateExecutionError(`提交被拒（无写权）：${writerReason}`);
           }
 
-          // 复核本次调用的授权在运行期间未被撤销/过期（只读检查，不登记新的待确认请求、不消费令牌）：
-          // A/B 复核常驻 grant 仍在台账；C 的令牌在启动前已被 journal 焚毁，凭已消费的令牌凭据与启用期核对。
-          let effectiveRank = 0;
-          if (runtime.targetLevel === 'C') {
-            if (
-              runtime.token === undefined ||
-              (runtime.token.enablementId !== undefined && runtime.token.enablementId !== this.enablement.id())
-            ) {
-              throw new IndeterminateExecutionError('提交被拒：本次 C 级调用的确认凭据无效或启用期已变化');
-            }
-            effectiveRank = LEVEL_POLICY.C.rank;
-          } else {
-            if (!this.authorization.hasStandingGrant(runtime.toolRef, runtime.targetLevel, runtime.sessionId)) {
-              throw new IndeterminateExecutionError('提交被拒：本次调用的授权在运行期间已被撤销、过期或启用期已结束');
-            }
-            effectiveRank = LEVEL_POLICY[runtime.targetLevel].rank;
+          // 模型运行包代码的 C 级令牌已在启动前消费。它不能代替数据的 A/B 级授权。
+          if (
+            runtime.token === undefined ||
+            (runtime.token.enablementId !== undefined && runtime.token.enablementId !== this.enablement.id())
+          ) {
+            throw new IndeterminateExecutionError('提交被拒：本次运行包代码的确认凭据无效或启用期已变化');
           }
-          const commitCanWrite =
-            permissionCovered(binding.permissions, dataWritePermission(moduleId)) && effectiveRank >= LEVEL_POLICY.B.rank;
-          const commitCanDelete =
-            permissionCovered(binding.permissions, dataDeletePermission(moduleId)) && effectiveRank >= LEVEL_POLICY.C.rank;
+          if (
+            LEVEL_POLICY[runtime.level].standing &&
+            !this.authorization.hasStandingGrant(runtime.toolRef, runtime.level, runtime.sessionId)
+          ) {
+            throw new IndeterminateExecutionError('提交被拒：本次调用的授权在运行期间已被撤销、过期或启用期已结束');
+          }
+
+          // 只查最初那一包、那一会话。后到的消息不能把本次写入转给另一位发言人。
+          const turn = this.turns.get(this.turnKey(packId, runtime.sessionId));
+          if (!sameConversation(runtime.facts, toolScope(packId, runtime.sessionId, turn))) {
+            throw new IndeterminateExecutionError('提交被拒：运行期间谈话范围或工作场景发生变化');
+          }
 
           // 解析当前挂载集合里的包与模块（不能拿闭包里旧的 pack 对象自比），并现算磁盘与清单哈希。
           const livePack = this.mounts.mounted.find((item) => item.playbook.id === packId);
@@ -5491,24 +5512,13 @@ export class HumanlikeRemakeWorld implements World {
             throw new IndeterminateExecutionError('提交被拒：隔离级别已变为阻断或待重新确认');
           }
 
-          if (willReplace && runState !== undefined) {
-            if (!permissionCovered(binding.permissions, runStateWritePermission(moduleId)) || effectiveRank < LEVEL_POLICY.B.rank) {
-              throw new IndeterminateExecutionError(`runState 提交被拒：当前授权级别不足以写 ${runStateWritePermission(moduleId)}`);
-            }
-            const decl = snapshotDeclaration ?? liveModule.state?.find((s) => s.name === runState.name) ?? (module.state ?? []).find((s) => s.name === runState.name);
-            if (decl === undefined) throw new IndeterminateExecutionError('runState 提交被拒：状态声明不存在');
-            coercedDeclaration = decl;
-            try {
-              const current = makeStateStore(nowMs).readArchive(decl);
-              const currentVersion = current.kind === 'stored' ? current.at : undefined;
-              if (currentVersion !== snapshotVersion) {
-                throw new IndeterminateExecutionError(
-                  `runState 提交被拒：旧值版本已过期（读取时版本 ${String(snapshotVersion ?? '未建档')}，当前 ${String(currentVersion ?? '未建档')}），不覆盖并发写入`,
-                );
-              }
-            } catch (error) {
-              if (error instanceof IndeterminateExecutionError) throw error;
-              throw new IndeterminateExecutionError(`提交前复核状态存档失败：${error instanceof Error ? error.message : String(error)}`);
+          if (runState !== undefined) {
+            // 时间戳精度是毫秒。面板可能在同一毫秒改值，必须同时比较实际读取的值。
+            // 复用入口的可见性检查，期间删除、不可读或已失效的旧快照也不能再交付。
+            const current = readRunStateSnapshot(makeStateStore(nowMs), runState);
+            if (!current.ok) throw new IndeterminateExecutionError(`runState 复核失败：${current.reason}`);
+            if (snapshot === undefined || current.version !== snapshot.version || current.value !== snapshot.value) {
+              throw new IndeterminateExecutionError('runState 提交被拒：旧值版本已变化，不覆盖并发写入');
             }
           }
 
@@ -5518,8 +5528,8 @@ export class HumanlikeRemakeWorld implements World {
               plan = dataSpace.planOps(baseNs, parsedOps.ops, {
                 moduleId,
                 now: nowMs,
-                canWrite: commitCanWrite,
-                canDelete: commitCanDelete,
+                canWrite,
+                canDelete,
                 decide: (action, at) => scopeDecide(action, at),
               });
             } catch (error) {
@@ -5529,12 +5539,12 @@ export class HumanlikeRemakeWorld implements World {
           }
         }
 
-        // ── 预检全部通过，在写权闸内一次落盘 ──
+        // 两份存档各自写入。后一步失败时回报结果未知，不自动重放前一步。
         try {
           this.writeThrough('提交 runState / data', 'implementation-write', () => {
-            if (willReplace && coercedDeclaration !== undefined && coercedValue !== undefined) {
-              const nextAt = Math.max(nowMs, (snapshotVersion ?? 0) + 1);
-              makeStateStore(nextAt).write(coercedDeclaration, coercedValue, undefined, [`runState:${binding.id}`]);
+            if (willReplace && snapshot !== undefined && coercedValue !== undefined) {
+              const nextAt = Math.max(nowMs, (snapshot.version ?? 0) + 1);
+              makeStateStore(nextAt).write(snapshot.declaration, coercedValue, undefined, [`runState:${binding.id}`]);
             }
             if (hasDataOps && plan !== undefined && plan.ok) {
               dataSpace.saveScope(dataScope, plan.nextRecords);
@@ -5550,7 +5560,7 @@ export class HumanlikeRemakeWorld implements World {
 
         if (runState !== undefined && proposal !== undefined && proposal.ok) {
           if (proposal.kind === 'replace') {
-            const text = `状态 ${coercedDeclaration?.name ?? runState.name} 已更新为 ${JSON.stringify(coercedValue)}${coerceNote !== undefined ? `（${coerceNote}）` : ''}`;
+            const text = `状态 ${runState.name} 已更新为 ${JSON.stringify(coercedValue)}${coerceNote !== undefined ? `（${coerceNote}）` : ''}`;
             return { text, ...(dataSummary === undefined ? {} : { dataSummary }) };
           }
           return {
@@ -5715,7 +5725,9 @@ export class HumanlikeRemakeWorld implements World {
             toolId: binding.id,
             level: this.levelOf(binding),
             description: isToolBinding(binding)
-              ? this.implementations.get(binding.implementation)?.description ?? '实现未登记'
+              ? needsRunConfirmation(binding, this.levelOf(binding))
+                ? '包代码的数据权限。模型每次执行还需要单次确认。'
+                : this.implementations.get(binding.implementation)?.description ?? '实现未登记'
               : binding.description,
             permissions: binding.permissions,
           });

@@ -2,7 +2,7 @@
 
 **维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。其中**受控状态替换（`runState`）与每包 data 空间（`context.data`）已按 [#123](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/123) 落地，可在第 2 版 `pack.run` 包中声明使用**；凭据、超时计入宿主剩余时间、模型与联网、常驻模式仍属 [#124](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/124)，尚未实现。规格见 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。
 
-写现行包请看[共享 SDK](../packages/humanlike-playbook-schema/src/sdk.ts)。启用检查只拿到 `panel`；工具调用有 `tool` 和 `args`，并在沙箱内挂载 `context.data` 端口（绑定 `runState` 的工具另有 `state` 键）。工具运行时完整键见 `reviewedSdk().toolRuntimeKeys` 与 `runStateToolKeys`。现行执行器默认限时 10 秒，尚未计入宿主剩余时间。[隔离默认阻断](adr/0010-isolation-default-to-block.md)已生效。
+写现行包请看[共享 SDK](../packages/humanlike-playbook-schema/src/sdk.ts)。启用检查只拿到 `panel`；工具调用有 `tool` 和 `args`，并在执行环境中挂载 `context.data` 端口（绑定 `runState` 的工具另有 `state` 键）。工具运行时完整键见 `reviewedSdk().toolRuntimeKeys` 与 `runStateToolKeys`。现行执行器默认限时 10 秒，尚未计入宿主剩余时间。[隔离默认阻断](adr/0010-isolation-default-to-block.md)已生效。
 
 ## 已定的能力与限制
 
@@ -18,6 +18,8 @@
 壳为上述所有能力记录审计信息，包括结果码、耗时、包与工具标识和必要的回执引用。记录只供本地审计和用户面板查看，SDK 不提供 `context.log`。
 
 壳在安装预览和授权面板列出全部风险操作，作者不能改写警示。类型限制不能充当沙箱。没有可靠隔离时只允许静态预览。按 [#74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74#issuecomment-8086104982) 的分档规则，聊天时用户主动选 worker，仍按 worker 运行，模型调用仍须逐次确认。
+
+例如，模型首次调用带 `runState` 的写入工具，面板先请求 B 级数据授权。用户同意后，下一次调用会请求本次运行包代码的 C 级确认。之后每次执行都要重新确认，B 级数据授权在本次启用期内可复用。已经要求 C 级的工具只用一份单次确认。只回放已有回执时不会再执行代码，也不会消耗新的执行许可。
 
 按 [#122](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/122)，自动流程运行包代码须有用户的[事前明示](adr/0009-pack-code-in-flows-prior-consent.md)，且只有子进程档能运行包代码。选 worker 时，即使用户已明示允许，流程也会跳过运行包代码的那一步，给出回执说明原因，不挂起等待确认。选阻断时不加载包代码。
 
