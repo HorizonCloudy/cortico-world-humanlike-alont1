@@ -48,7 +48,7 @@ import type { DataPlanePort } from './data-plane.ts'
 import type { StateWriteObserver } from './declarative-state.ts'
 import type { RecordIntegrity } from './integrity.ts'
 import type { LoadedPack } from './loader.ts'
-import { ModuleStateStore, type ImplementationState } from './state.ts'
+import { ModuleStateStore, type ImplementationState, type ModuleStateRoot } from './state.ts'
 import type { ModuleManifest } from 'humanlike-playbook-schema'
 
 /** 一次派发的结果：链回执 + 供工具回执使用的摘要。 */
@@ -73,7 +73,7 @@ export interface ModuleEventEnv {
   readonly level: AuthLevel
   /** 本次工具调用声明的权限（binding.permissions / 声明式工具的 permissions）。 */
   readonly permissions: readonly string[]
-  readonly stateRoot: string
+  readonly stateRoot: string | ModuleStateRoot
   readonly dataPlane: DataPlanePort
   readonly integrity?: RecordIntegrity
   readonly now: number

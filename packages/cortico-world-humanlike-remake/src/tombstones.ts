@@ -430,6 +430,35 @@ export class TombstoneLedger {
    * 只有「有密钥、文件可验证、未截断、所有墓碑都验得过」时才放行。
    */
   restoreGate(): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+    const checked = this.restorableEntries();
+    return checked.ok ? { ok: true } : checked;
+  }
+
+  /** 一次同步恢复共用一份经过验证的索引。只暴露查询，不跨恢复缓存，也不暴露条目。 */
+  restoreLookup() {
+    const checked = this.restorableEntries();
+    if (!checked.ok) return checked;
+    const ids = new Set<string>();
+    const contents = new Set<string>();
+    for (const entry of checked.entries) {
+      ids.add(entry.idMac);
+      if (entry.contentMac !== undefined) contents.add(entry.contentMac);
+    }
+    return {
+      ok: true as const,
+      count: checked.entries.length,
+      isSuppressed: ({ id, scope, text }: SuppressionTarget) =>
+        ids.has(this.legacyIdMacOf(id)) ||
+        scopeIdentitiesOf(scope).some((identity) =>
+          ids.has(this.idMacOf(id, identity)) ||
+          (text !== undefined && contents.has(this.contentMacOf(text, identity))),
+        ),
+    };
+  }
+
+  private restorableEntries():
+    | { readonly ok: true; readonly entries: readonly TombstoneEntry[] }
+    | { readonly ok: false; readonly reason: string } {
     if (this.key === undefined) {
       return {
         ok: false,
@@ -450,7 +479,7 @@ export class TombstoneLedger {
           `抑制表里有 ${unverifiable} 条墓碑无法用当前密钥验证：先恢复原来的密钥，再导入数据（顺序：密钥 → 数据）。`,
       };
     }
-    return { ok: true };
+    return { ok: true, entries: file.entries };
   }
 
   status(): TombstoneStatus {

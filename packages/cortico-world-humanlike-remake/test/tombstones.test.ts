@@ -75,6 +75,7 @@ test('换机/丢密钥：不可验证的墓碑让恢复闸拒绝导入', (t) => 
   assert.equal(gate.ok, false);
   if (!gate.ok) assert.match(gate.reason, /无法用当前密钥验证/);
   assert.equal(wrongKey.status().unverifiable, 1);
+  assert.deepEqual(wrongKey.restoreLookup(), gate);
 });
 
 test('没有密钥：记墓碑抛错，恢复闸拒绝', (t) => {
@@ -108,6 +109,7 @@ test('抑制表被截断：恢复闸拒绝', (t) => {
   const gate = reopened.restoreGate();
   assert.equal(gate.ok, false);
   if (!gate.ok) assert.match(gate.reason, /截断/);
+  assert.deepEqual(reopened.restoreLookup(), gate);
 });
 
 test('文件级完整性：签名被改过时整份拒绝（不跳过坏条目）', (t) => {
@@ -122,8 +124,33 @@ test('文件级完整性：签名被改过时整份拒绝（不跳过坏条目�
   const reopened = new TombstoneLedger({ path, key: keyOf(7), integrity });
   assert.notEqual(reopened.status().problem, null);
   assert.equal(reopened.restoreGate().ok, false);
+  assert.deepEqual(reopened.restoreLookup(), reopened.restoreGate());
 });
 
+test('旧档批量恢复只用本次验证过的删除记录，与逐条查询同口径', (t) => {
+  const ledger = new TombstoneLedger({ path: inDir(t), key: keyOf(14) });
+  const scope = { ...SCOPE, pack: 'humanlike-default' };
+  ledger.record({ id: 'm1', text: SECRET_TEXT, scope: SCOPE });
+  ledger.record({ id: 'm2', text: '山雀 落在枝头', scope });
+  const lookup = ledger.restoreLookup();
+  assert.ok(lookup.ok);
+  assert.equal(lookup.count, 2);
+  for (const target of [
+    { id: 'm1', scope },
+    { id: 'm2', scope },
+    { id: 'm3', scope, text: SECRET_TEXT },
+    { id: 'm3', scope, text: ' 山雀  落在枝头 ' },
+    { id: 'm3', scope, text: '新内容' },
+    { id: 'm1', scope: { ...scope, subject: 'u-b' }, text: SECRET_TEXT },
+    { id: 'm1', scope: { ...scope, pack: 'humanlike-other' }, text: SECRET_TEXT },
+  ]) {
+    assert.equal(lookup.isSuppressed(target), ledger.isSuppressed(target).suppressed);
+  }
+  ledger.record({ id: 'm3', scope });
+  const again = ledger.restoreLookup();
+  assert.ok(again.ok);
+  assert.equal(again.isSuppressed({ id: 'm3', scope }), true);
+});
 
 /* ── id 墓碑按作用域绑定（审查 H28） ─────────────────────────── */
 
@@ -165,6 +192,9 @@ test('旧版墓碑（idMac 不带作用域）仍压制：宁可多挡一条也�
   });
   assert.equal(verdict.suppressed, true);
   assert.match(verdict.reason ?? '', /旧版墓碑/);
+  const lookup = ledger.restoreLookup();
+  assert.ok(lookup.ok);
+  assert.equal(lookup.isSuppressed({ id: 'm1', scope: { pack: 'humanlike-other' } }), true);
   assert.deepEqual(ledger.restoreGate(), { ok: true });
 });
 

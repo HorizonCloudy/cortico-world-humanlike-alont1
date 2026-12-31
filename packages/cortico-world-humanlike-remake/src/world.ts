@@ -213,8 +213,10 @@ import {
 import {
   ModuleStateStore,
   migrateLegacyFamilyState,
+  type ModuleStateRoot,
   type StateWriteGuard,
 } from './state.ts';
+import { legacyRecoveryFor } from './legacy-family-recovery.ts';
 import { conversationScopeFacts, type ScopeFacts } from './scope.ts';
 import { SUPPRESSION_FILE, TombstoneLedger, deriveTombstoneKey } from './tombstones.ts';
 import { DeletionCascade } from './deletion.ts';
@@ -1815,8 +1817,18 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /** 模块状态的根目录：附注渲染与工具执行共用同一处，不各拼一次路径。 */
-  private stateRoot(): string {
-    return join(this.opts.dataDir, DATA_NAMESPACE, 'state');
+  private stateRoot(): ModuleStateRoot {
+    return {
+      directory: join(this.opts.dataDir, DATA_NAMESPACE, 'state'),
+      recoveryFor: (moduleId, name) =>
+        legacyRecoveryFor(
+          moduleId,
+          name,
+          this.tombstones,
+          this.clock.wallNow().getTime(),
+          () => !this.baseline.hasRecordedChange('suppression'),
+        ),
+    };
   }
 
   /** 数据集合的根目录：与状态分开命名空间，文件名仍以 World id 开头。 */

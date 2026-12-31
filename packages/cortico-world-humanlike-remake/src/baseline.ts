@@ -149,6 +149,12 @@ export class StartupBaseline {
     return this.current;
   }
 
+  /** 回读旧档前复核单项，包含启动后发生的变化。没有可核对的旧值时不猜。 */
+  hasRecordedChange(item: BaselineItem): boolean {
+    const expected = this.current.state === 'ok' ? this.current.items[item] : this.readValid()?.items[item];
+    return expected !== undefined && this.safeCompute(item) !== expected;
+  }
+
   /** 差异存在时给写点的拒绝原因；没有差异时 undefined。 */
   blockReason(): string | undefined {
     const current = this.current;
