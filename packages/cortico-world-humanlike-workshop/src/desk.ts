@@ -52,6 +52,12 @@ export const EDITOR_PANEL_METHODS = [
   'validateNode',
   'preview',
   'save',
+  'mixSource',
+  'mixHistory',
+  'mixPreview',
+  'mixApply',
+  'mixUndo',
+  'mixExport',
 ] as const
 export const DEVELOPER_PANEL_METHODS = [
   'drafts',
@@ -80,7 +86,7 @@ export const DESK_DRAWER_CONTENT: Readonly<Record<string, string>> = {
   now: '收进来：台面状态行、唯一亮着的卡、压着的其余卡、底栏（草稿目录 / 制作者身份）。',
   waiting: '收进来：工坊 › 账户（登录同意、FFA 授权链接、GitHub 设备码、轮询、登出）。',
   records: '收进来：工坊 › 开发者模式（日志摘要、签名结果、静态测试、审核准备）。',
-  content: '收进来：工坊 › 表单与节点编辑（表单视图、节点视图、未保存改动、校验提示、预览、保存）。',
+  content: '收进来：工坊 › 表单、节点与混搭（编辑、校验、预览、保存、混搭撤销、纯数据导出）。',
   settings: '收进来：工坊 › 状态（启用状态、草稿目录、制作者身份、共享实现）。',
 }
 

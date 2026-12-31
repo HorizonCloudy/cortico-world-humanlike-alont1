@@ -1,0 +1,233 @@
+/** 混搭从 editor RPC 走到实际草稿和分发文件。只使用临时目录，不启动真实宿主。 */
+import assert from 'node:assert/strict'
+import { appendFileSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+import { bundleFiles, packContentHash, parseBundle } from 'humanlike-playbook-schema'
+import { templateFiles } from '../src/index.ts'
+import { filesIn, modulesOf, rpc } from './helpers/common.ts'
+import { writeDraft } from './helpers/draft.ts'
+import { harness } from './helpers/harness.ts'
+import { flush, makePanelContext } from './helpers/panel-ctx.ts'
+import client from '../webui/client.js'
+
+async function setup(t: TestContext) {
+  const h = await harness(t)
+  const target = writeDraft(h.draftsRoot, 'desk', templateFiles('family'))
+  const a = writeDraft(h.draftsRoot, 'terms', [
+    ...templateFiles('minimal').map(file => file.path === 'playbook.yaml'
+      ? { ...file, text: file.text + 'always: always.md\nlicense: MIT\n' }
+      : file),
+    { path: 'always.md', text: '不要带入全局提示。' },
+  ])
+  const b = writeDraft(h.draftsRoot, 'memories', templateFiles('family').map(file =>
+    file.path === 'playbook.yaml' ? { ...file, text: file.text.replace('family-module', 'other-family') } : file))
+  const call = rpc(h.world, 'editor')
+  const mix = (method: string, args: object) => call(method, [args]) as Promise<Record<string, any>>
+  const before = filesIn(target)
+  const from = async (name: string) => {
+    const result = await mix('mixSource', { name })
+    assert.equal(result.ok, true, result.reason)
+    return result
+  }
+  const one = await from('terms')
+  const two = await from('memories')
+  const request = {
+    name: 'desk', expectedHash: packContentHash(before),
+    sources: [
+      { name: 'terms', hash: one.hash, kind: 'pack', selections: [{ from: 'lookup', to: 'gloss' }],
+        panelNames: { 'lookup.enabled': 'gloss.enabled' } },
+      { name: 'memories', hash: two.hash, kind: 'module', selections: [{ from: 'memory', to: 'notes' }] },
+    ],
+  }
+  return { h, target, a, b, before, mix, one, two, request }
+}
+
+test('混搭可以预览后取消、再确认，移走两个来源仍可导出无签名单包，整次撤销还原原文', async t => {
+  const { target, a, b, before, mix, one, request } = await setup(t)
+  assert.equal(one.license, 'MIT')
+  assert.deepEqual(one.modules[0].permissions, ['dictionary.read_current_session'])
+  const show = () => mix('mixPreview', request)
+  const preview = await show()
+  assert.equal(preview.ok, true, preview.reason)
+  assert.deepEqual(preview.blockers, [])
+  assert.ok(preview.previewId)
+  assert.match(preview.changes.join('\n'), /gloss.enabled/)
+  assert.match(preview.manual.join('\n'), /memory/)
+  assert.deepEqual(filesIn(target), before)
+  assert.equal((await mix('mixHistory', { name: 'desk' })).canUndo, false)
+  const again = await show()
+  const operation = { ...request, previewId: again.previewId }
+  assert.equal((await mix('mixApply', operation)).ok, false, '须先核对人工清单')
+  assert.deepEqual(filesIn(target), before)
+  const applied = await mix('mixApply', { ...operation, reviewed: true })
+  assert.equal(applied.ok, true, applied.reason)
+  const files = filesIn(target)
+  assert.equal(applied.digest, packContentHash(files))
+  const modules = modulesOf(files)
+  assert.deepEqual(modules.map(m => m.id), ['memory', 'gloss', 'notes'])
+  assert.equal(modules[1].enabledBy, 'gloss.enabled')
+  assert.ok(!files.some(file => file.path === 'always.md'))
+  const history = await mix('mixHistory', { name: 'desk' })
+  assert.equal(history.canUndo, true)
+  assert.deepEqual(history.mapping.map((r: any) => [r.kind, r.from, r.to]),
+    [['pack', 'lookup', 'gloss'], ['module', 'memory', 'notes']])
+  assert.equal(history.mapping[0].sourceId, one.id)
+  assert.equal(history.mapping[0].sourceVersion, one.version)
+  assert.equal(history.mapping[0].sourceDigest, one.digest)
+  for (const path of [a, b]) rmSync(path, { recursive: true })
+  const current = { name: 'desk', expectedHash: applied.digest }
+  const exported = await mix('mixExport', current)
+  assert.equal(exported.ok, true, exported.reason)
+  const text = readFileSync(exported.file, 'utf8')
+  const result = parseBundle(text)
+  assert.equal(result.ok, true)
+  if (!result.ok) return
+  assert.equal(result.bundle.manifest.signature, undefined)
+  assert.ok(!text.includes(one.digest))
+  assert.doesNotMatch(text, /sourceDigest|derived:|不要带入全局提示/)
+  assert.equal((await mix('mixExport', current)).ok, false, '不覆盖同名分发文件')
+  assert.equal(readFileSync(exported.file, 'utf8'), text)
+  assert.deepEqual(modulesOf(bundleFiles(result.bundle)).map(m => m.id), ['memory', 'gloss', 'notes'])
+  assert.equal((await mix('mixUndo', current)).ok, true)
+  assert.deepEqual(filesIn(target), before)
+  assert.equal((await mix('mixUndo', current)).ok, false)
+})
+
+test('来源、目标或选择在预览后改变时都不能把旧预览写入', async t => {
+  const { target, a, before, mix, request } = await setup(t)
+  const preview = await mix('mixPreview', request)
+  assert.ok(preview.previewId)
+  const confirm = { ...request, previewId: preview.previewId, reviewed: true }
+  const apply = (args: object) => mix('mixApply', args)
+  assert.equal((await apply({ ...confirm, sources: [request.sources[1]] })).ok, false)
+  const prompt = join(a, 'modules/lookup/prompt.md')
+  appendFileSync(prompt, '改过的来源')
+  assert.equal((await apply(confirm)).ok, false)
+  assert.deepEqual(filesIn(target), before)
+  const fresh = await mix('mixSource', { name: 'terms' })
+  request.sources[0].hash = fresh.hash
+  const next = await mix('mixPreview', request)
+  assert.ok(next.previewId)
+  appendFileSync(join(target, 'playbook.yaml'), '# 另一处保存的内容\n')
+  const latest = filesIn(target)
+  assert.equal((await apply({ ...confirm, previewId: next.previewId })).ok, false)
+  assert.deepEqual(filesIn(target), latest)
+  assert.equal((await mix('mixExport', request)).ok, false)
+})
+
+async function openEditor(ctx: ReturnType<typeof makePanelContext>) {
+  client.panels.editor.mount(ctx)
+  await flush()
+  const button = (label: string) => ctx.root.find(el => el.tag === 'button' && (el.textContent || el.label) === label)
+  const click = async (label: string) => {
+    const action = button(label)
+    assert.ok(action, label)
+    assert.ok(!action.disabled, label)
+    await action.onClick?.()
+    await flush()
+  }
+  const input = (label: string) => {
+    const el = ctx.root.find(node => node.getAttribute('aria-label') === label)
+    assert.ok(el, label)
+    return el
+  }
+  return { button, click, input }
+}
+
+test('混搭面板先显示冲突，取消不写入，确认后重开仍能一次撤销', async t => {
+  const { h, before, target } = await setup(t)
+  const panel = () => makePanelContext({ invoke: rpc(h.world, 'editor') })
+  const ctx = panel()
+  const { button, click, input } = await openEditor(ctx)
+  await click('混搭')
+  assert.equal(button('保存'), undefined)
+  assert.equal(button('导出当前纯数据包')?.disabled, false)
+  const source = input('选择来源草稿')
+  source.value = 'memories'
+  await click('添加整包')
+  assert.equal(button('导出当前纯数据包')?.disabled, true)
+  assert.ok(ctx.guards[0]?.())
+  assert.match(ctx.root.text, /必需依赖/)
+  assert.match(ctx.root.text, /可选配合/)
+  await click('预览混搭')
+  assert.match(ctx.root.text, /重名/)
+  assert.equal(button('确认合并'), undefined)
+  input('memories 的 memory 目标编号').onInput?.('notes')
+  await click('预览混搭')
+  assert.match(ctx.root.text, /notes/)
+  assert.equal(button('确认合并')?.disabled, true)
+  await click('取消预览')
+  assert.equal(button('确认合并'), undefined)
+  assert.deepEqual(filesIn(target), before)
+  await click('预览混搭')
+  const review = ctx.checkboxes.filter(c => c.el.text.includes('已核对人工清单')).at(-1)
+  assert.ok(review)
+  review.input.onChange?.('')
+  await click('确认合并')
+  assert.deepEqual(modulesOf(filesIn(target)).map(m => m.id), ['memory', 'notes'])
+  assert.equal(ctx.guards[0]?.(), null)
+  const reopened = await openEditor(panel())
+  await reopened.click('混搭')
+  await reopened.click('撤销整次混搭')
+  await reopened.click('保留当前草稿')
+  assert.equal(modulesOf(filesIn(target)).length, 2)
+  await reopened.click('撤销整次混搭')
+  await reopened.click('确认撤销')
+  assert.deepEqual(filesIn(target), before)
+  assert.equal(reopened.button('撤销整次混搭'), undefined)
+})
+
+test('解决模块和面板的重名后即使工具仍有冲突，也不能继续报旧名重复', async t => {
+  const h = await harness(t)
+  const files = templateFiles('minimal')
+  writeDraft(h.draftsRoot, 'desk', files)
+  writeDraft(h.draftsRoot, 'source', files)
+  const call = rpc(h.world, 'editor')
+  const hash = packContentHash(files)
+  const request = {
+    name: 'desk', expectedHash: hash, sources: [
+      { name: 'source', hash, kind: 'module', selections: [{ from: 'lookup', to: 'gloss' }],
+        panelNames: { 'lookup.enabled': 'gloss.enabled' } },
+    ],
+  }
+  const preview = await call('mixPreview', [request]) as Record<string, any>
+  assert.equal(preview.ok, true, preview.reason)
+  assert.equal(preview.previewId, undefined)
+  assert.match(preview.blockers.join(' '), /工具/)
+  assert.doesNotMatch(preview.blockers.join(' '), /共用模块|共用面板/)
+})
+
+test('同一来源、越界选择、错误映射都不能写入。另存选择会清掉旧的预览和勾选', async t => {
+  const { h, before, target, mix, request } = await setup(t)
+  const source = request.sources[0]
+  for (const sources of [
+    [], [source, source], [{ ...source, name: '../terms' }], [{ ...source, name: 'desk' }],
+    [{ ...source, kind: 'flow' }], [{ ...source, selections: [{ from: 'lookup', to: '../new' }] }],
+    [{ ...source, panelNames: { 'lookup.enabled': '__proto__.foo' } }],
+  ]) {
+    const result = await mix('mixPreview', { ...request, sources })
+    assert.ok(!result.ok && result.reason)
+  }
+  const ctx = makePanelContext({ invoke: rpc(h.world, 'editor') })
+  const { click, input, button } = await openEditor(ctx)
+  await click('混搭')
+  input('选择来源草稿').value = 'memories'
+  await click('添加整包')
+  input('memories 的 memory 目标编号').onInput?.('one')
+  await click('预览混搭')
+  const review = ctx.checkboxes.find(c => c.el.text.includes('已核对人工清单'))
+  assert.ok(review)
+  review.input.onChange?.('')
+  const apply = button('确认合并')
+  assert.ok(apply && !apply.disabled)
+  input('memories 的 memory 目标编号').onInput?.('two')
+  assert.equal(button('确认合并'), undefined)
+  await apply.onClick?.()
+  await click('预览混搭')
+  assert.equal(button('确认合并')?.disabled, true)
+  await click('清空选择')
+  assert.equal(button('导出当前纯数据包')?.disabled, false)
+  assert.equal(ctx.guards[0]?.(), null)
+  assert.deepEqual(filesIn(target), before)
+})

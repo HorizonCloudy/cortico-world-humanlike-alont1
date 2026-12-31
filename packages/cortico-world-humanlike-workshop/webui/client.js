@@ -423,11 +423,242 @@ function nodeEditSignature(edit) {
   return JSON.stringify([edit.file, edit.path, edit.op, edit.from, edit.to, edit.value]);
 }
 
+/** 目标始终是编辑器当前草稿。候选和预览只活在当前视图内，取消时没有要回滚的写入。 */
+function renderMix(ui, body, { target, names, active, dirty, call, write, showOk, showError }) {
+  const sources = new Map();
+  const history = ui.h('div', 'bd-note');
+  const selection = ui.h('div', 'bd-rail');
+  const preview = ui.h('div', 'bd-embedded');
+  let lastMerge;
+  const bar = ui.rowbar();
+  let generation = 0;
+  const button = (text, fn, primary = false) =>
+    ui.button(text, { size: 'sm', ...(primary ? { variant: 'primary' } : {}), onClick: fn });
+  const note = (text) => ui.h('div', 'bd-registry-meta bd-receipt-confirm', text);
+  const destination = { name: target.name, expectedHash: target.hash };
+  const invalidate = () => {
+    generation += 1;
+    preview.replaceChildren();
+    dirty(sources.size);
+  };
+  const read = async (method, payload) => {
+    const result = await call(method, [payload]);
+    if (!result.ok) throw new Error(errorText(result));
+    return result;
+  };
+  const sourceNames = names.filter((name) => name !== target.name);
+  const picker = ui.select({ options: sourceNames, value: sourceNames[0] ?? '' });
+  picker.setAttribute('aria-label', '选择来源草稿');
+  const pickBar = ui.rowbar();
+  const addPack = button('添加整包', () => add('pack'));
+  const addModule = button('选择模块', () => add('module'));
+  pickBar.append(picker, addPack, addModule);
+  body.append(
+    ui.h('h4', null, `合入草稿「${target.name}」`),
+    note('先把来源包导入为其他草稿。添加整包会选中所有模块，可逐项去掉。最多选择 32 份来源。'),
+    note('只合入纯数据模块。来源的全局提示、定时任务、个人设置、凭据和授权都不会带入。'),
+    history,
+    sourceNames.length ? pickBar : ui.placeholder('请先导入或创建另一份草稿，再刷新列表。'),
+    selection, bar, preview,
+  );
+
+  async function add(kind) {
+    const name = picker.value;
+    if (!name || sources.has(name)) return showError('请选择还没有添加的来源。');
+    const mine = ++generation;
+    preview.replaceChildren();
+    const release = ui.disable(picker, addPack, addModule);
+    try {
+      const info = await read('mixSource', { name });
+      if (!active() || mine !== generation) return;
+      const modules = info.modules.map((m) => ({ ...m, chosen: kind === 'pack', to: m.id, group: '' }));
+      sources.set(name, { info, kind, modules, fields: new Map() });
+      const next = sourceNames.find((n) => !sources.has(n));
+      if (next) picker.value = next;
+      paint();
+      showOk(`已添加「${name}」，请核对选中的模块和权限。`);
+    } catch (error) {
+      if (active() && mine === generation) showError(error);
+    } finally {
+      release.dispose();
+    }
+  }
+
+  function textField(label, name, value, update) {
+    const input = ui.input({ value, onInput: (text) => { update(text.trim()); invalidate(); } });
+    input.setAttribute('aria-label', name);
+    return ui.field(label, input);
+  }
+
+  function renderSource({ info, modules, fields }) {
+    const { name, id, version, license } = info;
+    const card = ui.sheet({ title: name });
+    card.el.classList.add('bd-registry-row');
+    const row = ui.rowbar();
+    row.append(ui.pill(`${id} · ${version}`), ui.pill(license || '未声明许可'),
+      button('移除来源', () => { sources.delete(name); paint(); }));
+    card.body.append(row, note(`来源摘要 ${info.digest.slice(0, 12)}…`));
+    if (info.excluded.length) card.body.append(note(`跳过${info.excluded.join('、')}。`));
+    for (const mod of modules) {
+      const flag = ui.checkbox(mod.id, {
+        checked: mod.chosen,
+        onChange: (checked) => { mod.chosen = checked; paint(); },
+      });
+      const section = ui.h('div', 'mix-module bd-registry-row');
+      const dependencies = ui.rowbar();
+      dependencies.append(note(`必需依赖　${mod.requires.join('、') || '无'}`),
+        note(`可选配合　${mod.usesIfActive.join('、') || '无'}`));
+      section.append(flag.el, dependencies, note(`资源　${mod.resources.join('、')}`),
+        note(`权限　${mod.permissions.join('、') || '无'}`));
+      if (mod.conflictGroup) {
+        section.append(note(`原互斥组　${mod.conflictGroup}　优先级　${mod.priority ?? '未设置'}`));
+      }
+      if (mod.timed) section.append(note('这个模块的定时任务将跳过。'));
+      if (mod.chosen) {
+        const keys = ui.rowbar();
+        const prefix = `${name} 的 ${mod.id}`;
+        keys.append(textField('目标编号', `${prefix} 目标编号`, mod.to, (v) => { mod.to = v; }),
+          textField('互斥组（留空沿用原值）', `${prefix} 互斥组`, mod.group, (v) => { mod.group = v; }));
+        section.append(keys);
+      }
+      card.body.append(section);
+    }
+    if (info.panelKeys.length) {
+      const keys = ui.h('details', 'bd-note');
+      keys.append(ui.h('summary', 'bd-rail-title', `面板键改名 · ${info.panelKeys.length} 项`),
+        note('只带入选中模块实际使用的字段和依赖。重名时为不同来源指定不同的键。'));
+      for (const key of info.panelKeys) {
+        keys.append(textField(key, `${name} 的面板键 ${key}`, fields.get(key) ?? key, (v) => {
+          if (v === key) fields.delete(key);
+          else fields.set(key, v);
+        }));
+      }
+      card.body.append(keys);
+    }
+    return card.el;
+  }
+
+  function paint() {
+    invalidate();
+    if (lastMerge) renderHistory(lastMerge);
+    selection.replaceChildren(...[...sources.values()].map(renderSource));
+    bar.replaceChildren();
+    if (!sources.size) return;
+    const count = [...sources.values()].reduce((n, s) => n + s.modules.filter((m) => m.chosen).length, 0);
+    bar.append(ui.pill(`已选 ${count} 个模块`),
+      button('预览混搭', showPreview, true),
+      button('清空选择', () => { sources.clear(); paint(); showOk('已清空选择，保留原稿。'); }));
+  }
+
+  async function showPreview() {
+    const choices = [];
+    for (const [name, source] of sources) {
+      const selections = source.modules.filter((m) => m.chosen).map((m) => ({
+        from: m.id, to: m.to, ...(m.group ? { conflictGroup: m.group } : {}),
+      }));
+      if (!selections.length) return showError(`请在「${name}」勾选模块或移除这个来源。`);
+      choices.push({ name, hash: source.info.hash, kind: source.kind, selections,
+        panelNames: Object.fromEntries(source.fields) });
+    }
+    const request = { ...destination, sources: choices };
+    invalidate();
+    const mine = generation;
+    try {
+      const result = await read('mixPreview', request);
+      if (active() && mine === generation) renderPreview(result, request, mine);
+    } catch (error) {
+      if (active() && mine === generation) showError(error);
+    }
+  }
+
+  function renderPreview(result, request, mine) {
+    const group = (title, lines, blocking = false, folded = false) => {
+      if (!lines.length) return;
+      const part = ui.h('details', 'bd-note');
+      part.open = !folded;
+      part.append(ui.h('summary', 'bd-rail-title', `${title} · ${lines.length} 项`));
+      for (const line of lines) {
+        const item = ui.h('div', 'bd-registry-row bd-receipt-confirm');
+        item.append(blocking ? badLine(ui, line) : ui.h('div', 'bd-rail-line', line));
+        part.append(item);
+      }
+      preview.append(part);
+    };
+    const title = result.blockers.length ? '需要调整后再预览' : '合并预览';
+    if (result.blockers.length) showError('还有未解决的冲突，请检查下方预览。草稿未改变。');
+    else showOk('已生成预览，草稿还未改变。');
+    preview.append(ui.h('h3', null, title));
+    group('待解决', result.blockers, true);
+    group('来源与目标', result.mapping.map((m) => `${m.sourceId} ${m.sourceVersion} · ${m.from} → ${m.to}`));
+    group('新增权限', result.added);
+    group('自动修改的引用', result.changes);
+    group('未带入的内容', result.notes);
+    const headings = { name: '同名', implementation: '同一实现', effect: '写入和发消息', similarity: '功能对照' };
+    for (const [kind, label] of Object.entries(headings)) {
+      const lines = result.findings.filter((f) => f.kind === kind && !f.blocking).map((f) => f.evidence);
+      group(label, lines, false, kind === 'similarity' && lines.length > 1);
+    }
+    group('人工清单 · 原文保留', result.manual);
+    const row = ui.rowbar();
+    if (result.previewId) {
+      let reviewed = !result.manual.length;
+      const apply = button('确认合并', () => {
+        if (!reviewed || mine !== generation) return;
+        return write('mixApply', { ...request, previewId: result.previewId, reviewed });
+      }, true);
+      if (!reviewed) {
+        apply.disabled = true;
+        const check = ui.checkbox('已核对人工清单', {
+          checked: false, onChange: (on) => { reviewed = on; apply.disabled = !on; },
+        });
+        preview.append(check.el);
+      }
+      row.append(apply);
+    }
+    row.append(button('取消预览', () => { invalidate(); showOk('已取消预览，保留原稿和本次选择。'); }));
+    preview.append(row);
+  }
+
+  function renderHistory(result) {
+    lastMerge = result;
+    history.replaceChildren();
+    if (result.mapping.length) {
+      const details = ui.h('details');
+      details.append(ui.h('summary', null, `已合入的来源记录 · ${result.mapping.length} 项`));
+      for (const m of result.mapping) {
+        details.append(note(`${m.sourceId} ${m.sourceVersion} · ${m.sourceDigest.slice(0, 12)}… · ${m.from} → ${m.to}`));
+      }
+      history.append(details);
+    }
+    const row = ui.rowbar();
+    const exportButton = button('导出当前纯数据包', () => {
+      if (!sources.size) return write('mixExport', destination);
+    });
+    exportButton.disabled = sources.size > 0;
+    row.append(exportButton);
+    if (sources.size) row.append(note('请先确认合并或清空选择，再导出已保存的草稿。'));
+    if (result.canUndo && !sources.size) {
+      row.append(button('撤销整次混搭', () => {
+        if (sources.size) return showError('请先清空本次选择，再撤销上次混搭。');
+        row.replaceChildren(note('将恢复上次合并前的全部草稿文件，无法逐个撤销。'),
+          button('确认撤销', () => { if (!sources.size) return write('mixUndo', destination); }),
+          button('保留当前草稿', () => renderHistory(result)));
+      }));
+    }
+    history.append(row);
+  }
+
+  void read('mixHistory', destination).then(
+    (result) => { if (active()) renderHistory(result); },
+    (error) => { if (active()) history.replaceChildren(badLine(ui, String(error))); },
+  );
+}
+
 function mountEditor(ctx) {
   const { ui, root } = ctx;
   const sheet = ui.sheet({
-    title: '表单与节点编辑',
-    desc: '用表单或节点画布改草稿里的 Playbook：两种视图共享同一份草稿与保存通道；改动后由共享校验器即时提示；保存前可预览，未覆盖字段只读标明。',
+    title: '表单、节点与混搭',
+    desc: '用表单或节点画布编辑草稿，也可以从其他草稿选入模块。先预览再保存。',
   });
   root.append(sheet.el);
 
@@ -450,7 +681,8 @@ function mountEditor(ctx) {
   const viewBar = ui.rowbar();
   const formTab = ui.button('表单视图', { size: 'sm', onClick: () => switchView('form') });
   const nodeTab = ui.button('节点视图', { size: 'sm', onClick: () => switchView('node') });
-  viewBar.append(formTab, nodeTab);
+  const mixTab = ui.button('混搭', { size: 'sm', onClick: () => switchView('mix') });
+  viewBar.append(formTab, nodeTab, mixTab);
 
   const body = ui.h('div');
   const previewBody = ui.h('div');
@@ -484,6 +716,9 @@ function mountEditor(ctx) {
   let loadSequence = 0;
   let nodeSequence = 0;
   let saving = false;
+  let draftNames = [];
+  let mixGeneration = 0;
+  let mixPending = 0;
 
   function setReading(reading) {
     // 选草稿可以抢先发起新读取；读完前不允许继续改写旧草稿。
@@ -496,6 +731,8 @@ function mountEditor(ctx) {
   }
 
   function resetDraft(result) {
+    mixGeneration += 1;
+    mixPending = 0;
     current = result;
     edits = new Map();
     removals.clear();
@@ -515,10 +752,11 @@ function mountEditor(ctx) {
     loadSequence += 1;
     resetDraft(null);
   }, { once: true });
-  /** 当前视图：'form' | 'node'；只记在 ctx.memo，不进 Playbook。 */
-  let view = memoGet(ctx, 'editor.view', 'form') === 'node' ? 'node' : 'form';
+  /** 只记打开的页签，重新打开混搭时不恢复旧选择或确认。 */
+  const lastView = memoGet(ctx, 'editor.view', 'form');
+  let view = lastView === 'node' || lastView === 'mix' ? lastView : 'form';
 
-  const pendingCount = () => edits.size + nodeEdits.length + removals.size;
+  const pendingCount = () => edits.size + nodeEdits.length + removals.size + mixPending;
 
   /** 切草稿与刷新都会丢掉未保存改动：先问一句（宿主没有 confirm 时不拦）。 */
   function confirmDiscard() {
@@ -536,10 +774,16 @@ function mountEditor(ctx) {
   );
 
   function switchView(next) {
-    if (next === view) return;
+    if (next === view || viewBar.inert) return;
+    if (next === 'mix' && pendingCount()) {
+      showError('表单或节点还有未保存的改动，请先保存或刷新。');
+      return;
+    }
+    if (view === 'mix' && mixPending && !confirmDiscard()) return;
+    mixPending = 0;
     view = next;
     memoSet(ctx, 'editor.view', next);
-    // 未保存改动不清：两种视图共用同一份草稿与保存通道。
+    // 表单与节点共用未保存改动。混搭单独预览和确认，不能覆盖两边正在编辑的内容。
     render();
     if (pendingCount() > 0) showOk(`已切换视图；${pendingCount()} 处未保存改动仍在。`);
   }
@@ -571,6 +815,7 @@ function mountEditor(ctx) {
       const names = (result.drafts ?? []).map((entry) =>
         typeof entry === 'string' ? entry : entry.name,
       );
+      draftNames = names;
       draftSelect.replaceChildren(
         ...names.map((name) => {
           const option = ui.h('option', null, name);
@@ -625,21 +870,64 @@ function mountEditor(ctx) {
   function render() {
     body.replaceChildren();
     previewBody.replaceChildren();
-    // 只加 / 去 active，不覆盖宿主给的按钮类名。
+    // 同时告诉读屏软件当前选中的视图，保留宿主添加的按钮类名。
     for (const [tab, active] of [
       [formTab, view === 'form'],
       [nodeTab, view === 'node'],
+      [mixTab, view === 'mix'],
     ]) {
-      if (active) tab.classList.add('active');
-      else tab.classList.remove('active');
+      tab.setAttribute('aria-pressed', String(active));
+      for (const cls of ['active', 'is-primary']) {
+        if (active) tab.classList.add(cls);
+        else tab.classList.remove(cls);
+      }
     }
+    const mine = ++mixGeneration;
     if (current === null) return;
+    if (view === 'mix') {
+      actions.replaceChildren();
+      renderMix(ui, body, {
+        target: current, names: draftNames, showOk, showError, call,
+        active: () => mine === mixGeneration,
+        dirty: (n) => { if (mine === mixGeneration) mixPending = n; },
+        write: (method, arg) => { if (mine === mixGeneration) return saveMix(method, arg); },
+      });
+      return;
+    }
+    actions.replaceChildren(previewButton, saveButton);
     if (view === 'node') {
       renderNodeCanvas();
       return;
     }
     renderRepairs();
     for (const section of current.model?.sections ?? []) renderSection(section);
+  }
+
+  async function saveMix(method, arg) {
+    if (saving || body.inert) return;
+    saving = true;
+    setReading(false);
+    const release = ui.disable(draftSelect, refresh);
+    try {
+      const result = await call(method, [arg]);
+      if (ctx.signal?.aborted) return;
+      if (!result.ok) throw new Error(errorText(result));
+      if (method === 'mixExport') {
+        showOk(`已导出当前已保存的纯数据包，未签名。文件在 ${result.file}`);
+      } else {
+        await open(arg.name);
+        if (current?.hash === result.digest) {
+          const done = method === 'mixUndo' ? '已还原合并前的草稿。' : '已合并并保存。可撤销最近一次混搭。';
+          showOk(done + (result.leftoverBackup ? ` 旧备份尚在 ${result.leftoverBackup}` : ''));
+        }
+      }
+    } catch (error) {
+      showError(error);
+    } finally {
+      saving = false;
+      setReading(false);
+      release.dispose();
+    }
   }
 
   function issueText(issue) {
@@ -2424,7 +2712,7 @@ function mountDesk(ctx) {
           deskRailCard(
             ui,
             '工坊是什么',
-            ['用表单或节点编辑草稿，预览通过后再保存。', '改草稿不会自动替换正在运行的包。'],
+            ['用表单或节点编辑草稿，或从其他草稿混搭模块。先预览再保存。', '改草稿不会自动替换正在运行的包。'],
             true,
           ),
         );

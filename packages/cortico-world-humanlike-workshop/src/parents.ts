@@ -14,7 +14,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { PACK_ID_PATTERN, SEMVER_PATTERN, validatePack } from 'humanlike-playbook-schema'
-import type { PackFile, Playbook } from 'humanlike-playbook-schema'
+import type { ModuleManifest, PackFile, Playbook } from 'humanlike-playbook-schema'
 import {
   BUNDLE_ERROR_CODES,
   MAX_BUNDLE_BYTES,
@@ -97,11 +97,11 @@ export function parentCandidateLabel(candidate: ParentCandidate): string {
 const flatten = (files: readonly PackFile[]): PackFile[] => [...files]
 
 type CandidateRead =
-  | { readonly ok: true; readonly candidate: ParentCandidate }
+  | { readonly ok: true; readonly candidate: ParentCandidate; readonly modules: readonly ModuleManifest[] }
   | { readonly ok: false; readonly rejected: ParentRejected }
 
 /** 一组包文件 → 候选：共享校验器 + 元信息 + 内容摘要，三者都从同一份文件算。 */
-function candidateFromFiles(
+export function candidateFromFiles(
   files: readonly PackFile[],
   source: ParentSource,
   path: string,
@@ -123,6 +123,7 @@ function candidateFromFiles(
   const meta = readPackMeta(files)
   return {
     ok: true,
+    modules: validation.modules,
     candidate: {
       id: validation.playbook.id,
       version: validation.playbook.version,
