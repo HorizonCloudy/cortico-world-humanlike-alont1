@@ -66,7 +66,7 @@ async function harness(t: TestContext): Promise<PackHarness> {
 }
 
 let seq = 0;
-function call(h: PackHarness, toolId: string) {
+function call(h: PackHarness, toolId: string, extraArgs: Record<string, unknown> = {}) {
   seq += 1;
   return callExec(
     h.world,
@@ -75,7 +75,7 @@ function call(h: PackHarness, toolId: string) {
       packVersion: VERSION,
       moduleId: MODULE,
       toolId,
-      args: { nonce: seq },
+      args: { ...extraArgs, nonce: seq },
     },
     SESSION_A,
   );
@@ -203,4 +203,26 @@ test('前置拒绝不消费令牌：文件清单哈希在确认后被改动时�
   writeFileSync(codePath, CODE, 'utf8');
   const retried = textOf(await call(h, 'plain_c'));
   assert.match(retried, /plain-ran/, `恢复文件后应凭保留的确认直接执行：${retried}`);
+});
+
+test('前置拒绝不消费令牌：参数超 maxArgsBytes 在消费前被拒，缩小参数换新 operationId 直接执行', async (t) => {
+  const h = await harness(t);
+  // 先在 block 隔离下把 C 级运行确认准备好，再切回 worker 隔离（确保唯一拦截点是参数大小）。
+  await setIso(h, 'block');
+  await call(h, 'plain_c');
+  await confirmLatestPending(h, 'plain_c');
+  assert.equal(await grantsFor(h, 'C'), 1, 'C 级确认已就位');
+  await setIso(h, 'worker');
+
+  const oversized = 'x'.repeat(8000);
+  const refusedResult = await call(h, 'plain_c', { payload: oversized });
+  const refused = textOf(refusedResult);
+  assert.ok(!refused.includes('plain-ran'), `超参数上限不得执行代码：${refused}`);
+  assert.ok(!refused.includes('未知'), `参数拒绝属执行前确定失败：${refused}`);
+  assert.ok(refused.includes('参数') || refused.includes('上限') || refused.includes('字节'), `回执应说明参数/字节上限：${refused}`);
+  assert.equal(await grantsFor(h, 'C'), 1, `参数前置拒绝未执行代码，C 级确认不应被焚毁（grants=${await grantsFor(h, 'C')}）`);
+
+  const retried = textOf(await call(h, 'plain_c'));
+  assert.match(retried, /plain-ran/, `缩小参数换新 operationId 后应凭保留确认直接执行：${retried}`);
+  assert.equal(await grantsFor(h, 'C'), 0, '真正执行后令牌才消耗');
 });
