@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- #115、#118 修复草稿面板把启停默认值冲突列为可删除字段的问题。冲突仍标出两处位置和修改建议，只有真正多余的键可以标记删除。
+
 - #118 支持第 2 版 `startup` / `group` / `usesIfActive` 声明校验与表单字段；`defaultEnabled` 与面板 `default` 冲突、`group` 不一致、合并查环等在保存前报错（`E_STARTUP_SHAPE` / `E_GROUP_CONFLICT` / `E_REQUIRES_CYCLE` 等）并附 `relatedIds` 与修复建议。`workshop_validate` 与 `workshop_debug` 增加弱关联作者提示，调试新增启停意愿段；工具数量与十四项清单不变。
 
 - 更正展开工具的说明。展开不使用开发者模式的签名密钥。手动「签名并打包」会保留原草稿上的派生记录。

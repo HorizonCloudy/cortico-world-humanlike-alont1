@@ -653,12 +653,15 @@ function mountEditor(ctx) {
     if (!problems.length) return;
     const card = ui.sheet({
       title: '需要核对的字段',
-      desc: '这里列出打开草稿时发现的问题。标记后可预览或撤销，保存时才会删除字段和它的内容。',
+      desc: '这里列出打开草稿时发现的问题。只有未知字段可以标记删除，保存前可预览或撤销，保存时连同内容一起删除。',
     });
     body.append(card.el);
     for (const issue of problems) {
       card.body.append(ui.h('div', 'issue', issueText(issue)));
       if (!issue.file || !issue.fieldPath) continue;
+      // 旧版服务端没有操作标志，只在这时按它能处理的两种诊断回退。
+      const removable = issue.canRemoveUnknown ?? (issue.code === 'E_UNKNOWN_FIELD' || issue.code === 'E_TOOL_SHAPE');
+      if (!removable) continue;
       const id = JSON.stringify([issue.file, ...issue.fieldPath]);
       const label = () => removals.has(id) ? '撤销删除' : '标记删除';
       const button = ui.button(label(), {
