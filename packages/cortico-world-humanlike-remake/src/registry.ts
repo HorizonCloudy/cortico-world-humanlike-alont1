@@ -246,6 +246,12 @@ export interface ImplementationResult {
 export interface RegisteredImplementation extends ImplementationInfo {
   readonly id: string;
   readonly description: string;
+  /**
+   * 可选的无副作用前置检查：operation-journal 在焚毁 C 级单次确认令牌之前调用。
+   * 返回非 undefined 的字符串表示前置拒绝（确定失败、不运行代码、不消费令牌）；
+   * 返回 undefined 表示可继续。run 内仍须保留同样的检查作为兜底复核。
+   */
+  preflight?(args: Readonly<Record<string, unknown>>): string | undefined;
   run(args: Readonly<Record<string, unknown>>, ctx: ImplementationContext): Promise<ImplementationResult>;
 }
 
