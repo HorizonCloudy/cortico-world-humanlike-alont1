@@ -2,10 +2,12 @@
 
 ## Unreleased
 
-- #117 五个家族包（humanlike-memory、humanlike-social、humanlike-emotion、humanlike-corpus、humanlike-humanizer）并入默认包 `humanlike-default` 并删除原目录：模块、面板字段与用例并入默认包，panel/tests 校验继续通过第 2 版。旧状态键 `<state>/<旧家族包>/<模块>/` 在新键缺值时只读兜底；升级后先由用户确认新 `packs` 基线（`packs` 摘要变化触发确认入口），确认成功后才把旧状态一次性复制进默认包新键并保留旧档，旧键不删；标记文件 `state/.legacy-family-state-migrated.json` 保证只迁移一次、失败可续做且幂等；`remove` 同时清新旧两处。迁移不写 `config`、不更新基线，`config` 基线项只在确认处按磁盘更新。settings 旧包开关、旧授权键与 `activePack` 旧家族包名不做自动映射，需在面板重新选择/授权。
 - #135 修复自定义旧组合档路径在缺少安全基线时跳过核对的问题。人工重建基线后自动重试待迁移的选择，重新检查旧档签名。
 - #135 切包写入后报错时同步装订台与包列表。卸载已清空选择时提示部分完成，保留包目录和错误原因。宿主保存抛错后按磁盘配置核对是否已写入。
 - #135 迁移受阻时卸载已选包会清除保存的包名，保留手选提示。切包或卸载写入后若基线核对失败，立即同步挂载快照并保留异常。
+
+- #117 五个家族包（humanlike-memory、humanlike-social、humanlike-emotion、humanlike-corpus、humanlike-humanizer）并入默认包 `humanlike-default` 并删除原目录：模块、面板字段与用例并入默认包，panel/tests 校验继续通过第 2 版。旧状态键 `<state>/<旧家族包>/<模块>/` 在新键缺值时只读兜底；升级后先由用户确认新 `packs` 基线（`packs` 摘要变化触发确认入口），确认成功后才把旧状态一次性复制进默认包新键并保留旧档，旧键不删；标记文件 `state/.legacy-family-state-migrated.json` 保证只迁移一次、失败可续做且幂等；`remove` 同时清新旧两处。迁移不写 `config`、不更新基线，`config` 基线项只在确认处按磁盘更新。settings 旧包开关、旧授权键与 `activePack` 旧家族包名不做自动映射，需在面板重新选择/授权。
+- #141 删除整份模块状态时，壳先清旧档再清新档，每次删除前都复核写权。若清除旧档后失去写权，新档会保留，恢复写权后可重试。只有默认包中的五个家族模块会回读旧档，名为 `constructor` 的普通模块也只读自己的状态。
 
 - #116 运行时只挂载当前包。面板切包由宿主保存，卸载后保持空选。移除组合编辑器及旧组合接口。原组合档只读迁移一次，回退旧版时旧档仍优先。升级与回退步骤见 README。
 

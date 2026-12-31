@@ -35,9 +35,8 @@ export const LEGACY_FAMILY_STATE_MARKER = '.legacy-family-state-migrated.json';
 
 /** 旧家族包模块在旧命名空间里的 `<包 id>/<模块 id>`；不属于这五个模块时 undefined。 */
 export function legacyFamilyNamespaceOf(packId: string, moduleId: string): string | undefined {
-  if (packId !== DEFAULT_PACK_ID) return undefined;
-  const legacyPackId = LEGACY_FAMILY_PACK_IDS[moduleId];
-  return legacyPackId === undefined ? undefined : `${legacyPackId}/${moduleId}`;
+  if (packId !== DEFAULT_PACK_ID || !Object.hasOwn(LEGACY_FAMILY_PACK_IDS, moduleId)) return undefined;
+  return `${LEGACY_FAMILY_PACK_IDS[moduleId]}/${moduleId}`;
 }
 
 /**
@@ -121,12 +120,16 @@ export class ModuleStateStore implements ImplementationState {
 
   /** 删除一份状态：与写入同一道守卫；文件不存在不算失败；新旧两处一起清，避免旧键复活。 */
   remove(name: string): void {
-    const blocked = this.guard();
-    if (blocked !== undefined) throw new Error(`删除模块状态被拒：${blocked}`);
     // 先清旧档再删新键：旧档删不掉时异常抛出，新键仍在，读路径不会回退到旧值。
     const legacyPath = this.legacyPathOf(name);
-    if (legacyPath !== undefined) rmSync(legacyPath, { force: true });
-    rmSync(this.pathOf(name), { force: true });
+    if (legacyPath !== undefined) this.removeFile(legacyPath);
+    this.removeFile(this.pathOf(name));
+  }
+
+  private removeFile(path: string): void {
+    const blocked = this.guard();
+    if (blocked !== undefined) throw new Error(`删除模块状态被拒：${blocked}`);
+    rmSync(path, { force: true });
   }
 }
 
