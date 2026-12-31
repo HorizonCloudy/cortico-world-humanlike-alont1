@@ -359,6 +359,7 @@ export class OperationJournal {
       try {
         refusal = implementation.preflight(args);
       } catch (error) {
+        if (error instanceof ImplementationArgError) return this.rejectArgs(base, error);
         refusal = `前置检查未通过：${messageOf(error)}`;
       }
       if (refusal !== undefined) {
@@ -439,9 +440,7 @@ export class OperationJournal {
       // ImplementationArgError 的契约是「在任何副作用之前抛出」（见 registry.ts）；
       // 调用已中止时无法确认，按结果未知处理。
       if (error instanceof ImplementationArgError && !isAborted(signal)) {
-        const message = `参数不合法：${error.message}`;
-        this.settle('failed', base, message, message);
-        return execRejection(message);
+        return this.rejectArgs(base, error);
       }
       this.settleUnknown(base, `实现执行失败（${messageOf(error)}）`);
       return execFailure(unknownResultText(`实现执行失败（${messageOf(error)}）`));
@@ -465,6 +464,13 @@ export class OperationJournal {
       return execFailure(unknownResultText(reason));
     }
     return { text };
+  }
+
+  /** 预检和执行前复核共用同一条参数拒绝回执。 */
+  private rejectArgs(base: ReceiptBase, error: ImplementationArgError): ToolOutcome {
+    const message = `参数不合法：${error.message}`;
+    this.settle('failed', base, message, message);
+    return execRejection(message);
   }
 
   /**

@@ -87,8 +87,11 @@ interface PackPreflightOk {
 
 type PackPreflight = PackPreflightOk | { readonly ok: false; readonly reason: string };
 
-/** 隔离、入口、状态快照与文件清单四项前置检查：全同步、无副作用、不启动包代码。 */
+/** 参数、隔离、入口、状态快照与文件清单的同步检查，不启动包代码。 */
 function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, unknown>>): PackPreflight {
+  const bytesProblem = argsBytesProblem(args, env.limits.maxArgsBytes);
+  if (bytesProblem !== undefined) throw new ImplementationArgError(bytesProblem);
+
   const choice = env.isolation();
   if (choice.level === 'block' || choice.needsPrompt) {
     return {
@@ -136,9 +139,6 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
       return pre.ok ? undefined : pre.reason;
     },
     run: async (args) => {
-      const bytesProblem = argsBytesProblem(args, env.limits.maxArgsBytes);
-      if (bytesProblem !== undefined) throw new ImplementationArgError(bytesProblem);
-
       // 兜底复核：令牌可能在上一轮 preflight 之后才被消费，run 内仍再查一次再启动。
       const pre = preflightPackCode(env, args);
       if (!pre.ok) return { text: pre.reason, failed: true };
