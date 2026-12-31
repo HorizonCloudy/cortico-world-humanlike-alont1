@@ -132,6 +132,8 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
     // 预审表里也没有这个 id，requiredLevelOf 因此判 C：每次调用都要确认。
     permissions: [],
     preflight: (args) => {
+      const bytesProblem = argsBytesProblem(args, env.limits.maxArgsBytes);
+      if (bytesProblem !== undefined) return `参数不合法：${bytesProblem}`;
       const pre = preflightPackCode(env, args);
       return pre.ok ? undefined : pre.reason;
     },
