@@ -1826,7 +1826,7 @@ export class HumanlikeRemakeWorld implements World {
           name,
           this.tombstones,
           this.clock.wallNow().getTime(),
-          () => !this.baseline.hasRecordedChange('suppression'),
+          () => this.baseline.matchesVerifiedItem('suppression'),
         ),
     };
   }

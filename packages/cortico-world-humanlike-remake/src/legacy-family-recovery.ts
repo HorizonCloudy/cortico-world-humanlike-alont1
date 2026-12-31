@@ -4,9 +4,18 @@
  */
 import { readCorpusArchive, sourceDataScopeOf, tagLegacyScopes } from './implementations/corpus/store.ts';
 import { CORPUS_STATE_NAME } from './implementations/corpus/types.ts';
+import {
+  deleteMemory as deleteEmotionMemory,
+  emptyEmotionData,
+  memoryDataScopeOf,
+  personDataScopeOf,
+  readEmotionArchive,
+} from './implementations/emotion/store.ts';
+import { EMOTION_STATE_NAME } from './implementations/emotion/types.ts';
 import { rebuildDerived } from './implementations/memory/relations.ts';
 import { recordScopeOf } from './implementations/memory/scope.ts';
 import { MEMORY_STATE_NAME, deleteMemory, deletePerson, readMemoryArchive } from './implementations/memory/store.ts';
+import { legacyEntryScopeOf } from './implementations/scope-bridge.ts';
 import { DEFAULT_PACK_ID } from './presets.ts';
 import type { LegacyRecovery } from './state.ts';
 import type { SuppressionTarget, TombstoneLedger } from './tombstones.ts';
@@ -73,6 +82,41 @@ function recoverMemory(value: unknown, tombstones: DeletionCheck, now: number): 
   return data;
 }
 
+function recoverEmotion(value: unknown, tombstones: DeletionCheck, now: number): unknown {
+  const { data } = readEmotionArchive(value);
+  const blocked = data.memories.filter((memory) => {
+    // 情绪回捞只按编号和范围核对，同一句归因可用于多条记忆。
+    const { id } = memory;
+    if (tombstones.isSuppressed({ id, scope: memoryDataScopeOf(memory, DEFAULT_PACK_ID) })) return true;
+    if (memory.scope !== undefined) return false;
+    // 早期档案没有范围轴。面板删除按人物、群或包级记账，不像工具还参考 channel。
+    const scope = memory.personId !== undefined
+      ? personDataScopeOf({ id: memory.personId }, DEFAULT_PACK_ID)
+      : legacyEntryScopeOf(DEFAULT_PACK_ID, { groupId: memory.groupId });
+    return tombstones.isSuppressed({ id, scope });
+  });
+  if (blocked.length === 0) return value;
+
+  // 旧凭据不区分逐条和按人删除。只清除记忆全部命中的人物，保留无关人物的独立感受。
+  const missingPeople = new Set<string>();
+  for (const memory of blocked) {
+    deleteEmotionMemory(data, memory.id, now);
+    if (memory.personId === undefined) continue;
+    missingPeople.add(memory.personId);
+    const person = data.people[memory.personId];
+    if (person?.lastWhy === memory.why) delete person.lastWhy;
+  }
+  for (const memory of data.memories) {
+    if (memory.personId !== undefined) missingPeople.delete(memory.personId);
+  }
+  for (const id of missingPeople) delete data.people[id];
+  // 所有记忆和人物都已清空时，不从旧档带回总体八轴和调节日志，也不复用编号。
+  if (data.memories.length === 0 && Object.keys(data.people).length === 0) {
+    return { ...emptyEmotionData(), nextId: data.nextId };
+  }
+  return data;
+}
+
 /** 读旧兜底与补迁移共用一份规则。没有删除记录时不额外解析旧档。 */
 export function legacyRecoveryFor(
   moduleId: string,
@@ -83,11 +127,15 @@ export function legacyRecoveryFor(
 ): LegacyRecovery | undefined {
   const memory = moduleId === 'memory' && name === MEMORY_STATE_NAME;
   const corpus = moduleId === 'corpus' && name === CORPUS_STATE_NAME;
-  if (!memory && !corpus) return undefined;
-  if (!matchesBaseline()) throw new Error('旧档恢复被拒：删除记录与启动基线不一致，请先恢复正确的删除记录。');
+  const emotion = moduleId === 'emotion' && name === EMOTION_STATE_NAME;
+  if (!memory && !corpus && !emotion) return undefined;
+  if (!matchesBaseline()) {
+    throw new Error('旧档恢复被拒：启动基线不可验证或删除记录与启动基线不一致。请先核对基线、密钥和删除记录，恢复后重启。');
+  }
   const gate = tombstones.restoreLookup();
   if (!gate.ok) throw new Error(`旧档恢复被拒：${gate.reason}`);
   if (gate.count === 0) return undefined;
+  if (emotion) return (value) => recoverEmotion(value, gate, now);
   return memory
     ? (value) => recoverMemory(value, gate, now)
     : (value) => recoverCorpus(value, gate);

@@ -410,3 +410,59 @@ test('删除记录曾经存在又丢失：运行中和重启后都不从旧档�
   const restored = await startAgain(t, h);
   assert.deepEqual(await restored.webUi().invoke!('memory', 'search', ['']), []);
 });
+
+test('运行时丢失基线也要复核，当前新档优先，恢复原基线后才回读旧档', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '午饭后去湖边散步。' });
+  const archive = keepOldCopy(h.stateRoot, 'memory');
+  const path = join(h.dataDir, 'humanlike-remake', 'baseline.json');
+  const valid = readFileSync(path);
+  rmSync(path);
+  const list = async () => memoryPanel(h, 'search', ['']);
+  assert.match(JSON.stringify(await list()), /湖边散步/);
+  archive.loseCurrent();
+  await assert.rejects(list, /旧档恢复被拒/);
+  archive.assertReadOnly();
+  writeFileSync(path, valid);
+  assert.match(JSON.stringify(await list()), /湖边散步/);
+  archive.assertReadOnly();
+});
+
+for (const problem of ['缺失', '损坏'] as const) {
+  test(`启动基线${problem}时，即使旧删除记录可验证也拒绝恢复和补迁移`, async (t) => {
+    const h = await memoryHarness(t);
+    await memoryAskPrivate(h, '在吗');
+    await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '潮水涨到了石阶。' });
+    const archive = keepOldCopy(h.stateRoot, 'memory');
+    await memoryPanel(h, 'remove', ['m1']);
+    await h.world.stop();
+    archive.loseCurrent();
+    const dir = join(h.dataDir, 'humanlike-remake');
+    const baseline = join(dir, 'baseline.json');
+    const suppression = join(dir, SUPPRESSION_FILE);
+    const good = { baseline: readFileSync(baseline), suppression: readFileSync(suppression) };
+    const integrity = new RecordIntegrity(resolveIntegrityKey({ dataDir: h.dataDir }));
+    const empty = integrity.sign({
+      version: 1, entries: [], integrity: { version: 1 as const, algorithm: 'hmac-sha256' as const },
+    });
+    assert.equal(integrity.verify(empty), 'ok');
+    writeFileSync(suppression, JSON.stringify(empty));
+    if (problem === '缺失') rmSync(baseline);
+    else writeFileSync(baseline, '{');
+
+    const restarted = await startAgain(t, h);
+    const list = async () => restarted.webUi().invoke!('memory', 'search', ['']);
+    await assert.rejects(list, /旧档恢复被拒/);
+    archive.assertReadOnly();
+    assert.equal(existsSync(join(h.stateRoot, LEGACY_FAMILY_STATE_MARKER)), false);
+    await restarted.stop();
+
+    writeFileSync(suppression, good.suppression);
+    writeFileSync(baseline, good.baseline);
+    const restored = await startAgain(t, h);
+    assert.deepEqual(await restored.webUi().invoke!('memory', 'search', ['']), []);
+    assert.doesNotMatch(readFileSync(archive.primary, 'utf8'), /潮水/);
+    assert.deepEqual(readFileSync(archive.legacy), archive.old);
+  });
+}

@@ -149,10 +149,12 @@ export class StartupBaseline {
     return this.current;
   }
 
-  /** 回读旧档前复核单项，包含启动后发生的变化。没有可核对的旧值时不猜。 */
-  hasRecordedChange(item: BaselineItem): boolean {
-    const expected = this.current.state === 'ok' ? this.current.items[item] : this.readValid()?.items[item];
-    return expected !== undefined && this.safeCompute(item) !== expected;
+  /** 回读旧档也必须有可验证的基线。重读磁盘，不能只相信启动时留在内存里的快照。 */
+  matchesVerifiedItem(item: BaselineItem): boolean {
+    const expected = this.readValid()?.items[item];
+    if (typeof expected !== 'string') return false;
+    if (this.current.state === 'ok' && this.current.items[item] !== expected) return false;
+    return this.safeCompute(item) === expected;
   }
 
   /** 差异存在时给写点的拒绝原因；没有差异时 undefined。 */
