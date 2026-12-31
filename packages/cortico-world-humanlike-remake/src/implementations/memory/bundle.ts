@@ -9,6 +9,7 @@
  *   并在回执里如实分开报告「恢复了什么 / 重建了什么」；
  * - 旧版没有 format 的 `version: 2` 只按 records 子集兼容，明确标记 legacy，不假装全量。
  */
+import type { SuppressionPort } from '../../data-plane.ts';
 import { isRecord } from '../../util.ts';
 import { legacyScopeOf } from '../../scope.ts';
 import { scopeWithPack, type ScopeDescriptor, type ScopeExportManifest } from 'humanlike-playbook-schema';
@@ -18,6 +19,7 @@ import { REVIEW_MAX } from './review.ts';
 import {
   MEMORY_MAX_RECORDS,
   MEMORY_TOMBSTONE_CAP,
+  allocateMemoryId,
   edgeTouches,
   newMemoryRecord,
   recordFieldsOf,
@@ -141,10 +143,7 @@ interface ImportOptions {
    * 抑制表：删除过的正文不能再借旧备份回来。
    * 恢复闸不过（换机/丢密钥/截断/文件损坏）时整次导入拒绝。
    */
-  readonly suppression?: {
-    isSuppressed(record: { readonly id: string; readonly text: string; readonly scope: ScopeDescriptor }): boolean;
-    restoreGate(): { readonly ok: true } | { readonly ok: false; readonly reason: string };
-  };
+  readonly suppression?: SuppressionPort;
 }
 
 interface ImportReport {
@@ -283,12 +282,13 @@ export function importMemoryBundle(
       skipped += 1;
       continue;
     }
-    const keepId = /^m\d+$/.test(originalId) && !takenIds.has(originalId);
-    const id = keepId ? originalId : `m${data.nextId}`;
+    const numeric = Number.parseInt(originalId.slice(1), 10);
+    // 保留原号后，至少还要能分配一次并安全推进计数器。
+    const keepId = /^m\d+$/.test(originalId) && Number.isSafeInteger(numeric + 2) && !takenIds.has(originalId);
+    const id = keepId ? originalId : allocateMemoryId(data, dataScope, options.suppression, takenIds);
     if (keepId) {
-      data.nextId = Math.max(data.nextId, Number.parseInt(originalId.slice(1), 10) + 1);
+      data.nextId = Math.max(data.nextId, numeric + 1);
     } else {
-      data.nextId += 1;
       renamed.set(originalId, id);
     }
     takenIds.add(id);
