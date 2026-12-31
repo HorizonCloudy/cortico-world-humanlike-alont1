@@ -101,7 +101,7 @@ export interface DraftFormRead {
   readonly name: string
   readonly hash: string
   readonly files: readonly { readonly path: string; readonly bytes: number }[]
-  readonly issues: readonly ValidationIssue[]
+  readonly issues: readonly (ValidationIssue & { readonly canRemoveUnknown?: boolean })[]
   readonly model: FormModel
   readonly nodeModel: NodeModel
 }
@@ -237,7 +237,8 @@ export function readDraftForm(paths: WorkshopPaths, name: unknown): DraftFormRea
     name: checked,
     hash: packContentHash(read.files),
     files: read.files.map((file) => ({ path: file.path, bytes: utf8Length(file.text) })),
-    issues: validation.ok ? [] : validation.issues,
+    issues: validation.ok ? [] : validation.issues.map(issue =>
+      issue.fieldPath ? { ...issue, canRemoveUnknown: canRemoveUnknown(issue) } : issue),
     model: buildFormModel(read.files),
     nodeModel: buildNodeModel(read.files),
   }
@@ -685,6 +686,12 @@ type AppliedBatch =
   | { readonly ok: true; readonly files: PackFile[] }
   | { readonly ok: false; readonly problems: readonly EditorProblem[] }
 
+/** 问题的定位不代表允许删除。读取、预览与保存共用同一份未知字段判据。 */
+function canRemoveUnknown(issue: ValidationIssue): issue is ValidationIssue & { file: string; fieldPath: NodePath } {
+  return (issue.code === ERROR_CODES.UNKNOWN_FIELD || issue.code === ERROR_CODES.TOOL_SHAPE)
+    && !!issue.file && !!issue.fieldPath
+}
+
 /** 只按这份原稿的校验结果生成删除操作，不把浏览器传来的字符串当作路径。 */
 function removeUnknownFields(files: readonly PackFile[], keys: unknown): AppliedBatch | EditorFailure {
   if (!Array.isArray(keys)) {
@@ -700,8 +707,7 @@ function removeUnknownFields(files: readonly PackFile[], keys: unknown): Applied
   const validation = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS })
   const removals: SourceEdit[] = []
   for (const issue of validation.ok ? [] : validation.issues) {
-    if (issue.code !== ERROR_CODES.UNKNOWN_FIELD && issue.code !== ERROR_CODES.TOOL_SHAPE) continue
-    if (!issue.file || !issue.fieldPath) continue
+    if (!canRemoveUnknown(issue)) continue
     if (requested.delete(JSON.stringify([issue.file, ...issue.fieldPath]))) {
       removals.push({ file: issue.file, path: issue.fieldPath, op: 'remove' })
     }

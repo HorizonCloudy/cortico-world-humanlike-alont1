@@ -251,10 +251,7 @@ test('表单删除列表首键、数字键与空键：未编辑的长编号、�
   assert.equal((await call('read', [{ name }]) as { issues: unknown[] }).issues.length, 0)
 })
 
-test('普通表单显示修改建议，标记删除可撤销，切换视图后仍能预览、保存与重开', async t => {
-  const h = await seeded(t)
-  const before = rootText(h, 'alpha') + 'flowz: []\nx-note: keep\n'
-  writeFileSync(join(h.draftsRoot, 'alpha', 'playbook.yaml'), before)
+async function openEditor(h: Harness) {
   const ctx = makePanelContext({ invoke: rpc(h.world, 'editor') })
   const click = async (label: string) => {
     const button = ctx.root.find(el => el.tag === 'button' && (el.textContent || el.label) === label)
@@ -264,6 +261,44 @@ test('普通表单显示修改建议，标记删除可撤销，切换视图后�
   }
   client.panels.editor.mount(ctx)
   await flush()
+  return { ctx, click }
+}
+
+test('普通表单保留启动冲突的定位和建议，只能标记删除同名的含点未知键', async t => {
+  const h = await harness(t)
+  const name = 'startup'
+  const file = 'modules/lookup/module.yaml'
+  const startup = 'startup: { mode: optional, defaultEnabled: false } # 保留\n'
+  const typo = 'startup.defaultEnabled: 顶层未知键\n'
+  const files = templateFiles('minimal').map(item =>
+    item.path === file ? { ...item, text: item.text + startup + typo } : item)
+  const dir = writeDraft(h.draftsRoot, name, files)
+  const original = filesIn(dir)
+  const call = rpc(h.world, 'editor')
+  const removeUnknown = [JSON.stringify([file, 'startup', 'defaultEnabled'])]
+  for (const method of ['preview', 'save']) {
+    const result = await call(method, [{ name, expectedHash: packContentHash(original), removeUnknown }]) as RpcFailure
+    assert.equal(result.code, 'E_EDITOR_ARG', method)
+  }
+
+  const { ctx, click } = await openEditor(h)
+  assert.match(ctx.root.text, /E_STARTUP_SHAPE.*startup › defaultEnabled.*panel\/fields\.yaml.*lookup\.enabled\.default.*改成同一个布尔值/)
+  const buttons = ctx.root.findAll(el => el.tag === 'button' && el.textContent === '标记删除')
+  assert.deepEqual(buttons.map(button => button.getAttribute('aria-label')), [`标记删除 · ${file} · startup.defaultEnabled`])
+  await click('标记删除')
+  await click('预览（不落盘）')
+  assert.match(ctx.root.text, /预览：1 处问题.*E_STARTUP_SHAPE/)
+  assert.equal(ctx.root.find(el => el.tag === 'pre')?.text, files.find(item => item.path === file)?.text.replace(typo, ''))
+  await click('保存')
+  assert.match(ctx.root.text, /E_BUNDLE_PACK/)
+  assert.deepEqual(filesIn(dir), original)
+})
+
+test('普通表单显示修改建议，标记删除可撤销，切换视图后仍能预览、保存与重开', async t => {
+  const h = await seeded(t)
+  const before = rootText(h, 'alpha') + 'flowz: []\nx-note: keep\n'
+  writeFileSync(join(h.draftsRoot, 'alpha', 'playbook.yaml'), before)
+  const { ctx, click } = await openEditor(h)
   assert.match(ctx.root.text, /playbook.yaml.*flowz.*核对字段拼写/)
   await click('标记删除')
   assert.match(ctx.guards[0]() ?? '', /未保存/)
