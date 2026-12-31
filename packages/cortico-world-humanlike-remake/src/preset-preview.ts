@@ -2,9 +2,9 @@
  * 预设切换的只读预览：工具、数据留存、网络与后台行为的增减。
  * 不写设置，也不改任何开关；令牌由壳在 RPC 层补上。
  */
+import { HUMANIZER_MODULE_ID } from './implementations/humanizer.ts';
 import {
   presetExemptOf,
-  presetPolicy,
   selectModules,
   toolBlockedByPreset,
   type PolicyTool,
@@ -36,15 +36,15 @@ interface PreviewPack {
   }[];
 }
 
-const toolIdsOf = (pack: PreviewPack, modules: Readonly<Record<string, boolean>>, preset: PresetName): Set<string> => {
-  const ids = new Set<string>();
+const toolsOf = (pack: PreviewPack, modules: Readonly<Record<string, boolean>>, preset: PresetName) => {
+  const tools = new Map<string, PolicyTool>();
   for (const module of pack.modules) {
     if (modules[module.id] !== true) continue;
     for (const tool of module.tools) {
-      if (toolBlockedByPreset(preset, tool) === undefined) ids.add(tool.id);
+      if (toolBlockedByPreset(preset, tool) === undefined) tools.set(tool.id, tool);
     }
   }
-  return ids;
+  return tools;
 };
 
 /**
@@ -70,42 +70,59 @@ export function previewPreset(
     if (before[moduleId] && !after[moduleId]) disabled.push(moduleId);
   }
 
-  const beforeTools = toolIdsOf(pack, before, from);
-  const afterTools = toolIdsOf(pack, after, to);
-  const toolsAdded = [...afterTools].filter((id) => !beforeTools.has(id)).sort();
-  const toolsRemoved = [...beforeTools].filter((id) => !afterTools.has(id)).sort();
+  const beforeTools = toolsOf(pack, before, from);
+  const afterTools = toolsOf(pack, after, to);
+  const toolsAdded = [...afterTools.keys()].filter((id) => !beforeTools.has(id)).sort();
+  const toolsRemoved = [...beforeTools.keys()].filter((id) => !afterTools.has(id)).sort();
 
-  const policyBefore = presetPolicy(from);
-  const policyAfter = presetPolicy(to);
+  // 策略相同，模块选择也可能不同。只解释工具清单中实际增减的能力，不推断授权状态。
   const network: string[] = [];
-  if (policyBefore.web !== policyAfter.web) {
-    network.push(
-      policyAfter.web
-        ? '联网查词（learn_query）恢复可用；仍需 B 级单独授权，默认不授予。'
-        : '联网查词（learn_query）在此预设下不可用；不会自动查询，也不会继承旧授权。',
-    );
-  }
-  if (policyBefore.local !== policyAfter.local) {
-    network.push(
-      policyAfter.local
-        ? '本机观察（real_env / real_desk）恢复可用；仍是 C 级逐次确认。'
-        : '本机观察（real_env / real_desk）在此预设下不可用。',
-    );
-  }
   const background: string[] = [];
-  if (policyBefore.proactive !== policyAfter.proactive) {
-    background.push(
-      policyAfter.proactive
-        ? '主动联系与闲置唤醒恢复可用；仍需 B 级授权，并受静默时段、间隔与额度限制。'
-        : '主动联系与闲置唤醒在此预设下停用；已登记的意图不会再发送。',
-    );
+  const describeTools = (ids: readonly string[], tools: ReadonlyMap<string, PolicyTool>, added: boolean) => {
+    const names = (...permissions: string[]) =>
+      ids.filter((id) => tools.get(id)?.permissions.some((p) => permissions.includes(p))).join('、');
+    const online = names('network.search', 'network.fetch');
+    if (online) {
+      network.push(
+        added
+          ? `新增可联网工具（${online}）。切换预设不会联网，调用时仍需相应授权。`
+          : `移除可联网工具（${online}）。`,
+      );
+    }
+    const local = names('local.env', 'local.window');
+    if (local) {
+      network.push(
+        added
+          ? `本机观察（${local}）恢复可用，仍需 C 级逐次确认。`
+          : `本机观察（${local}）在此预设下不可用。`,
+      );
+    }
+    const proactive = names('proactive.contact');
+    if (proactive) {
+      background.push(
+        added
+          ? `主动联系工具（${proactive}）恢复可用，仍需 B 级授权，并受静默时段、间隔与额度限制。`
+          : `主动联系工具（${proactive}）在此预设下停用，通过这些工具登记的意图将不再发送。`,
+      );
+    }
+    const collect = names('state.write.voice');
+    if (collect) {
+      background.push(
+        added
+          ? `口风采集（${collect}）恢复可申请，仍需 B 级单独确认，不自动采集。`
+          : `口风采集（${collect}）在此预设下不可用。`,
+      );
+    }
+  };
+  describeTools(toolsAdded, afterTools, true);
+  describeTools(toolsRemoved, beforeTools, false);
+
+  // 口风校准没有工具。壳在它挂载时维护档案，恢复后从上次进度继续统计。
+  if (enabled.includes(HUMANIZER_MODULE_ID)) {
+    background.push('口风校准会在后台统计角色自己的发言，不保存原文。已有档案时可能补计暂停期间的发言。');
   }
-  if (policyBefore.collect !== policyAfter.collect) {
-    background.push(
-      policyAfter.collect
-        ? '口风采集（voice_collect）恢复可申请；仍是 B 级单独确认，不自动采集。'
-        : '口风采集（voice_collect）在此预设下不可用；不自动收集聊天。',
-    );
+  if (disabled.includes(HUMANIZER_MODULE_ID)) {
+    background.push('口风校准将暂停后台统计，已有档案保留。恢复后可能补计暂停期间的发言。');
   }
 
   const retention = [
