@@ -9,9 +9,9 @@ import {
   truncateText,
   type ModuleManifest,
   type PackFile,
-  type RuleAction,
 } from 'humanlike-playbook-schema'
 import { findFile } from './pack-files.ts'
+import { visitActions } from './mix-references.ts'
 
 export interface MixAnalysisSource {
   readonly key: string
@@ -25,6 +25,7 @@ export interface MixAnalysisSource {
 export interface MixFinding {
   readonly kind: 'name' | 'implementation' | 'similarity' | 'effect'
   readonly blocking: boolean
+  readonly needsReview?: boolean
   readonly evidence: string
   readonly modules: readonly string[]
 }
@@ -170,23 +171,10 @@ function details(x: Item): string {
 
 /** 只做静态对照，不对自然语言打分，也不把两个模块都用 always 当成判重证据。 */
 function compare(items: readonly Item[]): MixFinding[] {
-  const out: MixFinding[] = []
-  const limit = 12
-  for (const [i, a] of items.entries()) {
-    for (let j = i + 1; j < items.length; j++) {
-      const b = items[j]
-      if (a.source === b.source) continue
-      if (out.length === limit) {
-        out.push({ kind: 'similarity', blocking: false, modules: [], evidence: `只展示前 ${limit} 组对照。可缩小选择范围查看其余模块。` })
-        return out
-      }
-      out.push({
-        kind: 'similarity', blocking: false, modules: [a.module.id, b.module.id],
-        evidence: `${details(a)}\n${details(b)}`,
-      })
-    }
-  }
-  return out
+  // 每个模块列一次，读者可直接对照任意两项，不会因为目标清单过长漏掉后面的模块。
+  return items.map(owner => ({
+    kind: 'similarity', blocking: false, modules: [owner.module.id], evidence: details(owner),
+  }))
 }
 
 /** 状态与集合按模块隔离。事件名在整个包内唯一，只有发出动作算写入，订阅本身不算。 */
@@ -200,28 +188,22 @@ function writes(items: readonly Item[]): MixFinding[] {
       group.push({ owner, detail: `${label(owner)} 的${origin}${kind === '事件' ? '发出' : '写入'}${kind} ${name}` })
       targets.set(key, group)
     }
-    const actions = (origin: string, list: readonly RuleAction[]) => {
-      for (const action of list) {
-        if ('state' in action) note(origin, '状态', action.state)
-        if (action.type === 'emit') note(origin, '事件', action.event)
-        if (action.type === 'collection' && action.op !== 'list' && action.op !== 'get') {
-          note(`${origin}（${action.op}）`, '集合', action.collection)
-        }
+    visitActions(m, (action, _path, origin) => {
+      if ('state' in action) note(origin, '状态', action.state)
+      if (action.type === 'emit') note(origin, '事件', action.event)
+      if (action.type === 'collection' && action.op !== 'list' && action.op !== 'get') {
+        note(`${origin}（${action.op}）`, '集合', action.collection)
       }
-    }
-    for (const r of m.rules ?? []) actions(`规则 ${r.id} `, r.actions)
-    for (const h of m.events?.on ?? []) actions(`事件处理器 ${h.event} `, h.actions)
+    })
     if (m.machine) {
       const name = m.machine.id
       for (const t of m.machine.transitions) {
         const origin = `状态机 ${name} 的迁移 ${t.id} `
         note(origin, '状态', machineStateName(name))
-        actions(origin, t.actions)
       }
     }
     for (const t of m.tools) {
-      if (!isToolBinding(t)) actions(`工具 ${t.id} `, t.actions)
-      else if (t.runState?.access === 'update') note(`工具 ${t.id} `, '状态', t.runState.name)
+      if (isToolBinding(t) && t.runState?.access === 'update') note(`工具 ${t.id} `, '状态', t.runState.name)
     }
   }
 
@@ -238,7 +220,11 @@ function writes(items: readonly Item[]): MixFinding[] {
   return out
 }
 
-/** 互斥组中同轮候选最高优先级并列会全部停挂。这里不假定所有触发条件一定同时成立。 */
+const priorityWarning = (priorities: readonly (number | undefined)[]) =>
+  priorities.includes(undefined) || new Set(priorities).size < priorities.length
+    ? '若同轮候选缺少优先级或最高优先级并列，整组停止挂载。' : ''
+
+/** 冲突组中同轮候选最高优先级并列会全部停挂。这里不假定所有触发条件一定同时成立。 */
 function activation(items: readonly Item[], target: MixAnalysisSource): MixFinding[] {
   const out: MixFinding[] = []
   for (const field of ['group', 'conflictGroup'] as const) {
@@ -257,10 +243,8 @@ function activation(items: readonly Item[], target: MixAnalysisSource): MixFindi
       if (field === 'group') {
         evidence += ` 在同启停组 ${key}，开关会联动。`
       } else {
-        evidence += ` 在互斥组 ${key}，同轮最多挂载一个。优先级依次为 ${priorities.map(p => p ?? '未设置').join('、')}。`
-        if (priorities.includes(undefined) || new Set(priorities).size < priorities.length) {
-          evidence += '若同轮候选缺少优先级或最高优先级并列，整组停止挂载。'
-        }
+        evidence += ` 在冲突组 ${key}，同轮最多挂载一个。优先级依次为 ${priorities.map(p => p ?? '未设置').join('、')}。`
+        evidence += priorityWarning(priorities)
       }
       out.push({ kind: 'name', blocking: false, modules: peers.map(p => p.module.id), evidence })
     }
@@ -305,13 +289,12 @@ function contacts(items: readonly Item[], target: MixAnalysisSource): MixFinding
     } else {
       const priorities = senders.map(x => x.module.priority)
       choice = `冲突组 ${group} 让这些工具在同一轮互斥。`
-      if (priorities.includes(undefined) || new Set(priorities).size < priorities.length) {
-        choice += '注意，若同轮候选缺少优先级或最高优先级并列，整组停止挂载。'
-      }
+      choice += priorityWarning(priorities)
     }
   }
   return [...declarations, {
     kind: 'effect', blocking: mixed && (timed || !grouped), modules: senders.map(x => x.module.id),
+    needsReview: mixed && !timed && grouped,
     evidence: senders.map(x => x.evidence).join('、') + '可登记主动联系意图。' + choice,
   }]
 }

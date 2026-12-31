@@ -1,13 +1,14 @@
 /** 只读工坊草稿。已导入的包与手写草稿共用父包候选的正式校验和来源摘要。 */
 import { parse } from 'yaml'
 import {
-  MAX_BUNDLE_BYTES, PACK_ID_PATTERN, classifyFile, isRecord, packContentHash, panelEntries,
+  MAX_BUNDLE_BYTES, MAX_FILE_BYTES, PACK_ID_PATTERN, classifyFile, isRecord, packContentHash, panelEntries,
   type ModuleManifest,
 } from 'humanlike-playbook-schema'
 import type { WorkshopPaths } from './config.ts'
 import { readDraft } from './draft.ts'
 import { checkDraftName, listDrafts } from './editor.ts'
 import { findFile } from './pack-files.ts'
+import type { MixSelection } from './mix-references.ts'
 import { candidateFromFiles, type ParentCandidate } from './parents.ts'
 import { realOrUndefined } from './paths.ts'
 
@@ -21,7 +22,7 @@ export interface MixDraft extends ParentCandidate {
 export interface PickedSource {
   readonly draft: MixDraft
   readonly kind: 'pack' | 'module'
-  readonly selections: readonly { from: string; to: string; conflictGroup?: string }[]
+  readonly selections: readonly MixSelection[]
   readonly panelNames: Readonly<Record<string, string>>
 }
 
@@ -52,7 +53,7 @@ export function mixReader(paths: WorkshopPaths) {
 export function mixSourceInfo(draft: MixDraft) {
   const { name, hash, id, version, digest, panelKeys, playbook } = draft
   return {
-    ok: true, name, hash, id, version, digest, panelKeys, license: draft.meta.license,
+    ok: true, name, hash, id, version, sourceDigest: digest, panelKeys, license: draft.meta.license,
     excluded: [
       ...(playbook.always ? ['全局提示'] : []),
       ...(playbook.style ? ['基础语感'] : []),
@@ -98,8 +99,8 @@ export function readChoices(raw: unknown, read: (name: unknown) => MixDraft): Pi
         throw new Error(`「${draft.name}」原模块不存在或目标编号不合法，请检查模块名。`)
       }
       const group = item.conflictGroup
-      if (group !== undefined && (typeof group !== 'string' || group.length === 0 || group.length > 64)) {
-        throw new Error('互斥组名无效。')
+      if (group !== undefined && (typeof group !== 'string' || !group.trim() || Buffer.byteLength(group) > MAX_FILE_BYTES)) {
+        throw new Error('冲突组名无效。')
       }
       return { from: item.from, to: item.to, ...(group === undefined ? {} : { conflictGroup: group }) }
     })

@@ -102,7 +102,7 @@ test('相同内容不生成空撤销；用户后改一字也不能重用旧预�
   assert.equal(commitMix({ ...mix, beforeDigest: first.digest }).ok, false)
   assert.equal(undoMix({ paths, draft, expectedDigest: first.digest }).ok, false)
   assert.equal(undoMix({ paths, draft, expectedDigest: mixDigest(changed) }).ok, false)
-  assert.deepEqual(readMixHistory(paths, draft), { ok: true, canUndo: false, mapping: [] })
+  assert.deepEqual(readMixHistory(paths, draft), { ok: true, canUndo: false, mapping: mix.mapping })
   assert.deepEqual(read(), changed)
 })
 test('混搭记录不能落在草稿根内，越界草稿名也不能提交', (t) => {
@@ -191,4 +191,31 @@ test('原稿含无效 UTF-8 字节时拒绝保存，避免撤销后字节丢失'
   const result = commitMix({ ...mix, beforeDigest: mixDigest(read()) })
   assert.equal(result.ok, false)
   assert.deepEqual(readFileSync(prompt), bytes)
+})
+
+test('只改版本保留仍在的模块映射，再混搭与撤销沿用来源，换包不继承旧记录', t => {
+  const { paths, draft, dir, mix, read } = work(t)
+  const first = commitMix(mix)
+  assert.ok(first.ok)
+  const update = (old: string, value: string) => {
+    const root = join(dir, 'playbook.yaml')
+    writeFileSync(root, readFileSync(root, 'utf8').replace(old, value))
+  }
+  update('0.1.0', '0.1.1')
+  const edited = read()
+  assert.deepEqual(readMixHistory(paths, draft), { ok: true, canUndo: false, mapping: mix.mapping })
+  const second = commitMix({
+    ...mix, beforeDigest: mixDigest(edited), mapping: [origin('sky')],
+    files: example('rose', 'sun', 'rain', 'sky').map(f => ({ ...f, text: f.text.replace('0.1.0', '0.1.1') })),
+  })
+  assert.ok(second.ok)
+  assert.deepEqual(readMixHistory(paths, draft),
+    { ok: true, canUndo: true, mapping: [...mix.mapping, origin('sky')] })
+  assert.ok(undoMix({ paths, draft, expectedDigest: second.digest }).ok)
+  assert.deepEqual(read(), edited)
+  assert.deepEqual(readMixHistory(paths, draft), { ok: true, canUndo: false, mapping: mix.mapping })
+  writeFileSync(join(dir, 'modules/sun/prompt.md'), '替换了这一份模块的内容。')
+  assert.deepEqual(readMixHistory(paths, draft), { ok: true, canUndo: false, mapping: [origin('rain')] })
+  update('id: cabin', 'id: moved')
+  assert.deepEqual(readMixHistory(paths, draft), { ok: true, canUndo: false, mapping: [] })
 })

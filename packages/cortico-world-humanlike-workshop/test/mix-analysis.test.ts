@@ -97,15 +97,14 @@ test('功能对照并排附工具描述、提示词片段和触发条件，不�
   const a = { ...source('甲', [formal]), files: [{ path: formal.prompt, text: '列出出处。' }] }
   const b = { ...source('乙', [brief]), files: [{ path: brief.prompt, text: '简明扼要。' + '更多'.repeat(1500) }] }
   const comparisons = analyzeMix([a, b]).filter(f => f.kind === 'similarity')
-  assert.equal(comparisons.length, 1)
-  const [comparison] = comparisons
-  assert.deepEqual(comparison.modules, ['formal', 'brief'])
-  assert.equal(comparison.blocking, false)
-  assert.ok(comparison.evidence.length < 500)
+  assert.deepEqual(comparisons.flatMap(f => f.modules), ['formal', 'brief'])
+  assert.ok(comparisons.every(f => !f.blocking))
+  const evidence = comparisons.map(f => f.evidence).join('\n')
+  assert.ok(evidence.length < 500)
   for (const cue of ['查询词条', '查询简要笔记', 'direct_request', 'quoted_only', 'always', '列出出处', '简明扼要']) {
-    assert.ok(comparison.evidence.includes(cue), cue)
+    assert.ok(evidence.includes(cue), cue)
   }
-  assert.doesNotMatch(comparison.evidence, /模型判断|疑似重复/)
+  assert.doesNotMatch(evidence, /模型判断|疑似重复/)
 })
 
 test('只列真实的写入和发出事件，读取集合不算写入，不同模块同名状态和集合各自保存', () => {
@@ -155,6 +154,7 @@ test('两个来源都可能主动联系，须明确取舍。冲突组可约束�
   const grouped = { ...peer, conflictGroup: 'greet' }
   const [ok] = effects(grouped)
   assert.equal(ok.blocking, false)
+  assert.equal(ok.needsReview, true)
   assert.match(ok.evidence, /greet.*互斥/)
   assert.match(effects({ ...grouped, priority: 1 })[0].evidence, /停止挂载/)
   const [timer] = effects({
@@ -168,7 +168,7 @@ test('两个来源都可能主动联系，须明确取舍。冲突组可约束�
   assert.deepEqual(analyzeMix([prior, source('新来源', [mod('read')])]).filter(f => f.blocking), [])
 })
 
-test('经共享校验的来源在对照截断后仍检查全部主动联系风险', () => {
+test('功能对照每个模块只展示一次，包含长清单末尾的模块与全部主动联系风险', () => {
   const daily = (id: string, priority: number): MixAnalysisSource => {
     const path = `modules/${id}/module.yaml`
     const prompt = `modules/${id}/prompt.md`
@@ -186,15 +186,15 @@ test('经共享校验的来源在对照截断后仍检查全部主动联系风�
   const others = source('已有', Array.from({ length: 13 }, (_, i) => mod('read_' + i)))
   const results = analyzeMix([others, daily('workday', 2), daily('holiday', 1)])
   const comparisons = results.filter(f => f.kind === 'similarity')
-  assert.equal(comparisons.length, 13)
-  assert.match(comparisons[12].evidence, /缩小选择范围/)
+  assert.deepEqual(comparisons.flatMap(f => f.modules), [...others.modules.map(m => m.id), 'workday', 'holiday'])
+  assert.ok(comparisons.some(f => f.evidence.includes('已有/read_12')))
   const blockers = results.filter(f => f.blocking)
   assert.equal(blockers.length, 1)
   assert.equal(blockers[0].kind, 'effect')
   assert.match(blockers[0].evidence, /morning_workday.*morning_holiday/)
 })
 
-test('默认开关键也参与跨来源冲突检测，互斥组并列、同启停组联动有提示', () => {
+test('默认开关键也参与跨来源冲突检测，冲突组并列、同启停组联动有提示', () => {
   const base = { group: 'day', conflictGroup: 'talk', priority: 2 }
   const first = source('原稿', [mod('memory', base)])
   const second = source('来源', [mod('note', { ...base, enabledBy: 'memory.enabled' })], ['memory.enabled'])

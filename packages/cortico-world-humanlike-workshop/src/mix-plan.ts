@@ -8,6 +8,7 @@ import {
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts'
 import { analyzeMix, analyzeMixNames, type MixAnalysisSource } from './mix-analysis.ts'
 import type { MixMapping } from './mix-history.ts'
+import { mappedPanelKey } from './mix-references.ts'
 import { rewriteMixSource, type MixRewriteResult } from './mix-rewrite.ts'
 import type { MixDraft, PickedSource } from './mix-source.ts'
 import { ROOT_FILE_PATH } from './pack-meta.ts'
@@ -98,7 +99,7 @@ export function planMix(target: MixDraft, sources: readonly PickedSource[]) {
   const findings = comparisons
     ? analyzeMix([facts(target), ...comparisons])
     : analyzeMixNames([facts(target), ...sources.map(({ draft, selections, panelNames }, i) => {
-      const rename = (key: string) => Object.hasOwn(panelNames, key) ? panelNames[key] : key
+      const rename = (key: string) => mappedPanelKey(panelNames, key)
       return {
         ...facts(draft), panelIds: Object.keys(parts[i].panel),
         modules: selections.map(({ from, to }) => {
@@ -108,6 +109,9 @@ export function planMix(target: MixDraft, sources: readonly PickedSource[]) {
       }
     })])
   blockers.push(...findings.filter(issue => issue.blocking).map(issue => issue.evidence))
+  for (const item of findings) {
+    if (item.needsReview) manual.push(`请确认允许这些模块在同一冲突组内共存。\n${item.evidence}`)
+  }
   const permissions = (data: readonly MixAnalysisSource[]) =>
     new Set(data.flatMap(source => source.modules.flatMap(m => m.tools.flatMap(t => t.permissions))))
   const existing = permissions([facts(target)])

@@ -43,7 +43,7 @@ function standalone(result: MixRewriteResult) {
   ])
 }
 
-test('混搭按选择顺序改写模块依赖与路径，缺席的可选配合不带入成品', () => {
+test('混搭按选择顺序改写模块依赖与路径，缺席的弱关联不带入成品', () => {
   const pack = source({
     mist: "tools: []\nx-note: 'mist 仍叫 mist' # 原注释",
     rain: 'requires: [mist]\nusesIfActive: [snow, mist]\ntools: []',
@@ -365,4 +365,87 @@ tools:
   })
   assert.deepEqual(standalone(result).modules[0].reads, ['papers.retentionDays'])
   assert.ok(result.manual.some(item => item.includes('builtin.corpus_recall') && item.includes('corpus.retentionDays')))
+})
+
+test('改名只拆分兼作本模块规则授权的固定权限，别的模块使用同一实现时不追加权限', () => {
+  const binding = (id: string) => `tools:
+  - id: ${id}
+    implementation: builtin.life_update
+    permissions: [state.write.life]`
+  const pack = source({
+    life: `state: [{ name: mood, type: boolean, default: false }]
+rules:
+  - id: happy
+    actions: [{ type: set, state: mood, value: true }]
+${binding('change')}`,
+    calendar: binding('advance'),
+  })
+  const rewritten = rewriteMixSource({
+    ...pack, selections: [{ from: 'life', to: 'daily' }, { from: 'calendar', to: 'calendar' }],
+    panelNames: {}, availableIds: ['daily', 'calendar'],
+  })
+  const { modules: [daily, calendar] } = standalone(rewritten)
+  assert.deepEqual(daily.tools[0].permissions, ['state.write.life', 'state.write.daily'])
+  assert.deepEqual(calendar.tools[0].permissions, ['state.write.life'])
+})
+
+test('正文提到改名前的面板键时列入核对，只有结构化引用时不误报', () => {
+  const panel = { path: 'fields.yaml', text: 'tone: { type: boolean, default: true, label: 风格, description: 语感, storage: 设置, privacy: 本地, recover: 修改 }' }
+  const rewrite = (prompt: string) => rewriteMixSource({
+    ...source({ voice: 'reads: [tone]\ntools: []' }, [panel], { panel: 'fields.yaml' }, prompt),
+    selections: [{ from: 'voice', to: 'voice' }], panelNames: { tone: 'style' }, availableIds: ['voice'],
+  })
+  const literal = rewrite('先改 tone。当前值 {{panel.tone}}。')
+  const text = standalone(literal).files.find(file => file.path.endsWith('prompt.md'))?.text
+  assert.equal(text, '先改 tone。当前值 {{panel.style}}。')
+  assert.ok(literal.manual.some(item => item.includes('tone')))
+  assert.deepEqual(rewrite('当前值 {{panel.tone}}。').manual, [])
+})
+
+test('改名不得让同一来源里原本独立的开关联动，原先共用一个开关的模块仍能同启停', () => {
+  const make = (key: string, to: string, replace: string) => rewriteMixSource({
+    ...source({ old: 'tools: []', peer: 'enabledBy: ' + key + '\ntools: []' },
+      [{ path: 'fields.yaml', text: key + ': { type: boolean, default: true, label: 可见, description: 开关, storage: 设置, privacy: 本地, recover: 修改 }' }],
+      { panel: 'fields.yaml' }),
+    selections: [{ from: 'old', to }, { from: 'peer', to: 'peer' }],
+    panelNames: { [key]: replace }, availableIds: [to, 'peer'],
+  })
+  assert.match(make('light.enabled', 'light', 'light.enabled').blockers.join(' '), /light.enabled.*联动/)
+  assert.match(make('peer.enabled', 'old', 'old.enabled').blockers.join(' '), /old.enabled.*联动/)
+  assert.deepEqual(make('old.enabled', 'old', 'old.enabled').blockers, [])
+  assert.deepEqual(make('old.enabled', 'light', 'light.enabled').blockers, [])
+  assert.match(make('old.enabled', 'light', 'old.enabled').manual.join(' '), /old.enabled.*联动/)
+})
+
+test('剔除依赖后由其他模块沿用旧名，要列出原引用让作者核对', () => {
+  const pack = source({ base: 'tools: []', sub: 'requires: [base]\ntools: []', extra: 'tools: []',
+    help: 'usesIfActive: [base]\ntools: []' })
+  const selected = rewriteMixSource({
+    ...pack, panelNames: {}, availableIds: ['sub', 'base', 'help'],
+    selections: [{ from: 'sub', to: 'sub' }, { from: 'extra', to: 'base' }, { from: 'help', to: 'help' }],
+  })
+  assert.deepEqual(selected.blockers, [])
+  assert.ok(selected.manual.some(line => line.includes('sub') && line.includes('requires') && line.includes('base')))
+  assert.ok(selected.manual.some(line => line.includes('help') && line.includes('usesIfActive') && line.includes('base')))
+})
+
+test('点分前缀覆盖规则权限时才随模块改写，不能替缺少权限的模块申请', () => {
+  const pack = source({
+    'affinity.day': `state: [{ name: flag, type: boolean, default: false }]
+rules: [{ id: flagit, actions: [{ type: set, state: flag, value: true }] }]
+tools:
+  - id: mark
+    implementation: builtin.affinity_update
+    permissions: [state.write.affinity]
+  - id: clock
+    implementation: builtin.clock_now
+    permissions: [session.read.clock]`,
+  })
+  const rename = (to: string) => standalone(rewriteMixSource({
+    ...pack, panelNames: {}, availableIds: [to], selections: [{ from: 'affinity.day', to }],
+  })).modules[0].tools
+  const tools = rename('journal')
+  assert.deepEqual(tools[0].permissions, ['state.write.affinity', 'state.write.journal'])
+  assert.deepEqual(tools[1].permissions, ['session.read.clock'])
+  assert.deepEqual(rename('affinity.week')[0].permissions, ['state.write.affinity'])
 })

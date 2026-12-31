@@ -456,7 +456,7 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
   body.append(
     ui.h('h4', null, `合入草稿「${target.name}」`),
     note('先把来源包导入为其他草稿。添加整包会选中所有模块，可逐项去掉。最多选择 32 份来源。'),
-    note('只合入纯数据模块。来源的全局提示、定时任务、个人设置、凭据和授权都不会带入。'),
+    note('只合入纯数据模块。来源的全局提示、定时任务、使用者设置、凭据和授权都不会带入。'),
     history,
     sourceNames.length ? pickBar : ui.placeholder('请先导入或创建另一份草稿，再刷新列表。'),
     selection, bar, preview,
@@ -471,7 +471,7 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
     try {
       const info = await read('mixSource', { name });
       if (!active() || mine !== generation) return;
-      const modules = info.modules.map((m) => ({ ...m, chosen: kind === 'pack', to: m.id, group: '' }));
+      const modules = info.modules.map((m) => ({ ...m, chosen: kind === 'pack', to: m.id, conflictGroupOverride: '' }));
       sources.set(name, { info, kind, modules, fields: new Map() });
       const next = sourceNames.find((n) => !sources.has(n));
       if (next) picker.value = next;
@@ -497,7 +497,7 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
     const row = ui.rowbar();
     row.append(ui.pill(`${id} · ${version}`), ui.pill(license || '未声明许可'),
       button('移除来源', () => { sources.delete(name); paint(); }));
-    card.body.append(row, note(`来源摘要 ${info.digest.slice(0, 12)}…`));
+    card.body.append(row, note(`来源摘要 ${info.sourceDigest.slice(0, 12)}…`));
     if (info.excluded.length) card.body.append(note(`跳过${info.excluded.join('、')}。`));
     for (const mod of modules) {
       const flag = ui.checkbox(mod.id, {
@@ -506,19 +506,20 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
       });
       const section = ui.h('div', 'mix-module bd-registry-row');
       const dependencies = ui.rowbar();
-      dependencies.append(note(`必需依赖　${mod.requires.join('、') || '无'}`),
-        note(`可选配合　${mod.usesIfActive.join('、') || '无'}`));
+      dependencies.append(note(`模块依赖（必需）　${mod.requires.join('、') || '无'}`),
+        note(`弱关联（可选）　${mod.usesIfActive.join('、') || '无'}`));
       section.append(flag.el, dependencies, note(`资源　${mod.resources.join('、')}`),
         note(`权限　${mod.permissions.join('、') || '无'}`));
       if (mod.conflictGroup) {
-        section.append(note(`原互斥组　${mod.conflictGroup}　优先级　${mod.priority ?? '未设置'}`));
+        section.append(note(`原冲突组　${mod.conflictGroup}　优先级　${mod.priority ?? '未设置'}`));
       }
       if (mod.timed) section.append(note('这个模块的定时任务将跳过。'));
       if (mod.chosen) {
         const keys = ui.rowbar();
         const prefix = `${name} 的 ${mod.id}`;
         keys.append(textField('目标编号', `${prefix} 目标编号`, mod.to, (v) => { mod.to = v; }),
-          textField('互斥组（留空沿用原值）', `${prefix} 互斥组`, mod.group, (v) => { mod.group = v; }));
+          textField('冲突组（留空沿用原值）', `${prefix} 冲突组`, mod.conflictGroupOverride,
+            (v) => { mod.conflictGroupOverride = v; }));
         section.append(keys);
       }
       card.body.append(section);
@@ -554,7 +555,7 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
     const choices = [];
     for (const [name, source] of sources) {
       const selections = source.modules.filter((m) => m.chosen).map((m) => ({
-        from: m.id, to: m.to, ...(m.group ? { conflictGroup: m.group } : {}),
+        from: m.id, to: m.to, ...(m.conflictGroupOverride ? { conflictGroup: m.conflictGroupOverride } : {}),
       }));
       if (!selections.length) return showError(`请在「${name}」勾选模块或移除这个来源。`);
       choices.push({ name, hash: source.info.hash, kind: source.kind, selections,

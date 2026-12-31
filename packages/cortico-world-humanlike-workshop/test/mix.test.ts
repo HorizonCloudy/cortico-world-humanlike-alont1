@@ -74,7 +74,7 @@ test('混搭可以预览后取消、再确认，移走两个来源仍可导出�
     [['pack', 'lookup', 'gloss'], ['module', 'memory', 'notes']])
   assert.equal(history.mapping[0].sourceId, one.id)
   assert.equal(history.mapping[0].sourceVersion, one.version)
-  assert.equal(history.mapping[0].sourceDigest, one.digest)
+  assert.equal(history.mapping[0].sourceDigest, one.sourceDigest)
   for (const path of [a, b]) rmSync(path, { recursive: true })
   const current = { name: 'desk', expectedHash: applied.digest }
   const exported = await mix('mixExport', current)
@@ -84,7 +84,7 @@ test('混搭可以预览后取消、再确认，移走两个来源仍可导出�
   assert.equal(result.ok, true)
   if (!result.ok) return
   assert.equal(result.bundle.manifest.signature, undefined)
-  assert.ok(!text.includes(one.digest))
+  assert.ok(!text.includes(one.sourceDigest))
   assert.doesNotMatch(text, /sourceDigest|derived:|不要带入全局提示/)
   assert.equal((await mix('mixExport', current)).ok, false, '不覆盖同名分发文件')
   assert.equal(readFileSync(exported.file, 'utf8'), text)
@@ -148,8 +148,8 @@ test('混搭面板先显示冲突，取消不写入，确认后重开仍能一�
   await click('添加整包')
   assert.equal(button('导出当前纯数据包')?.disabled, true)
   assert.ok(ctx.guards[0]?.())
-  assert.match(ctx.root.text, /必需依赖/)
-  assert.match(ctx.root.text, /可选配合/)
+  assert.match(ctx.root.text, /模块依赖（必需）/)
+  assert.match(ctx.root.text, /弱关联（可选）/)
   await click('预览混搭')
   assert.match(ctx.root.text, /重名/)
   assert.equal(button('确认合并'), undefined)
@@ -230,4 +230,46 @@ test('同一来源、越界选择、错误映射都不能写入。另存选择�
   assert.equal(button('导出当前纯数据包')?.disabled, false)
   assert.equal(ctx.guards[0]?.(), null)
   assert.deepEqual(filesIn(target), before)
+})
+
+test('能显式设置清单允许的长冲突组名', async t => {
+  const { mix, request } = await setup(t)
+  const name = 'group_' + 'a'.repeat(64)
+  const preview = await mix('mixPreview', {
+    ...request, sources: [{ ...request.sources[0],
+      selections: [{ from: 'lookup', to: 'gloss', conflictGroup: name }] }],
+  })
+  assert.equal(preview.ok, true, preview.reason)
+  assert.ok(preview.previewId)
+  assert.ok(preview.changes.some((line: string) => line.includes(name)))
+})
+
+test('两份来源已有同名冲突组也要确认主动联系取舍，不能自动采纳', async t => {
+  const h = await harness(t)
+  const add = (module: string, priority: number) => {
+    const files = templateFiles('family').map(file => {
+      if (!file.path.endsWith('module.yaml')) return file
+      return { ...file, text: file.text.replace('priority: 10', 'priority: ' + priority)
+        .replace('tools: []', [
+          'conflictGroup: hello', 'tools:', '  - id: welcome_' + module,
+          '    implementation: builtin.proactive_intent', '    permissions: [proactive.contact]',
+        ].join('\n')) }
+    })
+    writeDraft(h.draftsRoot, module, files)
+    return packContentHash(files)
+  }
+  const op = {
+    name: 'desk', expectedHash: add('desk', 2),
+    sources: [{ name: 'later', hash: add('later', 1), kind: 'pack', selections: [{ from: 'memory', to: 'later' }] }],
+  }
+  const call = rpc(h.world, 'desk')
+  const mix = (method: string, payload: object) =>
+    call('call', ['editor', method, [payload]]) as Promise<Record<string, any>>
+  const preview = await mix('mixPreview', op)
+  assert.equal(preview.ok, true, preview.reason)
+  assert.deepEqual(preview.blockers, [])
+  assert.ok(preview.manual.some((line: string) => line.includes('hello') && line.includes('主动联系')))
+  const request = { ...op, previewId: preview.previewId }
+  assert.equal((await mix('mixApply', request)).ok, false)
+  assert.equal((await mix('mixApply', { ...request, reviewed: true })).ok, true)
 })

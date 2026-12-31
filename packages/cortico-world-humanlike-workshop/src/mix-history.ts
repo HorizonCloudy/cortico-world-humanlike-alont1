@@ -20,6 +20,7 @@ import { readDraft } from './draft.ts'
 import { checkDraftName, commitDraft } from './editor.ts'
 import { messageOf } from './errors.ts'
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts'
+import { findFile } from './pack-files.ts'
 import { isInsideRoot, isUncOrDevicePath, realOrUndefined } from './paths.ts'
 
 export interface MixMapping {
@@ -54,6 +55,7 @@ interface Snapshot {
 }
 
 interface History extends Snapshot {
+  readonly modules?: Readonly<Record<string, string>>
   readonly before?: Snapshot & { readonly files: readonly PackFile[] }
 }
 
@@ -116,6 +118,8 @@ function validMapping(value: unknown): value is MixMapping[] {
 
 function validHistory(value: unknown): value is History {
   if (!isRecord(value) || typeof value.digest !== 'string' || !validMapping(value.mapping)) return false
+  if (value.modules !== undefined &&
+      (!isRecord(value.modules) || Object.values(value.modules).some(hash => typeof hash !== 'string'))) return false
   const before = value.before
   if (before === undefined) return true
   return isRecord(before) && validMapping(before.mapping) && Array.isArray(before.files) &&
@@ -137,6 +141,28 @@ function parseHistory(path: string, raw: string): History {
   return value.history
 }
 
+/** 另改版本或无关模块只让撤销失效。按包 id、模块清单与提示词逐项核对，避免把来源贴到另一份包。 */
+function moduleHashes(files: readonly PackFile[]): Readonly<Record<string, string>> {
+  const checked = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS })
+  if (!checked.ok) return {}
+  const hashes = new Map<string, string>()
+  checked.modules.forEach((module, index) => {
+    const manifest = findFile(files, checked.playbook.modules[index])
+    const prompt = findFile(files, module.prompt)
+    if (manifest && prompt) hashes.set(module.id, checked.playbook.id + ':' + packContentHash([manifest, prompt]))
+  })
+  return Object.fromEntries(hashes)
+}
+
+function matchingHistory(saved: History | undefined, files: readonly PackFile[]): History {
+  const digest = mixDigest(files)
+  if (saved?.digest === digest) return saved
+  if (!saved?.modules) return { digest, mapping: [] }
+  const hashes = moduleHashes(files)
+  const mapping = saved.mapping.filter(({ to }) => Object.hasOwn(hashes, to) && hashes[to] === saved.modules?.[to])
+  return { digest, mapping }
+}
+
 function load(paths: WorkshopPaths, name: string): Loaded | Failure {
   const draft = checkDraftName(name)
   if (typeof draft !== 'string') return draft
@@ -156,10 +182,9 @@ function load(paths: WorkshopPaths, name: string): Loaded | Failure {
       return failure('草稿内容有变化或无法按 UTF-8 原样保存。')
     }
   }
-  const digest = mixDigest(current.files)
   const raw = readRecord(path)
   const saved = raw === undefined ? undefined : parseHistory(path, raw)
-  const history = saved?.digest === digest ? saved : { digest, mapping: [] }
+  const history = matchingHistory(saved, current.files)
   return { paths, draft, files: current.files, path, history, raw }
 }
 
@@ -184,7 +209,8 @@ function save(current: Loaded, next: readonly PackFile[], history: History): Mix
   }
   // 先保存撤销资料，防止记录写不进时草稿已经改过。新记录只对合并后的摘要生效。
   if (!validHistory(history)) return failure('混搭记录不完整，无法保存。')
-  const text = JSON.stringify({ version: 1, history, checksum: checksum(path, history) })
+  const record = { ...history, modules: moduleHashes(next) }
+  const text = JSON.stringify({ version: 1, history: record, checksum: checksum(path, record) })
   if (Buffer.byteLength(text) > MAX_BUNDLE_BYTES) return failure('混搭记录超过大小上限。')
   if (historyPath(paths, draft) !== path) return failure('工坊目录发生变化，请重新预览。')
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
