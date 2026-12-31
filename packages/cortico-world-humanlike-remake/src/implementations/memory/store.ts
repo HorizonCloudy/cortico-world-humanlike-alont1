@@ -245,9 +245,24 @@ export function allocateMemoryId(
 ): string {
   let next = data.nextId;
   let step = 1;
-  while (Number.isSafeInteger(next + 1)) {
+  let occupied = taken;
+  let wrapped = false;
+  for (;;) {
+    if (!Number.isSafeInteger(next + 1)) {
+      // 高位旧档或一批导入都可能走到上限。仅回绕一次，避开仍在用的编号、
+      // 本地删除标记和本批已分配的编号，再按同一作用域复核删除记录。
+      if (wrapped) break;
+      wrapped = true;
+      next = 1;
+      step = 1;
+      occupied ??= new Set([...data.records, ...data.tombstones].map((item) => item.id));
+    }
     const id = `m${next}`;
-    if (!taken?.has(id) && !suppression?.isSuppressed({ id, scope })) {
+    if (occupied?.has(id)) {
+      next += 1;
+      continue;
+    }
+    if (!suppression?.isSuppressed({ id, scope })) {
       data.nextId = next + 1;
       return id;
     }

@@ -283,7 +283,8 @@ export function importMemoryBundle(
       continue;
     }
     const numeric = Number.parseInt(originalId.slice(1), 10);
-    const keepId = /^m\d+$/.test(originalId) && Number.isSafeInteger(numeric + 1) && !takenIds.has(originalId);
+    // 保留原号后，至少还要能分配一次并安全推进计数器。
+    const keepId = /^m\d+$/.test(originalId) && Number.isSafeInteger(numeric + 2) && !takenIds.has(originalId);
     const id = keepId ? originalId : allocateMemoryId(data, dataScope, options.suppression, takenIds);
     if (keepId) {
       data.nextId = Math.max(data.nextId, numeric + 1);
