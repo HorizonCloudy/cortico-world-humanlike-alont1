@@ -65,6 +65,14 @@ import {
   previewStartupChange,
   settingsViewsOf,
   TOOL_HARD_LIMITS,
+  SDK_DATA_LIMITS,
+  coerceStateValue,
+  permissionCovered,
+  runStateReadPermission,
+  runStateWritePermission,
+  dataReadPermission,
+  dataWritePermission,
+  dataDeletePermission,
 } from 'humanlike-playbook-schema';
 import type {
   DeclarativeTool,
@@ -85,7 +93,7 @@ import { checkArgs, oneStringArg } from './args.ts';
 import { modulePromptText, mountedModulesOfChannel } from './channels.ts';
 import { HUMANLIKE_REMAKE_CONFIG_GROUP, HUMANLIKE_REMAKE_DEFAULTS, type HumanlikeRemakeSection } from './config.ts';
 import { DATA_NAMESPACE, ENV_PROMPT_KEY, WORLD_ID, toolIdProblem, toolRef as makeToolRef, type PackIdentity, type ToolRef } from './identity.ts';
-import { AuthorizationLedger } from './ledger.ts';
+import { AuthorizationLedger, type AuthorizationGrant } from './ledger.ts';
 import {
   DEFAULT_PACK_ID,
   MODULE_IDS,
@@ -126,9 +134,11 @@ import { IsolationStore } from './reviewed/isolation.ts';
 import { TrustStore } from './reviewed/trust.ts';
 import { runReviewed } from './reviewed/isolation.ts';
 import { resolveReviewedEntry, reviewedContext } from './reviewed/entry.ts';
-import { packCodeToolImplementation } from './reviewed/pack-tool.ts';
+import { packCodeToolImplementation, type PackCodeSdkPorts } from './reviewed/pack-tool.ts';
+import { PackDataSpaceStore, DATA_SPACE_DIR_NAME } from './reviewed/data-space.ts';
+import { parseDataOps, parseRunStateProposal, readRunStateSnapshot } from './reviewed/run-state.ts';
 import { contentHashOf } from './reviewed/manifest.ts';
-import { LEVEL_POLICY, levelOfPermission, levelPurpose, requiredLevelOf, type AuthLevel } from './authorization/levels.ts';
+import { LEVEL_POLICY, levelOfPermission, levelPurpose, maxLevel, requiredLevelOf, type AuthLevel } from './authorization/levels.ts';
 import { enablementScope, sameScope, sessionScope } from './authorization/scope.ts';
 import {
   AUTHORIZATION_PANEL,
@@ -192,7 +202,7 @@ import {
   type ReceiptBase,
 } from './receipts.ts';
 import { ReceiptReviewPanel } from './receipt-panel.ts';
-import { OperationJournal, PartialExecutionError, execFailure, execRejection } from './operation-journal.ts';
+import { IndeterminateExecutionError, OperationJournal, PartialExecutionError, execFailure, execRejection } from './operation-journal.ts';
 import {
   IMPLEMENTATIONS,
   MODULE_REGISTRY,
@@ -1580,6 +1590,11 @@ export class HumanlikeRemakeWorld implements World {
   private levelOf(binding: ModuleTool): AuthLevel {
     if (!isToolBinding(binding)) return declarativeToolLevel(binding);
     if (this.opts.levelOfTool !== undefined) return this.opts.levelOfTool(binding);
+    // #123：显式声明 runState 的 pack.run 工具按声明权限的最宽级别定级（session.read→A、state.write→B、
+    // data.delete→C），与声明式工具同口径；未声明 runState 的旧 pack.run 工具保持原 C 级不变。
+    if (binding.implementation === PACK_IMPLEMENTATION && binding.runState !== undefined) {
+      return binding.permissions.length === 0 ? 'C' : maxLevel(binding.permissions.map(levelOfPermission));
+    }
     return requiredLevelOf(this.implementations.get(binding.implementation));
   }
 
@@ -2662,7 +2677,20 @@ export class HumanlikeRemakeWorld implements World {
     };
     let implementation: RegisteredImplementation;
     if (isToolBinding(availability.binding)) {
-      const base = availability.implementation;
+      // pack.run 真正执行的那次实现绑定当次授权级别与范围（checkAvailability 里的探测实例不执行）。
+      const base =
+        availability.binding.implementation === PACK_IMPLEMENTATION
+          ? this.packCodeRuntime(pack, availability.module, availability.binding, {
+              level: decision.level,
+              scope: scopeFacts.scope,
+              dataPlane,
+              sessionId: session.id,
+              toolRef: this.toolRefOf(pack, availability.binding, availability.module),
+              targetLevel: this.levelOf(availability.binding),
+              ...(token === undefined ? {} : { token }),
+              ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+            }) ?? availability.implementation
+          : availability.implementation;
       if (base === undefined) {
         return execRejection(`实现未登记：${availability.binding.implementation}`);
       }
@@ -5207,11 +5235,22 @@ export class HumanlikeRemakeWorld implements World {
     pack: LoadedPack,
     module: ModuleManifest,
     binding: ToolBinding,
+    runtime?: {
+      readonly level: AuthLevel;
+      readonly scope: ScopeDescriptor;
+      readonly dataPlane: DataPlanePort;
+      readonly sessionId: string;
+      readonly toolRef: ToolRef;
+      readonly targetLevel: AuthLevel;
+      readonly token?: AuthorizationGrant;
+      readonly signal?: AbortSignal;
+    },
   ): RegisteredImplementation | undefined {
     if (binding.implementation !== PACK_IMPLEMENTATION) return undefined;
     const codeFile = module.code;
     if (codeFile === undefined) return undefined;
     const described = binding.input?.['description'];
+    const sdk = runtime === undefined ? undefined : this.packCodeSdkPorts(pack, module, binding, runtime);
     return packCodeToolImplementation({
       toolId: binding.id,
       description:
@@ -5225,7 +5264,303 @@ export class HumanlikeRemakeWorld implements World {
       limits: toolLimitsOf(module.toolLimits),
       isolation: () =>
         this.isolationStore().lookup(pack.playbook.id, this.packContentHash(pack)),
+      ...(sdk === undefined ? {} : { sdk }),
     });
+  }
+
+  /**
+   * #123 SDK 端口：runState 受控状态替换与每包 data 空间。
+   * - 启动前读快照并核对读权限与作用域；启动后全量预检（值、权限、写权、范围、旧值版本、上限），
+   *   再在写权闸内一次落盘；启动后任何失败抛 IndeterminateExecutionError（结果未知，不重试）。
+   */
+  private packCodeSdkPorts(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    binding: ToolBinding,
+    runtime: {
+      readonly level: AuthLevel;
+      readonly scope: ScopeDescriptor;
+      readonly dataPlane: DataPlanePort;
+      readonly sessionId: string;
+      readonly toolRef: ToolRef;
+      readonly targetLevel: AuthLevel;
+      readonly token?: AuthorizationGrant;
+      readonly signal?: AbortSignal;
+    },
+  ): PackCodeSdkPorts {
+    const packId = pack.playbook.id;
+    const moduleId = module.id;
+    const runState = binding.runState;
+    const rank = LEVEL_POLICY[runtime.level].rank;
+    const canRead = permissionCovered(binding.permissions, dataReadPermission(moduleId)) && rank >= LEVEL_POLICY.A.rank;
+    const canWrite = permissionCovered(binding.permissions, dataWritePermission(moduleId)) && rank >= LEVEL_POLICY.B.rank;
+    const canDelete = permissionCovered(binding.permissions, dataDeletePermission(moduleId)) && rank >= LEVEL_POLICY.C.rank;
+    // 提交比对用不经缓存的文件哈希（启动前从磁盘现读清单），不复用按 pack.files 身份缓存的 packContentHash。
+    let diskHashAtStart = '';
+    const manifestHashOfFiles = (files: ReadonlyMap<string, string>): string =>
+      contentHashOf([...files].map(([path, text]) => ({ path, text })));
+    let manifestHashAtStart = manifestHashOfFiles(pack.files);
+    const retention = this.panelDocumentOf(pack).defaults.get('retentionDays');
+    const guard = this.engineWriteGuard(runtime.signal);
+
+    const dataSpace = new PackDataSpaceStore({
+      rootDir: join(this.opts.dataDir, DATA_NAMESPACE, DATA_SPACE_DIR_NAME),
+      packId,
+      guard,
+      ...(this.integrity === undefined ? {} : { integrity: this.integrity }),
+    });
+    // 当前请求实际拥有的轴构成 data 作用域：每次调用现取，不借上一轮的会话或人物。
+    const dataScope: ScopeDescriptor = {
+      pack: packId,
+      ...(runtime.scope.location === undefined ? {} : { location: { ...runtime.scope.location } }),
+      ...(runtime.scope.session === undefined ? {} : { session: runtime.scope.session }),
+      ...(runtime.scope.subject === undefined ? {} : { subject: runtime.scope.subject }),
+    };
+    const scopeDecide = (action: 'read' | 'write' | 'delete', at?: number): string | undefined => {
+      const decision = runtime.dataPlane.decide(runtime.scope, dataScope, action, {
+        ...(at === undefined ? {} : { dataAt: at }),
+      });
+      return decision.allowed ? undefined : decision.reason;
+    };
+
+    const makeStateStore = (nowMs: number): DeclarativeStateStore =>
+      new DeclarativeStateStore({
+        packId,
+        moduleId,
+        declarations: module.state ?? [],
+        state: new ModuleStateStore(this.stateRoot(), packId, moduleId, guard),
+        request: runtime.scope,
+        dataPlane: runtime.dataPlane,
+        ...(this.integrity === undefined ? {} : { integrity: this.integrity }),
+        now: nowMs,
+        ...(typeof retention === 'number' ? { retentionDays: retention } : {}),
+        sources: [`runState:${binding.id}`],
+        observer: (notice) => this.timeRules.observeStateWrite(notice),
+      });
+
+    let snapshotVersion: number | undefined;
+    let snapshotDeclaration: StateDeclaration | undefined;
+
+    return {
+      beforeRun: () => {
+        try {
+          diskHashAtStart = contentHashOf(readPackDirectory(pack.dir));
+        } catch (error) {
+          return {
+            ok: false as const,
+            reason: `读取包目录失败（未启动代码）：${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+        manifestHashAtStart = manifestHashOfFiles(pack.files);
+        let stateValue: { readonly value: unknown } | undefined;
+        if (runState !== undefined) {
+          if (
+            !permissionCovered(binding.permissions, runStateReadPermission(moduleId)) ||
+            rank < LEVEL_POLICY.A.rank
+          ) {
+            return { ok: false as const, reason: `未授权：runState 读取需要 ${runStateReadPermission(moduleId)}（A 级）` };
+          }
+          const snap = readRunStateSnapshot(makeStateStore(this.clock.wallNow().getTime()), runState);
+          if (!snap.ok) return { ok: false as const, reason: snap.reason };
+          snapshotVersion = snap.version;
+          snapshotDeclaration = snap.declaration;
+          stateValue = { value: snap.value };
+        }
+
+        const initialEntries: Array<{ key: string; value: unknown }> = [];
+        if (canRead) {
+          try {
+            const ns = dataSpace.readScope(dataScope);
+            for (const [key, record] of [...ns.records.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+              const denied = scopeDecide('read', record.at);
+              if (denied === undefined) initialEntries.push({ key, value: record.value });
+            }
+          } catch (error) {
+            return {
+              ok: false as const,
+              reason: `读取包 data 空间失败（未启动代码）：${error instanceof Error ? error.message : String(error)}`,
+            };
+          }
+        }
+
+        return {
+          ok: true as const,
+          ...(stateValue === undefined ? {} : { stateValue }),
+          dataPort: {
+            canRead,
+            canWrite,
+            canDelete,
+            permissions: {
+              read: dataReadPermission(moduleId),
+              write: dataWritePermission(moduleId),
+              delete: dataDeletePermission(moduleId),
+            },
+            initialEntries,
+            limits: SDK_DATA_LIMITS,
+          },
+        };
+      },
+
+      commit: ({ output, dataOps }) => {
+        const nowMs = this.clock.wallNow().getTime();
+        let proposal: ReturnType<typeof parseRunStateProposal> | undefined;
+        let coercedValue: boolean | string | number | undefined;
+        let coerceNote: string | undefined;
+
+        if (runState !== undefined) {
+          proposal = parseRunStateProposal(output);
+          if (!proposal.ok) throw new IndeterminateExecutionError(`runState 提交被拒：${proposal.reason}`);
+          if (proposal.kind === 'replace') {
+            if (runState.access !== 'update') {
+              throw new IndeterminateExecutionError('runState 提交被拒：access=read 的只读绑定不允许 replace');
+            }
+            // 此处先做声明覆盖与入口级别核对；写权与「提交时授权仍有效」在下方 willReplace 预检段统一复核。
+            if (!permissionCovered(binding.permissions, runStateWritePermission(moduleId)) || rank < LEVEL_POLICY.B.rank) {
+              throw new IndeterminateExecutionError(
+                `runState 提交被拒：缺少 ${runStateWritePermission(moduleId)}（B 级）有效授权`,
+              );
+            }
+            const coerced = coerceStateValue(snapshotDeclaration ?? (module.state ?? []).find((s) => s.name === runState.name)!, proposal.value);
+            if (!coerced.ok) throw new IndeterminateExecutionError(`runState 提交被拒：${coerced.reason}`);
+            coercedValue = coerced.value;
+            coerceNote = coerced.note;
+          }
+        }
+
+        const parsedOps = parseDataOps(dataOps);
+        if (!parsedOps.ok) throw new IndeterminateExecutionError(`context.data 提交被拒：${parsedOps.reason}`);
+
+        const willReplace = proposal !== undefined && proposal.ok && proposal.kind === 'replace';
+        const hasDataOps = parsedOps.ops.length > 0;
+        let plan: ReturnType<PackDataSpaceStore['planOps']> | undefined;
+        let coercedDeclaration: StateDeclaration | undefined;
+
+        if (willReplace || hasDataOps) {
+          // ── 全量预检（未写盘，任何一项不过都不产生副作用） ──
+          if (runtime.signal?.aborted === true) {
+            throw new IndeterminateExecutionError('提交被拒：调用已中止，未写入状态或 data');
+          }
+          const writerReason = this.writerBlocked('implementation-write');
+          if (writerReason !== undefined) {
+            throw new IndeterminateExecutionError(`提交被拒（无写权）：${writerReason}`);
+          }
+
+          // 复核本次调用的授权在运行期间未被撤销/过期（只读检查，不登记新的待确认请求、不消费令牌）：
+          // A/B 复核常驻 grant 仍在台账；C 的令牌在启动前已被 journal 焚毁，凭已消费的令牌凭据与启用期核对。
+          let effectiveRank = 0;
+          if (runtime.targetLevel === 'C') {
+            if (
+              runtime.token === undefined ||
+              (runtime.token.enablementId !== undefined && runtime.token.enablementId !== this.enablement.id())
+            ) {
+              throw new IndeterminateExecutionError('提交被拒：本次 C 级调用的确认凭据无效或启用期已变化');
+            }
+            effectiveRank = LEVEL_POLICY.C.rank;
+          } else {
+            if (!this.authorization.hasStandingGrant(runtime.toolRef, runtime.targetLevel, runtime.sessionId)) {
+              throw new IndeterminateExecutionError('提交被拒：本次调用的授权在运行期间已被撤销、过期或启用期已结束');
+            }
+            effectiveRank = LEVEL_POLICY[runtime.targetLevel].rank;
+          }
+          const commitCanWrite =
+            permissionCovered(binding.permissions, dataWritePermission(moduleId)) && effectiveRank >= LEVEL_POLICY.B.rank;
+          const commitCanDelete =
+            permissionCovered(binding.permissions, dataDeletePermission(moduleId)) && effectiveRank >= LEVEL_POLICY.C.rank;
+
+          // 解析当前挂载集合里的包与模块（不能拿闭包里旧的 pack 对象自比），并现算磁盘与清单哈希。
+          const livePack = this.mounts.mounted.find((item) => item.playbook.id === packId);
+          if (livePack === undefined || livePack.playbook.version !== pack.playbook.version) {
+            throw new IndeterminateExecutionError('提交被拒：包已不在当前挂载集合中或包版本已变化');
+          }
+          const liveModule = livePack.modules.find((item) => item.id === moduleId);
+          if (liveModule === undefined || this.moduleDisabledReason(livePack, liveModule) !== undefined) {
+            throw new IndeterminateExecutionError('提交被拒：模块在当前挂载中已停用或不可用');
+          }
+          let liveDiskHash = '';
+          try {
+            liveDiskHash = contentHashOf(readPackDirectory(livePack.dir));
+          } catch (error) {
+            throw new IndeterminateExecutionError(`提交被拒：读取当前包目录哈希失败（${error instanceof Error ? error.message : String(error)}）`);
+          }
+          const liveManifestHash = manifestHashOfFiles(livePack.files);
+          if (liveDiskHash !== diskHashAtStart || liveManifestHash !== manifestHashAtStart) {
+            throw new IndeterminateExecutionError('提交被拒：包内容哈希在运行期间已变化（文件修改或包已重新装载）');
+          }
+          const isoNow = this.isolationStore().lookup(packId, liveManifestHash);
+          if (isoNow.level === 'block' || isoNow.needsPrompt) {
+            throw new IndeterminateExecutionError('提交被拒：隔离级别已变为阻断或待重新确认');
+          }
+
+          if (willReplace && runState !== undefined) {
+            if (!permissionCovered(binding.permissions, runStateWritePermission(moduleId)) || effectiveRank < LEVEL_POLICY.B.rank) {
+              throw new IndeterminateExecutionError(`runState 提交被拒：当前授权级别不足以写 ${runStateWritePermission(moduleId)}`);
+            }
+            const decl = snapshotDeclaration ?? liveModule.state?.find((s) => s.name === runState.name) ?? (module.state ?? []).find((s) => s.name === runState.name);
+            if (decl === undefined) throw new IndeterminateExecutionError('runState 提交被拒：状态声明不存在');
+            coercedDeclaration = decl;
+            try {
+              const current = makeStateStore(nowMs).readArchive(decl);
+              const currentVersion = current.kind === 'stored' ? current.at : undefined;
+              if (currentVersion !== snapshotVersion) {
+                throw new IndeterminateExecutionError(
+                  `runState 提交被拒：旧值版本已过期（读取时版本 ${String(snapshotVersion ?? '未建档')}，当前 ${String(currentVersion ?? '未建档')}），不覆盖并发写入`,
+                );
+              }
+            } catch (error) {
+              if (error instanceof IndeterminateExecutionError) throw error;
+              throw new IndeterminateExecutionError(`提交前复核状态存档失败：${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+
+          if (hasDataOps) {
+            try {
+              const baseNs = dataSpace.readScope(dataScope);
+              plan = dataSpace.planOps(baseNs, parsedOps.ops, {
+                moduleId,
+                now: nowMs,
+                canWrite: commitCanWrite,
+                canDelete: commitCanDelete,
+                decide: (action, at) => scopeDecide(action, at),
+              });
+            } catch (error) {
+              throw new IndeterminateExecutionError(`context.data 提交预检读取失败：${error instanceof Error ? error.message : String(error)}`);
+            }
+            if (!plan.ok) throw new IndeterminateExecutionError(`context.data 提交被拒：${plan.reason}`);
+          }
+        }
+
+        // ── 预检全部通过，在写权闸内一次落盘 ──
+        try {
+          this.writeThrough('提交 runState / data', 'implementation-write', () => {
+            if (willReplace && coercedDeclaration !== undefined && coercedValue !== undefined) {
+              const nextAt = Math.max(nowMs, (snapshotVersion ?? 0) + 1);
+              makeStateStore(nextAt).write(coercedDeclaration, coercedValue, undefined, [`runState:${binding.id}`]);
+            }
+            if (hasDataOps && plan !== undefined && plan.ok) {
+              dataSpace.saveScope(dataScope, plan.nextRecords);
+            }
+          });
+        } catch (error) {
+          throw new IndeterminateExecutionError(`写入失败（结果未知，不重试）：${error instanceof Error ? error.message : String(error)}`);
+        }
+
+        const dataSummary = plan !== undefined && plan.ok && hasDataOps
+          ? `data 写入 ${plan.written} 项、删除 ${plan.deleted} 项`
+          : undefined;
+
+        if (runState !== undefined && proposal !== undefined && proposal.ok) {
+          if (proposal.kind === 'replace') {
+            const text = `状态 ${coercedDeclaration?.name ?? runState.name} 已更新为 ${JSON.stringify(coercedValue)}${coerceNote !== undefined ? `（${coerceNote}）` : ''}`;
+            return { text, ...(dataSummary === undefined ? {} : { dataSummary }) };
+          }
+          return {
+            text: proposal.text !== undefined && proposal.text !== '' ? proposal.text : `状态 ${runState.name} 保持不变`,
+            ...(dataSummary === undefined ? {} : { dataSummary }),
+          };
+        }
+        return { ...(dataSummary === undefined ? {} : { dataSummary }) };
+      },
+    };
   }
 
   private hasPackCode(pack: LoadedPack): boolean {
