@@ -1901,6 +1901,8 @@ export class HumanlikeRemakeWorld implements World {
   private stateRoot(): ModuleStateRoot {
     return {
       directory: join(this.opts.dataDir, DATA_NAMESPACE, 'state'),
+      // 规则(c)：与迁移同一条件，基线已确认（含 acceptBaseline 后）才允许旧档读兜底。
+      allowLegacyRead: () => this.baseline.snapshot().state === 'ok',
       recoveryFor: (moduleId, name) =>
         legacyRecoveryFor(
           moduleId,

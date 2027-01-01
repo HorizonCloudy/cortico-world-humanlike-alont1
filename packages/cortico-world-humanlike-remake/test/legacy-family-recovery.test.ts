@@ -3,10 +3,17 @@
  * 只在模拟宿主的临时数据目录中操作，不接网络和真实用户。
  */
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { DEFAULT_PACK_ID, LEGACY_FAMILY_STATE_MARKER, HumanlikeRemakeWorld, ModuleStateStore } from '../src/index.ts';
+import {
+  DEFAULT_PACK_ID,
+  HumanlikeRemakeWorld,
+  LEGACY_FAMILY_STATE_MARKER,
+  ModuleStateStore,
+  sessionScope,
+} from '../src/index.ts';
 import { readCorpusArchive } from '../src/implementations/corpus/store.ts';
 import { RecordIntegrity, resolveIntegrityKey } from '../src/integrity.ts';
 import { SUPPRESSION_FILE, TombstoneLedger, deriveTombstoneKey } from '../src/tombstones.ts';
@@ -20,6 +27,7 @@ import {
   corpusInvokePanel,
 } from './helpers/corpus-pack.ts';
 import { makeFakeHost } from './helpers/fake-host.ts';
+import { writeSettings } from './helpers/grants.ts';
 import { PACKAGE_DIR, pushIncoming, textOf } from './helpers/world.ts';
 import {
   MEMORY_GROUP_SESSION,
@@ -466,3 +474,79 @@ for (const problem of ['缺失', '损坏'] as const) {
     assert.deepEqual(readFileSync(archive.legacy), archive.old);
   });
 }
+
+test('规则(c) unit：allowLegacyRead 闸在基线未确认时不兜底读旧档，放行或缺省时行为不变', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rule-c-unit-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const legacyDir = join(root, 'humanlike-memory', 'memory');
+  mkdirSync(legacyDir, { recursive: true });
+  writeFileSync(join(legacyDir, 'index.json'), JSON.stringify({ version: 1, records: [{ id: 'm1', text: '旧记忆' }] }));
+
+  const blocked = new ModuleStateStore(
+    { directory: root, recoveryFor: () => undefined, allowLegacyRead: () => false },
+    DEFAULT_PACK_ID,
+    'memory',
+    () => undefined,
+  );
+  assert.equal(blocked.read('index'), undefined, '基线未确认时不兜底读旧档');
+  assert.equal(existsSync(join(root, DEFAULT_PACK_ID, 'memory')), false, '拦截不写新键不建目录');
+
+  const open = new ModuleStateStore(
+    { directory: root, recoveryFor: () => undefined, allowLegacyRead: () => true },
+    DEFAULT_PACK_ID,
+    'memory',
+    () => undefined,
+  );
+  assert.match(JSON.stringify(open.read('index')), /旧记忆/, '放行时正常兜底读旧');
+
+  const plain = new ModuleStateStore(root, DEFAULT_PACK_ID, 'memory', () => undefined);
+  assert.match(JSON.stringify(plain.read('index')), /旧记忆/, '直接传目录的既有用法行为不变');
+});
+
+test('规则(c)（发起人拍板）：基线存在未确认差异时连只读也拦住旧档，确认新基线后恢复可读', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '纸鸢落在门口。' });
+  const archive = keepOldCopy(h.stateRoot, 'memory');
+  const before = (await h.world.webUi().invoke!('authorization', 'baseline', [])) as { snapshot: { state: string } };
+  assert.equal(before.snapshot.state, 'ok');
+
+  // 新键缺失（走兜底路径），旧档仍在；随后在基线之外合法重写 settings（签名有效）制造未确认差异。
+  archive.loseCurrent();
+  writeSettings(
+    join(h.dataDir, 'humanlike-remake', 'settings.json'),
+    {
+      grants: [
+        {
+          packId: DEFAULT_PACK_ID,
+          packVersion: '0.1.0',
+          toolId: 'memory_recall',
+          moduleId: 'memory',
+          scope: sessionScope('sess-probe'),
+          level: 'A',
+        },
+      ],
+    },
+    new Date('2026-12-31T00:00:00Z'),
+  );
+  await h.world.stop();
+
+  const restarted = await startAgain(t, h);
+  const invoke = restarted.webUi().invoke!;
+  const snapRes = (await invoke('authorization', 'baseline', [])) as {
+    snapshot: { state: string; differences?: Array<{ item: string }> };
+  };
+  assert.equal(snapRes.snapshot.state, 'anomaly', `settings 基线外变更应进入未确认状态：${JSON.stringify(snapRes)}`);
+  const diffItems = (snapRes.snapshot.differences ?? []).map((d) => d.item).sort();
+  assert.deepEqual(diffItems, ['settings'], `本场景只应差异 settings（suppression 等不变）：${JSON.stringify(diffItems)}`);
+
+  const searchBefore = (await invoke('memory', 'search', [''])) as Array<{ text: string }>;
+  assert.deepEqual(searchBefore, [], '确认前不应经兜底读到旧记忆');
+  assert.equal(existsSync(archive.primary), false, '读兜底不应偷偷写新键');
+  archive.assertReadOnly();
+
+  const accepted = (await invoke('authorization', 'acceptBaseline', [])) as { state: string };
+  assert.equal(accepted.state, 'ok');
+  const searchAfter = (await invoke('memory', 'search', [''])) as Array<{ text: string }>;
+  assert.ok(searchAfter.some((item) => item.text.includes('纸鸢')), `确认后旧记忆必须恢复可读：${JSON.stringify(searchAfter)}`);
+});

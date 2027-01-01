@@ -77,6 +77,8 @@ export type LegacyRecovery = (value: unknown) => unknown;
 export interface ModuleStateRoot {
   readonly directory: string;
   readonly recoveryFor: (moduleId: string, name: string) => LegacyRecovery | undefined;
+  /** 是否允许读旧兜底：由壳按基线是否已确认判定。缺省放行（供直接传目录的纯存储场景）。 */
+  readonly allowLegacyRead?: () => boolean;
 }
 
 export class ModuleStateStore implements ImplementationState {
@@ -86,10 +88,14 @@ export class ModuleStateStore implements ImplementationState {
   private readonly legacyDir: string | undefined;
   private readonly guard: StateWriteGuard;
   private readonly recoveryFor?: (name: string) => LegacyRecovery | undefined;
+  private readonly allowLegacyRead?: () => boolean;
 
   constructor(root: string | ModuleStateRoot, packId: string, moduleId: string, guard: StateWriteGuard) {
     const rootDir = typeof root === 'string' ? root : root.directory;
     if (typeof root !== 'string') this.recoveryFor = (name) => root.recoveryFor(moduleId, name);
+    if (typeof root !== 'string' && root.allowLegacyRead !== undefined) {
+      this.allowLegacyRead = root.allowLegacyRead;
+    }
     this.dir = join(rootDir, ...moduleNamespace(packId, moduleId).split('/'));
     const legacy = legacyFamilyNamespaceOf(packId, moduleId);
     this.legacyDir = legacy === undefined ? undefined : join(rootDir, ...legacy.split('/'));
@@ -119,12 +125,16 @@ export class ModuleStateStore implements ImplementationState {
     const legacyPath = this.legacyPathOf(name);
     if (legacyPath === undefined) return undefined;
     const legacy = readJsonFile(legacyPath);
-    if (legacy.ok) {
-      const recover = this.recoveryFor?.(name);
-      return recover === undefined ? legacy.value : recover(legacy.value);
+    if (!legacy.ok) {
+      if (legacy.missing) return undefined;
+      throw new Error(legacy.reason);
     }
-    if (legacy.missing) return undefined;
-    throw new Error(legacy.reason);
+    // 先跑恢复核验：基线缺失/损坏或删除记录不可验证时在此显式拒绝（fail-closed，见 #149）。
+    const recover = this.recoveryFor?.(name);
+    // 规则(c)（发起人拍板）：基线可验证但存在未确认差异时，确认前连只读也不交付旧正文
+    // （视同未建档返回 undefined，不写盘、不建目录）；acceptBaseline 确认后恢复可读。
+    if (this.allowLegacyRead !== undefined && !this.allowLegacyRead()) return undefined;
+    return recover === undefined ? legacy.value : recover(legacy.value);
   }
 
   write(name: string, value: unknown): void {
