@@ -115,7 +115,7 @@ export interface ReviewedDataSpec {
  * - context.data 方法只操作暂存 Map 与闭包 ops 日志，读己之写立即可见；
  * - 数据端口不持有文件或存储句柄，壳收到回传后复核并写盘。
  */
-const REVIEWED_SANDBOX_PRELUDE = [
+export const REVIEWED_SANDBOX_PRELUDE = [
   'const __deepFreeze = (value) => {',
   '  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;',
   '  for (const key of Object.getOwnPropertyNames(value)) __deepFreeze(value[key]);',
@@ -145,7 +145,9 @@ const REVIEWED_SANDBOX_PRELUDE = [
   '}',
   'function __makeSandbox(rawContext, dataSpec, portSpec, callPort) {',
   '  const frozenBase = __deepFreeze(__cloneJson(rawContext));',
-  '  if (!dataSpec) return { context: frozenBase, ops: null };',
+  '  let data = null;',
+  '  let ops = null;',
+  '  if (dataSpec) {',
   '  const limits = dataSpec.limits;',
   '  const entries = new Map();',
   '  const byteSizes = new Map();',
@@ -153,7 +155,7 @@ const REVIEWED_SANDBOX_PRELUDE = [
   '    entries.set(item.key, item.value);',
   '    byteSizes.set(item.key, Buffer.byteLength(JSON.stringify([item.key, item.value]), "utf8"));',
   '  }',
-  '  const ops = [];',
+  '  ops = [];',
   '  let totalBytes = 0;',
   '  for (const size of byteSizes.values()) totalBytes += size;',
   '  const checkKey = (key) => {',
@@ -202,9 +204,13 @@ const REVIEWED_SANDBOX_PRELUDE = [
   '    ops.push({ op: "delete", key });',
   '    return had;',
   '  };',
-  '  const data = Object.freeze({ get, set, list, delete: remove });',
+  '  data = Object.freeze({ get, set, list, delete: remove });',
+  '  }',
   '  const hasCredential = Object.hasOwn(frozenBase, "credential");',
   '  const hasState = Object.hasOwn(frozenBase, "state");',
+  '  const hasTimer = Object.hasOwn(frozenBase, "timer");',
+  '  const hasTool = Object.hasOwn(frozenBase, "tool");',
+  '  const hasArgs = Object.hasOwn(frozenBase, "args");',
   // 可选能力端口（#124）：只在 portSpec 声明且壳提供 callPort 时挂载；不在时上下文没有这两个键。
   '  const ports = {};',
   '  if (typeof callPort === "function" && portSpec && portSpec.network === true) {',
@@ -230,13 +236,22 @@ const REVIEWED_SANDBOX_PRELUDE = [
   '      },',
   '    });',
   '  }',
+  // 常驻计时器端口（#124）：只在模块按常驻模式运行（portSpec.timers）时挂载。
+  '  if (typeof callPort === "function" && portSpec && portSpec.timers === true) {',
+  '    ports.timers = Object.freeze({',
+  '      set: async (id, everyMs) => await callPort("timers", "set", { id, everyMs }),',
+  '      cancel: async (id) => await callPort("timers", "cancel", { id }),',
+  '      list: async () => await callPort("timers", "list", {}),',
+  '    });',
+  '  }',
   '  const context = Object.freeze({',
   '    panel: frozenBase.panel,',
-  '    tool: frozenBase.tool,',
-  '    args: frozenBase.args,',
+  '    ...(hasTool ? { tool: frozenBase.tool } : {}),',
+  '    ...(hasArgs ? { args: frozenBase.args } : {}),',
   '    ...(hasCredential ? { credential: frozenBase.credential } : {}),',
   '    ...(hasState ? { state: frozenBase.state } : {}),',
-  '    data,',
+  '    ...(hasTimer ? { timer: frozenBase.timer } : {}),',
+  '    ...(data !== null ? { data } : {}),',
   '    ...ports,',
   '  });',
   '  return { context, ops };',
@@ -374,7 +389,7 @@ export function sanitizedEnv(source: NodeJS.ProcessEnv = process.env): Record<st
   return out;
 }
 
-interface RunReviewedOptions {
+export interface RunReviewedOptions {
   readonly level: IsolationLevel;
   readonly entry: ResolvedEntry;
   readonly packDir: string;
@@ -403,7 +418,7 @@ interface RunReviewedOptions {
 
 /** 沙箱端口调用：由壳实现并逐项复核参数（沙箱侧校验只是提早报错，不是信任边界）。 */
 export type ReviewedPortCall = (
-  port: 'network' | 'model',
+  port: 'network' | 'model' | 'timers',
   method: string,
   args: unknown,
   signal: AbortSignal,
@@ -413,12 +428,14 @@ export type ReviewedPortCall = (
 export interface ReviewedPorts {
   readonly network?: boolean;
   readonly model?: boolean;
+  /** 常驻计时器端口：只在常驻模块的上下文里挂载。 */
+  readonly timers?: boolean;
   readonly call: ReviewedPortCall;
 }
 
 /** 回应沙箱的一次端口调用：参数与端口名都由壳复核；失败以字符串错误回去，不抛进壳。 */
-function servePortCall(
-  options: RunReviewedOptions,
+export function answerPortCall(
+  ports: ReviewedPorts | undefined,
   record: Readonly<Record<string, unknown>>,
   signal: AbortSignal,
   reply: (payload: unknown) => void,
@@ -430,10 +447,9 @@ function servePortCall(
   const send = (payload: { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: string }): void => {
     reply({ portReply: id, ...payload });
   };
-  const ports = options.ports;
   if (
     ports === undefined ||
-    (port !== 'network' && port !== 'model') ||
+    (port !== 'network' && port !== 'model' && port !== 'timers') ||
     ports[port] !== true ||
     typeof method !== 'string'
   ) {
@@ -450,7 +466,7 @@ function servePortCall(
   );
 }
 
-type RunReviewedResult =
+export type RunReviewedResult =
   | {
       readonly ran: false;
       readonly reason: string;
@@ -458,6 +474,8 @@ type RunReviewedResult =
       readonly notice: string;
       /** 启动前就已取消：包代码从未运行，按确定失败收尾（#124）。 */
       readonly cancelledBeforeStart?: true;
+      /** 执行前就确定没启动（如常驻实例已销毁）：按确定失败收尾，不是结果未知。 */
+      readonly notStarted?: true;
     }
   | {
       readonly ran: true;
@@ -471,7 +489,7 @@ type RunReviewedResult =
 export const DEFAULT_TIMEOUT_MS = RUN_TIMEOUT_MS.defaultMs;
 
 /** 运行中被宿主中止时给回执的原因（丢弃迟到结果，按结果未知收尾）。 */
-const CANCELLED_REASON = '调用已取消（宿主中止），已终止';
+export const CANCELLED_REASON = '调用已取消（宿主中止），已终止';
 
 /** 监听宿主中止信号：已中止立即回调一次，返回解绑函数。 */
 function watchAbort(signal: AbortSignal | undefined, listener: () => void): () => void {
@@ -486,7 +504,7 @@ function watchAbort(signal: AbortSignal | undefined, listener: () => void): () =
 }
 
 /** 有效执行时限：只接受正有限数，否则退回默认 10 秒（绝不因非法值永不超时）。 */
-function effectiveTimeoutMs(requested: number | undefined): number {
+export function effectiveTimeoutMs(requested: number | undefined): number {
   return typeof requested === 'number' && Number.isFinite(requested) && requested > 0
     ? Math.max(1, Math.floor(requested))
     : DEFAULT_TIMEOUT_MS;
@@ -594,6 +612,7 @@ function runInWorker(options: RunReviewedOptions, timeoutMs: number): Promise<Ru
                   portSpec: {
                     network: options.ports.network === true,
                     model: options.ports.model === true,
+                    timers: options.ports.timers === true,
                   },
                 }),
           },
@@ -655,7 +674,7 @@ function runInWorker(options: RunReviewedOptions, timeoutMs: number): Promise<Ru
       // 端口调用：求值完成后（handled）不再受理；回复经同一通道回给引导代码。
       if (record['portCall'] !== undefined) {
         if (handled) return;
-        servePortCall(options, record, portAbort.signal, (reply) => {
+        answerPortCall(options.ports, record, portAbort.signal, (reply) => {
           if (settled) return;
           try {
             worker.postMessage(reply);
@@ -726,6 +745,7 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
                 portSpec: {
                   network: options.ports.network === true,
                   model: options.ports.model === true,
+                  timers: options.ports.timers === true,
                 },
               }),
         })}\n`,
@@ -782,7 +802,7 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
       const record =
         typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {};
       if (record['portCall'] !== undefined) {
-        servePortCall(options, record, portAbort.signal, reply);
+        answerPortCall(options.ports, record, portAbort.signal, reply);
         return;
       }
       if (pendingResult !== undefined) return;

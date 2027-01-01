@@ -138,11 +138,15 @@ import { GrantMigrationTracker, type GrantMigrationPreview } from './authorizati
 import { summarizePack } from './packs/diff.ts';
 import { IsolationStore } from './reviewed/isolation.ts';
 import { CapabilityStore, CapabilityUsageStore } from './capability-store.ts';
-import { createCapabilityPortRuntime } from './reviewed/capability-ports.ts';
+import { ResidentStore } from './resident-store.ts';
+import { createCapabilityPortRuntime, type CapabilityPortRuntime } from './reviewed/capability-ports.ts';
+import type { ResolvedEntry } from './reviewed/entry.ts';
+import type { FileManifestEntry } from 'humanlike-playbook-schema';
+import { startResidentSandbox, type ResidentSandboxHandle } from './reviewed/resident-sandbox.ts';
 import { TrustStore } from './reviewed/trust.ts';
-import { runReviewed } from './reviewed/isolation.ts';
+import { runReviewed, type ReviewedPorts, type RunReviewedOptions, type RunReviewedResult } from './reviewed/isolation.ts';
 import { resolveReviewedEntry, reviewedContext } from './reviewed/entry.ts';
-import { packCodeToolImplementation, type PackCodeSdkPorts } from './reviewed/pack-tool.ts';
+import { effectivePackTimeoutMs, packCodeToolImplementation, type PackCodeSdkPorts } from './reviewed/pack-tool.ts';
 import { PackDataSpaceStore, DATA_SPACE_DIR_NAME } from './reviewed/data-space.ts';
 import { parseDataOps, parseRunStateProposal, readRunStateSnapshot } from './reviewed/run-state.ts';
 import { contentHashOf } from './reviewed/manifest.ts';
@@ -398,6 +402,8 @@ export interface ModuleCodeRun {
   readonly reason?: string;
   readonly notice: string;
   readonly output?: unknown;
+  /** 该模块本次的运行模式（#124）：once 一次调用一个执行环境；resident 常驻实例。 */
+  readonly runMode?: 'once' | 'resident';
 }
 
 export interface HumanlikeRemakeOptions {
@@ -567,6 +573,12 @@ export class HumanlikeRemakeWorld implements World {
   private readonly credentialStore: CredentialStore;
   /** 模型与联网用量台账（#124）：调用次数与字数，不记提示词与返回正文。 */
   private readonly capabilityUsage: CapabilityUsageStore;
+  /** 常驻实例台账（#124 / #75 §3）：常驻模式记录与壳管理的计时器（可跨重启）。 */
+  private readonly residentStore: ResidentStore;
+  /** 本次启用期存活的常驻实例：键 = 包 id + 内容哈希 + 模块 id。 */
+  private readonly residents = new Map<string, ResidentSandboxHandle>();
+  /** 进行中的常驻计时器求值；refresh 串行触发，不重入。 */
+  private residentTickRunning: Promise<void> | undefined;
   /** 密钥来源告警（不含密钥）；start 时写日志，面板也显示。 */
   private readonly integrityWarning: string | undefined;
   /** [WL-GUARD] canary：只观测与计数，不拦任何操作。 */
@@ -717,6 +729,7 @@ export class HumanlikeRemakeWorld implements World {
       integrity,
       now: () => this.clock.wallNow(),
     });
+    this.residentStore = new ResidentStore(opts.dataDir, { integrity });
     this.guard = new GuardCanary(join(dir, 'guard.json'), {
       integrity,
       now: () => this.clock.wallNow(),
@@ -1008,6 +1021,7 @@ export class HumanlikeRemakeWorld implements World {
       'guard.json',
       'isolation.json',
       'capabilities.json',
+      'resident-timers.json',
       'reviewed-trust.json',
       'proactive.json',
       'suppression.json',
@@ -1405,6 +1419,8 @@ export class HumanlikeRemakeWorld implements World {
     } catch (error) {
       this.host?.log.warn(`人味·重制：时间规则求值失败：${messageOf(error)}`);
     }
+    // 常驻实例的周期计时器（#124 / #75 §3）：到点的计时器调用常驻模块的 run；非阻塞、串行。
+    void this.tickResidents();
     // 每次刷新都让调度器看一眼：有意图、且静默/间隔/额度都允许时才发送。
     this.pumpProactiveInBackground();
     // 附注入队失败或被宿主静默丢弃时，只靠 start 补挂会一直哑到下次重挂：这里补一次。
@@ -5417,8 +5433,14 @@ export class HumanlikeRemakeWorld implements World {
     const pack = this.packState.ok ? this.packState.pack : undefined;
     if (pack === undefined) return;
     const withCode = pack.modules.filter((module) => module.code !== undefined);
-    if (withCode.length === 0) return;
+    if (withCode.length === 0) {
+      // 没有带代码的模块：常驻台账与实例一并清空（换包 / 停用即销毁）。
+      this.residentStore.clearAll();
+      this.disposeAllResidents();
+      return;
+    }
 
+    const packId = pack.playbook.id;
     const hash = this.packContentHash(pack);
     const batch = { hash, runs: [] as ModuleCodeRun[] };
     this.codeBatch = batch;
@@ -5426,15 +5448,27 @@ export class HumanlikeRemakeWorld implements World {
     const files = manifestEntriesOf([...pack.files].map(([path, text]) => ({ path, text })));
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
     const preset = this.presetOf(pack);
+    // 换包或包内容变化：其余包的常驻记录、计时器与实例全部销毁（换包即销毁）。
+    this.residentStore.retainOnly(packId, hash);
+    for (const [key, handle] of [...this.residents]) {
+      if (!key.startsWith(`${packId}\u0000${hash}\u0000`)) {
+        handle.destroy();
+        this.residents.delete(key);
+      }
+    }
     const runs: ModuleCodeRun[] = [];
     for (const module of withCode) {
       // 上一次 await 期间用户可能已经换包、停用或重选级别。旧批次不再启动下一个模块。
       if (batch !== this.codeBatch) return;
-      const lookup = store.lookup(pack.playbook.id, hash);
+      const lookup = store.lookup(packId, hash);
       const file = module.code ?? '';
+      const dropResident = (): void => {
+        this.destroyResidentModule(packId, hash, module.id);
+      };
       // 模型与联网（#124）：声明了能力但用户尚未显式允许 → 默认阻断，不加载代码。
       const consent = this.capabilityConsentFor(pack, module, hash);
       if (consent.blockedReason !== undefined) {
+        dropResident();
         runs.push({
           moduleId: module.id,
           file,
@@ -5448,6 +5482,7 @@ export class HumanlikeRemakeWorld implements World {
       // 与挂载计划同一个启用判据：停用（或台账不可读）就不进入加载流程。
       const disabled = this.moduleDisabledReason(pack, module, defaults, preset);
       if (disabled !== undefined) {
+        dropResident();
         runs.push({
           moduleId: module.id,
           file,
@@ -5459,6 +5494,7 @@ export class HumanlikeRemakeWorld implements World {
         continue;
       }
       if (lookup.needsPrompt) {
+        dropResident();
         runs.push({
           moduleId: module.id,
           file,
@@ -5471,6 +5507,7 @@ export class HumanlikeRemakeWorld implements World {
       }
       const resolved = resolveReviewedEntry(pack.dir, file, { kind: 'code' });
       if (!resolved.ok) {
+        dropResident();
         runs.push({
           moduleId: module.id,
           file,
@@ -5481,24 +5518,396 @@ export class HumanlikeRemakeWorld implements World {
         });
         continue;
       }
-      const result = await runReviewed({
-        level: lookup.level,
-        entry: resolved.entry,
-        packDir: pack.dir,
-        files,
-        context: reviewedContext(this.panelReadsOf(pack, module) ?? {}),
-      });
-      runs.push({
-        moduleId: module.id,
-        file,
-        level: lookup.level,
-        ran: result.ran,
-        ...(result.ran ? {} : { reason: result.reason }),
-        notice: result.notice,
-        ...(result.ran ? { output: result.output } : {}),
-      });
+      const runMode = this.runModeOf(pack, module, hash);
+      if (runMode === 'resident') {
+        const result = await this.establishResident(
+          pack,
+          module,
+          hash,
+          lookup.level,
+          resolved.entry,
+          files,
+          batch,
+        );
+        if (batch !== this.codeBatch) return;
+        runs.push({
+          moduleId: module.id,
+          file,
+          level: lookup.level,
+          ran: result.ran,
+          ...(result.ran ? {} : { reason: result.reason }),
+          notice: result.notice,
+          ...(result.ran ? { output: result.output } : {}),
+          runMode: 'resident',
+        });
+      } else {
+        this.destroyResidentModule(packId, hash, module.id);
+        const result = await runReviewed({
+          level: lookup.level,
+          entry: resolved.entry,
+          packDir: pack.dir,
+          files,
+          context: reviewedContext(this.panelReadsOf(pack, module) ?? {}),
+        });
+        if (batch !== this.codeBatch) return;
+        runs.push({
+          moduleId: module.id,
+          file,
+          level: lookup.level,
+          ran: result.ran,
+          ...(result.ran ? {} : { reason: result.reason }),
+          notice: result.notice,
+          ...(result.ran ? { output: result.output } : {}),
+          runMode: 'once',
+        });
+      }
     }
     batch.runs = runs;
+  }
+
+  /* ── 常驻实例与常驻计时器（#124 / #75 §3） ─────────────────────── */
+
+  private residentKey(packId: string, hash: string, moduleId: string): string {
+    return `${packId}\u0000${hash}\u0000${moduleId}`;
+  }
+
+  /** 未声明 run 时按入口代码是否引用常驻计时器端口判定（用了按常驻，否则一次性）。 */
+  private moduleReferencesTimers(pack: LoadedPack, module: ModuleManifest): boolean {
+    if (module.code === undefined) return false;
+    const source = pack.files.get(module.code);
+    if (source === undefined) return false;
+    return /\btimers\s*(?:\.\s*(?:set|cancel|list)\b|\[)/.test(source);
+  }
+
+  private runModeOf(pack: LoadedPack, module: ModuleManifest, hash: string): 'once' | 'resident' {
+    if (module.run === 'once') return 'once';
+    if (module.run === 'resident') return 'resident';
+    if (module.code === undefined) return 'once';
+    if (this.residentStore.isResident(pack.playbook.id, hash, module.id)) return 'resident';
+    return this.moduleReferencesTimers(pack, module) ? 'resident' : 'once';
+  }
+
+  /**
+   * 组装一次调用 / 常驻实例可用的端口运行时：联网 / 模型只在声明且获准时挂载；
+   * 常驻计时器只给常驻模式（options.timers）。计量写入用量台账。
+   */
+  private buildPortRuntime(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    hash: string,
+    options: {
+      readonly timers: boolean;
+      readonly onTimerUse?: () => void;
+      readonly noteNetwork?: () => string | undefined;
+    },
+  ): CapabilityPortRuntime | undefined {
+    const packId = pack.playbook.id;
+    const consent = this.capabilityConsentFor(pack, module, hash);
+    const noteNetwork = options.noteNetwork;
+    const capabilityFetch: FetchPort = (url, init) => {
+      const over = noteNetwork?.();
+      if (over !== undefined) throw new Error(over);
+      return this.fetchPort(url, init);
+    };
+    const network =
+      consent.declaredNetwork && consent.allowedNetwork
+        ? {
+            hosts: module.network ?? [],
+            fetch: capabilityFetch,
+            ...(this.opts.resolveHost === undefined ? {} : { resolve: this.opts.resolveHost }),
+            blocklist: mergeBlocklist(this.opts.cfg.networkBlocklist),
+          }
+        : undefined;
+    const model =
+      consent.declaredModel && consent.allowedModel
+        ? { cognition: () => this.host?.cognition }
+        : undefined;
+    const timers = options.timers
+      ? {
+          set: async (id: string, everyMs: number): Promise<unknown> =>
+            this.residentStore.setTimer(packId, hash, module.id, id, everyMs, this.clock.wallNow().getTime()),
+          cancel: async (id: string): Promise<unknown> =>
+            this.residentStore.cancelTimer(packId, hash, module.id, id),
+          list: async (): Promise<unknown> => this.residentStore.listTimers(packId, hash, module.id),
+          ...(options.onTimerUse === undefined ? {} : { onUse: options.onTimerUse }),
+        }
+      : undefined;
+    if (network === undefined && model === undefined && timers === undefined) return undefined;
+    return createCapabilityPortRuntime({
+      ...(network === undefined ? {} : { network }),
+      ...(model === undefined ? {} : { model }),
+      ...(timers === undefined ? {} : { timers }),
+      // 每次派发前重读当前允许：运行中途撤销后，后续调用不得再发出。
+      consent: (port) => {
+        const latest = this.capabilityStore().lookup(packId, hash);
+        return port === 'network' ? latest.network : latest.model;
+      },
+      onUsage: (delta) => {
+        try {
+          this.capabilityUsage.add(packId, delta);
+        } catch {
+          // 用量台账写失败不影响工具结果。
+        }
+      },
+    });
+  }
+
+  private portsOfRuntime(runtime: CapabilityPortRuntime | undefined): ReviewedPorts | undefined {
+    if (runtime === undefined) return undefined;
+    const { network, model, timers } = runtime.spec;
+    if (!network && !model && !timers) return undefined;
+    return { network, model, timers, call: runtime.call };
+  }
+
+  /**
+   * 建立常驻实例并调用一次 run({panel}) 作为启用检查：
+   * - declared `run: resident`、入口引用常驻端口、启用检查里用了计时器端口，或台账已有常驻记录 → 保留实例；
+   * - 否则销毁（按一次性模块处理，工具调用每次新建执行环境）。
+   * 实例在停用 / 换包 / 崩溃 / 超时 / 取消时销毁并清掉该模块的计时器（重启重新来）。
+   */
+  private async establishResident(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    hash: string,
+    level: 'worker' | 'subprocess' | 'block',
+    entry: ResolvedEntry,
+    files: readonly FileManifestEntry[],
+    batchRef: { readonly hash: string; readonly runs: ModuleCodeRun[] },
+  ): Promise<RunReviewedResult> {
+    const packId = pack.playbook.id;
+    const moduleId = module.id;
+    this.disposeResident(this.residentKey(packId, hash, moduleId));
+    const notice = isolationNotice(level);
+    if (level === 'block') {
+      this.residentStore.clearModule(packId, hash, moduleId);
+      return { ran: false, reason: '隔离级别为阻断：不加载常驻实例', notice };
+    }
+    let usedTimer = false;
+    const runtime = this.buildPortRuntime(pack, module, hash, {
+      timers: true,
+      onTimerUse: () => {
+        usedTimer = true;
+      },
+    });
+    const ports = this.portsOfRuntime(runtime);
+    const started = startResidentSandbox({ level, entry, packDir: pack.dir, files });
+    if (!started.ok) {
+      this.residentStore.clearModule(packId, hash, moduleId);
+      return { ran: false, reason: started.reason, notice: started.notice };
+    }
+    const sandbox = started.sandbox;
+    let result: RunReviewedResult;
+    try {
+      result = await sandbox.invoke({
+        context: reviewedContext(this.panelReadsOf(pack, module) ?? {}),
+        ...(ports === undefined ? {} : { ports }),
+      });
+    } catch (error) {
+      sandbox.destroy();
+      this.residentStore.clearModule(packId, hash, moduleId);
+      return { ran: false, reason: `常驻实例调用失败：${messageOf(error)}`, notice };
+    }
+    if (this.codeBatch !== batchRef || !sandbox.alive) {
+      sandbox.destroy();
+      if (!sandbox.alive) this.residentStore.clearModule(packId, hash, moduleId);
+      return result;
+    }
+    const declaredResident = module.run === 'resident';
+    const referenced = module.run === undefined && this.moduleReferencesTimers(pack, module);
+    const previouslyResident = this.residentStore.isResident(packId, hash, moduleId);
+    const keep = declaredResident || referenced || usedTimer || previouslyResident;
+    if (!keep) {
+      sandbox.destroy();
+      this.residentStore.clearModule(packId, hash, moduleId);
+      return result;
+    }
+    this.residents.set(this.residentKey(packId, hash, moduleId), sandbox);
+    if (!previouslyResident) this.residentStore.markResident(packId, hash, moduleId);
+    return result;
+  }
+
+  /** 工具调用走常驻实例：同一实例复用模块级内存；实例缺失 / 已销毁按执行前确定失败。 */
+  private async invokeResident(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    options: RunReviewedOptions,
+  ): Promise<RunReviewedResult> {
+    const packId = pack.playbook.id;
+    const hash = this.packContentHash(pack);
+    const key = this.residentKey(packId, hash, module.id);
+    const handle = this.residents.get(key);
+    if (handle === undefined || !handle.alive) {
+      if (handle !== undefined) this.destroyResidentModule(packId, hash, module.id);
+      return {
+        ran: false,
+        reason: '常驻实例未建立或已销毁（崩溃 / 超时 / 取消）：等待下一次启动或保存隔离级别时重新建立',
+        notice: isolationNotice(options.level),
+        notStarted: true,
+      };
+    }
+    if (handle.level !== options.level) {
+      this.destroyResidentModule(packId, hash, module.id);
+      return {
+        ran: false,
+        reason: '隔离级别已变化：常驻实例已销毁，等待下一次启动或保存隔离级别时重新建立',
+        notice: isolationNotice(options.level),
+        notStarted: true,
+      };
+    }
+    const result = await handle.invoke({
+      context: options.context,
+      ...(options.dataPort === undefined ? {} : { dataPort: options.dataPort }),
+      ...(options.ports === undefined ? {} : { ports: options.ports }),
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+    if (!handle.alive) this.destroyResidentModule(packId, hash, module.id);
+    return result;
+  }
+
+  private disposeResident(key: string): void {
+    const handle = this.residents.get(key);
+    if (handle === undefined) return;
+    handle.destroy();
+    this.residents.delete(key);
+  }
+
+  private disposeAllResidents(): void {
+    for (const handle of this.residents.values()) handle.destroy();
+    this.residents.clear();
+  }
+
+  private destroyResidentModule(packId: string, hash: string, moduleId: string): void {
+    this.disposeResident(this.residentKey(packId, hash, moduleId));
+    this.residentStore.clearModule(packId, hash, moduleId);
+  }
+
+  /**
+   * 触发到期的常驻计时器（由 refresh 的非阻塞调用驱动；也可直接 await 用于测试）。
+   * 串行不重入；每轮触发一个到期计时器并推进其 nextAt（错过多次只补一次）。
+   */
+  tickResidents(): Promise<void> {
+    if (this.residentTickRunning !== undefined) return this.residentTickRunning;
+    const running = this.processDueResidentTimers()
+      .catch((error) => {
+        this.host?.log.warn(`人味·重制：常驻计时器求值失败：${messageOf(error)}`);
+      })
+      .finally(() => {
+        if (this.residentTickRunning === running) this.residentTickRunning = undefined;
+      });
+    this.residentTickRunning = running;
+    return running;
+  }
+
+  private residentFireBlockedReason(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    hash: string,
+    handle: ResidentSandboxHandle,
+    defaults: ReadonlyMap<string, unknown>,
+    preset: PresetName,
+  ): string | undefined {
+    if (!this.packState.ok || this.packContentHash(this.packState.pack) !== hash) return '包或内容已变化';
+    const lookup = this.isolationStore().lookup(pack.playbook.id, hash);
+    if (lookup.level === 'block' || lookup.needsPrompt) return '当前隔离级别为阻断或未确认';
+    if (lookup.level !== handle.level) return '隔离级别已变化';
+    const consent = this.capabilityConsentFor(pack, module, hash);
+    if (consent.blockedReason !== undefined) return consent.blockedReason;
+    const disabled = this.moduleDisabledReason(pack, module, defaults, preset);
+    if (disabled !== undefined) return disabled;
+    return undefined;
+  }
+
+  private async processDueResidentTimers(): Promise<void> {
+    for (;;) {
+      const pack = this.packState.ok ? this.packState.pack : undefined;
+      if (pack === undefined) return;
+      const packId = pack.playbook.id;
+      const hash = this.packContentHash(pack);
+      this.residentStore.retainOnly(packId, hash);
+      for (const [key, handle] of [...this.residents]) {
+        if (!key.startsWith(`${packId}\u0000${hash}\u0000`)) {
+          handle.destroy();
+          this.residents.delete(key);
+        }
+      }
+      const nowMs = this.clock.wallNow().getTime();
+      const defaults = panelDefaults(pack.files, pack.playbook.panel);
+      const preset = this.presetOf(pack);
+      let fired = false;
+      // 先核对每个常驻实例的现行资格：停用、撤销能力 / 隔离或打包变化即销毁实例与计时器。
+      for (const module of pack.modules) {
+        if (module.code === undefined) continue;
+        const key = this.residentKey(packId, hash, module.id);
+        const handle = this.residents.get(key);
+        if (handle === undefined) continue;
+        const blocked = this.residentFireBlockedReason(pack, module, hash, handle, defaults, preset);
+        if (blocked !== undefined) {
+          this.destroyResidentModule(packId, hash, module.id);
+          this.host?.log.warn(`人味·重制：常驻模块 ${module.id} 已销毁（${blocked}），计时器一并清除`);
+          fired = true;
+        }
+      }
+      if (fired) continue;
+      for (const module of pack.modules) {
+        if (module.code === undefined) continue;
+        const key = this.residentKey(packId, hash, module.id);
+        const handle = this.residents.get(key);
+        if (handle === undefined) continue;
+        const due = this.residentStore
+          .listTimers(packId, hash, module.id)
+          .filter((timer) => timer.nextAt <= nowMs)
+          .sort((a, b) => a.nextAt - b.nextAt || a.id.localeCompare(b.id))[0];
+        if (due === undefined) continue;
+        const blocked = this.residentFireBlockedReason(pack, module, hash, handle, defaults, preset);
+        if (blocked !== undefined) {
+          this.destroyResidentModule(packId, hash, module.id);
+          this.host?.log.warn(
+            `人味·重制：常驻模块 ${module.id} 的计时器 ${due.id} 未触发（${blocked}），常驻实例与计时器已销毁`,
+          );
+          fired = true;
+          break;
+        }
+        const runtime = this.buildPortRuntime(pack, module, hash, { timers: true });
+        const ports = this.portsOfRuntime(runtime);
+        const timeoutMs = effectivePackTimeoutMs({
+          userMs: this.packCodeTimeoutMs(),
+          ...(module.recommendedTimeoutMs === undefined
+            ? {}
+            : { recommendedMs: module.recommendedTimeoutMs }),
+        });
+        let result: RunReviewedResult;
+        try {
+          const base = reviewedContext(this.panelReadsOf(pack, module) ?? {});
+          result = await handle.invoke({
+            context: { ...base, timer: { id: due.id } },
+            ...(ports === undefined ? {} : { ports }),
+            timeoutMs,
+          });
+        } catch (error) {
+          result = { ran: false, reason: `常驻计时器调用失败：${messageOf(error)}`, notice: isolationNotice(handle.level) };
+        }
+        // 求值期间世界已停止：实例随 stop 销毁，但计时器台账保留（跨重启），不再清理也不再推进。
+        if (this.host === undefined) return;
+        if (!handle.alive) {
+          this.destroyResidentModule(packId, hash, module.id);
+          this.host?.log.warn(
+            `人味·重制：常驻模块 ${module.id} 在计时器 ${due.id} 运行时被销毁${result.ran ? '' : `：${result.reason}`}`,
+          );
+          fired = true;
+          break;
+        }
+        if (!result.ran) {
+          this.host?.log.warn(`人味·重制：常驻模块 ${module.id} 的计时器 ${due.id} 运行失败：${result.reason}`);
+        }
+        const afterMs = this.clock.wallNow().getTime();
+        const steps = Math.max(1, Math.floor((afterMs - due.nextAt) / due.everyMs) + 1);
+        this.residentStore.advanceTimer(packId, hash, module.id, due.id, due.nextAt + steps * due.everyMs);
+        fired = true;
+        break;
+      }
+      if (!fired) return;
+    }
   }
 
   /**
@@ -5541,49 +5950,17 @@ export class HumanlikeRemakeWorld implements World {
                   .filter((entry): entry is [string, string] => entry[1] !== undefined),
               ),
           };
-    // 模型与联网（#124 / #75 §2）：默认阻断；声明且用户显式允许后挂载对应端口。
+    // 模型与联网（#124 / #75 §2）与常驻计时器（§3）：默认阻断；声明且允许 / 常驻时才挂载对应端口。
     const packId = pack.playbook.id;
     const contentHash = this.packContentHash(pack);
     const consent = this.capabilityConsentFor(pack, module, contentHash);
     const modelAvailable = this.host?.cognition !== undefined;
+    const runMode = this.runModeOf(pack, module, contentHash);
     // 能力端口的联网请求与普通实现共用同一份调用期预算（每包最多 8 次），超限拒绝。
-    const noteNetwork = runtime?.noteNetwork;
-    const capabilityFetch: FetchPort = (url, init) => {
-      const over = noteNetwork?.();
-      if (over !== undefined) throw new Error(over);
-      return this.fetchPort(url, init);
-    };
-    const runtimePorts =
-      (consent.declaredNetwork && consent.allowedNetwork) ||
-      (consent.declaredModel && consent.allowedModel)
-        ? createCapabilityPortRuntime({
-            ...(consent.declaredNetwork && consent.allowedNetwork
-              ? {
-                  network: {
-                    hosts: module.network ?? [],
-                    fetch: capabilityFetch,
-                    ...(this.opts.resolveHost === undefined ? {} : { resolve: this.opts.resolveHost }),
-                    blocklist: mergeBlocklist(this.opts.cfg.networkBlocklist),
-                  },
-                }
-              : {}),
-            ...(consent.declaredModel && consent.allowedModel
-              ? { model: { cognition: () => this.host?.cognition } }
-              : {}),
-            // 每次派发前重读当前允许：运行中途撤销后，后续调用不得再发出。
-            consent: (port) => {
-              const latest = this.capabilityStore().lookup(packId, contentHash);
-              return port === 'network' ? latest.network : latest.model;
-            },
-            onUsage: (delta) => {
-              try {
-                this.capabilityUsage.add(packId, delta);
-              } catch {
-                // 用量台账写失败不影响工具结果。
-              }
-            },
-          })
-        : undefined;
+    const runtimePorts = this.buildPortRuntime(pack, module, contentHash, {
+      timers: runMode === 'resident',
+      ...(runtime?.noteNetwork === undefined ? {} : { noteNetwork: runtime.noteNetwork }),
+    });
     return packCodeToolImplementation({
       toolId: binding.id,
       description:
@@ -5617,6 +5994,10 @@ export class HumanlikeRemakeWorld implements World {
       },
       ...(runtime?.signal === undefined ? {} : { signal: runtime.signal }),
       ...(sdk === undefined ? {} : { sdk }),
+      // 常驻模块（#124 / #75 §3）：工具调用交给同一常驻实例复用；一次性模块走 runReviewed。
+      ...(runMode === 'resident'
+        ? { runner: (options: RunReviewedOptions) => this.invokeResident(pack, module, options) }
+        : {}),
     });
   }
 
@@ -6279,6 +6660,8 @@ export class HumanlikeRemakeWorld implements World {
     this.startGeneration += 1;
     this.codeBatch = undefined;
     this.ticker.stop();
+    // 常驻实例随启用期结束销毁；计时器台账保留，跨重启由启动时的 runPackModuleCode 重新建立。
+    this.disposeAllResidents();
     // 配对的中止与内存清理不依赖宿主：先做，避免在途请求带着凭据继续。
     this.pairing.stop();
     // 先收回发送权，再断开宿主：在途 pump 的下一次检查不会再推送。

@@ -662,7 +662,7 @@ test('端口运行时单测：超时、取消、未挂载、未知方法、用�
       usage.push(delta);
     },
   });
-  assert.deepEqual(runtime.spec, { network: true, model: false });
+  assert.deepEqual(runtime.spec, { network: true, model: false, timers: false });
 
   const signal = new AbortController().signal;
   await assert.rejects(

@@ -1,6 +1,6 @@
 # 作者 SDK 参考 · 第 2 版设计
 
-**维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。其中**受控状态替换（`runState`）与每包 data 空间（`context.data`）已按 [#123](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/123) 落地，凭据面板字段、超时/取消、壳生成审计与模型/联网已按 [#124](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/124) 落地**；常驻模式仍属 #124，尚未实现。规格见 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。
+**维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。其中**受控状态替换（`runState`）与每包 data 空间（`context.data`）已按 [#123](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/123) 落地，凭据面板字段、超时/取消、壳生成审计、模型/联网与一次/常驻模式已按 [#124](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/124) 落地**。规格见 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。
 
 写现行包请看[共享 SDK](../packages/humanlike-playbook-schema/src/sdk.ts)。启用检查只拿到 `panel`；工具调用有 `tool` 和 `args`，并在执行环境中挂载 `context.data` 端口（绑定 `runState` 的工具另有 `state` 键）。工具运行时完整键见 `reviewedSdk().toolRuntimeKeys` 与 `runStateToolKeys`。现行执行器时限取 `min(宿主剩余, 用户设置（默认 10 秒）, 作者推荐值)`：用户设置在壳配置 `packCodeTimeoutMs`（100–60000 毫秒），作者在模块清单写 `recommendedTimeoutMs`（100–10000，只能缩短，安装预览展示不强制），宿主剩余由 `HumanlikeRemakeOptions.hostRemainingMs` 注入（未提供视为不限；≤0 视为无剩余、不启动）。cortico 现有 `ToolCallContext` 只提供中止信号：`ctx.signal` 中止即取消，启动前中止不启动且不消费令牌，运行中中止则终止执行器、丢弃迟到结果并按结果未知收尾；`context` 不携带 `AbortSignal`、进程或计时器句柄。[隔离默认阻断](adr/0010-isolation-default-to-block.md)已生效。
 
@@ -13,6 +13,13 @@
 - 撤销即时生效：每次联网/模型调用在宿主派发前重读当前允许，运行中途撤销后后续调用直接拒绝（不计数、不发请求）；已发出的请求不回收。
 - 用量计入回执摘要（如「联网 1 次」「模型调用 1 次（发送 2 字，返回 5 字）」），并累计进本地用量台账 `capability-usage.json`（只记次数与字数，不记提示词与返回正文、不是安全台账）。
 - 两个端口在 worker 与 subprocess 两档都可用：宿主经受控消息通道逐项复核参数，沙箱侧校验只作提早报错，不是信任边界。
+
+**一次与常驻（#124 slice 5，#75 §3）现行实现：**
+- 模块清单可选声明 `run: once | resident`（只允许带 `code` 的模块）：`once` 每次调用新建执行环境；`resident` 是常驻实例——壳在 `start` / 保存隔离级别或能力时建立一个并保留，`pack.run` 工具调用复用同一实例（模块级内存跨调用保留）。停用、换包 / 内容哈希变化、崩溃、超时或取消即销毁；`stop` 销毁实例但保留计时器台账，重启按台账重新建立（仍需满足隔离与授权）。
+- 未声明 `run` 时壳自动判定：模块入口代码引用常驻计时器端口 `timers`（如 `context.timers.set`）即按常驻处理；否则按一次性处理（启用检查上下文仍只有 `panel`，工具调用无 `timers` 键）。
+- 常驻能力是受控的计时器端口 `context.timers`（只在常驻模块的上下文出现；`run: once` 模块没有该键）：`set(id, everyMs)` 登记 / 更新周期计时器、`cancel(id)` 取消、`list()` 列出 `{ id, everyMs, nextAt }`。`id` 为 1–32 个字母数字下划线连字符且以字母或数字开头；`everyMs` 为 1000–604800000 毫秒的整数；每模块最多 8 个。计时器存 `resident-timers.json`（签名保护，按包 id + 内容哈希 + 模块记录）；换包或停用即清除。
+- 计时器由壳的周期性刷新驱动（5 秒一次，由壳时钟计算到点）：到点时壳体以 `context = { panel, timer: { id } }` 再调用 `run(context)`，那次运行的返回值不交付为回执；同一模块的触发与工具调用在常驻实例里串行。错过多个周期只补一次后对齐未来。触发前复核隔离级别、能力允许与模块启用；任一不满足即销毁实例与计时器。
+- `once` 的启用检查与工具调用行为不变（启用检查只给 `{ panel }`）；常驻实例的启用检查给 `{ panel, timers }`，工具调用在原有键之外多 `timers`（计时器触发那次多 `timer`）。常驻不额外授予数据、凭据、模型或网络权限：`context.data`、凭据、`network`、`model` 仍按各自规则与授权出现。
 
 ## 已定的能力与限制
 

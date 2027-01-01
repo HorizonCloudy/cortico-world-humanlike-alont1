@@ -17,6 +17,7 @@ import {
   type NetworkHostDeclaration,
 } from './capability.ts'
 import { PACK_IMPLEMENTATION } from './implementations.ts'
+import type { ModuleRunMode } from './types.ts'
 import { checkFields, checkNotes, unknownField } from './manifest-fields.ts'
 import { readDerivation, type DerivationRecord } from './derivation.ts'
 import {
@@ -1039,6 +1040,27 @@ function validateModules(
         recommendedTimeoutMs = value
       }
     }
+    // 运行模式（#124 / #75 §3）：once | resident；只允许带 code 的模块声明（没有代码就没有可运行的模式）。
+    let run: ModuleRunMode | undefined
+    if (doc.run !== undefined) {
+      if (doc.run !== 'once' && doc.run !== 'resident') {
+        ctx.add(
+          ERROR_CODES.MODULE_FIELD,
+          'run 只能是 once 或 resident：不写时按启用检查里是否使用常驻能力自动判定',
+          path,
+          'run',
+        )
+      } else if (moduleCode === undefined) {
+        ctx.add(
+          ERROR_CODES.MODULE_FIELD,
+          'run 只能声明在带 code 的模块上：没有包内代码就没有运行模式',
+          path,
+          'run',
+        )
+      } else {
+        run = doc.run
+      }
+    }
     // 模型与联网（#124 / #75）：可选能力、默认阻断。只允许带 code 的模块声明；
     // 联网必须逐主机写用途（给用户看，决定是否同意），模型只写 true。
     const network = validateNetworkDeclarations(doc.network, path, ctx)
@@ -1163,6 +1185,7 @@ function validateModules(
       ...(timeLimits === undefined ? {} : { timeLimits }),
       ...(toolLimits === undefined ? {} : { toolLimits }),
       ...(recommendedTimeoutMs === undefined ? {} : { recommendedTimeoutMs }),
+      ...(run === undefined ? {} : { run }),
       ...(network.length === 0 ? {} : { network }),
       ...(model === undefined ? {} : { model }),
       ...(uiLimits === undefined ? {} : { uiLimits }),
