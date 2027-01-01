@@ -139,6 +139,7 @@ import { summarizePack } from './packs/diff.ts';
 import { IsolationStore } from './reviewed/isolation.ts';
 import { CapabilityStore, CapabilityUsageStore } from './capability-store.ts';
 import { ResidentStore } from './resident-store.ts';
+import { COMPOSITION_LIMITS } from 'humanlike-playbook-schema';
 import { createCapabilityPortRuntime, type CapabilityPortRuntime } from './reviewed/capability-ports.ts';
 import type { ResolvedEntry } from './reviewed/entry.ts';
 import type { FileManifestEntry } from 'humanlike-playbook-schema';
@@ -577,6 +578,8 @@ export class HumanlikeRemakeWorld implements World {
   private readonly residentStore: ResidentStore;
   /** 本次启用期存活的常驻实例：键 = 包 id + 内容哈希 + 模块 id。 */
   private readonly residents = new Map<string, ResidentSandboxHandle>();
+  /** 正在做启用检查、尚未决定是否保留的常驻实例：stop / 新启动也能销毁它们。 */
+  private readonly startingResidents = new Set<ResidentSandboxHandle>();
   /** 进行中的常驻计时器求值；refresh 串行触发，不重入。 */
   private residentTickRunning: Promise<void> | undefined;
   /** 密钥来源告警（不含密钥）；start 时写日志，面板也显示。 */
@@ -729,7 +732,10 @@ export class HumanlikeRemakeWorld implements World {
       integrity,
       now: () => this.clock.wallNow(),
     });
-    this.residentStore = new ResidentStore(opts.dataDir, { integrity });
+    this.residentStore = new ResidentStore(opts.dataDir, {
+      integrity,
+      writeGuard: () => this.writerBlocked('resident'),
+    });
     this.guard = new GuardCanary(join(dir, 'guard.json'), {
       integrity,
       now: () => this.clock.wallNow(),
@@ -5431,11 +5437,16 @@ export class HumanlikeRemakeWorld implements World {
   private async runPackModuleCode(): Promise<void> {
     this.codeBatch = undefined;
     const pack = this.packState.ok ? this.packState.pack : undefined;
-    if (pack === undefined) return;
+    if (pack === undefined) {
+      // 没有挂载的包：按换包 / 停用处理，销毁全部常驻实例并清掉台账（写权不在时跳过写盘）。
+      this.tryClearAllResidents();
+      this.disposeAllResidents();
+      return;
+    }
     const withCode = pack.modules.filter((module) => module.code !== undefined);
     if (withCode.length === 0) {
       // 没有带代码的模块：常驻台账与实例一并清空（换包 / 停用即销毁）。
-      this.residentStore.clearAll();
+      this.tryClearAllResidents();
       this.disposeAllResidents();
       return;
     }
@@ -5449,7 +5460,11 @@ export class HumanlikeRemakeWorld implements World {
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
     const preset = this.presetOf(pack);
     // 换包或包内容变化：其余包的常驻记录、计时器与实例全部销毁（换包即销毁）。
-    this.residentStore.retainOnly(packId, hash);
+    try {
+      this.residentStore.retainOnly(packId, hash);
+    } catch {
+      // 写权不在本世界：不写台账；照常按当前包继续（实例建立时会再核写权）。
+    }
     for (const [key, handle] of [...this.residents]) {
       if (!key.startsWith(`${packId}\u0000${hash}\u0000`)) {
         handle.destroy();
@@ -5576,7 +5591,8 @@ export class HumanlikeRemakeWorld implements World {
     if (module.code === undefined) return false;
     const source = pack.files.get(module.code);
     if (source === undefined) return false;
-    return /\btimers\s*(?:\.\s*(?:set|cancel|list)\b|\[)/.test(source);
+    // 只要求入口代码提到 timers（含解构 / 别名引用）；误报只会让模块按常驻处理，漏报由显式 run: resident 兜底。
+    return /\btimers\b/.test(source);
   }
 
   private runModeOf(pack: LoadedPack, module: ModuleManifest, hash: string): 'once' | 'resident' {
@@ -5688,14 +5704,17 @@ export class HumanlikeRemakeWorld implements World {
       onTimerUse: () => {
         usedTimer = true;
       },
+      // 后台启用的联网与工具调用同样有每次 8 次上限；用独立预算，不重置在途工具调用的计数。
+      noteNetwork: this.backgroundNetworkBudget(),
     });
     const ports = this.portsOfRuntime(runtime);
     const started = startResidentSandbox({ level, entry, packDir: pack.dir, files });
     if (!started.ok) {
-      this.residentStore.clearModule(packId, hash, moduleId);
+      this.tryClearResidentModule(packId, hash, moduleId);
       return { ran: false, reason: started.reason, notice: started.notice };
     }
     const sandbox = started.sandbox;
+    this.startingResidents.add(sandbox);
     let result: RunReviewedResult;
     try {
       result = await sandbox.invoke({
@@ -5704,12 +5723,19 @@ export class HumanlikeRemakeWorld implements World {
       });
     } catch (error) {
       sandbox.destroy();
-      this.residentStore.clearModule(packId, hash, moduleId);
+      this.tryClearResidentModule(packId, hash, moduleId);
       return { ran: false, reason: `常驻实例调用失败：${messageOf(error)}`, notice };
+    } finally {
+      this.startingResidents.delete(sandbox);
     }
-    if (this.codeBatch !== batchRef || !sandbox.alive) {
+    if (this.codeBatch !== batchRef) {
+      // 被更新的启动取代或世界已 stop：旧启动不得清理共享台账（新启动或跨重启还要用）。
       sandbox.destroy();
-      if (!sandbox.alive) this.residentStore.clearModule(packId, hash, moduleId);
+      return result;
+    }
+    if (!sandbox.alive) {
+      sandbox.destroy();
+      this.tryClearResidentModule(packId, hash, moduleId);
       return result;
     }
     const declaredResident = module.run === 'resident';
@@ -5718,11 +5744,18 @@ export class HumanlikeRemakeWorld implements World {
     const keep = declaredResident || referenced || usedTimer || previouslyResident;
     if (!keep) {
       sandbox.destroy();
-      this.residentStore.clearModule(packId, hash, moduleId);
+      this.tryClearResidentModule(packId, hash, moduleId);
       return result;
     }
+    if (!previouslyResident) {
+      try {
+        this.residentStore.markResident(packId, hash, moduleId);
+      } catch (error) {
+        sandbox.destroy();
+        return { ran: false, reason: `常驻台账写入被拒：${messageOf(error)}`, notice };
+      }
+    }
     this.residents.set(this.residentKey(packId, hash, moduleId), sandbox);
-    if (!previouslyResident) this.residentStore.markResident(packId, hash, moduleId);
     return result;
   }
 
@@ -5775,11 +5808,40 @@ export class HumanlikeRemakeWorld implements World {
   private disposeAllResidents(): void {
     for (const handle of this.residents.values()) handle.destroy();
     this.residents.clear();
+    for (const handle of this.startingResidents) handle.destroy();
+    this.startingResidents.clear();
+  }
+
+  /** 后台一次调用（启用检查 / 单次计时器触发）的联网预算：与工具调用同上限，互不重置计数。 */
+  private backgroundNetworkBudget(): () => string | undefined {
+    let count = 0;
+    return () => {
+      count += 1;
+      return count > COMPOSITION_LIMITS.maxNetworkCalls
+        ? `常驻后台联网次数超过壳上限 ${COMPOSITION_LIMITS.maxNetworkCalls}`
+        : undefined;
+    };
+  }
+
+  private tryClearResidentModule(packId: string, hash: string, moduleId: string): void {
+    try {
+      this.residentStore.clearModule(packId, hash, moduleId);
+    } catch {
+      // 写权不在本世界：后台清理不得抛出，也不覆盖台账。
+    }
+  }
+
+  private tryClearAllResidents(): void {
+    try {
+      this.residentStore.clearAll();
+    } catch {
+      // 写权不在本世界：后台清理不得抛出。
+    }
   }
 
   private destroyResidentModule(packId: string, hash: string, moduleId: string): void {
     this.disposeResident(this.residentKey(packId, hash, moduleId));
-    this.residentStore.clearModule(packId, hash, moduleId);
+    this.tryClearResidentModule(packId, hash, moduleId);
   }
 
   /**
@@ -5820,11 +5882,22 @@ export class HumanlikeRemakeWorld implements World {
 
   private async processDueResidentTimers(): Promise<void> {
     for (;;) {
+      // 写权不在本世界：后台不触发计时器、不写台账，等写权恢复后再继续。
+      if (this.writerBlocked('resident') !== undefined) return;
       const pack = this.packState.ok ? this.packState.pack : undefined;
-      if (pack === undefined) return;
+      if (pack === undefined) {
+        // 没有挂载的包：按换包 / 停用处理，销毁全部常驻实例并清掉台账。
+        this.tryClearAllResidents();
+        this.disposeAllResidents();
+        return;
+      }
       const packId = pack.playbook.id;
       const hash = this.packContentHash(pack);
-      this.residentStore.retainOnly(packId, hash);
+      try {
+        this.residentStore.retainOnly(packId, hash);
+      } catch {
+        return;
+      }
       for (const [key, handle] of [...this.residents]) {
         if (!key.startsWith(`${packId}\u0000${hash}\u0000`)) {
           handle.destroy();
@@ -5868,7 +5941,10 @@ export class HumanlikeRemakeWorld implements World {
           fired = true;
           break;
         }
-        const runtime = this.buildPortRuntime(pack, module, hash, { timers: true });
+        const runtime = this.buildPortRuntime(pack, module, hash, {
+          timers: true,
+          noteNetwork: this.backgroundNetworkBudget(),
+        });
         const ports = this.portsOfRuntime(runtime);
         const timeoutMs = effectivePackTimeoutMs({
           userMs: this.packCodeTimeoutMs(),
@@ -5883,6 +5959,21 @@ export class HumanlikeRemakeWorld implements World {
             context: { ...base, timer: { id: due.id } },
             ...(ports === undefined ? {} : { ports }),
             timeoutMs,
+            // 排队轮到真正开始前再核一次资格与写权（可能在队列里等过一段）。
+            beforeStart: () => {
+              const blockedNow = this.residentFireBlockedReason(
+                pack,
+                module,
+                hash,
+                handle,
+                panelDefaults(pack.files, pack.playbook.panel),
+                this.presetOf(pack),
+              );
+              if (blockedNow !== undefined) return `常驻计时器未启动：${blockedNow}`;
+              const gate = this.writerBlocked('resident');
+              if (gate !== undefined) return `常驻计时器未启动：写权不在本世界（${gate}）`;
+              return undefined;
+            },
           });
         } catch (error) {
           result = { ran: false, reason: `常驻计时器调用失败：${messageOf(error)}`, notice: isolationNotice(handle.level) };
@@ -5900,9 +5991,19 @@ export class HumanlikeRemakeWorld implements World {
         if (!result.ran) {
           this.host?.log.warn(`人味·重制：常驻模块 ${module.id} 的计时器 ${due.id} 运行失败：${result.reason}`);
         }
-        const afterMs = this.clock.wallNow().getTime();
-        const steps = Math.max(1, Math.floor((afterMs - due.nextAt) / due.everyMs) + 1);
-        this.residentStore.advanceTimer(packId, hash, module.id, due.id, due.nextAt + steps * due.everyMs);
+        // 回调可能已经改了同一个计时器（set 新周期）或取消它：只推进仍然是触发时那一条的登记。
+        const current = this.residentStore
+          .listTimers(packId, hash, module.id)
+          .find((timer) => timer.id === due.id);
+        if (current !== undefined && current.everyMs === due.everyMs && current.nextAt === due.nextAt) {
+          const afterMs = this.clock.wallNow().getTime();
+          const steps = Math.max(1, Math.floor((afterMs - due.nextAt) / due.everyMs) + 1);
+          try {
+            this.residentStore.advanceTimer(packId, hash, module.id, due.id, due.nextAt + steps * due.everyMs);
+          } catch {
+            return;
+          }
+        }
         fired = true;
         break;
       }

@@ -1438,9 +1438,11 @@ function validateNetworkDeclarations(
     }
     const host = normalizeDeclaredHost(raw['host'])
     if (host === undefined) {
+      // 非字符串值（如 YAML 对象 / 负数）不做字符串化：固定占位，避免诊断格式化本身抛错。
+      const shown = typeof raw['host'] === 'string' ? raw['host'] : '（不是字符串）'
       ctx.add(
         ERROR_CODES.MODULE_FIELD,
-        `network 的 host 不合法：${String(raw['host'])}（只接受 DNS 主机名，不含协议、端口、路径、通配符或 IP）`,
+        `network 的 host 不合法：${shown}（只接受 DNS 主机名，不含协议、端口、路径、通配符或 IP）`,
         file,
         'network',
       )

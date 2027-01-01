@@ -6,13 +6,19 @@
  * - 一次性模块没有 timers 端口。
  */
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { PACK_IMPLEMENTATION } from 'humanlike-playbook-schema';
+import { PACK_IMPLEMENTATION, manifestEntriesOf } from 'humanlike-playbook-schema';
 import type { HumanlikeRemakeSection } from '../src/index.ts';
 import { readPackDirectory } from '../src/index.ts';
 import { contentHashOf } from '../src/reviewed/manifest.ts';
+import { ResidentStore } from '../src/resident-store.ts';
+import { RecordIntegrity } from '../src/integrity.ts';
+import type { FetchPort } from '../src/registry.ts';
+import { resolveReviewedEntry } from '../src/reviewed/entry.ts';
+import { startResidentSandbox } from '../src/reviewed/resident-sandbox.ts';
 import { SESSION_A, askPrivate, invokePanel } from './helpers/default-pack.ts';
 import { packHarness, type PackHarness } from './helpers/pack-harness.ts';
 import { ManualClock } from './helpers/clock.ts';
@@ -29,6 +35,7 @@ const RESIDENT_CODE = [
   'let ticks = 0;',
   'export async function run(context) {',
   '  if (context.timer !== undefined) {',
+  '    if (context.timer.id === "shift") { await context.timers.set("shift", 3600000); }',
   '    ticks += 1;',
   '    counter += 10;',
   '    return JSON.stringify({ phase: "timer", id: context.timer.id, counter, ticks, keys: Object.keys(context) });',
@@ -43,6 +50,8 @@ const RESIDENT_CODE = [
   '    if (context.tool === "set_timer") return JSON.stringify(await context.timers.set(context.args.id, context.args.everyMs));',
   '    if (context.tool === "cancel_timer") return JSON.stringify({ cancelled: await context.timers.cancel(context.args.id) });',
   '    if (context.tool === "list_timers") return JSON.stringify(await context.timers.list());',
+  '    if (context.tool === "utf8") return "x" + "中".repeat(100000);',
+  '    if (context.tool === "flood") { process.stdout.write("z".repeat(2 * 1024 * 1024)); return 1; }',
   '    if (context.tool === "spin") { while (true) {} }',
   '    if (context.tool === "die") { process.exit(7); }',
   '    return "unknown-tool";',
@@ -84,9 +93,47 @@ const PLAIN_CODE = [
   '}',
 ].join('\n');
 
-const TOOL_IDS = ['info', 'bump', 'set_timer', 'cancel_timer', 'list_timers', 'spin', 'die'] as const;
+const ALIAS_CODE = [
+  'let counter = 0;',
+  'export async function run(context) {',
+  '  if (context.tool === undefined) {',
+  '    counter += 1;',
+  '    const t = context.timers;',
+  '    await t.set("poll", 1000);',
+  '    return JSON.stringify({ counter, keys: Object.keys(context) });',
+  '  }',
+  '  if (context.tool === "info") return JSON.stringify({ counter, keys: Object.keys(context) });',
+  '  return "unknown-tool";',
+  '}',
+].join('\n');
 
-function packSpec(options: { readonly code: string; readonly run?: 'once' | 'resident' }) {
+const NET_CODE = [
+  'let lastError = "";',
+  'export async function run(context) {',
+  '  if (context.timer !== undefined) {',
+  '    let ok = 0;',
+  '    const errs = [];',
+  '    for (let i = 0; i < 9; i += 1) {',
+  '      try { await context.network.fetch("https://api.example.com/n" + i); ok += 1; }',
+  '      catch (e) { errs.push(e && e.message ? e.message : String(e)); }',
+  '    }',
+  '    lastError = errs.join(" | ");',
+  '    return JSON.stringify({ ok, lastError });',
+  '  }',
+  '  if (context.tool === undefined) return "ok";',
+  '  if (context.tool === "start_timer") return JSON.stringify(await context.timers.set("net", 60000));',
+  '  if (context.tool === "last") return JSON.stringify({ lastError });',
+  '  return "unknown-tool";',
+  '}',
+].join('\n');
+
+const TOOL_IDS = ['info', 'bump', 'set_timer', 'cancel_timer', 'list_timers', 'spin', 'die', 'utf8', 'flood', 'start_timer', 'last'] as const;
+
+function packSpec(options: {
+  readonly code: string;
+  readonly run?: 'once' | 'resident';
+  readonly network?: boolean;
+}) {
   return {
     id: PACK,
     version: VERSION,
@@ -98,6 +145,9 @@ function packSpec(options: { readonly code: string; readonly run?: 'once' | 'res
         inject: ['tool_receipt'],
         code: CODE_FILE,
         ...(options.run === undefined ? {} : { run: options.run }),
+        ...(options.network === true
+          ? { network: [{ host: 'api.example.com', purpose: '后台预算' }] }
+          : {}),
         tools: TOOL_IDS.map((id) => ({ id, implementation: PACK_IMPLEMENTATION, permissions: [] })),
       },
     ],
@@ -116,6 +166,9 @@ interface ResOptions {
   readonly level?: 'worker' | 'subprocess';
   readonly packCodeTimeoutMs?: number;
   readonly clock?: ManualClock;
+  readonly network?: boolean;
+  readonly fetch?: FetchPort;
+  readonly resolveHost?: (host: string) => Promise<readonly string[]>;
 }
 
 async function resHarness(t: TestContext, options: ResOptions = {}): Promise<ResHarness> {
@@ -133,10 +186,16 @@ async function resHarness(t: TestContext, options: ResOptions = {}): Promise<Res
     writeSettings: () => {},
     start: false,
     clock,
+    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+    ...(options.resolveHost === undefined ? {} : { resolveHost: options.resolveHost }),
   });
   writePack(
     join(h.dataDir, 'humanlike-remake', 'packs'),
-    packSpec({ code: options.code ?? RESIDENT_CODE, ...(options.run === undefined ? {} : { run: options.run }) }),
+    packSpec({
+      code: options.code ?? RESIDENT_CODE,
+      ...(options.run === undefined ? {} : { run: options.run }),
+      ...(options.network === true ? { network: true } : {}),
+    }),
   );
   h.world.refresh();
   await h.world.start(h.host);
@@ -144,6 +203,10 @@ async function resHarness(t: TestContext, options: ResOptions = {}): Promise<Res
   const packDir = join(h.dataDir, 'humanlike-remake', 'packs', PACK);
   const hash = contentHashOf(readPackDirectory(packDir));
   await invokePanel(h, 'setIsolation', [{ packId: PACK, hash, level: options.level ?? 'worker' }]);
+  if (options.network === true) {
+    // 声明了联网能力、默认阻断：显式允许后重新建立（并重跑启用检查）。
+    await invokePanel(h, 'setCapabilities', [{ packId: PACK, hash, allow: { network: true } }]);
+  }
   return { ...h, clock, dataRoot: join(h.dataDir, 'humanlike-remake'), hash };
 }
 
@@ -285,6 +348,12 @@ test('未声明 run：启用检查用了常驻能力 → 自动常驻；不用 �
   assert.equal(parseJson(await runTool(auto, 'bump'))['counter'], 2);
   assert.equal(parseJson(await runTool(auto, 'info'))['counter'], 2);
   assert.ok((info['keys'] as string[]).includes('timers'));
+
+  // 别名 / 解构引用同样按常驻判定（const t = context.timers; t.set(...)）。
+  const alias = await resHarness(t, { code: ALIAS_CODE });
+  const aliasRun = (await isoRuns(alias)).find((item) => item.moduleId === MODULE);
+  assert.equal(aliasRun?.runMode, 'resident');
+  assert.equal(readLedger(alias)?.packs[PACK]?.modules[MODULE]?.timers[0]?.id, 'poll');
 
   // 不用常驻能力：启用检查仍只有 panel，工具调用上下文没有 timers，每次新建。
   const plain = await resHarness(t, { code: PLAIN_CODE });
@@ -435,4 +504,95 @@ test('subprocess 档：常驻实例复用、计时器可用，进程退出即销
   await h.world.start(h.host);
   const restarted = parseJson(await runTool(h, 'info'));
   assert.equal(restarted['counter'], 1);
+});
+
+test('常驻台账：constructor 模块 id 不走原型链；写权被拒时不落盘', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'res-store-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'humanlike-remake'), { recursive: true });
+  const integrity = new RecordIntegrity({ key: Buffer.alloc(32, 5), source: 'host-secret' });
+  const store = new ResidentStore(dir, { integrity });
+  store.setTimer('p', 'h', 'agent', 'old', 60_000, 1000);
+  assert.equal(store.cancelTimer('p', 'h', 'constructor', 'x'), false);
+  assert.deepEqual(store.listTimers('p', 'h', 'constructor'), []);
+  store.markResident('p', 'h', 'constructor');
+  assert.equal(store.cancelTimer('p', 'h', 'constructor', 'x'), false);
+  assert.equal(store.isResident('p', 'h', 'constructor'), true);
+
+  const guarded = new ResidentStore(dir, { integrity, writeGuard: () => '基线异常' });
+  assert.throws(() => guarded.setTimer('p', 'h', 'agent', 'new', 60_000, 1000), /常驻台账写入被拒：基线异常/);
+  assert.equal(store.listTimers('p', 'h', 'agent').some((timer) => timer.id === 'new'), false);
+
+  // 缺签名 / 篡改的台账按空表（fail-closed）。
+  writeFileSync(store.path, JSON.stringify({ version: 1, packs: { p: { hash: 'h', modules: {} } } }));
+  assert.equal(store.isResident('p', 'h', 'agent'), false);
+  assert.deepEqual(store.listTimers('p', 'h', 'agent'), []);
+});
+
+test('计时器回调里改同一计时器：本次触发不覆盖新周期', async (t) => {
+  const h = await resHarness(t, { run: 'resident', code: RESIDENT_CODE });
+  const t0 = h.clock.wallNow().getTime();
+  await runTool(h, 'set_timer', { id: 'shift', everyMs: 60_000 });
+  h.clock.advance(60_000);
+  await h.world.tickResidents();
+  const rec = readLedger(h)?.packs[PACK]?.modules[MODULE]?.timers.find((timer) => timer.id === 'shift');
+  assert.equal(rec?.everyMs, 3_600_000, '回调改的新周期保留');
+  assert.equal(rec?.nextAt, t0 + 60_000 + 3_600_000, '下一次触发按新周期计算，不被旧 due 覆盖');
+});
+
+test('常驻后台联网预算：计时器触发的第 9 次请求在壳侧被拒，到不了 fetch', async (t) => {
+  const urls: string[] = [];
+  const fetch: FetchPort = async (url) => {
+    urls.push(url);
+    return { ok: true, status: 200, text: async () => 'ok' };
+  };
+  const h = await resHarness(t, {
+    code: NET_CODE,
+    run: 'resident',
+    network: true,
+    fetch,
+    resolveHost: async () => ['93.184.216.34'],
+  });
+  await runTool(h, 'start_timer');
+  h.clock.advance(60_000);
+  await h.world.tickResidents();
+  assert.equal(urls.length, 8, '每次后台调用最多 8 次联网，第 9 次不发请求');
+  const last = parseJson(await runTool(h, 'last'))['lastError'];
+  assert.match(String(last), /常驻后台联网次数超过壳上限 8/);
+});
+
+test('subprocess 档：UTF-8 跨块不损坏；输出超限销毁实例与计时器', async (t) => {
+  const h = await resHarness(t, { run: 'resident', code: RESIDENT_CODE, level: 'subprocess' });
+  // 直接走常驻沙箱拿 30 万字节的返回值（工具回执会截到 8192 字符，验不到跨块解码）。
+  const packDir = join(h.dataDir, 'humanlike-remake', 'packs', PACK);
+  const entry = resolveReviewedEntry(packDir, CODE_FILE, { kind: 'code' });
+  assert.equal(entry.ok, true);
+  if (!entry.ok) return;
+  const started = startResidentSandbox({
+    level: 'subprocess',
+    entry: entry.entry,
+    packDir,
+    files: manifestEntriesOf(readPackDirectory(packDir)),
+  });
+  assert.equal(started.ok, true, started.ok ? '' : started.reason);
+  if (!started.ok) return;
+  try {
+    const expected = 'x' + '中'.repeat(100000);
+    const res = await started.sandbox.invoke({ context: { panel: {}, tool: 'utf8' } });
+    assert.equal(res.ran, true, res.ran ? '' : res.reason);
+    if (res.ran) {
+      assert.equal(res.output, expected, '大段 UTF-8 返回值逐字节保持');
+      assert.equal(String(res.output).includes('\uFFFD'), false, '不出现替换字符');
+    }
+  } finally {
+    started.sandbox.destroy();
+  }
+
+  await runTool(h, 'set_timer', { id: 'plan', everyMs: 60_000 });
+  const flood = await runTool(h, 'flood');
+  assert.match(flood, /结果未知/, flood);
+  assert.match(flood, /输出超过上限/, flood);
+  assert.equal(readLedger(h)?.packs[PACK]?.modules[MODULE], undefined, '输出超限销毁实例并清掉计时器');
+  const after = await runTool(h, 'info');
+  assert.match(after, /常驻实例未建立或已销毁/, after);
 });

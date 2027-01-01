@@ -44,8 +44,8 @@ export class CapabilityStore {
   book(): CapabilityBook {
     const raw = readJsonObject(this.path);
     if (raw === undefined) return {};
-    // 签名不符：当作没允许过（重新询问）。改过的允许不能代表用户的确认。
-    if (this.integrity !== undefined && this.integrity.verify(raw) === 'invalid') return {};
+    // 配了签名密钥时只认验签通过的记录：缺签名（missing）与签名不符（invalid）都当作没允许过。
+    if (this.integrity !== undefined && this.integrity.verify(raw) !== 'ok') return {};
     // 包允许表放在 packs 信封里：顶层 mac 属于签名元数据，不能让包 id 叫 mac 时互相覆盖。
     const packs = raw['packs'];
     if (!isRecord(packs)) return {};
@@ -110,7 +110,7 @@ export class CapabilityUsageStore {
   read(): Record<string, CapabilityUsageRecord> {
     const raw = readJsonObject(this.path);
     if (raw === undefined) return {};
-    if (this.integrity !== undefined && this.integrity.verify(raw) === 'invalid') return {};
+    if (this.integrity !== undefined && this.integrity.verify(raw) !== 'ok') return {};
     const packs = raw['packs'];
     if (!isRecord(packs)) return {};
     const out: Record<string, CapabilityUsageRecord> = {};

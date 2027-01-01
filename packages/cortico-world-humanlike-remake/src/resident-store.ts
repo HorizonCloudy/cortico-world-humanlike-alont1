@@ -78,21 +78,29 @@ function normalizeBook(raw: Record<string, unknown>): ResidentBook {
 export class ResidentStore {
   readonly path: string;
   private readonly integrity: RecordIntegrity | undefined;
+  private readonly writeGuard: (() => string | undefined) | undefined;
 
-  constructor(dataDir: string, options: { readonly integrity?: RecordIntegrity } = {}) {
+  constructor(
+    dataDir: string,
+    options: { readonly integrity?: RecordIntegrity; readonly writeGuard?: () => string | undefined } = {},
+  ) {
     this.path = join(dataDir, DATA_NAMESPACE, RESIDENT_FILE);
     this.integrity = options.integrity;
+    this.writeGuard = options.writeGuard;
   }
 
   read(): ResidentBook {
     const raw = readJsonObject(this.path);
     if (raw === undefined) return { packs: {} };
-    if (this.integrity !== undefined && this.integrity.verify(raw) === 'invalid') return { packs: {} };
+    // 配了签名密钥时只认验签通过的台账；缺签名与签名不符都按空表（不复述不可信的计划）。
+    if (this.integrity !== undefined && this.integrity.verify(raw) !== 'ok') return { packs: {} };
     if (raw['version'] !== 1) return { packs: {} };
     return normalizeBook(raw);
   }
 
   private write(book: ResidentBook): void {
+    const blocked = this.writeGuard?.();
+    if (blocked !== undefined) throw new Error(`常驻台账写入被拒：${blocked}`);
     const body = { version: 1 as const, packs: book.packs };
     writeJsonFile(
       this.path,
@@ -121,7 +129,8 @@ export class ResidentStore {
     const book = this.read();
     const pack = Object.hasOwn(book.packs, packId) ? book.packs[packId] : undefined;
     if (pack === undefined || pack.hash !== hash) return [];
-    return [...(pack.modules[moduleId]?.timers ?? [])];
+    const module = Object.hasOwn(pack.modules, moduleId) ? pack.modules[moduleId] : undefined;
+    return [...(module?.timers ?? [])];
   }
 
   /** 登记常驻模式（不附带计时器）；已有记录时保持其计时器不变。 */
@@ -163,7 +172,7 @@ export class ResidentStore {
     const book = this.read();
     const pack = Object.hasOwn(book.packs, packId) ? book.packs[packId] : undefined;
     if (pack === undefined || pack.hash !== hash) return false;
-    const prev = pack.modules[moduleId];
+    const prev = Object.hasOwn(pack.modules, moduleId) ? pack.modules[moduleId] : undefined;
     if (prev === undefined) return false;
     const timers = prev.timers.filter((timer) => timer.id !== id);
     if (timers.length === prev.timers.length) return false;
@@ -177,7 +186,7 @@ export class ResidentStore {
     const book = this.read();
     const pack = Object.hasOwn(book.packs, packId) ? book.packs[packId] : undefined;
     if (pack === undefined || pack.hash !== hash) return;
-    const prev = pack.modules[moduleId];
+    const prev = Object.hasOwn(pack.modules, moduleId) ? pack.modules[moduleId] : undefined;
     if (prev === undefined) return;
     const timers = prev.timers.map((timer) => (timer.id === id ? { ...timer, nextAt } : timer));
     const modules = { ...pack.modules, [moduleId]: { mode: 'resident' as const, timers } };

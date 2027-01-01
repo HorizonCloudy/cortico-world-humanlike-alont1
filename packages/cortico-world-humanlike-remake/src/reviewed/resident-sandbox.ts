@@ -38,6 +38,8 @@ export interface ResidentInvokeOptions {
   readonly ports?: ReviewedPorts;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
+  /** 排队轮到真正开始前再核一次资格；返回原因即不启动（notStarted）。 */
+  readonly beforeStart?: () => string | undefined;
 }
 
 export interface ResidentSandboxHandle {
@@ -103,7 +105,22 @@ const RESIDENT_WORKER_BOOTSTRAP = [
 const RESIDENT_SUBPROCESS_BOOTSTRAP = [
   REVIEWED_SANDBOX_PRELUDE,
   'const __writeProtocol = process.stdout.write.bind(process.stdout);',
-  'process.stdout.write = process.stderr.write.bind(process.stderr);',
+  'const __origStderrWrite = process.stderr.write.bind(process.stderr);',
+  'let __outBytes = 0;',
+  'const __MAX_OUT = ' + String(REVIEWED_LIMITS.maxOutputBytes) + ';',
+  'const __bumpOut = (chunk) => {',
+  '  try {',
+  '    const size = typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : (chunk && chunk.byteLength) || 0;',
+  '    __outBytes += size;',
+  '  } catch {}',
+  '  if (__outBytes > __MAX_OUT) {',
+  '    try { __writeProtocol(JSON.stringify({ residentOutputOverflow: __outBytes }) + "\\n"); } catch {}',
+  '    process.exit(1);',
+  '  }',
+  '};',
+  'const __outWrite = (chunk, ...rest) => { __bumpOut(chunk); return __origStderrWrite(chunk, ...rest); };',
+  'process.stdout.write = __outWrite;',
+  'process.stderr.write = __outWrite;',
   'const __emit = (value) => { __writeProtocol(JSON.stringify(value) + "\\n"); };',
   'let __portSeq = 0;',
   'const __portPending = new Map();',
@@ -126,6 +143,7 @@ const RESIDENT_SUBPROCESS_BOOTSTRAP = [
   '};',
   'const __runInvoke = async (message) => {',
   '  const id = message.residentInvoke;',
+  '  __outBytes = 0;',
   '  if (typeof message.entry === "string" && message.entry !== "") __entry = message.entry;',
   '  try {',
   '    const sb = __makeSandbox(message.context || { panel: {} }, message.dataPort, message.portSpec, __callPort);',
@@ -260,7 +278,10 @@ class WorkerResidentSandbox implements ResidentSandboxHandle {
   }
 
   invoke(options: ResidentInvokeOptions): Promise<RunReviewedResult> {
-    const run = this.queue.then(() => this.dispatch(options));
+    const timeoutMs = effectiveTimeoutMs(options.timeoutMs);
+    // 截止时间从收到调用时算起：排队等待也计入时限，避免 hostRemainingMs 已耗尽还在等。
+    const deadline = Date.now() + timeoutMs;
+    const run = this.queue.then(() => this.dispatch(options, timeoutMs, deadline));
     this.queue = run.then(
       () => undefined,
       () => undefined,
@@ -268,7 +289,11 @@ class WorkerResidentSandbox implements ResidentSandboxHandle {
     return run;
   }
 
-  private dispatch(options: ResidentInvokeOptions): Promise<RunReviewedResult> {
+  private dispatch(
+    options: ResidentInvokeOptions,
+    timeoutMs: number,
+    deadline: number,
+  ): Promise<RunReviewedResult> {
     if (!this.aliveFlag) {
       return Promise.resolve({
         ran: false,
@@ -285,7 +310,23 @@ class WorkerResidentSandbox implements ResidentSandboxHandle {
         cancelledBeforeStart: true,
       });
     }
-    const timeoutMs = effectiveTimeoutMs(options.timeoutMs);
+    if (deadline - Date.now() <= 0) {
+      return Promise.resolve({
+        ran: false,
+        reason: `排队等待超过运行时限（${timeoutMs}ms）：未启动本次调用`,
+        notice: WORKER_ISOLATION_NOTICE,
+        notStarted: true,
+      });
+    }
+    const blocked = options.beforeStart?.();
+    if (blocked !== undefined) {
+      return Promise.resolve({
+        ran: false,
+        reason: blocked,
+        notice: WORKER_ISOLATION_NOTICE,
+        notStarted: true,
+      });
+    }
     return new Promise<RunReviewedResult>((resolveResult) => {
       this.nextId += 1;
       const id = this.nextId;
@@ -304,7 +345,7 @@ class WorkerResidentSandbox implements ResidentSandboxHandle {
         const reason = `worker 超时（${timeoutMs}ms），常驻实例已销毁`;
         this.destroy(reason);
         finish({ ran: false, reason, notice: WORKER_ISOLATION_NOTICE });
-      }, timeoutMs);
+      }, Math.max(1, deadline - Date.now()));
       timeout.unref?.();
       const onAbort = (): void => {
         this.destroy(CANCELLED_REASON);
@@ -380,6 +421,7 @@ class SubprocessResidentSandbox implements ResidentSandboxHandle {
   private nextId = 0;
   private queue: Promise<unknown> = Promise.resolve();
   private stdoutBuffer = '';
+  private stdoutDecoder = new StringDecoder('utf8');
   private firstEntrySent = false;
   private active:
     | {
@@ -445,7 +487,7 @@ class SubprocessResidentSandbox implements ResidentSandboxHandle {
       active.finish({ ran: false, reason, notice: isolationNotice('subprocess') });
       return;
     }
-    this.stdoutBuffer += chunk.toString('utf8');
+    this.stdoutBuffer += this.stdoutDecoder.write(chunk);
     let index = this.stdoutBuffer.indexOf('\n');
     while (index >= 0) {
       const line = this.stdoutBuffer.slice(0, index).trim();
@@ -494,6 +536,12 @@ class SubprocessResidentSandbox implements ResidentSandboxHandle {
       });
       return;
     }
+    if (record['residentOutputOverflow'] !== undefined) {
+      const reason = `子进程输出超过上限（> ${REVIEWED_LIMITS.maxOutputBytes} 字节），实例已销毁`;
+      this.destroy(reason);
+      active.finish({ ran: false, reason, notice: isolationNotice('subprocess') });
+      return;
+    }
     if (record['residentResult'] !== active.id) return;
     const tail = (active.stderr + active.stderrDecoder.end()).trim();
     if (record['ok'] === true) {
@@ -514,7 +562,9 @@ class SubprocessResidentSandbox implements ResidentSandboxHandle {
   }
 
   invoke(options: ResidentInvokeOptions): Promise<RunReviewedResult> {
-    const run = this.queue.then(() => this.dispatch(options));
+    const timeoutMs = effectiveTimeoutMs(options.timeoutMs);
+    const deadline = Date.now() + timeoutMs;
+    const run = this.queue.then(() => this.dispatch(options, timeoutMs, deadline));
     this.queue = run.then(
       () => undefined,
       () => undefined,
@@ -522,7 +572,11 @@ class SubprocessResidentSandbox implements ResidentSandboxHandle {
     return run;
   }
 
-  private dispatch(options: ResidentInvokeOptions): Promise<RunReviewedResult> {
+  private dispatch(
+    options: ResidentInvokeOptions,
+    timeoutMs: number,
+    deadline: number,
+  ): Promise<RunReviewedResult> {
     if (!this.aliveFlag) {
       return Promise.resolve({
         ran: false,
@@ -539,7 +593,25 @@ class SubprocessResidentSandbox implements ResidentSandboxHandle {
         cancelledBeforeStart: true,
       });
     }
-    const timeoutMs = effectiveTimeoutMs(options.timeoutMs);
+    if (deadline - Date.now() <= 0) {
+      return Promise.resolve({
+        ran: false,
+        reason: `排队等待超过运行时限（${timeoutMs}ms）：未启动本次调用`,
+        notice: isolationNotice('subprocess'),
+        notStarted: true,
+      });
+    }
+    const blocked = options.beforeStart?.();
+    if (blocked !== undefined) {
+      return Promise.resolve({
+        ran: false,
+        reason: blocked,
+        notice: isolationNotice('subprocess'),
+        notStarted: true,
+      });
+    }
+    this.stdoutBuffer = '';
+    this.stdoutDecoder = new StringDecoder('utf8');
     return new Promise<RunReviewedResult>((resolveResult) => {
       this.nextId += 1;
       const id = this.nextId;
@@ -559,7 +631,7 @@ class SubprocessResidentSandbox implements ResidentSandboxHandle {
         const reason = `子进程超时（${timeoutMs}ms），常驻实例已销毁`;
         this.destroy(reason);
         finish({ ran: false, reason, notice: isolationNotice('subprocess') });
-      }, timeoutMs);
+      }, Math.max(1, deadline - Date.now()));
       timeout.unref?.();
       const onAbort = (): void => {
         this.destroy(CANCELLED_REASON);
