@@ -2,9 +2,9 @@
  * 混搭只留上一次合并前的文件和映射。工作区与草稿目录分开，包里不存撤销信息。
  * 草稿仍走编辑器的校验、暂存、读回复核和换入流程。
  */
-import { createHash } from 'node:crypto'
-import { lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { createHash, randomBytes } from 'node:crypto'
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import {
   MAX_BUNDLE_BYTES,
   classifyFile,
@@ -63,16 +63,18 @@ interface Loaded extends Target {
   readonly files: readonly PackFile[]
   readonly path: string
   readonly raw?: string
+  readonly pendingRaw?: string
+  readonly promotePending: boolean
   readonly history: History
 }
 
-type Failure = { readonly ok: false; readonly reason: string }
+type Failure = { readonly ok: false; readonly reason: string; readonly archiveId?: string; readonly pending?: boolean }
 export type MixHistoryResult =
   | Failure
   | { readonly ok: true; readonly canUndo: boolean; readonly mapping: readonly MixMapping[] }
 export type MixWriteResult =
   | Failure
-  | { readonly ok: true; readonly digest: string; readonly leftoverBackup?: string }
+  | { readonly ok: true; readonly digest: string; readonly leftoverBackup?: string; readonly historyWarning?: string }
 const failure = (reason: string): Failure => ({ ok: false, reason })
 
 // 路径来自配置和已解析的草稿目录。记录文件名只取摘要，不能含草稿名里的路径分隔符。
@@ -101,12 +103,18 @@ function historyPath(paths: WorkshopPaths, draft: string): string | Failure {
   return join(dir, key + '.json')
 }
 
-function readRecord(path: string): string | undefined {
+function readRecord(path: string) {
   const stat = lstatSync(path, { throwIfNoEntry: false })
   if (!stat) return undefined
   if (!stat.isFile() || stat.nlink !== 1) throw new Error('混搭记录不是独立的普通文件。')
-  if (stat.size > MAX_BUNDLE_BYTES) throw new Error('混搭记录超过大小上限。')
-  return readFileSync(path, 'utf8')
+  // 过大的记录也可以移走备份，但不能直接读进内存。
+  return { stat, bytes: stat.size > MAX_BUNDLE_BYTES ? undefined : readFileSync(path) }
+}
+
+function sameRecord(path: string, expected: string | undefined): boolean {
+  const record = readRecord(path)
+  if (!record) return expected === undefined
+  return expected !== undefined && record.bytes?.equals(Buffer.from(expected)) === true
 }
 
 function validMapping(value: unknown): value is MixMapping[] {
@@ -132,11 +140,16 @@ function validHistory(value: unknown): value is History {
 const checksum = (path: string, history: History): string =>
   createHash('sha256').update(path).update(JSON.stringify(history)).digest('hex')
 
-function parseHistory(path: string, raw: string): History {
-  const value: unknown = JSON.parse(raw)
+function parseHistory(path: string, raw: string): History | undefined {
+  let value: unknown
+  try {
+    value = JSON.parse(raw)
+  } catch {
+    return undefined
+  }
   if (!isRecord(value) || value.version !== 1 || !validHistory(value.history) ||
       value.checksum !== checksum(path, value.history)) {
-    throw new Error('混搭记录损坏或与当前草稿不符，请先恢复对应记录。')
+    return undefined
   }
   return value.history
 }
@@ -163,6 +176,24 @@ function matchingHistory(saved: History | undefined, files: readonly PackFile[])
   return { digest, mapping }
 }
 
+function readSnapshot(path: string, pending: boolean, files: readonly PackFile[]):
+  Failure | { raw?: string; saved?: History } {
+  const entry = pending ? path + '.pending' : path
+  const record = readRecord(entry)
+  if (!record) return {}
+  const raw = record.bytes?.toString('utf8')
+  const saved = raw !== undefined && record.bytes?.equals(Buffer.from(raw)) ? parseHistory(path, raw) : undefined
+  if (saved) return { raw, saved }
+  // 确认绑定到当前草稿和当时看到的那份坏记录。链接、权限和读取错误不提供备份入口。
+  const { dev, ino, size, ctimeMs, mtimeMs } = record.stat
+  const archiveId = createHash('sha256')
+    .update(JSON.stringify([entry, mixDigest(files), dev, ino, size, ctimeMs, mtimeMs]))
+    .update(record.bytes ?? '').digest('hex')
+  const kind = pending ? '待提交的混搭记录' : '混搭记录'
+  const reason = raw === undefined ? `${kind}超过大小上限。` : `${kind}损坏或与当前草稿不符。`
+  return { ok: false, reason, archiveId, pending }
+}
+
 function load(paths: WorkshopPaths, name: string): Loaded | Failure {
   const draft = checkDraftName(name)
   if (typeof draft !== 'string') return draft
@@ -182,10 +213,14 @@ function load(paths: WorkshopPaths, name: string): Loaded | Failure {
       return failure('草稿内容有变化或无法按 UTF-8 原样保存。')
     }
   }
-  const raw = readRecord(path)
-  const saved = raw === undefined ? undefined : parseHistory(path, raw)
-  const history = matchingHistory(saved, current.files)
-  return { paths, draft, files: current.files, path, history, raw }
+  const committed = readSnapshot(path, false, current.files)
+  if ('ok' in committed) return committed
+  const pending = readSnapshot(path, true, current.files)
+  if ('ok' in pending) return pending
+  // 换入前退出，草稿仍对应已提交记录。换入后退出，按草稿摘要选待提交记录，读取时不改文件。
+  const promotePending = pending.saved !== undefined && pending.saved.digest === mixDigest(current.files)
+  const history = matchingHistory(promotePending ? pending.saved : committed.saved, current.files)
+  return { paths, draft, files: current.files, path, history, raw: committed.raw, pendingRaw: pending.raw, promotePending }
 }
 
 export function readMixHistory(paths: WorkshopPaths, draft: string): MixHistoryResult {
@@ -196,6 +231,36 @@ export function readMixHistory(paths: WorkshopPaths, draft: string): MixHistoryR
   } catch (error) {
     return failure(`无法读取混搭记录：${messageOf(error)}`)
   }
+}
+
+/** 只备份刚确认过的坏记录。原样移到同一目录，不用旧快照写草稿。 */
+export function archiveMixHistory(paths: WorkshopPaths, name: string, archiveId: unknown) {
+  try {
+    const draft = checkDraftName(name)
+    if (typeof draft !== 'string') return draft
+    const path = historyPath(paths, draft)
+    if (typeof path !== 'string') return path
+    const current = readMixHistory(paths, draft)
+    if (current.ok) return failure('混搭记录已恢复，无需备份。')
+    const entry = current.pending ? path + '.pending' : path
+    const backup = entry + '.' + randomBytes(8).toString('hex') + '.bak'
+    if (!current.archiveId || current.archiveId !== archiveId ||
+        historyPath(paths, draft) !== path || lstatSync(backup, { throwIfNoEntry: false })) {
+      return failure('混搭记录或草稿已变化，请刷新后再确认备份。')
+    }
+    renameSync(entry, backup)
+    return { ok: true as const, backup: basename(backup) }
+  } catch (error) {
+    return failure(`无法备份混搭记录：${messageOf(error)}`)
+  }
+}
+
+function promote(current: Loaded, old: string | undefined, pending: string): void {
+  const { paths, draft, path } = current
+  if (historyPath(paths, draft) !== path || !sameRecord(path, old) || !sameRecord(path + '.pending', pending)) {
+    throw new Error('混搭记录在写入期间发生变化，请刷新检查。')
+  }
+  renameSync(path + '.pending', path)
 }
 
 function save(current: Loaded, next: readonly PackFile[], history: History): MixWriteResult {
@@ -214,30 +279,34 @@ function save(current: Loaded, next: readonly PackFile[], history: History): Mix
   if (Buffer.byteLength(text) > MAX_BUNDLE_BYTES) return failure('混搭记录超过大小上限。')
   if (historyPath(paths, draft) !== path) return failure('工坊目录发生变化，请重新预览。')
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  if (historyPath(paths, draft) !== path || readRecord(path) !== current.raw) {
+  const pending = path + '.pending'
+  if (historyPath(paths, draft) !== path || !sameRecord(path, current.raw) || !sameRecord(pending, current.pendingRaw)) {
     return failure('混搭记录在写入期间发生变化，请重新预览。')
   }
-  const problem = writeAtomically(path, text, true)
+  // 上一次若已换入草稿但来不及提交记录，先把对应的撤销资料移到正式位置。
+  if (current.promotePending && current.pendingRaw !== undefined) renameSync(pending, path)
+  const previous = current.promotePending ? current.pendingRaw : current.raw
+  const problem = writeAtomically(pending, text, !current.promotePending && current.pendingRaw !== undefined)
   if (problem) return problem
   let committed = false
   try {
     const written = commitDraft(paths, draft, files, next, current.history.digest)
     if (!written.ok) return written
     committed = true
-    return {
-      ok: true,
+    // 草稿已经落盘。记录换名失败时留待重开按摘要复核，不能误报为草稿保存失败。
+    const result = {
+      ok: true as const,
       digest: written.hash,
       ...(written.leftoverBackup ? { leftoverBackup: written.leftoverBackup } : {}),
     }
-  } finally {
-    // 校验、写入或最终复核失败时，保留用户上次的映射和撤销机会。
-    if (!committed && historyPath(paths, draft) === path && readRecord(path) === text) {
-      if (current.raw === undefined) rmSync(path)
-      else {
-        const error = writeAtomically(path, current.raw, true)
-        if (error) throw new Error(`混搭记录恢复失败：${error.reason}`)
-      }
+    try {
+      promote(current, previous, text)
+      return result
+    } catch {
+      return { ...result, historyWarning: '草稿已保存，混搭记录未完成换入，请刷新检查。' }
     }
+  } finally {
+    if (!committed && historyPath(paths, draft) === path && sameRecord(pending, text)) rmSync(pending)
   }
 }
 

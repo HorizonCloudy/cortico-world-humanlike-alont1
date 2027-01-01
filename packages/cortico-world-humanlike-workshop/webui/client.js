@@ -552,6 +552,7 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
   }
 
   async function showPreview() {
+    if (lastMerge?.archiveId) return showError('请先备份损坏记录，或恢复记录后刷新。当前选择会保留到备份完成。');
     const choices = [];
     for (const [name, source] of sources) {
       const selections = source.modules.filter((m) => m.chosen).map((m) => ({
@@ -603,16 +604,34 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
     const row = ui.rowbar();
     if (result.previewId) {
       let reviewed = !result.manual.length;
+      const conflicts = result.findings.filter((entry) => entry.needsReview);
+      const kept = new Set();
+      const ready = () => reviewed && kept.size === conflicts.length;
       const apply = button('确认合并', () => {
-        if (!reviewed || mine !== generation) return;
-        return write('mixApply', { ...request, previewId: result.previewId, reviewed });
+        if (!ready() || mine !== generation) return;
+        const keepExclusive = conflicts.map((entry) => entry.modules);
+        return write('mixApply', { ...request, previewId: result.previewId, reviewed, keepExclusive });
       }, true);
+      apply.disabled = !ready();
       if (!reviewed) {
-        apply.disabled = true;
         const check = ui.checkbox('已核对人工清单', {
-          checked: false, onChange: (on) => { reviewed = on; apply.disabled = !on; },
+          checked: false, onChange: (on) => { reviewed = on; apply.disabled = !ready(); },
         });
         preview.append(check.el);
+      }
+      if (conflicts.length) {
+        preview.append(ui.h('h4', null, '主动联系取舍'), note('这些模块可能主动发消息。可以按冲突组保留，也可取消预览，返回来源只选一份。'));
+        for (const entry of conflicts) {
+          const choice = ui.checkbox(`保留 ${entry.modules.join('、')}，按冲突组互斥`, {
+            checked: false,
+            onChange: (on) => {
+              if (on) kept.add(entry);
+              else kept.delete(entry);
+              apply.disabled = !ready();
+            },
+          });
+          preview.append(choice.el);
+        }
       }
       row.append(apply);
     }
@@ -623,7 +642,28 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
   function renderHistory(result) {
     lastMerge = result;
     history.replaceChildren();
-    if (result.mapping.length) {
+    if (!result.ok) {
+      history.append(badLine(ui, result.reason));
+      if (result.archiveId) {
+        const recovery = ui.rowbar();
+        recovery.append(button('备份损坏记录', () => {
+          recovery.replaceChildren(
+            note('草稿内容不变。损坏的记录将原样移到备份文件，这份损坏记录里的来源映射和撤销快照不再使用。如果有完好的记录，也可取消后自行还原再刷新。'),
+            button('确认备份并重新记录', async () => {
+              if (!active() || result !== lastMerge) return;
+              const done = await write('mixArchiveHistory', { ...destination, archiveId: result.archiveId });
+              if (done?.ok && active()) {
+                invalidate();
+                await loadHistory();
+              }
+            }),
+            button('取消备份', () => renderHistory(result)),
+          );
+        }));
+        history.append(recovery);
+      }
+    }
+    if (result.mapping?.length) {
       const details = ui.h('details');
       details.append(ui.h('summary', null, `已合入的来源记录 · ${result.mapping.length} 项`));
       for (const m of result.mapping) {
@@ -649,10 +689,15 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
     history.append(row);
   }
 
-  void read('mixHistory', destination).then(
-    (result) => { if (active()) renderHistory(result); },
-    (error) => { if (active()) history.replaceChildren(badLine(ui, String(error))); },
-  );
+  async function loadHistory() {
+    try {
+      const result = await call('mixHistory', [destination]);
+      if (active()) renderHistory(result);
+    } catch (error) {
+      if (active()) history.replaceChildren(badLine(ui, String(error)));
+    }
+  }
+  void loadHistory();
 }
 
 function mountEditor(ctx) {
@@ -781,6 +826,7 @@ function mountEditor(ctx) {
       return;
     }
     if (view === 'mix' && mixPending && !confirmDiscard()) return;
+    if (next === 'mix') invalidatePreview();
     mixPending = 0;
     view = next;
     memoSet(ctx, 'editor.view', next);
@@ -913,13 +959,19 @@ function mountEditor(ctx) {
       const result = await call(method, [arg]);
       if (ctx.signal?.aborted) return;
       if (!result.ok) throw new Error(errorText(result));
+      if (method === 'mixArchiveHistory') {
+        showOk(`已备份到 mix-history/${result.backup}。草稿内容不变，可重新预览混搭。`);
+        return result;
+      }
       if (method === 'mixExport') {
         showOk(`已导出当前已保存的纯数据包，未签名。文件在 ${result.file}`);
       } else {
         await open(arg.name);
         if (current?.hash === result.digest) {
           const done = method === 'mixUndo' ? '已还原合并前的草稿。' : '已合并并保存。可撤销最近一次混搭。';
-          showOk(done + (result.leftoverBackup ? ` 旧备份尚在 ${result.leftoverBackup}` : ''));
+          const backup = result.leftoverBackup ? ` 旧备份尚在 ${result.leftoverBackup}` : '';
+          if (result.historyWarning) showError(result.historyWarning + backup);
+          else showOk(done + backup);
         }
       }
     } catch (error) {

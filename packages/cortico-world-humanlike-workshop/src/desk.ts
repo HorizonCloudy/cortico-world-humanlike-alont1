@@ -54,6 +54,7 @@ export const EDITOR_PANEL_METHODS = [
   'save',
   'mixSource',
   'mixHistory',
+  'mixArchiveHistory',
   'mixPreview',
   'mixApply',
   'mixUndo',

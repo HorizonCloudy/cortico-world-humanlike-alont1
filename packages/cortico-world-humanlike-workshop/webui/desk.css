@@ -245,6 +245,8 @@
 
 .bd-drawers { margin-top: 4px; }
 .bd-drawer[hidden] { display: none; }
+/* 备份文件名含完整摘要，窄屏也要能看清并复制。 */
+.bd-drawer--content .msgline { overflow-wrap: anywhere; }
 
 .bd-note { margin: 0 0 10px; }
 

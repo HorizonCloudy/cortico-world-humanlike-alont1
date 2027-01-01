@@ -109,9 +109,6 @@ export function planMix(target: MixDraft, sources: readonly PickedSource[]) {
       }
     })])
   blockers.push(...findings.filter(issue => issue.blocking).map(issue => issue.evidence))
-  for (const item of findings) {
-    if (item.needsReview) manual.push(`请确认允许这些模块在同一冲突组内共存。\n${item.evidence}`)
-  }
   const permissions = (data: readonly MixAnalysisSource[]) =>
     new Set(data.flatMap(source => source.modules.flatMap(m => m.tools.flatMap(t => t.permissions))))
   const existing = permissions([facts(target)])

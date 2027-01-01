@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { linkSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import type { PackFile } from 'humanlike-playbook-schema'
+import { MAX_BUNDLE_BYTES, type PackFile } from 'humanlike-playbook-schema'
 import { resolveWorkshopPaths } from '../src/config.ts'
-import { commitMix, mixDigest, readMixHistory, undoMix, type MixMapping } from '../src/mix-history.ts'
+import { archiveMixHistory, commitMix, mixDigest, readMixHistory, undoMix, type MixMapping } from '../src/mix-history.ts'
 import { filesIn } from './helpers/common.ts'
 import { tempDir, writeDraft } from './helpers/draft.ts'
 
@@ -218,4 +219,100 @@ test('只改版本保留仍在的模块映射，再混搭与撤销沿用来源�
   assert.deepEqual(readMixHistory(paths, draft), { ok: true, canUndo: false, mapping: [origin('rain')] })
   update('id: cabin', 'id: moved')
   assert.deepEqual(readMixHistory(paths, draft), { ok: true, canUndo: false, mapping: [] })
+})
+
+test('允许原样备份过大的记录，记录被换成硬链接或草稿有变时拒绝移动', t => {
+  const { paths, draft, dir, mix, read } = work(t)
+  assert.ok(commitMix(mix).ok)
+  const original = read()
+  const history = join(paths.dataDir, 'humanlike-workshop/mix-history')
+  const file = join(history, readdirSync(history)[0])
+  truncateSync(file, MAX_BUNDLE_BYTES + 1)
+  const check = () => {
+    const result = readMixHistory(paths, draft)
+    assert.ok(!result.ok && result.archiveId)
+    assert.match(result.reason, /超过大小上限/)
+    return result.archiveId
+  }
+  const first = check()
+  const root = join(dir, 'playbook.yaml')
+  const manifest = readFileSync(root, 'utf8')
+  writeFileSync(root, manifest + '# 已修改\n')
+  assert.equal(archiveMixHistory(paths, draft, first).ok, false)
+  writeFileSync(root, manifest)
+  const alias = join(paths.dataDir, 'linked-record')
+  linkSync(file, alias)
+  const linked = readMixHistory(paths, draft)
+  assert.ok(!linked.ok && !linked.archiveId)
+  assert.equal(archiveMixHistory(paths, draft, first).ok, false)
+  assert.equal(statSync(file).nlink, 2)
+  rmSync(alias)
+  const result = archiveMixHistory(paths, draft, check())
+  assert.ok(result.ok)
+  assert.equal(statSync(join(history, result.backup)).size, MAX_BUNDLE_BYTES + 1)
+  assert.deepEqual(read(), original)
+})
+
+for (const stop of ['换入前', '换入后']) {
+  test(`第二次混搭在草稿${stop}退出，重开仍可撤销最后一次成功的合并`, t => {
+    const { paths, draft, dir, read, mix } = work(t)
+    const initial = read()
+    const first = commitMix(mix)
+    assert.ok(first.ok)
+    const middle = read()
+    const second = {
+      ...mix, beforeDigest: first.digest, files: example('rose', 'sun', 'rain', 'sky'), mapping: [origin('sky')],
+    }
+    // 真实退出，不能让 save 的 finally 替重启后的读取兜底。
+    const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+      import fs from 'node:fs'
+      import { syncBuiltinESMExports } from 'node:module'
+      const { dir, stop, second } = JSON.parse(fs.readFileSync(0, 'utf8'))
+      const rename = fs.renameSync
+      fs.renameSync = (from, to) => {
+        if (stop === '换入前' && from === dir) process.exit(73)
+        rename(from, to)
+        if (stop === '换入后' && to === dir) process.exit(73)
+      }
+      syncBuiltinESMExports()
+      const { commitMix } = await import('./src/mix-history.ts')
+      console.error(commitMix(second))
+    `], {
+      cwd: new URL('../', import.meta.url), encoding: 'utf8', input: JSON.stringify({ dir, stop, second }),
+    })
+    assert.equal(child.status, 73, child.stderr)
+    const replaced = stop === '换入后'
+    const expectedDigest = mixDigest(replaced ? second.files : middle)
+    assert.equal(mixDigest(read()), expectedDigest)
+    const mapping = replaced ? [...mix.mapping, ...second.mapping] : mix.mapping
+    assert.deepEqual(readMixHistory(paths, draft), { ok: true, canUndo: true, mapping })
+    assert.ok(undoMix({ paths, draft, expectedDigest }).ok)
+    assert.deepEqual(read(), replaced ? middle : initial)
+    assert.deepEqual(readMixHistory(paths, draft), {
+      ok: true, canUndo: false, mapping: replaced ? mix.mapping : [],
+    })
+  })
+}
+
+test('待提交记录损坏时只备份坏文件，正式记录保留上次撤销', t => {
+  const { paths, draft, mix, read } = work(t)
+  const initial = read()
+  const saved = commitMix(mix)
+  assert.ok(saved.ok)
+  const dir = join(paths.dataDir, 'humanlike-workshop/mix-history')
+  const file = join(dir, readdirSync(dir)[0])
+  const previous = readFileSync(file)
+  const pending = file + '.pending'
+  const damaged = Buffer.from([0xff, 0x0a])
+  writeFileSync(pending, damaged)
+  const broken = readMixHistory(paths, draft)
+  assert.ok(!broken.ok && broken.archiveId)
+  assert.ok(broken.reason.includes('待提交'))
+  const moved = archiveMixHistory(paths, draft, broken.archiveId)
+  assert.ok(moved.ok)
+  assert.deepEqual(readFileSync(join(dir, moved.backup)), damaged)
+  assert.deepEqual(readFileSync(file), previous)
+  assert.deepEqual(readMixHistory(paths, draft), { ok: true, canUndo: true, mapping: mix.mapping })
+  assert.ok(undoMix({ paths, draft, expectedDigest: saved.digest }).ok)
+  assert.deepEqual(read(), initial)
 })

@@ -449,3 +449,24 @@ tools:
   assert.deepEqual(tools[1].permissions, ['session.read.clock'])
   assert.deepEqual(rename('affinity.week')[0].permissions, ['state.write.affinity'])
 })
+
+test('改名不能让固定实现的权限意外覆盖本地规则，点分前缀与全名都要检查', () => {
+  const pack = source({
+    journal: `state: [{ name: flag, type: boolean, default: false }]
+rules: [{ id: flagit, actions: [{ type: set, state: flag, value: true }] }]
+tools:
+  - id: mark
+    implementation: builtin.affinity_update
+    permissions: [state.write.affinity]`,
+  })
+  const rename = (to: string) => rewriteMixSource({
+    ...pack, panelNames: {}, availableIds: [to], selections: [{ from: 'journal', to }],
+  })
+  for (const target of ['affinity', 'affinity.day']) {
+    const blocked = rename(target)
+    assert.ok(blocked.blockers.some(reason => reason.includes('mark') && reason.includes('state.write.' + target)))
+  }
+  for (const target of ['journal', 'affinitybook']) {
+    assert.deepEqual(standalone(rename(target)).modules[0].tools[0].permissions, ['state.write.affinity'])
+  }
+})
