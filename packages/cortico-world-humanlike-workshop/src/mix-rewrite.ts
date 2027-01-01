@@ -290,7 +290,7 @@ export function rewriteMixSource(input: MixRewriteInput): MixRewriteResult {
     if (module.credentials?.length) {
       edits.push({ op: 'remove', file: source.path, path: ['credentials'] })
       result.notes.push(
-        `${from} 的凭据绑定不会带入：${module.credentials.join('、')}（混搭只带纯数据模块，没有读取方；需要时请在目标包里重新声明）`,
+        `${from} 的凭据绑定不会带入：${module.credentials.join('、')}（混搭只带纯数据模块，没有读取方；日后有代码模块要读取时再在目标包里声明）`,
       )
     }
     editReferences(module, set)
