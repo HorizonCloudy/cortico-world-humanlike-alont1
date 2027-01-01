@@ -241,6 +241,7 @@ import { conversationScopeFacts, type ScopeFacts } from './scope.ts';
 import { SUPPRESSION_FILE, TombstoneLedger, deriveTombstoneKey } from './tombstones.ts';
 import { DeletionCascade } from './deletion.ts';
 import { ExportAuditStore } from './export-audit.ts';
+import { PackAuditStore } from './pack-audit.ts';
 import type { DataPlanePort, SuppressionPort } from './data-plane.ts';
 import { decideScope } from 'humanlike-playbook-schema';
 import { RecordIntegrity, resolveIntegrityKey } from './integrity.ts';
@@ -578,6 +579,8 @@ export class HumanlikeRemakeWorld implements World {
   private readonly tombstones: TombstoneLedger;
   /** 导出审计：谁、何时、按什么范围导出了什么（不含正文）。 */
   private readonly exportAudit: ExportAuditStore;
+  /** 受审代码工具调用审计（#124）：壳统一生成的结果码、耗时、包与工具标识、回执引用。 */
+  private readonly packAudit: PackAuditStore;
   /** 删除级联：墓碑 + 回执/主动联系历史脱敏。 */
   private readonly deletionCascade: DeletionCascade;
   private readonly implementations: ReadonlyMap<string, RegisteredImplementation>;
@@ -808,10 +811,17 @@ export class HumanlikeRemakeWorld implements World {
       integrity,
       onWrite: () => this.baseline.noteWrite(['receipts']),
     });
+    // 受审代码审计（#124）：壳统一生成的调用审计，不进基线监测项（每次调用都会改它）。
+    this.packAudit = new PackAuditStore({
+      path: join(dir, 'pack-audit.json'),
+      integrity,
+      now: () => this.clock.wallNow(),
+    });
     this.journal = new OperationJournal({
       receipts: this.receipts,
       clock: this.clock,
       write: (what, phase, body) => this.writeThrough(what, phase, body),
+      packAudit: this.packAudit,
     });
     this.proactive = new ProactiveScheduler({
       ledgerPath: join(dir, 'proactive.json'),
@@ -985,6 +995,7 @@ export class HumanlikeRemakeWorld implements World {
       'proactive.json',
       'suppression.json',
       'export-audit.json',
+      'pack-audit.json',
     ];
     for (const name of managed) {
       const read = readJsonFile(join(dir, name));
@@ -3534,6 +3545,8 @@ export class HumanlikeRemakeWorld implements World {
     // 装订台抽屉：只读文案与快照，加一个转发。转发原样交回本方法，
     // 所以 ledger.refresh 与下面每一道闸都照跑，没有旁路。
     if (isDeskPanel(panel)) return this.invokeDesk(method, args);
+    // 受审代码审计（#124）：只读查看壳生成的 pack.run 调用审计（结果码、耗时、标识、回执引用）。
+    if (panel === RECEIPTS_PANEL && method === 'packAudit') return this.packAuditRpc(args);
     if (panel === RECEIPTS_PANEL) return invokeReceipts(this.receipts, method, args, this.receiptPanel);
     if (panel === PROACTIVE_PANEL) {
       return invokeProactive(
@@ -4561,6 +4574,20 @@ export class HumanlikeRemakeWorld implements World {
       const extra = unmet.get(view.moduleId);
       return extra === undefined ? view : { ...view, reasons: [...view.reasons, extra] };
     });
+  }
+
+  /** 受审代码审计（#124）：面板只读查看最近条目，新的在前。 */
+  private packAuditRpc(args: unknown[]): unknown {
+    if (args.length > 1) throw new Error('packAudit 只接受一个可选参数 limit');
+    let limit = 20;
+    if (args.length === 1) {
+      const value = args[0];
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 100) {
+        throw new Error('packAudit 的 limit 必须是 1–100 的整数');
+      }
+      limit = value;
+    }
+    return this.packAudit.recent(limit);
   }
 
   /** 只读 SettingsView 列表：面板字段的 user / default 来源与壳实际有效值。 */

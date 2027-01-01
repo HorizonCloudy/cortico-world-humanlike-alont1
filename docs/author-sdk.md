@@ -1,6 +1,6 @@
 # 作者 SDK 参考 · 第 2 版设计
 
-**维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。其中**受控状态替换（`runState`）与每包 data 空间（`context.data`）已按 [#123](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/123) 落地，凭据面板字段与超时/取消已按 [#124](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/124) 落地**；模型与联网、常驻模式仍属 #124，尚未实现。规格见 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。
+**维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。其中**受控状态替换（`runState`）与每包 data 空间（`context.data`）已按 [#123](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/123) 落地，凭据面板字段、超时/取消与壳生成审计已按 [#124](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/124) 落地**；模型与联网、常驻模式仍属 #124，尚未实现。规格见 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。
 
 写现行包请看[共享 SDK](../packages/humanlike-playbook-schema/src/sdk.ts)。启用检查只拿到 `panel`；工具调用有 `tool` 和 `args`，并在执行环境中挂载 `context.data` 端口（绑定 `runState` 的工具另有 `state` 键）。工具运行时完整键见 `reviewedSdk().toolRuntimeKeys` 与 `runStateToolKeys`。现行执行器时限取 `min(宿主剩余, 用户设置（默认 10 秒）, 作者推荐值)`：用户设置在壳配置 `packCodeTimeoutMs`（100–60000 毫秒），作者在模块清单写 `recommendedTimeoutMs`（100–10000，只能缩短，安装预览展示不强制），宿主剩余由 `HumanlikeRemakeOptions.hostRemainingMs` 注入（未提供视为不限；≤0 视为无剩余、不启动）。cortico 现有 `ToolCallContext` 只提供中止信号：`ctx.signal` 中止即取消，启动前中止不启动且不消费令牌，运行中中止则终止执行器、丢弃迟到结果并按结果未知收尾；`context` 不携带 `AbortSignal`、进程或计时器句柄。[隔离默认阻断](adr/0010-isolation-default-to-block.md)已生效。
 
@@ -15,7 +15,7 @@
 | 一次性或常驻执行 | 入口仍为 `run(context)`。作者可声明 `once` 或 `resident`，未声明时按是否使用常驻能力判断。常驻计时器由壳管理，可跨重启 | 停用、换包或崩溃时销毁常驻实例。重启后重新建立，仍须满足隔离与授权条件 |
 | 超时与取消 | 默认取宿主剩余时间和 10 秒中的较短者。用户可调，安装时显示作者推荐值。包只能缩短自身时限。壳管理取消，不向包传递取消或计时器句柄 | 启动前已取消就不调用。超时、取消、停用或撤销时终止执行，丢弃迟到结果 |
 
-壳为上述所有能力记录审计信息，包括结果码、耗时、包与工具标识和必要的回执引用。记录只供本地审计和用户面板查看，SDK 不提供 `context.log`。
+壳为上述所有能力记录审计信息，包括结果码、耗时、包与工具标识和必要的回执引用。记录只供本地审计和用户面板查看，SDK 不提供 `context.log`。现行实现：到达执行日志（`OperationJournal.execute`）的 `pack.run` 调用结束时由壳在 `pack-audit.json`（`<dataDir>/humanlike-remake/`，签名保护、保留最近 500 条）追加一条，结果码 `succeeded` / `refused`（执行前被拒）/ `unknown`（启动后失败，或回执没写成——回执缺失时一律记 `unknown`，即使执行并未开始）；不记参数、输出或凭据。**授权待确认、授权被拒、参数不合法等在进入执行日志之前就返回的路径不产生审计条目**，所以没有审计记录不等于没有调用过。面板可在「回执」抽屉点「受审代码审计」（RPC `receipts.packAudit`）查看。
 
 壳在安装预览和授权面板列出全部风险操作，作者不能改写警示。类型限制不能充当沙箱。没有可靠隔离时只允许静态预览。按 [#74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74#issuecomment-8086104982) 的分档规则，聊天时用户主动选 worker，仍按 worker 运行，模型调用仍须逐次确认。
 
