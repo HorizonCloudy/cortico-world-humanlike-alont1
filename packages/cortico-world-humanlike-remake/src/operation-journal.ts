@@ -15,8 +15,10 @@
  * （写权复读 + 中止信号）逐次检查，不因收尾记录不过闸而放宽。
  */
 import type { EventStoreReader, ToolOutcome } from 'cortico/core/types.ts';
+import { PACK_IMPLEMENTATION } from 'humanlike-playbook-schema';
 import type { DataPlanePort } from './data-plane.ts';
 import type { Clock } from './clock.ts';
+import type { PackAuditOutcome, PackAuditStore } from './pack-audit.ts';
 import {
   receiptKey,
   replayText,
@@ -136,6 +138,11 @@ export interface OperationJournalDeps {
   readonly clock: Clock;
   /** 写点入口：先复读写权，可写时执行 body；不可写时抛 WriteBlocked。同步，不吞错。 */
   readonly write: (what: string, phase: WritePhase, body: () => void) => void;
+  /**
+   * 受审代码审计（#124）：给出时，每次 pack.run 工具调用结束都写一条审计记录
+   * （结果码、耗时、包与工具标识、回执引用）。不给就不记（单测直接构造日志时）。
+   */
+  readonly packAudit?: PackAuditStore;
 }
 
 /** 旧档、无密钥或范围变化时，不能向模型返回正文、失败摘要或别的操作号。 */
@@ -305,6 +312,9 @@ export class OperationJournal {
   async execute(context: OperationContext): Promise<ToolOutcome> {
     const key = receiptKey(context.base.sessionId, context.base.operationId);
     const release = this.hold(context.base);
+    // 受审代码审计（#124）：只对 pack.run 工具调用计时并落一条壳生成的审计。
+    const audited = this.deps.packAudit !== undefined && context.implementation.id === PACK_IMPLEMENTATION;
+    const startedMs = audited ? this.deps.clock.monotonicMs() : 0;
     const promise = this.run(context);
     this.inflight.set(key, { base: context.base, promise });
     try {
@@ -312,6 +322,40 @@ export class OperationJournal {
     } finally {
       this.inflight.delete(key);
       release();
+      if (audited) this.recordPackAudit(context, startedMs);
+    }
+  }
+
+  /**
+   * 壳统一生成审计（#75 §1.3）：不记参数、输出或正文，只记结果码、耗时、
+   * 包与工具标识和回执引用。结果码从已落盘的回执状态推出（与失败两分同构）；
+   * 审计写不进去不改变工具结果，下一条审计仍可对照回执。
+   */
+  private recordPackAudit(context: OperationContext, startedMs: number): void {
+    const store = this.deps.packAudit;
+    if (store === undefined) return;
+    const base = context.base;
+    let outcome: PackAuditOutcome = 'unknown';
+    try {
+      const receipt = this.deps.receipts.get(base.sessionId, base.operationId);
+      if (receipt?.status === 'succeeded') outcome = 'succeeded';
+      else if (receipt?.status === 'failed') outcome = 'refused';
+    } catch {
+      // 回执读不出来按结果未知记，不猜成功。
+    }
+    try {
+      store.append({
+        packId: base.tool.pack.id,
+        packVersion: base.tool.pack.version,
+        toolId: base.tool.toolId,
+        ...(base.tool.moduleId === undefined ? {} : { moduleId: base.tool.moduleId }),
+        outcome,
+        durationMs: Math.max(0, Math.round(this.deps.clock.monotonicMs() - startedMs)),
+        sessionId: base.sessionId,
+        operationId: base.operationId,
+      });
+    } catch {
+      // 审计写失败（磁盘或签名问题）不让已完成的工具调用改口；面板查审计会如实报错。
     }
   }
 

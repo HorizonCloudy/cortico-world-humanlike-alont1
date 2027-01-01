@@ -25,7 +25,7 @@ const requireNonEmptyString = (value: unknown, name: string): string => {
 export const RECEIPTS_PANEL = 'receipts';
 export const RECEIPTS_PANEL_METHODS = [
   'state', 'recent', 'get', 'pending', 'reviews', 'reviewLinks', 'previewReview', 'confirmReview',
-  'previewExport', 'confirmExport', 'cancelPreview',
+  'previewExport', 'confirmExport', 'cancelPreview', 'packAudit',
 ] as const;
 
 /** 普通查询不需要写权。只有 World 的管理面板持有核对与导出端口。 */

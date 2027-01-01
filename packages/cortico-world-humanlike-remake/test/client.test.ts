@@ -175,6 +175,94 @@ test('回执面板：挂载列出最近回执；get 的结果正文与错误可�
   assert.equal(details.length, 3, '摘要、结果正文与错误各一个可展开块：行上只留时间、做了什么、成没成');
 });
 
+test('回执面板：受审代码审计按钮调 packAudit，展示结果码、耗时与回执引用', async () => {
+  interface CapturedNode {
+    children: CapturedNode[];
+    textContent: string;
+    classList: { add(): void; remove(): void };
+    append(...items: unknown[]): void;
+    replaceChildren(...items: unknown[]): void;
+  }
+  const asNode = (value: unknown): CapturedNode =>
+    typeof value === 'string'
+      ? { children: [], textContent: value, classList: { add: () => {}, remove: () => {} }, append: () => {}, replaceChildren: () => {} }
+      : (value as CapturedNode);
+  const flat = (value: unknown): string => {
+    const node = asNode(value);
+    return [node.textContent, ...node.children.map(flat)].filter((part) => part !== '').join(' ');
+  };
+  const make = (): CapturedNode => ({
+    children: [],
+    textContent: '',
+    classList: { add: () => {}, remove: () => {} },
+    append(this: CapturedNode, ...items: unknown[]) {
+      this.children.push(...items.map(asNode));
+    },
+    replaceChildren(this: CapturedNode, ...items: unknown[]) {
+      this.children = items.map(asNode);
+    },
+  });
+  const handlers = new Map<string, () => Promise<void>>();
+  const ui = {
+    h: (_tag: string, _cls?: string | null, ...children: unknown[]) => {
+      const node = make();
+      node.children.push(...children.filter((child) => child !== null && child !== undefined && child !== false).map(asNode));
+      return node;
+    },
+    sheet: () => {
+      const el = make();
+      const body = make();
+      el.children.push(body);
+      return { el, body, note: make(), desc: null };
+    },
+    msgline: () => make(),
+    rowbar: () => make(),
+    pill: () => make(),
+    placeholder: () => make(),
+    input: () => make(),
+    button: (label: string, options?: { onClick?: () => Promise<void> }) => {
+      if (options?.onClick !== undefined) handlers.set(label, options.onClick);
+      return make();
+    },
+    disable: () => ({ dispose: () => {} }),
+  };
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+  const ctx = {
+    ui,
+    root: make(),
+    invoke: async (method: string, args: unknown[] = []) => {
+      calls.push({ method, args });
+      if (method === 'state') return { error: null, capacity: null };
+      if (method === 'packAudit') {
+        return [
+          {
+            at: '2027-01-01T08:00:00.000Z', packId: 'p', packVersion: '0.1.0', moduleId: 'calc',
+            toolId: 'ok', outcome: 'succeeded', durationMs: 12, sessionId: 's1', operationId: 'op-9',
+          },
+        ];
+      }
+      return [];
+    },
+  };
+  const panel = client.panels['receipts'];
+  assert.ok(panel, '客户端必须提供回执面板');
+  await panel.mount(ctx);
+  await flush();
+  const onClick = handlers.get('受审代码审计');
+  assert.ok(onClick, '回执面板必须有「受审代码审计」按钮');
+  await onClick();
+  await flush();
+  const auditCall = calls.find((item) => item.method === 'packAudit');
+  assert.ok(auditCall, '按钮应调用 packAudit');
+  assert.deepEqual(auditCall.args, [50]);
+  const text = flat(ctx.root);
+  assert.match(text, /p@0\.1\.0 · calc\/ok/);
+  assert.match(text, /成功/);
+  assert.match(text, /12 ms/);
+  assert.match(text, /op-9/);
+  assert.match(text, /s1/);
+});
+
 interface TaggedNode {
   tag: string;
   children: TaggedNode[];
