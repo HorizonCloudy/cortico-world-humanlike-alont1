@@ -130,6 +130,8 @@ interface PackReviewSummary {
   readonly codeFiles: readonly string[];
   readonly scriptFiles: readonly string[];
   readonly uiFiles: readonly string[];
+  /** 作者建议的运行时限（#124）：安装预览展示，只可缩短。 */
+  readonly recommendedTimeouts?: readonly { readonly moduleId: string; readonly timeoutMs: number }[];
   readonly isolation?: IsolationLookup;
   /** 安装预览全文（代码文件、作者、签名/信任、隔离级别选项）。 */
   readonly previewText: string;
@@ -731,6 +733,10 @@ export class PackManager {
           ? { level: DEFAULT_ISOLATION_LEVEL, needsPrompt: false, changed: false }
           : this.isolation.lookup(validation.playbook.id, hash);
       const author = listOf(meta.author).join('、');
+      // 作者建议的运行时限（#124）：模块清单里显式声明的推荐值；无则空（预览不额外加行）。
+      const recommendedTimeouts = validation.modules
+        .filter((module) => module.recommendedTimeoutMs !== undefined)
+        .map((module) => ({ moduleId: module.id, timeoutMs: module.recommendedTimeoutMs as number }));
       const permissions = [
         ...new Set(
           validation.modules.flatMap((module) => module.tools.flatMap((tool) => tool.permissions)),
@@ -745,6 +751,7 @@ export class PackManager {
         signature: reviewed.signature,
         trust: reviewed.trust,
         isolation,
+        ...(recommendedTimeouts.length === 0 ? {} : { recommendedTimeouts }),
       });
       reviewSummary = {
         signature: reviewed.signature,
@@ -753,6 +760,7 @@ export class PackManager {
         codeFiles: reviewed.codeFiles.map((file) => file.path),
         scriptFiles: reviewed.scriptFiles.map((file) => file.path),
         uiFiles: reviewed.uiFiles.map((file) => file.path),
+        ...(recommendedTimeouts.length === 0 ? {} : { recommendedTimeouts }),
         ...(runnable.length === 0 ? {} : { isolation }),
         previewText: preview.text,
       };

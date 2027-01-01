@@ -83,6 +83,7 @@ import {
   PANEL_FIELD_TYPES,
   PANEL_KEY_PATTERN,
   ROOT_FILE,
+  RUN_TIMEOUT_MS,
   SCHEMA_VERSION,
   SEMVER_PATTERN,
   SUPPORTED_HOST_APIS,
@@ -1013,6 +1014,26 @@ function validateModules(
 
     const toolLimits = validateToolLimits(doc.toolLimits, path, ctx)
     const limits = toolLimits ?? TOOL_HARD_LIMITS
+    // 推荐运行时限（#124）：作者建议值，安装预览展示；只可缩短默认 10 秒（100–10000 毫秒）。
+    let recommendedTimeoutMs: number | undefined
+    if (doc.recommendedTimeoutMs !== undefined) {
+      const value = doc.recommendedTimeoutMs
+      if (
+        typeof value !== 'number' ||
+        !Number.isInteger(value) ||
+        value < RUN_TIMEOUT_MS.minRecommendedMs ||
+        value > RUN_TIMEOUT_MS.maxRecommendedMs
+      ) {
+        ctx.add(
+          ERROR_CODES.MODULE_FIELD,
+          `recommendedTimeoutMs 必须是 ${RUN_TIMEOUT_MS.minRecommendedMs}–${RUN_TIMEOUT_MS.maxRecommendedMs} 的整数（毫秒）：作者推荐值只能缩短默认 ${RUN_TIMEOUT_MS.defaultMs} 毫秒时限，不能放宽`,
+          path,
+          'recommendedTimeoutMs',
+        )
+      } else {
+        recommendedTimeoutMs = value
+      }
+    }
     const tools = validateTools(
       doc.tools,
       path,
@@ -1102,6 +1123,7 @@ function validateModules(
       ...(timeRules === undefined ? {} : { timeRules }),
       ...(timeLimits === undefined ? {} : { timeLimits }),
       ...(toolLimits === undefined ? {} : { toolLimits }),
+      ...(recommendedTimeoutMs === undefined ? {} : { recommendedTimeoutMs }),
       ...(uiLimits === undefined ? {} : { uiLimits }),
       tools,
     })

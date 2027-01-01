@@ -1,8 +1,8 @@
 # 作者 SDK 参考 · 第 2 版设计
 
-**维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。其中**受控状态替换（`runState`）与每包 data 空间（`context.data`）已按 [#123](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/123) 落地，可在第 2 版 `pack.run` 包中声明使用**；凭据、超时计入宿主剩余时间、模型与联网、常驻模式仍属 [#124](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/124)，尚未实现。规格见 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。
+**维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。其中**受控状态替换（`runState`）与每包 data 空间（`context.data`）已按 [#123](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/123) 落地，凭据面板字段与超时/取消已按 [#124](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/124) 落地**；模型与联网、常驻模式仍属 #124，尚未实现。规格见 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。
 
-写现行包请看[共享 SDK](../packages/humanlike-playbook-schema/src/sdk.ts)。启用检查只拿到 `panel`；工具调用有 `tool` 和 `args`，并在执行环境中挂载 `context.data` 端口（绑定 `runState` 的工具另有 `state` 键）。工具运行时完整键见 `reviewedSdk().toolRuntimeKeys` 与 `runStateToolKeys`。现行执行器默认限时 10 秒，尚未计入宿主剩余时间。[隔离默认阻断](adr/0010-isolation-default-to-block.md)已生效。
+写现行包请看[共享 SDK](../packages/humanlike-playbook-schema/src/sdk.ts)。启用检查只拿到 `panel`；工具调用有 `tool` 和 `args`，并在执行环境中挂载 `context.data` 端口（绑定 `runState` 的工具另有 `state` 键）。工具运行时完整键见 `reviewedSdk().toolRuntimeKeys` 与 `runStateToolKeys`。现行执行器时限取 `min(宿主剩余, 用户设置（默认 10 秒）, 作者推荐值)`：用户设置在壳配置 `packCodeTimeoutMs`（100–60000 毫秒），作者在模块清单写 `recommendedTimeoutMs`（100–10000，只能缩短，安装预览展示不强制），宿主剩余由 `HumanlikeRemakeOptions.hostRemainingMs` 注入（未提供视为不限；≤0 视为无剩余、不启动）。cortico 现有 `ToolCallContext` 只提供中止信号：`ctx.signal` 中止即取消，启动前中止不启动且不消费令牌，运行中中止则终止执行器、丢弃迟到结果并按结果未知收尾；`context` 不携带 `AbortSignal`、进程或计时器句柄。[隔离默认阻断](adr/0010-isolation-default-to-block.md)已生效。
 
 ## 已定的能力与限制
 
@@ -97,7 +97,7 @@ export async function run(context) {
 
 `Scalar` 仅包含布尔值、有限数字和字符串。所有输入均为与宿主脱离的 JSON 副本。接收端在结构化克隆或 JSON 解析**之后**递归冻结，再交给 `run`。只读类型和冻结只能防误改，无法承担进程隔离。保留工具参数硬上限 4,096 字节、回执 8,192 字符、执行输出合计 1 MiB。
 
-基线和当前执行器都默认限时 10 秒（`DEFAULT_TIMEOUT_MS`），未计入宿主剩余时间。第 2 版拟取宿主剩余时间与 10 秒中较短者。包只可缩小限额。先完整解析和校验结构化结果，再按文本回执上限处理展示，不从截断的 JSON 中提取写入建议。
+基线和当前执行器都默认限时 10 秒（`DEFAULT_TIMEOUT_MS`）。第 2 版已按 #124 落地：取宿主剩余时间、用户设置（壳配置 `packCodeTimeoutMs`，默认 10 秒）与作者推荐值（`recommendedTimeoutMs`，只能缩短）三者中的最小值。先完整解析和校验结构化结果，再按文本回执上限处理展示，不从截断的 JSON 中提取写入建议。
 
 ## 写入与重放
 

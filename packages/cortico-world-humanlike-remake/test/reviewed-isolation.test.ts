@@ -286,3 +286,46 @@ test('sanitizedEnv：白名单之外与像密钥的变量都不传', () => {
   });
   assert.deepEqual(env, { PATH: '/bin', SystemRoot: 'C:\\Windows', TEMP: '/tmp' });
 });
+
+test('runReviewed：启动前已取消 → 不启动，cancelledBeforeStart', async (t) => {
+  const source = 'export function run() { return "RAN"; }\n';
+  const f = fixture(t, source);
+  const controller = new AbortController();
+  controller.abort();
+  const result = await runReviewed({
+    level: 'worker',
+    entry: f.entry,
+    packDir: f.packDir,
+    files: f.files,
+    context: reviewedContext({}),
+    signal: controller.signal,
+  });
+  assert.equal(result.ran, false);
+  if (result.ran) return;
+  assert.equal(result.cancelledBeforeStart, true);
+  assert.match(result.reason, /调用已取消/);
+  assert.match(result.reason, /未启动/);
+});
+
+test('runReviewed：运行中宿主中止 → 立即终止并返回取消，不等到超时、不交付迟到输出', async (t) => {
+  const source = 'export async function run() { await new Promise((r) => setTimeout(r, 5000)); return "LATE_OUTPUT"; }\n';
+  const f = fixture(t, source);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 150);
+  const started = Date.now();
+  const result = await runReviewed({
+    level: 'worker',
+    entry: f.entry,
+    packDir: f.packDir,
+    files: f.files,
+    context: reviewedContext({}),
+    timeoutMs: 8000,
+    signal: controller.signal,
+  });
+  clearTimeout(timer);
+  assert.equal(result.ran, false);
+  if (result.ran) return;
+  assert.match(result.reason, /调用已取消（宿主中止）/);
+  assert.ok(Date.now() - started < 3000, `应在中止后立即返回，实际 ${Date.now() - started}ms`);
+  assert.equal('output' in result, false);
+});

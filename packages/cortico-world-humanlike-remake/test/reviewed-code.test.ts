@@ -440,3 +440,21 @@ test('installPreview：列出代码文件、权限、作者与隔离选项，wor
   // 包内容变了：旧的隔离确认作废，必须重新选择。
   assert.ok(preview.warnings.some((warning) => warning.includes('上次的隔离级别不再适用')));
 });
+
+test('installPreview：展示作者推荐运行时限（不强制，只能缩短）', async () => {
+  const { installPreview } = await import('../src/reviewed/install.ts');
+  const preview = installPreview({
+    packId: 'pack-a',
+    version: '1.2.0',
+    files: [],
+    permissions: [],
+    signature: 'not_required',
+    trust: 'not_required',
+    isolation: { level: 'block', needsPrompt: false, changed: false },
+    recommendedTimeouts: [{ moduleId: 'calc', timeoutMs: 250 }],
+  });
+  assert.deepEqual(preview.recommendedTimeouts, [{ moduleId: 'calc', timeoutMs: 250 }]);
+  assert.match(preview.text, /作者建议的运行时限：calc 250 毫秒/);
+  assert.match(preview.text, /不强制/);
+  assert.match(preview.text, /只能缩短/);
+});

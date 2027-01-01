@@ -76,8 +76,41 @@ interface PackCodeToolEnv {
   readonly limits: ToolLimits;
   /** 每次调用都重查隔离选择：用户可能在确认授权期间改了级别。 */
   readonly isolation: () => IsolationLookup;
+  /** 运行时限（#124）：min(用户设置, 宿主剩余, 作者推荐值)。 */
+  readonly timeout: PackCodeTimeoutLimits;
+  /**
+   * 宿主中止信号（#124）：只由壳持有，不进 context。
+   * 启动前已中止 → 预检拒绝（确定失败）；运行中中止 → 终止并丢弃迟到结果（结果未知）。
+   */
+  readonly signal?: AbortSignal;
   /** 由 World 按当次 exec 授权与作用域注入的 runState / data 端口。 */
   readonly sdk?: PackCodeSdkPorts;
+}
+
+/** 运行时限的三个来源（#124）：默认看 10 秒、用户可调、作者推荐值只可缩短、宿主剩余是硬上限。 */
+export interface PackCodeTimeoutLimits {
+  /** 用户设置的上限（壳配置 packCodeTimeoutMs），正有限数。 */
+  readonly userMs: number;
+  /** 作者推荐值（模块 recommendedTimeoutMs）：只可缩短，不可放宽。 */
+  readonly recommendedMs?: number;
+  /** 宿主剩余时间（毫秒）。未提供 / undefined / Infinity 视为不限；≤0 或 NaN 视为宿主已无剩余。 */
+  readonly hostRemainingMs?: () => number | undefined;
+}
+
+/**
+ * 有效执行时限（毫秒）：min(用户设置, 宿主剩余, 作者推荐值)。
+ * 宿主剩余时间 ≤0 或 NaN 时返回 0，表示宿主已无剩余、不应启动包代码。
+ */
+export function effectivePackTimeoutMs(limits: PackCodeTimeoutLimits): number {
+  const remaining = limits.hostRemainingMs?.();
+  if (remaining !== undefined && remaining !== Infinity && (Number.isNaN(remaining) || remaining <= 0)) {
+    return 0;
+  }
+  const candidates = [limits.userMs, limits.recommendedMs, remaining].filter(
+    (value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0,
+  );
+  if (candidates.length === 0) return 0;
+  return Math.max(1, Math.floor(Math.min(...candidates)));
 }
 
 /** 包代码的返回值转成回执照正文：字符串直接用，其余按 JSON 表示。 */
@@ -100,6 +133,14 @@ type PackPreflight = PackPreflightOk | { readonly ok: false; readonly reason: st
 
 /** 隔离、凭据授权、入口、状态快照与文件清单五项前置检查：全同步、无副作用、不启动包代码。 */
 function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, unknown>>): PackPreflight {
+  // 启动前已取消就不调用（#124）：确定失败、不消费令牌、不启动包代码。
+  if (env.signal?.aborted === true) {
+    return { ok: false, reason: '调用已取消（宿主中止）：未启动包代码' };
+  }
+  const timeoutMs = effectivePackTimeoutMs(env.timeout);
+  if (timeoutMs <= 0) {
+    return { ok: false, reason: '宿主剩余时间不足：未启动包代码' };
+  }
   const choice = env.isolation();
   if (choice.level === 'block' || choice.needsPrompt) {
     return {
@@ -136,6 +177,8 @@ function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, u
     packDir: env.packDir,
     files: env.files,
     context,
+    timeoutMs,
+    ...(env.signal === undefined ? {} : { signal: env.signal }),
     ...(pre !== undefined ? { dataPort: pre.dataPort } : {}),
   };
   const problem = reviewedFilesProblem(options);
@@ -166,6 +209,8 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
 
       const result = await runReviewed(pre.options);
       const sdk = env.sdk;
+      // 启动前就取消（宿主在预检与启动之间中止）：包代码从未运行，按确定失败收尾（#124）。
+      if (!result.ran && result.cancelledBeforeStart === true) return { text: result.reason, failed: true };
       if (!result.ran) throw new IndeterminateExecutionError(result.reason);
       // 凭据不进回执（#75/#124）：模块自己把凭据明文回进输出时，壳按精确串脱敏。
       // （编码绕过属模块自担；这里堵的是最直接的明文落 receipts.json 通道。）

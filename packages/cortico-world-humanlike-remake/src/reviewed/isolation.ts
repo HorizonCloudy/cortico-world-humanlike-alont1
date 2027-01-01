@@ -19,6 +19,7 @@ import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import {
   BLOCK_ISOLATION_NOTICE,
+  RUN_TIMEOUT_MS,
   WORKER_ISOLATION_NOTICE,
   isolationFor,
   isolationNotice,
@@ -302,6 +303,11 @@ interface RunReviewedOptions {
   /** 给了就在沙箱内挂载 context.data 端口（工具调用）；启用检查不传。 */
   readonly dataPort?: ReviewedDataSpec;
   readonly timeoutMs?: number;
+  /**
+   * 宿主中止信号（#124）：只由壳持有，绝不传进 context。
+   * 启动前已中止就不启动（确定失败）；运行中中止则终止执行器并丢弃迟到结果（结果未知）。
+   */
+  readonly signal?: AbortSignal;
 }
 
 type RunReviewedResult =
@@ -310,6 +316,8 @@ type RunReviewedResult =
       readonly reason: string;
       /** 该级别如实说明。 */
       readonly notice: string;
+      /** 启动前就已取消：包代码从未运行，按确定失败收尾（#124）。 */
+      readonly cancelledBeforeStart?: true;
     }
   | {
       readonly ran: true;
@@ -320,7 +328,29 @@ type RunReviewedResult =
       readonly notice: string;
     };
 
-const DEFAULT_TIMEOUT_MS = 10_000;
+export const DEFAULT_TIMEOUT_MS = RUN_TIMEOUT_MS.defaultMs;
+
+/** 运行中被宿主中止时给回执的原因（丢弃迟到结果，按结果未知收尾）。 */
+const CANCELLED_REASON = '调用已取消（宿主中止），已终止';
+
+/** 监听宿主中止信号：已中止立即回调一次，返回解绑函数。 */
+function watchAbort(signal: AbortSignal | undefined, listener: () => void): () => void {
+  if (signal === undefined) return () => {};
+  if (signal.aborted) {
+    listener();
+    return () => {};
+  }
+  const handler = (): void => listener();
+  signal.addEventListener('abort', handler, { once: true });
+  return () => signal.removeEventListener('abort', handler);
+}
+
+/** 有效执行时限：只接受正有限数，否则退回默认 10 秒（绝不因非法值永不超时）。 */
+function effectiveTimeoutMs(requested: number | undefined): number {
+  return typeof requested === 'number' && Number.isFinite(requested) && requested > 0
+    ? Math.max(1, Math.floor(requested))
+    : DEFAULT_TIMEOUT_MS;
+}
 
 /**
  * 受审代码的资源与输出上限：worker 不是安全边界（同进程、能读文件），
@@ -374,6 +404,15 @@ export function reviewedFilesProblem(options: RunReviewedOptions): string | unde
 /** 运行一段受审代码；任何失败都返回未运行/无输出，绝不绕过哈希复核。 */
 export async function runReviewed(options: RunReviewedOptions): Promise<RunReviewedResult> {
   const { level } = options;
+  // 启动前已取消就不调用（#124）：包代码从未运行，按确定失败收尾。
+  if (options.signal?.aborted === true) {
+    return {
+      ran: false,
+      reason: '调用已取消（宿主中止）：未启动包代码',
+      notice: isolationNotice(level),
+      cancelledBeforeStart: true,
+    };
+  }
   if (level === 'block') {
     return { ran: false, reason: BLOCK_ISOLATION_NOTICE, notice: BLOCK_ISOLATION_NOTICE };
   }
@@ -381,7 +420,7 @@ export async function runReviewed(options: RunReviewedOptions): Promise<RunRevie
   if (problem !== undefined) {
     return { ran: false, reason: problem, notice: isolationNotice(level) };
   }
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = effectiveTimeoutMs(options.timeoutMs);
   return level === 'worker'
     ? runInWorker(options, timeoutMs)
     : runInSubprocess(options, timeoutMs);
@@ -390,9 +429,11 @@ export async function runReviewed(options: RunReviewedOptions): Promise<RunRevie
 function runInWorker(options: RunReviewedOptions, timeoutMs: number): Promise<RunReviewedResult> {
   return new Promise((resolve) => {
     let settled = false;
+    let detachAbort: () => void = () => {};
     const finish = (result: RunReviewedResult): void => {
       if (settled) return;
       settled = true;
+      detachAbort();
       resolve(result);
     };
     let worker: Worker;
@@ -430,10 +471,17 @@ function runInWorker(options: RunReviewedOptions, timeoutMs: number): Promise<Ru
       finish({ ran: false, reason: `worker 超时（${timeoutMs}ms），已终止`, notice: WORKER_ISOLATION_NOTICE });
     }, timeoutMs);
     timer.unref?.();
+    // 宿主中止：终止 worker 并丢弃迟到结果（已 settled 后到达的消息一律忽略）。
+    detachAbort = watchAbort(options.signal, () => {
+      clearTimeout(timer);
+      void worker.terminate();
+      finish({ ran: false, reason: CANCELLED_REASON, notice: WORKER_ISOLATION_NOTICE });
+    });
     // 消息累计也有上限：包代码可以绕过引导代码自己 postMessage，不能让它无限撑内存。
     let received = 0;
     let handled = false;
     worker.on('message', (message: unknown) => {
+      if (settled) return;
       let serialized: string;
       try {
         serialized = JSON.stringify(message) ?? '';
@@ -520,9 +568,11 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
     let stderr = '';
     let output = 0;
     let settled = false;
+    let detachAbort: () => void = () => {};
     const finish = (result: RunReviewedResult): void => {
       if (settled) return;
       settled = true;
+      detachAbort();
       resolve(result);
     };
     const timer = setTimeout(() => {
@@ -530,6 +580,12 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
       finish({ ran: false, reason: `子进程超时（${timeoutMs}ms），已终止`, notice: isolationNotice('subprocess') });
     }, timeoutMs);
     timer.unref?.();
+    // 宿主中止：杀子进程并丢弃迟到结果（已 settled 后到达的输出 / 退出事件一律忽略）。
+    detachAbort = watchAbort(options.signal, () => {
+      clearTimeout(timer);
+      child.kill();
+      finish({ ran: false, reason: CANCELLED_REASON, notice: isolationNotice('subprocess') });
+    });
     // stdout / stderr 累计有上限：按原始字节数检查（解码前），超了就杀进程并按失败回执；
     // 用 StringDecoder 跨 chunk 保留未凑齐的 UTF-8 多字节序列，结束 flush，避免 emoji 等变成 U+FFFD 损坏持久化数据。
     const stdoutDecoder = new StringDecoder('utf8');
@@ -556,9 +612,11 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
       return true;
     };
     child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) return;
       if (noteChunk(chunk)) stdout += stdoutDecoder.write(chunk);
     });
     child.stderr?.on('data', (chunk: Buffer) => {
+      if (settled) return;
       if (noteChunk(chunk)) stderr += stderrDecoder.write(chunk);
     });
     child.once('error', (error: unknown) => {
@@ -573,6 +631,7 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
     child.once('close', (code: number | null) => {
       clearTimeout(timer);
       flushStreams();
+      if (settled) return;
       if (code !== 0) {
         finish({
           ran: false,

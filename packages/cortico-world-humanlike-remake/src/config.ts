@@ -22,6 +22,11 @@ export interface HumanlikeRemakeSection {
   compositionMigrated?: boolean;
   /** 账本容量倍数，重启时读取。完整终态和核对审计窗口各自固定为 500 条。 */
   receiptCapacityScale?: number;
+  /**
+   * pack.run 受审代码的运行时限（毫秒，用户可调，#124）。
+   * 默认 10 秒；实际取它与宿主剩余时间、作者推荐值中的最小值。
+   */
+  packCodeTimeoutMs?: number;
   /** 主动联系的硬限制；缺省由 defaults() 补齐，运行期每次判定都重读。 */
   proactive?: ProactiveConfig;
   /** FFA 安装配对与内容分发；缺省全关，运行期每次操作都重读。 */
@@ -35,6 +40,7 @@ export const HUMANLIKE_REMAKE_DEFAULTS: HumanlikeRemakeSection = {
   packsRoot: '',
   compositionFile: '',
   receiptCapacityScale: 1,
+  packCodeTimeoutMs: 10_000,
   proactive: { ...PROACTIVE_DEFAULTS },
   ffaPairing: { ...FFA_PAIRING_DEFAULTS },
 };
@@ -68,6 +74,17 @@ export const HUMANLIKE_REMAKE_CONFIG_GROUP: ConfigGroup = {
         minimum: 1,
         maximum: 4,
         'x-hot': false,
+      },
+      [configKey('packCodeTimeoutMs')]: {
+        type: 'integer',
+        title: '包代码运行时限（毫秒）',
+        description:
+          'pack.run 受审代码每次运行最多多少毫秒。默认 10 秒；实际取它与宿主剩余时间、作者推荐值中的最小值。' +
+          '运行时即改即生效。',
+        minimum: 100,
+        maximum: 60_000,
+        'x-suffix': '毫秒',
+        'x-hot': true,
       },
       [configKey('proactive.enabled')]: {
         type: 'boolean',

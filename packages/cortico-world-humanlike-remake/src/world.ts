@@ -65,6 +65,7 @@ import {
   previewStartupChange,
   settingsViewsOf,
   TOOL_HARD_LIMITS,
+  RUN_TIMEOUT_MS,
   SDK_DATA_LIMITS,
   coerceStateValue,
   permissionCovered,
@@ -435,6 +436,12 @@ export interface HumanlikeRemakeOptions {
    * 缺省或返回空串时退回 0600 本地密钥文件，并明确告警。
    */
   readonly secret?: (name: string) => string;
+  /**
+   * 宿主剩余时间（毫秒，#124）：每次工具调用前现问；未提供或返回 undefined 视为不限，
+   * 返回 ≤0 表示宿主已无剩余时间（不启动包代码）。
+   * 实际时限 = min(宿主剩余, 用户设置 packCodeTimeoutMs, 作者推荐 recommendedTimeoutMs)。
+   */
+  readonly hostRemainingMs?: () => number | undefined;
   /**
    * 宿主密钥写入（WorldContext.storeSecret）：FFA 配对只在用户显式确认后调用。
    * 缺省时配对面板明确拒绝保存，不假装成功。
@@ -5447,8 +5454,26 @@ export class HumanlikeRemakeWorld implements World {
       limits: toolLimitsOf(module.toolLimits),
       isolation: () =>
         this.isolationStore().lookup(pack.playbook.id, this.packContentHash(pack)),
+      timeout: {
+        userMs: this.packCodeTimeoutMs(),
+        ...(module.recommendedTimeoutMs === undefined
+          ? {}
+          : { recommendedMs: module.recommendedTimeoutMs }),
+        ...(this.opts.hostRemainingMs === undefined
+          ? {}
+          : { hostRemainingMs: this.opts.hostRemainingMs }),
+      },
+      ...(runtime?.signal === undefined ? {} : { signal: runtime.signal }),
       ...(sdk === undefined ? {} : { sdk }),
     });
+  }
+
+  /** 用户设置的 pack.run 运行时限（毫秒，壳配置即时读取）；非法值退回默认 10 秒。 */
+  private packCodeTimeoutMs(): number {
+    const configured = this.opts.cfg.packCodeTimeoutMs;
+    return typeof configured === 'number' && Number.isFinite(configured) && configured > 0
+      ? Math.min(60_000, Math.max(100, Math.floor(configured)))
+      : RUN_TIMEOUT_MS.defaultMs;
   }
 
   /**

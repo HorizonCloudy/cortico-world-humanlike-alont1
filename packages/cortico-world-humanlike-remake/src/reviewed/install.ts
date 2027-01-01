@@ -27,6 +27,8 @@ interface InstallPreviewInput {
   /** new：首次公钥待确认；trusted：已固定；not_required：纯数据包。 */
   readonly trust: 'new' | 'trusted' | 'not_required';
   readonly isolation: IsolationLookup;
+  /** 作者推荐的运行时限（#124）：安装预览展示，不强制；实际只取它与用户设置、宿主剩余中的最小值。 */
+  readonly recommendedTimeouts?: readonly { readonly moduleId: string; readonly timeoutMs: number }[];
 }
 
 interface InstallPreview {
@@ -40,6 +42,7 @@ interface InstallPreview {
   readonly permissions: readonly string[];
   readonly signature: 'valid' | 'unsigned' | 'not_required';
   readonly trust: 'new' | 'trusted' | 'not_required';
+  readonly recommendedTimeouts: readonly { readonly moduleId: string; readonly timeoutMs: number }[];
   readonly isolation: {
     readonly level: IsolationLevel;
     readonly defaultLevel: IsolationLevel;
@@ -75,6 +78,7 @@ export function installPreview(input: InstallPreviewInput): InstallPreview {
   if (uiFiles.length > 0) {
     warnings.push('UI 文件只在 iframe 沙箱里显示（sandbox="allow-scripts"，无 same-origin）。');
   }
+  const recommendedTimeouts = input.recommendedTimeouts ?? [];
 
   const signatureText =
     input.signature === 'valid'
@@ -104,6 +108,15 @@ export function installPreview(input: InstallPreviewInput): InstallPreview {
     '',
     `API / 权限清单：${input.permissions.length === 0 ? '（无）' : input.permissions.join('、')}`,
     '',
+    ...(recommendedTimeouts.length === 0
+      ? []
+      : [
+          `作者建议的运行时限：${recommendedTimeouts
+            .map((item) => `${item.moduleId} ${item.timeoutMs} 毫秒`)
+            .join('、')}`,
+          '（仅作参考，不强制；实际执行取它与你的设置、宿主剩余时间中的最小值，包只能缩短时限。）',
+          '',
+        ]),
     runnable.length === 0
       ? '隔离级别：不需要（没有代码或脚本）。'
       : [
@@ -127,6 +140,7 @@ export function installPreview(input: InstallPreviewInput): InstallPreview {
     permissions: input.permissions,
     signature: input.signature,
     trust: input.trust,
+    recommendedTimeouts,
     isolation: {
       level: input.isolation.level,
       defaultLevel: DEFAULT_ISOLATION_LEVEL,
