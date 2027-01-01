@@ -504,6 +504,12 @@ test('代码包预览：联网与模型声明列进固定风险警告（主机 +
   assert.match(previewText, /模块 lookup 声明联网主机 api\.example\.com：用途「查询示例数据」。/);
   assert.match(previewText, /模型代理（可选能力，默认阻断）/);
   assert.match(previewText, /模块 lookup 声明使用模型代理。/);
+  // 可见摘要（proposal.lines，不折叠）同样列出能力警告：不只藏在折叠的预览全文里。
+  const visible = plan.proposal.lines.join('\n');
+  assert.match(visible, /注意：.*联网（可选能力，默认阻断）/);
+  assert.match(visible, /注意：.*模块 lookup 声明联网主机 api\.example\.com：用途「查询示例数据」。/);
+  assert.match(visible, /注意：.*模型代理（可选能力，默认阻断）/);
+  assert.match(visible, /注意：.*模块 lookup 声明使用模型代理。/);
 });
 
 test('本地目录也查未被清单引用的文件：多一个 settings.json 就拒（审查 L8）', (t) => {
