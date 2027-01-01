@@ -1370,10 +1370,15 @@ function mountReceipts(ctx) {
     try {
       const [state, rows] = await Promise.all([call('state'), call('packAudit', [50])]);
       if (current !== generation || ctx.signal?.aborted) return;
-      if (state.error) throw new Error(state.error);
-      renderCapacity(state.capacity);
       list.replaceChildren();
-      showOk(`受审代码审计 ${rows.length} 条。`);
+      if (state?.error) {
+        // 审计与回执台账相互独立：回执读不出来只单独提示，不丢已拿到的审计结果。
+        capacity.replaceChildren();
+        showError(`回执台账暂不可读：${state.error}。以下只显示受审代码审计。`);
+      } else {
+        renderCapacity(state?.capacity);
+        showOk(`受审代码审计 ${rows.length} 条。`);
+      }
       if (!rows.length) {
         list.append(ui.placeholder('还没有受审代码调用记录。'));
         return;
@@ -1381,10 +1386,12 @@ function mountReceipts(ctx) {
       const outcomeText = { succeeded: '成功', refused: '确定失败', unknown: '结果未知' };
       const items = ui.h('div');
       for (const row of rows) {
-        items.append(ui.h('div', 'bd-receipt',
+        const item = ui.h('div', 'bd-receipt');
+        item.append(
           ui.h('div', 'bd-receipt-title', `${row.packId}@${row.packVersion} · ${[row.moduleId, row.toolId].filter(Boolean).join('/')}`),
-          ui.h('div', 'bd-receipt-sub',
-            `${time(row.at)} · ${outcomeText[row.outcome] ?? row.outcome} · ${row.durationMs} ms · 会话 ${row.sessionId} · 操作号 ${row.operationId}`)));
+          ui.h('div', 'bd-receipt-sub', `${time(row.at)} · ${outcomeText[row.outcome] ?? row.outcome} · ${row.durationMs} ms · 会话 ${row.sessionId} · 操作号 ${row.operationId}`),
+        );
+        items.append(item);
       }
       list.append(items,
         ui.h('p', 'bd-receipt-sub', '由壳统一生成：只记结果码、耗时、包与工具标识与回执引用；不记参数、输出或凭据。'));

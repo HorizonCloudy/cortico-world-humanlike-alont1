@@ -204,9 +204,11 @@ test('回执面板：受审代码审计按钮调 packAudit，展示结果码、�
   });
   const handlers = new Map<string, () => Promise<void>>();
   const ui = {
-    h: (_tag: string, _cls?: string | null, ...children: unknown[]) => {
+    // 与宿主 ui.h(tag, cls, text) 同契约：第三个参数是文本，多余参数被忽略。
+    // 故意不把节点对象当子节点收集——传错会渲染成 [object Object]，让断言变红。
+    h: (_tag: string, _cls?: string | null, text?: unknown) => {
       const node = make();
-      node.children.push(...children.filter((child) => child !== null && child !== undefined && child !== false).map(asNode));
+      if (text !== undefined && text !== null) node.textContent = String(text);
       return node;
     },
     sheet: () => {
@@ -261,6 +263,94 @@ test('回执面板：受审代码审计按钮调 packAudit，展示结果码、�
   assert.match(text, /12 ms/);
   assert.match(text, /op-9/);
   assert.match(text, /s1/);
+});
+
+test('回执面板：回执台账不可读时，受审代码审计照常显示（不丢结果、不显示容量）', async () => {
+  interface CapturedNode {
+    children: CapturedNode[];
+    textContent: string;
+    classList: { add(): void; remove(): void };
+    append(...items: unknown[]): void;
+    replaceChildren(...items: unknown[]): void;
+  }
+  const asNode = (value: unknown): CapturedNode =>
+    typeof value === 'string'
+      ? { children: [], textContent: value, classList: { add: () => {}, remove: () => {} }, append: () => {}, replaceChildren: () => {} }
+      : (value as CapturedNode);
+  const flat = (value: unknown): string => {
+    const node = asNode(value);
+    return [node.textContent, ...node.children.map(flat)].filter((part) => part !== '').join(' ');
+  };
+  const make = (): CapturedNode => ({
+    children: [],
+    textContent: '',
+    classList: { add: () => {}, remove: () => {} },
+    append(this: CapturedNode, ...items: unknown[]) {
+      this.children.push(...items.map(asNode));
+    },
+    replaceChildren(this: CapturedNode, ...items: unknown[]) {
+      this.children = items.map(asNode);
+    },
+  });
+  const handlers = new Map<string, () => Promise<void>>();
+  const ui = {
+    h: (_tag: string, _cls?: string | null, text?: unknown) => {
+      const node = make();
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    },
+    sheet: () => {
+      const el = make();
+      const body = make();
+      el.children.push(body);
+      return { el, body, note: make(), desc: null };
+    },
+    msgline: () => make(),
+    rowbar: () => make(),
+    pill: () => make(),
+    placeholder: () => make(),
+    input: () => make(),
+    button: (label: string, options?: { onClick?: () => Promise<void> }) => {
+      if (options?.onClick !== undefined) handlers.set(label, options.onClick);
+      return make();
+    },
+    disable: () => ({ dispose: () => {} }),
+  };
+  const ctx = {
+    ui,
+    root: make(),
+    invoke: async (method: string) => {
+      if (method === 'state') {
+        return { error: '回执台账损坏：签名不符', capacity: { full: 1, compact: 0, scale: 1, pending: { used: 0, limit: 256, remaining: 256 }, writes: { used: 0, limit: 10000, remaining: 10000 }, fullBytes: { used: 0, limit: 1, remaining: 1 }, compactBytes: { used: 0, limit: 1, remaining: 1 } } };
+      }
+      if (method === 'packAudit') {
+        return [
+          {
+            at: '2027-01-01T08:00:00.000Z', packId: 'p', packVersion: '0.1.0', moduleId: 'calc',
+            toolId: 'ok', outcome: 'refused', durationMs: 0, sessionId: 's1', operationId: 'op-1',
+          },
+        ];
+      }
+      return [];
+    },
+  };
+  const panel = client.panels['receipts'];
+  assert.ok(panel, '客户端必须提供回执面板');
+  await panel.mount(ctx);
+  await flush();
+  const onClick = handlers.get('受审代码审计');
+  assert.ok(onClick, '回执面板必须有「受审代码审计」按钮');
+  await onClick();
+  await flush();
+  const text = flat(ctx.root);
+  // 审计结果照常展示：条目、结果码与回执引用都在。
+  assert.match(text, /p@0\.1\.0 · calc\/ok/, text);
+  assert.match(text, /确定失败/, text);
+  assert.match(text, /op-1/, text);
+  // 回执台账错误单独提示，容量区不渲染。
+  assert.match(text, /回执台账暂不可读/, text);
+  assert.match(text, /回执台账损坏：签名不符/, text);
+  assert.doesNotMatch(text, /完整终态|容量明细/, text);
 });
 
 interface TaggedNode {
