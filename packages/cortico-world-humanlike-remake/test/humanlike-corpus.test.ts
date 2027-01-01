@@ -132,7 +132,7 @@ const TOOL_IDS = [
 
 /* ── 包声明 ─────────────────────────────────────────────────── */
 
-test('语料家族包通过共享校验器：一个模块、面板可停用、九个工具、默认关闭', () => {
+test('语料模块（默认包内）通过共享校验器：面板可停用、九个工具、默认关闭', () => {
   const files = readPackDirectory(CORPUS_PACK_DIR);
   const result = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });
   assert.equal(
@@ -144,8 +144,8 @@ test('语料家族包通过共享校验器：一个模块、面板可停用、�
   assert.equal(result.playbook.id, CORPUS_PACK_ID);
   assert.equal(result.playbook.panel, 'panel/fields.yaml');
   assert.equal(result.playbook.tests, 'tests/cases.yaml');
-  assert.deepEqual(result.modules.map((module) => module.id), ['corpus']);
-  const module = result.modules[0]!;
+  const module = result.modules.find((entry) => entry.id === 'corpus');
+  assert.ok(module, 'corpus 模块在默认包里');
   assert.equal(module.enabledBy, 'corpus.enabled');
   assert.deepEqual([...module.inject].sort(), ['tool_receipt', 'turn_event']);
   assert.deepEqual(module.tools.map((tool) => tool.id).sort(), TOOL_IDS);

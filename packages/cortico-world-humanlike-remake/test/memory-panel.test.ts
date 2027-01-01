@@ -713,7 +713,7 @@ test('级联拒绝要进结果：删除生效但墓碑没记下时不谎报完�
   ];
   const state: ImplementationState = { read: () => data, write: () => {} };
   const plane = {
-    packId: 'humanlike-memory',
+    packId: 'humanlike-default',
     operator: 'panel',
     deletion: {
       onDelete: () => ({

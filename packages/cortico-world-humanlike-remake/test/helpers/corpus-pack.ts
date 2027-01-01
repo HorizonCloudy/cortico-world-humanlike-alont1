@@ -1,5 +1,5 @@
 /**
- * humanlike-corpus 家族包的测试夹具：临时数据目录、假宿主、可注入的假网络与包内往返调用。
+ * humanlike-corpus 模块（#117 起并入默认包 humanlike-default）的测试夹具：临时数据目录、假宿主、可注入的假网络与包内往返调用。
  * 合成数据：不涉及真实用户、不联网、不读本机。
  *
  * - 网络端口默认一调就抛（证明默认路径不联网）；要测网址导入时传自己的 respond。
@@ -20,13 +20,14 @@ import {
   familyAuthorizeAndExec,
   familyExec,
   familyPackHarness,
+  isolatedFamilyModules,
   type FamilyExecOverrides,
   type FamilySettingsOptions,
   type PackHarness,
 } from './pack-harness.ts';
 import { PACKAGE_DIR, type PushOptions } from './world.ts';
 
-export const CORPUS_PACK_ID = 'humanlike-corpus';
+export const CORPUS_PACK_ID = 'humanlike-default';
 export const CORPUS_PACK_VERSION = '0.1.0';
 export const CORPUS_PACK_DIR = join(PACKAGE_DIR, 'packs', CORPUS_PACK_ID);
 export const CORPUS_MODULE_ID = 'corpus';
@@ -126,8 +127,9 @@ export async function corpusHarness(
     dataDirPrefix: 'humanlike-corpus-',
     botDirPrefix: 'humanlike-corpus-bot-',
     activePack: options.activePack,
-    // 家族包测试默认打开模块（它在面板里默认关闭）；默认关闭的用例显式传 modules: {}。
-    modules: options.modules ?? corpusEnabled(),
+    // 家族包测试默认打开 corpus（它在面板里默认关闭）；默认关闭的用例显式传 modules: {}。
+    // 同时隔离默认包内其它模块（#117 并包后都在同一个包里）。
+    modules: isolatedFamilyModules(CORPUS_MODULE_ID, options.modules ?? corpusEnabled()),
     tools: options.tools,
     scopes: options.scopes,
     panel: options.panel,

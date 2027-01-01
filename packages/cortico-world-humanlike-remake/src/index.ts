@@ -325,3 +325,12 @@ export { EXPORT_AUDIT_LIMIT, ExportAuditStore } from './export-audit.ts';
 export type { ExportAuditEntry, ExportAuditStoreOptions } from './export-audit.ts';
 export { SCOPED_STATE_VERSION, ScopedState } from './scoped-state.ts';
 export type { ScopedStateEnvelope, ScopedStateOptions } from './scoped-state.ts';
+export {
+  LEGACY_FAMILY_PACK_IDS,
+  LEGACY_FAMILY_STATE_MARKER,
+  ModuleStateStore,
+  legacyFamilyNamespaceOf,
+  migrateLegacyFamilyState,
+  moduleNamespace,
+} from './state.ts';
+export type { ImplementationState, LegacyFamilyStateMigrationResult, StateWriteGuard } from './state.ts';

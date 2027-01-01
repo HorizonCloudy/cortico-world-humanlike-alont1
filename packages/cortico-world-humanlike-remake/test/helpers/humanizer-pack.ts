@@ -1,5 +1,5 @@
 /**
- * humanlike-humanizer 家族包的测试夹具：只填 humanizer 的差异，通用样板在 pack-harness.ts。
+ * humanlike-humanizer 模块（#117 起并入默认包 humanlike-default）的测试夹具：只填 humanizer 的差异，通用样板在 pack-harness.ts。
  * 合成数据：不涉及真实用户、不联网、不读本机。
  *
  * 宿主替身只让 modelFacts.model() 可读（返回可切换的模型名并计数）；
@@ -14,12 +14,13 @@ import { makeFakeHost, type FakeHost, type PushEventInput } from './fake-host.ts
 import {
   familyAsk,
   familyPackHarness,
+  isolatedFamilyModules,
   type FamilyHarness,
   type FamilySettingsOptions,
 } from './pack-harness.ts';
 import { PACKAGE_DIR } from './world.ts';
 
-export const HUMANIZER_PACK_ID = 'humanlike-humanizer';
+export const HUMANIZER_PACK_ID = 'humanlike-default';
 export const HUMANIZER_PACK_VERSION = '0.1.0';
 export const HUMANIZER_PACK_DIR = join(PACKAGE_DIR, 'packs', HUMANIZER_PACK_ID);
 export const HUMANIZER_MODULE_ID = 'humanizer';
@@ -102,6 +103,8 @@ export async function humanizerHarness(
     botDirPrefix: 'humanlike-humanizer-bot-',
     fetchError: 'humanizer 默认路径不应联网',
     ...options,
+    // #117：humanizer 并入默认包；夹具隔离其它默认包模块，保持原单模块语义。
+    modules: isolatedFamilyModules(HUMANIZER_MODULE_ID, options.modules),
     host,
   });
   return { ...harness, host };
@@ -223,7 +226,7 @@ export const pushOwnOutputB = (
     ...options,
   });
 
-/** 档案文件路径：<stateRoot>/humanlike-humanizer/humanizer/profile.json。 */
+/** 档案文件路径：<stateRoot>/humanlike-default/humanizer/profile.json（#117 并包后的新键）。 */
 export const humanizerStatePath = (h: HumanizerHarness): string =>
   join(h.stateRoot, HUMANIZER_PACK_ID, HUMANIZER_MODULE_ID, 'profile.json');
 

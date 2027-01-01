@@ -1,5 +1,5 @@
 /**
- * humanlike-emotion 的四个工具与当轮附注提供者。
+ * 默认包 emotion 模块的四个工具与当轮附注提供者（原 humanlike-emotion 家族包）。
  *
  * - emotion_now：看她此刻的八轴与对当前人的感受（只读）。
  * - emotion_feel：拨一下自己的情绪，并写下归因（为什么起、谁引起、哪条证据）。

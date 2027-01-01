@@ -116,7 +116,7 @@ test('统计层纯函数：分词、n-gram、PMI、左右熵、表情与情绪�
   assert.equal(style.activeHours.reduce((a, b) => a + b, 0), 1);
 });
 
-test('社交家族包通过共享校验器：一个模块、面板可停用、九个工具', () => {
+test('社交模块（默认包内）通过共享校验器：面板可停用、九个工具', () => {
   const files = readPackDirectory(SOCIAL_PACK_DIR);
   const result = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });
   assert.equal(
@@ -128,8 +128,8 @@ test('社交家族包通过共享校验器：一个模块、面板可停用、�
   assert.equal(result.playbook.id, SOCIAL_PACK_ID);
   assert.equal(result.playbook.panel, 'panel/fields.yaml');
   assert.equal(result.playbook.tests, 'tests/cases.yaml');
-  assert.deepEqual(result.modules.map((module) => module.id), ['social']);
-  const module = result.modules[0]!;
+  const module = result.modules.find((entry) => entry.id === 'social');
+  assert.ok(module, 'social 模块在默认包里');
   assert.equal(module.enabledBy, 'social.enabled');
   assert.deepEqual([...module.inject].sort(), ['tool_receipt', 'turn_event']);
   assert.deepEqual(module.tools.map((tool) => tool.id).sort(), TOOL_IDS);
@@ -145,7 +145,8 @@ test('单装 social、没有 memory 包时可用：观察→画像→关键词�
 
   const { after } = await socialAuthorizeAndExec(h, 'social_observe', {}, { operationId: 'op-observe' });
   assert.match(after, /更新 1 条/);
-  assert.equal(existsSync(join(h.stateRoot, 'humanlike-memory')), false, '不应写 memory 包的状态');
+  assert.equal(existsSync(join(h.stateRoot, SOCIAL_PACK_ID, 'memory')), false, '不应写 memory 模块的状态');
+  assert.equal(existsSync(join(h.stateRoot, 'humanlike-memory')), false, '也不产生旧家族包目录');
 
   const note = await socialAskPrivate(h, '随便聊聊', RECENT);
   assert.match(note ?? '', /社交印象/);

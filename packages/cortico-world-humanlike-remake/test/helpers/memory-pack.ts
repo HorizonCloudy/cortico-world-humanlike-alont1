@@ -16,7 +16,7 @@ import { MEMORY_MODULE_ID, MEMORY_PACK_ID } from '../../src/modules/registration
 import { makeFakeHost } from './fake-host.ts';
 import type { FakeHost } from './fake-host.ts';
 import { writeSettings } from './grants.ts';
-import { packHarness, type PackHarness } from './pack-harness.ts';
+import { isolatedFamilyModules, packHarness, type PackHarness } from './pack-harness.ts';
 import { PACKAGE_DIR, ask, callExec, isFailed, textOf } from './world.ts';
 
 // 包与模块身份来自壳内注册表，夹具不再手写一份。
@@ -46,15 +46,14 @@ export function writeMemorySettings(
   // 默认只给 A 会话授权：别的会话必须显式授权，测试才能证明「不借用别人的授权」。
   const scopes = options.scopes ?? [MEMORY_SESSION_A];
   const tools = options.tools ?? MEMORY_READ_TOOLS;
-  const modules =
-    options.modules === undefined
-      ? undefined
-      : Object.fromEntries(
-          Object.entries(options.modules).map(([key, enabled]) => [
-            moduleSwitchKey(MEMORY_PACK_ID, key),
-            enabled,
-          ]),
-        );
+  // #117：memory 并入默认包；夹具隔离其它默认包模块，保持原单模块语义。
+  const isolated = isolatedFamilyModules(MEMORY_MODULE_ID, options.modules);
+  const modules = Object.fromEntries(
+    Object.entries(isolated).map(([key, enabled]) => [
+      moduleSwitchKey(MEMORY_PACK_ID, key),
+      enabled,
+    ]),
+  );
   writeSettings(
     path,
     {

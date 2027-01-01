@@ -1,5 +1,5 @@
 /**
- * 家族包 humanlike-memory 的实现入口（#16）：文本记忆闭环。
+ * 默认包 memory 模块的实现入口（#16，原 humanlike-memory 家族包并入 #117）：文本记忆闭环。
  *
  * 本文件只是生产出口清单；实现在 memory/ 下分文件：
  * - embedding.ts：hash 嵌入、余弦、分词/BM25、脱敏与重要度等文本处理；
@@ -21,7 +21,7 @@
  *
  * 嵌入是纯 JS 的 hash（零模型、零网络、零依赖），模型 id 带特征版本：算法一改就换 id，
  * 旧向量不会混用。数据只写本模块命名空间
- * （<dataDir>/humanlike-remake/state/humanlike-memory/memory/index.json）。
+ * （<dataDir>/humanlike-remake/state/humanlike-default/memory/index.json；旧键 humanlike-memory/memory 由壳兜底）。
  *
  * 本票不做（#17 以及后续可选）：图片嵌入、关系向量、审核队列、API/ONNX 嵌入。
  */

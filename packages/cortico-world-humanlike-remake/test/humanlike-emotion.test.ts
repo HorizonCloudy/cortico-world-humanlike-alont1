@@ -90,7 +90,7 @@ const TOOL_IDS = ['emotion_feel', 'emotion_forget', 'emotion_now', 'emotion_reca
 const OTHER_PERSON_CLAIM =
   /(?:他|她|对方|群友|u-[ab])\s*(?:现在|此刻|一定|肯定|很|在|就是|看起来)?\s*(?:生气|难过|开心|害怕|焦虑|委屈|高兴|伤心)/;
 
-test('情绪家族包通过共享校验器：一个模块、面板可停用、四个工具', () => {
+test('情绪模块（默认包内）通过共享校验器：面板可停用、四个工具', () => {
   const files = readPackDirectory(EMOTION_PACK_DIR);
   const result = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });
   assert.equal(
@@ -102,8 +102,8 @@ test('情绪家族包通过共享校验器：一个模块、面板可停用、�
   assert.equal(result.playbook.id, EMOTION_PACK_ID);
   assert.equal(result.playbook.panel, 'panel/fields.yaml');
   assert.equal(result.playbook.tests, 'tests/cases.yaml');
-  assert.deepEqual(result.modules.map((module) => module.id), ['emotion']);
-  const module = result.modules[0]!;
+  const module = result.modules.find((entry) => entry.id === 'emotion');
+  assert.ok(module, 'emotion 模块在默认包里');
   assert.equal(module.enabledBy, 'emotion.enabled');
   assert.deepEqual([...module.inject].sort(), ['tool_receipt', 'turn_event']);
   assert.deepEqual(module.tools.map((tool) => tool.id).sort(), TOOL_IDS);
@@ -150,9 +150,12 @@ test('单装 emotion、没有 memory 与默认 feeling 时可用：拨动→回�
   assert.match(note ?? '', /## 这会儿的感觉/);
   assert.doesNotMatch(resultOf(note ?? ''), OTHER_PERSON_CLAIM);
 
-  // 独立于 memory / 默认 feeling：不写它们的命名空间。
-  assert.equal(existsSync(join(h.stateRoot, 'humanlike-memory')), false);
-  assert.equal(existsSync(join(h.stateRoot, 'humanlike-default')), false);
+  // 独立于 memory / 默认 feeling / affinity：只写自己的 emotion 命名空间（#117 起都在默认包下）。
+  assert.equal(existsSync(statePath(h)), true, 'emotion 自己的档案写在默认包 emotion 命名空间');
+  for (const other of ['memory', 'feeling', 'affinity', 'social', 'corpus', 'humanizer']) {
+    assert.equal(existsSync(join(h.stateRoot, EMOTION_PACK_ID, other)), false, `不应写 ${other} 的命名空间`);
+  }
+  assert.equal(existsSync(join(h.stateRoot, 'humanlike-memory')), false, '也不产生旧家族包目录');
   assert.equal(h.fetchCalls(), 0);
 });
 

@@ -1,5 +1,5 @@
 /**
- * humanlike-corpus 的九个工具。
+ * 默认包 corpus 模块的九个工具（原 humanlike-corpus 家族包）。
  *
  * - corpus_import_local / import_url / import_paste / import_ffa：四种导入源，
  *   同一骨架（runImport：准备草稿 → 打开写路径 → 清理保留期 → 核容量 → 提交）；

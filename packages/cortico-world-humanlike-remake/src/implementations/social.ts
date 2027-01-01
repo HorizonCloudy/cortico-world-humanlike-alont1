@@ -1,5 +1,5 @@
 /**
- * 家族包 humanlike-social 的实现入口（#18）：社交画像、梗/黑话、审核与隐私裁剪。
+ * 默认包 social 模块的实现入口（#18，原 humanlike-social 家族包并入 #117）：社交画像、梗/黑话、审核与隐私裁剪。
  *
  * 本文件只是生产出口清单；实现在 social/ 下分文件：
  * - types.ts：数据模型、上限与面板取值；
@@ -13,7 +13,7 @@
  * - panel.ts：面板 RPC。
  *
  * 数据只写本模块命名空间
- * （<dataDir>/humanlike-remake/state/humanlike-social/social/index.json）。
+ * （<dataDir>/humanlike-remake/state/humanlike-default/social/index.json；旧键 humanlike-social/social 由壳兜底）。
  * 本票不做：LLM 补释义（默认关且本轮不实现）、图片本体存储、跨包状态共享。
  */
 export { SOCIAL_IMPLEMENTATIONS, socialTurnNote } from './social/tools.ts';

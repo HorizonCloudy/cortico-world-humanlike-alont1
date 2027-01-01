@@ -1,5 +1,5 @@
 /**
- * humanlike-emotion 家族包的测试夹具：只填 emotion 的差异，通用样板在 pack-harness.ts。
+ * humanlike-emotion 模块（#117 起并入默认包 humanlike-default）的测试夹具：只填 emotion 的差异，通用样板在 pack-harness.ts。
  * 合成数据：不涉及真实用户、不联网、不读本机。
  *
  * B/C 级工具不预置授权，走真实的面板确认流程（authorizeAndExec）：
@@ -16,7 +16,7 @@ import {
 } from './pack-harness.ts';
 import { PACKAGE_DIR } from './world.ts';
 
-export const EMOTION_PACK_ID = 'humanlike-emotion';
+export const EMOTION_PACK_ID = 'humanlike-default';
 export const EMOTION_PACK_VERSION = '0.1.0';
 export const EMOTION_PACK_DIR = join(PACKAGE_DIR, 'packs', EMOTION_PACK_ID);
 export const EMOTION_MODULE_ID = 'emotion';

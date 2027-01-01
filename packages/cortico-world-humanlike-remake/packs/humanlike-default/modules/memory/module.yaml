@@ -1,4 +1,4 @@
-# 状态命名空间：humanlike-memory/memory（按人按会话分作用域；卸载不删档）
+# 状态命名空间：humanlike-default/memory（按人按会话分作用域；卸载不删档；旧键 humanlike-memory/memory 兜底）
 id: memory
 when: [speaker_known]
 inject: [turn_event, tool_receipt]

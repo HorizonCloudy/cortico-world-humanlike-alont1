@@ -364,13 +364,13 @@ const ALL: readonly RegisteredImplementation[] = [
   CLOCK_NOW,
   REAL_DESK,
   REAL_ENV,
-  // 家族包 humanlike-social（#18）：画像、审核与隐私裁剪；零模型、零联网。
+  // 默认包 humanlike-default 的 social 模块（#18，随 #117 并包）：画像、审核与隐私裁剪；零模型、零联网。
   ...SOCIAL_IMPLEMENTATIONS,
-  // 家族包 humanlike-emotion（#19）：八轴、归因、按人衰减与情绪记忆；零模型、零联网。
+  // 默认包 humanlike-default 的 emotion 模块（#19，随 #117 并包）：八轴、归因、按人衰减与情绪记忆；零模型、零联网。
   ...EMOTION_IMPLEMENTATIONS,
-  // 家族包 humanlike-corpus（#20）：四种导入源、BM25 召回、口风统计与梗词候选；零模型。
+  // 默认包 humanlike-default 的 corpus 模块（#20，随 #117 并包）：四种导入源、BM25 召回、口风统计与梗词候选；零模型。
   ...CORPUS_IMPLEMENTATIONS,
-  // 已迁入子模块注册表的实现（humanlike-memory/memory、humanlike-default/learn）：
+  // 已迁入子模块注册表的实现（humanlike-default/memory、humanlike-default/learn）：
   // 归属只在 src/modules/registrations.ts 写一次，这里只汇总具体对象。
   ...MODULE_IMPLEMENTATIONS,
 ];
@@ -387,7 +387,7 @@ export const IMPLEMENTATIONS: ReadonlyMap<string, RegisteredImplementation> = ne
 export const MODULE_REGISTRY = createModuleRegistry(MODULE_REGISTRATIONS, IMPLEMENTATIONS);
 
 /**
- * 还没迁进子模块注册表的模块级附注：humanizer 保持旧路径。
+ * 还没迁进子模块注册表的模块级附注：humanizer 保持旧路径（#117 起键与默认包模块一致）。
  * 迁移后把这一行删掉，键与提供者都从注册表派生。
  */
 const LEGACY_MODULE_NOTES: ReadonlyArray<readonly [string, RegisteredTurnNoteProvider]> = [

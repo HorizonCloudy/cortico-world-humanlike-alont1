@@ -122,9 +122,9 @@ function cascadePanel(env: MemoryPanelEnvironment, records: readonly MemoryRecor
 }
 
 /** 一条记录的墓碑比对目标：正文只用于 HMAC。 */
-function targetOf(record: MemoryRecord, pack: string): { id: string; text: string; scope: ScopeDescriptor } {
+function targetOf(record: MemoryRecord, pack: string): { id: string; text: string; scope: ScopeDescriptor; module: string } {
   const scope = recordScopeOf(record, pack);
-  return { id: record.id, text: record.text, scope };
+  return { id: record.id, text: record.text, scope, module: 'memory' };
 }
 
 interface DeleteSelector {

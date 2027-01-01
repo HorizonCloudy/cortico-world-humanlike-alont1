@@ -184,7 +184,7 @@ spec 的七项 Out of Scope（`.scratch/humanlike-remake/spec.md`）在本交付
 
 | spec 条目 | 本交付的处理 | 证据 |
 |---|---|---|
-| 接入 Persona 的记忆库（World 不可见） | 未接入。memory 包只写 `<dataDir>/humanlike-remake/state/humanlike-memory/` | 壳 README「家族包：文本记忆」；`contract-approval-packs.json` 的数据命名空间约束 |
+| 接入 Persona 的记忆库（World 不可见） | 未接入。memory 模块只写 `<dataDir>/humanlike-remake/state/humanlike-default/memory/`（#117 起家族模块并入默认包，旧键兜底并一次性迁移） | 壳 README「默认包内模块：文本记忆」；`contract-approval-packs.json` 的数据命名空间约束 |
 | Playbook 市场或任何在线分发 | 未做。只有文件导入/导出与工坊单文件 bundle | 工坊 README「单文件包与跨包往返」；#24 评论 |
 | 宿主动态配置组 | 未做。配置组是静态 `ConfigGroup`（如 proactive） | `contract-approval-packs.json`「ConfigGroup 在 api 6 能力面内」；壳 README 配置组 |
 | 0.7.x、ffahub、refactor 等历史分支的合并 | 未合并。交付分支不并入这些分支 | 本仓 `git branch -a` 仍列出 `variant/*`、`variant/ffahub-0.7.7`、`refactor/voice-affinity-dedup`；spec 原文 |

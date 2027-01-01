@@ -1,5 +1,5 @@
 /**
- * 家族包 humanlike-corpus 的实现入口（#20）：四种导入源、BM25 段落召回、口风统计与梗词候选。
+ * 默认包 corpus 模块的实现入口（#20，原 humanlike-corpus 家族包并入 #117）：四种导入源、BM25 段落召回、口风统计与梗词候选。
  *
  * 实现在 corpus/ 下分文件：
  * - types.ts：数据形状、上限、来源类型、保留期窗口与 id 格式；
@@ -15,7 +15,7 @@
  * - tools.ts：九个工具。
  *
  * 数据只写本模块命名空间
- * （<dataDir>/humanlike-remake/state/humanlike-corpus/corpus/index.json），
+ * （<dataDir>/humanlike-remake/state/humanlike-default/corpus/index.json；旧键 humanlike-corpus/corpus 由壳兜底），
  * 原文绝不写进安装目录（packageDir）。
  * 本票不做：角色卡/世界书/提示词资产导入、API 嵌入、跨设备同步、FFA Hub 流程。
  */

@@ -18,6 +18,13 @@ export interface SuppressionTarget {
   readonly id: string;
   readonly text?: string;
   readonly scope: ScopeDescriptor;
+  /**
+   * 调用方模块 id。默认包作用域按它只展开到该模块自己的旧家族包
+   * （memory 只认 humanlike-memory：corpus 的删除记录压不到 memory 的同文条目）；
+   * 缺省时保守起见仍按五个旧家族包各算一份（宁可多挡，不给复活留口子）。
+   * 口径单一来源见 tombstones.ts 的 scopeIdentitiesOf。
+   */
+  readonly module?: string;
 }
 
 /**

@@ -1,5 +1,5 @@
-# 状态命名空间：humanlike-corpus/corpus（语料按包归档；卸载不删档）
-# 数据：<dataDir>/humanlike-remake/state/humanlike-corpus/corpus/index.json
+# 状态命名空间：humanlike-default/corpus（语料按包归档；卸载不删档；旧键 humanlike-corpus/corpus 兜底）
+# 数据：<dataDir>/humanlike-remake/state/humanlike-default/corpus/index.json
 # 原文只存在数据目录，绝不写进安装目录（packageDir）；统计只返回派生值。
 # 作用域（#49）：每条来源记着导入者的位置/人物，并映射到五词模型。
 # 召回默认按导入者隔离；「同包共享」是数据层显式开关，只放宽不带主体的

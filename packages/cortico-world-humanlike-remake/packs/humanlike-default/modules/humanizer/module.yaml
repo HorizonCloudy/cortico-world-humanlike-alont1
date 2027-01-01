@@ -10,7 +10,8 @@
 # 工作场景（含工作群聊）：scope.work 为真时静态说明与校准一起不注入。
 # 场景与谈话种类不符或 quiet 时也一样（suppressStatic）。
 #
-# 数据：<dataDir>/humanlike-remake/state/humanlike-humanizer/humanizer/profile.json
+# 数据：<dataDir>/humanlike-remake/state/humanlike-default/humanizer/profile.json
+# （旧键 humanlike-humanizer/humanizer 只在首次兜底与一次性迁移时读取，旧档保留不删）
 # 维护时读全库新事件，但只取自己发出的回复（qq.self / qq.sent+outbound / 主动联系），
 # 他人来信的正文从不进入统计；档案按谈话键与模型家族保存计数、权重、样本数、
 # 模型名与时间，不保存原文。每轮附注只读当前谈话的那一份档案。

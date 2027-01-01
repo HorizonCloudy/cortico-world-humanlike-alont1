@@ -20,7 +20,9 @@
 export const DEFAULT_PACK_ID = 'humanlike-default';
 
 /**
- * 默认包里进预设矩阵的模块 id（与 packs/humanlike-default 的模块目录一致）。
+ * 默认包里进预设矩阵的模块 id（#117 并入的 memory/social/emotion/corpus/humanizer
+ * 不在矩阵内：custom 按各自面板默认与独立开关判定，非 custom 预设不选中；
+ * 零工具的 humanizer 走现有豁免逻辑，面板默认关）。
  * 零工具的 group 不在其中：它不占预设名额，由 presetExemptOf 单独判定；
  * 面板开关键 group.enabled 仍由模块清单的 enabledBy 声明。
  */

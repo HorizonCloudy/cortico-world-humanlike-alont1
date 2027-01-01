@@ -503,7 +503,8 @@ export function termCountInOtherGroups(data: SocialData, term: string, groupId: 
 
 /* ── 保留期与上限 ─────────────────────────────────────────────── */
 
-function dropGroup(data: SocialData, groupId: string): void {
+/** 删一个群的全部数据：画像、群词统计、话题、群风格卡与频道指针。恢复裁剪与保留期共用。 */
+export function dropGroup(data: SocialData, groupId: string): void {
   delete data.groups[groupId];
   delete data.terms[`group:${groupId}`];
   data.topics = data.topics.filter((topic) => topic.channel !== `group:${groupId}`);

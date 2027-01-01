@@ -13,7 +13,7 @@
  * - 画像是统计印象，不是事实：摘录一律带「印象，可能不准」。
  */
 
-/** 模块状态文件名：<dataDir>/humanlike-remake/state/humanlike-social/social/index.json。 */
+/** 模块状态文件名：<dataDir>/humanlike-remake/state/humanlike-default/social/index.json（旧键 humanlike-social/social 由壳兜底）。 */
 export const SOCIAL_STATE_NAME = 'index';
 /** 档案格式版本；形状变化时升版本，旧档整档丢弃并说明原因。 */
 export const SOCIAL_STATE_VERSION = 1;

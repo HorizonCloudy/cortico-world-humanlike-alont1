@@ -20,9 +20,15 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { formatScope, type ScopeDescriptor } from 'humanlike-playbook-schema';
+import type { SuppressionTarget } from './data-plane.ts';
 import { integrityError, type RecordIntegrity } from './integrity.ts';
 import { readJsonFile, writeJsonFile } from './io.ts';
+import { DEFAULT_PACK_ID } from './presets.ts';
+import { LEGACY_FAMILY_PACK_IDS } from './state.ts';
 import { isRecord, stableJson } from './util.ts';
+
+/** 端口与实现共用同一份目标形状（module 字段见 data-plane.ts），不再各写一份。 */
+export type { SuppressionTarget };
 
 /** 抑制表文件名（在 <dataDir>/humanlike-remake 下）。 */
 export const SUPPRESSION_FILE = 'suppression.json';
@@ -78,13 +84,6 @@ interface SuppressionFile {
   mac?: string;
 }
 
-/** 一条要压制的数据：id 必有；正文与范围能给就一起算。 */
-export interface SuppressionTarget {
-  readonly id: string;
-  readonly text?: string;
-  readonly scope: ScopeDescriptor;
-}
-
 export interface SuppressionVerdict {
   readonly suppressed: boolean;
   /** 压制的原因或无法比对的原因（给人看，不含正文）。 */
@@ -111,6 +110,32 @@ interface TombstoneLedgerOptions {
   readonly onWrite?: () => void;
   /** 时间来源；缺省系统时钟。 */
   readonly now?: () => Date;
+}
+
+/** #117 并入默认包的五个旧家族包 id（复用 state.ts 的单一来源，去重）。 */
+const LEGACY_FAMILY_PACKS: readonly string[] = [...new Set(Object.values(LEGACY_FAMILY_PACK_IDS))];
+
+/**
+ * #117：五个家族包并入默认包后，旧墓碑仍按旧家族包 id 绑定范围。
+ * 默认包的作用域除新包身份外，再按调用方模块对应的旧家族包身份算一份；
+ * 传了 module 就只认那个模块自己家族的旧包（各模块状态在旧包里独立编号、
+ * 正文也互不相干：corpus 的删除记录不能借同文压制 memory 的记录）；
+ * 没传 module 的调用方（来源未知）保守起见仍按五个旧家族包各算一份。
+ * 其它包/其它作用域保持原样，避免跨包误命中。
+ */
+function scopeIdentitiesOf(scope: ScopeDescriptor, module?: string): readonly ScopeDescriptor[] {
+  if (scope.pack !== DEFAULT_PACK_ID) return [scope];
+  const familyPacks =
+    module !== undefined && Object.hasOwn(LEGACY_FAMILY_PACK_IDS, module)
+      ? [LEGACY_FAMILY_PACK_IDS[module]!]
+      : LEGACY_FAMILY_PACKS;
+  return [
+    scope,
+    ...familyPacks.filter((pack) => pack !== DEFAULT_PACK_ID).map((pack) => ({
+      ...scope,
+      pack,
+    })),
+  ];
 }
 
 /** 正文归一：与记录清洗同口径（空白折叠），不改变大小写或标点。 */
@@ -369,17 +394,36 @@ export class TombstoneLedger {
     if (file.problem !== undefined) {
       return { suppressed: false, reason: file.problem };
     }
-    const idMac = this.idMacOf(target.id, target.scope);
+    const scopes = scopeIdentitiesOf(target.scope, target.module);
+    const currentScope = scopes[0]!;
+    const legacyFamilyScopes = scopes.slice(1);
+    const idMac = this.idMacOf(target.id, currentScope);
+    const legacyFamilyIdMacs = legacyFamilyScopes.map((scope) => this.idMacOf(target.id, scope));
+    // 旧版墓碑的 idMac 不依赖作用域：只算一次，用于比对已有条目。
     const legacyIdMac = this.legacyIdMacOf(target.id);
-    const contentMac = target.text === undefined ? undefined : this.contentMacOf(target.text, target.scope);
+    const contentMac =
+      target.text === undefined ? undefined : this.contentMacOf(target.text, currentScope);
+    const text = target.text;
+    const legacyFamilyContentMacs =
+      text === undefined ? [] : legacyFamilyScopes.map((scope) => this.contentMacOf(text, scope));
     for (const entry of file.entries) {
       if (sameMac(entry.idMac, idMac)) return { suppressed: true, reason: '同一 id 已被删除' };
+      if (legacyFamilyIdMacs.some((mac) => sameMac(entry.idMac, mac))) {
+        return { suppressed: true, reason: '同一 id 已被删除（旧家族包身份）' };
+      }
       // 旧版墓碑认不出作用域：宁可多挡一条，也不让已删内容复活。
       if (sameMac(entry.idMac, legacyIdMac)) {
         return { suppressed: true, reason: '同一 id 已被删除（旧版墓碑，未分作用域）' };
       }
-      if (contentMac !== undefined && entry.contentMac !== undefined && sameMac(entry.contentMac, contentMac)) {
+      const entryContentMac = entry.contentMac;
+      if (contentMac !== undefined && entryContentMac !== undefined && sameMac(entryContentMac, contentMac)) {
         return { suppressed: true, reason: '同一正文在同一范围里已被删除' };
+      }
+      if (
+        entryContentMac !== undefined &&
+        legacyFamilyContentMacs.some((mac) => sameMac(entryContentMac, mac))
+      ) {
+        return { suppressed: true, reason: '同一正文在同一范围里已被删除（旧家族包身份）' };
       }
     }
     return { suppressed: false };
@@ -390,6 +434,35 @@ export class TombstoneLedger {
    * 只有「有密钥、文件可验证、未截断、所有墓碑都验得过」时才放行。
    */
   restoreGate(): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+    const checked = this.restorableEntries();
+    return checked.ok ? { ok: true } : checked;
+  }
+
+  /** 一次同步恢复共用一份经过验证的索引。只暴露查询，不跨恢复缓存，也不暴露条目。 */
+  restoreLookup() {
+    const checked = this.restorableEntries();
+    if (!checked.ok) return checked;
+    const ids = new Set<string>();
+    const contents = new Set<string>();
+    for (const entry of checked.entries) {
+      ids.add(entry.idMac);
+      if (entry.contentMac !== undefined) contents.add(entry.contentMac);
+    }
+    return {
+      ok: true as const,
+      count: checked.entries.length,
+      isSuppressed: ({ id, scope, text, module }: SuppressionTarget) =>
+        ids.has(this.legacyIdMacOf(id)) ||
+        scopeIdentitiesOf(scope, module).some((identity) =>
+          ids.has(this.idMacOf(id, identity)) ||
+          (text !== undefined && contents.has(this.contentMacOf(text, identity))),
+        ),
+    };
+  }
+
+  private restorableEntries():
+    | { readonly ok: true; readonly entries: readonly TombstoneEntry[] }
+    | { readonly ok: false; readonly reason: string } {
     if (this.key === undefined) {
       return {
         ok: false,
@@ -410,7 +483,7 @@ export class TombstoneLedger {
           `抑制表里有 ${unverifiable} 条墓碑无法用当前密钥验证：先恢复原来的密钥，再导入数据（顺序：密钥 → 数据）。`,
       };
     }
-    return { ok: true };
+    return { ok: true, entries: file.entries };
   }
 
   status(): TombstoneStatus {
@@ -431,9 +504,12 @@ export class TombstoneLedger {
   /** 面板只读：按范围标签统计墓碑数（不回显范围本身，避免重建被删的身份）。 */
   countForScope(scope: ScopeDescriptor): number {
     if (this.key === undefined) return 0;
-    const wanted = this.scopeMacOf(scope);
+    // #117：面板统计不分模块家族，把五个旧家族包身份下的墓碑一并计入
+    // （统计口径与 isSuppressed 的按模块匹配不同：这里只报数，不做命中判定）；
+    // 每条墓碑只有一个 scopeMac，同一条不会重复计数。
+    const wanted = scopeIdentitiesOf(scope).map((identity) => this.scopeMacOf(identity));
     const file = this.readFile();
     if (file.problem !== undefined) return 0;
-    return file.entries.filter((entry) => sameMac(entry.scopeMac, wanted)).length;
+    return file.entries.filter((entry) => wanted.some((mac) => sameMac(entry.scopeMac, mac))).length;
   }
 }

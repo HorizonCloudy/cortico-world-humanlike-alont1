@@ -260,7 +260,12 @@ export function importMemoryBundle(
             ...(fields.groupId === undefined ? {} : { groupId: fields.groupId }),
           });
     if (
-      options.suppression?.isSuppressed({ id: originalId, text: fields.text, scope: dataScope }) === true
+      options.suppression?.isSuppressed({
+        id: originalId,
+        text: fields.text,
+        scope: dataScope,
+        module: 'memory',
+      }) === true
     ) {
       // 删除过的正文：不导入、不计数为普通跳过，回执里单独说明。
       suppressed += 1;

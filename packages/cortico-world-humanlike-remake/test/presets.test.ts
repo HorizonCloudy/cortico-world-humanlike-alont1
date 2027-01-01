@@ -30,6 +30,8 @@ import {
   type ModuleId,
   type PresetName,
 } from '../src/index.ts';
+import type { HumanizerData } from '../src/implementations/humanizer.ts';
+import type { PresetPreview } from '../src/preset-preview.ts';
 import {
   DEFAULT_PACK_DIR,
   READ_TOOLS,
@@ -44,6 +46,7 @@ import {
   type DefaultHarness,
 } from './helpers/default-pack.ts';
 import { ManualClock } from './helpers/clock.ts';
+import { humanizerHarness, pushOwnOutputA, readHumanizerState } from './helpers/humanizer-pack.ts';
 import { tempDir } from './helpers/pack.ts';
 import { PACKAGE_DIR, isFailed, textOf } from './helpers/world.ts';
 
@@ -228,17 +231,25 @@ test('首次明确启用且无旧配置：custom、rpBoost=use、compactTools=tr
   }
   // 零工具提示模块不在 MODULE_IDS 的类型表里，但同样有独立开关且默认开。
   assert.equal(defaults.get('group.enabled'), true, '群聊提示默认开');
+  // #117 并入的五个模块：memory/social/emotion 默认开，corpus/humanizer 默认关。
+  for (const id of ['memory', 'social', 'emotion'] as const) {
+    assert.equal(defaults.get(`${id}.enabled`), true, `${id}.enabled 默认开`);
+  }
+  for (const id of ['corpus', 'humanizer'] as const) {
+    assert.equal(defaults.get(`${id}.enabled`), false, `${id}.enabled 默认关`);
+  }
 
-  // 空设置文件：面板读到同一份默认，有效选择是 custom 五项加零工具提示模块，成本预览有值。
+  // 空设置文件：面板读到同一份默认，有效选择是 custom 五项 + 零工具提示 + 默认开的 memory/social/emotion。
   const h = await harness(t);
   const panelValues = (await invokePanel(h, 'panel')) as Record<string, any>;
   assert.equal(panelValues.preset, 'custom');
   assert.deepEqual(panelValues.settings, PANEL_SETTINGS_DEFAULTS);
+  const defaultOnFamily = ['memory', 'social', 'emotion'];
   assert.deepEqual(
     [...panelValues.effective].sort(),
-    [...CUSTOM_INITIAL_MODULES, 'group'].sort(),
+    [...CUSTOM_INITIAL_MODULES, 'group', ...defaultOnFamily].sort(),
   );
-  assert.equal(panelValues.cost.moduleCount, CUSTOM_INITIAL_MODULES.length + 1);
+  assert.equal(panelValues.cost.moduleCount, CUSTOM_INITIAL_MODULES.length + 1 + defaultOnFamily.length);
   assert.ok(panelValues.cost.totalTokens > 0);
   assert.equal(panelValues.cost.estimate, true);
 });
@@ -275,6 +286,78 @@ test('面板把豁免模块单列：daily 下 group 仍给开关，矩阵外的 
     rpPanel.modules.find((item: any) => item.key === 'group.enabled').cappedByPreset,
     true,
   );
+});
+
+const readPresetChange = (h: DefaultHarness, to: PresetName) =>
+  invokePanel(h, 'previewPreset', [to]) as Promise<PresetPreview & { token: string }>;
+
+test('同一策略下切换也列出联网导入工具，粘贴、本地导入和显式关闭的模块不算', async (t) => {
+  const h = await harness(t, { packPanel: { preset: 'companion' }, modules: { 'corpus.enabled': true } });
+  const on = await readPresetChange(h, 'custom');
+  assert.match(on.network.join(''), /新增.*不会联网.*授权/);
+  await invokePanel(h, 'applyPreset', ['custom', on.token]);
+  const off = await readPresetChange(h, 'companion');
+  assert.match(off.network.join(''), /移除/);
+  for (const id of ['corpus_import_url', 'corpus_import_ffa']) {
+    assert.ok(on.toolsAdded.includes(id));
+    assert.ok(off.toolsRemoved.includes(id));
+  }
+  for (const preview of [on, off]) {
+    assert.deepEqual(preview.network.join('').match(/corpus_\w+/g), ['corpus_import_ffa', 'corpus_import_url']);
+  }
+  await invokePanel(h, 'undoPreset');
+  await invokePanel(h, 'setModule', [{ key: 'corpus.enabled', enabled: false }]);
+  assert.deepEqual((await readPresetChange(h, 'custom')).network, []);
+});
+
+test('联网查词随实际工具增减只提示一次，策略变更也不误报关闭的工具', async (t) => {
+  const h = await harness(t, { packPanel: { preset: 'companion' } });
+  const group = await readPresetChange(h, 'group');
+  assert.match(group.network.join(''), /learn_query/);
+  await invokePanel(h, 'applyPreset', ['group', group.token]);
+  const daily = await readPresetChange(h, 'daily');
+  assert.deepEqual(daily.network.join('').match(/learn_query/g), ['learn_query']);
+  assert.doesNotMatch(daily.network.join(''), /real_env|real_desk|corpus/);
+  assert.doesNotMatch(daily.background.join(''), /voice_collect|口风校准/);
+  await invokePanel(h, 'setModule', [{ key: 'learn.enabled', enabled: false }]);
+  assert.deepEqual((await readPresetChange(h, 'daily')).network, []);
+});
+
+test('口风校准没有工具也会后台统计，预览与暂停、恢复和显式关闭后的档案一致', async (t) => {
+  const h = await humanizerHarness(t, {
+    clock: new ManualClock(),
+    panel: { preset: 'roleplay' },
+    modules: { 'humanizer.enabled': true },
+  });
+  const on = await readPresetChange(h, 'light_chat');
+  assert.ok(on.enabled.includes('humanizer'));
+  assert.match(on.background.join(''), /口风校准.*自己的发言.*不保存原文/);
+  assert.equal(readHumanizerState(h), undefined, '预览不建档');
+  await invokePanel(h, 'applyPreset', ['light_chat', on.token]);
+  h.world.refresh();
+  await pushOwnOutputA(h, '今天下雨了');
+  h.world.refresh();
+  const samples = () => {
+    const data = JSON.parse(readHumanizerState(h) ?? '{}') as HumanizerData;
+    return Object.values(data.profiles).map((profile) => profile.samples);
+  };
+  const before = readHumanizerState(h);
+  assert.ok(before);
+  assert.deepEqual(samples(), [1]);
+  assert.doesNotMatch(before, /今天下雨了/);
+
+  const off = await readPresetChange(h, 'roleplay');
+  assert.ok(off.disabled.includes('humanizer'));
+  assert.match(off.background.join(''), /口风校准.*暂停.*补计/);
+  await invokePanel(h, 'applyPreset', ['roleplay', off.token]);
+  await pushOwnOutputA(h, '雨停了');
+  h.world.refresh();
+  assert.equal(readHumanizerState(h), before);
+  await invokePanel(h, 'undoPreset');
+  h.world.refresh();
+  assert.deepEqual(samples(), [2], '恢复后会补计暂停期间的发言');
+  await invokePanel(h, 'setModule', [{ key: 'humanizer.enabled', enabled: false }]);
+  assert.doesNotMatch((await readPresetChange(h, 'roleplay')).background.join(''), /口风校准/);
 });
 
 test('切换前预览工具、留存、网络与后台行为；确认后保存；可撤销', async (t) => {
