@@ -73,6 +73,7 @@ import {
   readDraftForm,
   saveDraftForm,
 } from './editor.ts'
+import { mixInvoke } from './mix.ts'
 import {
   DEVELOPER_ERROR_CODES,
   logEntry,
@@ -1591,6 +1592,13 @@ export class HumanlikeWorkshopWorld implements World {
     switch (method) {
       case 'drafts':
         return listDrafts(paths);
+      case 'mixSource':
+      case 'mixHistory':
+      case 'mixPreview':
+      case 'mixApply':
+      case 'mixUndo':
+      case 'mixExport':
+        return mixInvoke(paths, method, argRecord(args[0]), () => this.authorIdentity().author);
       case 'read': {
         const arg = argRecord(args[0]);
         if (arg === undefined) return editorArgFailure('read 的参数是 [{ name }]');
