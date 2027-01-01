@@ -15,6 +15,11 @@ import {
   sessionScope,
 } from '../src/index.ts';
 import { readCorpusArchive } from '../src/implementations/corpus/store.ts';
+import { recordScopeOf } from '../src/implementations/memory/scope.ts';
+import { legacyRecoveryFor } from '../src/legacy-family-recovery.ts';
+import { groupDataScopeOf, personDataScopeOf } from '../src/implementations/social/scope.ts';
+import { SOCIAL_STATE_NAME, SOCIAL_STATE_VERSION } from '../src/implementations/social/types.ts';
+import { migrateLegacyFamilyState } from '../src/state.ts';
 import { RecordIntegrity, resolveIntegrityKey } from '../src/integrity.ts';
 import { SUPPRESSION_FILE, TombstoneLedger, deriveTombstoneKey } from '../src/tombstones.ts';
 import {
@@ -549,4 +554,179 @@ test('规则(c)（发起人拍板）：基线存在未确认差异时连只读�
   assert.equal(accepted.state, 'ok');
   const searchAfter = (await invoke('memory', 'search', [''])) as Array<{ text: string }>;
   assert.ok(searchAfter.some((item) => item.text.includes('纸鸢')), `确认后旧记忆必须恢复可读：${JSON.stringify(searchAfter)}`);
+});
+
+test('删除记录按模块家族匹配：corpus 记录不压制 memory 的同文条目（台账 unit）', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tombstone-module-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledger = new TombstoneLedger({
+    path: join(dir, SUPPRESSION_FILE),
+    key: deriveTombstoneKey(Buffer.alloc(32, 7), 'local-file'),
+  });
+  const axes = { location: { kind: 'private' as const, id: 'u-a' }, subject: 'u-a' };
+  ledger.record({ id: 'c9', text: '同文一句。', scope: { pack: 'humanlike-corpus', ...axes } });
+
+  assert.equal(
+    ledger.isSuppressed({ id: 'x1', text: '同文一句。', scope: { pack: DEFAULT_PACK_ID, ...axes }, module: 'corpus' }).suppressed,
+    true,
+    '同模块（corpus 自己家族的记录）仍然命中',
+  );
+  assert.equal(
+    ledger.isSuppressed({ id: 'm1', text: '同文一句。', scope: { pack: DEFAULT_PACK_ID, ...axes }, module: 'memory' }).suppressed,
+    false,
+    '跨模块：corpus 的删除记录不压制 memory 的同文条目',
+  );
+  assert.equal(
+    ledger.isSuppressed({ id: 'm1', text: '同文一句。', scope: { pack: DEFAULT_PACK_ID, ...axes } }).suppressed,
+    true,
+    '未声明模块的调用方保守默认仍查全部旧家族身份（宁可多挡）',
+  );
+
+  const gate = ledger.restoreLookup();
+  assert.ok(gate.ok, gate.ok ? '' : gate.reason);
+  if (gate.ok) {
+    assert.equal(
+      gate.isSuppressed({ id: 'm1', text: '同文一句。', scope: { pack: DEFAULT_PACK_ID, ...axes }, module: 'memory' }),
+      false,
+      '恢复闸同口径：跨模块不命中',
+    );
+    assert.equal(
+      gate.isSuppressed({ id: 'x1', text: '同文一句。', scope: { pack: DEFAULT_PACK_ID, ...axes }, module: 'corpus' }),
+      true,
+      '恢复闸同口径：同模块命中',
+    );
+  }
+});
+
+test('旧键兜底：旧语料删除记录不压制同文同范围的独立记忆', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '巷口有一家书店。' });
+  const archive = keepOldCopy(h.stateRoot, 'memory');
+  const resolved = resolveIntegrityKey({ dataDir: h.dataDir });
+  const old = new TombstoneLedger({
+    path: join(h.dataDir, 'humanlike-remake', SUPPRESSION_FILE),
+    key: deriveTombstoneKey(resolved.key, resolved.source),
+    integrity: new RecordIntegrity(resolved),
+  });
+  // 旧语料包身份下的删除记录：同文同范围，但属于 corpus，不应压制 memory 的记录。
+  const parsed = JSON.parse(archive.old.toString('utf8')) as {
+    records: Array<{ id: string; text: string; personId?: string; sessionKey?: string; scope?: unknown }>;
+  };
+  const record = parsed.records.find((item) => item.text.includes('巷口有一家书店。'))!;
+  old.record({
+    id: 'd1',
+    text: record.text,
+    scope: recordScopeOf(record as Parameters<typeof recordScopeOf>[0], 'humanlike-corpus'),
+  });
+  assert.equal(old.status().verified, 1);
+  const accepted = await h.world.webUi().invoke!('authorization', 'acceptBaseline', []) as { state: string };
+  assert.equal(accepted.state, 'ok');
+  archive.loseCurrent();
+  const list = (await memoryPanel(h, 'search', [''])) as Array<{ id: string; text: string }>;
+  assert.ok(
+    list.some((item) => item.text.includes('巷口有一家书店。')),
+    `语料删除记录不压制同文记忆：${JSON.stringify(list)}`,
+  );
+  archive.assertReadOnly();
+});
+
+test('旧键兜底：memory 自己家族的删除记录仍压制同文记忆', async (t) => {
+  const h = await memoryHarness(t);
+  await memoryAskPrivate(h, '在吗');
+  await memoryAuthorizeAndExec(h, 'memory', 'memory_remember', { text: '院里有一棵石榴。' });
+  const archive = keepOldCopy(h.stateRoot, 'memory');
+  const resolved = resolveIntegrityKey({ dataDir: h.dataDir });
+  const old = new TombstoneLedger({
+    path: join(h.dataDir, 'humanlike-remake', SUPPRESSION_FILE),
+    key: deriveTombstoneKey(resolved.key, resolved.source),
+    integrity: new RecordIntegrity(resolved),
+  });
+  const parsed = JSON.parse(archive.old.toString('utf8')) as {
+    records: Array<{ id: string; text: string; personId?: string; sessionKey?: string; scope?: unknown }>;
+  };
+  const record = parsed.records.find((item) => item.text.includes('院里有一棵石榴。'))!;
+  old.record({
+    id: 'd1',
+    text: record.text,
+    scope: recordScopeOf(record as Parameters<typeof recordScopeOf>[0], 'humanlike-memory'),
+  });
+  assert.equal(old.status().verified, 1);
+  const accepted = await h.world.webUi().invoke!('authorization', 'acceptBaseline', []) as { state: string };
+  assert.equal(accepted.state, 'ok');
+  archive.loseCurrent();
+  const list = (await memoryPanel(h, 'search', [''])) as Array<{ id: string; text: string }>;
+  assert.deepEqual(list, [], '同家族删除记录仍挡住旧档恢复');
+  archive.assertReadOnly();
+});
+
+test('旧键兜底：旧社交删除记录让已删人物与群不出现在兜底读和补迁移里', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'legacy-social-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const legacyDir = join(root, 'humanlike-social', 'social');
+  mkdirSync(legacyDir, { recursive: true });
+  const legacyArchive = {
+    version: SOCIAL_STATE_VERSION,
+    nextId: 3,
+    people: { 'u-a': { summary: '甲的画像' }, 'u-b': { summary: '乙的画像' } },
+    groups: { g1: { summary: '一群的画像' }, g2: { summary: '二群的画像' } },
+    lexicon: [],
+    topics: [],
+    styleCards: {},
+    review: [],
+    terms: {},
+    mainTopicByChannel: {},
+    lastSpeakerByChannel: {},
+    tombstones: [],
+  };
+  const legacyPath = join(legacyDir, `${SOCIAL_STATE_NAME}.json`);
+  const legacyBytes = JSON.stringify(legacyArchive);
+  writeFileSync(legacyPath, legacyBytes);
+
+  const ledgerPath = join(root, 'suppression.json');
+  const ledger = new TombstoneLedger({
+    path: ledgerPath,
+    key: deriveTombstoneKey(Buffer.alloc(32, 9), 'local-file'),
+  });
+  // 旧时代（家族包）的删除记账：形状与面板 cascadePanel 完全一致。
+  ledger.record({ id: 'person:u-a', text: '甲的画像', scope: personDataScopeOf('u-a', 'humanlike-social') });
+  ledger.record({ id: 'group:g1', text: '一群的画像', scope: groupDataScopeOf('g1', 'humanlike-social') });
+  const now = 1_800_000_000_000;
+  const recoveryFor = (moduleId: string, name: string) =>
+    legacyRecoveryFor(moduleId, name, ledger, now, () => true);
+
+  assert.equal(recoveryFor('social', SOCIAL_STATE_NAME) !== undefined, true, '有删除记录时 social 也要参与恢复核对');
+  assert.equal(recoveryFor('social', 'other-state'), undefined, '非档案状态不参与');
+  const emptyLedger = new TombstoneLedger({
+    path: join(root, 'absent.json'),
+    key: deriveTombstoneKey(Buffer.alloc(32, 9), 'local-file'),
+  });
+  assert.equal(
+    legacyRecoveryFor('social', SOCIAL_STATE_NAME, emptyLedger, now, () => true),
+    undefined,
+    '没有删除记录时不额外解析旧档',
+  );
+
+  const store = new ModuleStateStore(
+    { directory: root, recoveryFor },
+    DEFAULT_PACK_ID,
+    'social',
+    () => undefined,
+  );
+  const recovered = store.read(SOCIAL_STATE_NAME) as { people: Record<string, unknown>; groups: Record<string, unknown> };
+  assert.equal(recovered.people['u-a'], undefined, '已删人物不出现在兜底读');
+  assert.ok(recovered.people['u-b'], '未删人物保留');
+  assert.equal(recovered.groups['g1'], undefined, '已删群不出现在兜底读');
+  assert.ok(recovered.groups['g2'], '未删群保留');
+  assert.deepEqual(readFileSync(legacyPath, 'utf8'), legacyBytes, '恢复只裁剪内存副本，不更改旧档');
+
+  const migrated = migrateLegacyFamilyState({ directory: root, recoveryFor }, now);
+  assert.deepEqual(migrated.migrated, ['social/index.json'], `补迁移应发布裁剪后的副本：${JSON.stringify(migrated)}`);
+  const published = JSON.parse(
+    readFileSync(join(root, DEFAULT_PACK_ID, 'social', `${SOCIAL_STATE_NAME}.json`), 'utf8'),
+  ) as { people: Record<string, unknown>; groups: Record<string, unknown> };
+  assert.equal(published.people['u-a'], undefined, '补迁移不复活已删人物');
+  assert.ok(published.people['u-b'], '补迁移保留未删人物');
+  assert.equal(published.groups['g1'], undefined, '补迁移不复活已删群');
+  assert.deepEqual(readFileSync(legacyPath, 'utf8'), legacyBytes, '补迁移保留原始旧档字节');
 });

@@ -20,11 +20,15 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { formatScope, type ScopeDescriptor } from 'humanlike-playbook-schema';
+import type { SuppressionTarget } from './data-plane.ts';
 import { integrityError, type RecordIntegrity } from './integrity.ts';
 import { readJsonFile, writeJsonFile } from './io.ts';
 import { DEFAULT_PACK_ID } from './presets.ts';
 import { LEGACY_FAMILY_PACK_IDS } from './state.ts';
 import { isRecord, stableJson } from './util.ts';
+
+/** 端口与实现共用同一份目标形状（module 字段见 data-plane.ts），不再各写一份。 */
+export type { SuppressionTarget };
 
 /** 抑制表文件名（在 <dataDir>/humanlike-remake 下）。 */
 export const SUPPRESSION_FILE = 'suppression.json';
@@ -80,13 +84,6 @@ interface SuppressionFile {
   mac?: string;
 }
 
-/** 一条要压制的数据：id 必有；正文与范围能给就一起算。 */
-export interface SuppressionTarget {
-  readonly id: string;
-  readonly text?: string;
-  readonly scope: ScopeDescriptor;
-}
-
 export interface SuppressionVerdict {
   readonly suppressed: boolean;
   /** 压制的原因或无法比对的原因（给人看，不含正文）。 */
@@ -120,14 +117,21 @@ const LEGACY_FAMILY_PACKS: readonly string[] = [...new Set(Object.values(LEGACY_
 
 /**
  * #117：五个家族包并入默认包后，旧墓碑仍按旧家族包 id 绑定范围。
- * 默认包的作用域除新包身份外，还要按五个旧家族包身份各算一份；
+ * 默认包的作用域除新包身份外，再按调用方模块对应的旧家族包身份算一份；
+ * 传了 module 就只认那个模块自己家族的旧包（各模块状态在旧包里独立编号、
+ * 正文也互不相干：corpus 的删除记录不能借同文压制 memory 的记录）；
+ * 没传 module 的调用方（来源未知）保守起见仍按五个旧家族包各算一份。
  * 其它包/其它作用域保持原样，避免跨包误命中。
  */
-function scopeIdentitiesOf(scope: ScopeDescriptor): readonly ScopeDescriptor[] {
+function scopeIdentitiesOf(scope: ScopeDescriptor, module?: string): readonly ScopeDescriptor[] {
   if (scope.pack !== DEFAULT_PACK_ID) return [scope];
+  const familyPacks =
+    module !== undefined && Object.hasOwn(LEGACY_FAMILY_PACK_IDS, module)
+      ? [LEGACY_FAMILY_PACK_IDS[module]!]
+      : LEGACY_FAMILY_PACKS;
   return [
     scope,
-    ...LEGACY_FAMILY_PACKS.filter((pack) => pack !== DEFAULT_PACK_ID).map((pack) => ({
+    ...familyPacks.filter((pack) => pack !== DEFAULT_PACK_ID).map((pack) => ({
       ...scope,
       pack,
     })),
@@ -390,7 +394,7 @@ export class TombstoneLedger {
     if (file.problem !== undefined) {
       return { suppressed: false, reason: file.problem };
     }
-    const scopes = scopeIdentitiesOf(target.scope);
+    const scopes = scopeIdentitiesOf(target.scope, target.module);
     const currentScope = scopes[0]!;
     const legacyFamilyScopes = scopes.slice(1);
     const idMac = this.idMacOf(target.id, currentScope);
@@ -447,9 +451,9 @@ export class TombstoneLedger {
     return {
       ok: true as const,
       count: checked.entries.length,
-      isSuppressed: ({ id, scope, text }: SuppressionTarget) =>
+      isSuppressed: ({ id, scope, text, module }: SuppressionTarget) =>
         ids.has(this.legacyIdMacOf(id)) ||
-        scopeIdentitiesOf(scope).some((identity) =>
+        scopeIdentitiesOf(scope, module).some((identity) =>
           ids.has(this.idMacOf(id, identity)) ||
           (text !== undefined && contents.has(this.contentMacOf(text, identity))),
         ),
@@ -500,7 +504,8 @@ export class TombstoneLedger {
   /** 面板只读：按范围标签统计墓碑数（不回显范围本身，避免重建被删的身份）。 */
   countForScope(scope: ScopeDescriptor): number {
     if (this.key === undefined) return 0;
-    // #117：默认包统计与 isSuppressed 同口径，把五个旧家族包身份下的墓碑一并计入；
+    // #117：面板统计不分模块家族，把五个旧家族包身份下的墓碑一并计入
+    // （统计口径与 isSuppressed 的按模块匹配不同：这里只报数，不做命中判定）；
     // 每条墓碑只有一个 scopeMac，同一条不会重复计数。
     const wanted = scopeIdentitiesOf(scope).map((identity) => this.scopeMacOf(identity));
     const file = this.readFile();

@@ -304,3 +304,41 @@ test('旧家族包墓碑阻止默认包导入已删除的记忆（memory/bundle�
   assert.equal(report.suppressed, 1);
   assert.equal(target.records.length, 0);
 });
+
+test('corpus 家族的墓碑不阻止默认包导入同文记忆（memory/bundle 按模块匹配）', (t) => {
+  const path = inDir(t);
+  const ledger = new TombstoneLedger({ path, key: keyOf(16) });
+  const axes = { location: { kind: 'private' as const, id: 'u-a' }, subject: 'u-a' };
+  const source = emptyMemoryData();
+  source.records = [
+    newMemoryRecord({
+      id: 'm1',
+      text: SECRET_TEXT,
+      at: 1,
+      sessionKey: 'private:u-a',
+      personId: 'u-a',
+      scope: axes,
+    }),
+  ];
+  source.nextId = 2;
+  const bundle = buildMemoryBundle(source, { now: 2 });
+
+  // corpus 家族身份下的删除记录：同文同范围，但与 memory 是不同模块的独立数据。
+  ledger.record({
+    id: 'p9',
+    text: SECRET_TEXT,
+    scope: { pack: 'humanlike-corpus', ...axes },
+  });
+
+  const target = emptyMemoryData();
+  const report = importMemoryBundle(target, bundle, 'replace', 3, {
+    pack: 'humanlike-default',
+    suppression: {
+      isSuppressed: (record) => ledger.isSuppressed(record).suppressed,
+      restoreGate: () => ledger.restoreGate(),
+    },
+  });
+  assert.equal(report.imported, 1, 'corpus 的删除记录不压制同文的记忆导入');
+  assert.equal(report.suppressed, 0);
+  assert.equal(target.records.length, 1);
+});

@@ -15,6 +15,16 @@ import { EMOTION_STATE_NAME } from './implementations/emotion/types.ts';
 import { rebuildDerived } from './implementations/memory/relations.ts';
 import { recordScopeOf } from './implementations/memory/scope.ts';
 import { MEMORY_STATE_NAME, deleteMemory, deletePerson, readMemoryArchive } from './implementations/memory/store.ts';
+import {
+  deletePerson as deleteSocialPerson,
+  dropGroup as dropSocialGroup,
+  readSocialArchive,
+} from './implementations/social/store.ts';
+import {
+  groupDataScopeOf as socialGroupDataScopeOf,
+  personDataScopeOf as socialPersonDataScopeOf,
+} from './implementations/social/scope.ts';
+import { SOCIAL_STATE_NAME } from './implementations/social/types.ts';
 import { legacyEntryScopeOf } from './implementations/scope-bridge.ts';
 import { DEFAULT_PACK_ID } from './presets.ts';
 import type { LegacyRecovery } from './state.ts';
@@ -36,7 +46,8 @@ function recoverCorpus(value: unknown, tombstones: DeletionCheck): unknown {
     }
     // 同一个旧索引里来源和段落都有稳定编号。删除记录同时存标题与正文，
     // 用文本匹配会把与已删标题同名的另一段也删掉。
-    const removed = (id: string) => scopes.some((scope) => tombstones.isSuppressed({ id, scope }));
+    const removed = (id: string) =>
+      scopes.some((scope) => tombstones.isSuppressed({ id, scope, module: 'corpus' }));
     if (!removed(source.id)) live.set(source.id, { paragraphs: 0, chars: 0, removed });
   }
   const paragraphs = data.paragraphs.filter((item) => {
@@ -63,6 +74,7 @@ function recoverMemory(value: unknown, tombstones: DeletionCheck, now: number): 
       id: record.id,
       text: record.text,
       scope: recordScopeOf(record, DEFAULT_PACK_ID),
+      module: 'memory',
     }),
   );
   if (blocked.length === 0) return value;
@@ -87,13 +99,13 @@ function recoverEmotion(value: unknown, tombstones: DeletionCheck, now: number):
   const blocked = data.memories.filter((memory) => {
     // 情绪回捞只按编号和范围核对，同一句归因可用于多条记忆。
     const { id } = memory;
-    if (tombstones.isSuppressed({ id, scope: memoryDataScopeOf(memory, DEFAULT_PACK_ID) })) return true;
+    if (tombstones.isSuppressed({ id, scope: memoryDataScopeOf(memory, DEFAULT_PACK_ID), module: 'emotion' })) return true;
     if (memory.scope !== undefined) return false;
     // 早期档案没有范围轴。面板删除按人物、群或包级记账，不像工具还参考 channel。
     const scope = memory.personId !== undefined
       ? personDataScopeOf({ id: memory.personId }, DEFAULT_PACK_ID)
       : legacyEntryScopeOf(DEFAULT_PACK_ID, { groupId: memory.groupId });
-    return tombstones.isSuppressed({ id, scope });
+    return tombstones.isSuppressed({ id, scope, module: 'emotion' });
   });
   if (blocked.length === 0) return value;
 
@@ -117,6 +129,34 @@ function recoverEmotion(value: unknown, tombstones: DeletionCheck, now: number):
   return data;
 }
 
+function recoverSocial(value: unknown, tombstones: DeletionCheck, now: number): unknown {
+  const { data } = readSocialArchive(value);
+  // 与面板删除同一形状记账：person:<id> / group:<id>，正文是当时保存的摘要；
+  // 范围按默认包算，模块传 social 让旧家族身份只对到 humanlike-social。
+  const blockedPeople = Object.values(data.people).filter((person) =>
+    tombstones.isSuppressed({
+      id: `person:${person.id}`,
+      text: person.summary,
+      scope: socialPersonDataScopeOf(person.id, DEFAULT_PACK_ID),
+      module: 'social',
+    }),
+  );
+  const blockedGroups = Object.values(data.groups).filter((group) =>
+    tombstones.isSuppressed({
+      id: `group:${group.id}`,
+      text: group.summary,
+      scope: socialGroupDataScopeOf(group.id, DEFAULT_PACK_ID),
+      module: 'social',
+    }),
+  );
+  if (blockedPeople.length === 0 && blockedGroups.length === 0) return value;
+  // 复用面板同一条删除路径：画像、风格卡、按人词条/审核、群成员与词统计一起清，
+  // 群级聚合从剩下的成员重算，不留聚合残影。
+  for (const person of blockedPeople) deleteSocialPerson(data, person.id, now);
+  for (const group of blockedGroups) dropSocialGroup(data, group.id);
+  return data;
+}
+
 /** 读旧兜底与补迁移共用一份规则。没有删除记录时不额外解析旧档。 */
 export function legacyRecoveryFor(
   moduleId: string,
@@ -128,7 +168,8 @@ export function legacyRecoveryFor(
   const memory = moduleId === 'memory' && name === MEMORY_STATE_NAME;
   const corpus = moduleId === 'corpus' && name === CORPUS_STATE_NAME;
   const emotion = moduleId === 'emotion' && name === EMOTION_STATE_NAME;
-  if (!memory && !corpus && !emotion) return undefined;
+  const social = moduleId === 'social' && name === SOCIAL_STATE_NAME;
+  if (!memory && !corpus && !emotion && !social) return undefined;
   if (!matchesBaseline()) {
     throw new Error('旧档恢复被拒：启动基线不可验证或删除记录与启动基线不一致。请先核对基线、密钥和删除记录，恢复后重启。');
   }
@@ -136,6 +177,7 @@ export function legacyRecoveryFor(
   if (!gate.ok) throw new Error(`旧档恢复被拒：${gate.reason}`);
   if (gate.count === 0) return undefined;
   if (emotion) return (value) => recoverEmotion(value, gate, now);
+  if (social) return (value) => recoverSocial(value, gate, now);
   return memory
     ? (value) => recoverMemory(value, gate, now)
     : (value) => recoverCorpus(value, gate);

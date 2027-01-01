@@ -141,7 +141,7 @@ function decideRecord(
   retentionDays: number,
 ): ScopeDecision {
   const data = recordScopeOf(record, scope.pack);
-  const target: SuppressionTarget = { id: record.id, text: record.text, scope: data };
+  const target: SuppressionTarget = { id: record.id, text: record.text, scope: data, module: 'memory' };
   if (scope.dataPlane !== undefined) {
     return scope.dataPlane.decide(scope.request, data, action, {
       dataAt: recordTime(record),
