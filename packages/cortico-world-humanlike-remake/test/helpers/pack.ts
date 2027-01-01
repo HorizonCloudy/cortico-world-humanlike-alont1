@@ -46,6 +46,8 @@ export interface ModuleFixture {
   /** 数据集合（#60）：原样写进模块清单。 */
   readonly collections?: readonly Record<string, unknown>[];
   readonly toolLimits?: Readonly<Record<string, number>>;
+  /** 作者推荐的运行时限（#124，毫秒）：只可缩短默认 10 秒。 */
+  readonly recommendedTimeoutMs?: number;
   readonly rules?: readonly Record<string, unknown>[];
   /** 模块事件（#57）与事件上限：原样写进模块清单。 */
   readonly events?: Readonly<Record<string, unknown>>;
@@ -146,6 +148,7 @@ function moduleYaml(module: ModuleFixture): string {
     ...(module.events === undefined ? [] : [`events: ${JSON.stringify(module.events)}`]),
     ...(module.eventLimits === undefined ? [] : [`eventLimits: ${JSON.stringify(module.eventLimits)}`]),
     ...(module.toolLimits === undefined ? [] : [`toolLimits: ${JSON.stringify(module.toolLimits)}`]),
+    ...(module.recommendedTimeoutMs === undefined ? [] : [`recommendedTimeoutMs: ${module.recommendedTimeoutMs}`]),
     ...(module.uiView === undefined ? [] : [`uiView: ${JSON.stringify(module.uiView)}`]),
     ...(module.uiLimits === undefined ? [] : [`uiLimits: ${JSON.stringify(module.uiLimits)}`]),
     ...(module.machine === undefined ? [] : [`machine: ${JSON.stringify(module.machine)}`]),

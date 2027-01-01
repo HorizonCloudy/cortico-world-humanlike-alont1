@@ -47,6 +47,8 @@ export interface PackHarnessOptions {
   readonly storeSecret?: (name: string, value: string) => void;
   /** 宿主替身：默认 makeFakeHost()。 */
   readonly host?: FakeHost;
+  /** 宿主剩余时间（毫秒，#124）：不传视为不限。 */
+  readonly hostRemainingMs?: () => number | undefined;
   readonly start?: boolean;
   /** 测试替身实现目录；缺省用壳的预审实现。 */
   readonly implementations?: ReadonlyMap<string, RegisteredImplementation>;
@@ -91,6 +93,7 @@ export async function packHarness(t: TestContext, options: PackHarnessOptions): 
     ...(options.secret === undefined ? {} : { secret: options.secret }),
     ...(options.storeSecret === undefined ? {} : { storeSecret: options.storeSecret }),
     ...(options.implementations === undefined ? {} : { implementations: options.implementations }),
+    ...(options.hostRemainingMs === undefined ? {} : { hostRemainingMs: options.hostRemainingMs }),
   });
   t.after(async () => {
     await world.stop();

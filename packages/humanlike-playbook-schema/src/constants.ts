@@ -22,6 +22,18 @@ export const PACK_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/
 export const SEMVER_PATTERN =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
 
+/**
+ * pack.run 受审代码的运行时限（#124）：
+ * - 默认取 min(宿主剩余, 10 秒)；用户可在壳配置里调（packCodeTimeoutMs）；
+ * - 作者可在模块清单写 recommendedTimeoutMs 推荐值，安装预览展示；
+ *   包只能缩短自己的时限：推荐值上限 10 秒，不能放宽，也不高于用户设置。
+ */
+export const RUN_TIMEOUT_MS = {
+  defaultMs: 10_000,
+  minRecommendedMs: 100,
+  maxRecommendedMs: 10_000,
+} as const
+
 /** 面板键：点分小段，如 lookup.enabled。 */
 export const PANEL_KEY_PATTERN = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/
 
