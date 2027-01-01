@@ -2,10 +2,12 @@
 import type {
   BlobInput,
   BlobRef,
+  CognitionHost,
   DeferredEventSpec,
   EventEnvelope,
   EventRangeQuery,
   EventStoreReader,
+  LLMUsage,
   Logger,
   TriggerMode,
   WorldHost,
@@ -30,6 +32,8 @@ export interface FakeHost extends WorldHost {
   readonly pushed: EventEnvelope[];
   /** 每次 store.range 的查询参数，用来断言读取带 limit、游标从哪里推进。 */
   readonly rangeQueries: EventRangeQuery[];
+  /** 每次 reportUsage 的入参记录。 */
+  readonly usageReports: LLMUsage[];
   /** 渲染队首延迟项；没有待渲染项时返回 undefined。 */
   renderNext(): Promise<string | null | undefined>;
   /**
@@ -74,12 +78,18 @@ export function event(cursor: number, text: string, meta?: Record<string, unknow
   };
 }
 
-export function makeFakeHost(events: readonly EventEnvelope[] = []): FakeHost {
+export interface FakeHostOptions {
+  /** 模型认知端口（#124）：提供后 host.cognition 可用；缺省宿主不提供模型端口。 */
+  readonly cognition?: CognitionHost;
+}
+
+export function makeFakeHost(events: readonly EventEnvelope[] = [], options: FakeHostOptions = {}): FakeHost {
   const stored = [...events];
   let reads = 0;
   const deferred: DeferredRecord[] = [];
   const pushed: EventEnvelope[] = [];
   const rangeQueries: EventRangeQuery[] = [];
+  const usageReports: LLMUsage[] = [];
 
   const store: EventStoreReader = {
     get: (cursor) => stored.find((item) => item.cursor === cursor),
@@ -119,6 +129,8 @@ export function makeFakeHost(events: readonly EventEnvelope[] = []): FakeHost {
     deferred,
     pushed,
     rangeQueries,
+    usageReports,
+    ...(options.cognition === undefined ? {} : { cognition: options.cognition }),
     store,
     renderNext: async () => {
       const next = deferred.shift();
@@ -168,7 +180,9 @@ export function makeFakeHost(events: readonly EventEnvelope[] = []): FakeHost {
     drainPendingEvents: async () => [],
     modelFacts: { model: () => 'fake', accepts: () => false, contextWindow: () => undefined },
     blob: () => null,
-    reportUsage: () => {},
+    reportUsage: (usage) => {
+      usageReports.push(usage);
+    },
     log: noopLogger,
   };
 }

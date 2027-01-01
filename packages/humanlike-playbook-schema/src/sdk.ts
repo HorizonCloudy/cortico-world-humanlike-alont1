@@ -11,6 +11,11 @@
  * 这里不承诺壳给不了的能力：文案由类型与常量派生，测试逐项对照壳的 reviewedContext。
  */
 import { PACK_IMPLEMENTATION } from './implementations.ts'
+import {
+  CAPABILITY_LIMITS,
+  MODEL_CAPABILITY_NOTICE,
+  NETWORK_CAPABILITY_NOTICE,
+} from './capability.ts'
 import { ISOLATION_OPTIONS } from './isolation.ts'
 import type { IsolationLevel, IsolationOption } from './isolation.ts'
 
@@ -35,6 +40,12 @@ export const REVIEWED_DATA_METHODS = ['get', 'set', 'list', 'delete'] as const
 /** 普通 pack.run 工具运行时 context 的键（data 端口由沙箱引导代码挂载）。 */
 // credential（#124）：凭据另走「凭据」独立键——只给声明它的模块，B 级授权后交付。
 export const REVIEWED_TOOL_RUNTIME_KEYS = ['panel', 'tool', 'args', 'data', 'credential'] as const
+
+/**
+ * 可选的模型与联网端口键（#124）：只在模块清单声明了对应能力、且用户在授权面板
+ * 显式允许后才挂载；未声明或未允许时上下文里没有这两个键，且包代码不会启动。
+ */
+export const REVIEWED_CAPABILITY_RUNTIME_KEYS = ['network', 'model'] as const
 
 /** 绑定 runState 的 pack.run 工具运行时 context 的键（多一个 state，仍无宿主对象与密钥）。 */
 export const REVIEWED_RUN_STATE_TOOL_KEYS = ['panel', 'tool', 'args', 'state', 'data'] as const
@@ -108,7 +119,8 @@ export const REVIEWED_CONTEXT_UNAVAILABLE = [
   'env / process.env（环境变量）',
   'secret / ctx.secret（密钥）',
   '文件系统读写',
-  '网络请求',
+  '任意的网络请求（只能经声明的 context.network.fetch 走壳的网络守卫）',
+  '作者自选模型、模型地址或密钥（模型只经 context.model.complete 走宿主配置的模型端口）',
   '宿主对象（World、Host、工具、定时器句柄等）',
   '工具调用入口（不能自己调别的工具）',
 ] as const
@@ -175,6 +187,9 @@ export function reviewedSdk(): ReviewedSdk {
     'runState 读状态需声明并有效授权 session.read.<模块>（A 级）；replace 还需 update 与 state.write.<模块>（B 级）。按声明权限的最宽项判定数据授权级别。读取失败（未授权、缺范围轴、墓碑、不可见或损坏）在代码启动前拒绝，不拿默认值当初值。',
     'context.data 端口（get / set / list / delete，值为文本或 JSON）按每包一块空间保存，包内模块可互读并记录写入模块；壳按 pack / group / private / session / person 五词对当前谈话面自动隔离，工作场景同样裁剪。',
     'context.data 权限：get / list 需 session.read.<模块>（A 级），set 需 state.write.<模块>（B 级），delete 需 data.delete.<模块>（C 级，每次确认）。条数与字节超壳上限即拒绝；写入失败按结果未知处理、不重试。',
+    `模型与联网是可选能力、默认阻断：模块清单声明 network（主机允许清单 + 每主机用途）或 model: true 后，需用户在授权面板显式允许该版本的包才生效；未允许前不启动包代码。`,
+    `context.network.fetch(url, options?)：${NETWORK_CAPABILITY_NOTICE} 单次响应最多 ${CAPABILITY_LIMITS.networkMaxResponseBytes} 字节、请求正文最多 ${CAPABILITY_LIMITS.networkMaxRequestBytes} 字节；主机必须在声明的允许清单里，命中阻止名单一律拒绝。返回 { status, ok, text }，失败抛错且不重试。`,
+    `context.model.complete(prompt)：${MODEL_CAPABILITY_NOTICE} 每次运行最多 ${CAPABILITY_LIMITS.modelMaxCallsPerRun} 次、发送共 ${CAPABILITY_LIMITS.modelMaxRequestCharsPerRun} 字、返回共 ${CAPABILITY_LIMITS.modelMaxResponseCharsPerRun} 字；返回文本，失败超限抛错且不重试。`,
   ]
   const text = [
     '受审代码 SDK（与壳实际传入的上下文一致）',
@@ -188,6 +203,7 @@ export function reviewedSdk(): ReviewedSdk {
     '- args：本次入参，已过 input schema 与字节上限，深冻结的 JSON 副本。',
     '- data：context.data 端口，方法 get / set / list / delete（运行时完整键：' + REVIEWED_TOOL_RUNTIME_KEYS.join('、') + '）。',
     '- credential：凭据字段的键 → 明文（#124）。只给模块 credentials 绑定的那一个模块；读取需 credential.read.<模块>（B 级）授权；未配置或未授权时没有这个键。凭据不进提示词、回执、日志与导出。',
+    '- network / model：可选能力端口（#124）。只在模块声明了对应能力且用户在授权面板显式允许后出现；network.fetch 走壳的网络守卫（声明主机清单 + 阻止名单），model.complete 走宿主模型端口（次数与字数上限）。运行时完整键另见 reviewedSdk().text。',
     `- 绑定 runState 时多 state 键（context.state.value），运行时完整键：${REVIEWED_RUN_STATE_TOOL_KEYS.join('、')}。`,
     '',
     '没有的东西（壳不提供，SDK 也不承诺）：',

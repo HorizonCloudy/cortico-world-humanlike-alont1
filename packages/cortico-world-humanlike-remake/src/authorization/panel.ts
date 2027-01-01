@@ -29,6 +29,9 @@ export const PRESET_PANEL_METHOD_NAMES = [
   // 脚本包隔离级别：只读查询 + 用户显式选择（按包 id + 内容哈希保存）。
   'isolation',
   'setIsolation',
+  // 模型与联网能力（#124）：只读声明与用量 + 用户显式允许（按包 id + 内容哈希保存）。
+  'capabilities',
+  'setCapabilities',
 ] as const;
 
 /** 旧配置与旧档导入的三个方法名。分派表在 world.ts，键按这个联合类型穷尽。 */

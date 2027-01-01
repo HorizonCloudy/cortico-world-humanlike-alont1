@@ -742,6 +742,16 @@ export class PackManager {
           validation.modules.flatMap((module) => module.tools.flatMap((tool) => tool.permissions)),
         ),
       ];
+      // 模型与联网能力声明（#124）：安装预览必须醒目列出主机与用途（壳固定文案）。
+      const capabilityModules = validation.modules
+        .filter((module) => (module.network?.length ?? 0) > 0 || module.model === true)
+        .map((module) => ({
+          moduleId: module.id,
+          ...(module.network === undefined || module.network.length === 0
+            ? {}
+            : { network: module.network }),
+          ...(module.model === true ? { model: true } : {}),
+        }));
       const preview = installPreview({
         packId: validation.playbook.id,
         version: validation.playbook.version,
@@ -752,6 +762,7 @@ export class PackManager {
         trust: reviewed.trust,
         isolation,
         ...(recommendedTimeouts.length === 0 ? {} : { recommendedTimeouts }),
+        ...(capabilityModules.length === 0 ? {} : { capabilities: capabilityModules }),
       });
       reviewSummary = {
         signature: reviewed.signature,

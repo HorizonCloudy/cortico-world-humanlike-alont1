@@ -16,7 +16,7 @@ const MODULE_KEYS = [
   'reads', 'credentials', 'requires', 'startup', 'group', 'usesIfActive',
   'code', 'ui', 'uiScript', 'state', 'collections', 'rules', 'ruleLimits',
   'machine', 'machineLimits', 'events', 'eventLimits', 'timeRules', 'timeLimits', 'tools',
-  'toolLimits', 'recommendedTimeoutMs', 'uiView', 'uiLimits',
+  'toolLimits', 'recommendedTimeoutMs', 'network', 'model', 'uiView', 'uiLimits',
 ] satisfies (keyof ModuleManifest)[]
 
 const BINDING_KEYS = [

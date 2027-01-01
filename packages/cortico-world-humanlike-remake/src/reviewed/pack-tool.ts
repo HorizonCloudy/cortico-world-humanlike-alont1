@@ -27,6 +27,7 @@ import { ImplementationArgError } from '../implementations/shared.ts';
 import { IndeterminateExecutionError } from '../operation-journal.ts';
 import type { RegisteredImplementation } from '../registry.ts';
 import { resolveReviewedEntry, reviewedContext } from './entry.ts';
+import type { CapabilityPortRuntime, CapabilityUsage } from './capability-ports.ts';
 import { reviewedFilesProblem, runReviewed, type ReviewedDataSpec } from './isolation.ts';
 
 /** 壳为 pack.run 工具注入的 SDK 端口：启动前准备快照、启动后复核提交（#123）。 */
@@ -85,6 +86,39 @@ interface PackCodeToolEnv {
   readonly signal?: AbortSignal;
   /** 由 World 按当次 exec 授权与作用域注入的 runState / data 端口。 */
   readonly sdk?: PackCodeSdkPorts;
+  /**
+   * 模型与联网（#124 / #75 §2）：可选能力、默认阻断。
+   * - declared* 表示模块清单声明了该能力；allowed* 是用户对这个包版本的显式允许；
+   * - 声明了但未允许 → 预检确定失败（不启动包代码）；
+   * - 声明了模型且已允许但 modelAvailable=false → 预检确定失败（宿主没有模型端口）；
+   * - runtime 只在声明且允许时由 World 提供（带端口调用与本次运行用量）。
+   */
+  readonly capabilities?: PackCodeCapabilities;
+}
+
+/** 模块清单声明与用户允许的合成视图。 */
+export interface PackCodeCapabilities {
+  readonly declaredNetwork: boolean;
+  readonly declaredModel: boolean;
+  readonly allowedNetwork: boolean;
+  readonly allowedModel: boolean;
+  /** 宿主是否提供模型端口（host.cognition 可用）。 */
+  readonly modelAvailable: boolean;
+  /** 声明且允许的端口运行时；未声明或未允许时缺席。 */
+  readonly runtime?: CapabilityPortRuntime;
+}
+
+/** 本次运行的能力用量摘要（没有调用时为 undefined）；写进回执，不记提示词与返回正文。 */
+export function capabilityUsageSummary(usage: CapabilityUsage | undefined): string | undefined {
+  if (usage === undefined) return undefined;
+  const parts: string[] = [];
+  if (usage.networkCalls > 0) parts.push(`联网 ${usage.networkCalls} 次`);
+  if (usage.modelCalls > 0) {
+    parts.push(
+      `模型调用 ${usage.modelCalls} 次（发送 ${usage.modelRequestChars} 字，返回 ${usage.modelResponseChars} 字）`,
+    );
+  }
+  return parts.length === 0 ? undefined : parts.join('；');
 }
 
 /** 运行时限的三个来源（#124）：默认看 10 秒、用户可调、作者推荐值只可缩短、宿主剩余是硬上限。 */
@@ -156,6 +190,26 @@ function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, u
     return { ok: false, reason: credential.reason };
   }
 
+  // 模型与联网（#124 / #75 §2）：可选能力、默认阻断。未获用户显式允许前不启动包代码。
+  const caps = env.capabilities;
+  if (caps !== undefined) {
+    if (caps.declaredNetwork && !caps.allowedNetwork) {
+      return {
+        ok: false,
+        reason: '模块声明了联网能力：默认阻断，需用户在授权面板显式允许后才生效；未启动包代码',
+      };
+    }
+    if (caps.declaredModel && !caps.allowedModel) {
+      return {
+        ok: false,
+        reason: '模块声明了模型代理能力：默认阻断，需用户在授权面板显式允许后才生效；未启动包代码',
+      };
+    }
+    if (caps.declaredModel && caps.allowedModel && !caps.modelAvailable) {
+      return { ok: false, reason: '宿主未提供模型端口（host.cognition 不可用）：未启动包代码' };
+    }
+  }
+
   const resolved = resolveReviewedEntry(env.packDir, env.codeFile, { kind: 'code' });
   if (!resolved.ok) return { ok: false, reason: resolved.reason };
 
@@ -171,6 +225,7 @@ function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, u
       ? { credential: credential.read() }
       : {}),
   });
+  const runtime = caps?.runtime;
   const options = {
     level: choice.level,
     entry: resolved.entry,
@@ -180,6 +235,15 @@ function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, u
     timeoutMs,
     ...(env.signal === undefined ? {} : { signal: env.signal }),
     ...(pre !== undefined ? { dataPort: pre.dataPort } : {}),
+    ...(runtime === undefined || (runtime.spec.network !== true && runtime.spec.model !== true)
+      ? {}
+      : {
+          ports: {
+            network: runtime.spec.network,
+            model: runtime.spec.model,
+            call: runtime.call,
+          },
+        }),
   };
   const problem = reviewedFilesProblem(options);
   if (problem !== undefined) return { ok: false, reason: problem };
@@ -219,6 +283,8 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
           ? env.credential.read()
           : {};
       const redact = (text: string): string => redactCredentialText(text, credentialValues);
+      // 能力用量摘要（#124）：本次运行的联网/模型调用次数与字数，计入回执。
+      const usage = env.capabilities?.runtime?.usage();
       if (sdk !== undefined) {
         let committed: { readonly text?: string; readonly dataSummary?: string };
         try {
@@ -236,9 +302,13 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
         const text = committed.dataSummary !== undefined && committed.dataSummary !== ''
           ? `${baseText}（${committed.dataSummary}）`
           : baseText;
-        return { text: truncateText(redact(text), env.limits.maxReceiptChars) };
+        const withUsage = capabilityUsageSummary(usage);
+        const full = withUsage === undefined ? text : `${text}（${withUsage}）`;
+        return { text: truncateText(redact(full), env.limits.maxReceiptChars) };
       }
-      return { text: truncateText(redact(outputText(result.output)), env.limits.maxReceiptChars) };
+      const withUsage = capabilityUsageSummary(usage);
+      const text = withUsage === undefined ? outputText(result.output) : `${outputText(result.output)}（${withUsage}）`;
+      return { text: truncateText(redact(text), env.limits.maxReceiptChars) };
     },
   };
 }

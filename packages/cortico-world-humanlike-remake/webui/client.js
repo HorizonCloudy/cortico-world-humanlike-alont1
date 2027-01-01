@@ -9,6 +9,8 @@
  * state / pending / grants / tools / confirm / deny / revoke / grant / export /
  * modules / setModule。modules 列出当前包声明过的模块开关，setModule 逐项停用或启用；
  * 开关按包保存，换包不沿用上一包的停用状态。
+ * 模型与联网能力（#124，由壳的 invoke 提供）：capabilities / setCapabilities。
+ * 声明了联网或模型代理的模块默认阻断，用户在这里显式允许后才生效。
  * 预设与面板偏好（由壳的 invoke 提供）：panel / previewPreset / applyPreset /
  * undoPreset / setPanelValue / resetPanelValue。预设切换必须预览后带令牌确认，可撤销。
  * 下拉选项、可恢复键与默认值都由 panel 下发，浏览器端不另抄一份。
@@ -251,6 +253,16 @@ function mount(ctx) {
   legacySection.append(legacyBody);
 
   // #36：脚本包隔离级别。读取与保存都显式点击；按「包 id + 内容哈希」保存。
+  // #124：模型与联网能力默认阻断；用户显式允许后才生效，且只对当前包与当前内容有效。
+  const capabilitySection = ui.section(
+    '模型与联网能力（默认阻断）',
+    '声明了联网或模型代理的模块默认阻断加载；在这里显式允许后才生效。允许只对当前包与当前内容有效，内容一变旧允许作废。',
+  );
+  const capabilityBody = ui.h('div');
+  const capabilityStatus = ui.msgline();
+  const capabilityKit = panelKit(ctx, capabilityStatus);
+  capabilitySection.append(capabilityBody, capabilityStatus);
+
   const isolationSection = ui.section(
     '隔离级别（脚本包）',
     'worker 不是安全边界：不隔离文件、网络、密钥。子进程权限模型只挡它实际挡住的，不挡网络。',
@@ -271,6 +283,7 @@ function mount(ctx) {
     scenesSection,
     legacySection,
     isolationSection,
+    capabilitySection,
     modulesSection,
     grantSection,
   );
@@ -410,6 +423,131 @@ function mount(ctx) {
     if (selected !== undefined) isolationBody.append(ui.placeholder(selected.notice));
   }
   renderIsolation();
+
+  let capabilityState = null;
+  let capabilityRequest = 0;
+
+  // 读取与保存都使旧响应失效：旧成功/旧错误不能覆盖新状态。
+  function capabilityCall(button, method, args, render) {
+    const request = ++capabilityRequest;
+    return capabilityKit.act(button, async () => {
+      const result = await call(method, args);
+      if (request === capabilityRequest) render(result);
+    });
+  }
+
+  /**
+   * 模型与联网能力声明与显式允许：懒加载，不打扰首屏。
+   * 主机、用途与壳固定说明都由壳下发，浏览器端不另抄一份文案。
+   */
+  function renderCapabilities() {
+    capabilityBody.replaceChildren();
+    const loadButton = ui.button('读取能力声明', {
+      size: 'sm',
+      onClick: () =>
+        capabilityCall(loadButton, 'capabilities', [], (result) => {
+          capabilityKit.showOk('');
+          capabilityState = result;
+          renderCapabilities();
+        }),
+    });
+    capabilityBody.append(loadButton);
+    if (capabilityState === null) return;
+    if (capabilityState.pack == null) {
+      capabilityBody.append(ui.placeholder('没有启用的包。'));
+      return;
+    }
+    const declarations = Array.isArray(capabilityState.declarations) ? capabilityState.declarations : [];
+    if (declarations.length === 0) {
+      capabilityBody.append(
+        ui.placeholder(`包 ${capabilityState.pack.id} 没有模块声明联网或模型能力。`),
+      );
+      return;
+    }
+    const snapshot = capabilityState;
+    const choice = snapshot.choice ?? { network: false, model: false, needsPrompt: true, changed: false };
+    capabilityBody.append(
+      ui.placeholder(
+        `包 ${snapshot.pack.id}@${snapshot.pack.version}；内容哈希 ${snapshot.pack.hash.slice(0, 12)}…；` +
+          `${choice.needsPrompt ? '当前默认阻断' : '已保存选择'}${choice.changed ? '（包内容变了，旧允许作废）' : ''}`,
+      ),
+    );
+    let declaresNetwork = false;
+    let declaresModel = false;
+    for (const decl of declarations) {
+      if (Array.isArray(decl.network) && decl.network.length > 0) {
+        declaresNetwork = true;
+        for (const item of decl.network) {
+          capabilityBody.append(
+            ui.h('div', null, `模块 ${decl.moduleId} 联网主机 ${item.host}：用途「${item.purpose}」`),
+          );
+        }
+      }
+      if (decl.model === true) {
+        declaresModel = true;
+        capabilityBody.append(ui.h('div', null, `模块 ${decl.moduleId} 申请模型代理`));
+      }
+    }
+    if (declaresNetwork && snapshot.notices?.network) {
+      capabilityBody.append(ui.placeholder(snapshot.notices.network));
+    }
+    if (declaresModel && snapshot.notices?.model) {
+      capabilityBody.append(ui.placeholder(snapshot.notices.model));
+    }
+    const row = ui.rowbar();
+    const applyChoice = (allow) => (result) => {
+      capabilityState = {
+        ...snapshot,
+        ...result,
+        choice: result.choice,
+        declarations: result.declarations ?? snapshot.declarations,
+        usage: result.usage ?? snapshot.usage,
+      };
+      capabilityKit.showOk(result.saved === true ? '能力允许已保存' : '');
+      renderCapabilities();
+    };
+    if (declaresNetwork) {
+      const on = choice.network === true;
+      const toggle = ui.button(on ? '撤销联网允许' : '允许联网', {
+        size: 'sm',
+        variant: on ? undefined : 'danger',
+        onClick: () =>
+          capabilityCall(toggle, 'setCapabilities', [{
+            packId: snapshot.pack.id,
+            hash: snapshot.pack.hash,
+            allow: { network: !on },
+          }], applyChoice()),
+      });
+      row.append(toggle);
+    }
+    if (declaresModel) {
+      const on = choice.model === true;
+      const toggle = ui.button(on ? '撤销模型代理允许' : '允许模型代理', {
+        size: 'sm',
+        variant: on ? undefined : 'danger',
+        onClick: () =>
+          capabilityCall(toggle, 'setCapabilities', [{
+            packId: snapshot.pack.id,
+            hash: snapshot.pack.hash,
+            allow: { model: !on },
+          }], applyChoice()),
+      });
+      row.append(toggle);
+    }
+    capabilityBody.append(row);
+    const usage = snapshot.usage;
+    if (usage !== undefined && usage !== null) {
+      const parts = [];
+      if (usage.networkCalls > 0) parts.push(`联网 ${usage.networkCalls} 次`);
+      if (usage.modelCalls > 0) {
+        parts.push(
+          `模型调用 ${usage.modelCalls} 次（发送 ${usage.modelRequestChars} 字，返回 ${usage.modelResponseChars} 字）`,
+        );
+      }
+      capabilityBody.append(ui.placeholder(`已累计：${parts.length === 0 ? '尚无调用' : parts.join('；')}`));
+    }
+  }
+  renderCapabilities();
 
   function renderPending(list) {
     pendingList.replaceChildren();

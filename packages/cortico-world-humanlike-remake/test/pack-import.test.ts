@@ -489,6 +489,23 @@ test('代码包：未签名拒绝；新键默认拒绝；显式确认后安装�
   if (!again.ok) assert.equal(again.code, 'unchanged');
 });
 
+
+test('代码包预览：联网与模型声明列进固定风险警告（主机 + 用途，作者无法隐藏）', async (t) => {
+  const h = harness(t);
+  const { text } = signedCodePack(t, 'cap-code', '0.1.0', {
+    network: [{ host: 'api.example.com', purpose: '查询示例数据' }],
+    model: true,
+  });
+  const plan = await h.manager.planImport({ kind: 'paste', text }, { acceptNewKey: true });
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  const previewText = plan.proposal.review?.previewText ?? '';
+  assert.match(previewText, /联网（可选能力，默认阻断）/);
+  assert.match(previewText, /模块 lookup 声明联网主机 api\.example\.com：用途「查询示例数据」。/);
+  assert.match(previewText, /模型代理（可选能力，默认阻断）/);
+  assert.match(previewText, /模块 lookup 声明使用模型代理。/);
+});
+
 test('本地目录也查未被清单引用的文件：多一个 settings.json 就拒（审查 L8）', (t) => {
   const h = harness(t);
   const dir = sourceDir(t, 'extra-file');

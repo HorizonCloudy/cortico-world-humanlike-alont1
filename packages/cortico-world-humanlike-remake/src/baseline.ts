@@ -30,6 +30,7 @@ export const BASELINE_ITEMS = [
   'receipts',
   'guard',
   'isolation',
+  'capabilities',
   'trust',
   'proactive',
   'suppression',
@@ -46,6 +47,7 @@ export const BASELINE_ITEM_TITLES: Readonly<Record<BaselineItem, string>> = {
   receipts: '回执账本 receipts.json',
   guard: '防护计数 guard.json',
   isolation: '隔离级别 isolation.json',
+  capabilities: '能力允许表 capabilities.json',
   trust: '作者公钥信任锚 reviewed-trust.json',
   proactive: '主动联系台账 proactive.json',
   suppression: '删除抑制表 suppression.json',
@@ -61,6 +63,7 @@ const BASELINE_ITEM_HINTS: Readonly<Record<BaselineItem, string>> = {
   receipts: '回执可能由工具、人工核对或删除脱敏更新。若变更不在预期内，请检查回执、核对记录和运行日志。',
   guard: '防护计数只应由本 World 累加；计数被改过说明数据目录可能被别人写过。',
   isolation: '隔离级别只应由你在面板选择；不是你的选择就先停用包，再重建基线。',
+  capabilities: '联网/模型能力允许只应由你在授权面板显式选择；不是你点的允许就先停用包，再重建基线。',
   trust: '作者公钥信任锚变了：先核对指纹，不是你的确认就不要重建基线。',
   proactive: '主动联系台账只应由调度器写入；不是你的操作就先检查待发意图。',
   suppression:

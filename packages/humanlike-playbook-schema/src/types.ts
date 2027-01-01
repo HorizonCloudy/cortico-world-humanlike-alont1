@@ -1,5 +1,6 @@
 /** 共享类型：清单、模块、面板、测试用例与校验结果。 */
 import type { ErrorCode, InjectionChannel } from './constants.ts'
+import type { NetworkHostDeclaration } from './capability.ts'
 import type { CollectionDeclaration } from './collections.ts'
 import type { DerivationRecord } from './derivation.ts'
 import type { EventLimits, ModuleEvents } from './events.ts'
@@ -233,6 +234,18 @@ export interface ModuleManifest {
    * 只能缩短自身时限：范围 100–10000，实际执行取它与用户设置、宿主剩余时间中的最小值。
    */
   recommendedTimeoutMs?: number
+  /**
+   * 联网能力（#124 / #75）：可选能力、默认阻断，用户在授权面板显式允许后才生效。
+   * 列出允许连接的主机与每台主机的用途；清单外一律拒绝，命中阻止名单也拒绝。
+   * 只允许声明在带 code 的模块上；运行期经 context.network.fetch 走壳的网络守卫。
+   */
+  network?: readonly NetworkHostDeclaration[]
+  /**
+   * 模型代理（#124 / #75）：可选能力、默认阻断，用户在授权面板显式允许后才生效。
+   * 只写 true；运行期经 context.model.complete 走宿主的模型端口，受次数与字数上限约束。
+   * 只允许声明在带 code 的模块上。
+   */
+  model?: true
   /**
    * 声明式 UI（#55）：组件树。组件类型封闭，绑定只引用本模块已声明的
    * 面板 reads 键、状态名与规则 id；壳渲染成只含文本节点的面板。

@@ -441,6 +441,36 @@ test('installPreview：列出代码文件、权限、作者与隔离选项，wor
   assert.ok(preview.warnings.some((warning) => warning.includes('上次的隔离级别不再适用')));
 });
 
+test('installPreview：声明联网/模型能力的模块给出壳固定风险警告（含主机与用途）', async () => {
+  const { installPreview } = await import('../src/reviewed/install.ts');
+  const { NETWORK_CAPABILITY_NOTICE, MODEL_CAPABILITY_NOTICE } = await import('humanlike-playbook-schema');
+  const preview = installPreview({
+    packId: 'cap-pack',
+    version: '1.0.0',
+    files: [{ path: 'modules/agent/run.mjs', kind: 'code', sha256: 'a'.repeat(64), size: 10 }],
+    permissions: [],
+    signature: 'not_required',
+    trust: 'not_required',
+    isolation: { level: 'block', needsPrompt: true, changed: false },
+    capabilities: [
+      {
+        moduleId: 'agent',
+        network: [{ host: 'api.example.com', purpose: '查询示例数据' }],
+        model: true,
+      },
+    ],
+  });
+  assert.ok(preview.warnings.includes(NETWORK_CAPABILITY_NOTICE));
+  assert.ok(preview.warnings.includes(MODEL_CAPABILITY_NOTICE));
+  assert.ok(
+    preview.warnings.some((warning) =>
+      warning.includes('模块 agent 声明联网主机 api.example.com：用途「查询示例数据」。'),
+    ),
+  );
+  assert.ok(preview.warnings.some((warning) => warning.includes('模块 agent 声明使用模型代理。')));
+  assert.match(preview.text, /联网（可选能力，默认阻断）/);
+});
+
 test('installPreview：展示作者推荐运行时限（不强制，只能缩短）', async () => {
   const { installPreview } = await import('../src/reviewed/install.ts');
   const preview = installPreview({
