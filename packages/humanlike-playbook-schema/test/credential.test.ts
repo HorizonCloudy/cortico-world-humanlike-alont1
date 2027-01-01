@@ -7,7 +7,7 @@ import test from 'node:test'
 import { validatePack } from '../src/index.ts'
 import { BUILTIN_IMPLEMENTATIONS } from '../src/implementations.ts'
 import { minimalPackFiles } from '../src/samples.ts'
-import type { PackFile } from '../src/files.ts'
+import type { PackFile } from '../src/index.ts'
 
 const registry = BUILTIN_IMPLEMENTATIONS
 
