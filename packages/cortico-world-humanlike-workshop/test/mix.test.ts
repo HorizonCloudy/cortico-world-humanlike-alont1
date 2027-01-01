@@ -273,3 +273,97 @@ test('两份来源已有同名冲突组也要确认主动联系取舍，不能�
   assert.equal((await mix('mixApply', request)).ok, false)
   assert.equal((await mix('mixApply', { ...request, reviewed: true })).ok, true)
 })
+
+const CREDENTIAL_FIELD = [
+  'lookup.apiKey:',
+  '  type: credential',
+  '  label: 词典服务密钥',
+  '  description: 调用词典服务用的密钥',
+  '  storage: 宿主密钥存储',
+  '  privacy: 不回显、不进提示词与回执',
+  '  recover: 在面板里重新填写即可',
+].join('\n')
+
+/** 来源：最小包，纯数据模块 lookup 声明了凭据绑定；block 为真时写成块序列。 */
+function credentialSource(block = false) {
+  const declaration = block ? 'credentials:\n  - lookup.apiKey' : 'credentials: [lookup.apiKey]'
+  return templateFiles('minimal').map(file => {
+    if (file.path === 'modules/lookup/module.yaml') {
+      return { ...file, text: file.text.replace('enabledBy: lookup.enabled', `enabledBy: lookup.enabled\n${declaration}`) }
+    }
+    return file.path === 'panel/fields.yaml'
+      ? { ...file, text: file.text.replace('lookup.enabled:', `${CREDENTIAL_FIELD}\nlookup.enabled:`) }
+      : file
+  })
+}
+
+test('模块声明的凭据绑定不带入：预览列出并移除，目标已有同名凭据字段也不绑定', async t => {
+  const h = await harness(t)
+  writeDraft(h.draftsRoot, 'cred', credentialSource())
+  const call = rpc(h.world, 'editor')
+  const mix = (method: string, payload: object) => call(method, [payload]) as Promise<Record<string, any>>
+  const source = await mix('mixSource', { name: 'cred' })
+  assert.equal(source.ok, true, source.reason)
+  assert.deepEqual(source.modules[0].credentials, ['lookup.apiKey'], '选源页列出凭据绑定')
+  const desk = (name: string, withCredential: boolean) => {
+    const files = templateFiles('family').map(file => withCredential && file.path === 'playbook.yaml'
+      ? { ...file, text: file.text.replace('modules: [modules/memory/module.yaml]', 'modules: [modules/memory/module.yaml]\npanel: panel/fields.yaml') }
+      : file)
+    return writeDraft(h.draftsRoot, name, withCredential ? [...files, { path: 'panel/fields.yaml', text: `${CREDENTIAL_FIELD}\n` }] : files)
+  }
+  const pick = (name: string, dir: string) => ({
+    name, expectedHash: packContentHash(filesIn(dir)),
+    sources: [{ name: 'cred', hash: source.hash, kind: 'module', selections: [{ from: 'lookup', to: 'gloss' }],
+      panelNames: { 'lookup.enabled': 'gloss.enabled' } }],
+  })
+
+  // 目标没有该键：不再被 E_PANEL_KEY 挡住；绑定在预览里列出并移除。
+  let dir = desk('desk', false)
+  let op = pick('desk', dir)
+  let preview = await mix('mixPreview', op)
+  assert.equal(preview.ok, true, preview.reason)
+  assert.deepEqual(preview.blockers, [], JSON.stringify(preview.blockers))
+  assert.ok(preview.notes.some((line: string) => line.includes('凭据绑定') && line.includes('lookup.apiKey')), JSON.stringify(preview.notes))
+  const applied = await mix('mixApply', { ...op, previewId: preview.previewId, reviewed: true })
+  assert.equal(applied.ok, true, applied.reason)
+  const files = filesIn(dir)
+  assert.equal(modulesOf(files).find(m => m.id === 'gloss')?.credentials, undefined)
+  assert.ok(!files.some(file => file.text.includes('lookup.apiKey')), '产物里没有凭据字段')
+  assert.equal((await mix('mixUndo', { name: 'desk', expectedHash: applied.digest })).ok, true, '整次撤销仍可用')
+
+  // 目标已有同名、未被绑定的凭据字段：不静默绑定，目标自己的字段原样保留。
+  dir = desk('clash', true)
+  op = pick('clash', dir)
+  preview = await mix('mixPreview', op)
+  assert.equal(preview.ok, true, preview.reason)
+  assert.deepEqual(preview.blockers, [], JSON.stringify(preview.blockers))
+  const merged = await mix('mixApply', { ...op, previewId: preview.previewId, reviewed: true })
+  assert.equal(merged.ok, true, merged.reason)
+  const after = filesIn(dir)
+  assert.equal(modulesOf(after).find(m => m.id === 'gloss')?.credentials, undefined)
+  const panel = after.find(file => file.path === 'panel/fields.yaml')?.text ?? ''
+  assert.ok(panel.includes('lookup.apiKey') && panel.includes('type: credential'), '目标自己的凭据字段保留')
+})
+
+test('凭据绑定写成块序列时同样整对移除，不留残行', async t => {
+  const h = await harness(t)
+  writeDraft(h.draftsRoot, 'cred', credentialSource(true))
+  const call = rpc(h.world, 'editor')
+  const mix = (method: string, payload: object) => call(method, [payload]) as Promise<Record<string, any>>
+  const target = writeDraft(h.draftsRoot, 'desk', templateFiles('family'))
+  const source = await mix('mixSource', { name: 'cred' })
+  assert.deepEqual(source.modules[0].credentials, ['lookup.apiKey'])
+  const op = {
+    name: 'desk', expectedHash: packContentHash(filesIn(target)),
+    sources: [{ name: 'cred', hash: source.hash, kind: 'module', selections: [{ from: 'lookup', to: 'gloss' }],
+      panelNames: { 'lookup.enabled': 'gloss.enabled' } }],
+  }
+  const preview = await mix('mixPreview', op)
+  assert.equal(preview.ok, true, preview.reason)
+  assert.deepEqual(preview.blockers, [], JSON.stringify(preview.blockers))
+  assert.ok(preview.notes.some((line: string) => line.includes('凭据绑定') && line.includes('lookup.apiKey')))
+  assert.equal((await mix('mixApply', { ...op, previewId: preview.previewId, reviewed: true })).ok, true)
+  const yaml = filesIn(target).find(file => file.path === 'modules/gloss/module.yaml')?.text ?? ''
+  assert.doesNotMatch(yaml, /credentials|lookup\.apiKey/, yaml)
+  assert.equal(modulesOf(filesIn(target)).find(m => m.id === 'gloss')?.enabledBy, 'gloss.enabled', '其余字段照常改写')
+})
