@@ -371,8 +371,12 @@ for (const isolation of ['worker', 'subprocess'] as const) {
     assert.equal(info['hasSignal'], false);
 
     // 未绑定 runState 的普通 pack.run 工具运行时多 data 端口、无 state 键（读不到 context.state）。
+    // credential 键（#124）只在模块 credentials 绑定且 B 级授权后出现（见 credential-field.test.ts）；
+    // 未绑定的模块运行时没有它。
     const unbound = await runAuthorized(h, 'unbound_replace', { keys: true });
-    assert.ok(unbound.includes(JSON.stringify(REVIEWED_TOOL_RUNTIME_KEYS)), unbound);
+    const baseKeys = REVIEWED_TOOL_RUNTIME_KEYS.filter((key) => key !== 'credential');
+    assert.ok(unbound.includes(JSON.stringify(baseKeys)), unbound);
+    assert.ok(!unbound.includes('"credential"'), '未绑定凭据的模块运行时没有 credential 键');
   });
 }
 

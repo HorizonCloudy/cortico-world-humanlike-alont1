@@ -129,6 +129,8 @@ interface RootInfo {
   playbook: Playbook
   modulePaths: string[]
   panelKeys: Set<string>
+  /** 面板键 → 字段 type：credentials 绑定与 reads 交叉核对用。 */
+  panelTypes: ReadonlyMap<string, string>
   panelPath: string | undefined
   panelDefaultsMap: ReadonlyMap<string, unknown>
   codeFiles: Set<string>
@@ -452,6 +454,20 @@ function validatePanelField(field: JsonObject, file: string, key: string, ctx: C
       ctx.add(ERROR_CODES.PANEL_FIELD, `必须写 ${required}`, file, key)
     }
   }
+  // credential（#124）：值由用户在面板填写并存宿主密钥，清单里不能有共享默认值或取值表。
+  if (type === 'credential') {
+    for (const banned of ['default', 'min', 'max', 'values'] as const) {
+      if (field[banned] !== undefined) {
+        ctx.add(
+          ERROR_CODES.PANEL_FIELD,
+          `credential 字段不能声明 ${banned}（凭据值由用户填写并存宿主密钥，不进清单）`,
+          file,
+          `${key}.${banned}`,
+        )
+      }
+    }
+    return
+  }
   if (!('default' in field)) {
     ctx.add(ERROR_CODES.PANEL_FIELD, '必须写 default', file, key)
     return
@@ -485,12 +501,13 @@ function validatePanelField(field: JsonObject, file: string, key: string, ctx: C
   }
 }
 
-function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): Set<string> {
+function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): { keys: Set<string>; types: Map<string, string> } {
   const keys = new Set<string>()
+  const types = new Map<string, string>()
   const entries = panelEntries(readYaml(files, path, ctx)?.value)
   if (entries === undefined) {
     ctx.add(ERROR_CODES.PANEL_SHAPE, '面板必须是「键 → 字段声明」的对象', path)
-    return keys
+    return { keys, types }
   }
   for (const { key, field } of entries) {
     if (isUnsafePanelKey(key)) {
@@ -507,6 +524,7 @@ function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): Set<
       continue
     }
     validatePanelField(field, path, key, ctx)
+    if (typeof field.type === 'string') types.set(key, field.type)
   }
   // dependsOn 的引用检查：键集合已知后统一做，不假设字段声明本身一定合法。
   for (const { key, field } of entries) {
@@ -517,7 +535,7 @@ function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): Set<
       }
     }
   }
-  return keys
+  return { keys, types }
 }
 
 /**
@@ -778,11 +796,13 @@ function validateModules(
   implementations: ReadonlyMap<string, ImplementationInfo>,
   ctx: Ctx,
 ): ModuleManifest[] {
-  const { modulePaths: paths, panelKeys, codeFiles, uiFiles } = root
+  const { modulePaths: paths, panelKeys, panelTypes, codeFiles, uiFiles } = root
   const modules: ModuleManifest[] = []
   const moduleIds = new Set<string>()
   const moduleFiles: Record<string, string> = {}
   const toolIds = new Set<string>()
+  // 凭据绑定跨模块唯一（#124）：一个 credential 面板键只能被一个模块绑定。
+  const credentialOwners = new Map<string, string>()
   // 事件名跨模块唯一：同一包里任何一个模块声明过就不再允许重复。
   const eventNames = new Set<string>()
   // uiView 在全部模块读完后统一校验：跨模块 / 歧义名需要全包的命名空间。
@@ -835,6 +855,32 @@ function validateModules(
     }
 
     const reads = validateReads(doc.reads, path, panelKeys, ctx)
+    // 凭据不进 reads（#75：凭据另走「凭据」字段，不混进 context.panel）。
+    for (const key of reads) {
+      if (panelTypes.get(key) === 'credential') {
+        ctx.add(
+          ERROR_CODES.READS_KEY,
+          `reads 不能包含凭据键 ${key}：凭据经 context.credential 交付，请在模块清单用 credentials 声明`,
+          path,
+          'reads',
+        )
+      }
+    }
+    // 凭据绑定（#124）：每个键必须是面板里 type=credential 的字段；一个键只给一个模块。
+    const credentials = validateCredentials(doc.credentials, path, panelKeys, panelTypes, ctx)
+    for (const key of credentials) {
+      const owner = credentialOwners.get(key)
+      if (owner !== undefined) {
+        ctx.add(
+          ERROR_CODES.MODULE_FIELD,
+          `credential 面板键 ${key} 已被模块 ${owner} 绑定：一个凭据只给声明它的那一个模块`,
+          path,
+          'credentials',
+        )
+      } else {
+        credentialOwners.set(key, moduleId)
+      }
+    }
     validatePanelPlaceholders(files, prompt, reads, path, ctx)
 
     const authorState = validateState(doc.state, path, ctx)
@@ -1034,6 +1080,7 @@ function validateModules(
       prompt,
       ...(enabledBy === undefined ? {} : { enabledBy }),
       ...(reads.length === 0 ? {} : { reads }),
+      ...(credentials.length === 0 ? {} : { credentials }),
       ...(requires.length === 0 ? {} : { requires }),
       ...(usesIfActive.length === 0 ? {} : { usesIfActive }),
       ...(startup === undefined ? {} : { startup }),
@@ -1122,10 +1169,10 @@ function validateModules(
   return modules
 }
 
-/** 可选字符串 id 列表（reads / requires / usesIfActive 共用）：去重、非空、报形状错误。 */
+/** 可选字符串 id 列表（reads / credentials / requires / usesIfActive 共用）：去重、非空、报形状错误。 */
 function validateIdList(
   value: unknown,
-  field: 'reads' | 'requires' | 'usesIfActive',
+  field: 'reads' | 'credentials' | 'requires' | 'usesIfActive',
   file: string,
   shapeCode: ErrorCode,
   ctx: Ctx,
@@ -1232,6 +1279,30 @@ function validateReads(
     }
   }
   return reads
+}
+
+/** credentials（#124）：每个键都必须存在，且必须是面板里 type=credential 的字段。 */
+function validateCredentials(
+  value: unknown,
+  file: string,
+  panelKeys: ReadonlySet<string>,
+  panelTypes: ReadonlyMap<string, string>,
+  ctx: Ctx,
+): string[] {
+  const credentials = validateIdList(value, 'credentials', file, ERROR_CODES.MODULE_FIELD, ctx)
+  for (const key of credentials) {
+    if (!PANEL_KEY_PATTERN.test(key)) {
+      ctx.add(ERROR_CODES.PANEL_KEY, `credentials 的键不是合法面板键：${key}`, file, 'credentials')
+    } else if (!panelKeys.has(key) || panelTypes.get(key) !== 'credential') {
+      ctx.add(
+        ERROR_CODES.PANEL_KEY,
+        `credentials 指向的面板键不存在或不是 credential 类型：${key}`,
+        file,
+        'credentials',
+      )
+    }
+  }
+  return credentials
 }
 
 /**
@@ -1988,11 +2059,14 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
   }
 
   const panelKeys = new Set<string>()
+  const panelTypes = new Map<string, string>()
   let panelPath: string | undefined
   if (root.panel !== undefined) {
     panelPath = resolveRef(root.panel, files, ctx, ROOT_FILE, 'panel', ERROR_CODES.ROOT_FIELD)
     if (panelPath !== undefined) {
-      for (const key of validatePanel(files, panelPath, ctx)) panelKeys.add(key)
+      const panel = validatePanel(files, panelPath, ctx)
+      for (const key of panel.keys) panelKeys.add(key)
+      for (const [key, type] of panel.types) panelTypes.set(key, type)
     }
   }
 
@@ -2066,6 +2140,7 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     playbook,
     modulePaths,
     panelKeys,
+    panelTypes,
     panelPath,
     panelDefaultsMap: panelDefaults(files, panelPath),
     codeFiles,

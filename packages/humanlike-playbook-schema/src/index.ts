@@ -358,6 +358,7 @@ export {
   reviewedSdk,
   runStateReadPermission,
   runStateWritePermission,
+  credentialReadPermission,
 } from './sdk.ts'
 export type {
   ReviewedContext,

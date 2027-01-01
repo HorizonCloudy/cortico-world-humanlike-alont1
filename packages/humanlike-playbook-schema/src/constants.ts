@@ -112,7 +112,8 @@ export function isTriggerToken(token: string): boolean {
 }
 
 /** 面板字段类型。 */
-export const PANEL_FIELD_TYPES = ['boolean', 'string', 'number', 'enum'] as const
+// credential（#124）：凭据字段——不回显、存宿主密钥、只给声明模块，值不进清单（无 default）。
+export const PANEL_FIELD_TYPES = ['boolean', 'string', 'number', 'enum', 'credential'] as const
 export type PanelFieldType = (typeof PANEL_FIELD_TYPES)[number]
 
 /** 注入通道。模块至少声明一条；纯提示词模块不能只靠工具回执。 */

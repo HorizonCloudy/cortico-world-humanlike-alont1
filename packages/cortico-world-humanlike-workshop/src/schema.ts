@@ -21,6 +21,7 @@ const PANEL_TYPE_NOTES: Record<PanelFieldType, string> = {
   string: '文本。',
   number: '数字，可带 min/max。',
   enum: '枚举，default 必须在 values 里。',
+  credential: '凭据（#124）：无 default，值存宿主密钥、不回显，需 B 级授权读取。',
 };
 
 /** 错误码的人话说明；键与共享包的 ERROR_CODES 一一对应，漏一个会编译期报错。 */
