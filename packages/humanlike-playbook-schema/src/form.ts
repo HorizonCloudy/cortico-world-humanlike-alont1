@@ -369,6 +369,7 @@ export const MODULE_FORM_SECTION: FormSectionSpec = {
       label: '依赖与文件',
       fields: [
         field({ key: 'reads', label: '读取的面板键', description: '模块读取的面板字段键，每行一个。', type: 'list', itemPattern: PANEL_KEY_PATTERN.source }),
+        field({ key: 'credentials', label: '凭据字段', description: '模块要读的凭据面板键（type=credential），每行一个；一个键只给一个模块。', type: 'list', itemPattern: PANEL_KEY_PATTERN.source }),
         field({ key: 'requires', label: '依赖模块', description: '必须先挂载的模块 id，每行一个。', type: 'list', itemPattern: PACK_ID_PATTERN.source }),
         field({ key: 'usesIfActive', label: '弱关联模块', description: '对方本轮已挂载时配合使用；不在时本模块照常挂载、不自动拉起，每行一个模块 id。', type: 'list', itemPattern: PACK_ID_PATTERN.source }),
         field({ key: 'code', label: '代码入口', description: '包内 .js/.mjs，必须在根清单 code 里声明。', type: 'text', path: true }),

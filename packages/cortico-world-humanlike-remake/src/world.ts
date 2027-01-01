@@ -70,6 +70,7 @@ import {
   permissionCovered,
   runStateReadPermission,
   runStateWritePermission,
+  credentialReadPermission,
   dataReadPermission,
   dataWritePermission,
   dataDeletePermission,
@@ -242,6 +243,7 @@ import { ExportAuditStore } from './export-audit.ts';
 import type { DataPlanePort, SuppressionPort } from './data-plane.ts';
 import { decideScope } from 'humanlike-playbook-schema';
 import { RecordIntegrity, resolveIntegrityKey } from './integrity.ts';
+import { CredentialStore, deriveCredentialKey } from './credentials.ts';
 import { INTEGRITY_KEY_FILE } from './integrity.ts';
 import { fingerprintFiles } from './packs/fingerprint.ts';
 import { GuardCanary } from './guard.ts';
@@ -545,6 +547,8 @@ export class HumanlikeRemakeWorld implements World {
   private readonly enablement = new EnablementState();
   /** 记录完整性：台账、队列、回执、计数与基线共用一套密钥。 */
   private readonly integrity: RecordIntegrity;
+  /** 凭据仓（#124）：凭据字段值加密落盘，不进 settings.json。 */
+  private readonly credentialStore: CredentialStore;
   /** 密钥来源告警（不含密钥）；start 时写日志，面板也显示。 */
   private readonly integrityWarning: string | undefined;
   /** [WL-GUARD] canary：只观测与计数，不拦任何操作。 */
@@ -683,6 +687,12 @@ export class HumanlikeRemakeWorld implements World {
     this.integrity = integrity;
     this.receiptDedupeKey = deriveReceiptDedupeKey(resolvedKey.key);
     this.integrityWarning = resolvedKey.warning;
+    // 凭据仓（#124）：子密钥与台账同源派生，域分离；无主密钥时 fail-closed。
+    this.credentialStore = new CredentialStore({
+      dataDir: opts.dataDir,
+      key: deriveCredentialKey(resolvedKey.key, resolvedKey.source),
+      integrity,
+    });
     this.guard = new GuardCanary(join(dir, 'guard.json'), {
       integrity,
       now: () => this.clock.wallNow(),
@@ -3596,6 +3606,11 @@ export class HumanlikeRemakeWorld implements World {
       if (entry.refreshAfter) this.refresh();
       return result;
     }
+    // 凭据字段（#124）：面板填写/清除凭据，只回配置状态，值永不回显。
+    if (panel === AUTHORIZATION_PANEL && (method === 'setCredential' || method === 'clearCredential')) {
+      if (method === 'setCredential') return this.setCredentialRpc(args);
+      return this.clearCredentialRpc(args);
+    }
     // 预设与面板偏好由壳自己处理（读写设置文件的 panel 段），不经过授权服务。
     if (panel === AUTHORIZATION_PANEL && PRESET_PANEL_METHODS.has(method)) {
       if (method === 'panel') return this.panelSnapshot();
@@ -4204,7 +4219,7 @@ export class HumanlikeRemakeWorld implements World {
             throw new Error(`模块开关请走授权面板的 setModule：${key}`);
           }
           if (!defaults.has(key)) throw new Error(`未声明的社交面板键：${key}`);
-          this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
+          this.writePanelField(pack, key, value);
           this.refresh();
         },
       },
@@ -4242,7 +4257,7 @@ export class HumanlikeRemakeWorld implements World {
             throw new Error(`模块开关请走授权面板的 setModule：${key}`);
           }
           if (!defaults.has(key)) throw new Error(`未声明的情绪面板键：${key}`);
-          this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
+          this.writePanelField(pack, key, value);
           this.refresh();
         },
       },
@@ -4269,7 +4284,7 @@ export class HumanlikeRemakeWorld implements World {
             throw new Error(`模块开关请走授权面板的 setModule：${key}`);
           }
           if (!defaults.has(key)) throw new Error(`未声明的语料面板键：${key}`);
-          this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
+          this.writePanelField(pack, key, value);
           this.refresh();
         },
       },
@@ -4294,7 +4309,7 @@ export class HumanlikeRemakeWorld implements World {
             throw new Error(`模块开关请走授权面板的 setModule：${key}`);
           }
           if (!defaults.has(key)) throw new Error(`未声明的口风面板键：${key}`);
-          this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
+          this.writePanelField(pack, key, value);
           this.refresh();
         },
       },
@@ -4400,6 +4415,26 @@ export class HumanlikeRemakeWorld implements World {
       const values = this.ledger.panelValues(pack.playbook.id);
       return Object.hasOwn(values, key) ? values[key] : defaults.get(key);
     };
+  }
+
+  /**
+   * 面板值的唯一写入口（家族面板 setPanel 共用）：凭据字段（#124）改写凭据仓
+   * （加密落盘，绝不进 settings.json 明文段），其余字段照旧走面板设置段。
+   */
+  private writePanelField(pack: LoadedPack, key: string, value: unknown): void {
+    if (this.panelDocumentOf(pack).specs[key]?.type === 'credential') {
+      // 空串 / null = 清空（恢复未配置）；其余必须是非空字符串。
+      if (value === null || value === '') {
+        this.credentialStore.clear(pack.playbook.id, key);
+        return;
+      }
+      if (typeof value !== 'string' || value.trim() === '') {
+        throw new Error('凭据必须是非空字符串');
+      }
+      this.credentialStore.set(pack.playbook.id, key, value);
+      return;
+    }
+    this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
   }
 
   /**
@@ -4544,6 +4579,8 @@ export class HumanlikeRemakeWorld implements World {
       explicitModules,
       effectiveModules,
       editable: this.ledger.error() === undefined,
+      // 凭据字段（#124）：只渲染配置状态，值永不回显。
+      credentialConfigured: this.credentialStore.configuredKeys(pack.playbook.id),
     });
   }
 
@@ -5164,6 +5201,40 @@ export class HumanlikeRemakeWorld implements World {
     });
   }
 
+  /**
+   * 凭据字段（#124）：面板填写/清除。接受声明过的 credential 键与非空字符串；
+   * 回执只含配置状态，值永不回显。声明模块凭 B 级授权经 context.credential 读取。
+   */
+  private setCredentialRpc(args: unknown[]): unknown {
+    return this.writePanel((pack) => {
+      const input = args[0];
+      if (!isRecord(input)) throw new Error('setCredential 只接受一个对象参数');
+      const key = input['key'];
+      if (typeof key !== 'string' || this.panelDocumentOf(pack).specs[key]?.type !== 'credential') {
+        throw new Error(`未声明的凭据键：${JSON.stringify(key)}`);
+      }
+      const value = input['value'];
+      if (typeof value !== 'string' || value.trim() === '') {
+        throw new Error('凭据必须是非空字符串');
+      }
+      this.credentialStore.set(pack.playbook.id, key, value);
+      return { key, configured: true, saved: true, text: '凭据已保存（不回显）。' };
+    });
+  }
+
+  /** 清除一条凭据（恢复未配置）。 */
+  private clearCredentialRpc(args: unknown[]): unknown {
+    return this.writePanel((pack) => {
+      const input = args[0];
+      const key = isRecord(input) ? input['key'] : args[0];
+      if (typeof key !== 'string' || this.panelDocumentOf(pack).specs[key]?.type !== 'credential') {
+        throw new Error(`未声明的凭据键：${JSON.stringify(key)}`);
+      }
+      const removed = this.credentialStore.clear(pack.playbook.id, key);
+      return { key, configured: false, removed, text: '凭据已清除。' };
+    });
+  }
+
   /** 面板偏好写入：只接受声明的键与合法值；保存后立即重算前缀与挂载。 */
   private setPanelValueRpc(args: unknown[]): unknown {
     return this.writePanel((pack) => {
@@ -5340,6 +5411,28 @@ export class HumanlikeRemakeWorld implements World {
     if (codeFile === undefined) return undefined;
     const described = binding.input?.['description'];
     const sdk = runtime === undefined ? undefined : this.packCodeSdkPorts(pack, module, binding, runtime);
+    // 凭据交付（#124/#75）：读取需 B 级授权（credential.read.<模块>），由调用级别与
+    // 工具声明核对；未授权时 preflight 确定失败，凭据不进上下文。
+    const credentialKeys = module.credentials ?? [];
+    const credentialAllowed =
+      credentialKeys.length === 0 ||
+      (runtime !== undefined &&
+        permissionCovered(binding.permissions, credentialReadPermission(module.id)) &&
+        LEVEL_POLICY[runtime.level].rank >= LEVEL_POLICY.B.rank);
+    const credentialSupply =
+      credentialKeys.length === 0
+        ? undefined
+        : {
+            keys: credentialKeys,
+            allowed: credentialAllowed,
+            reason: `未授权：凭据读取需要 ${credentialReadPermission(module.id)}（B 级，授权面板确认一次，启用期内有效）`,
+            read: () =>
+              Object.fromEntries(
+                credentialKeys
+                  .map((key) => [key, this.credentialStore.get(pack.playbook.id, key)] as const)
+                  .filter((entry): entry is [string, string] => entry[1] !== undefined),
+              ),
+          };
     return packCodeToolImplementation({
       toolId: binding.id,
       description:
@@ -5350,6 +5443,7 @@ export class HumanlikeRemakeWorld implements World {
       codeFile,
       files: manifestEntriesOf([...pack.files].map(([path, text]) => ({ path, text }))),
       panel: this.panelReadsOf(pack, module) ?? {},
+      ...(credentialSupply === undefined ? {} : { credential: credentialSupply }),
       limits: toolLimitsOf(module.toolLimits),
       isolation: () =>
         this.isolationStore().lookup(pack.playbook.id, this.packContentHash(pack)),

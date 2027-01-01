@@ -364,7 +364,9 @@ export function walkModuleGraph(entry: ResolvedEntry, packDir: string): ModuleGr
 /**
  * 只读上下文：深拷贝并冻结面板值。
  * 启用时那一次运行只有 `panel`；给了 call 就是工具调用，多 `tool` 与 `args`。
- * 两种形状都没有 env、secret、宿主对象、文件或网络端口。
+ * `credential`（#124）是凭据字段的独立键（另走「凭据」字段，不混进 panel）：
+ * 只给声明它的模块，B 级授权由壳在启动前核对，未授权时不传。
+ * 任何形状都没有 env、secret、宿主对象、文件或网络端口。
  * 非 JSON 原始值（函数、符号等）一律丢弃，不把宿主对象带进包代码。
  */
 export function reviewedContext(
@@ -374,8 +376,10 @@ export function reviewedContext(
     readonly args: Readonly<Record<string, unknown>>;
     /** runState 绑定时的只读当前值；给了才在 context 上带 state 键。 */
     readonly state?: { readonly value: unknown };
+    /** 凭据键 → 明文（#124）；只含声明模块的凭据，深冻结后经 context.credential 交付。 */
+    readonly credential?: Readonly<Record<string, unknown>>;
   },
-): ReviewedContext | ReviewedToolContext | { panel: Readonly<Record<string, unknown>>; tool: string; args: Readonly<Record<string, unknown>>; state: { readonly value: unknown } } {
+): ReviewedContext | ReviewedToolContext | { panel: Readonly<Record<string, unknown>>; tool: string; args: Readonly<Record<string, unknown>>; credential: Readonly<Record<string, unknown>>; state: { readonly value: unknown } } {
   const copy = (value: unknown): unknown => {
     if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
       return value;
@@ -394,9 +398,12 @@ export function reviewedContext(
   };
   const base = Object.freeze({ panel: copy(panel) as Readonly<Record<string, unknown>> });
   if (call === undefined) return base;
+  const credential = call.credential === undefined ? {} : (copy(call.credential) as Readonly<Record<string, unknown>>);
+  const withCredential = Object.keys(credential).length > 0 ? { credential } : {};
   if (call.state !== undefined) {
     return Object.freeze({
       ...base,
+      ...withCredential,
       tool: call.tool,
       args: copy(call.args) as Readonly<Record<string, unknown>>,
       state: Object.freeze({ value: copy(call.state.value) }),
@@ -404,6 +411,7 @@ export function reviewedContext(
   }
   return Object.freeze({
     ...base,
+    ...withCredential,
     tool: call.tool,
     args: copy(call.args) as Readonly<Record<string, unknown>>,
   });

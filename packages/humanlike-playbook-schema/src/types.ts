@@ -155,6 +155,14 @@ export interface ModuleManifest {
    */
   reads?: readonly string[]
   /**
+   * 凭据绑定（#124）：模块声明它要读的「凭据」面板字段键。
+   * 值由用户在面板填写，存宿主密钥、不回显、不进提示词/回执/日志/导出；
+   * 运行期经 context.credential 交付（另走独立键，不混进 panel），
+   * 读取需 B 级授权（credential.read.<模块>）。校验期要求：键必须是
+   * 面板里 type=credential 的字段、一个键只能被一个模块绑定、reads 不得含凭据键。
+   */
+  credentials?: readonly string[]
+  /**
    * 模块依赖：这些模块必须先挂载。缺失或因冲突未挂载时本模块不加载；
    * 依赖成环是校验错误。
    */

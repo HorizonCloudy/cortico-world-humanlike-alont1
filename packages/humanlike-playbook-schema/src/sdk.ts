@@ -33,7 +33,8 @@ export const RUN_STATE_ACCESSES = ['read', 'update'] as const
 export const REVIEWED_DATA_METHODS = ['get', 'set', 'list', 'delete'] as const
 
 /** 普通 pack.run 工具运行时 context 的键（data 端口由沙箱引导代码挂载）。 */
-export const REVIEWED_TOOL_RUNTIME_KEYS = ['panel', 'tool', 'args', 'data'] as const
+// credential（#124）：凭据另走「凭据」独立键——只给声明它的模块，B 级授权后交付。
+export const REVIEWED_TOOL_RUNTIME_KEYS = ['panel', 'tool', 'args', 'data', 'credential'] as const
 
 /** 绑定 runState 的 pack.run 工具运行时 context 的键（多一个 state，仍无宿主对象与密钥）。 */
 export const REVIEWED_RUN_STATE_TOOL_KEYS = ['panel', 'tool', 'args', 'state', 'data'] as const
@@ -58,6 +59,11 @@ export function runStateReadPermission(moduleId: string): string {
 /** runState replace 与 data.set 所需权限：state.write.<模块 id>（B 级）。 */
 export function runStateWritePermission(moduleId: string): string {
   return `state.write.${moduleId}`
+}
+
+/** 读取凭据所需权限（#124）：credential.read.<模块 id>（B 级，授权面板确认，启用期内有效）。 */
+export function credentialReadPermission(moduleId: string): string {
+  return `credential.read.${moduleId}`
 }
 
 /** data.get / list 所需权限：session.read.<模块 id>（A 级）。 */
@@ -181,6 +187,7 @@ export function reviewedSdk(): ReviewedSdk {
     '- tool：本次被调用的工具 id。',
     '- args：本次入参，已过 input schema 与字节上限，深冻结的 JSON 副本。',
     '- data：context.data 端口，方法 get / set / list / delete（运行时完整键：' + REVIEWED_TOOL_RUNTIME_KEYS.join('、') + '）。',
+    '- credential：凭据字段的键 → 明文（#124）。只给模块 credentials 绑定的那一个模块；读取需 credential.read.<模块>（B 级）授权；未配置或未授权时没有这个键。凭据不进提示词、回执、日志与导出。',
     `- 绑定 runState 时多 state 键（context.state.value），运行时完整键：${REVIEWED_RUN_STATE_TOOL_KEYS.join('、')}。`,
     '',
     '没有的东西（壳不提供，SDK 也不承诺）：',

@@ -62,6 +62,17 @@ interface PackCodeToolEnv {
   readonly files: readonly FileManifestEntry[];
   /** 本模块 reads 解析出的只读面板值。 */
   readonly panel: Readonly<Record<string, unknown>>;
+  /**
+   * 凭据（#124）：模块 credentials 绑定的键。allowed=false 时 preflight 直接拒绝
+   * （确定失败，未启动）；allowed=true 时 read() 返回键 → 明文（未配置的键省略），
+   * 经 context.credential 交付——不混进 panel，不进提示词与回执。
+   */
+  readonly credential?: {
+    readonly keys: readonly string[];
+    readonly allowed: boolean;
+    readonly reason: string;
+    readonly read: () => Readonly<Record<string, unknown>>;
+  };
   readonly limits: ToolLimits;
   /** 每次调用都重查隔离选择：用户可能在确认授权期间改了级别。 */
   readonly isolation: () => IsolationLookup;
@@ -87,7 +98,7 @@ interface PackPreflightOk {
 
 type PackPreflight = PackPreflightOk | { readonly ok: false; readonly reason: string };
 
-/** 隔离、入口、状态快照与文件清单四项前置检查：全同步、无副作用、不启动包代码。 */
+/** 隔离、凭据授权、入口、状态快照与文件清单五项前置检查：全同步、无副作用、不启动包代码。 */
 function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, unknown>>): PackPreflight {
   const choice = env.isolation();
   if (choice.level === 'block' || choice.needsPrompt) {
@@ -97,6 +108,11 @@ function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, u
         ? '等待用户在面板确认隔离级别：未确认前不运行包内代码'
         : '用户已选择阻断代码：这个工具要运行包内代码，先改隔离级别',
     };
+  }
+  // 凭据读取是 B 级（#124/#75）：未授权时确定失败、不启动，凭据与上下文都不出现。
+  const credential = env.credential;
+  if (credential !== undefined && credential.keys.length > 0 && !credential.allowed) {
+    return { ok: false, reason: credential.reason };
   }
 
   const resolved = resolveReviewedEntry(env.packDir, env.codeFile, { kind: 'code' });
@@ -110,6 +126,9 @@ function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, u
     tool: env.toolId,
     args,
     ...(pre !== undefined && pre.stateValue !== undefined ? { state: pre.stateValue } : {}),
+    ...(credential !== undefined && credential.keys.length > 0 && credential.allowed
+      ? { credential: credential.read() }
+      : {}),
   });
   const options = {
     level: choice.level,
@@ -148,6 +167,13 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
       const result = await runReviewed(pre.options);
       const sdk = env.sdk;
       if (!result.ran) throw new IndeterminateExecutionError(result.reason);
+      // 凭据不进回执（#75/#124）：模块自己把凭据明文回进输出时，壳按精确串脱敏。
+      // （编码绕过属模块自担；这里堵的是最直接的明文落 receipts.json 通道。）
+      const credentialValues =
+        env.credential !== undefined && env.credential.keys.length > 0 && env.credential.allowed
+          ? env.credential.read()
+          : {};
+      const redact = (text: string): string => redactCredentialText(text, credentialValues);
       if (sdk !== undefined) {
         let committed: { readonly text?: string; readonly dataSummary?: string };
         try {
@@ -165,9 +191,19 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
         const text = committed.dataSummary !== undefined && committed.dataSummary !== ''
           ? `${baseText}（${committed.dataSummary}）`
           : baseText;
-        return { text: truncateText(text, env.limits.maxReceiptChars) };
+        return { text: truncateText(redact(text), env.limits.maxReceiptChars) };
       }
-      return { text: truncateText(outputText(result.output), env.limits.maxReceiptChars) };
+      return { text: truncateText(redact(outputText(result.output)), env.limits.maxReceiptChars) };
     },
   };
+}
+
+/** 把文本里出现的凭据明文替换成占位符；空值跳过。 */
+export function redactCredentialText(text: string, values: Readonly<Record<string, unknown>>): string {
+  let out = text;
+  for (const value of Object.values(values)) {
+    if (typeof value !== 'string' || value.trim() === '') continue;
+    out = out.split(value).join('（凭据已隐藏）');
+  }
+  return out;
 }
