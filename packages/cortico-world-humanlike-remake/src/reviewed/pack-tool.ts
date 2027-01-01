@@ -80,6 +80,50 @@ function outputText(output: unknown): string {
   }
 }
 
+interface PackPreflightOk {
+  readonly ok: true;
+  readonly options: Parameters<typeof runReviewed>[0];
+}
+
+type PackPreflight = PackPreflightOk | { readonly ok: false; readonly reason: string };
+
+/** 隔离、入口、状态快照与文件清单四项前置检查：全同步、无副作用、不启动包代码。 */
+function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, unknown>>): PackPreflight {
+  const choice = env.isolation();
+  if (choice.level === 'block' || choice.needsPrompt) {
+    return {
+      ok: false,
+      reason: choice.needsPrompt
+        ? '等待用户在面板确认隔离级别：未确认前不运行包内代码'
+        : '用户已选择阻断代码：这个工具要运行包内代码，先改隔离级别',
+    };
+  }
+
+  const resolved = resolveReviewedEntry(env.packDir, env.codeFile, { kind: 'code' });
+  if (!resolved.ok) return { ok: false, reason: resolved.reason };
+
+  const sdk = env.sdk;
+  const pre = sdk === undefined ? undefined : sdk.beforeRun();
+  if (pre !== undefined && !pre.ok) return { ok: false, reason: pre.reason };
+
+  const context = reviewedContext(env.panel, {
+    tool: env.toolId,
+    args,
+    ...(pre !== undefined && pre.stateValue !== undefined ? { state: pre.stateValue } : {}),
+  });
+  const options = {
+    level: choice.level,
+    entry: resolved.entry,
+    packDir: env.packDir,
+    files: env.files,
+    context,
+    ...(pre !== undefined ? { dataPort: pre.dataPort } : {}),
+  };
+  const problem = reviewedFilesProblem(options);
+  if (problem !== undefined) return { ok: false, reason: problem };
+  return { ok: true, options };
+}
+
 export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImplementation {
   return {
     id: PACK_IMPLEMENTATION,
@@ -87,43 +131,22 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
     // 包代码拿不到任何宿主能力，所以没有要核定的权限。
     // 预审表里也没有这个 id，requiredLevelOf 因此判 C：每次调用都要确认。
     permissions: [],
+    preflight: (args) => {
+      const bytesProblem = argsBytesProblem(args, env.limits.maxArgsBytes);
+      if (bytesProblem !== undefined) return `参数不合法：${bytesProblem}`;
+      const pre = preflightPackCode(env, args);
+      return pre.ok ? undefined : pre.reason;
+    },
     run: async (args) => {
       const bytesProblem = argsBytesProblem(args, env.limits.maxArgsBytes);
       if (bytesProblem !== undefined) throw new ImplementationArgError(bytesProblem);
 
-      const choice = env.isolation();
-      if (choice.level === 'block' || choice.needsPrompt) {
-        const reason = choice.needsPrompt
-          ? '等待用户在面板确认隔离级别：未确认前不运行包内代码'
-          : '用户已选择阻断代码：这个工具要运行包内代码，先改隔离级别';
-        return { text: reason, failed: true };
-      }
+      // 兜底复核：令牌可能在上一轮 preflight 之后才被消费，run 内仍再查一次再启动。
+      const pre = preflightPackCode(env, args);
+      if (!pre.ok) return { text: pre.reason, failed: true };
 
-      const resolved = resolveReviewedEntry(env.packDir, env.codeFile, { kind: 'code' });
-      if (!resolved.ok) return { text: resolved.reason, failed: true };
-
+      const result = await runReviewed(pre.options);
       const sdk = env.sdk;
-      const pre = sdk === undefined ? undefined : sdk.beforeRun();
-      if (pre !== undefined && !pre.ok) return { text: pre.reason, failed: true };
-
-      const context = reviewedContext(env.panel, {
-        tool: env.toolId,
-        args,
-        ...(pre !== undefined && pre.stateValue !== undefined ? { state: pre.stateValue } : {}),
-      });
-      const options = {
-        level: choice.level,
-        entry: resolved.entry,
-        packDir: env.packDir,
-        files: env.files,
-        context,
-        ...(pre !== undefined ? { dataPort: pre.dataPort } : {}),
-      };
-      // 先自己核一次清单：不通过就是确定没跑，可以换新 operationId 重试。
-      const problem = reviewedFilesProblem(options);
-      if (problem !== undefined) return { text: problem, failed: true };
-
-      const result = await runReviewed(options);
       if (!result.ran) throw new IndeterminateExecutionError(result.reason);
       if (sdk !== undefined) {
         let committed: { readonly text?: string; readonly dataSummary?: string };

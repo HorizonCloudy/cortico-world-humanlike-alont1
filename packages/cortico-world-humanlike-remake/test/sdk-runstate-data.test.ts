@@ -223,6 +223,14 @@ async function runAuthorized(h: PackHarness, toolId: string, args: Record<string
   assert.fail('包代码确认次数超出预期');
 }
 
+function afterDelay(ms: number, fn: () => Promise<void>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    setTimeout(() => {
+      fn().then(resolve, reject);
+    }, ms);
+  });
+}
+
 async function allowNextRun(h: PackHarness, toolId: string, session = SESSION_A): Promise<void> {
   const ask = await execTool(h, MODULE, toolId, {}, session);
   assert.ok(isFailed(ask), textOf(ask));
@@ -427,7 +435,19 @@ test('旧值版本过期：两个并发 replace 基于同一快照，后提交�
   const succeededCount = texts.filter((txt) => !txt.includes('未知')).length;
   assert.equal(succeededCount, 1, `并发替换应恰好一个成功一个因版本冲突被拒：${JSON.stringify(texts)}`);
   assert.ok(texts.some((txt) => txt.includes('版本') && txt.includes('未知')), `冲突方应说明旧值版本问题：${JSON.stringify(texts)}`);
-  assert.match(await runAuthorized(h, 'peek_bond'), /bond=8/, '慢者旧快照不得覆盖快者的新值（1+7=8，不能是 1+5=6 或 13）');
+  // CAS 契约是「胜者的结果不被败者覆盖、绝不双写叠加」，而非固定哪一方先落盘：
+  // 高负载调度下慢者可能先提交、快者的提交往返反被延迟到慢者之后，此时慢者胜（6）、快者被判版本冲突。
+  // 不变量：最终落盘值必须等于胜者回执报告的新值（6 或 8），绝不能是叠加的 13 或未变的 1。
+  const winnerText = texts.find((txt) => !txt.includes('未知'))!;
+  const winnerVal = /已更新为\s*(\d+)/.exec(winnerText)?.[1];
+  assert.ok(winnerVal !== undefined, `成功回执应报告实际写入值：${winnerText}`);
+  const numericWinner = Number(winnerVal);
+  assert.ok(numericWinner === 6 || numericWinner === 8, `胜者写入值只能是 1+5=6 或 1+7=8，不能叠加：${winnerText}`);
+  assert.match(
+    await runAuthorized(h, 'peek_bond'),
+    new RegExp(`bond=${numericWinner}(?:\\D|$)`),
+    `慢者/后提交者不得覆盖胜者的新值（落盘须与胜者回执一致为 ${numericWinner}，不能是 6 与 8 之外的值）`,
+  );
 });
 
 test('范围不符 / 缺轴：声明了 private 作用域的状态在群聊缺少对应位置或主体轴时拒绝，不借其它范围', async (t) => {
@@ -759,13 +779,14 @@ test('CR-4 运行期间用户撤销 B 级常驻授权：提交前复核拒绝，
 
   await allowNextRun(h, 'inc_bond');
   const runPromise = execTool(h, MODULE, 'inc_bond', { delta: 50, waitMs: 300, nonce: 'revoke-mid' });
-  setTimeout(async () => {
+  const revokeTask = afterDelay(60, async () => {
     const st = (await invokePanel(h, 'state')) as { grants: Array<{ key: string; tool: { toolId: string } }> };
     for (const g of st.grants.filter((item) => item.tool.toolId === 'inc_bond')) {
       await invokePanel(h, 'revoke', [g.key]);
     }
-  }, 60);
+  });
   const out = textOf(await runPromise);
+  await revokeTask;
   assert.ok(out.includes('未知'), `运行中撤销授权后提交必须按结果未知拒绝：${out}`);
 
   // peek 的 A 级授权独立未撤，再确认本次执行并核对原值。
@@ -783,17 +804,26 @@ test('CR-5 运行期间改包代码并 refresh 重挂载：旧执行不得基于
   const origCode = readFileSync(codePath, 'utf8');
   await allowNextRun(h, 'inc_bond');
   const runPromise = execTool(h, MODULE, 'inc_bond', { delta: 90, waitMs: 450, nonce: 'hash-change' });
-  setTimeout(() => {
-    void (async () => {
-      writeFileSync(codePath, `${origCode}\n// changed during run\n`, 'utf8');
-      h.world.refresh();
-      // 同时把新内容的隔离级别经官方面板确认好：排除隔离未确认拦截的干扰，
-      // 使「唯一」还能拒绝旧调用的就是包哈希与挂载一致性复核本身。
+  const mutateTask = afterDelay(40, async () => {
+    writeFileSync(codePath, `${origCode}\n// changed during run\n`, 'utf8');
+    h.world.refresh();
+    // 与并发 refresh 的挂载重读可能有短暂哈希竞态：有界重试读最新哈希再确认，且整个任务被主流程 await。
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
       const newHash = contentHashOf(readPackDirectory(packDir));
-      await invokePanel(h, 'setIsolation', [{ packId: PACK, hash: newHash, level: 'worker' }]);
-    })();
-  }, 40);
+      try {
+        await invokePanel(h, 'setIsolation', [{ packId: PACK, hash: newHash, level: 'worker' }]);
+        return;
+      } catch (error) {
+        lastErr = error;
+        if (!String(error).includes('包或选择已变化')) throw error;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+    throw lastErr;
+  });
   const out = textOf(await runPromise);
+  await mutateTask;
   assert.ok(out.includes('未知'), `包内容与挂载已变时旧调用必须按结果未知拒绝：${out}`);
 
   // 直接核对磁盘上的状态存档值仍是 6（未被改写为 96 或其它）。

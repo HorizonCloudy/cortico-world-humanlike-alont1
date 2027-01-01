@@ -352,6 +352,21 @@ export class OperationJournal {
       return execRejection(reason);
     }
 
+    // 实现自带的无副作用前置检查（如 pack.run 的隔离/入口/快照/清单）在焚毁令牌前跑完：
+    // 前置拒绝是确定未启动，令牌必须保留给修好后换新 operationId 的重试。
+    if (implementation.preflight !== undefined) {
+      let refusal: string | undefined;
+      try {
+        refusal = implementation.preflight(args);
+      } catch (error) {
+        refusal = `前置检查未通过：${messageOf(error)}`;
+      }
+      if (refusal !== undefined) {
+        this.settle('failed', base, refusal, summarize(refusal));
+        return execFailure(refusal);
+      }
+    }
+
     // C 级令牌在「执行中」落盘、最后一次写权复读之后才焚毁：前面的检查失败时令牌保留。
     if (consumeToken !== undefined) {
       try {
