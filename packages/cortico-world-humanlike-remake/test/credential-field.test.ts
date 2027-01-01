@@ -205,7 +205,10 @@ test('面板填写凭据：设置视图只给是否已配置，settings.json 无
 
   const cleared = (await invokePanel(h, 'clearCredential', [{ key: CRED_KEY }])) as { configured: boolean };
   assert.equal(cleared.configured, false);
-  const views2 = (await invokePanel(h, 'settingsViews', [])) as Array<{ credentialConfigured?: boolean }>;
+  const views2 = (await invokePanel(h, 'settingsViews', [])) as Array<{
+    fieldSchema: { type: string };
+    credentialConfigured?: boolean;
+  }>;
   assert.equal(views2.find((v) => v.fieldSchema.type === 'credential')?.credentialConfigured, false);
 });
 
