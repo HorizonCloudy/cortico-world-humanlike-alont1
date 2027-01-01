@@ -49,6 +49,13 @@ export const NETWORK_CAPABILITY_NOTICE =
 export const MODEL_CAPABILITY_NOTICE =
   '模型代理（可选能力，默认阻断）：获准后经宿主配置的模型端口调用文本补全，不使用作者自带地址或密钥。每次运行有调用次数与字数上限，计入回执与用量，失败不重试。'
 
+/**
+ * 内置联网权限（network.*）的壳固定说明：与模块声明的联网能力（context.network.fetch）不是同一套限制，
+ * 不能套用 NETWORK_CAPABILITY_NOTICE 的承诺（内置工具允许 http、逐跳重定向、512 KiB 响应等由各自实现决定）。
+ */
+export const NETWORK_PERMISSION_NOTICE =
+  '内置联网（network.*）：相关内置工具会访问网络并可能把获取到的内容带回上下文；地址限制、超时与响应大小按各内置工具自己的守卫执行，联网次数受每包预算限制。'
+
 /** 内置阻止名单：预留域名示例条目；宿主 / 用户可经配置追加。 */
 export const NETWORK_BLOCKLIST_BUILTIN: readonly string[] = [
   'scam.invalid',
@@ -183,7 +190,7 @@ export const FIXED_RISK_NOTICES = {
   localEnv: '本机环境（local.env）：相关工具会读取本机环境变量，属 C 级，每次调用都要你确认。',
   localOther: '本机能力（local.*）：相关工具会访问本机资源，属 C 级，每次调用都要你确认。',
   proactive: '主动联系（proactive.*）：相关工具可登记主动联系意图，发送由壳的调度、额度与开关控制。',
-  delete: '删除（delete.* / data.delete.*）：删除类操作属 C 级，每次调用都要你单独确认。',
+  delete: '删除（delete.* / data.delete.* / collection.delete.*）：删除类操作属 C 级，每次调用都要你单独确认。',
   outbound: '对外发送（outbound.* / other_party.* / cross_session.*）：相关工具会把内容发到其它会话、其它方或外部，属 C 级。',
 } as const
 
@@ -216,7 +223,7 @@ export function riskWarnings(input: RiskWarningInput): RiskWarning[] {
   if (has('credential.read')) push('credential', FIXED_RISK_NOTICES.credential)
 
   const networkModules = input.modules.filter((module) => (module.network?.length ?? 0) > 0)
-  if (networkModules.length > 0 || has('network')) {
+  if (networkModules.length > 0) {
     push('network', NETWORK_CAPABILITY_NOTICE)
     for (const module of networkModules) {
       for (const item of module.network ?? []) {
@@ -227,6 +234,8 @@ export function riskWarnings(input: RiskWarningInput): RiskWarning[] {
       }
     }
   }
+  // 内置工具权限（network.search / network.fetch 等）走各自实现的守卫，不能套用能力端口的说明。
+  if (has('network')) push('network-permission', NETWORK_PERMISSION_NOTICE)
   const modelModules = input.modules.filter((module) => module.model === true)
   if (modelModules.length > 0) {
     push('model', MODEL_CAPABILITY_NOTICE)
@@ -248,7 +257,9 @@ export function riskWarnings(input: RiskWarningInput): RiskWarning[] {
   if (otherLocal) push('localOther', FIXED_RISK_NOTICES.localOther)
 
   if (has('proactive')) push('proactive', FIXED_RISK_NOTICES.proactive)
-  if (has('delete') || has('data.delete')) push('delete', FIXED_RISK_NOTICES.delete)
+  if (has('delete') || has('data.delete') || has('collection.delete')) {
+    push('delete', FIXED_RISK_NOTICES.delete)
+  }
   if (has('outbound') || has('other_party') || has('cross_session')) {
     push('outbound', FIXED_RISK_NOTICES.outbound)
   }

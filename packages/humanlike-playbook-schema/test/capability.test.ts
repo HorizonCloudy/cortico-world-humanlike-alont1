@@ -11,6 +11,7 @@ import {
   MODEL_CAPABILITY_NOTICE,
   NETWORK_BLOCKLIST_BUILTIN,
   NETWORK_CAPABILITY_NOTICE,
+  NETWORK_PERMISSION_NOTICE,
   PACK_CAPABILITIES,
   capabilitiesFor,
   isHostBlocked,
@@ -169,6 +170,44 @@ test('壳固定风险警告：按权限与声明自动列出，覆盖所有风�
   // 没有声明时不给无关警告。
   assert.deepEqual(riskWarnings({ permissions: [], modules: [], hasRunnableCode: false }), [])
 })
+
+test('壳固定风险警告：内置联网权限与声明联网能力分开说明；collection.delete 进删除警告', () => {
+  // 只有内置 tools 的 network.* 权限（如 builtin.corpus_import_url）：不套用能力端口说明。
+  const builtinOnly = riskWarnings({
+    permissions: ['network.fetch'],
+    modules: [],
+    hasRunnableCode: true,
+  });
+  assert.deepEqual(
+    builtinOnly.map((item) => item.key),
+    ['code', 'network-permission'],
+  );
+  assert.equal(builtinOnly[1]?.text, NETWORK_PERMISSION_NOTICE);
+  assert.notEqual(builtinOnly[1]?.text, NETWORK_CAPABILITY_NOTICE);
+
+  // 只声明能力而没有 network.* 权限：给能力说明，不给内置权限说明。
+  const declaredOnly = riskWarnings({
+    permissions: [],
+    modules: [{ id: 'lookup', network: [{ host: 'api.example.com', purpose: '查询' }] }],
+    hasRunnableCode: true,
+  });
+  assert.deepEqual(
+    declaredOnly.map((item) => item.key),
+    ['code', 'network', 'network-host:lookup:api.example.com'],
+  );
+
+  // 集合删除权限（collection.delete.<module>）也触发固定删除警告。
+  const collectionDelete = riskWarnings({
+    permissions: ['collection.delete.lookup'],
+    modules: [],
+    hasRunnableCode: false,
+  });
+  assert.deepEqual(
+    collectionDelete.map((item) => item.key),
+    ['delete'],
+  );
+  assert.match(collectionDelete[0]?.text ?? '', /collection\.delete/);
+});
 
 test('清单校验：合法的 network 与 model 写入模块', () => {
   const result = run(withModuleFields(`${networkYaml}\nmodel: true`))

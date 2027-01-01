@@ -52,6 +52,11 @@ export interface CapabilityPortOptions {
   };
   /** 每次实际调用后通知用量增量。 */
   readonly onUsage?: (delta: CapabilityUsageDelta) => void;
+  /**
+   * 每次派发前复核当前是否仍获准（#124）：用户在一次运行中途撤销允许后，
+   * 后续调用不得再发出；返回 false 即拒绝（不计数、不发请求）。
+   */
+  readonly consent?: (port: 'network' | 'model') => boolean;
   /** 单次联网请求超时（毫秒）；缺省 CAPABILITY_LIMITS.networkTimeoutMs（10 秒）。 */
   readonly networkTimeoutMs?: number;
 }
@@ -248,6 +253,8 @@ export function createCapabilityPortRuntime(options: CapabilityPortOptions): Cap
     counts.modelCalls += 1;
     counts.modelRequestChars += prompt.length;
     notify({ modelCalls: 1, modelRequestChars: prompt.length });
+    // 取消 / 超时只让沙箱不再等待结果；CognitionHost.request 目前不收取消信号，
+    // 已派发的宿主模型调用可能继续跑完（撤销允许只拦新调用，不回收这一笔）。
     const result = await withAbort(
       cognition.request({ brief: prompt }),
       signal,
@@ -270,12 +277,18 @@ export function createCapabilityPortRuntime(options: CapabilityPortOptions): Cap
   return {
     spec: { network: options.network !== undefined, model: options.model !== undefined },
     call: async (port, method, args, signal) => {
+      const name = port === 'network' ? 'network' : 'model';
       if (port === 'network') {
         if (method !== 'fetch') throw new Error(`network 端口没有方法：${method}`);
-        return handleNetwork(args, signal);
+      } else if (method !== 'complete') {
+        throw new Error(`model 端口没有方法：${method}`);
       }
-      if (method !== 'complete') throw new Error(`model 端口没有方法：${method}`);
-      return handleModel(args, signal);
+      if (options.consent !== undefined && !options.consent(name)) {
+        throw new Error(
+          `能力允许已被撤销：${name === 'network' ? '联网' : '模型代理'}能力不再获准，未发出请求`,
+        );
+      }
+      return port === 'network' ? handleNetwork(args, signal) : handleModel(args, signal);
     },
     usage: () => ({ ...counts }),
   };

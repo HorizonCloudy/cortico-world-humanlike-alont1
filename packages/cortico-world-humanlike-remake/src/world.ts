@@ -480,6 +480,8 @@ interface PackCodeCall {
   readonly toolRef: ToolRef;
   readonly token?: AuthorizationGrant;
   readonly signal?: AbortSignal;
+  /** 本次调用期预算的联网计数（与普通实现同一份 noteNetwork）：超过本包上限返回拒绝原因。 */
+  readonly noteNetwork?: () => string | undefined;
 }
 
 function toolScope(pack: string, sessionId: string, turn: TurnContext | undefined): ScopeFacts {
@@ -2870,6 +2872,7 @@ export class HumanlikeRemakeWorld implements World {
               toolRef: this.toolRefOf(pack, availability.binding, availability.module),
               ...(token === undefined ? {} : { token }),
               ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+              ...(budget === undefined ? {} : { noteNetwork: () => budget.noteNetwork() }),
             }) ?? availability.implementation
           : availability.implementation;
       if (base === undefined) {
@@ -5540,8 +5543,16 @@ export class HumanlikeRemakeWorld implements World {
           };
     // 模型与联网（#124 / #75 §2）：默认阻断；声明且用户显式允许后挂载对应端口。
     const packId = pack.playbook.id;
-    const consent = this.capabilityConsentFor(pack, module, this.packContentHash(pack));
+    const contentHash = this.packContentHash(pack);
+    const consent = this.capabilityConsentFor(pack, module, contentHash);
     const modelAvailable = this.host?.cognition !== undefined;
+    // 能力端口的联网请求与普通实现共用同一份调用期预算（每包最多 8 次），超限拒绝。
+    const noteNetwork = runtime?.noteNetwork;
+    const capabilityFetch: FetchPort = (url, init) => {
+      const over = noteNetwork?.();
+      if (over !== undefined) throw new Error(over);
+      return this.fetchPort(url, init);
+    };
     const runtimePorts =
       (consent.declaredNetwork && consent.allowedNetwork) ||
       (consent.declaredModel && consent.allowedModel)
@@ -5550,7 +5561,7 @@ export class HumanlikeRemakeWorld implements World {
               ? {
                   network: {
                     hosts: module.network ?? [],
-                    fetch: this.fetchPort,
+                    fetch: capabilityFetch,
                     ...(this.opts.resolveHost === undefined ? {} : { resolve: this.opts.resolveHost }),
                     blocklist: mergeBlocklist(this.opts.cfg.networkBlocklist),
                   },
@@ -5559,6 +5570,11 @@ export class HumanlikeRemakeWorld implements World {
             ...(consent.declaredModel && consent.allowedModel
               ? { model: { cognition: () => this.host?.cognition } }
               : {}),
+            // 每次派发前重读当前允许：运行中途撤销后，后续调用不得再发出。
+            consent: (port) => {
+              const latest = this.capabilityStore().lookup(packId, contentHash);
+              return port === 'network' ? latest.network : latest.model;
+            },
             onUsage: (delta) => {
               try {
                 this.capabilityUsage.add(packId, delta);

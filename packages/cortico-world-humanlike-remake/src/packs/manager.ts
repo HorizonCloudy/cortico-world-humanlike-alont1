@@ -683,6 +683,7 @@ export class PackManager {
     // 受审代码门禁：签名、信任与安装预览都在这里接进同一条管线。
     let reviewed: ReviewedContent | undefined;
     let reviewSummary: PackReviewSummary | undefined;
+    let reviewWarnings: readonly string[] = [];
     if (bundle === undefined) {
       // 目录来源没有可验证的清单与签名：含代码/脚本就拒绝，纯数据照旧。
       if (runnable.length > 0) {
@@ -764,6 +765,7 @@ export class PackManager {
         ...(recommendedTimeouts.length === 0 ? {} : { recommendedTimeouts }),
         ...(capabilityModules.length === 0 ? {} : { capabilities: capabilityModules }),
       });
+      reviewWarnings = preview.warnings;
       reviewSummary = {
         signature: reviewed.signature,
         trust: reviewed.trust,
@@ -899,6 +901,8 @@ export class PackManager {
                         `${reviewSummary.isolation.changed ? '；包内容变了，旧选择作废' : ''}`,
                     ]),
               ]),
+          // 预览警告（含模型/联网等壳固定风险文案）也放进可见摘要，不只藏在折叠的预览全文里。
+          ...reviewWarnings.map((warning) => `注意：${warning}`),
           ...diffLines(permissionDiff),
           ...grantMigrationLines(grantMigration),
           `确认令牌：${confirmToken}`,

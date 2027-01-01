@@ -1732,7 +1732,14 @@ test('模型与联网能力：读取声明、壳文案与显式允许/撤销（#
     ],
     choice: { network: false, model: false, needsPrompt: true, changed: false },
     notices: { network: '壳固定联网说明', model: '壳固定模型说明' },
-    limits: {},
+    limits: {
+      networkTimeoutMs: 10000,
+      networkMaxResponseBytes: 65536,
+      networkMaxRequestBytes: 8192,
+      modelMaxCallsPerRun: 3,
+      modelMaxRequestCharsPerRun: 4000,
+      modelMaxResponseCharsPerRun: 8000,
+    },
     usage: { networkCalls: 0, modelCalls: 0, modelRequestChars: 0, modelResponseChars: 0 },
     modelAvailable: true,
   };
@@ -1754,6 +1761,8 @@ test('模型与联网能力：读取声明、壳文案与显式允许/撤销（#
   assert.match(text, /包 cap-pack@1\.0\.0；内容哈希 aaaaaaaaaaaa…；当前默认阻断/);
   assert.match(text, /壳固定联网说明/);
   assert.match(text, /壳固定模型说明/);
+  assert.match(text, /联网数值上限：单次超时 10 秒；响应最多 64 KiB；请求正文最多 8 KiB。/);
+  assert.match(text, /模型数值上限：每次运行最多 3 次调用；请求累计最多 4000 字；返回累计最多 8000 字。/);
   assert.match(text, /已累计：尚无调用/);
   assert.ok(stub.buttons.has('允许联网'));
   assert.ok(stub.buttons.has('允许模型代理'));

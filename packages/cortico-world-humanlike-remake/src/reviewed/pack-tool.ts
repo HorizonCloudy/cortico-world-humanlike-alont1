@@ -121,6 +121,22 @@ export function capabilityUsageSummary(usage: CapabilityUsage | undefined): stri
   return parts.length === 0 ? undefined : parts.join('；');
 }
 
+/**
+ * 回执正文 + 用量摘要：正文单独截断，为摘要预留位置（总码点数不超过上限）。
+ * 摘要本身比上限还长时只保留摘要（截断），不退化成只有正文。
+ */
+export function receiptTextWithUsage(
+  redactedText: string,
+  usage: string | undefined,
+  maxChars: number,
+): string {
+  if (usage === undefined) return truncateText(redactedText, maxChars);
+  const suffix = `（${usage}）`;
+  const suffixPoints = [...suffix].length;
+  if (suffixPoints >= maxChars) return truncateText(suffix, maxChars);
+  return `${truncateText(redactedText, maxChars - suffixPoints)}${suffix}`;
+}
+
 /** 运行时限的三个来源（#124）：默认看 10 秒、用户可调、作者推荐值只可缩短、宿主剩余是硬上限。 */
 export interface PackCodeTimeoutLimits {
   /** 用户设置的上限（壳配置 packCodeTimeoutMs），正有限数。 */
@@ -271,11 +287,18 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
       const pre = preflightPackCode(env, args);
       if (!pre.ok) return { text: pre.reason, failed: true };
 
+      // 能力用量摘要（#124）：本次运行的联网/模型调用次数与字数，计入回执与结果未知报告。
+      // 启动后任何结局都取一次：调用过模型再抛错也不能丢掉用量。
+      const usage = () => capabilityUsageSummary(env.capabilities?.runtime?.usage());
+      const indeterminate = (report: string): IndeterminateExecutionError => {
+        const summary = usage();
+        return new IndeterminateExecutionError(summary === undefined ? report : `${report}（${summary}）`);
+      };
       const result = await runReviewed(pre.options);
       const sdk = env.sdk;
       // 启动前就取消（宿主在预检与启动之间中止）：包代码从未运行，按确定失败收尾（#124）。
       if (!result.ran && result.cancelledBeforeStart === true) return { text: result.reason, failed: true };
-      if (!result.ran) throw new IndeterminateExecutionError(result.reason);
+      if (!result.ran) throw indeterminate(result.reason);
       // 凭据不进回执（#75/#124）：模块自己把凭据明文回进输出时，壳按精确串脱敏。
       // （编码绕过属模块自担；这里堵的是最直接的明文落 receipts.json 通道。）
       const credentialValues =
@@ -283,8 +306,6 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
           ? env.credential.read()
           : {};
       const redact = (text: string): string => redactCredentialText(text, credentialValues);
-      // 能力用量摘要（#124）：本次运行的联网/模型调用次数与字数，计入回执。
-      const usage = env.capabilities?.runtime?.usage();
       if (sdk !== undefined) {
         let committed: { readonly text?: string; readonly dataSummary?: string };
         try {
@@ -293,22 +314,25 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
             ...(result.dataOps === undefined ? {} : { dataOps: result.dataOps }),
           });
         } catch (error) {
-          if (error instanceof IndeterminateExecutionError) throw error;
-          throw new IndeterminateExecutionError(
-            error instanceof Error ? error.message : String(error),
+          throw indeterminate(
+            error instanceof IndeterminateExecutionError
+              ? error.report
+              : error instanceof Error
+                ? error.message
+                : String(error),
           );
         }
         const baseText = committed.text ?? outputText(result.output);
         const text = committed.dataSummary !== undefined && committed.dataSummary !== ''
           ? `${baseText}（${committed.dataSummary}）`
           : baseText;
-        const withUsage = capabilityUsageSummary(usage);
-        const full = withUsage === undefined ? text : `${text}（${withUsage}）`;
-        return { text: truncateText(redact(full), env.limits.maxReceiptChars) };
+        return {
+          text: receiptTextWithUsage(redact(text), usage(), env.limits.maxReceiptChars),
+        };
       }
-      const withUsage = capabilityUsageSummary(usage);
-      const text = withUsage === undefined ? outputText(result.output) : `${outputText(result.output)}（${withUsage}）`;
-      return { text: truncateText(redact(text), env.limits.maxReceiptChars) };
+      return {
+        text: receiptTextWithUsage(redact(outputText(result.output)), usage(), env.limits.maxReceiptChars),
+      };
     },
   };
 }

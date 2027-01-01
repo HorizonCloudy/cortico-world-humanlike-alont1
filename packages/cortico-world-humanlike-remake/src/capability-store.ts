@@ -46,7 +46,10 @@ export class CapabilityStore {
     if (raw === undefined) return {};
     // 签名不符：当作没允许过（重新询问）。改过的允许不能代表用户的确认。
     if (this.integrity !== undefined && this.integrity.verify(raw) === 'invalid') return {};
-    return parseCapabilityBook(raw);
+    // 包允许表放在 packs 信封里：顶层 mac 属于签名元数据，不能让包 id 叫 mac 时互相覆盖。
+    const packs = raw['packs'];
+    if (!isRecord(packs)) return {};
+    return parseCapabilityBook(packs);
   }
 
   lookup(packId: string, hash: string): CapabilityLookup {
@@ -60,11 +63,12 @@ export class CapabilityStore {
     allow: { readonly network?: boolean; readonly model?: boolean },
   ): CapabilityBook {
     const next = recordCapabilities(this.book(), packId, hash, allow);
+    const body = { version: 1, packs: next };
     writeJsonFile(
       this.path,
       this.integrity === undefined
-        ? next
-        : this.integrity.sign(next as unknown as Record<string, unknown>),
+        ? body
+        : this.integrity.sign(body as unknown as Record<string, unknown>),
     );
     this.onWrite?.();
     return next;

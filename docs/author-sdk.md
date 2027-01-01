@@ -9,7 +9,8 @@
 - 两项均为可选能力、**默认阻断**：声明了联网或模型代理的模块在用户显式允许前不加载代码、`pack.run` 预检确定失败（不启动、不写任何台账）；授权面板新增「模型与联网能力」区（RPC `capabilities` 只读快照、`setCapabilities` 保存），壳列出声明主机与用途、固定说明和上限，用户逐项允许或撤销。
 - 允许按「包 id + 内容哈希」存入 `capabilities.json`（签名保护，纳入启动基线）；包内容一变旧允许作废。未声明能力的模块，`context` 中没有 `network` / `model` 键；只有声明且获准时才挂载 `context.network.fetch(url, options?)` 与 `context.model.complete(prompt)`。
 - 联网只经壳的 `guardedText`：只允许 https；主机必须在模块声明清单（精确匹配）；命中阻止名单一律拒绝（壳内置 `NETWORK_BLOCKLIST_BUILTIN`，宿主/用户可经配置 `networkBlocklist` 追加，逗号或空白分隔、子域一并命中）；拒绝私网与回环地址（DNS 解析前后各核一次）；单次超时 10 秒、响应最多 64 KiB、请求体最多 8 KiB、请求头最多 16 项（禁改 Host/Content-Length 等）；禁重定向、不重试；只支持 GET/POST，返回 `{ status, ok, text }`。
-- 模型只走宿主配置的模型端口（`WorldHost.cognition`，经 `context.model.complete(prompt)` 转为 `cognition.request({ brief: prompt })`），不用作者地址或密钥；每次运行最多 3 次调用、累计请求 4000 字、累计返回 8000 字（单次超限直接拒绝，返回超限丢弃并报错）；失败不重试。宿主未提供 `cognition` 时，允许可以保存但 `pack.run` 预检确定失败（不启动）。
+- 模型只走宿主配置的模型端口（`WorldHost.cognition`，经 `context.model.complete(prompt)` 转为 `cognition.request({ brief: prompt })`），不用作者地址或密钥；每次运行最多 3 次调用、累计请求 4000 字、累计返回 8000 字（单次超限直接拒绝，返回超限丢弃并报错）；失败不重试。宿主未提供 `cognition` 时，允许可以保存但 `pack.run` 预检确定失败（不启动）。取消或超时只让沙箱不再等待结果：`CognitionHost.request` 目前不收取消信号，已派发的宿主模型调用可能继续跑完（不回滚、不重试）。
+- 撤销即时生效：每次联网/模型调用在宿主派发前重读当前允许，运行中途撤销后后续调用直接拒绝（不计数、不发请求）；已发出的请求不回收。
 - 用量计入回执摘要（如「联网 1 次」「模型调用 1 次（发送 2 字，返回 5 字）」），并累计进本地用量台账 `capability-usage.json`（只记次数与字数，不记提示词与返回正文、不是安全台账）。
 - 两个端口在 worker 与 subprocess 两档都可用：宿主经受控消息通道逐项复核参数，沙箱侧校验只作提早报错，不是信任边界。
 

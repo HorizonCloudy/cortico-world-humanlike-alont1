@@ -22,6 +22,11 @@ import type { HumanlikeRemakeSection } from '../src/index.ts';
 import type { FetchPort } from '../src/registry.ts';
 import { contentHashOf } from '../src/reviewed/manifest.ts';
 import { createCapabilityPortRuntime } from '../src/reviewed/capability-ports.ts';
+import { CapabilityStore } from '../src/capability-store.ts';
+import { RecordIntegrity } from '../src/integrity.ts';
+import { receiptTextWithUsage } from '../src/reviewed/pack-tool.ts';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { SESSION_A, askPrivate, invokePanel } from './helpers/default-pack.ts';
 import { makeFakeHost } from './helpers/fake-host.ts';
 import { packHarness, type PackHarness } from './helpers/pack-harness.ts';
@@ -36,6 +41,10 @@ const CODE_FILE = 'modules/agent/run.mjs';
 const CODE = [
   'export async function run(context) {',
   '  if (context.tool === undefined) return { keys: Object.keys(context) };',
+  '  if (context.tool === "throw_after_model") {',
+  '    const out = await context.model.complete(context.args.prompt);',
+  '    throw new Error("boom:" + out);',
+  '  }',
   '  try {',
   '    if (context.tool === "net") {',
   '      const r = await context.network.fetch(context.args.url, context.args.options);',
@@ -53,6 +62,18 @@ const CODE = [
   '    }',
   '    if (context.tool === "ports") {',
   '      return JSON.stringify({ keys: Object.keys(context), hasNetwork: "network" in context, hasModel: "model" in context });',
+  '    }',
+  '    if (context.tool === "net_many") {',
+  '      const outs = [];',
+  '      for (const url of context.args.urls) {',
+  '        try {',
+  '          const r = await context.network.fetch(url);',
+  '          outs.push("OK:" + r.status);',
+  '        } catch (e) {',
+  '          outs.push("ERR:" + (e && e.message ? e.message : String(e)));',
+  '        }',
+  '      }',
+  '      return JSON.stringify(outs);',
   '    }',
   '  } catch (e) {',
   '    return "ERR:" + (e && e.message ? e.message : String(e));',
@@ -140,6 +161,8 @@ function packSpec(options: {
           { id: 'model', implementation: PACK_IMPLEMENTATION, permissions: [] },
           { id: 'model_many', implementation: PACK_IMPLEMENTATION, permissions: [] },
           { id: 'ports', implementation: PACK_IMPLEMENTATION, permissions: [] },
+          { id: 'throw_after_model', implementation: PACK_IMPLEMENTATION, permissions: [] },
+          { id: 'net_many', implementation: PACK_IMPLEMENTATION, permissions: [] },
         ],
       },
     ],
@@ -319,12 +342,15 @@ test('能力允许 RPC：参数校验、packId/hash 匹配、保存与撤销', a
 
   const file = join(h.dataRoot, 'capabilities.json');
   assert.equal(existsSync(file), true);
-  // 与 isolation.json 同一形制：平铺的「包 id → 记录」，记录带内容哈希。
-  const onDisk = JSON.parse(readFileSync(file, 'utf8')) as Record<
-    string,
-    { hash: string; network: boolean; model: boolean }
-  >;
-  assert.deepEqual(onDisk[PACK], { hash: h.hash, network: true, model: false });
+  // 信封形状：{ version, packs: { 包 id: 记录 }, mac }——顶层 mac 是签名，不让包 id 叫 mac 时冲突。
+  const onDisk = JSON.parse(readFileSync(file, 'utf8')) as {
+    version: number;
+    packs: Record<string, { hash: string; network: boolean; model: boolean }>;
+    mac?: string;
+  };
+  assert.equal(onDisk.version, 1);
+  assert.deepEqual(onDisk.packs[PACK], { hash: h.hash, network: true, model: false });
+  assert.match(onDisk.mac ?? '', /^[0-9a-f]{64}$/);
   // 面板写入同步进基线：不触发「能力允许表被改」的异常。
   const baseline = (await invokePanel(h, 'baseline', [])) as {
     snapshot: { state: string; differences?: Array<{ item: string }> };
@@ -678,4 +704,117 @@ test('端口运行时单测：超时、取消、未挂载、未知方法、用�
     signal,
   )) as { status: number; ok: boolean; text: string };
   assert.deepEqual(result, { status: 200, ok: true, text: 'done' });
+});
+
+test('能力允许表：包 id 为 mac 不与签名元数据冲突', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cap-mac-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const integrity = new RecordIntegrity({ key: Buffer.alloc(32, 7), source: 'host-secret' });
+  const store = new CapabilityStore(dir, { integrity });
+  store.choose('mac', 'h1', { network: true, model: true });
+  const raw = JSON.parse(readFileSync(store.path, 'utf8')) as Record<string, unknown>;
+  // 顶层 mac 仍是签名（64 位十六进制），包记录在 packs.mac 里，原样可读回。
+  assert.match(String(raw['mac']), /^[0-9a-f]{64}$/);
+  assert.deepEqual((raw['packs'] as Record<string, unknown>)['mac'], {
+    hash: 'h1',
+    network: true,
+    model: true,
+  });
+  const again = new CapabilityStore(dir, { integrity }).lookup('mac', 'h1');
+  assert.equal(again.network, true);
+  assert.equal(again.model, true);
+  assert.equal(again.needsPrompt, false);
+});
+
+test('撤销允许：同一运行内后续调用在宿主派发前被拒，不再发出请求', async () => {
+  const allow = { network: true, model: true };
+  let fetches = 0;
+  let modelCalls = 0;
+  const usage: Array<{ networkCalls?: number; modelCalls?: number }> = [];
+  const runtime = createCapabilityPortRuntime({
+    network: {
+      hosts: [{ host: 'api.example.com', purpose: '成功' }],
+      fetch: async () => {
+        fetches += 1;
+        return { ok: true, status: 200, text: async () => 'done' };
+      },
+      resolve: async () => ['93.184.216.34'],
+      blocklist: [],
+    },
+    model: {
+      cognition: () => ({
+        request: async () => {
+          modelCalls += 1;
+          return { text: 'pong' };
+        },
+      }),
+    },
+    consent: (port) => allow[port],
+    onUsage: (delta) => {
+      usage.push(delta);
+    },
+  });
+  const signal = new AbortController().signal;
+  const first = (await runtime.call('network', 'fetch', { url: 'https://api.example.com/1' }, signal)) as {
+    status: number;
+  };
+  assert.equal(first.status, 200);
+  assert.equal(fetches, 1);
+  const firstModel = await runtime.call('model', 'complete', { prompt: 'ping' }, signal);
+  assert.equal(firstModel, 'pong');
+  assert.equal(modelCalls, 1);
+
+  // 运行中途撤销两项允许：第二次调用在派发前被拒，不计数、不发请求。
+  allow.network = false;
+  allow.model = false;
+  await assert.rejects(
+    runtime.call('network', 'fetch', { url: 'https://api.example.com/2' }, signal),
+    /能力允许已被撤销：联网能力不再获准，未发出请求/,
+  );
+  await assert.rejects(
+    runtime.call('model', 'complete', { prompt: 'again' }, signal),
+    /能力允许已被撤销：模型代理能力不再获准，未发出请求/,
+  );
+  assert.equal(fetches, 1, '撤销后不得到达 fetch');
+  assert.equal(modelCalls, 1, '撤销后不得到达宿主模型端口');
+  // 用量通知共 3 次：联网 1 次、模型请求 1 次、模型返回 1 次；撤销后的两次被拒调用不计。
+  assert.equal(usage.length, 3, '撤销后的调用不计用量');
+  assert.deepEqual(runtime.usage(), {
+    networkCalls: 1,
+    modelCalls: 1,
+    modelRequestChars: 4,
+    modelResponseChars: 4,
+  });
+  assert.equal(runtime.usage().networkCalls, 1);
+  assert.equal(runtime.usage().modelCalls, 1);
+});
+
+test('联网预算：同一调用内第 9 次联网在壳侧被拒（每包每次调用 8 次上限）', async (t) => {
+  const h = await capHarness(t, { network: true, grant: { network: true } });
+  const urls = Array.from({ length: 9 }, (_, i) => `https://api.example.com/n${i + 1}`);
+  const text = await runTool(h, 'net_many', { urls });
+  assert.match(text, /联网次数超过壳上限 8/, text);
+  assert.equal(h.fetchCalls.length, 8, '超限的那一次不得到达端口');
+});
+
+test('回执用量摘要：正文截断仍为摘要预留位置，总码点数不超上限', () => {
+  const long = 'x'.repeat(100);
+  const withUsage = receiptTextWithUsage(long, '联网 3 次', 20);
+  assert.ok(withUsage.endsWith('（联网 3 次）'), withUsage);
+  assert.equal([...withUsage].length, 20);
+  // 没有用量：只截正文。
+  assert.equal(receiptTextWithUsage(long, undefined, 10), `${'x'.repeat(9)}…`);
+  // 摘要本身超过上限：仍保留截断后的摘要，不退化成只有正文。
+  const tiny = receiptTextWithUsage(long, '模型调用 1 次（发送 4 字，返回 5 字）', 6);
+  assert.ok(tiny.startsWith('（模型调用'), tiny);
+  assert.equal([...tiny].length, 6);
+});
+
+test('未知结果回执保留能力用量：模型调用后抛错仍带用量摘要', async (t) => {
+  const cognition: CognitionHost = { request: async () => ({ text: 'pong' }) };
+  const h = await capHarness(t, { network: false, model: true, grant: { model: true }, cognition });
+  const text = await runTool(h, 'throw_after_model', { prompt: 'ping' });
+  assert.match(text, /结果未知/, text);
+  assert.match(text, /boom:pong/, text);
+  assert.match(text, /模型调用 1 次（发送 4 字，返回 4 字）/, text);
 });

@@ -742,6 +742,7 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
     let stdoutBuffer = '';
     let output = 0;
     let settled = false;
+    let pendingResult: Record<string, unknown> | undefined;
     let detachAbort: () => void = () => {};
     const finish = (result: RunReviewedResult): void => {
       if (settled) return;
@@ -784,19 +785,15 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
         servePortCall(options, record, portAbort.signal, reply);
         return;
       }
-      if (record['ok'] === true) {
-        finish({
-          ran: true,
-          output: record['output'],
-          ...(record['dataOps'] === undefined ? {} : { dataOps: record['dataOps'] }),
-          notice: isolationNotice('subprocess'),
-        });
-      } else {
-        finish({
-          ran: false,
-          reason: `包代码抛错：${String(record['error'] ?? '未知错误')}`,
-          notice: isolationNotice('subprocess'),
-        });
+      if (pendingResult !== undefined) return;
+      // 结果行：先记下并关闭 stdin，等进程退出（stdout/stderr 全部冲刷完）再交付。
+      // 包代码的 stdout 已改道 stderr（另一条管道），若见到结果行就立即成功，
+      // 会与「大输出超上限」赛跑：继续收 stderr，超上限仍按失败处理。
+      pendingResult = record;
+      try {
+        child.stdin?.end();
+      } catch {
+        // stdin 已关闭
       }
     };
     const timer = setTimeout(() => {
@@ -883,11 +880,28 @@ function runInSubprocess(options: RunReviewedOptions, timeoutMs: number): Promis
         });
         return;
       }
-      finish({
-        ran: false,
-        reason: '子进程退出前没有返回结果',
-        notice: isolationNotice('subprocess'),
-      });
+      if (pendingResult === undefined) {
+        finish({
+          ran: false,
+          reason: '子进程退出前没有返回结果',
+          notice: isolationNotice('subprocess'),
+        });
+        return;
+      }
+      if (pendingResult['ok'] === true) {
+        finish({
+          ran: true,
+          output: pendingResult['output'],
+          ...(pendingResult['dataOps'] === undefined ? {} : { dataOps: pendingResult['dataOps'] }),
+          notice: isolationNotice('subprocess'),
+        });
+      } else {
+        finish({
+          ran: false,
+          reason: `包代码抛错：${String(pendingResult['error'] ?? '未知错误')}`,
+          notice: isolationNotice('subprocess'),
+        });
+      }
     });
   });
 }

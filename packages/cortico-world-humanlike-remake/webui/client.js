@@ -427,12 +427,16 @@ function mount(ctx) {
   let capabilityState = null;
   let capabilityRequest = 0;
 
-  // 读取与保存都使旧响应失效：旧成功/旧错误不能覆盖新状态。
+  // 读取与保存都使旧响应失效：旧成功/旧错误都不能覆盖新状态。
   function capabilityCall(button, method, args, render) {
     const request = ++capabilityRequest;
     return capabilityKit.act(button, async () => {
-      const result = await call(method, args);
-      if (request === capabilityRequest) render(result);
+      try {
+        const result = await call(method, args);
+        if (request === capabilityRequest) render(result);
+      } catch (error) {
+        if (request === capabilityRequest) throw error;
+      }
     });
   }
 
@@ -491,8 +495,28 @@ function mount(ctx) {
     if (declaresNetwork && snapshot.notices?.network) {
       capabilityBody.append(ui.placeholder(snapshot.notices.network));
     }
+    if (declaresNetwork && snapshot.limits != null) {
+      const limits = snapshot.limits;
+      const kib = (bytes) => `${Math.round(Number(bytes) / 1024)} KiB`;
+      const seconds = (ms) => `${Math.round(Number(ms) / 100) / 10} 秒`;
+      capabilityBody.append(
+        ui.placeholder(
+          `联网数值上限：单次超时 ${seconds(limits.networkTimeoutMs)}；响应最多 ${kib(limits.networkMaxResponseBytes)}；` +
+            `请求正文最多 ${kib(limits.networkMaxRequestBytes)}。`,
+        ),
+      );
+    }
     if (declaresModel && snapshot.notices?.model) {
       capabilityBody.append(ui.placeholder(snapshot.notices.model));
+    }
+    if (declaresModel && snapshot.limits != null) {
+      const limits = snapshot.limits;
+      capabilityBody.append(
+        ui.placeholder(
+          `模型数值上限：每次运行最多 ${limits.modelMaxCallsPerRun} 次调用；` +
+            `请求累计最多 ${limits.modelMaxRequestCharsPerRun} 字；返回累计最多 ${limits.modelMaxResponseCharsPerRun} 字。`,
+        ),
+      );
     }
     const row = ui.rowbar();
     const applyChoice = (allow) => (result) => {
