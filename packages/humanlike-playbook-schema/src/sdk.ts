@@ -186,7 +186,7 @@ export function reviewedSdk(): ReviewedSdk {
     `工具调用（implementation: ${PACK_IMPLEMENTATION}）在纯数据 panel 之外多 tool 与 args，并在执行环境中挂载 data 端口：`,
     '- tool：本次被调用的工具 id。',
     '- args：本次入参，已过 input schema 与字节上限，深冻结的 JSON 副本。',
-    '- credential：凭据字段的键 → 明文（#124）。只给模块 credentials 绑定的那一个模块；读取需 credential.read.<模块>（B 级）授权；未配置或未授权时没有这个键。凭据不进提示词、回执、日志与导出。',
+    '- data：context.data 端口，方法 get / set / list / delete（运行时完整键：' + REVIEWED_TOOL_RUNTIME_KEYS.join('、') + '）。',
     '- credential：凭据字段的键 → 明文（#124）。只给模块 credentials 绑定的那一个模块；读取需 credential.read.<模块>（B 级）授权；未配置或未授权时没有这个键。凭据不进提示词、回执、日志与导出。',
     `- 绑定 runState 时多 state 键（context.state.value），运行时完整键：${REVIEWED_RUN_STATE_TOOL_KEYS.join('、')}。`,
     '',

@@ -454,7 +454,11 @@ function validatePanelField(field: JsonObject, file: string, key: string, ctx: C
       ctx.add(ERROR_CODES.PANEL_FIELD, `必须写 ${required}`, file, key)
     }
   }
+  if (field.dependsOn !== undefined && !isStringArray(field.dependsOn)) {
+    ctx.add(ERROR_CODES.PANEL_FIELD, 'dependsOn 必须是字符串数组', file, key)
+  }
   // credential（#124）：值由用户在面板填写并存宿主密钥，清单里不能有共享默认值或取值表。
+  // dependsOn 的共享形状检查在上面已跑完：凭据分支提前返回也要保持同一契约。
   if (type === 'credential') {
     for (const banned of ['default', 'min', 'max', 'values'] as const) {
       if (field[banned] !== undefined) {
@@ -495,9 +499,6 @@ function validatePanelField(field: JsonObject, file: string, key: string, ctx: C
     } else if (typeof field.default !== 'string' || !values.includes(field.default)) {
       ctx.add(ERROR_CODES.PANEL_FIELD, 'enum 的 default 必须是 values 里的字符串', file, key)
     }
-  }
-  if (field.dependsOn !== undefined && !isStringArray(field.dependsOn)) {
-    ctx.add(ERROR_CODES.PANEL_FIELD, 'dependsOn 必须是字符串数组', file, key)
   }
 }
 

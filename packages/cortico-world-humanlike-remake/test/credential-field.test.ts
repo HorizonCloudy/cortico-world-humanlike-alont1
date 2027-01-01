@@ -38,10 +38,14 @@ const CODE = [
   '      keys: Object.keys(context),',
   '      hasCredential: "credential" in context,',
   '      credKeys: context.credential ? Object.keys(context.credential) : [],',
-  '      value: context.credential ? context.credential["agent.apiKey"] ?? null : null,',
+  '      valueMatches: context.credential ? context.credential["agent.apiKey"] === "sk-test-98765" : false,',
   '      inPanel: context.panel["agent.apiKey"] === undefined ? false : true,',
   '      frozenCred: context.credential ? Object.isFrozen(context.credential) : null,',
   '    });',
+  '  }',
+  '  if (context.tool === "echo_cred") {',
+  '    // 故意把凭据明文回进输出：壳必须在回执里脱敏（#75 不进回执）。',
+  '    return "echo=" + (context.credential ? context.credential["agent.apiKey"] : null);',
   '  }',
   '  return "unknown-tool";',
   '}',
@@ -69,6 +73,7 @@ function packSpec() {
         code: CODE_FILE,
         tools: [
           { id: 'inspect_cred', implementation: PACK_IMPLEMENTATION, permissions: ['credential.read.agent'] },
+          { id: 'echo_cred', implementation: PACK_IMPLEMENTATION, permissions: ['credential.read.agent'] },
           { id: 'no_cred_perm', implementation: PACK_IMPLEMENTATION, permissions: ['session.read.agent'] },
         ],
       },
@@ -235,16 +240,25 @@ test('pack.run：B 级授权后经 context.credential 交付；未授权确定�
     keys: string[];
     hasCredential: boolean;
     credKeys: string[];
-    value: string | null;
+    valueMatches: boolean;
     inPanel: boolean;
     frozenCred: boolean | null;
   };
   assert.equal(payload.hasCredential, true, '授权后 context 有 credential 键');
   assert.deepEqual(payload.credKeys, [CRED_KEY]);
-  assert.equal(payload.value, SECRET, '凭据明文交给声明模块');
+  assert.equal(payload.valueMatches, true, '凭据明文交给声明模块');
   assert.equal(payload.inPanel, false, '凭据不混进 panel');
   assert.equal(payload.frozenCred, true, 'credential 深冻结');
   assert.ok(!payload.keys.includes('secret') && !payload.keys.includes('env'), '没有 secret/env 键');
+
+  // 1b. 模块故意把凭据明文回进输出：壳在回执里脱敏，receipts.json 不落明文（#75）。
+  const echoed = await runWithGrants(h, 'echo_cred');
+  assert.ok(!echoed.includes(SECRET), `回执不得含凭据明文：${echoed}`);
+  assert.match(echoed, /凭据已隐藏/, echoed);
+  const receiptsPath = join(h.dataDir, 'humanlike-remake', 'receipts.json');
+  if (existsSync(receiptsPath)) {
+    assert.ok(!readFileSync(receiptsPath, 'utf8').includes(SECRET), 'receipts.json 不得含凭据明文');
+  }
 
   // 2. 没声明 credential.read 的工具：C 级确认后 preflight 仍拒绝（确定失败，令牌保留）。
   const d1 = await execTool(h, MODULE, 'no_cred_perm');

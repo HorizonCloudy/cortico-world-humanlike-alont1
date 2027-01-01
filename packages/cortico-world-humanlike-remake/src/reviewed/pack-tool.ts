@@ -167,6 +167,13 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
       const result = await runReviewed(pre.options);
       const sdk = env.sdk;
       if (!result.ran) throw new IndeterminateExecutionError(result.reason);
+      // 凭据不进回执（#75/#124）：模块自己把凭据明文回进输出时，壳按精确串脱敏。
+      // （编码绕过属模块自担；这里堵的是最直接的明文落 receipts.json 通道。）
+      const credentialValues =
+        env.credential !== undefined && env.credential.keys.length > 0 && env.credential.allowed
+          ? env.credential.read()
+          : {};
+      const redact = (text: string): string => redactCredentialText(text, credentialValues);
       if (sdk !== undefined) {
         let committed: { readonly text?: string; readonly dataSummary?: string };
         try {
@@ -184,9 +191,19 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
         const text = committed.dataSummary !== undefined && committed.dataSummary !== ''
           ? `${baseText}（${committed.dataSummary}）`
           : baseText;
-        return { text: truncateText(text, env.limits.maxReceiptChars) };
+        return { text: truncateText(redact(text), env.limits.maxReceiptChars) };
       }
-      return { text: truncateText(outputText(result.output), env.limits.maxReceiptChars) };
+      return { text: truncateText(redact(outputText(result.output)), env.limits.maxReceiptChars) };
     },
   };
+}
+
+/** 把文本里出现的凭据明文替换成占位符；空值跳过。 */
+export function redactCredentialText(text: string, values: Readonly<Record<string, unknown>>): string {
+  let out = text;
+  for (const value of Object.values(values)) {
+    if (typeof value !== 'string' || value.trim() === '') continue;
+    out = out.split(value).join('（凭据已隐藏）');
+  }
+  return out;
 }
