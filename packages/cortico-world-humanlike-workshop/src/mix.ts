@@ -9,6 +9,14 @@ import { packBundle } from './pack.ts'
 
 type MixMethod = 'mixSource' | 'mixHistory' | 'mixPreview' | 'mixApply' | 'mixUndo' | 'mixExport' | 'mixArchiveHistory'
 
+export function checkMixReview(preview: ReturnType<typeof planMix>['preview'], arg: Record<string, unknown>) {
+  if (preview.manual.length && arg.reviewed !== true) throw new Error('请先核对人工检查清单。')
+  const conflicts = preview.findings.filter(item => item.needsReview).map(item => item.modules)
+  if (conflicts.length && !isDeepStrictEqual(arg.keepExclusive, conflicts)) {
+    throw new Error('请逐项选择如何处理主动联系冲突。可保留同组互斥的模块，也可返回选源只留一份。')
+  }
+}
+
 export function mixInvoke(
   paths: WorkshopPaths,
   method: MixMethod,
@@ -33,11 +41,7 @@ export function mixInvoke(
     if (!preview.previewId || preview.previewId !== arg.previewId) {
       throw new Error(preview.blockers[0] ?? '选择或来源有变化，请重新预览。')
     }
-    if (preview.manual.length && arg.reviewed !== true) throw new Error('请先核对人工检查清单。')
-    const conflicts = preview.findings.filter(item => item.needsReview).map(item => item.modules)
-    if (conflicts.length && !isDeepStrictEqual(arg.keepExclusive, conflicts)) {
-      throw new Error('请逐项选择如何处理主动联系冲突。可保留同组互斥的模块，也可返回选源只留一份。')
-    }
+    checkMixReview(preview, arg)
     return commitMix({ ...ref, beforeDigest: draft.hash, files, mapping: preview.mapping })
   } catch (error) {
     return { ok: false, code: 'E_MIX', reason: messageOf(error) }

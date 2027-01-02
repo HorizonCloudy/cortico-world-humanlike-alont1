@@ -436,7 +436,11 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
     ui.button(text, { size: 'sm', ...(primary ? { variant: 'primary' } : {}), onClick: fn });
   const note = (text) => ui.h('div', 'bd-registry-meta bd-receipt-confirm', text);
   const destination = { name: target.name, expectedHash: target.hash };
+  let fusionToken;
+  const discardFusion = token => call('mixFusion', [{ action: 'cancel', token }]).catch(() => {});
   const invalidate = () => {
+    if (fusionToken) void discardFusion(fusionToken);
+    fusionToken = undefined;
     generation += 1;
     preview.replaceChildren();
     dirty(sources.size);
@@ -548,11 +552,12 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
     if (!sources.size) return;
     const count = [...sources.values()].reduce((n, s) => n + s.modules.filter((m) => m.chosen).length, 0);
     bar.append(ui.pill(`已选 ${count} 个模块`),
-      button('预览混搭', showPreview, true),
+      button('预览混搭', () => showPreview(false), true),
+      button('辅助融合', () => showPreview(true)),
       button('清空选择', () => { sources.clear(); paint(); showOk('已清空选择，保留原稿。'); }));
   }
 
-  async function showPreview() {
+  async function showPreview(fusion) {
     if (lastMerge?.archiveId) return showError('请先备份损坏记录，或恢复记录后刷新。当前选择会保留到备份完成。');
     const choices = [];
     for (const [name, source] of sources) {
@@ -567,6 +572,12 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
     invalidate();
     const mine = generation;
     try {
+      if (fusion) {
+        const scope = await read('mixFusion', { action: 'scope', ...request });
+        if (!active() || mine !== generation) return discardFusion(scope.token);
+        fusionToken = scope.token;
+        return renderFusion(scope, mine);
+      }
       const result = await read('mixPreview', request);
       if (active() && mine === generation) renderPreview(result, request, mine);
     } catch (error) {
@@ -574,7 +585,121 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
     }
   }
 
-  function renderPreview(result, request, mine) {
+  function renderFusion(scope, mine) {
+    let busy = false;
+    let choices;
+    let comparison;
+    const alive = () => active() && generation === mine;
+    const cancel = () => { invalidate(); showOk('已取消融合，原稿未改变。'); };
+    const actions = (...items) => {
+      const row = ui.rowbar();
+      row.append(...items, button('取消融合', cancel));
+      preview.append(row);
+    };
+    const step = async (action, args, render) => {
+      if (!alive() || busy) return;
+      busy = true;
+      try {
+        const result = await read('mixFusion', { action, token: fusionToken, ...args });
+        if (!alive()) return discardFusion(result.token);
+        fusionToken = result.token;
+        preview.replaceChildren();
+        render(result);
+      } catch (error) {
+        if (alive()) showError(error);
+      } finally {
+        busy = false;
+      }
+    };
+    const list = (items) => items.join('、') || '无';
+    const trigger = (m) => `when ${JSON.stringify(m.when)} · unless ${JSON.stringify(m.unless)}`;
+    const { offer, materials } = scope;
+    preview.append(ui.h('h3', null, '第 1 步 / 共 4 步 · 范围与费用'),
+      note('将所选来源融成一个新模块。只保留基础模块的工具和依赖。手工比较不发送材料，费用为零。'));
+    if (offer) {
+      preview.append(note(`${offer.model} · 上下文 ${offer.contextWindow} token · 比较和生成各 1 次，合计上限 ${offer.maxCostPerCall * 2} ${offer.currency}`),
+        note('模型只收到下列触发条件、注入通道及你摘录的原文。生成时另发取舍和引导。请排除隐私和凭据。'));
+    } else {
+      preview.append(note('宿主未提供已授权且有费用上限的模型，本次仅用手工流程。'));
+    }
+    const excerpts = materials.map(m => {
+      preview.append(note(`${m.label} · ${trigger(m)} · inject ${list(m.inject)}`));
+      if (!offer) return;
+      const details = ui.h('details', 'bd-note');
+      details.append(ui.h('summary', null, '查看本地提示词'), note(m.prompt));
+      const field = ui.textarea({ rows: 2, value: '' });
+      field.setAttribute('aria-label', `${m.label} 摘录`);
+      preview.append(details, ui.field('允许发送的原文摘录（留空不发正文）', field));
+      return field;
+    });
+    const compare = (useModel) => step('compare', {
+      confirmed: true, useModel, excerpts: useModel ? excerpts.map(e => e.value) : [],
+    }, result => { comparison = result; showChoices(); });
+    const manual = button('确认范围，手工比较', () => compare(false), true);
+    if (offer) actions(manual, button('同意范围和费用，调用模型比较', () => compare(true)));
+    else actions(manual);
+
+    function showChoices() {
+      const { modules, opinions, findings } = comparison;
+      preview.append(ui.h('h3', null, '第 2 步 / 共 4 步 · 只读比较'),
+        note('静态证据来自已通过校验的草稿。未运行模块，不能据此判断实际效果。'));
+      modules.forEach((m, i) => {
+        const card = ui.sheet({ title: m.label });
+        if (i > 0) {
+          card.body.append(note(`与首项相比，清单${m.sameManifest ? '相同' : '不同'}，提示词${m.samePrompt ? '相同' : '不同'}。下列字段中有差异的项 · ${list(m.changed)}`));
+        }
+        card.body.append(note(`${m.file} · ${trigger(m)} · inject ${list(m.inject)}`),
+          note(`必需 ${list(m.requires)} · 弱关联 ${list(m.usesIfActive)} · 权限 ${list(m.permissions)}`),
+          note(`${m.promptFile} · ${m.prompt}`));
+        if (opinions[i]) card.body.append(note(`模型判断 · ${opinions[i]}`));
+        preview.append(card.el);
+      });
+      for (const f of findings) preview.append(note(`静态证据 · ${f.evidence}`));
+      preview.append(ui.h('h3', null, '第 3 步 / 共 4 步 · 引导与锁定'));
+      const options = modules.map((m, i) => ({ value: String(i), label: m.label }));
+      const pick = (label, index) => {
+        const input = ui.select({ value: String(index), options });
+        input.setAttribute('aria-label', label);
+        preview.append(ui.field(label, input));
+        return input;
+      };
+      const base = pick('基础模块', choices?.base ?? 0);
+      const when = pick('触发条件来源', choices?.trigger ?? 0);
+      const prompt = pick('提示词来源', choices?.prompt ?? 1);
+      const lockTrigger = ui.checkbox('锁定触发条件', { checked: choices?.lockTrigger ?? true });
+      const lockPrompt = ui.checkbox('锁定提示词原文', { checked: choices?.lockPrompt ?? !opinions.length });
+      const noNew = ui.checkbox('禁止新增权限', { checked: choices?.noNewPermissions ?? true });
+      const guide = ui.textarea({ value: choices?.guidance ?? '', rows: 2 });
+      guide.setAttribute('aria-label', '融合引导');
+      preview.append(lockTrigger.el, lockPrompt.el, noNew.el, ui.field('融合引导（手工模式只作记录）', guide));
+      actions(button('锁定并检查方案', () => {
+        choices = { base: Number(base.value), trigger: Number(when.value), prompt: Number(prompt.value),
+          lockTrigger: lockTrigger.checked, lockPrompt: lockPrompt.checked,
+          noNewPermissions: noNew.checked, guidance: guide.value };
+        return step('lock', { choices }, showPlan);
+      }, true));
+    }
+
+    const back = () => step('back', {}, showChoices);
+    function showPlan({ impact, model }) {
+      const label = i => comparison.modules[i].label;
+      preview.append(ui.h('h3', null, '第 4 步 / 共 4 步 · 生成隔离候选'),
+        note(`基础 ${label(choices.base)} → ${impact.target} · 必需 ${list(impact.requires)} · 弱关联 ${list(impact.usesIfActive)}`),
+        note(`触发 ${label(choices.trigger)}${choices.lockTrigger ? '（锁定）' : ''} · 提示词 ${label(choices.prompt)}${choices.lockPrompt ? '（锁定）' : ''}`),
+        note(`预计新增权限 ${list(impact.added)}${choices.noNewPermissions ? '（禁止新增）' : ''}`),
+        note(`引导 · ${choices.guidance || '无'}`),
+        note(model ? '开始融合将向已确认的模型发送材料、取舍和引导。' : '按取舍手工生成，不调用模型。'));
+      const generate = manual => step('generate', { start: true, manual }, ({ preview: result }) => {
+        renderPreview(result, { ...destination, action: 'adopt', token: fusionToken, confirmed: true }, mine, back);
+      });
+      const start = button('开始融合', () => generate(!model), true);
+      const revise = button('返回调整', back);
+      if (model) actions(start, button('改用手工生成', () => generate(true)), revise);
+      else actions(start, revise);
+    }
+  }
+
+  function renderPreview(result, request, mine, back) {
     const group = (title, lines, blocking = false, folded = false) => {
       if (!lines.length) return;
       const part = ui.h('details', 'bd-note');
@@ -587,10 +712,20 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
       }
       preview.append(part);
     };
-    const title = result.blockers.length ? '需要调整后再预览' : '合并预览';
+    const title = back ? '隔离候选 · 尚未写入草稿' : result.blockers.length ? '需要调整后再预览' : '合并预览';
     if (result.blockers.length) showError('还有未解决的冲突，请检查下方预览。草稿未改变。');
     else showOk('已生成预览，草稿还未改变。');
     preview.append(ui.h('h3', null, title));
+    if (back) {
+      group('文件差异', result.differences);
+      group('触发与依赖', [
+        `when ${JSON.stringify(result.when)} · unless ${JSON.stringify(result.unless)}`,
+        `必需 ${result.requires.join('、') || '无'} · 弱关联 ${result.usesIfActive.join('、') || '无'}`,
+        `权限 ${result.permissions.join('、') || '无'}`,
+      ]);
+      if (result.originalPrompt !== undefined) group('基础模块提示词', [result.originalPrompt]);
+      group('候选提示词全文', [result.prompt]);
+    }
     group('待解决', result.blockers, true);
     group('来源与目标', result.mapping.map((m) => `${m.sourceId} ${m.sourceVersion} · ${m.from} → ${m.to}`));
     group('新增权限', result.added);
@@ -608,10 +743,10 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
       const conflicts = result.findings.filter((entry) => entry.needsReview);
       const kept = new Set();
       const ready = () => reviewed && kept.size === conflicts.length;
-      const apply = button('确认合并', () => {
+      const apply = button(back ? '确认采纳' : '确认合并', () => {
         if (!ready() || mine !== generation) return;
         const keepExclusive = conflicts.map((entry) => entry.modules);
-        return write('mixApply', { ...request, previewId: result.previewId, reviewed, keepExclusive });
+        return write(back ? 'mixFusion' : 'mixApply', { ...request, previewId: result.previewId, reviewed, keepExclusive });
       }, true);
       apply.disabled = !ready();
       if (!reviewed) {
@@ -636,6 +771,7 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
       }
       row.append(apply);
     }
+    if (back) row.append(button('返回调整', back));
     row.append(button('取消预览', () => { invalidate(); showOk('已取消预览，保留原稿和本次选择。'); }));
     preview.append(row);
   }

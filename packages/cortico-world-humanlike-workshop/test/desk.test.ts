@@ -27,6 +27,7 @@ import {
 } from '../src/desk.ts';
 import client from '../webui/client.js';
 import { harness } from './helpers/harness.ts';
+import { makeFakeHost } from './helpers/fake-host.ts';
 import { templateFiles } from '../src/index.ts';
 import { filesIn, modulesOf, rpc } from './helpers/common.ts';
 import { writeDraft } from './helpers/draft.ts';
@@ -319,11 +320,7 @@ test('装订台按原件摆：把手带图标、亮位一张纸卡、右栏解�
   dom.window.close();
 });
 
-test('从宿主实际声明的装订台进入混搭，按模块选择、预览、确认、导出并整次撤销', async (t) => {
-  const h = await harness(t);
-  const dir = writeDraft(h.draftsRoot, 'desk', templateFiles('family'));
-  const before = filesIn(dir);
-  writeDraft(h.draftsRoot, 'terms', templateFiles('minimal'));
+async function openMixDesk(t: test.TestContext, h: Awaited<ReturnType<typeof harness>>) {
   const { ctx, dom, controller, root } = deskCtx(deskSnapshot(CALM));
   t.after(() => { controller.abort(); dom.window.close(); });
   const click = async (label: string) => {
@@ -339,6 +336,56 @@ test('从宿主实际声明的装订台进入混搭，按模块选择、预览�
   await openDrawer(root, content.title);
   await click('混搭');
   assert.match(root.textContent ?? '', /合入草稿「desk」/);
+  return { click, root, dom };
+}
+
+test('装订台只在两次明确确认后发出请求，模型输出按原文显示，采纳前不改草稿', async (t) => {
+  const h = await harness(t);
+  const host = makeFakeHost();
+  host.modelFacts.contextWindow = () => 8192;
+  const phases: string[] = [];
+  await h.world.start({ ...host, workshopFusion: {
+    authorized: true, maxCostPerCall: 0.5, currency: 'CNY',
+    async request({ phase, data }) {
+      phases.push(phase);
+      assert.equal(JSON.parse(data).materials[0].excerpt, '固定口风');
+      if (phase === 'generate') return { trigger: 0, prompt: '<em id="proposed">合并</em>' };
+      return [0, 1].map(() => ({ pros: '易触发', cons: '范围宽', evidence: 'when', conflicts: '重名', unknowns: '未实测' }));
+    },
+  } });
+  const dir = writeDraft(h.draftsRoot, 'desk', templateFiles('family'));
+  const before = filesIn(dir);
+  for (const name of ['first', 'second']) writeDraft(h.draftsRoot, name, templateFiles('family'));
+  const { click, root, dom } = await openMixDesk(t, h);
+  await click('添加整包');
+  await click('添加整包');
+  const id = root.querySelector<HTMLInputElement>('[aria-label="first 的 memory 目标编号"]')!;
+  id.value = 'notes';
+  id.dispatchEvent(new dom.window.Event('input'));
+  await click('辅助融合');
+  assert.match(root.textContent ?? '', /合计上限 1 CNY/);
+  root.querySelector<HTMLTextAreaElement>('[aria-label="first / memory 摘录"]')!.value = '固定口风';
+  assert.deepEqual(phases, []);
+  await click('同意范围和费用，调用模型比较');
+  assert.match(root.textContent ?? '', /模型判断/);
+  await click('锁定并检查方案');
+  assert.deepEqual(phases, ['compare']);
+  await click('开始融合');
+  assert.deepEqual(phases, ['compare', 'generate']);
+  assert.ok(root.textContent?.includes('<em id="proposed">合并</em>'));
+  assert.equal(root.querySelector('#proposed'), null);
+  assert.deepEqual(filesIn(dir), before);
+  await click('确认采纳');
+  assert.deepEqual(modulesOf(filesIn(dir)).map(m => m.id), ['memory', 'notes']);
+  assert.equal(phases.length, 2);
+});
+
+test('从宿主实际声明的装订台进入混搭，按模块选择、预览、确认、导出并整次撤销', async (t) => {
+  const h = await harness(t);
+  const dir = writeDraft(h.draftsRoot, 'desk', templateFiles('family'));
+  const before = filesIn(dir);
+  writeDraft(h.draftsRoot, 'terms', templateFiles('minimal'));
+  const { click, root } = await openMixDesk(t, h);
   await click('选择模块');
   const select = root.querySelector<HTMLInputElement>('.mix-module input[type="checkbox"]');
   assert.ok(select, root.textContent?.slice(-320));
