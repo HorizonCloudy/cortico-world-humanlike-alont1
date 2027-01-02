@@ -15,7 +15,7 @@
  * 旧文件一律保留不删。
  */
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { PACK_ID_PATTERN } from 'humanlike-playbook-schema';
 import { readJsonFile, writeJsonFile } from './io.ts';
@@ -124,16 +124,16 @@ export class ModuleStateStore implements ImplementationState {
     // #117：新键缺值时兜底读旧家族包命名空间；新文件存在时绝不读旧。
     const legacyPath = this.legacyPathOf(name);
     if (legacyPath === undefined) return undefined;
+    // 没有旧键就无需核验恢复。只查文件是否存在，避免确认前解析旧正文或暴露坏档错误。
+    if (this.recoveryFor && !statSync(legacyPath, { throwIfNoEntry: false })) return undefined;
+    // 基线缺失、损坏或删除记录不可验证仍须显式拒绝，不能当作尚未确认。
+    const recover = this.recoveryFor?.(name);
+    if (this.allowLegacyRead !== undefined && !this.allowLegacyRead()) return undefined;
     const legacy = readJsonFile(legacyPath);
     if (!legacy.ok) {
       if (legacy.missing) return undefined;
       throw new Error(legacy.reason);
     }
-    // 先跑恢复核验：基线缺失/损坏或删除记录不可验证时在此显式拒绝（fail-closed，见 #149）。
-    const recover = this.recoveryFor?.(name);
-    // 规则(c)（发起人拍板）：基线可验证但存在未确认差异时，确认前连只读也不交付旧正文
-    // （视同未建档返回 undefined，不写盘、不建目录）；acceptBaseline 确认后恢复可读。
-    if (this.allowLegacyRead !== undefined && !this.allowLegacyRead()) return undefined;
     return recover === undefined ? legacy.value : recover(legacy.value);
   }
 

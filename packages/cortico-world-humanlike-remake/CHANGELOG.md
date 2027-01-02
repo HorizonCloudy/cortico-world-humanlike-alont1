@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- #159 评审修复三件：① 常驻实例销毁来源区分——只有本次调用自己导致销毁（超时 / 取消 / 超限 / 崩溃，台账中仍登记该实例）才清计时器台账，`stop()` 与重建销毁属外部销毁，台账保留、重启按台账重建计时器；② 常驻实例内存跨会话共享写入 `docs/author-sdk.md` 与安装预览警告，包代码输出脱敏范围从「本次获准凭据」扩到该包全部已配置凭据（`credential.redactValues`），新增两会话用例钉住「A 会话写入、B 会话可读且凭据已隐藏」；③ 后台定时运行加安装警告（固定风险说明新增「常驻模块可能在后台定时运行」「常驻实例内存跨会话共享」两条），面板新增 `residentTimers` / `clearResidentTimer`（列出全部计时器与一键清除，浏览器端常驻节同步），作者文档写明「选择非阻断隔离即允许该包后台运行」。
+- #159 同批清理：删 `establishResident` 的 `usedTimer` 死逻辑与 `RESIDENT_TIMER_METHODS` 死常量；计时器判定文案统一为「入口源码提到 timers 字样（含注释与字符串）」，判定收敛到 `humanlike-playbook-schema` 的 `entryReferencesTimers` 单一来源（world 与安装预览共用）；`establishResident` 阻断分支的裸 `clearModule` 改 try 版；新增已签名计时器台账篡改 fail-closed 用例；作者文档补「计时器触发不进 pack-audit」与「后台联网预算按包每进程限速、无跨周期总量」说明。
 - #123 作者 SDK 状态两路：第 2 版 `pack.run` 工具可用 `runState: { name, access: "read" | "update" }` 绑定本模块一个已声明状态；包代码返回 `{op:"keep", text?}` 或 `{op:"replace", value}`，壳复核授权、范围、写权与旧值版本（CAS）后走原声明式状态写入路径保存，重复投递与重启重投不重复写。`context.data`（get / set / list / delete）提供每包互通的文本/JSON 档案空间，按当前谈话面五词作用域自动隔离、记录写入模块，读需 `session.read.<模块>`（A）、写需 `state.write.<模块>`（B）、删需 `data.delete.<模块>`（C 每次确认），受条数与字节硬上限约束；启动后写失败按结果未知处理、不重试。
 - #123 受审代码子进程传输：上下文改经 stdin 传入（不再放命令行 argv），在执行环境中反序列化后递归深冻结并挂载 `context.data`；子进程协议输出与包代码 stdout 分离，避免包代码 `console.log` 干扰协议解析。模型运行包代码时每次都要单独确认。已有 C 级请求的工具只确认一次。
 - #123 复核 `runState` 的数据权限、会话范围、场景和原值，防止在用户撤销权限、切换发言人或手动改值后提交旧结果。工坊可逐个修复未知键，已知字段填错时保留绑定。
@@ -17,7 +19,7 @@
 - #135 切包写入后报错时同步装订台与包列表。卸载已清空选择时提示部分完成，保留包目录和错误原因。宿主保存抛错后按磁盘配置核对是否已写入。
 - #135 迁移受阻时卸载已选包会清除保存的包名，保留手选提示。切包或卸载写入后若基线核对失败，立即同步挂载快照并保留异常。
 
-- #117 五个家族包（humanlike-memory、humanlike-social、humanlike-emotion、humanlike-corpus、humanlike-humanizer）并入默认包 `humanlike-default` 并删除原目录：模块、面板字段与用例并入默认包，panel/tests 校验继续通过第 2 版。旧状态键 `<state>/<旧家族包>/<模块>/` 在新键缺值时只读兜底；升级后先由用户确认新 `packs` 基线（`packs` 摘要变化触发确认入口），确认成功后才把旧状态一次性复制进默认包新键并保留旧档，旧键不删；标记文件 `state/.legacy-family-state-migrated.json` 保证只迁移一次、失败可续做且幂等；`remove` 同时清新旧两处。迁移不写 `config`、不更新基线，`config` 基线项只在确认处按磁盘更新。settings 旧包开关、旧授权键与 `activePack` 旧家族包名不做自动映射，需在面板重新选择/授权。
+- #117 五个家族包（humanlike-memory、humanlike-social、humanlike-emotion、humanlike-corpus、humanlike-humanizer）并入默认包 `humanlike-default` 并删除原目录：模块、面板字段与用例并入默认包，panel/tests 校验继续通过第 2 版。旧状态键 `<state>/<旧家族包>/<模块>/` 仅在新键缺值且基线已确认后只读兜底。确认前不打开或解析旧文件。升级后先由用户确认新 `packs` 基线（`packs` 摘要变化触发确认入口），确认成功后才把旧状态一次性复制进默认包新键并保留旧档，旧键不删；标记文件 `state/.legacy-family-state-migrated.json` 保证只迁移一次、失败可续做且幂等；`remove` 同时清新旧两处。迁移不写 `config`、不更新基线，`config` 基线项只在确认处按磁盘更新。settings 旧包开关、旧授权键与 `activePack` 旧家族包名不做自动映射，需在面板重新选择/授权。
 - #141 删除整份模块状态时，壳先清旧档再清新档，每次删除前都复核写权。若清除旧档后失去写权，新档会保留，恢复写权后可重试。只有默认包中的五个家族模块会回读旧档，名为 `constructor` 的普通模块也只读自己的状态。
 
 - #116 运行时只挂载当前包。面板切包由宿主保存，卸载后保持空选。移除组合编辑器及旧组合接口。原组合档只读迁移一次，回退旧版时旧档仍优先。升级与回退步骤见 README。

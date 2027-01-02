@@ -28,7 +28,7 @@ test('同一包的两个草稿仍逐项检查同名模块和每个面板键，�
 })
 
 const dictionary = (id: string) => ({
-  id, implementation: 'builtin.local_dictionary', permissions: ['dictionary.read_current_session'],
+  id, implementation: 'builtin.local_dictionary', permissions: ['dictionary.read_current_session'], callers: ['model'] as const,
 })
 
 test('同名单包工具、事件声明会挡住生成，不同模块的局部状态与共用提示词只列证据', () => {
@@ -80,7 +80,7 @@ test('预审实现相同只提示，参数按字段比较、权限和读取键�
   for (const name of ['同实现不同参数', 'builtin.local_dictionary', 'find', 'lookup', 'input', 'output', 'permissions', 'reads', 'enabledBy']) {
     assert.ok(changed[0].evidence.includes(name), name)
   }
-  const code = (id: string) => mod(id, { tools: [{ id, implementation: 'pack.run', permissions: [] }] })
+  const code = (id: string) => mod(id, { tools: [{ id, implementation: 'pack.run', permissions: [], callers: ['model'] }] })
   const mixed = analyzeMix([source('甲', [code('first')]), source('乙', [code('second')])])
   assert.equal(mixed.some(f => f.kind === 'implementation'), false)
 })
@@ -91,7 +91,7 @@ test('功能对照并排附工具描述、提示词片段和触发条件，不�
     when: ['direct_request'], unless: ['quoted_only'],
   })
   const brief = mod('brief', {
-    tools: [{ id: 'notes', description: '查询简要笔记', permissions: [], actions: [{ type: 'expression', text: '简明' }] }],
+    tools: [{ id: 'notes', description: '查询简要笔记', permissions: [], callers: ['model'], actions: [{ type: 'expression', text: '简明' }] }],
     when: { any: ['always'] },
   })
   const a = { ...source('甲', [formal]), files: [{ path: formal.prompt, text: '列出出处。' }] }
@@ -116,7 +116,7 @@ test('只列真实的写入和发出事件，读取集合不算写入，不同�
       transitions: [{ id: 'seal', from: 'start', to: 'done', actions: [{ type: 'collection', collection: 'entries', op: 'remove' }] }],
     },
     tools: [{
-      id: 'add_' + id, description: '记录新条目', permissions: [], actions: [
+      id: 'add_' + id, description: '记录新条目', permissions: [], callers: ['model'], actions: [
         { type: 'emit', event: id + '.added', payload: {} },
         { type: 'collection', collection: 'references', op: 'list' },
       ],
@@ -219,7 +219,7 @@ test('同实现的启动策略和依赖有差异时，列出实际差异', () =>
 
 test('同一来源选入的主动工具改组后可能重复登记。仅附带权限的时钟单独列出', () => {
   const contact = (id: string) => mod(id, { tools: [{
-    id: 'contact_' + id, implementation: 'builtin.proactive_intent', permissions: ['proactive.contact'],
+    id: 'contact_' + id, implementation: 'builtin.proactive_intent', permissions: ['proactive.contact'], callers: ['model'],
   }] })
   const target = source('已有', [mod('other')])
   const a = contact('first')
@@ -227,7 +227,7 @@ test('同一来源选入的主动工具改组后可能重复登记。仅附带�
   const warnings = analyzeMix([target, source('来自同一份草稿', [a, b])])
   assert.ok(warnings.some(f => f.blocking && f.kind === 'effect' && /重复登记/.test(f.evidence)))
   const clock = mod('watch', { tools: [
-    { id: 'now', implementation: 'builtin.clock_now', permissions: ['session.read.clock', 'proactive.contact'] },
+    { id: 'now', implementation: 'builtin.clock_now', permissions: ['session.read.clock', 'proactive.contact'], callers: ['model'] },
   ] })
   const separate = analyzeMix([source('已有', [a]), source('来源', [clock])])
   assert.deepEqual(separate.filter(f => f.blocking), [])

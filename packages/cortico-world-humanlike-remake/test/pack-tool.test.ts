@@ -184,6 +184,15 @@ test('参数超过模块降低后的字节上限：确定失败，允许换新 o
   const { after } = await authorizeAndExec(h, MODULE, 'double', { amount: 1234567890 });
   assert.match(after, /参数不合法/);
   assert.match(after, /超过上限 16/);
+
+  const retry = (operationId: string, amount: number) =>
+    callExec(h.world, execArgs(MODULE, 'double', { amount }, { operationId }), SESSION_A);
+  // {"amount":12345} 正好 16 字节，沿用刚才的确认。真正执行后下一次仍要重新确认。
+  const corrected = await retry('op-corrected', 12345);
+  assert.match(textOf(corrected), /double:12345:true/);
+  const next = await retry('op-again', 5);
+  assert.doesNotMatch(textOf(next), /double:5:true/);
+  assert.match(textOf(next), /确认/);
 });
 
 test('回执按模块降低后的字符上限截断', async (t) => {

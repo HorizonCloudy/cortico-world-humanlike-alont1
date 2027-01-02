@@ -16,11 +16,11 @@ const MODULE_KEYS = [
   'reads', 'credentials', 'requires', 'startup', 'group', 'usesIfActive',
   'code', 'ui', 'uiScript', 'state', 'collections', 'rules', 'ruleLimits',
   'machine', 'machineLimits', 'events', 'eventLimits', 'timeRules', 'timeLimits', 'tools',
-  'toolLimits', 'recommendedTimeoutMs', 'uiView', 'uiLimits',
+  'toolLimits', 'recommendedTimeoutMs', 'run', 'network', 'model', 'uiView', 'uiLimits',
 ] satisfies (keyof ModuleManifest)[]
 
 const BINDING_KEYS = [
-  'id', 'implementation', 'permissions', 'input', 'output', 'runState',
+  'id', 'implementation', 'permissions', 'callers', 'input', 'output', 'runState',
 ] satisfies (keyof ToolBinding)[]
 
 const PANEL_FIELD_KEYS = [

@@ -29,6 +29,7 @@ import {
   bundleText,
   classifyFile,
   documentRecord,
+  entryReferencesTimers,
   fileManifestText,
   formatPackMeta,
   listOf,
@@ -683,6 +684,7 @@ export class PackManager {
     // 受审代码门禁：签名、信任与安装预览都在这里接进同一条管线。
     let reviewed: ReviewedContent | undefined;
     let reviewSummary: PackReviewSummary | undefined;
+    let reviewWarnings: readonly string[] = [];
     if (bundle === undefined) {
       // 目录来源没有可验证的清单与签名：含代码/脚本就拒绝，纯数据照旧。
       if (runnable.length > 0) {
@@ -742,6 +744,24 @@ export class PackManager {
           validation.modules.flatMap((module) => module.tools.flatMap((tool) => tool.permissions)),
         ),
       ];
+      // 模型与联网能力声明 + 常驻模块（#124 / #159 P1-3）：安装预览必须醒目列出（壳固定文案）。
+      // 常驻判定与壳侧 runModeOf 同源：显式 run: resident，或未声明时入口源码提到 timers。
+      const isResidentModule = (module: { readonly id: string; readonly run?: string; readonly code?: string }): boolean => {
+        if (module.run === 'resident') return true;
+        if (module.run !== undefined || module.code === undefined) return false;
+        const source = files.find((file) => file.path === module.code)?.text;
+        return source !== undefined && entryReferencesTimers(source);
+      };
+      const capabilityModules = validation.modules
+        .filter((module) => (module.network?.length ?? 0) > 0 || module.model === true || isResidentModule(module))
+        .map((module) => ({
+          moduleId: module.id,
+          ...(module.network === undefined || module.network.length === 0
+            ? {}
+            : { network: module.network }),
+          ...(module.model === true ? { model: true } : {}),
+          ...(isResidentModule(module) ? { resident: true as const } : {}),
+        }));
       const preview = installPreview({
         packId: validation.playbook.id,
         version: validation.playbook.version,
@@ -752,7 +772,9 @@ export class PackManager {
         trust: reviewed.trust,
         isolation,
         ...(recommendedTimeouts.length === 0 ? {} : { recommendedTimeouts }),
+        ...(capabilityModules.length === 0 ? {} : { capabilities: capabilityModules }),
       });
+      reviewWarnings = preview.warnings;
       reviewSummary = {
         signature: reviewed.signature,
         trust: reviewed.trust,
@@ -888,6 +910,8 @@ export class PackManager {
                         `${reviewSummary.isolation.changed ? '；包内容变了，旧选择作废' : ''}`,
                     ]),
               ]),
+          // 预览警告（含模型/联网等壳固定风险文案）也放进可见摘要，不只藏在折叠的预览全文里。
+          ...reviewWarnings.map((warning) => `注意：${warning}`),
           ...diffLines(permissionDiff),
           ...grantMigrationLines(grantMigration),
           `确认令牌：${confirmToken}`,

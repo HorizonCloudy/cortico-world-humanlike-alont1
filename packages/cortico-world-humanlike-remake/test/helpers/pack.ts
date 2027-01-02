@@ -8,6 +8,8 @@ export interface ToolFixture {
   /** 有它就是实现绑定；没有就是声明式工具（#54）。 */
   readonly implementation?: string;
   readonly permissions?: readonly string[];
+  /** 调用方（#120）：缺省不写，由校验器归一化为 ['model']。 */
+  readonly callers?: readonly string[];
   readonly input?: Record<string, unknown>;
   /** pack.run 的受控状态替换绑定（#123）：原样写进实现绑定。 */
   readonly runState?: Record<string, unknown>;
@@ -48,6 +50,12 @@ export interface ModuleFixture {
   readonly toolLimits?: Readonly<Record<string, number>>;
   /** 作者推荐的运行时限（#124，毫秒）：只可缩短默认 10 秒。 */
   readonly recommendedTimeoutMs?: number;
+  /** 联网能力（#124）：主机允许清单 + 每主机用途；原样写进模块清单。 */
+  readonly network?: readonly { readonly host: string; readonly purpose: string }[];
+  /** 模型代理能力（#124）：写 `model: true` 声明。 */
+  readonly model?: boolean;
+  /** 运行模式（#124）：写 `run: once | resident`。 */
+  readonly run?: 'once' | 'resident';
   readonly rules?: readonly Record<string, unknown>[];
   /** 模块事件（#57）与事件上限：原样写进模块清单。 */
   readonly events?: Readonly<Record<string, unknown>>;
@@ -113,6 +121,7 @@ function toolYaml(tool: ToolFixture): string[] {
     `  - id: ${tool.id}`,
     `    permissions: [${(tool.permissions ?? ['dictionary.read_current_session']).join(', ')}]`,
   ];
+  if (tool.callers !== undefined) lines.push(`    callers: [${tool.callers.join(', ')}]`);
   // 有 actions 才是声明式工具；否则仍是实现绑定（缺省绑本地词典，保持旧夹具语义）。
   if (tool.actions !== undefined) {
     lines.push(`    description: ${JSON.stringify(tool.description ?? `工具 ${tool.id}`)}`);
@@ -149,6 +158,9 @@ function moduleYaml(module: ModuleFixture): string {
     ...(module.eventLimits === undefined ? [] : [`eventLimits: ${JSON.stringify(module.eventLimits)}`]),
     ...(module.toolLimits === undefined ? [] : [`toolLimits: ${JSON.stringify(module.toolLimits)}`]),
     ...(module.recommendedTimeoutMs === undefined ? [] : [`recommendedTimeoutMs: ${module.recommendedTimeoutMs}`]),
+    ...(module.network === undefined ? [] : [`network: ${JSON.stringify(module.network)}`]),
+    ...(module.model === true ? ['model: true'] : []),
+    ...(module.run === undefined ? [] : [`run: ${module.run}`]),
     ...(module.uiView === undefined ? [] : [`uiView: ${JSON.stringify(module.uiView)}`]),
     ...(module.uiLimits === undefined ? [] : [`uiLimits: ${JSON.stringify(module.uiLimits)}`]),
     ...(module.machine === undefined ? [] : [`machine: ${JSON.stringify(module.machine)}`]),

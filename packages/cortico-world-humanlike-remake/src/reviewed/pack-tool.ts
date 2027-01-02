@@ -27,7 +27,14 @@ import { ImplementationArgError } from '../implementations/shared.ts';
 import { IndeterminateExecutionError } from '../operation-journal.ts';
 import type { RegisteredImplementation } from '../registry.ts';
 import { resolveReviewedEntry, reviewedContext } from './entry.ts';
-import { reviewedFilesProblem, runReviewed, type ReviewedDataSpec } from './isolation.ts';
+import type { CapabilityPortRuntime, CapabilityUsage } from './capability-ports.ts';
+import {
+  reviewedFilesProblem,
+  runReviewed,
+  type ReviewedDataSpec,
+  type RunReviewedOptions,
+  type RunReviewedResult,
+} from './isolation.ts';
 
 /** 壳为 pack.run 工具注入的 SDK 端口：启动前准备快照、启动后复核提交（#123）。 */
 export interface PackCodeSdkPorts {
@@ -72,6 +79,8 @@ interface PackCodeToolEnv {
     readonly allowed: boolean;
     readonly reason: string;
     readonly read: () => Readonly<Record<string, unknown>>;
+    /** 回执脱敏（#159 P1）：该包全部已配置凭据（不只本次获准的键）——常驻内存跨会话保留，撤销后回显也要脱敏。 */
+    readonly redactValues: () => Readonly<Record<string, unknown>>;
   };
   readonly limits: ToolLimits;
   /** 每次调用都重查隔离选择：用户可能在确认授权期间改了级别。 */
@@ -85,6 +94,60 @@ interface PackCodeToolEnv {
   readonly signal?: AbortSignal;
   /** 由 World 按当次 exec 授权与作用域注入的 runState / data 端口。 */
   readonly sdk?: PackCodeSdkPorts;
+  /**
+   * 模型与联网（#124 / #75 §2）：可选能力、默认阻断。
+   * - declared* 表示模块清单声明了该能力；allowed* 是用户对这个包版本的显式允许；
+   * - 声明了但未允许 → 预检确定失败（不启动包代码）；
+   * - 声明了模型且已允许但 modelAvailable=false → 预检确定失败（宿主没有模型端口）；
+   * - runtime 只在声明且允许时由 World 提供（带端口调用与本次运行用量）。
+   */
+  readonly capabilities?: PackCodeCapabilities;
+  /**
+   * 常驻模块的执行器（#124 / #75 §3）：世界把工具调用交给常驻实例复用；
+   * 缺省（一次性模块）走 runReviewed 新建执行环境。
+   */
+  readonly runner?: (options: RunReviewedOptions) => Promise<RunReviewedResult>;
+}
+
+/** 模块清单声明与用户允许的合成视图。 */
+export interface PackCodeCapabilities {
+  readonly declaredNetwork: boolean;
+  readonly declaredModel: boolean;
+  readonly allowedNetwork: boolean;
+  readonly allowedModel: boolean;
+  /** 宿主是否提供模型端口（host.cognition 可用）。 */
+  readonly modelAvailable: boolean;
+  /** 声明且允许的端口运行时；未声明或未允许时缺席。 */
+  readonly runtime?: CapabilityPortRuntime;
+}
+
+/** 本次运行的能力用量摘要（没有调用时为 undefined）；写进回执，不记提示词与返回正文。 */
+export function capabilityUsageSummary(usage: CapabilityUsage | undefined): string | undefined {
+  if (usage === undefined) return undefined;
+  const parts: string[] = [];
+  if (usage.networkCalls > 0) parts.push(`联网 ${usage.networkCalls} 次`);
+  if (usage.modelCalls > 0) {
+    parts.push(
+      `模型调用 ${usage.modelCalls} 次（发送 ${usage.modelRequestChars} 字，返回 ${usage.modelResponseChars} 字）`,
+    );
+  }
+  return parts.length === 0 ? undefined : parts.join('；');
+}
+
+/**
+ * 回执正文 + 用量摘要：正文单独截断，为摘要预留位置（总码点数不超过上限）。
+ * 摘要本身比上限还长时只保留摘要（截断），不退化成只有正文。
+ */
+export function receiptTextWithUsage(
+  redactedText: string,
+  usage: string | undefined,
+  maxChars: number,
+): string {
+  if (usage === undefined) return truncateText(redactedText, maxChars);
+  const suffix = `（${usage}）`;
+  const suffixPoints = [...suffix].length;
+  if (suffixPoints >= maxChars) return truncateText(suffix, maxChars);
+  return `${truncateText(redactedText, maxChars - suffixPoints)}${suffix}`;
 }
 
 /** 运行时限的三个来源（#124）：默认看 10 秒、用户可调、作者推荐值只可缩短、宿主剩余是硬上限。 */
@@ -156,6 +219,26 @@ function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, u
     return { ok: false, reason: credential.reason };
   }
 
+  // 模型与联网（#124 / #75 §2）：可选能力、默认阻断。未获用户显式允许前不启动包代码。
+  const caps = env.capabilities;
+  if (caps !== undefined) {
+    if (caps.declaredNetwork && !caps.allowedNetwork) {
+      return {
+        ok: false,
+        reason: '模块声明了联网能力：默认阻断，需用户在授权面板显式允许后才生效；未启动包代码',
+      };
+    }
+    if (caps.declaredModel && !caps.allowedModel) {
+      return {
+        ok: false,
+        reason: '模块声明了模型代理能力：默认阻断，需用户在授权面板显式允许后才生效；未启动包代码',
+      };
+    }
+    if (caps.declaredModel && caps.allowedModel && !caps.modelAvailable) {
+      return { ok: false, reason: '宿主未提供模型端口（host.cognition 不可用）：未启动包代码' };
+    }
+  }
+
   const resolved = resolveReviewedEntry(env.packDir, env.codeFile, { kind: 'code' });
   if (!resolved.ok) return { ok: false, reason: resolved.reason };
 
@@ -171,6 +254,7 @@ function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, u
       ? { credential: credential.read() }
       : {}),
   });
+  const runtime = caps?.runtime;
   const options = {
     level: choice.level,
     entry: resolved.entry,
@@ -180,6 +264,17 @@ function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, u
     timeoutMs,
     ...(env.signal === undefined ? {} : { signal: env.signal }),
     ...(pre !== undefined ? { dataPort: pre.dataPort } : {}),
+    ...(runtime === undefined ||
+    (runtime.spec.network !== true && runtime.spec.model !== true && runtime.spec.timers !== true)
+      ? {}
+      : {
+          ports: {
+            network: runtime.spec.network === true,
+            model: runtime.spec.model === true,
+            timers: runtime.spec.timers === true,
+            call: runtime.call,
+          },
+        }),
   };
   const problem = reviewedFilesProblem(options);
   if (problem !== undefined) return { ok: false, reason: problem };
@@ -207,17 +302,25 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
       const pre = preflightPackCode(env, args);
       if (!pre.ok) return { text: pre.reason, failed: true };
 
-      const result = await runReviewed(pre.options);
+      // 能力用量摘要（#124）：本次运行的联网/模型调用次数与字数，计入回执与结果未知报告。
+      // 启动后任何结局都取一次：调用过模型再抛错也不能丢掉用量。
+      const usage = () => capabilityUsageSummary(env.capabilities?.runtime?.usage());
+      const indeterminate = (report: string): IndeterminateExecutionError => {
+        const summary = usage();
+        return new IndeterminateExecutionError(summary === undefined ? report : `${report}（${summary}）`);
+      };
+      const result = await (env.runner ?? runReviewed)(pre.options);
       const sdk = env.sdk;
       // 启动前就取消（宿主在预检与启动之间中止）：包代码从未运行，按确定失败收尾（#124）。
       if (!result.ran && result.cancelledBeforeStart === true) return { text: result.reason, failed: true };
-      if (!result.ran) throw new IndeterminateExecutionError(result.reason);
+      // 执行前就确定没启动（如常驻实例已销毁）：同样按确定失败收尾，不记未知。
+      if (!result.ran && result.notStarted === true) return { text: result.reason, failed: true };
+      if (!result.ran) throw indeterminate(result.reason);
       // 凭据不进回执（#75/#124）：模块自己把凭据明文回进输出时，壳按精确串脱敏。
+      // 脱敏范围是该包全部已配置凭据（#159 P1）：常驻实例内存跨会话保留，上次获准的凭据
+      // 在本次未获准（或已撤销）时也会被模块变量带回输出——按包脱敏才堵得住明文落 receipts.json。
       // （编码绕过属模块自担；这里堵的是最直接的明文落 receipts.json 通道。）
-      const credentialValues =
-        env.credential !== undefined && env.credential.keys.length > 0 && env.credential.allowed
-          ? env.credential.read()
-          : {};
+      const credentialValues = env.credential?.redactValues() ?? {};
       const redact = (text: string): string => redactCredentialText(text, credentialValues);
       if (sdk !== undefined) {
         let committed: { readonly text?: string; readonly dataSummary?: string };
@@ -227,18 +330,25 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
             ...(result.dataOps === undefined ? {} : { dataOps: result.dataOps }),
           });
         } catch (error) {
-          if (error instanceof IndeterminateExecutionError) throw error;
-          throw new IndeterminateExecutionError(
-            error instanceof Error ? error.message : String(error),
+          throw indeterminate(
+            error instanceof IndeterminateExecutionError
+              ? error.report
+              : error instanceof Error
+                ? error.message
+                : String(error),
           );
         }
         const baseText = committed.text ?? outputText(result.output);
         const text = committed.dataSummary !== undefined && committed.dataSummary !== ''
           ? `${baseText}（${committed.dataSummary}）`
           : baseText;
-        return { text: truncateText(redact(text), env.limits.maxReceiptChars) };
+        return {
+          text: receiptTextWithUsage(redact(text), usage(), env.limits.maxReceiptChars),
+        };
       }
-      return { text: truncateText(redact(outputText(result.output)), env.limits.maxReceiptChars) };
+      return {
+        text: receiptTextWithUsage(redact(outputText(result.output)), usage(), env.limits.maxReceiptChars),
+      };
     },
   };
 }

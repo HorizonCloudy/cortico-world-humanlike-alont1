@@ -30,13 +30,22 @@ export const BASELINE_ITEMS = [
   'receipts',
   'guard',
   'isolation',
+  'capabilities',
+  'flowConsent',
   'trust',
   'proactive',
   'suppression',
   'audit',
   'packs',
 ] as const;
-export type BaselineItem = (typeof BASELINE_ITEMS)[number];
+export type BaselineItem = (typeof BASELINE_ITEMS)[number]
+
+/**
+ * 旧版本写下的基线文件没有这些后加的条目：升级后首次启动时，若对应状态文件本来就不存在
+ * （当前摘要为 missing），按一致处理并把 missing 补进内存 items；状态文件已存在却没有
+ * 基线记录时仍报异常。条目写入磁盘后按普通条目比对。
+ */
+export const BASELINE_LATE_ITEMS: readonly BaselineItem[] = ['flowConsent'];
 
 export const BASELINE_ITEM_TITLES: Readonly<Record<BaselineItem, string>> = {
   config: 'worlds 配置段',
@@ -46,6 +55,8 @@ export const BASELINE_ITEM_TITLES: Readonly<Record<BaselineItem, string>> = {
   receipts: '回执账本 receipts.json',
   guard: '防护计数 guard.json',
   isolation: '隔离级别 isolation.json',
+  capabilities: '能力允许表 capabilities.json',
+  flowConsent: '自动运行包代码的事前明示 flow-consent.json',
   trust: '作者公钥信任锚 reviewed-trust.json',
   proactive: '主动联系台账 proactive.json',
   suppression: '删除抑制表 suppression.json',
@@ -61,6 +72,9 @@ const BASELINE_ITEM_HINTS: Readonly<Record<BaselineItem, string>> = {
   receipts: '回执可能由工具、人工核对或删除脱敏更新。若变更不在预期内，请检查回执、核对记录和运行日志。',
   guard: '防护计数只应由本 World 累加；计数被改过说明数据目录可能被别人写过。',
   isolation: '隔离级别只应由你在面板选择；不是你的选择就先停用包，再重建基线。',
+  capabilities: '联网/模型能力允许只应由你在授权面板显式选择；不是你点的允许就先停用包，再重建基线。',
+  flowConsent:
+    '自动运行包代码的事前明示只应由你在授权面板确认或撤销；不是你做的就先检查 flow-consent.json，再重建基线。',
   trust: '作者公钥信任锚变了：先核对指纹，不是你的确认就不要重建基线。',
   proactive: '主动联系台账只应由调度器写入；不是你的操作就先检查待发意图。',
   suppression:
@@ -227,9 +241,16 @@ export class StartupBaseline {
     }
 
     const differences: BaselineDifference[] = [];
+    const items: Record<BaselineItem, string> = { ...file.items };
     for (const item of BASELINE_ITEMS) {
-      const before = typeof file.items[item] === 'string' ? file.items[item] : '缺记录';
+      const recorded = typeof file.items[item] === 'string' ? file.items[item] : undefined;
       const after = this.safeCompute(item);
+      // 旧基线没有后加的条目：状态文件本来就不存在（missing）才算一致，并补进内存 items。
+      if (recorded === undefined && BASELINE_LATE_ITEMS.includes(item) && after === 'missing') {
+        items[item] = after;
+        continue;
+      }
+      const before = recorded ?? '缺记录';
       if (before !== after) {
         differences.push({ item, before, after, hint: BASELINE_ITEM_HINTS[item] });
       }
@@ -248,7 +269,7 @@ export class StartupBaseline {
     this.current = {
       state: 'ok',
       checkedAt: now.toISOString(),
-      items: { ...file.items },
+      items,
     };
     return this.current;
   }
