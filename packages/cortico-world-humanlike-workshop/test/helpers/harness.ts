@@ -7,6 +7,7 @@ import type { TestContext } from 'node:test';
 import type { ToolCallContext, ToolDef, ToolOutcome } from 'cortico/core/types.ts';
 import { HumanlikeWorkshopWorld } from '../../src/index.ts';
 import type { DeveloperSecrets, IdentityOptions } from '../../src/index.ts';
+import type { MixModelPort } from '../../src/mix-assist.ts';
 import {
   HUMANLIKE_WORKSHOP_LOGIN_DEFAULTS,
   type HumanlikeWorkshopLoginSection,
@@ -36,6 +37,8 @@ export interface HarnessOptions {
   loginRuntime?: LoginRuntimeOptions;
   /** 开发者模式的密钥端口（默认没有：签名入口应明确拒绝）。 */
   secrets?: DeveloperSecrets;
+  /** 宿主提供、明确授权的模型端口（#127 四步闸；默认没有：全程手工路径）。 */
+  model?: MixModelPort;
 }
 
 export async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Harness> {
@@ -54,6 +57,7 @@ export async function harness(t: TestContext, options: HarnessOptions = {}): Pro
     ...(options.identity === undefined ? {} : { identity: options.identity }),
     ...(options.loginRuntime === undefined ? {} : { login: options.loginRuntime }),
     ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
+    ...(options.model === undefined ? {} : { model: options.model }),
   });
   t.after(async () => {
     await world.stop();

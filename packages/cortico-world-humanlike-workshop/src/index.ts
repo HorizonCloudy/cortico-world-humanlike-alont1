@@ -60,6 +60,7 @@ export type {
   SourceRead,
 } from './developer.ts';
 export { readPackMeta, writePackMeta } from './pack-meta.ts';
+export type { MixModelPort } from './mix-assist.ts';
 export { readDraft } from './draft.ts';
 export { measureText, previewPack } from './preview.ts';
 export { renderPreview } from './preview-render.ts';

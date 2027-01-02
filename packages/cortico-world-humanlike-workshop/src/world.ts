@@ -74,6 +74,7 @@ import {
   saveDraftForm,
 } from './editor.ts'
 import { mixInvoke } from './mix.ts'
+import { mixAssistInvoke, type MixModelPort } from './mix-assist.ts'
 import {
   DEVELOPER_ERROR_CODES,
   logEntry,
@@ -469,6 +470,11 @@ export interface HumanlikeWorkshopOptions {
    * 省略时签名入口明确拒绝，不生成默认密钥。
    */
   readonly secrets?: DeveloperSecrets;
+  /**
+   * 宿主提供、明确授权的模型入口（#127 四步闸）：工坊不自己选模型。
+   * 省略时四步闸全程走手工路径（第 1 步跳过、第 2 步静态证据、第 4 步机械生成）。
+   */
+  readonly model?: MixModelPort;
 }
 
 export class HumanlikeWorkshopWorld implements World {
@@ -1600,6 +1606,13 @@ export class HumanlikeWorkshopWorld implements World {
       case 'mixUndo':
       case 'mixExport':
         return mixInvoke(paths, method, argRecord(args[0]), () => this.authorIdentity().author);
+      case 'mixAssistScope':
+      case 'mixAssistCompare':
+      case 'mixAssistLock':
+      case 'mixAssistGenerate':
+      case 'mixAssistAdopt':
+        // #127 四步闸：异步（模型端口是 Promise）；外层 invoke 是 async，返回值会被 await。
+        return mixAssistInvoke(paths, this.opts.model, method, argRecord(args[0]), () => this.authorIdentity().author);
       case 'read': {
         const arg = argRecord(args[0]);
         if (arg === undefined) return editorArgFailure('read 的参数是 [{ name }]');
