@@ -19,11 +19,15 @@ import {
   BUNDLE_FORMAT_VERSION,
   WORKER_ISOLATION_NOTICE,
   bundleManifestText,
+  packContentHash,
   parseBundle,
   verifyBundleSignature,
 } from 'humanlike-playbook-schema'
 import type { Bundle, PackFile } from 'humanlike-playbook-schema'
+import { AuthorizationLedger, PackManager } from '../../cortico-world-humanlike-remake/src/index.ts'
 import { reviewedContext } from '../../cortico-world-humanlike-remake/src/reviewed/entry.ts'
+import { PendingStore } from '../../cortico-world-humanlike-remake/src/pending.ts'
+import { TrustStore } from '../../cortico-world-humanlike-remake/src/reviewed/trust.ts'
 import { DESK_PANEL_ID } from '../src/desk.ts'
 import { prepareBundle } from '../src/bundle-pipeline.ts'
 import { SIGNING_SECRET_NAME, templateFiles } from '../src/index.ts'
@@ -31,7 +35,7 @@ import type { DeveloperSecrets } from '../src/index.ts'
 import { harness } from './helpers/harness.ts'
 import type { Harness } from './helpers/harness.ts'
 import { writeDraft } from './helpers/draft.ts'
-import { rootText, rpc } from './helpers/common.ts'
+import { filesIn, rootText, rpc } from './helpers/common.ts'
 
 interface RpcFailure {
   ok: false
@@ -43,17 +47,23 @@ interface RpcFailure {
 interface FakeSecrets {
   readonly store: Map<string, string>
   readonly writes: Array<{ name: string; value: string }>
+  readonly reads: Array<{ name: string }>
   readonly port: DeveloperSecrets
 }
 
 function fakeSecrets(initial: Record<string, string> = {}): FakeSecrets {
   const store = new Map(Object.entries(initial))
   const writes: Array<{ name: string; value: string }> = []
+  const reads: Array<{ name: string }> = []
   return {
     store,
     writes,
+    reads,
     port: {
-      secret: (name) => store.get(name) ?? '',
+      secret: (name) => {
+        reads.push({ name })
+        return store.get(name) ?? ''
+      },
       storeSecret: (name, value) => {
         writes.push({ name, value })
         store.set(name, value)
@@ -582,4 +592,92 @@ test('日志：allowedRoot 内指向 .env 的符号链接也拒绝', async (t) =
   assert.equal(result.external[0]?.ok, false)
   assert.equal(result.external[0]?.code, 'E_DEV_LOG_FILE')
   assert.equal(JSON.stringify(result).includes('top-secret-value'), false)
+})
+
+/* ── 8. #126 端到端：混搭带代码的草稿只能经签名出口安装 ───────── */
+
+/** 混搭来源：单模块 grow 声明 code 与 pack.run 工具，能过正式校验。 */
+function mixCodeSource(): PackFile[] {
+  return [
+    {
+      path: 'playbook.yaml',
+      text: "id: code-src\nversion: '0.1.0'\nschemaVersion: 2\nhostApi: 6\nmodules: [modules/grow/module.yaml]\ncode: [grow.mjs]\n",
+    },
+    {
+      path: 'modules/grow/module.yaml',
+      text: 'id: grow\nwhen: [always]\nunless: []\ninject: [static_prefix]\nprompt: modules/grow/prompt.md\ncode: grow.mjs\ntools:\n  - id: grow_run\n    implementation: pack.run\n    permissions: []\n',
+    },
+    { path: 'modules/grow/prompt.md', text: '原文。\n' },
+    { path: 'grow.mjs', text: "import { randomBytes } from 'node:crypto'\nexport const run = () => randomBytes(4)\n" },
+  ]
+}
+
+/** 壳侧 PackManager：与 remake 的导入测试同一套搭法；省略 clock，用真实时钟。 */
+function shellManager(dataDir: string): PackManager {
+  const root = join(dataDir, 'humanlike-remake')
+  return new PackManager({
+    packageDir: join(root, 'package'),
+    dataDir,
+    ledger: new AuthorizationLedger(join(root, 'settings.json'), () => undefined, { enablementId: () => 'enablement-1' }),
+    pending: new PendingStore(join(root, 'pending.json'), () => undefined, { enablementId: () => 'enablement-1' }),
+    assertWritable: () => undefined,
+  })
+}
+
+test('混搭出带代码的草稿：混搭全程不碰密钥，无签名出口拒绝；签名后壳确认新公钥才安装', async (t) => {
+  const secrets = fakeSecrets({ [SIGNING_SECRET_NAME]: PRIVATE_PEM })
+  const h = await harness(t, { secrets: secrets.port })
+  writeDraft(h.draftsRoot, 'code-src', mixCodeSource())
+  const dir = writeDraft(h.draftsRoot, 'desk', templateFiles('family'))
+  const mix = (method: string, payload: object) => rpc(h.world, 'editor')(method, [payload]) as Promise<Record<string, any>>
+
+  // 混搭预览、确认与被拒的无签名导出都不读、不写宿主密钥柜。
+  const source = await mix('mixSource', { name: 'code-src' })
+  assert.equal(source.ok, true, source.reason)
+  const request = {
+    name: 'desk', expectedHash: packContentHash(filesIn(dir)),
+    sources: [{ name: 'code-src', hash: source.hash, kind: 'module', selections: [{ from: 'grow', to: 'bloom' }] }],
+  }
+  const preview = await mix('mixPreview', request)
+  assert.equal(preview.ok, true, preview.reason)
+  assert.deepEqual(preview.blockers, [])
+  const applied = await mix('mixApply', { ...request, previewId: preview.previewId, reviewed: true })
+  assert.equal(applied.ok, true, applied.reason)
+  const refused = await mix('mixExport', { name: 'desk', expectedHash: applied.digest })
+  assert.equal(refused.ok, false)
+  assert.match(refused.reason, /签名并打包/)
+  assert.deepEqual(secrets.reads, [], '混搭期间不读密钥')
+  assert.deepEqual(secrets.writes, [], '混搭期间不写密钥')
+
+  // 签名（不带 out）：密钥只经宿主密钥柜；产物 bundle 的签名公钥就是工坊密钥的公钥。
+  const signed = (await rpc(h.world, 'developer')('sign', [{ name: 'desk' }])) as Record<string, any>
+  assert.equal(signed.ok, true, signed.reason)
+  assert.ok(secrets.reads.length > 0, '签名经宿主密钥柜读密钥')
+  const parsed = parseBundle(signed.text)
+  assert.equal(parsed.ok, true, parsed.ok ? '' : parsed.reason)
+  if (!parsed.ok) return
+  assert.equal(parsed.bundle.manifest.signature?.publicKey, signed.publicKey)
+
+  // 壳侧同一份文本：无签名版本按 unsigned-code 拒；签名版本新公钥先拒、确认后可安装并固定信任。
+  const manager = shellManager(h.dataDir)
+  const unsigned = prepareBundle({ files: filesIn(dir), author: 'workshop-tester', action: '导出' })
+  assert.equal(unsigned.ok, true, unsigned.ok ? '' : JSON.stringify(unsigned))
+  if (unsigned.ok) {
+    const noSignature = await manager.planImport({ kind: 'paste', text: unsigned.prepared.text })
+    assert.equal(noSignature.ok, false)
+    if (!noSignature.ok) assert.equal(noSignature.code, 'unsigned-code')
+  }
+  const newKey = await manager.planImport({ kind: 'paste', text: signed.text })
+  assert.equal(newKey.ok, false)
+  if (!newKey.ok) assert.equal(newKey.code, 'untrusted-key')
+  const confirmed = await manager.planImport({ kind: 'paste', text: signed.text }, { acceptNewKey: true })
+  assert.equal(confirmed.ok, true, confirmed.ok ? '' : confirmed.reason)
+  if (!confirmed.ok) return
+  const review = confirmed.proposal.review
+  assert.equal(review?.signature, 'valid')
+  assert.equal(review?.trust, 'new')
+  assert.equal(review?.publicKey, signed.publicKey, '两边都是 SPKI PEM；指纹口径不同，不比')
+  const install = manager.apply(confirmed.proposal, confirmed.proposal.confirmToken)
+  assert.equal(install.ok, true, install.ok ? '' : install.reason)
+  assert.deepEqual(new TrustStore(h.dataDir).anchors(), { [signed.id]: signed.publicKey })
 })

@@ -456,7 +456,7 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
   body.append(
     ui.h('h4', null, `合入草稿「${target.name}」`),
     note('先把来源包导入为其他草稿。添加整包会选中所有模块，可逐项去掉。最多选择 32 份来源。'),
-    note('只合入纯数据模块。来源的全局提示、定时任务、使用者设置、凭据和授权都不会带入。'),
+    note('可以选纯数据模块，也可以选带代码 / 界面的模块（文件随模块带入；合并后须到开发者模式签名打包）。来源的全局提示、定时任务、使用者设置、凭据和授权都不会带入。'),
     history,
     sourceNames.length ? pickBar : ui.placeholder('请先导入或创建另一份草稿，再刷新列表。'),
     selection, bar, preview,
@@ -515,6 +515,7 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
       }
       if (mod.timed) section.append(note('这个模块的定时任务将跳过。'));
       if (mod.credentials?.length) section.append(note('这个模块的凭据绑定将跳过。'));
+      if (mod.hasCode) section.append(note('含代码：合并后须到开发者模式签名打包'));
       if (mod.chosen) {
         const keys = ui.rowbar();
         const prefix = `${name} 的 ${mod.id}`;
