@@ -76,6 +76,11 @@ export function claimDueThread(
   const loaded = loadThreads(effectiveCtx);
   if (!loaded.ok) return { ok: false, text: loaded.text };
   const data = loaded.data;
+  // 旧档（v2/v3）在领取入口读到就先一次性落盘升 v4，哪怕这一轮没领到话头：
+  // 「读入时已到期」的盖章只在首次迁移这一刻决定，不随之后的轮次按新时刻重算，
+  // 否则升级当天没到期、几天后才到期的旧话头会被盖成已提示而永远不漏面。写失败
+  // 退回旧行为（本轮若领到会随领取占位一起写盘；没领到则下次再试迁移）。
+  if (loaded.migrated === true) saveThreads(effectiveCtx, data);
   // 发言人无法唯一确定时不猜作用域：没有可领取的（fail-closed，不跨作用域扫）。
   if (ctx.speakerIds.size !== 1) return { ok: true, pick: undefined };
   const speaker = [...ctx.speakerIds][0]!;

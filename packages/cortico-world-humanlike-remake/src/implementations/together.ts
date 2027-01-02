@@ -194,7 +194,12 @@ function pauseOf(value: unknown): TopicPause | undefined {
  * 拒绝时不返回任何数据，调用方既不读也不写，原档保留。
  */
 type LoadResult =
-  | { readonly ok: true; readonly data: TogetherData }
+  | {
+      readonly ok: true;
+      readonly data: TogetherData;
+      /** 本次读入的是 v2/v3 旧档（已按迁移口径在内存里补好，等待一次成功写盘落成 v4）。 */
+      readonly migrated?: boolean;
+    }
   | { readonly ok: false; readonly text: string };
 
 function scopeRecordOf(value: unknown): ScopeRecord | undefined {
@@ -260,6 +265,8 @@ export function decideTogether(
  * 读档。版本 2/3 一次性迁移成版本 4：每条话头补默认约定版本 1（pauses 缺省补空表）；
  * 读入时已经到期的开着话头补 `offeredVersion: 1`（迁移不重放逾期约定），还没到期的
  * 照常到期提醒一次；迁移一次，保留不删，不占领取位。
+ * 领取入口（together-v4 的 claimDueThread）读到旧档会先落盘升 v4（哪怕本轮没领到），
+ * 让「读入时已到期」的盖章只在首次迁移时决定一次；回忆路径保持只读，不改原档。
  * 版本 1 与未知版本不迁移，明确失败并保留原档，不拿空档覆盖。坏档同样明确失败。
  */
 function load(ctx: ImplementationContext): LoadResult {
@@ -315,6 +322,7 @@ function load(ctx: ImplementationContext): LoadResult {
       byScope,
       nextId: typeof nextId === 'number' && nextId > 0 ? nextId : 1,
     },
+    ...(version === 2 || version === 3 ? { migrated: true } : {}),
   };
 }
 

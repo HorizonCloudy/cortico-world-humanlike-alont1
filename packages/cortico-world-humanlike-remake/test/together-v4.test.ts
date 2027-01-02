@@ -181,6 +181,57 @@ test('迁移后领取（口径 B）：已到期的旧话头不补发；未到期
   assert.ok(again.ok && again.pick === undefined, '同一旧约定版本不再提');
 });
 
+test('迁移只在首次读入落盘一次（甲）：升级首轮没到期也升 v4，几天后到期的旧话头照常提一次', async () => {
+  const { ctx, files } = fixture();
+  files.set('threads', {
+    version: 3,
+    nextId: 2,
+    byScope: {
+      [scopeKey('sess-a')]: {
+        moments: [],
+        threads: [{ id: 't1', text: '周五见', followAfter: '2027-01-08T00:00:00.000Z' }],
+        pauses: [],
+      },
+    },
+  });
+
+  // 升级当天（2027-01-05）第一轮：还没有到期话头；领取入口读到旧档就先把 v4 落盘。
+  const first = claimDueThread(ctx, {});
+  assert.ok(first.ok && first.pick === undefined, '当天还没到期：不领取');
+  const upgraded = files.get('threads') as {
+    version: number;
+    byScope: Record<string, { threads: Array<Record<string, unknown>> }>;
+  };
+  assert.equal(upgraded.version, 4, '旧档在领取入口首次读入即落盘升 v4（没领到也写）');
+  assert.equal(readThread(files, 't1')['offeredVersion'], undefined, '未到期不盖章');
+
+  // 几天后到约定时刻：照常提一次（不会因旧档到到期日才被读入而按「此刻」被盖已提示）。
+  const due = claimDueThread(ctx, { now: new Date('2027-01-08T00:00:00Z') });
+  assert.ok(due.ok && due.pick, '到点后照常领取');
+  assert.equal(due.ok === true && due.pick ? due.pick.threadId : '', 't1');
+  assert.ok(markThreadOffered(ctx, due.pick!));
+  const again = claimDueThread(ctx, { now: new Date('2027-01-09T00:00:00Z') });
+  assert.ok(again.ok && again.pick === undefined, '同版本只提一次');
+});
+
+test('旧档升级只在领取入口写盘：回忆路径保持只读，原档仍是 v3', async () => {
+  const { ctx, files } = fixture();
+  files.set('threads', {
+    version: 3,
+    nextId: 2,
+    byScope: {
+      [scopeKey('sess-a')]: {
+        moments: [],
+        threads: [{ id: 't1', text: '旧约定话头', followAfter: '2027-02-01T00:00:00.000Z' }],
+        pauses: [],
+      },
+    },
+  });
+  const recalled = await run('builtin.together_recall', {}, ctx);
+  assert.match(recalled.text, /旧约定话头/);
+  assert.equal((files.get('threads') as { version: number }).version, 3, '回忆只读：不因迁移写盘');
+});
+
 test('版本 1 与未知版本依旧明确拒绝，不迁移不覆盖（v4 不回退旧约束）', async () => {
   const { ctx, files } = fixture();
   files.set('threads', { version: 1, byScope: {}, nextId: 1 });
