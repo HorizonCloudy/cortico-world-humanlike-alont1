@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import { PACK_IMPLEMENTATION } from 'humanlike-playbook-schema';
+import { PACK_IMPLEMENTATION, TOOL_HARD_LIMITS } from 'humanlike-playbook-schema';
 import { readPackDirectory } from '../src/index.ts';
 import { contentHashOf } from '../src/reviewed/manifest.ts';
 import { SESSION_A, askPrivate, invokePanel } from './helpers/default-pack.ts';
@@ -134,6 +134,35 @@ test('前置拒绝不消费令牌：A/B runState 工具在隔离阻断时不焚�
   assert.ok(!retried.includes('未授权') && !retried.includes('确认'), `恢复隔离后不应再要确认：${retried}`);
   assert.ok(retried.includes('2') || retried.includes('已更新为'), `应返回写入 2 的结果：${retried}`);
   assert.equal(await grantsFor(h, 'C'), 0, '真正执行后该次 C 级确认才消耗掉');
+});
+
+test('runState 参数超过字节上限时不扣确认，改正后只能执行一次', async (t) => {
+  const h = await harness(t);
+  await setIso(h, 'worker');
+  await call(h, 'inc_bond');
+  await confirmLatestPending(h, 'inc_bond');
+  assert.equal(await grantsFor(h, 'B'), 1);
+  await call(h, 'inc_bond');
+  await confirmLatestPending(h, 'inc_bond');
+  assert.equal(await grantsFor(h, 'C'), 1);
+
+  // UTF-8 序列化后只超出一个字节。字符数仍在上限内。
+  const limit = TOOL_HARD_LIMITS.maxArgsBytes;
+  const padding = limit - Buffer.byteLength(JSON.stringify({ note: '花' }));
+  const send = (extra: number) => callExec(h.world, {
+    operationId: `bytes-${++seq}`, packVersion: VERSION, moduleId: MODULE, toolId: 'inc_bond',
+    args: { note: '花' + 'x'.repeat(padding + extra) },
+  }, SESSION_A);
+  const refused = await send(1);
+  assert.ok(isFailed(refused));
+  assert.ok(textOf(refused).includes(`参数不合法：args 有 ${limit + 1} 字节，超过上限 ${limit}`));
+  assert.equal(await grantsFor(h, 'C'), 1);
+  assert.equal(await grantsFor(h, 'B'), 1);
+
+  assert.match(textOf(await send(0)), /已更新为[^。]*2/);
+  assert.equal(await grantsFor(h, 'C'), 0);
+  assert.equal(await grantsFor(h, 'B'), 1);
+  assert.match(textOf(await call(h, 'inc_bond')), /确认/);
 });
 
 test('前置拒绝不消费令牌：旧版纯文本 pack.run（C 级）在隔离阻断拒绝时同样保留令牌', async (t) => {
