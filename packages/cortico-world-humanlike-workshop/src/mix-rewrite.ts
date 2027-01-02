@@ -258,7 +258,7 @@ function collectDeclaredFiles(
           )
           return undefined
         }
-        // 其余按壳的正则分成 URL 协议与裸包名，运行壳对两者都拒绝。
+        // 其余是 URL 协议或裸包名，运行壳对两者都拒绝，这里合用一条说明。
         result.blockers.push(
           `模块 ${from} 的代码 ${declared} 引用了运行壳不允许的说明符 ${spec}（只允许包内相对路径与 node: 内建）。`,
         )
