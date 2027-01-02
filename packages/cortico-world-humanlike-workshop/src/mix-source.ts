@@ -60,7 +60,7 @@ export function mixSourceInfo(draft: MixDraft) {
       ...(playbook.scripts?.length ? ['脚本'] : []),
     ],
     modules: draft.modules.map(m => ({
-      id: m.id, requires: m.requires ?? [], usesIfActive: m.usesIfActive ?? [],
+      id: m.id, requires: m.requires ?? [], usesIfActive: m.usesIfActive ?? [], credentials: m.credentials ?? [],
       permissions: [...new Set(m.tools.flatMap(t => t.permissions))],
       resources: [m.prompt, m.code, m.ui, m.uiScript].filter(Boolean),
       conflictGroup: m.conflictGroup, priority: m.priority,

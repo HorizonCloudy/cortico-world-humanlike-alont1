@@ -514,6 +514,7 @@ function renderMix(ui, body, { target, names, active, dirty, call, write, showOk
         section.append(note(`原冲突组　${mod.conflictGroup}　优先级　${mod.priority ?? '未设置'}`));
       }
       if (mod.timed) section.append(note('这个模块的定时任务将跳过。'));
+      if (mod.credentials?.length) section.append(note('这个模块的凭据绑定将跳过。'));
       if (mod.chosen) {
         const keys = ui.rowbar();
         const prefix = `${name} 的 ${mod.id}`;

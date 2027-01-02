@@ -291,6 +291,13 @@ export function rewriteMixSource(input: MixRewriteInput): MixRewriteResult {
       result.notes.push(`${from} 的定时任务不会带入：${module.timeRules.map(rule => rule.id).join('、')}`)
     }
     if (module.timeLimits !== undefined) edits.push({ op: 'remove', file: source.path, path: ['timeLimits'] })
+    // 凭据绑定不带入（#125）：混搭只收纯数据模块，运行期没有读取方；在预览里说明，需要时到目标包重新声明。
+    if (module.credentials?.length) {
+      edits.push({ op: 'remove', file: source.path, path: ['credentials'] })
+      result.notes.push(
+        `${from} 的凭据绑定不会带入：${module.credentials.join('、')}（混搭只带纯数据模块，没有读取方；日后有代码模块要读取时再在目标包里声明）`,
+      )
+    }
     editReferences(module, set)
     if (module.enabledBy !== undefined) {
       wanted.add(module.enabledBy)
