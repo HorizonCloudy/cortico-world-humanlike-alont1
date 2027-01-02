@@ -49,6 +49,7 @@ import { defaultModule, purePromptPack, tempDir, writePack } from './helpers/pac
 import { event, makeFakeHost, type FakeHost } from './helpers/fake-host.ts';
 import {
   PACKAGE_DIR,
+  ask,
   callContext,
   callExec,
   callList,
@@ -81,6 +82,10 @@ interface HarnessOptions {
   readonly failDeferredOnce?: boolean;
   /** 第一次 pushDeferred 静默丢弃（隐藏 World 的行为），用来验证 pending 不会永久卡住。 */
   readonly dropDeferredOnce?: boolean;
+  /** 测试缝（#129）：话头投递的外部闸；返回原因则该轮不提示也不标记。 */
+  readonly dueThreadGate?: (input: { readonly threadId: string; readonly version: number }) =>
+    | string
+    | undefined;
   /**
    * 测试缝：注入旧世界启用位读取器，按复读阶段翻转启用位，
    * 不数「第几次调用」（那会把测试钉在实现细节上）。
@@ -162,6 +167,7 @@ async function harness(t: TestContext, options: HarnessOptions = {}): Promise<Ha
     timezone: 'UTC',
     ...(options.readLegacyGate === undefined ? {} : { readLegacyGate: options.readLegacyGate }),
     ...(options.implementations === undefined ? {} : { implementations: options.implementations }),
+    ...(options.dueThreadGate === undefined ? {} : { dueThreadGate: options.dueThreadGate }),
   });
   t.after(async () => {
     await world.stop();
@@ -784,6 +790,96 @@ test('当轮附注：多轮之后静态前缀哈希不变，只有附注内容�
   assert.notEqual(second, first, '事实变化只改附注');
   h.world.refresh();
   assert.equal(hash(), before, '第二轮之后前缀仍逐字节不变');
+});
+
+/* ── 到期待续话头随轮投递（#129）────────────────────────────────── */
+
+const togetherDirOf = (dataDir: string): string =>
+  join(dataDir, 'humanlike-remake', 'state', 'test-pack', 'together');
+
+/** 直接落盘一份 threads 档（v4）：壳侧接线测试用，不走工具授权。 */
+function writeThreads(dataDir: string, data: unknown): void {
+  mkdirSync(togetherDirOf(dataDir), { recursive: true });
+  writeFileSync(join(togetherDirOf(dataDir), 'threads.json'), JSON.stringify(data));
+}
+
+function readThreads(dataDir: string): {
+  byScope: Record<string, { threads: Array<{ offeredVersion?: number; claim?: unknown }> }>;
+} {
+  return JSON.parse(readFileSync(join(togetherDirOf(dataDir), 'threads.json'), 'utf8')) as {
+    byScope: Record<string, { threads: Array<{ offeredVersion?: number; claim?: unknown }> }>;
+  };
+}
+
+const dueThreadFixture = (): unknown => ({
+  version: 4,
+  byScope: {
+    [JSON.stringify(['sess-1', 'u-1'])]: {
+      moments: [],
+      threads: [
+        { id: 't1', text: '周四一起去市场', followAfter: '2020-01-01T00:00:00.000Z', version: 1 },
+      ],
+      pauses: [],
+    },
+  },
+  nextId: 2,
+});
+
+test('当轮附注：到期待续话头随轮提示一次，台账记已提示，下一轮与换人都不再提（#129）', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'together', inject: ['static_prefix'], tools: [], prompt: 'together 正文。' }),
+    ],
+  });
+  writeThreads(h.dataDir, dueThreadFixture());
+
+  const first = await ask(h.host, '在吗？', { sessionKey: 'sess-1', meta: { senderId: 'u-1' } });
+  assert.match(first ?? '', /待续话头/);
+  assert.match(first ?? '', /周四一起去市场/);
+
+  // 台账：已提示版本落盘、领取占位已清。
+  const scope = readThreads(h.dataDir).byScope[JSON.stringify(['sess-1', 'u-1'])]!;
+  assert.equal(scope.threads[0]!.offeredVersion, 1);
+  assert.equal(scope.threads[0]!.claim, undefined);
+
+  // 同一约定版本最多提一次：下一轮不再提。
+  const second = await ask(h.host, '接着聊', { sessionKey: 'sess-1', meta: { senderId: 'u-1' } });
+  assert.doesNotMatch(second ?? '', /待续话头/);
+
+  // 换发言人：作用域隔离，u-2 的档里没有这条话头，不借别人的约定。
+  const other = await ask(h.host, '我也在', { sessionKey: 'sess-1', meta: { senderId: 'u-2' } });
+  assert.doesNotMatch(other ?? '', /周四一起去市场/);
+});
+
+test('当轮附注：外部闸拒绝的话头不提示也不标记，闸解除后还能提（#129）', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'together', inject: ['static_prefix'], tools: [], prompt: 'together 正文。' }),
+    ],
+    dueThreadGate: () => '宿主暂停中',
+  });
+  writeThreads(h.dataDir, dueThreadFixture());
+
+  const note = await ask(h.host, '在吗？', { sessionKey: 'sess-1', meta: { senderId: 'u-1' } });
+  assert.doesNotMatch(note ?? '', /待续话头/);
+  // 未提示也未标记：占位没有落盘，闸解除后同一话头还能领。
+  const scope = readThreads(h.dataDir).byScope[JSON.stringify(['sess-1', 'u-1'])]!;
+  assert.equal(scope.threads[0]!.offeredVersion, undefined);
+  assert.equal(scope.threads[0]!.claim, undefined);
+});
+
+test('当轮附注：together 模块未挂载时不扫描话头（#129）', async (t) => {
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'static', inject: ['static_prefix'], tools: [], prompt: '别的模块正文。' }),
+    ],
+  });
+  writeThreads(h.dataDir, dueThreadFixture());
+
+  const note = await ask(h.host, '在吗？', { sessionKey: 'sess-1', meta: { senderId: 'u-1' } });
+  assert.doesNotMatch(note ?? '', /待续话头/);
+  const scope = readThreads(h.dataDir).byScope[JSON.stringify(['sess-1', 'u-1'])]!;
+  assert.equal(scope.threads[0]!.offeredVersion, undefined, '未挂载不领取也不标记');
 });
 
 test('回执通道：tool_receipt 模块正文只在 exec 回执里按需返回', async (t) => {

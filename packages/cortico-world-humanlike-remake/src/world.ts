@@ -211,6 +211,7 @@ import type {
   PackImportAuthorizationRequest,
 } from './packs/import.ts';
 import { channelOfSenderKey, conversationKeyOf, privateLeakOf, sceneMatchOf, sceneOf } from './implementations/shared.ts';
+import { claimDueThread, markThreadOffered } from './implementations/together-v4.ts';
 import type { ResolveHost } from './implementations/corpus/url.ts';
 import {
   RECEIPTS_PANEL,
@@ -466,6 +467,15 @@ export interface HumanlikeRemakeOptions {
    * 缺省时配对面板明确拒绝保存，不假装成功。
    */
   readonly storeSecret?: (name: string, value: string) => void;
+  /**
+   * 话头投递的外部闸（#129，测试缝与未来 Persona 接缝）：返回拒绝原因则跳过该话头。
+   * 宿主暂停 / 投递闸门由调用方注入；话题暂停（pauses）不经过它，两类暂停互不混淆，
+   * 解除宿主暂停也绝不解除话题暂停。缺省不设闸：壳侧目前没有宿主暂停信号源
+   * （#81 已核：WorldHost 没有 deliveryGate）。
+   */
+  readonly dueThreadGate?: (input: { readonly threadId: string; readonly version: number }) =>
+    | string
+    | undefined;
 }
 
 /* ── 小工具 ───────────────────────────────────────────────────────── */
@@ -2267,7 +2277,7 @@ export class HumanlikeRemakeWorld implements World {
     return sections.length === 0 ? null : sections.join('\n\n');
   }
 
-  /** 一个包的附注：模块静态正文 + 各实现的动态补充。 */
+  /** 一个包的附注：模块静态正文 + 各实现的动态补充 + 到期待续话头（#129）。 */
   private renderTurnNote(
     host: WorldHost,
     pack: LoadedPack,
@@ -2278,7 +2288,57 @@ export class HumanlikeRemakeWorld implements World {
     // 按本批来信所属会话规划：挂载与动态附注的授权判据一致，不借别的会话的授权。
     const { plan } = this.planFor(pack, current.evaluable, current.triggers, current.sessionKey);
     const sections = this.noteSections(host, pack, plan, current, incoming);
+    const due = this.dueThreadSection(pack, plan, current);
+    if (due !== null) sections.push(due);
     return sections.length === 0 ? null : sections.join('\n\n');
+  }
+
+  /**
+   * 到期待续话头（#129）：扫描当前会话+发言人的 threads 档，领取一条到点且
+   * 通过复核的话头，作为提示段随本轮附注投递。重启不补发：开机后等下一次
+   * 符合条件的投递轮；旧 Persona 定时器回调（revise 前的版本）在领取处直接丢弃。
+   *
+   * 领取 = 先落盘占位再返回（原子领取，同会话并发投递最多一条）；本函数一旦
+   * 返回文本，该文本必然随本轮附注交宿主渲染（sections 非空 → join 非空），
+   * 因此同步标记已提示——投递与台账在同一渲染 tick 内完成，与 proactive
+   * 「先落盘再推」的至多一次同口径。标记失败（写失败）就不投，占位过期后
+   * 下次复领，绝不出现「投出去了但台账没记」的重复投递。
+   *
+   * together 模块不在本轮挂载面就不扫描：能力不在挂载面里就不主动提。
+   */
+  private dueThreadSection(
+    pack: LoadedPack,
+    plan: TurnPlan,
+    current: TurnContext,
+  ): string | null {
+    if (!plan.mounted.some((item) => item.id === 'together')) return null;
+    // 与工具调用同一份状态命名空间（<包>/<together>）与写权判据；读路径只读自己的档。
+    const state = new ModuleStateStore(
+      this.stateRoot(),
+      pack.playbook.id,
+      'together',
+      () => this.writerBlocked('implementation-write'),
+    );
+    const ctx = {
+      sessionId: current.sessionKey,
+      senderKeys: current.senderKeys,
+      speakerIds: current.speakerIds,
+      triggers: current.triggers,
+      state,
+      now: this.clock.wallNow(),
+    };
+    const claimed = claimDueThread(ctx as never, {
+      moduleId: 'together',
+      packId: pack.playbook.id,
+      gate: this.opts.dueThreadGate,
+    });
+    if (!claimed.ok || claimed.pick === undefined) return null;
+    if (!markThreadOffered(ctx as never, claimed.pick)) return null;
+    const pick = claimed.pick;
+    return [
+      `【待续话头】${pick.text}`,
+      `（${pick.followAfter} 之后的约定；自然接上即可，取消说一声就好。）`,
+    ].join('\n');
   }
 
   /**
