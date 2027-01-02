@@ -9,6 +9,7 @@
 ## 按场景读文档
 
 - 建票、查票、认领、加阻塞、关票前读 docs/agents/issue-tracker.md。
+- 跑 pnpm pr:ready、合并 PR 或 resolve review thread 前读 docs/agents/issue-tracker.md 的「PR 就绪核验与合并」一节。
 - 打 triage 标签前读 docs/agents/triage-labels.md。
 - 探索代码库、写领域术语或 ADR 前读 docs/agents/domain.md。
 - 改公开文本或排查公开文本闸 error 前读 docs/agents/public-text-gate.md。

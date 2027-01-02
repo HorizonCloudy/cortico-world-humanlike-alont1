@@ -245,3 +245,24 @@ test('不传 --pr 时回落到当前分支的 PR', () => {
   assert.match(calls[0][3], /number/)
   assert.equal(calls.some((args) => args.includes('87')), false)
 })
+
+test('gh pr view 在未设默认仓的 worktree 里查不到 PR 时给出重设提示', () => {
+  const stub = () => {
+    throw new Error('GraphQL: Could not resolve to a PullRequest with the number of 164. (repository.pullRequest)')
+  }
+  const { value, out } = capture(() => runPrReady({ pr: 164, merge: false, yes: false }, stub))
+  assert.equal(value, 1)
+  assert.match(out, /blocked PR: gh pr view 失败/)
+  assert.match(out, /Could not resolve to a PullRequest/)
+  assert.match(out, /gh repo set-default HorizonCloudy\/cortico-world-humanlike-alont1/)
+})
+
+test('gh pr view 其他失败不输出默认仓提示', () => {
+  const stub = () => {
+    throw new Error('HTTP 502: Bad Gateway')
+  }
+  const { value, out } = capture(() => runPrReady({ pr: 164, merge: false, yes: false }, stub))
+  assert.equal(value, 1)
+  assert.match(out, /gh pr view 失败/)
+  assert.doesNotMatch(out, /gh repo set-default/)
+})
