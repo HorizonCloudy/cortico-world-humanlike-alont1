@@ -33,6 +33,9 @@ export const PRESET_PANEL_METHOD_NAMES = [
   // 模型与联网能力（#124）：只读声明与用量 + 用户显式允许（按包 id + 内容哈希保存）。
   'capabilities',
   'setCapabilities',
+  // 常驻计时器可见性（#159 P1-3）：只读全量枚举 + 一键清除。
+  'residentTimers',
+  'clearResidentTimer',
   // 自动流程运行包代码的事前明示（#122）：只读查询 + 用户显式确认 / 撤销。
   'flowConsent',
   'setFlowConsent',

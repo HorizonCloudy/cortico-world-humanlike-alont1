@@ -471,6 +471,25 @@ test('installPreview：声明联网/模型能力的模块给出壳固定风险�
   assert.match(preview.text, /联网（可选能力，默认阻断）/);
 });
 
+test('installPreview：常驻模块给出后台运行与跨会话内存共享两条固定警告（#159 P1-3）', async () => {
+  const { installPreview } = await import('../src/reviewed/install.ts');
+  const { FIXED_RISK_NOTICES } = await import('humanlike-playbook-schema');
+  const preview = installPreview({
+    packId: 'resident-pack',
+    version: '1.0.0',
+    files: [{ path: 'modules/daemon/run.mjs', kind: 'code', sha256: 'a'.repeat(64), size: 10 }],
+    permissions: [],
+    signature: 'not_required',
+    trust: 'not_required',
+    isolation: { level: 'worker', needsPrompt: false, changed: false },
+    capabilities: [{ moduleId: 'daemon', resident: true }],
+  });
+  assert.ok(preview.warnings.includes(FIXED_RISK_NOTICES.resident));
+  assert.ok(preview.warnings.includes(FIXED_RISK_NOTICES.residentMemory));
+  assert.ok(preview.warnings.some((warning) => warning.includes('模块 daemon 是常驻模块（后台按计时器自动运行）。')));
+  assert.match(preview.text, /后台按计时器自动运行/);
+});
+
 test('installPreview：展示作者推荐运行时限（不强制，只能缩短）', async () => {
   const { installPreview } = await import('../src/reviewed/install.ts');
   const preview = installPreview({

@@ -13,13 +13,14 @@ export function signedCodePack(
   id: string,
   version = '0.1.0',
   moduleOverrides: Partial<ModuleFixture> = {},
+  codeText = 'export function run() { return 1 }\n',
 ) {
   const root = tempDir('humanlike-signed-src-');
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const code = 'modules/lookup/run.mjs';
   const files = readPackDirectory(writePack(root, {
     id, version, modules: [defaultModule({ code, ...moduleOverrides })],
-    code: { [code]: 'export function run() { return 1 }\n' },
+    code: { [code]: codeText },
   }));
   const validation = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });
   assert.equal(validation.ok, true, validation.ok ? '' : JSON.stringify(validation.issues));

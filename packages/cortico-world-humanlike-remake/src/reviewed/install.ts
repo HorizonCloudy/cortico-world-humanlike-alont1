@@ -31,11 +31,12 @@ interface InstallPreviewInput {
   readonly isolation: IsolationLookup;
   /** 作者推荐的运行时限（#124）：安装预览展示，不强制；实际只取它与用户设置、宿主剩余中的最小值。 */
   readonly recommendedTimeouts?: readonly { readonly moduleId: string; readonly timeoutMs: number }[];
-  /** 模块声明的模型与联网能力（#124）：安装预览必须醒目列出（壳固定文案，作者不能改写）。 */
+  /** 模块声明的模型与联网能力 + 常驻判定（#124 / #159 P1-3）：安装预览必须醒目列出（壳固定文案，作者不能改写）。 */
   readonly capabilities?: readonly {
     readonly moduleId: string;
     readonly network?: readonly NetworkHostDeclaration[];
     readonly model?: boolean;
+    readonly resident?: boolean;
   }[];
 }
 
@@ -93,6 +94,7 @@ export function installPreview(input: InstallPreviewInput): InstallPreview {
       id: item.moduleId,
       ...(item.network === undefined ? {} : { network: item.network }),
       ...(item.model === undefined ? {} : { model: item.model }),
+      ...(item.resident === undefined ? {} : { resident: item.resident }),
     })),
     hasRunnableCode: runnable.length > 0,
   });

@@ -28,7 +28,13 @@ import { IndeterminateExecutionError } from '../operation-journal.ts';
 import type { RegisteredImplementation } from '../registry.ts';
 import { resolveReviewedEntry, reviewedContext } from './entry.ts';
 import type { CapabilityPortRuntime, CapabilityUsage } from './capability-ports.ts';
-import { reviewedFilesProblem, runReviewed, type ReviewedDataSpec } from './isolation.ts';
+import {
+  reviewedFilesProblem,
+  runReviewed,
+  type ReviewedDataSpec,
+  type RunReviewedOptions,
+  type RunReviewedResult,
+} from './isolation.ts';
 
 /** 壳为 pack.run 工具注入的 SDK 端口：启动前准备快照、启动后复核提交（#123）。 */
 export interface PackCodeSdkPorts {
@@ -73,6 +79,8 @@ interface PackCodeToolEnv {
     readonly allowed: boolean;
     readonly reason: string;
     readonly read: () => Readonly<Record<string, unknown>>;
+    /** 回执脱敏（#159 P1）：该包全部已配置凭据（不只本次获准的键）——常驻内存跨会话保留，撤销后回显也要脱敏。 */
+    readonly redactValues: () => Readonly<Record<string, unknown>>;
   };
   readonly limits: ToolLimits;
   /** 每次调用都重查隔离选择：用户可能在确认授权期间改了级别。 */
@@ -94,6 +102,11 @@ interface PackCodeToolEnv {
    * - runtime 只在声明且允许时由 World 提供（带端口调用与本次运行用量）。
    */
   readonly capabilities?: PackCodeCapabilities;
+  /**
+   * 常驻模块的执行器（#124 / #75 §3）：世界把工具调用交给常驻实例复用；
+   * 缺省（一次性模块）走 runReviewed 新建执行环境。
+   */
+  readonly runner?: (options: RunReviewedOptions) => Promise<RunReviewedResult>;
 }
 
 /** 模块清单声明与用户允许的合成视图。 */
@@ -251,12 +264,14 @@ function preflightPackCode(env: PackCodeToolEnv, args: Readonly<Record<string, u
     timeoutMs,
     ...(env.signal === undefined ? {} : { signal: env.signal }),
     ...(pre !== undefined ? { dataPort: pre.dataPort } : {}),
-    ...(runtime === undefined || (runtime.spec.network !== true && runtime.spec.model !== true)
+    ...(runtime === undefined ||
+    (runtime.spec.network !== true && runtime.spec.model !== true && runtime.spec.timers !== true)
       ? {}
       : {
           ports: {
-            network: runtime.spec.network,
-            model: runtime.spec.model,
+            network: runtime.spec.network === true,
+            model: runtime.spec.model === true,
+            timers: runtime.spec.timers === true,
             call: runtime.call,
           },
         }),
@@ -294,17 +309,18 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
         const summary = usage();
         return new IndeterminateExecutionError(summary === undefined ? report : `${report}（${summary}）`);
       };
-      const result = await runReviewed(pre.options);
+      const result = await (env.runner ?? runReviewed)(pre.options);
       const sdk = env.sdk;
       // 启动前就取消（宿主在预检与启动之间中止）：包代码从未运行，按确定失败收尾（#124）。
       if (!result.ran && result.cancelledBeforeStart === true) return { text: result.reason, failed: true };
+      // 执行前就确定没启动（如常驻实例已销毁）：同样按确定失败收尾，不记未知。
+      if (!result.ran && result.notStarted === true) return { text: result.reason, failed: true };
       if (!result.ran) throw indeterminate(result.reason);
       // 凭据不进回执（#75/#124）：模块自己把凭据明文回进输出时，壳按精确串脱敏。
+      // 脱敏范围是该包全部已配置凭据（#159 P1）：常驻实例内存跨会话保留，上次获准的凭据
+      // 在本次未获准（或已撤销）时也会被模块变量带回输出——按包脱敏才堵得住明文落 receipts.json。
       // （编码绕过属模块自担；这里堵的是最直接的明文落 receipts.json 通道。）
-      const credentialValues =
-        env.credential !== undefined && env.credential.keys.length > 0 && env.credential.allowed
-          ? env.credential.read()
-          : {};
+      const credentialValues = env.credential?.redactValues() ?? {};
       const redact = (text: string): string => redactCredentialText(text, credentialValues);
       if (sdk !== undefined) {
         let committed: { readonly text?: string; readonly dataSummary?: string };

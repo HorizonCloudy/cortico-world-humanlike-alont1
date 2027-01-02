@@ -1,4 +1,5 @@
 /** 公共入口：壳与工坊只从这里取东西，不深引内部文件。 */
+export * from './resident.ts'
 export {
   ERROR_CODES,
   FILE_KINDS,

@@ -54,6 +54,8 @@ export interface ModuleFixture {
   readonly network?: readonly { readonly host: string; readonly purpose: string }[];
   /** 模型代理能力（#124）：写 `model: true` 声明。 */
   readonly model?: boolean;
+  /** 运行模式（#124）：写 `run: once | resident`。 */
+  readonly run?: 'once' | 'resident';
   readonly rules?: readonly Record<string, unknown>[];
   /** 模块事件（#57）与事件上限：原样写进模块清单。 */
   readonly events?: Readonly<Record<string, unknown>>;
@@ -158,6 +160,7 @@ function moduleYaml(module: ModuleFixture): string {
     ...(module.recommendedTimeoutMs === undefined ? [] : [`recommendedTimeoutMs: ${module.recommendedTimeoutMs}`]),
     ...(module.network === undefined ? [] : [`network: ${JSON.stringify(module.network)}`]),
     ...(module.model === true ? ['model: true'] : []),
+    ...(module.run === undefined ? [] : [`run: ${module.run}`]),
     ...(module.uiView === undefined ? [] : [`uiView: ${JSON.stringify(module.uiView)}`]),
     ...(module.uiLimits === undefined ? [] : [`uiLimits: ${JSON.stringify(module.uiLimits)}`]),
     ...(module.machine === undefined ? [] : [`machine: ${JSON.stringify(module.machine)}`]),

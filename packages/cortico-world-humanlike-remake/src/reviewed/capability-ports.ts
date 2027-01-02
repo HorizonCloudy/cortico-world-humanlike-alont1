@@ -10,6 +10,8 @@
  */
 import {
   CAPABILITY_LIMITS,
+  RESIDENT_TIMER_ID_PATTERN,
+  RESIDENT_TIMER_LIMITS,
   isHostBlocked,
   type NetworkHostDeclaration,
 } from 'humanlike-playbook-schema';
@@ -38,6 +40,15 @@ export interface CapabilityModelPort {
   request(req: { readonly brief: string }): Promise<{ readonly text: string } | { readonly error: string }>;
 }
 
+/** 常驻计时器端口（#124 / #75 §3）：参数由壳复核后交给宿主实现去持久化。 */
+export interface CapabilityTimersPort {
+  set(id: string, everyMs: number): Promise<unknown>;
+  cancel(id: string): Promise<unknown>;
+  list(): Promise<unknown>;
+  /** 端口被调用（按常驻能力使用）时通知宿主。 */
+  onUse?: () => void;
+}
+
 export interface CapabilityPortOptions {
   /** 模块声明的联网主机；未声明联网时 undefined（端口不挂载）。 */
   readonly network?: {
@@ -50,6 +61,8 @@ export interface CapabilityPortOptions {
   readonly model?: {
     readonly cognition: () => CapabilityModelPort | undefined;
   };
+  /** 常驻计时器端口；未声明常驻模式时 undefined（端口不挂载）。 */
+  readonly timers?: CapabilityTimersPort;
   /** 每次实际调用后通知用量增量。 */
   readonly onUsage?: (delta: CapabilityUsageDelta) => void;
   /**
@@ -62,8 +75,8 @@ export interface CapabilityPortOptions {
 }
 
 export interface CapabilityPortRuntime {
-  /** 传给 runReviewed 的端口规格：只挂载模块声明的那一侧。 */
-  readonly spec: { readonly network: boolean; readonly model: boolean };
+  /** 传给 runReviewed 的端口规格：只挂载模块声明/获准的那一侧。 */
+  readonly spec: { readonly network: boolean; readonly model: boolean; readonly timers: boolean };
   readonly call: ReviewedPortCall;
   /** 本次运行至今的用量快照。 */
   usage(): CapabilityUsage;
@@ -274,9 +287,54 @@ export function createCapabilityPortRuntime(options: CapabilityPortOptions): Cap
     return text;
   };
 
+  const parseTimerId = (value: unknown): string => {
+    if (typeof value !== 'string' || !RESIDENT_TIMER_ID_PATTERN.test(value)) {
+      throw new Error(
+        `timers 的 id 必须是 1–${RESIDENT_TIMER_LIMITS.maxIdLength} 个字母数字下划线连字符，且以字母或数字开头`,
+      );
+    }
+    return value;
+  };
+
+  const handleTimers = async (method: string, args: unknown): Promise<unknown> => {
+    const timers = options.timers;
+    if (timers === undefined) throw new Error('模块不是常驻模式：timers 端口未挂载');
+    if (method !== 'set' && method !== 'cancel' && method !== 'list') {
+      throw new Error(`timers 端口没有方法：${method}`);
+    }
+    if (!isPlainRecord(args)) throw new Error('timers 参数不合法');
+    if (method === 'list') {
+      timers.onUse?.();
+      return await timers.list();
+    }
+    const id = parseTimerId(args['id']);
+    if (method === 'cancel') {
+      timers.onUse?.();
+      return await timers.cancel(id);
+    }
+    const everyMs = args['everyMs'];
+    if (
+      typeof everyMs !== 'number' ||
+      !Number.isInteger(everyMs) ||
+      everyMs < RESIDENT_TIMER_LIMITS.minIntervalMs ||
+      everyMs > RESIDENT_TIMER_LIMITS.maxIntervalMs
+    ) {
+      throw new Error(
+        `timers.set 的 everyMs 必须是 ${RESIDENT_TIMER_LIMITS.minIntervalMs}–${RESIDENT_TIMER_LIMITS.maxIntervalMs} 的整数（毫秒）`,
+      );
+    }
+    timers.onUse?.();
+    return await timers.set(id, everyMs);
+  };
+
   return {
-    spec: { network: options.network !== undefined, model: options.model !== undefined },
+    spec: {
+      network: options.network !== undefined,
+      model: options.model !== undefined,
+      timers: options.timers !== undefined,
+    },
     call: async (port, method, args, signal) => {
+      if (port === 'timers') return handleTimers(method, args);
       const name = port === 'network' ? 'network' : 'model';
       if (port === 'network') {
         if (method !== 'fetch') throw new Error(`network 端口没有方法：${method}`);

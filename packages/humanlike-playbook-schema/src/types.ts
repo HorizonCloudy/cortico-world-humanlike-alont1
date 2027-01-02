@@ -145,6 +145,9 @@ export interface DeclarativeTool {
 /** 模块里的一个工具条目：实现绑定或声明式工具，二选一。 */
 export type ModuleTool = ToolBinding | DeclarativeTool
 
+/** 模块运行模式（#124）：一次性或常驻。 */
+export type ModuleRunMode = 'once' | 'resident'
+
 export interface ModuleManifest {
   id: string
   /** 触发表达：旧包是触发词数组；新包可用 { all, any, none } 布尔树。 */
@@ -241,6 +244,12 @@ export interface ModuleManifest {
    * 只能缩短自身时限：范围 100–10000，实际执行取它与用户设置、宿主剩余时间中的最小值。
    */
   recommendedTimeoutMs?: number
+  /**
+   * 运行模式（#124 / #75 §3）：`once` 一次调用一个执行环境；`resident` 常驻实例
+   * （壳启动时建立并保留，停用 / 换包 / 崩溃即销毁，重启重新来）。不声明时壳按启用检查里
+   * 是否使用常驻能力（如 `context.timers.set` 注册常驻计时器）自动判定。
+   */
+  run?: ModuleRunMode
   /**
    * 联网能力（#124 / #75）：可选能力、默认阻断，用户在授权面板显式允许后才生效。
    * 列出允许连接的主机与每台主机的用途；清单外一律拒绝，命中阻止名单也拒绝。

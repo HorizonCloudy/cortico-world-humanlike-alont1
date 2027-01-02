@@ -512,6 +512,40 @@ test('代码包预览：联网与模型声明列进固定风险警告（主机 +
   assert.match(visible, /注意：.*模块 lookup 声明使用模型代理。/);
 });
 
+test('代码包预览：常驻模块列进固定风险警告（后台运行 + 跨会话内存，#159 P1-3）', async (t) => {
+  const h = harness(t);
+  const { text } = signedCodePack(t, 'resident-code', '0.1.0', { run: 'resident' });
+  const plan = await h.manager.planImport({ kind: 'paste', text }, { acceptNewKey: true });
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  const previewText = plan.proposal.review?.previewText ?? '';
+  assert.match(previewText, /常驻后台运行（#159）/);
+  assert.match(previewText, /常驻内存共享（#159）/);
+  assert.match(previewText, /模块 lookup 是常驻模块（后台按计时器自动运行）。/);
+  // 可见摘要同样列出：不只藏在折叠的预览全文里。
+  const visible = plan.proposal.lines.join('\n');
+  assert.match(visible, /注意：.*常驻后台运行（#159）/);
+  assert.match(visible, /注意：.*模块 lookup 是常驻模块（后台按计时器自动运行）。/);
+  assert.match(visible, /注意：.*常驻内存共享（#159）/);
+});
+
+test('代码包预览：未声明 run 但入口源码提到 timers 的模块也按常驻警告（与壳侧判定同源，#159 P1-3）', async (t) => {
+  const h = harness(t);
+  const { text } = signedCodePack(
+    t,
+    'auto-resident',
+    '0.1.0',
+    {},
+    'export function run(context) { context.timers.set({ id: "t", everyMs: 60000 }); return 1 }\n',
+  );
+  const plan = await h.manager.planImport({ kind: 'paste', text }, { acceptNewKey: true });
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  const previewText = plan.proposal.review?.previewText ?? '';
+  assert.match(previewText, /模块 lookup 是常驻模块（后台按计时器自动运行）。/);
+  assert.match(previewText, /常驻后台运行（#159）/);
+});
+
 test('本地目录也查未被清单引用的文件：多一个 settings.json 就拒（审查 L8）', (t) => {
   const h = harness(t);
   const dir = sourceDir(t, 'extra-file');

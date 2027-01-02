@@ -25,7 +25,7 @@ import { createCapabilityPortRuntime } from '../src/reviewed/capability-ports.ts
 import { CapabilityStore } from '../src/capability-store.ts';
 import { RecordIntegrity } from '../src/integrity.ts';
 import { receiptTextWithUsage } from '../src/reviewed/pack-tool.ts';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { SESSION_A, askPrivate, invokePanel } from './helpers/default-pack.ts';
 import { makeFakeHost } from './helpers/fake-host.ts';
@@ -662,7 +662,7 @@ test('端口运行时单测：超时、取消、未挂载、未知方法、用�
       usage.push(delta);
     },
   });
-  assert.deepEqual(runtime.spec, { network: true, model: false });
+  assert.deepEqual(runtime.spec, { network: true, model: false, timers: false });
 
   const signal = new AbortController().signal;
   await assert.rejects(
@@ -817,4 +817,30 @@ test('未知结果回执保留能力用量：模型调用后抛错仍带用量�
   assert.match(text, /结果未知/, text);
   assert.match(text, /boom:pong/, text);
   assert.match(text, /模型调用 1 次（发送 4 字，返回 4 字）/, text);
+});
+
+test('能力允许表：配了签名密钥时，缺签名（missing）的允许表也按未允许处理', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cap-unsigned-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const integrity = new RecordIntegrity({ key: Buffer.alloc(32, 9), source: 'host-secret' });
+  const store = new CapabilityStore(dir, { integrity });
+  mkdirSync(join(dir, 'humanlike-remake'), { recursive: true });
+  // 手写一份没有 mac 的「已允许」内容：验签 verdict = missing，不能当作用户的同意。
+  writeFileSync(
+    store.path,
+    JSON.stringify({
+      version: 1,
+      packs: { 'unsigned-pack': { hash: 'h1', network: true, model: true } },
+    }),
+  );
+  const lookup = store.lookup('unsigned-pack', 'h1');
+  assert.equal(lookup.network, false);
+  assert.equal(lookup.model, false);
+  assert.equal(lookup.needsPrompt, true);
+
+  // 正常经 store 写入的记录带签名，仍然有效。
+  store.choose('signed-pack', 'h1', { network: true });
+  const signed = store.lookup('signed-pack', 'h1');
+  assert.equal(signed.network, true);
+  assert.equal(signed.needsPrompt, false);
 });

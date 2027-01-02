@@ -17,6 +17,7 @@ import {
   type NetworkHostDeclaration,
 } from './capability.ts'
 import { PACK_IMPLEMENTATION } from './implementations.ts'
+import type { ModuleRunMode } from './types.ts'
 import { checkFields, checkNotes, unknownField } from './manifest-fields.ts'
 import { readDerivation, type DerivationRecord } from './derivation.ts'
 import {
@@ -1047,6 +1048,27 @@ function validateModules(
         recommendedTimeoutMs = value
       }
     }
+    // 运行模式（#124 / #75 §3）：once | resident；只允许带 code 的模块声明（没有代码就没有可运行的模式）。
+    let run: ModuleRunMode | undefined
+    if (doc.run !== undefined) {
+      if (doc.run !== 'once' && doc.run !== 'resident') {
+        ctx.add(
+          ERROR_CODES.MODULE_FIELD,
+          'run 只能是 once 或 resident：不写时按启用检查里是否使用常驻能力自动判定',
+          path,
+          'run',
+        )
+      } else if (moduleCode === undefined) {
+        ctx.add(
+          ERROR_CODES.MODULE_FIELD,
+          'run 只能声明在带 code 的模块上：没有包内代码就没有运行模式',
+          path,
+          'run',
+        )
+      } else {
+        run = doc.run
+      }
+    }
     // 模型与联网（#124 / #75）：可选能力、默认阻断。只允许带 code 的模块声明；
     // 联网必须逐主机写用途（给用户看，决定是否同意），模型只写 true。
     const network = validateNetworkDeclarations(doc.network, path, ctx)
@@ -1171,6 +1193,7 @@ function validateModules(
       ...(timeLimits === undefined ? {} : { timeLimits }),
       ...(toolLimits === undefined ? {} : { toolLimits }),
       ...(recommendedTimeoutMs === undefined ? {} : { recommendedTimeoutMs }),
+      ...(run === undefined ? {} : { run }),
       ...(network.length === 0 ? {} : { network }),
       ...(model === undefined ? {} : { model }),
       ...(uiLimits === undefined ? {} : { uiLimits }),
@@ -1423,9 +1446,11 @@ function validateNetworkDeclarations(
     }
     const host = normalizeDeclaredHost(raw['host'])
     if (host === undefined) {
+      // 非字符串值（如 YAML 对象 / 负数）不做字符串化：固定占位，避免诊断格式化本身抛错。
+      const shown = typeof raw['host'] === 'string' ? raw['host'] : '（不是字符串）'
       ctx.add(
         ERROR_CODES.MODULE_FIELD,
-        `network 的 host 不合法：${String(raw['host'])}（只接受 DNS 主机名，不含协议、端口、路径、通配符或 IP）`,
+        `network 的 host 不合法：${shown}（只接受 DNS 主机名，不含协议、端口、路径、通配符或 IP）`,
         file,
         'network',
       )

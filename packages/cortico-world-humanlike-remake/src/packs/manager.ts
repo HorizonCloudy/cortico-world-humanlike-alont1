@@ -29,6 +29,7 @@ import {
   bundleText,
   classifyFile,
   documentRecord,
+  entryReferencesTimers,
   fileManifestText,
   formatPackMeta,
   listOf,
@@ -743,15 +744,23 @@ export class PackManager {
           validation.modules.flatMap((module) => module.tools.flatMap((tool) => tool.permissions)),
         ),
       ];
-      // 模型与联网能力声明（#124）：安装预览必须醒目列出主机与用途（壳固定文案）。
+      // 模型与联网能力声明 + 常驻模块（#124 / #159 P1-3）：安装预览必须醒目列出（壳固定文案）。
+      // 常驻判定与壳侧 runModeOf 同源：显式 run: resident，或未声明时入口源码提到 timers。
+      const isResidentModule = (module: { readonly id: string; readonly run?: string; readonly code?: string }): boolean => {
+        if (module.run === 'resident') return true;
+        if (module.run !== undefined || module.code === undefined) return false;
+        const source = files.find((file) => file.path === module.code)?.text;
+        return source !== undefined && entryReferencesTimers(source);
+      };
       const capabilityModules = validation.modules
-        .filter((module) => (module.network?.length ?? 0) > 0 || module.model === true)
+        .filter((module) => (module.network?.length ?? 0) > 0 || module.model === true || isResidentModule(module))
         .map((module) => ({
           moduleId: module.id,
           ...(module.network === undefined || module.network.length === 0
             ? {}
             : { network: module.network }),
           ...(module.model === true ? { model: true } : {}),
+          ...(isResidentModule(module) ? { resident: true as const } : {}),
         }));
       const preview = installPreview({
         packId: validation.playbook.id,

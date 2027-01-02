@@ -48,6 +48,8 @@ export type WritePhase =
   | 'pending'
   | 'proactive'
   | 'panel'
+  // 常驻实例计时器（#124）：后台触发与计时器台账写入。
+  | 'resident'
   // [WL-GUARD] canary 计数落盘。
   | 'guard';
 

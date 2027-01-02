@@ -14,6 +14,7 @@ import {
   NETWORK_PERMISSION_NOTICE,
   PACK_CAPABILITIES,
   capabilitiesFor,
+  entryReferencesTimers,
   isHostBlocked,
   mergeBlocklist,
   parseBlocklist,
@@ -209,8 +210,32 @@ test('壳固定风险警告：内置联网权限与声明联网能力分开说�
   assert.match(collectionDelete[0]?.text ?? '', /collection\.delete/);
 });
 
-test('清单校验：合法的 network 与 model 写入模块', () => {
-  const result = run(withModuleFields(`${networkYaml}\nmodel: true`))
+test('壳固定风险警告：常驻模块给后台运行与内存共享两条说明（#159 P1-3）', () => {
+  const warnings = riskWarnings({
+    permissions: [],
+    modules: [{ id: 'agent', resident: true }, { id: 'plain' }],
+    hasRunnableCode: true,
+  });
+  const keys = warnings.map((item) => item.key);
+  assert.ok(keys.includes('resident'), String(keys));
+  assert.ok(keys.includes('resident-memory'), String(keys));
+  assert.ok(keys.includes('resident-module:agent'), String(keys));
+  assert.ok(!keys.includes('resident-module:plain'), String(keys));
+  assert.match(warnings.find((item) => item.key === 'resident')?.text ?? '', /后台/);
+  assert.match(warnings.find((item) => item.key === 'resident-memory')?.text ?? '', /跨所有会话与人物共享/);
+
+  // 没有常驻模块时不给常驻警告。
+  const none = riskWarnings({ permissions: [], modules: [{ id: 'plain' }], hasRunnableCode: true });
+  assert.deepEqual(none.map((item) => item.key), ['code']);
+});
+
+test('entryReferencesTimers：入口源码判定的单一来源（#159 P2/P1-3）', () => {
+  assert.equal(entryReferencesTimers('const t = context.timers; await t.set("x", 1000);'), true);
+  assert.equal(entryReferencesTimers('// timers 是常驻端口'), true, '注释里的字样也按常驻处理（按源码文本判定）');
+  assert.equal(entryReferencesTimers('export async function run(context) { return "ok"; }'), false);
+});
+
+test('清单校验：合法的 network 与 model 写入模块', () => {  const result = run(withModuleFields(`${networkYaml}\nmodel: true`))
   assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
   if (result.ok) {
     assert.deepEqual(result.modules[0]?.network, [
@@ -234,12 +259,14 @@ test('清单校验：network 主机与用途的非法形状被拒', () => {
     ['network: []', 'network'],
     ['network:\n  - host: api.example.com', 'network'],
     ['network:\n  - purpose: 没主机', 'network'],
-    ['network:\n  - host: https://api.example.com', 'network'],
-    ['network:\n  - host: api.example.com/path', 'network'],
-    ['network:\n  - host: "*.example.com"', 'network'],
-    ['network:\n  - host: localhost', 'network'],
-    ['network:\n  - host: 10.0.0.1', 'network'],
+    ['network:\n  - host: https://api.example.com\n    purpose: 看文档', 'network'],
+    ['network:\n  - host: api.example.com/path\n    purpose: 看文档', 'network'],
+    ['network:\n  - host: "*.example.com"\n    purpose: 看文档', 'network'],
+    ['network:\n  - host: localhost\n    purpose: 看文档', 'network'],
+    ['network:\n  - host: 10.0.0.1\n    purpose: 看文档', 'network'],
     ['network:\n  - host: api.example.com\n    purpose: "   "', 'network'],
+    // YAML 对象主机：不得在诊断格式化时抛错，要返回结构化问题。
+    ['network:\n  - host:\n      a: 1\n    purpose: 看文档', 'network'],
     ['network:\n  - host: api.example.com\n    purpose: x\n    extra: 1', 'network'],
     ['network:\n  - host: api.example.com\n    purpose: a\n  - host: API.example.com\n    purpose: b', 'network'],
     ['model: false', 'model'],
