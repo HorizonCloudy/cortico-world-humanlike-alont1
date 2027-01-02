@@ -1,8 +1,18 @@
 # 作者 SDK 参考 · 第 2 版设计
 
-**维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。其中**受控状态替换（`runState`）与每包 data 空间（`context.data`）已按 [#123](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/123) 落地，凭据面板字段、超时/取消与壳生成审计已按 [#124](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/124) 落地**；模型与联网、常驻模式仍属 #124，尚未实现。规格见 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。
+**维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。其中**受控状态替换（`runState`）与每包 data 空间（`context.data`）已按 [#123](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/123) 落地，凭据面板字段、超时/取消、壳生成审计与模型/联网已按 [#124](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/124) 落地**；常驻模式仍属 #124，尚未实现。规格见 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。
 
 写现行包请看[共享 SDK](../packages/humanlike-playbook-schema/src/sdk.ts)。启用检查只拿到 `panel`；工具调用有 `tool` 和 `args`，并在执行环境中挂载 `context.data` 端口（绑定 `runState` 的工具另有 `state` 键）。工具运行时完整键见 `reviewedSdk().toolRuntimeKeys` 与 `runStateToolKeys`。现行执行器时限取 `min(宿主剩余, 用户设置（默认 10 秒）, 作者推荐值)`：用户设置在壳配置 `packCodeTimeoutMs`（100–60000 毫秒），作者在模块清单写 `recommendedTimeoutMs`（100–10000，只能缩短，安装预览展示不强制），宿主剩余由 `HumanlikeRemakeOptions.hostRemainingMs` 注入（未提供视为不限；≤0 视为无剩余、不启动）。cortico 现有 `ToolCallContext` 只提供中止信号：`ctx.signal` 中止即取消，启动前中止不启动且不消费令牌，运行中中止则终止执行器、丢弃迟到结果并按结果未知收尾；`context` 不携带 `AbortSignal`、进程或计时器句柄。[隔离默认阻断](adr/0010-isolation-default-to-block.md)已生效。
+
+**模型与联网（#124 slice 4，#75 §2）现行实现：**
+- 模块清单可选声明：`network: [{ host, purpose }]`（主机允许清单 + 每主机用途；每模块最多 16 个主机、用途不超过 200 字）与 `model: true`。只有带 `code` 的模块可声明；不声明就是不使用。
+- 两项均为可选能力、**默认阻断**：声明了联网或模型代理的模块在用户显式允许前不加载代码、`pack.run` 预检确定失败（不启动、不写任何台账）；授权面板新增「模型与联网能力」区（RPC `capabilities` 只读快照、`setCapabilities` 保存），壳列出声明主机与用途、固定说明和上限，用户逐项允许或撤销。
+- 允许按「包 id + 内容哈希」存入 `capabilities.json`（签名保护，纳入启动基线）；包内容一变旧允许作废。未声明能力的模块，`context` 中没有 `network` / `model` 键；只有声明且获准时才挂载 `context.network.fetch(url, options?)` 与 `context.model.complete(prompt)`。
+- 联网只经壳的 `guardedText`：只允许 https；主机必须在模块声明清单（精确匹配）；命中阻止名单一律拒绝（壳内置 `NETWORK_BLOCKLIST_BUILTIN`，宿主/用户可经配置 `networkBlocklist` 追加，逗号或空白分隔、子域一并命中）；拒绝私网与回环地址（DNS 解析前后各核一次）；单次超时 10 秒、响应最多 64 KiB、请求体最多 8 KiB、请求头最多 16 项（禁改 Host/Content-Length 等）；禁重定向、不重试；只支持 GET/POST，返回 `{ status, ok, text }`。
+- 模型只走宿主配置的模型端口（`WorldHost.cognition`，经 `context.model.complete(prompt)` 转为 `cognition.request({ brief: prompt })`），不用作者地址或密钥；每次运行最多 3 次调用、累计请求 4000 字、累计返回 8000 字（单次超限直接拒绝，返回超限丢弃并报错）；失败不重试。宿主未提供 `cognition` 时，允许可以保存但 `pack.run` 预检确定失败（不启动）。取消或超时只让沙箱不再等待结果：`CognitionHost.request` 目前不收取消信号，已派发的宿主模型调用可能继续跑完（不回滚、不重试）。
+- 撤销即时生效：每次联网/模型调用在宿主派发前重读当前允许，运行中途撤销后后续调用直接拒绝（不计数、不发请求）；已发出的请求不回收。
+- 用量计入回执摘要（如「联网 1 次」「模型调用 1 次（发送 2 字，返回 5 字）」），并累计进本地用量台账 `capability-usage.json`（只记次数与字数，不记提示词与返回正文、不是安全台账）。
+- 两个端口在 worker 与 subprocess 两档都可用：宿主经受控消息通道逐项复核参数，沙箱侧校验只作提早报错，不是信任边界。
 
 ## 已定的能力与限制
 
@@ -23,7 +33,7 @@
 
 按 [#122](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/122)，自动流程运行包代码须有用户的[事前明示](adr/0009-pack-code-in-flows-prior-consent.md)，且只有子进程档能运行包代码。选 worker 时，即使用户已明示允许，流程也会跳过运行包代码的那一步，给出回执说明原因，不挂起等待确认。选阻断时不加载包代码。
 
-执行前被拒为确定失败，改正条件后可重新调用。启动后抛错、超时、中止或输出非法，结果未知，先人工核对，不自动重试。字段名、推荐超时上限、模型配额和阻止名单的来源与更新方式留给规范阶段。
+执行前被拒为确定失败，改正条件后可重新调用。启动后抛错、超时、中止或输出非法，结果未知，先人工核对，不自动重试。字段名与上限按 #124 实现（见上文与共享 SDK 的 `CAPABILITY_LIMITS`）；联网阻止名单内置一份示例名单，宿主/用户只能经 `networkBlocklist` 追加、不能移除内置条目。
 
 按 [#77](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77#issuecomment-8133525476)，模块仍是可独立启停的行为单元。多个模块可以共用同一工具实现。[#131](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/pull/131) 已在[词表](../GLOSSARY.md)中保留「模块」并补入「实现」。
 

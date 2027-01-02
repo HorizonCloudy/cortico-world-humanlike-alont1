@@ -344,6 +344,7 @@ export type {
   SourceProblem,
 } from './source.ts'
 export {
+  REVIEWED_CAPABILITY_RUNTIME_KEYS,
   REVIEWED_CONTEXT_KEYS,
   REVIEWED_CONTEXT_UNAVAILABLE,
   REVIEWED_DATA_METHODS,
@@ -717,6 +718,32 @@ export {
   recordIsolation,
 } from './isolation.ts'
 export type { IsolationBook, IsolationLevel, IsolationLookup } from './isolation.ts'
+export {
+  CAPABILITY_LIMITS,
+  FIXED_RISK_NOTICES,
+  MODEL_CAPABILITY_NOTICE,
+  NETWORK_BLOCKLIST_BUILTIN,
+  NETWORK_CAPABILITY_NOTICE,
+  NETWORK_PERMISSION_NOTICE,
+  PACK_CAPABILITIES,
+  capabilitiesFor,
+  isHostBlocked,
+  mergeBlocklist,
+  normalizeDeclaredHost,
+  parseBlocklist,
+  parseCapabilityBook,
+  recordCapabilities,
+  riskWarnings,
+} from './capability.ts'
+export type {
+  CapabilityBook,
+  CapabilityLookup,
+  CapabilityRecord,
+  NetworkHostDeclaration,
+  PackCapability,
+  RiskWarning,
+  RiskWarningInput,
+} from './capability.ts'
 export {
   FLOW_PACK_RUN_CONSENT_COPY,
   decideFlowPackRun,

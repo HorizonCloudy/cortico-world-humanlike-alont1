@@ -683,6 +683,7 @@ export class PackManager {
     // 受审代码门禁：签名、信任与安装预览都在这里接进同一条管线。
     let reviewed: ReviewedContent | undefined;
     let reviewSummary: PackReviewSummary | undefined;
+    let reviewWarnings: readonly string[] = [];
     if (bundle === undefined) {
       // 目录来源没有可验证的清单与签名：含代码/脚本就拒绝，纯数据照旧。
       if (runnable.length > 0) {
@@ -742,6 +743,16 @@ export class PackManager {
           validation.modules.flatMap((module) => module.tools.flatMap((tool) => tool.permissions)),
         ),
       ];
+      // 模型与联网能力声明（#124）：安装预览必须醒目列出主机与用途（壳固定文案）。
+      const capabilityModules = validation.modules
+        .filter((module) => (module.network?.length ?? 0) > 0 || module.model === true)
+        .map((module) => ({
+          moduleId: module.id,
+          ...(module.network === undefined || module.network.length === 0
+            ? {}
+            : { network: module.network }),
+          ...(module.model === true ? { model: true } : {}),
+        }));
       const preview = installPreview({
         packId: validation.playbook.id,
         version: validation.playbook.version,
@@ -752,7 +763,9 @@ export class PackManager {
         trust: reviewed.trust,
         isolation,
         ...(recommendedTimeouts.length === 0 ? {} : { recommendedTimeouts }),
+        ...(capabilityModules.length === 0 ? {} : { capabilities: capabilityModules }),
       });
+      reviewWarnings = preview.warnings;
       reviewSummary = {
         signature: reviewed.signature,
         trust: reviewed.trust,
@@ -888,6 +901,8 @@ export class PackManager {
                         `${reviewSummary.isolation.changed ? '；包内容变了，旧选择作废' : ''}`,
                     ]),
               ]),
+          // 预览警告（含模型/联网等壳固定风险文案）也放进可见摘要，不只藏在折叠的预览全文里。
+          ...reviewWarnings.map((warning) => `注意：${warning}`),
           ...diffLines(permissionDiff),
           ...grantMigrationLines(grantMigration),
           `确认令牌：${confirmToken}`,

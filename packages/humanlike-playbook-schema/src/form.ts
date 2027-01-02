@@ -333,6 +333,8 @@ const MODULE_ADVANCED_FIELDS: readonly FormFieldSpec[] = [
   field({ key: 'timeLimits', label: '时间规则上限', description: '只能低于壳的硬上限。', type: 'textarea', covered: false }),
   field({ key: 'toolLimits', label: '工具上限', description: '只能低于壳的硬上限。', type: 'textarea', covered: false }),
   field({ key: 'recommendedTimeoutMs', label: '推荐运行时限（毫秒）', description: '作者建议的 pack.run 运行时限，只能缩短默认 10 秒；安装预览展示，不强制。', type: 'number', integer: true, covered: false }),
+  field({ key: 'network', label: '联网声明', description: '可选能力，默认阻断：主机允许清单与每主机用途（[{host, purpose}]）。需用户在授权面板显式允许。', type: 'textarea', covered: false }),
+  field({ key: 'model', label: '模型代理', description: '可选能力，默认阻断：写 true 表示要经宿主模型端口调用；需用户在授权面板显式允许。', type: 'boolean', covered: false }),
   field({ key: 'tools', label: '工具条目', description: '实现绑定与声明式工具。', type: 'textarea', covered: false }),
   field({ key: 'uiView', label: '声明式 UI', description: '组件树。', type: 'textarea', covered: false }),
   field({ key: 'uiLimits', label: 'UI 上限', description: '只能低于壳的硬上限。', type: 'textarea', covered: false }),

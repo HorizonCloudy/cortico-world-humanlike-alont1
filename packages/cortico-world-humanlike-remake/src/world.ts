@@ -78,6 +78,10 @@ import {
   dataReadPermission,
   dataWritePermission,
   dataDeletePermission,
+  CAPABILITY_LIMITS,
+  MODEL_CAPABILITY_NOTICE,
+  NETWORK_CAPABILITY_NOTICE,
+  mergeBlocklist,
 } from 'humanlike-playbook-schema';
 import type {
   DeclarativeTool,
@@ -136,6 +140,8 @@ import { AuthorizationService, type AuthorizationTarget } from './authorization/
 import { GrantMigrationTracker, type GrantMigrationPreview } from './authorization/migration.ts';
 import { summarizePack } from './packs/diff.ts';
 import { IsolationStore } from './reviewed/isolation.ts';
+import { CapabilityStore, CapabilityUsageStore } from './capability-store.ts';
+import { createCapabilityPortRuntime } from './reviewed/capability-ports.ts';
 import { FLOW_CONSENT_FILE, FlowConsentStore } from './reviewed/flow-consent.ts';
 import { TrustStore } from './reviewed/trust.ts';
 import { runReviewed } from './reviewed/isolation.ts';
@@ -478,6 +484,8 @@ interface PackCodeCall {
   readonly toolRef: ToolRef;
   readonly token?: AuthorizationGrant;
   readonly signal?: AbortSignal;
+  /** 本次调用期预算的联网计数（与普通实现同一份 noteNetwork）：超过本包上限返回拒绝原因。 */
+  readonly noteNetwork?: () => string | undefined;
 }
 
 function toolScope(pack: string, sessionId: string, turn: TurnContext | undefined): ScopeFacts {
@@ -561,6 +569,8 @@ export class HumanlikeRemakeWorld implements World {
   private readonly integrity: RecordIntegrity;
   /** 凭据仓（#124）：凭据字段值加密落盘，不进 settings.json。 */
   private readonly credentialStore: CredentialStore;
+  /** 模型与联网用量台账（#124）：调用次数与字数，不记提示词与返回正文。 */
+  private readonly capabilityUsage: CapabilityUsageStore;
   /** 密钥来源告警（不含密钥）；start 时写日志，面板也显示。 */
   private readonly integrityWarning: string | undefined;
   /** [WL-GUARD] canary：只观测与计数，不拦任何操作。 */
@@ -706,6 +716,10 @@ export class HumanlikeRemakeWorld implements World {
       dataDir: opts.dataDir,
       key: deriveCredentialKey(resolvedKey.key, resolvedKey.source),
       integrity,
+    });
+    this.capabilityUsage = new CapabilityUsageStore(opts.dataDir, {
+      integrity,
+      now: () => this.clock.wallNow(),
     });
     this.guard = new GuardCanary(join(dir, 'guard.json'), {
       integrity,
@@ -940,6 +954,8 @@ export class HumanlikeRemakeWorld implements World {
         return fileDigest(join(dir, 'guard.json'));
       case 'isolation':
         return fileDigest(join(dir, 'isolation.json'));
+      case 'capabilities':
+        return fileDigest(join(dir, 'capabilities.json'));
       case 'flowConsent':
         return fileDigest(join(dir, FLOW_CONSENT_FILE));
       case 'trust':
@@ -997,6 +1013,7 @@ export class HumanlikeRemakeWorld implements World {
       'receipts.json',
       'guard.json',
       'isolation.json',
+      'capabilities.json',
       'flow-consent.json',
       'reviewed-trust.json',
       'proactive.json',
@@ -2059,6 +2076,47 @@ export class HumanlikeRemakeWorld implements World {
     });
   }
 
+  /** 模型与联网能力允许表（#124）：默认阻断，按「包 id + 哈希」保存；自己的写入同步进基线。 */
+  private capabilityStore(): CapabilityStore {
+    return new CapabilityStore(this.opts.dataDir, {
+      integrity: this.integrity,
+      onWrite: () => this.baseline.noteWrite(['capabilities']),
+    });
+  }
+
+  /**
+   * 模块声明的模型/联网能力与当前允许状态（#124 / #75 §2）。
+   * 声明了但用户未显式允许 → blockedReason 非空，包代码不启动；哈希变化后旧允许自动失效。
+   */
+  private capabilityConsentFor(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    hash: string,
+  ): {
+    readonly declaredNetwork: boolean;
+    readonly declaredModel: boolean;
+    readonly allowedNetwork: boolean;
+    readonly allowedModel: boolean;
+    readonly blockedReason?: string;
+  } {
+    const choice = this.capabilityStore().lookup(pack.playbook.id, hash);
+    const declaredNetwork = (module.network?.length ?? 0) > 0;
+    const declaredModel = module.model === true;
+    const blockedReason =
+      declaredNetwork && !choice.network
+        ? '模块声明了联网能力：默认阻断，需用户在授权面板显式允许'
+        : declaredModel && !choice.model
+          ? '模块声明了模型代理能力：默认阻断，需用户在授权面板显式允许'
+          : undefined;
+    return {
+      declaredNetwork,
+      declaredModel,
+      allowedNetwork: choice.network,
+      allowedModel: choice.model,
+      ...(blockedReason === undefined ? {} : { blockedReason }),
+    };
+  }
+
   /** 自动流程运行包代码的事前明示表：同样签名保护并同步进基线。 */
   private flowConsentStore(): FlowConsentStore {
     return new FlowConsentStore(this.opts.dataDir, {
@@ -2850,6 +2908,7 @@ export class HumanlikeRemakeWorld implements World {
               toolRef: this.toolRefOf(pack, availability.binding, availability.module),
               ...(token === undefined ? {} : { token }),
               ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+              ...(budget === undefined ? {} : { noteNetwork: () => budget.noteNetwork() }),
             }) ?? availability.implementation
           : availability.implementation;
       if (base === undefined) {
@@ -3684,6 +3743,8 @@ export class HumanlikeRemakeWorld implements World {
       if (method === 'acceptBaseline') return this.acceptBaselineRpc();
       if (method === 'isolation') return this.isolationSnapshotRpc();
       if (method === 'setIsolation') return this.setIsolationRpc(args);
+      if (method === 'capabilities') return this.capabilitySnapshotRpc();
+      if (method === 'setCapabilities') return this.setCapabilitiesRpc(args);
       if (method === 'flowConsent') return this.flowConsentSnapshotRpc();
       if (method === 'setFlowConsent') return this.setFlowConsentRpc(args);
       throw new Error(`未知的面板方法：${method}`);
@@ -5411,6 +5472,19 @@ export class HumanlikeRemakeWorld implements World {
       if (batch !== this.codeBatch) return;
       const lookup = store.lookup(pack.playbook.id, hash);
       const file = module.code ?? '';
+      // 模型与联网（#124）：声明了能力但用户尚未显式允许 → 默认阻断，不加载代码。
+      const consent = this.capabilityConsentFor(pack, module, hash);
+      if (consent.blockedReason !== undefined) {
+        runs.push({
+          moduleId: module.id,
+          file,
+          level: lookup.level,
+          ran: false,
+          reason: `${consent.blockedReason}：不加载代码（在授权面板显式允许后，下一次 start 或保存隔离级别/能力时再运行）`,
+          notice: isolationNotice(lookup.level),
+        });
+        continue;
+      }
       // 与挂载计划同一个启用判据：停用（或台账不可读）就不进入加载流程。
       const disabled = this.moduleDisabledReason(pack, module, defaults, preset);
       if (disabled !== undefined) {
@@ -5507,6 +5581,49 @@ export class HumanlikeRemakeWorld implements World {
                   .filter((entry): entry is [string, string] => entry[1] !== undefined),
               ),
           };
+    // 模型与联网（#124 / #75 §2）：默认阻断；声明且用户显式允许后挂载对应端口。
+    const packId = pack.playbook.id;
+    const contentHash = this.packContentHash(pack);
+    const consent = this.capabilityConsentFor(pack, module, contentHash);
+    const modelAvailable = this.host?.cognition !== undefined;
+    // 能力端口的联网请求与普通实现共用同一份调用期预算（每包最多 8 次），超限拒绝。
+    const noteNetwork = runtime?.noteNetwork;
+    const capabilityFetch: FetchPort = (url, init) => {
+      const over = noteNetwork?.();
+      if (over !== undefined) throw new Error(over);
+      return this.fetchPort(url, init);
+    };
+    const runtimePorts =
+      (consent.declaredNetwork && consent.allowedNetwork) ||
+      (consent.declaredModel && consent.allowedModel)
+        ? createCapabilityPortRuntime({
+            ...(consent.declaredNetwork && consent.allowedNetwork
+              ? {
+                  network: {
+                    hosts: module.network ?? [],
+                    fetch: capabilityFetch,
+                    ...(this.opts.resolveHost === undefined ? {} : { resolve: this.opts.resolveHost }),
+                    blocklist: mergeBlocklist(this.opts.cfg.networkBlocklist),
+                  },
+                }
+              : {}),
+            ...(consent.declaredModel && consent.allowedModel
+              ? { model: { cognition: () => this.host?.cognition } }
+              : {}),
+            // 每次派发前重读当前允许：运行中途撤销后，后续调用不得再发出。
+            consent: (port) => {
+              const latest = this.capabilityStore().lookup(packId, contentHash);
+              return port === 'network' ? latest.network : latest.model;
+            },
+            onUsage: (delta) => {
+              try {
+                this.capabilityUsage.add(packId, delta);
+              } catch {
+                // 用量台账写失败不影响工具结果。
+              }
+            },
+          })
+        : undefined;
     return packCodeToolImplementation({
       toolId: binding.id,
       description:
@@ -5518,6 +5635,14 @@ export class HumanlikeRemakeWorld implements World {
       files: manifestEntriesOf([...pack.files].map(([path, text]) => ({ path, text }))),
       panel: this.panelReadsOf(pack, module) ?? {},
       ...(credentialSupply === undefined ? {} : { credential: credentialSupply }),
+      capabilities: {
+        declaredNetwork: consent.declaredNetwork,
+        declaredModel: consent.declaredModel,
+        allowedNetwork: consent.allowedNetwork,
+        allowedModel: consent.allowedModel,
+        modelAvailable,
+        ...(runtimePorts === undefined ? {} : { runtime: runtimePorts }),
+      },
       limits: toolLimitsOf(module.toolLimits),
       isolation: () =>
         this.isolationStore().lookup(pack.playbook.id, this.packContentHash(pack)),
@@ -5811,6 +5936,87 @@ export class HumanlikeRemakeWorld implements World {
 
   private hasPackCode(pack: LoadedPack): boolean {
     return [...pack.files].some(([path, text]) => ['code', 'script'].includes(classifyFile(path, text)));
+  }
+
+  /**
+   * 模型与联网能力（#124 / #75 §2）：当前包的能力声明、用户允许状态、壳固定说明与上限。
+   * 只读；没有任何包时 pack 为 null。声明了能力的模块默认阻断，显式允许后才生效。
+   */
+  private capabilitySnapshotRpc() {
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    const notices = { network: NETWORK_CAPABILITY_NOTICE, model: MODEL_CAPABILITY_NOTICE };
+    const limits = {
+      networkTimeoutMs: CAPABILITY_LIMITS.networkTimeoutMs,
+      networkMaxResponseBytes: CAPABILITY_LIMITS.networkMaxResponseBytes,
+      networkMaxRequestBytes: CAPABILITY_LIMITS.networkMaxRequestBytes,
+      modelMaxCallsPerRun: CAPABILITY_LIMITS.modelMaxCallsPerRun,
+      modelMaxRequestCharsPerRun: CAPABILITY_LIMITS.modelMaxRequestCharsPerRun,
+      modelMaxResponseCharsPerRun: CAPABILITY_LIMITS.modelMaxResponseCharsPerRun,
+    };
+    if (pack === undefined) {
+      return { pack: null, declarations: [], choice: null, notices, limits, usage: null, modelAvailable: false };
+    }
+    const hash = this.packContentHash(pack);
+    const declarations = pack.modules
+      .filter((module) => (module.network?.length ?? 0) > 0 || module.model === true)
+      .map((module) => ({
+        moduleId: module.id,
+        ...(module.network === undefined || module.network.length === 0 ? {} : { network: module.network }),
+        ...(module.model === true ? { model: true } : {}),
+      }));
+    const usage = this.capabilityUsage.get(pack.playbook.id) ?? {
+      networkCalls: 0,
+      modelCalls: 0,
+      modelRequestChars: 0,
+      modelResponseChars: 0,
+    };
+    return {
+      pack: { id: pack.playbook.id, version: pack.playbook.version, hash },
+      declarations,
+      choice: this.capabilityStore().lookup(pack.playbook.id, hash),
+      notices,
+      limits,
+      usage,
+      modelAvailable: this.host?.cognition !== undefined,
+    };
+  }
+
+  /**
+   * 用户显式允许/撤销联网或模型能力：按「包 id + 内容哈希」保存，旧允许随哈希变化失效。
+   * 保存后重跑一次模块代码检查（仍只给 panel，不挂载能力端口），并返回最新快照。
+   */
+  private async setCapabilitiesRpc(args: unknown[]): Promise<unknown> {
+    const input = args[0];
+    if (!isRecord(input)) throw new Error('setCapabilities 只接受一个对象参数');
+    const allowRaw = input['allow'];
+    if (!isRecord(allowRaw)) {
+      throw new Error('setCapabilities 需要 allow 对象：{ network?: boolean, model?: boolean }');
+    }
+    const keys = Object.keys(allowRaw);
+    if (keys.length === 0 || keys.some((key) => key !== 'network' && key !== 'model')) {
+      throw new Error('allow 只接受 network 与 model 两个布尔开关');
+    }
+    const allow: { network?: boolean; model?: boolean } = {};
+    for (const key of keys) {
+      const value = allowRaw[key];
+      if (typeof value !== 'boolean') throw new Error(`allow.${key} 必须是布尔值`);
+      if (key === 'network') allow.network = value;
+      else allow.model = value;
+    }
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    if (pack === undefined) throw new Error('没有启用的包，无法保存能力允许');
+    const hash = this.packContentHash(pack);
+    // 保存可能改变模块加载与能力挂载，必须确认用户看到的就是这一份包。
+    if (input['packId'] !== pack.playbook.id || input['hash'] !== hash) {
+      throw new Error('无法确认当前包与面板显示的内容一致，请重新读取能力声明后再保存');
+    }
+    const blocked = this.writerBlocked('panel');
+    if (blocked !== undefined) throw new Error(`能力允许保存被拒：${blocked}`);
+    this.capabilityStore().choose(pack.playbook.id, hash, allow);
+    await this.runPackModuleCode();
+    const current = this.capabilitySnapshotRpc();
+    if (current.pack?.hash !== hash) throw new Error('包或允许状态已变化，请重新读取能力声明');
+    return { ...current, saved: true };
   }
 
   /**

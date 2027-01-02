@@ -1733,6 +1733,62 @@ test('隔离级别保存后渲染壳回报的 codeRuns：没跑要说没跑（�
   assert.match(text, /跑了 1 段/, text);
 });
 
+test('模型与联网能力：读取声明、壳文案与显式允许/撤销（#124）', async () => {
+  const snap = {
+    pack: { id: 'cap-pack', version: '1.0.0', hash: 'a'.repeat(64) },
+    declarations: [
+      {
+        moduleId: 'agent',
+        network: [{ host: 'api.example.com', purpose: '查询示例数据' }],
+        model: true,
+      },
+    ],
+    choice: { network: false, model: false, needsPrompt: true, changed: false },
+    notices: { network: '壳固定联网说明', model: '壳固定模型说明' },
+    limits: {
+      networkTimeoutMs: 10000,
+      networkMaxResponseBytes: 65536,
+      networkMaxRequestBytes: 8192,
+      modelMaxCallsPerRun: 3,
+      modelMaxRequestCharsPerRun: 4000,
+      modelMaxResponseCharsPerRun: 8000,
+    },
+    usage: { networkCalls: 0, modelCalls: 0, modelRequestChars: 0, modelResponseChars: 0 },
+    modelAvailable: true,
+  };
+  const stub = panelStub({
+    capabilities: snap,
+    setCapabilities: {
+      ...snap,
+      choice: { network: true, model: false, needsPrompt: false, changed: false },
+      usage: { networkCalls: 2, modelCalls: 0, modelRequestChars: 0, modelResponseChars: 0 },
+      saved: true,
+    },
+  });
+  await client.panels[AUTHORIZATION_PANEL]?.mount(stub.ctx);
+  await flush();
+  assert.equal(stub.calls.some((call) => call.method === 'capabilities'), false, '首屏懒加载，不主动读');
+  await stub.buttons.get('读取能力声明')?.onClick?.();
+  await flush();
+  const text = stub.texts.join('\n');
+  assert.match(text, /包 cap-pack@1\.0\.0；内容哈希 aaaaaaaaaaaa…；当前默认阻断/);
+  assert.match(text, /壳固定联网说明/);
+  assert.match(text, /壳固定模型说明/);
+  assert.match(text, /联网数值上限：单次超时 10 秒；响应最多 64 KiB；请求正文最多 8 KiB。/);
+  assert.match(text, /模型数值上限：每次运行最多 3 次调用；请求累计最多 4000 字；返回累计最多 8000 字。/);
+  assert.match(text, /已累计：尚无调用/);
+  assert.ok(stub.buttons.has('允许联网'));
+  assert.ok(stub.buttons.has('允许模型代理'));
+
+  await stub.buttons.get('允许联网')?.onClick?.();
+  await flush();
+  assert.deepEqual(stub.calls.find((call) => call.method === 'setCapabilities')?.args, [
+    { packId: 'cap-pack', hash: 'a'.repeat(64), allow: { network: true } },
+  ]);
+  assert.ok(stub.buttons.has('撤销联网允许'), '保存后按新选择重绘');
+  assert.match(stub.texts.join('\n'), /已累计：联网 2 次/);
+});
+
 test('表单枚举不改选择也提交默认值：单选枚举不再永远缺字段（审查 M75）', async () => {
   const ui = stubUi();
   const root = uiNode('root');
