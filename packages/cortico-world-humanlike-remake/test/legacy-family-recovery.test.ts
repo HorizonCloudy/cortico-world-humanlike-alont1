@@ -508,6 +508,35 @@ test('规则(c) unit：allowLegacyRead 闸在基线未确认时不兜底读旧�
   assert.match(JSON.stringify(plain.read('index')), /旧记忆/, '直接传目录的既有用法行为不变');
 });
 
+test('旧键正文损坏时，未确认不解析，确认后才报告坏档；无旧键时无需核验恢复', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'legacy-before-accept-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'humanlike-memory', 'memory');
+  const file = join(dir, 'index.json');
+  let confirmed = false;
+  const store = new ModuleStateStore(
+    {
+      directory: root,
+      recoveryFor: () => {
+        assert.ok(existsSync(file), '旧键不存在时不应尝试恢复');
+        return undefined;
+      },
+      allowLegacyRead: () => confirmed,
+    },
+    DEFAULT_PACK_ID,
+    'memory',
+    () => undefined,
+  );
+  assert.equal(store.read('index'), undefined);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, '{');
+  assert.equal(store.read('index'), undefined);
+  assert.equal(existsSync(join(root, DEFAULT_PACK_ID)), false);
+  confirmed = true;
+  assert.throws(() => store.read('index'), /不是合法 JSON/);
+  assert.equal(readFileSync(file, 'utf8'), '{');
+});
+
 test('规则(c)（发起人拍板）：基线存在未确认差异时连只读也拦住旧档，确认新基线后恢复可读', async (t) => {
   const h = await memoryHarness(t);
   await memoryAskPrivate(h, '在吗');
