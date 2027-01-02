@@ -230,6 +230,8 @@ interface CarriedFile {
  * 模块声明的代码 / 界面文件：定位、核对类别，代码再按壳加载时的口径词法扫描静态说明符。
  * 多文件模块（入口 import 其它包内文件）在产物里解析不到，带出去就是装得上、跑不了；
  * 裸包名与 URL 协议运行壳一律拒绝。命中任一条就拦下整个模块。
+ * 只认静态字面量说明符：模板字面量动态导入、拼接路径、`new URL(…, import.meta.url)`、
+ * `import.meta.resolve` 与壳同口径都不在闸内（已知边界，壳对任何代码包同样漏）。
  */
 function collectDeclaredFiles(
   input: MixRewriteInput, from: string, to: string, module: ModuleManifest, result: MixRewriteResult,

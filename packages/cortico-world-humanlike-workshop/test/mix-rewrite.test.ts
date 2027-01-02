@@ -5,6 +5,7 @@ import { parse, stringify } from 'yaml'
 import { validatePack, type PackFile } from 'humanlike-playbook-schema'
 import { WORKSHOP_IMPLEMENTATIONS } from '../src/implementations.ts'
 import { rewriteMixSource, type MixRewriteResult } from '../src/mix-rewrite.ts'
+import { importSpecifiersOf as shellImportSpecifiersOf } from '../../cortico-world-humanlike-remake/src/reviewed/entry.ts'
 
 function check(files: readonly PackFile[]) {
   const result = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS })
@@ -246,13 +247,18 @@ tools:
   assert.equal(clean.files.length, 2)
 })
 
-test('带入的代码先按壳的口径扫描说明符：包内相对引用与包外说明符都拦下', () => {
-  const make = (code: string) => rewriteMixSource({
+/** 单文件代码模块走一遍混搭：只看词法闸的决定（拦下 = blockers 非空）。 */
+function scannedModule(code: string): MixRewriteResult {
+  return rewriteMixSource({
     ...source({
       codeflower: 'code: run.mjs\ntools:\n  - id: grow\n    implementation: pack.run\n    permissions: []',
     }, [{ path: 'run.mjs', text: code }], { code: ['run.mjs'] }),
     panelNames: {}, availableIds: ['lotus'], selections: [{ from: 'codeflower', to: 'lotus' }],
   })
+}
+
+test('带入的代码先按壳的口径扫描说明符：包内相对引用与包外说明符都拦下', () => {
+  const make = scannedModule
   const relative = make("import { x } from './util.mjs'\nexport const run = () => x")
   assert.ok(relative.blockers.some(s => s.includes('util.mjs') && s.includes('包内其它文件')), relative.blockers.join(' '))
   assert.deepEqual(relative.files, [])
@@ -270,6 +276,60 @@ test('带入的代码先按壳的口径扫描说明符：包内相对引用与�
   ].join('\n'))
   assert.deepEqual(comments.blockers, [])
   assert.deepEqual(comments.declaredFiles, [{ path: 'modules/lotus/code.mjs', kind: 'code' }])
+})
+
+test('已知边界（与壳同口径）：动态拼路径的写法不在词法闸内，带进成品也要到运行时才暴露', () => {
+  // 工坊的扫描只认静态字面量说明符，壳 reviewed/entry.ts 同样收不到下面四种写法；
+  // 这不是混搭独有：壳对任何代码包都按同一口径漏掉它们。记在这里，任一侧改口径时同步更新。
+  const dynamicForms = [
+    "export const lazy = () => import(`./util.mjs`)",
+    "export const lazy = () => import('./' + 'util.mjs')",
+    "export const url = new URL('./util.mjs', import.meta.url)",
+    "export const resolved = import.meta.resolve('./util.mjs')",
+  ]
+  for (const code of dynamicForms) {
+    const result = scannedModule(code)
+    assert.deepEqual(result.blockers, [], code)
+    assert.deepEqual(result.declaredFiles, [{ path: 'modules/lotus/code.mjs', kind: 'code' }], code)
+  }
+})
+
+test('扫描口径与运行壳对齐：同一批写法，壳的 importSpecifiersOf 收到什么，工坊就按同一份说明符决定拦不拦', () => {
+  // 工坊这份 tokensOf / importSpecifiersOf 是壳 reviewed/entry.ts 的本地副本，两边不共享代码；
+  // 任一侧改口径，这条先红。壳只放行 node:，其余说明符工坊一律拦。
+  const corpus = [
+    "import { x } from './util.mjs'",
+    "import x from '../shared/util.mjs'",
+    "import x from '/abs/util.mjs'",
+    "import fs from 'node:fs'",
+    "import { randomBytes } from 'node:crypto'",
+    "import 'lodash'",
+    "import x from 'https://example.com/x.mjs'",
+    "export * as ns from 'node:util'",
+    "const load = () => import('./lazy.mjs')",
+    "const fs = require('node:fs')",
+    "const cjs = require('./cjs.cjs')",
+    "// import { x } from './ghost.mjs'",
+    '/* require("./also-ghost.mjs") */',
+    "export const note = \"from './in-string.mjs'\"",
+    'export const tpl = `import(\'./tpl.mjs\')`',
+    "export const lazy = () => import(`./util.mjs`)",
+    "export const lazy = () => import('./' + 'util.mjs')",
+    "export const url = new URL('./util.mjs', import.meta.url)",
+    "export const resolved = import.meta.resolve('./util.mjs')",
+    "const re = /import '.\\/x.mjs'/",
+    'export const run = () => 1',
+  ]
+  for (const code of corpus) {
+    const shell = shellImportSpecifiersOf(code)
+    const expectBlocked = shell.some(spec => !spec.startsWith('node:'))
+    const result = scannedModule(code)
+    assert.equal(result.blockers.length > 0, expectBlocked, `${JSON.stringify(code)} 壳收到 ${JSON.stringify(shell)}`)
+    for (const spec of shell) {
+      if (spec.startsWith('node:')) continue
+      assert.ok(result.blockers.some(s => s.includes(spec)), `${JSON.stringify(code)} 应拦 ${spec}`)
+    }
+  }
 })
 
 test('code 与 uiScript 同名的多文件按角色定名，不再撞车', () => {
