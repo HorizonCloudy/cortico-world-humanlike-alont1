@@ -37,7 +37,14 @@ export const BASELINE_ITEMS = [
   'audit',
   'packs',
 ] as const;
-export type BaselineItem = (typeof BASELINE_ITEMS)[number];
+export type BaselineItem = (typeof BASELINE_ITEMS)[number]
+
+/**
+ * 旧版本写下的基线文件没有这些后加的条目：升级后首次启动时，若对应状态文件本来就不存在
+ * （当前摘要为 missing），按一致处理并把 missing 补进内存 items；状态文件已存在却没有
+ * 基线记录时仍报异常。条目写入磁盘后按普通条目比对。
+ */
+export const BASELINE_LATE_ITEMS: readonly BaselineItem[] = ['flowConsent'];
 
 export const BASELINE_ITEM_TITLES: Readonly<Record<BaselineItem, string>> = {
   config: 'worlds 配置段',
@@ -231,9 +238,16 @@ export class StartupBaseline {
     }
 
     const differences: BaselineDifference[] = [];
+    const items: Record<BaselineItem, string> = { ...file.items };
     for (const item of BASELINE_ITEMS) {
-      const before = typeof file.items[item] === 'string' ? file.items[item] : '缺记录';
+      const recorded = typeof file.items[item] === 'string' ? file.items[item] : undefined;
       const after = this.safeCompute(item);
+      // 旧基线没有后加的条目：状态文件本来就不存在（missing）才算一致，并补进内存 items。
+      if (recorded === undefined && BASELINE_LATE_ITEMS.includes(item) && after === 'missing') {
+        items[item] = after;
+        continue;
+      }
+      const before = recorded ?? '缺记录';
       if (before !== after) {
         differences.push({ item, before, after, hint: BASELINE_ITEM_HINTS[item] });
       }
@@ -252,7 +266,7 @@ export class StartupBaseline {
     this.current = {
       state: 'ok',
       checkedAt: now.toISOString(),
-      items: { ...file.items },
+      items,
     };
     return this.current;
   }

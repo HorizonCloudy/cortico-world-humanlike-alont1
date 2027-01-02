@@ -11,7 +11,7 @@
  * 自动流程执行器（#119/#121）落地前，步骤跳过与回执由共享判定 decideFlowPackRun 表达并测试。
  */
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
@@ -299,6 +299,70 @@ test('包内容一变旧事前明示失效（stale），需对新内容重新明
   assert.equal(renewed.consent.granted, true)
   assert.equal(renewed.consent.stale, false)
   assert.notEqual(renewed.consent.grantedAt === undefined, true)
+})
+
+test('台账签名：缺签名或被改的 flow-consent.json 不算确认（fail-closed）', async (t) => {
+  const h = await consentHarness(t)
+  const snapshot = await chooseIsolation(h, 'subprocess')
+  const path = join(h.dataDir, 'humanlike-remake', 'flow-consent.json')
+  const granted = (await invokePanel(h, 'setFlowConsent', [
+    { packId: PACK, hash: snapshot.pack?.hash, granted: true },
+  ])) as FlowConsentSnapshot
+  assert.equal(granted.consent.granted, true)
+
+  // 未签名伪造记录（删掉 mac）：世界带完整性校验，不能当作已确认。
+  const parsed = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+  delete parsed['mac']
+  writeFileSync(path, JSON.stringify(parsed))
+  const unsigned = await readConsent(h)
+  assert.equal(unsigned.consent.granted, false)
+  assert.equal(unsigned.consent.stale, false)
+
+  // 签名不符的记录：同样不算确认。
+  const forged = { ...parsed, mac: '0'.repeat(64) }
+  writeFileSync(path, JSON.stringify(forged))
+  const invalid = await readConsent(h)
+  assert.equal(invalid.consent.granted, false)
+  assert.equal(invalid.consent.stale, false)
+})
+
+test('包改成纯数据后：旧的事前明示记录仍在面板可见并可撤销', async (t) => {
+  const h = await consentHarness(t)
+  const before = await chooseIsolation(h, 'subprocess')
+  const granted = (await invokePanel(h, 'setFlowConsent', [
+    { packId: PACK, hash: before.pack?.hash, granted: true },
+  ])) as FlowConsentSnapshot
+  assert.equal(granted.consent.granted, true)
+
+  // 同名包换成纯数据包（没有代码与 pack.run 工具）：内容哈希变化，旧明示 stale。
+  const packDir = join(h.dataDir, 'humanlike-remake', 'packs', PACK)
+  rmSync(packDir, { recursive: true, force: true })
+  writePack(join(h.dataDir, 'humanlike-remake', 'packs'), {
+    id: PACK,
+    version: PACK_VERSION,
+    modules: [{ id: 'm1', when: ['always'], inject: ['turn_event'], tools: [] }],
+  })
+  h.world.refresh()
+  const after = await readConsent(h)
+  assert.equal(after.runnable, false)
+  assert.equal(after.consent.granted, false)
+  assert.equal(after.consent.stale, true)
+  assert.equal(after.consent.grantedAt, granted.consent.grantedAt)
+  // 纯数据包不能再明示（grants 分支拒绝）……
+  await assert.rejects(
+    invokePanel(h, 'setFlowConsent', [
+      { packId: PACK, hash: after.pack?.hash, granted: true },
+    ]),
+    /没有代码或脚本/,
+  )
+  // ……但旧记录仍可按当前包身份撤销。
+  const revoked = (await invokePanel(h, 'setFlowConsent', [
+    { packId: PACK, hash: after.pack?.hash, granted: false },
+  ])) as FlowConsentSnapshot
+  assert.equal(revoked.saved, true)
+  assert.deepEqual(revoked.consent, { granted: false, stale: false })
+  assert.deepEqual(new FlowConsentStore(h.dataDir).book(), {})
+  assert.deepEqual((await readConsent(h)).consent, { granted: false, stale: false })
 })
 
 test('模型经 humanlike_exec 调 pack.run 的逐次确认不受事前明示影响', async (t) => {

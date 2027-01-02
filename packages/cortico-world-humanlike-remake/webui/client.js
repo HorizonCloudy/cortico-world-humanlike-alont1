@@ -479,8 +479,27 @@ function mount(ctx) {
       flowConsentBody.append(ui.placeholder('没有启用的包。'));
       return;
     }
+    const hasRecord = snapshot.consent?.granted === true || snapshot.consent?.stale === true;
+    const revokeControl = () => {
+      const revoke = ui.button(copy.revokeLabel, {
+        size: 'sm',
+        variant: 'danger',
+        onClick: () => saveFlowConsent(revoke, false),
+      });
+      return revoke;
+    };
     if (snapshot.runnable === false) {
       flowConsentBody.append(ui.placeholder(`包 ${snapshot.pack.id} 没有代码或脚本，不需要事前明示。`));
+      if (hasRecord) {
+        flowConsentBody.append(
+          ui.placeholder(
+            `旧的自动运行许可记录仍在（${snapshot.consent?.grantedAt ?? '时间未记录'}）` +
+              (snapshot.consent?.stale === true ? '，已因内容变化失效' : '') +
+              '；可撤销。',
+          ),
+          revokeControl(),
+        );
+      }
       return;
     }
     flowConsentBody.append(
@@ -511,21 +530,19 @@ function mount(ctx) {
     if (snapshot.consent?.granted === true) {
       flowConsentBody.append(
         ui.placeholder(`当前：已允许此版本在自动流程中运行（${snapshot.consent.grantedAt ?? '时间未记录'}）。`),
+        revokeControl(),
       );
-      const revoke = ui.button(copy.revokeLabel, {
-        size: 'sm',
-        variant: 'danger',
-        onClick: () => saveFlowConsent(revoke, false),
-      });
-      flowConsentBody.append(revoke);
       return;
     }
-    flowConsentBody.append(
-      ui.placeholder(
-        `当前：${copy.keepBlockedLabel}（未允许自动流程运行包代码）。` +
-          (snapshot.consent?.stale === true ? '包内容已变，旧的事前明示已失效。' : ''),
-      ),
-    );
+    flowConsentBody.append(ui.placeholder(`当前：${copy.keepBlockedLabel}（未允许自动流程运行包代码）。`));
+    if (snapshot.consent?.stale === true) {
+      flowConsentBody.append(
+        ui.placeholder(
+          `旧的自动运行许可记录仍在（${snapshot.consent?.grantedAt ?? '时间未记录'}），已因内容变化失效；可撤销。`,
+        ),
+        revokeControl(),
+      );
+    }
     for (const blocker of Array.isArray(snapshot.blockers) ? snapshot.blockers : []) {
       flowConsentBody.append(ui.placeholder(`前置条件：${blocker}`));
     }

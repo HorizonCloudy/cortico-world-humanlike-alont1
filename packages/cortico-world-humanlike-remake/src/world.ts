@@ -5928,7 +5928,6 @@ export class HumanlikeRemakeWorld implements World {
     if (typeof granted !== 'boolean') throw new Error('granted 必须是布尔值');
     const pack = this.packState.ok ? this.packState.pack : undefined;
     if (pack === undefined) throw new Error('没有启用的包，无法保存事前明示');
-    if (!this.hasPackCode(pack)) throw new Error('这个包没有代码或脚本，不需要事前明示');
     const blocked = this.writerBlocked('panel');
     if (blocked !== undefined) throw new Error(`事前明示保存被拒：${blocked}`);
     const hash = this.packContentHash(pack);
@@ -5937,10 +5936,12 @@ export class HumanlikeRemakeWorld implements World {
     }
     const store = this.flowConsentStore();
     if (granted) {
+      if (!this.hasPackCode(pack)) throw new Error('这个包没有代码或脚本，不需要事前明示');
       const snapshot = this.flowConsentSnapshotRpc();
       if (!snapshot.canGrant) throw new Error(snapshot.blockers.join('；'));
       store.grant(pack.playbook.id, hash, this.clock.wallNow().toISOString());
     } else {
+      // 撤销不要求当前包仍有代码或满足前置条件：包改成纯数据后旧记录仍要能清掉。
       store.revoke(pack.playbook.id);
     }
     return { ...this.flowConsentSnapshotRpc(), saved: true };

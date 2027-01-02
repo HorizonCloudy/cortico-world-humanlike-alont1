@@ -2286,4 +2286,26 @@ test('授权面板：事前明示段由壳下发固定文案，二次确认后�
   const revokeCall = stub.calls.filter((call) => call.method === 'setFlowConsent').at(-1);
   assert.deepEqual(revokeCall?.args, [{ packId: 'p', hash: pack.hash, granted: false }]);
   assert.ok(stub.texts.some((item) => item.includes('保持阻断')));
+
+  // 旧记录仍在（stale）或包改成纯数据：撤销入口仍显示，可清掉旧记录。
+  const noCodeStale = {
+    ...baseSnapshot,
+    runnable: false,
+    consent: { granted: false, stale: true, grantedAt: '2027-01-01T00:00:00.000Z' },
+    canGrant: false,
+    blockers: ['这个包没有代码或脚本，不需要事前明示。'],
+  };
+  responses.flowConsent = noCodeStale;
+  responses.setFlowConsent = {
+    ...noCodeStale,
+    consent: { granted: false, stale: false },
+    saved: true,
+  };
+  await stub.buttons.get('读取事前明示')?.onClick?.();
+  await flush();
+  assert.ok(stub.texts.some((item) => item.includes('旧的自动运行许可记录仍在')));
+  await stub.buttons.get(copy.revokeLabel)?.onClick?.();
+  await flush();
+  const staleRevoke = stub.calls.filter((call) => call.method === 'setFlowConsent').at(-1);
+  assert.deepEqual(staleRevoke?.args, [{ packId: 'p', hash: pack.hash, granted: false }]);
 });

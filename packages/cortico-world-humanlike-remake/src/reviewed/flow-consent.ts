@@ -45,7 +45,8 @@ export class FlowConsentStore {
   book(): FlowPackRunConsentBook {
     const raw = readJsonObject(this.path);
     if (raw === undefined) return {};
-    if (this.integrity !== undefined && this.integrity.verify(raw) === 'invalid') return {};
+    // 有校验器时只认签名有效的记录：缺签名或签名不符一律当作没有确认（fail-closed）。
+    if (this.integrity !== undefined && this.integrity.verify(raw) !== 'ok') return {};
     return parseFlowPackRunConsentBook(raw);
   }
 
