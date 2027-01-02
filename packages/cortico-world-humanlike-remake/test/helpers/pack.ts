@@ -8,6 +8,8 @@ export interface ToolFixture {
   /** 有它就是实现绑定；没有就是声明式工具（#54）。 */
   readonly implementation?: string;
   readonly permissions?: readonly string[];
+  /** 调用方（#120）：缺省不写，由校验器归一化为 ['model']。 */
+  readonly callers?: readonly string[];
   readonly input?: Record<string, unknown>;
   /** pack.run 的受控状态替换绑定（#123）：原样写进实现绑定。 */
   readonly runState?: Record<string, unknown>;
@@ -117,6 +119,7 @@ function toolYaml(tool: ToolFixture): string[] {
     `  - id: ${tool.id}`,
     `    permissions: [${(tool.permissions ?? ['dictionary.read_current_session']).join(', ')}]`,
   ];
+  if (tool.callers !== undefined) lines.push(`    callers: [${tool.callers.join(', ')}]`);
   // 有 actions 才是声明式工具；否则仍是实现绑定（缺省绑本地词典，保持旧夹具语义）。
   if (tool.actions !== undefined) {
     lines.push(`    description: ${JSON.stringify(tool.description ?? `工具 ${tool.id}`)}`);

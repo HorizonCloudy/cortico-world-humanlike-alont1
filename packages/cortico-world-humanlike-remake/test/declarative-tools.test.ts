@@ -273,6 +273,7 @@ const tool = (over: Partial<DeclarativeTool> = {}): DeclarativeTool => ({
   id: 'pet',
   description: '摸摸头',
   permissions: ['state.write.m1'],
+  callers: ['model'],
   input: { type: 'object', properties: { amount: { type: 'number' } }, required: ['amount'], additionalProperties: false },
   actions: [{ type: 'increase', state: 'energy', by: 5 }],
   ...over,

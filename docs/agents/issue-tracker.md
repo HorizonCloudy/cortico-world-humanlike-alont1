@@ -21,6 +21,17 @@
 
 **PRs as a request surface: no.** 本仓不把外部 PR 当需求入口；`/triage` 读这个标志。
 
+## PR 就绪核验与合并
+
+- **先确认默认仓**：新 worktree / 克隆里先看 `gh repo view --json nameWithOwner`；解析到上游 `alont123/...` 时先执行 `gh repo set-default HorizonCloudy/cortico-world-humanlike-alont1`，否则 `pnpm pr:ready --pr <号>` 会报 `Could not resolve to a PullRequest`。
+- **就绪核验**：`pnpm pr:ready --pr <号>` 检查 CI 全过、CodeRabbit 通过（`NEUTRAL` / `SKIPPED` 计入通过）、未解决 review thread 为 0。
+- **解决旧线程**：推送修复后 CodeRabbit 旧线程不会自动标记 resolved。先核实修复已在新头里，再取线程 id 并 resolve：
+  `gh api graphql -f query='query { repository(owner:"HorizonCloudy", name:"cortico-world-humanlike-alont1") { pullRequest(number:<号>) { reviewThreads(first:50) { pageInfo { hasNextPage endCursor } nodes { id isResolved path line } } } } }'`
+  超过 50 条时按返回的 `pageInfo.endCursor` 追加 `after: "<cursor>"` 逐页查（`pnpm pr:ready` 同样翻页）；拿到未解决线程 id 后：
+  `gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "<id>"}) { thread { isResolved } } }'`
+- **合并**：只在用户明确授权后执行 `pnpm pr:ready --pr <号> --merge --yes`；脚本会复评、复核 head oid 并以 `--match-head-commit` 交给 GitHub。
+- **票冻结约定**：票待裁决或暂不可认领时，先 `gh issue edit <号> --remove-label ready-for-agent`，并在正文首行加状态行（如 `**状态：待裁决（原因），暂不认领。**`）；解冻时删除状态行并 `gh issue edit <号> --add-label ready-for-agent`；协调者在进度广播里点明。
+
 ## When a skill says "publish to the issue tracker"
 
 创建一条 GitHub issue。

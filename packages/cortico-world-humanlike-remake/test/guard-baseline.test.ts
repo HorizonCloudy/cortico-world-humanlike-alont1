@@ -11,9 +11,11 @@ import type { TestContext } from 'node:test';
 import {
   HumanlikeRemakeWorld,
   PACKS_PANEL,
+  RecordIntegrity,
   readLegacyEnableGate,
   countGuardMarkers,
   readDeploymentRisks,
+  resolveIntegrityKey,
   type HumanlikeRemakeSection,
 } from '../src/index.ts';
 import { makeFakeHost, type FakeHost } from './helpers/fake-host.ts';
@@ -285,6 +287,62 @@ test('基线：capabilities.json 被改 → 下次启动异常', async (t) => {
   assert.equal(snapshot.snapshot.state, 'anomaly');
   assert.ok(
     snapshot.snapshot.differences.some((diff: { item: string }) => diff.item === 'capabilities'),
+  );
+});
+
+test('基线：flow-consent.json 被改 → 下次启动异常', async (t) => {
+  const s = space(t);
+  const first = await mount(t, s);
+  await first.stop();
+
+  const path = join(s.dataDir, 'humanlike-remake', 'flow-consent.json');
+  writeFileSync(
+    path,
+    JSON.stringify({ 'test-pack': { hash: 'h1', grantedAt: '2027-01-01T00:00:00.000Z' } }),
+  );
+
+  const second = await mount(t, s);
+  const snapshot = (await invoke(second, 'baseline')) as Record<string, any>;
+  assert.equal(snapshot.snapshot.state, 'anomaly');
+  assert.ok(
+    snapshot.snapshot.differences.some((diff: { item: string }) => diff.item === 'flowConsent'),
+  );
+});
+
+test('基线升级：旧基线没有 flowConsent 键且文件不存在时不算异常；文件存在没有记录仍报异常', async (t) => {
+  const s = space(t);
+  const first = await mount(t, s);
+  await first.stop();
+
+  // 模拟升级前的已签名基线：删掉后加的 flowConsent 条目并用同一密钥重签。
+  const baselinePath = join(s.dataDir, 'humanlike-remake', 'baseline.json');
+  const baseline = JSON.parse(readFileSync(baselinePath, 'utf8')) as {
+    items: Record<string, string>;
+  };
+  assert.equal(typeof baseline.items['flowConsent'], 'string', '前提：新版本基线包含 flowConsent');
+  delete baseline.items['flowConsent'];
+  const integrity = new RecordIntegrity(resolveIntegrityKey({ dataDir: s.dataDir }));
+  writeFileSync(
+    baselinePath,
+    JSON.stringify(integrity.sign(baseline as unknown as Record<string, unknown>)),
+  );
+
+  const second = await mount(t, s);
+  const snapshot = (await invoke(second, 'baseline')) as Record<string, any>;
+  assert.equal(snapshot.snapshot.state, 'ok', JSON.stringify(snapshot.snapshot));
+  assert.equal(snapshot.snapshot.items.flowConsent, 'missing');
+  await second.stop();
+
+  // 同样的旧基线，但数据目录里已经有 flow-consent.json：没有基线记录仍要报异常。
+  writeFileSync(
+    join(s.dataDir, 'humanlike-remake', 'flow-consent.json'),
+    JSON.stringify({ 'test-pack': { hash: 'h1', grantedAt: '2027-01-01T00:00:00.000Z' } }),
+  );
+  const third = await mount(t, s);
+  const after = (await invoke(third, 'baseline')) as Record<string, any>;
+  assert.equal(after.snapshot.state, 'anomaly');
+  assert.ok(
+    after.snapshot.differences.some((diff: { item: string }) => diff.item === 'flowConsent'),
   );
 });
 

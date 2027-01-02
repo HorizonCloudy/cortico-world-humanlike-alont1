@@ -27,6 +27,7 @@ import {
   collectionLimitsOf,
   evaluateMachine,
   isDeclarativeTool,
+  isFlowOnlyTool,
   isToolBinding,
   machineStateName,
   normalizePath,
@@ -536,7 +537,10 @@ function catalogText(playbook: Playbook, modules: readonly ModuleManifest[]): st
   for (const module of modules) {
     const tools =
       module.tools
-        .map((tool) => `${tool.id}(${isToolBinding(tool) ? tool.implementation : '声明式'})`)
+        .map(
+          (tool) =>
+            `${tool.id}(${isToolBinding(tool) ? tool.implementation : '声明式'}${isFlowOnlyTool(tool) ? '；仅流程' : ''})`,
+        )
         .join('、') || '无';
     lines.push(
       [
@@ -764,6 +768,8 @@ function listText(
     invariant(module !== undefined, `可用能力清单里出现了包内不存在的模块：${item.id}`);
     lines.push(`- ${item.id}：模块（通道：${item.channels.join('、')}）`);
     for (const tool of module.tools) {
+      // 模型视角下仅流程工具等于不存在：list 回执同步隐藏。
+      if (isFlowOnlyTool(tool)) continue;
       lines.push(
         `- ${item.id}/${tool.id}（${isToolBinding(tool) ? tool.implementation : '声明式'}）`,
       );

@@ -41,6 +41,7 @@ import {
   SKIP_REASON_TEXT,
   BYTES_PER_TOKEN,
   DEFAULT_ISOLATION_LEVEL,
+  FLOW_PACK_RUN_CONSENT_COPY,
   ISOLATION_OPTIONS,
   PACK_ID_PATTERN,
   PACK_IMPLEMENTATION,
@@ -55,7 +56,9 @@ import {
   triggerTokensOf,
   utf8Length,
   manifestEntriesOf,
+  isFlowOnlyTool,
   isToolBinding,
+  toolCallableBy,
   effectiveEventLimits,
   formatScope,
   machineStateName,
@@ -139,6 +142,7 @@ import { summarizePack } from './packs/diff.ts';
 import { IsolationStore } from './reviewed/isolation.ts';
 import { CapabilityStore, CapabilityUsageStore } from './capability-store.ts';
 import { createCapabilityPortRuntime } from './reviewed/capability-ports.ts';
+import { FLOW_CONSENT_FILE, FlowConsentStore } from './reviewed/flow-consent.ts';
 import { TrustStore } from './reviewed/trust.ts';
 import { runReviewed } from './reviewed/isolation.ts';
 import { resolveReviewedEntry, reviewedContext } from './reviewed/entry.ts';
@@ -952,6 +956,8 @@ export class HumanlikeRemakeWorld implements World {
         return fileDigest(join(dir, 'isolation.json'));
       case 'capabilities':
         return fileDigest(join(dir, 'capabilities.json'));
+      case 'flowConsent':
+        return fileDigest(join(dir, FLOW_CONSENT_FILE));
       case 'trust':
         return fileDigest(join(dir, 'reviewed-trust.json'));
       case 'proactive':
@@ -1008,6 +1014,7 @@ export class HumanlikeRemakeWorld implements World {
       'guard.json',
       'isolation.json',
       'capabilities.json',
+      'flow-consent.json',
       'reviewed-trust.json',
       'proactive.json',
       'suppression.json',
@@ -1839,8 +1846,10 @@ export class HumanlikeRemakeWorld implements World {
       }
       // 预设策略拦下的工具不算可用能力：全部被拦时整个模块按停用处理，
       // 不登记待确认请求（它不是「没授权」，而是这个预设不提供）。
-      const allowed = module.tools.filter((tool) => toolBlockedByPreset(preset, tool) === undefined);
-      if (module.tools.length > 0 && allowed.length === 0) {
+      // 模型视角下仅流程工具等于不存在：只有它们时模块按纯提示词模块处理。
+      const modelTools = module.tools.filter((tool) => toolCallableBy(tool, 'model'));
+      const allowed = modelTools.filter((tool) => toolBlockedByPreset(preset, tool) === undefined);
+      if (modelTools.length > 0 && allowed.length === 0) {
         disabledModules.add(module.id);
         continue;
       }
@@ -2108,15 +2117,27 @@ export class HumanlikeRemakeWorld implements World {
     };
   }
 
+  /** 自动流程运行包代码的事前明示表：同样签名保护并同步进基线。 */
+  private flowConsentStore(): FlowConsentStore {
+    return new FlowConsentStore(this.opts.dataDir, {
+      integrity: this.integrity,
+      onWrite: () => this.baseline.noteWrite(['flowConsent']),
+    });
+  }
+
   /**
    * 同包人物档案只读端口：affinity 模块的档案在它自己的命名空间里，
    * 这里只把「按 personId 查一份简报」交给实现，不暴露目录，也不给写入口。
-   * 包内没有绑定 affinity 实现的模块、或它本轮未挂载时不提供端口（实现按没有档案处理）。
+   * 包内没有绑定 affinity 实现的模块、它本轮未挂载、预设拦下它，
+   * 或本会话对 affinity 工具没有可用授权时不提供端口（实现按没有档案处理）。
+   * 授权不看 callers：模块按纯提示词挂载不代表它的档案可被别的工具读取。
    */
   private personProfilePort(
     pack: LoadedPack,
     mounted: ReadonlySet<string>,
+    sessionId: string,
   ): ((person: string) => PersonProfile | null) | undefined {
+    const preset = this.presetOf(pack);
     const module = pack.modules.find(
       (item) =>
         mounted.has(item.id) &&
@@ -2124,7 +2145,9 @@ export class HumanlikeRemakeWorld implements World {
           (tool) =>
             isToolBinding(tool) &&
             (tool.implementation === 'builtin.affinity_lookup' ||
-              tool.implementation === 'builtin.affinity_update'),
+              tool.implementation === 'builtin.affinity_update') &&
+            this.presetBlockReason(pack, tool, preset) === undefined &&
+            this.toolUsable(pack, item, tool, sessionId),
         ),
     );
     if (module === undefined) return undefined;
@@ -2256,24 +2279,26 @@ export class HumanlikeRemakeWorld implements World {
     const noteDataPlane = this.dataPlaneFor(noteFacts, noteFacts.scope.subject ?? 'system');
     const sections: string[] = [];
     for (const module of mountedModulesOfChannel(pack.modules, plan, 'turn_event')) {
+      // 模型视角下仅流程工具等于不存在：只有它们的模块按纯提示词模块处理。
+      const modelTools = module.tools.filter((tool) => toolCallableBy(tool, 'model'));
       // 提供者也是读取：按本批来信所属的会话判定授权，不借用别的会话的常驻授权。
-      const binding = module.tools.find(
+      const binding = modelTools.find(
         (tool) =>
           isToolBinding(tool) &&
           TURN_NOTE_PROVIDERS.has(tool.implementation) &&
           this.toolUsable(pack, module, tool, current.sessionKey),
       );
       // 纯提示词模块没有工具绑定：按「包/模块」找它的附注实现（加载期已对账）。
-      // 只在模块没有任何工具时回退：有工具但都不可用时附注同样不注入（fail-closed）。
+      // 只在模块没有模型可见工具时回退：有工具但都不可用时附注同样不注入（fail-closed）。
       const providerId =
         (binding !== undefined && isToolBinding(binding) ? binding.implementation : undefined) ??
-        (module.tools.length === 0
+        (modelTools.length === 0
           ? TURN_NOTE_MODULE_PROVIDERS.get(`${pack.playbook.id}/${module.id}`)
           : undefined);
       // 仅有其他工具的授权时也要裁剪静态说明。读场景键不授予读取档案的权限。
       const panel = this.modulePanelPort(pack, module);
       const sceneKey = providerId === undefined
-        ? module.tools.map((tool) => isToolBinding(tool) ? TOOL_NOTE_SCENE_KEYS.get(tool.implementation) : undefined)
+        ? modelTools.map((tool) => isToolBinding(tool) ? TOOL_NOTE_SCENE_KEYS.get(tool.implementation) : undefined)
             .find((key) => key !== undefined)
         : TOOL_NOTE_SCENE_KEYS.get(providerId);
       // 场景按最后来信，读取范围仍由整组 senderKeys 和数据面共同约束。
@@ -2370,6 +2395,11 @@ export class HumanlikeRemakeWorld implements World {
     if (binding === undefined) return { ok: false, reason: `模块 ${moduleId} 没有工具 ${toolId}` };
     const toolProblem = toolIdProblem(binding.id);
     if (toolProblem !== undefined) return { ok: false, reason: toolProblem };
+    // 调用方谓词先于授权：模型视角下仅流程工具等于不存在，直接确定失败，
+    // 不登记待确认请求，也不落授权、回执或事件。
+    if (!toolCallableBy(binding, 'model')) {
+      return { ok: false, reason: `工具 ${moduleId}/${toolId} 仅流程可调，模型不能调用` };
+    }
     // 预设策略先于授权：这个预设不提供的能力，不登记待确认请求，也不读数据。
     const presetBlocked = this.presetBlockReason(pack, binding);
     if (presetBlocked !== undefined) return { ok: false, reason: presetBlocked };
@@ -2541,6 +2571,8 @@ export class HumanlikeRemakeWorld implements World {
       // 纯提示词模块没有工具，也要列出来。
       available.push(moduleLineOf(module));
       for (const binding of module.tools) {
+        // 模型视角下仅流程工具等于不存在：清单不列、不进待授权段。
+        if (isFlowOnlyTool(binding)) continue;
         // 预设策略拦下的工具不列、不登记：它不是「待授权」，而是这个预设不提供。
         if (this.presetBlockReason(pack, binding) !== undefined) continue;
         const ref = this.toolRefOf(pack, binding, module);
@@ -2562,6 +2594,8 @@ export class HumanlikeRemakeWorld implements World {
         continue;
       }
       for (const binding of module.tools) {
+        // 模型视角下仅流程工具等于不存在：不进待授权段。
+        if (isFlowOnlyTool(binding)) continue;
         if (this.presetBlockReason(pack, binding) !== undefined) continue;
         const ref = this.toolRefOf(pack, binding, module);
         requestable.push(toolLine(module, binding, false, this.nextModelLevel(binding, ref, sessionId)));
@@ -2831,10 +2865,12 @@ export class HumanlikeRemakeWorld implements World {
     const detail = availability.module.inject.includes('tool_receipt')
       ? modulePromptText(availability.module, pack.files, (item) => this.panelReadsOf(pack, item))
       : undefined;
-    // 同包人物档案端口：只读、按 personId 归一化查询；包内没有 affinity 或它本轮未挂载时为 undefined。
+    // 同包人物档案端口：只读、按 personId 归一化查询；没有已授权且未被预设拦下的
+    // affinity 工具、或它本轮未挂载时为 undefined。
     const personProfile = this.personProfilePort(
       pack,
       new Set(plan.mounted.map((item) => item.id)),
+      session.id,
     );
 
     const dataPlane = this.dataPlaneFor(scopeFacts, scopeFacts.scope.subject ?? 'system');
@@ -3709,6 +3745,8 @@ export class HumanlikeRemakeWorld implements World {
       if (method === 'setIsolation') return this.setIsolationRpc(args);
       if (method === 'capabilities') return this.capabilitySnapshotRpc();
       if (method === 'setCapabilities') return this.setCapabilitiesRpc(args);
+      if (method === 'flowConsent') return this.flowConsentSnapshotRpc();
+      if (method === 'setFlowConsent') return this.setFlowConsentRpc(args);
       throw new Error(`未知的面板方法：${method}`);
     }
     return this.authorization.invoke(
@@ -5112,7 +5150,9 @@ export class HumanlikeRemakeWorld implements World {
         modulePromptText(module, pack.files, (item) => this.panelReadsOf(pack, item)) ?? '';
       const promptBytes = utf8Length(prompt);
       const promptTokens = Math.round(promptBytes / BYTES_PER_TOKEN);
-      const tools = module.tools.filter((tool) => toolBlockedByPreset(settings.preset, tool) === undefined);
+      const tools = module.tools.filter(
+        (tool) => toolCallableBy(tool, 'model') && toolBlockedByPreset(settings.preset, tool) === undefined,
+      );
       const toolText = tools
         .map((tool) =>
           JSON.stringify({
@@ -6011,6 +6051,108 @@ export class HumanlikeRemakeWorld implements World {
     return { ...current, saved: true };
   }
 
+  /* ── 自动流程运行包代码的事前明示（#122） ──────────────────────── */
+
+  /**
+   * 事前明示面板快照：当前包身份与内容哈希、隔离选择、已保存的明示、
+   * pack.run 工具与权限、固定警示/免责文案（壳下发，作者不能改写）。
+   * 只读；没有任何包时 pack 为 null。文案与判定都来自共享包同一份。
+   */
+  private flowConsentSnapshotRpc() {
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    const copy = FLOW_PACK_RUN_CONSENT_COPY;
+    if (pack === undefined) {
+      return {
+        pack: null,
+        runnable: false,
+        isolation: null,
+        consent: { granted: false, stale: false },
+        canGrant: false,
+        blockers: ['没有启用的包。'],
+        tools: [],
+        copy,
+      };
+    }
+    const hash = this.packContentHash(pack);
+    const runnable = this.hasPackCode(pack);
+    const isolation = this.isolationStore().lookup(pack.playbook.id, hash);
+    const consent = this.flowConsentStore().lookup(pack.playbook.id, hash);
+    const authorValue = pack.playbook.author;
+    const author = Array.isArray(authorValue) ? authorValue.join('、') : authorValue;
+    const tools = pack.modules.flatMap((module) =>
+      module.tools
+        .filter((tool) => isToolBinding(tool) && tool.implementation === PACK_IMPLEMENTATION)
+        .map((tool) => ({
+          moduleId: module.id,
+          toolId: tool.id,
+          callers: [...tool.callers],
+          flowCallable: toolCallableBy(tool, 'flow'),
+          permissions: [...tool.permissions],
+        })),
+    );
+    const blockers: string[] = [];
+    if (!runnable) blockers.push('这个包没有代码或脚本，不需要事前明示。');
+    const hasFlowTool = tools.some((tool) => tool.flowCallable);
+    if (runnable && !hasFlowTool) {
+      blockers.push('没有 callers 含 flow 的 pack.run 工具：自动流程不会调用这个包的代码。');
+    }
+    if (hasFlowTool) {
+      if (isolation.level === 'worker') {
+        blockers.push('隔离级别是 worker：自动流程禁用 worker 档，请先在「隔离级别」改选「子进程 + Node 权限模型」。');
+      } else if (isolation.level === 'block' || isolation.needsPrompt) {
+        blockers.push('隔离级别不是子进程档：自动流程只允许「子进程 + Node 权限模型」，请先在「隔离级别」选择并保存。');
+      }
+    }
+    return {
+      pack: {
+        id: pack.playbook.id,
+        version: pack.playbook.version,
+        hash,
+        ...(author === undefined || author === '' ? {} : { author }),
+      },
+      runnable,
+      isolation: { level: isolation.level, needsPrompt: isolation.needsPrompt, changed: isolation.changed },
+      consent,
+      /** 当前能否做事前明示：有代码、有 callers 含 flow 的 pack.run、隔离档为子进程。 */
+      canGrant: blockers.length === 0,
+      blockers,
+      tools,
+      copy,
+    };
+  }
+
+  /**
+   * 保存或撤销自动流程运行包代码的事前明示（按包 id + 内容哈希）。
+   * - granted=true：核对当前包与面板显示一致、前置条件满足后保存当前内容哈希；
+   * - granted=false：随时可撤销（不要求前置条件仍满足）。
+   * 写操作过写权闸；返回最新快照。事前明示不改变隔离级别，也不影响模型逐次确认。
+   */
+  private setFlowConsentRpc(args: unknown[]): unknown {
+    const input = args[0];
+    if (!isRecord(input)) throw new Error('setFlowConsent 只接受一个对象参数');
+    const granted = input['granted'];
+    if (typeof granted !== 'boolean') throw new Error('granted 必须是布尔值');
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    if (pack === undefined) throw new Error('没有启用的包，无法保存事前明示');
+    const blocked = this.writerBlocked('panel');
+    if (blocked !== undefined) throw new Error(`事前明示保存被拒：${blocked}`);
+    const hash = this.packContentHash(pack);
+    if (input['packId'] !== pack.playbook.id || input['hash'] !== hash) {
+      throw new Error('无法确认当前包与面板显示的内容一致，请重新读取事前明示后再保存');
+    }
+    const store = this.flowConsentStore();
+    if (granted) {
+      if (!this.hasPackCode(pack)) throw new Error('这个包没有代码或脚本，不需要事前明示');
+      const snapshot = this.flowConsentSnapshotRpc();
+      if (!snapshot.canGrant) throw new Error(snapshot.blockers.join('；'));
+      store.grant(pack.playbook.id, hash, this.clock.wallNow().toISOString());
+    } else {
+      // 撤销不要求当前包仍有代码或满足前置条件：包改成纯数据后旧记录仍要能清掉。
+      store.revoke(pack.playbook.id);
+    }
+    return { ...this.flowConsentSnapshotRpc(), saved: true };
+  }
+
 
   /* ── 包管理面板的授权与私人原话核对（#67） ───────────────────── */
 
@@ -6132,6 +6274,7 @@ export class HumanlikeRemakeWorld implements World {
                 : this.implementations.get(binding.implementation)?.description ?? '实现未登记'
               : binding.description,
             permissions: binding.permissions,
+            callers: [...binding.callers],
           });
         }
       }

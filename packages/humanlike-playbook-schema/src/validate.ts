@@ -64,9 +64,11 @@ import type { CollectionDeclaration } from './collections.ts'
 import { UI_HARD_LIMITS, readUiLimits, readUiView } from './ui.ts'
 import type { UiLimits } from './ui.ts'
 import {
+  DEFAULT_TOOL_CALLERS,
   TOOL_HARD_LIMITS,
   isDeclarativeTool,
   readDeclarativeTool,
+  readToolCallers,
   readToolLimits,
   toolIdProblem,
   type ToolLimits,
@@ -761,6 +763,11 @@ function validateTools(
         }
       }
 
+      const callersResult = readToolCallers(raw.callers, `tools[${index}].callers`)
+      for (const problem of callersResult.problems) {
+        ctx.add(problem.code, problem.message, file, problem.field ?? 'tools')
+      }
+
       const runState = validateRunState(
         raw,
         permissions,
@@ -776,6 +783,7 @@ function validateTools(
         id,
         implementation,
         permissions,
+        callers: callersResult.callers ?? [...DEFAULT_TOOL_CALLERS],
         ...(isRecord(raw.input) ? { input: raw.input } : {}),
         ...(isRecord(raw.output) ? { output: raw.output } : {}),
         ...(runState === undefined ? {} : { runState }),
