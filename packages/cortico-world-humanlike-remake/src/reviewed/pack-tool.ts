@@ -79,6 +79,8 @@ interface PackCodeToolEnv {
     readonly allowed: boolean;
     readonly reason: string;
     readonly read: () => Readonly<Record<string, unknown>>;
+    /** 回执脱敏（#159 P1）：该包全部已配置凭据（不只本次获准的键）——常驻内存跨会话保留，撤销后回显也要脱敏。 */
+    readonly redactValues: () => Readonly<Record<string, unknown>>;
   };
   readonly limits: ToolLimits;
   /** 每次调用都重查隔离选择：用户可能在确认授权期间改了级别。 */
@@ -315,11 +317,10 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
       if (!result.ran && result.notStarted === true) return { text: result.reason, failed: true };
       if (!result.ran) throw indeterminate(result.reason);
       // 凭据不进回执（#75/#124）：模块自己把凭据明文回进输出时，壳按精确串脱敏。
+      // 脱敏范围是该包全部已配置凭据（#159 P1）：常驻实例内存跨会话保留，上次获准的凭据
+      // 在本次未获准（或已撤销）时也会被模块变量带回输出——按包脱敏才堵得住明文落 receipts.json。
       // （编码绕过属模块自担；这里堵的是最直接的明文落 receipts.json 通道。）
-      const credentialValues =
-        env.credential !== undefined && env.credential.keys.length > 0 && env.credential.allowed
-          ? env.credential.read()
-          : {};
+      const credentialValues = env.credential?.redactValues() ?? {};
       const redact = (text: string): string => redactCredentialText(text, credentialValues);
       if (sdk !== undefined) {
         let committed: { readonly text?: string; readonly dataSummary?: string };

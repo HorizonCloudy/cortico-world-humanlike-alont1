@@ -7,12 +7,14 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { PACK_IMPLEMENTATION } from 'humanlike-playbook-schema';
+import { PACK_IMPLEMENTATION, TOOL_HARD_LIMITS } from 'humanlike-playbook-schema';
 import { CredentialStore, deriveCredentialKey } from '../src/credentials.ts';
 import { RecordIntegrity, resolveIntegrityKey } from '../src/integrity.ts';
 import { readPackDirectory } from '../src/index.ts';
 import { HumanlikeRemakeWorld } from '../src/world.ts';
 import { contentHashOf } from '../src/reviewed/manifest.ts';
+import { packCodeToolImplementation } from '../src/reviewed/pack-tool.ts';
+import { resolveReviewedEntry } from '../src/reviewed/entry.ts';
 import { SESSION_A, askPrivate, invokePanel } from './helpers/default-pack.ts';
 import { packHarness, type PackHarness } from './helpers/pack-harness.ts';
 import { writePack } from './helpers/pack.ts';
@@ -276,4 +278,45 @@ test('pack.run：B 级授权后经 context.credential 交付；未授权确定�
   // 4. 回执与设置视图不含凭据明文之外的意外泄露：面板全文再次核对。
   const views = (await invokePanel(h, 'settingsViews', [])) as Array<unknown>;
   assert.ok(!JSON.stringify(views).includes('sk-test-'), '设置视图不含密钥前缀明文');
+});
+
+test('常驻凭据脱敏范围（#159 P1）：回执脱敏用该包全部已配置凭据，不只本次获准键', async (t) => {
+  const packDir = mkdtempSync(join(tmpdir(), 'cred-redact-'));
+  t.after(() => rmSync(packDir, { recursive: true, force: true }));
+  writeFileSync(join(packDir, 'run.mjs'), 'export async function run() { return "unused"; }', 'utf8');
+  const resolved = resolveReviewedEntry(packDir, 'run.mjs', { kind: 'code' });
+  if (!resolved.ok) throw new Error(resolved.reason);
+
+  const OTHER_SECRET = 'sk-other-key-999';
+  const impl = packCodeToolImplementation({
+    toolId: 'echo',
+    description: '单元测试',
+    packDir,
+    codeFile: 'run.mjs',
+    files: [{ path: resolved.entry.rel, sha256: resolved.entry.sha256, kind: resolved.entry.kind, size: 45 }],
+    panel: {},
+    credential: {
+      // 本次只获准 CRED_KEY；常驻内存里可能留存包内其它凭据（跨会话保留）。
+      keys: [CRED_KEY],
+      allowed: true,
+      reason: '',
+      read: () => ({ [CRED_KEY]: SECRET }),
+      redactValues: () => ({ [CRED_KEY]: SECRET, 'agent.other': OTHER_SECRET }),
+    },
+    limits: { ...TOOL_HARD_LIMITS },
+    timeout: { userMs: 10_000 },
+    isolation: () => ({ level: 'worker', needsPrompt: false, changed: false }),
+    runner: async () => ({ ran: true, output: `a=${SECRET} b=${OTHER_SECRET}`, notice: '' }),
+  });
+  const result = await impl.run({}, {
+    store: undefined as never,
+    sessionId: 'unit-test',
+    senderKeys: new Set<string>(),
+    speakerIds: new Set<string>(),
+    triggers: new Set<string>(),
+  });
+  const text = typeof result === 'string' ? result : JSON.stringify(result);
+  assert.ok(!text.includes(OTHER_SECRET), `非获准凭据也要被脱敏：${text}`);
+  assert.match(text, /凭据已隐藏/);
+  assert.ok(!text.includes(SECRET), '获准凭据回显同样脱敏');
 });

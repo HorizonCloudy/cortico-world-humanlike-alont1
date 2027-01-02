@@ -223,4 +223,25 @@ export class ResidentStore {
     const book = this.read();
     if (Object.keys(book.packs).length > 0) this.write({ packs: {} });
   }
+
+  /**
+   * 全量枚举（#159 P1-3 面板可见性）：所有包 / 模块的常驻计时器，
+   * 供授权面板展示（id / 周期 / 下次到点）与一键清除。
+   */
+  snapshotTimers(): Array<{
+    readonly packId: string;
+    readonly moduleId: string;
+    readonly timers: readonly ResidentTimerRecord[];
+  }> {
+    const book = this.read();
+    const out: Array<{ packId: string; moduleId: string; timers: readonly ResidentTimerRecord[] }> = [];
+    for (const [packId, pack] of Object.entries(book.packs)) {
+      for (const [moduleId, module] of Object.entries(pack.modules)) {
+        if (module.timers.length > 0) {
+          out.push({ packId, moduleId, timers: [...module.timers] });
+        }
+      }
+    }
+    return out;
+  }
 }

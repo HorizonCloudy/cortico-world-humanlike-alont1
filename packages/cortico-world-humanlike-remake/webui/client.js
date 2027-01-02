@@ -263,6 +263,16 @@ function mount(ctx) {
   const capabilityKit = panelKit(ctx, capabilityStatus);
   capabilitySection.append(capabilityBody, capabilityStatus);
 
+  // #159：常驻计时器可见性。后台自动运行的计划全部列出，可一键清除；清除后到点不再触发。
+  const residentSection = ui.section(
+    '常驻计时器（后台自动运行）',
+    '常驻模块登记的计时器由壳持久化、到点自动运行包代码（无需每次确认）。这里列出全部计划；清除某条后它到点不再触发，常驻实例本身不受影响。',
+  );
+  const residentBody = ui.h('div');
+  const residentStatus = ui.msgline();
+  const residentKit = panelKit(ctx, residentStatus);
+  residentSection.append(residentBody, residentStatus);
+
   const isolationSection = ui.section(
     '隔离级别（脚本包）',
     'worker 不是安全边界：不隔离文件、网络、密钥。子进程权限模型只挡它实际挡住的，不挡网络。',
@@ -284,6 +294,7 @@ function mount(ctx) {
     legacySection,
     isolationSection,
     capabilitySection,
+    residentSection,
     modulesSection,
     grantSection,
   );
@@ -572,6 +583,70 @@ function mount(ctx) {
     }
   }
   renderCapabilities();
+
+  let residentState = null;
+  let residentRequest = 0;
+
+  // 读取与清除共用：动作成功后自动重拉列表；旧响应不能覆盖新状态。
+  function residentCall(button, method, args) {
+    const request = ++residentRequest;
+    return residentKit.act(button, async () => {
+      try {
+        if (method !== 'residentTimers') await call(method, args);
+        if (request !== residentRequest) return;
+        residentState = await call('residentTimers', []);
+        renderResident();
+        residentKit.showOk(method === 'residentTimers' ? '' : '计时器已清除。');
+      } catch (error) {
+        if (request === residentRequest) throw error;
+      }
+    });
+  }
+
+  /**
+   * 常驻计时器列表与一键清除（#159）：懒加载，不打扰首屏。
+   * 计划数据全部由壳下发（residentTimers），浏览器端只做展示与清除动作，不另抄文案。
+   */
+  function renderResident() {
+    residentBody.replaceChildren();
+    const loadButton = ui.button('读取常驻计时器', {
+      size: 'sm',
+      onClick: () => residentCall(loadButton, 'residentTimers', []),
+    });
+    residentBody.append(loadButton);
+    if (residentState === null) return;
+    const rows = Array.isArray(residentState.timers) ? residentState.timers : [];
+    if (rows.length === 0) {
+      residentBody.append(ui.placeholder('没有常驻计时器。'));
+      return;
+    }
+    for (const row of rows) {
+      for (const timer of Array.isArray(row.timers) ? row.timers : []) {
+        const when = new Date(Number(timer.nextAt));
+        residentBody.append(
+          ui.h(
+            'div',
+            null,
+            `${row.packId} / ${row.moduleId} · ${timer.id} · 每 ${timer.everyMs} 毫秒 · 下次到点 ${
+              Number.isNaN(when.getTime()) ? timer.nextAt : when.toLocaleString()
+            }`,
+          ),
+        );
+        const rowBar = ui.rowbar();
+        const clearButton = ui.button('清除这条计时器', {
+          size: 'sm',
+          variant: 'danger',
+          onClick: () =>
+            residentCall(clearButton, 'clearResidentTimer', [
+              { packId: row.packId, moduleId: row.moduleId, id: timer.id },
+            ]),
+        });
+        rowBar.append(clearButton);
+        residentBody.append(rowBar);
+      }
+    }
+  }
+  renderResident();
 
   function renderPending(list) {
     pendingList.replaceChildren();

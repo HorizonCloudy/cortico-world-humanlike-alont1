@@ -52,6 +52,7 @@ const RESIDENT_CODE = [
   '    if (context.tool === "list_timers") return JSON.stringify(await context.timers.list());',
   '    if (context.tool === "utf8") return "x" + "中".repeat(100000);',
   '    if (context.tool === "flood") { process.stdout.write("z".repeat(2 * 1024 * 1024)); return 1; }',
+  '    if (context.tool === "sleep") { await new Promise((resolve) => setTimeout(resolve, Number(context.args.ms) || 2000)); return JSON.stringify({ slept: true }); }',
   '    if (context.tool === "spin") { while (true) {} }',
   '    if (context.tool === "die") { process.exit(7); }',
   '    return "unknown-tool";',
@@ -107,8 +108,27 @@ const ALIAS_CODE = [
   '}',
 ].join('\n');
 
-const NET_CODE = [
-  'let lastError = "";',
+/** 凭据 + 常驻（#159 P1）：获准调用把凭据留在模块级变量（常驻内存跨会话保留）。 */
+const CRED_RESIDENT_CODE = [
+  'let remembered = null;',
+  'let counter = 0;',
+  'export async function run(context) {',
+  '  if (context.timer !== undefined) return "timer";',
+  '  if (context.tool === undefined) { counter += 1; return JSON.stringify({ phase: "establish", counter }); }',
+  '  if (context.tool === "info") return JSON.stringify({ counter, keys: Object.keys(context) });',
+  '  if (context.tool === "bump") { counter += 1; return JSON.stringify({ counter }); }',
+  '  if (context.tool === "remember_cred") {',
+  '    if (context.credential && context.credential["agent.apiKey"]) remembered = context.credential["agent.apiKey"];',
+  '    return JSON.stringify({ remembered: remembered !== null });',
+  '  }',
+  '  if (context.tool === "echo_all") {',
+  '    return "mem=" + counter + " cred=" + (remembered ?? "");',
+  '  }',
+  '  return "unknown-tool";',
+  '}',
+].join('\n');
+
+const NET_CODE = [  'let lastError = "";',
   'export async function run(context) {',
   '  if (context.timer !== undefined) {',
   '    let ok = 0;',
@@ -127,16 +147,21 @@ const NET_CODE = [
   '}',
 ].join('\n');
 
-const TOOL_IDS = ['info', 'bump', 'set_timer', 'cancel_timer', 'list_timers', 'spin', 'die', 'utf8', 'flood', 'start_timer', 'last'] as const;
+const TOOL_IDS = ['info', 'bump', 'set_timer', 'cancel_timer', 'list_timers', 'sleep', 'spin', 'die', 'utf8', 'flood', 'start_timer', 'last'] as const;
 
 function packSpec(options: {
   readonly code: string;
   readonly run?: 'once' | 'resident';
   readonly network?: boolean;
+  readonly credentials?: boolean;
 }) {
+  const toolIds = options.credentials === true
+    ? ['info', 'bump', 'remember_cred', 'echo_all']
+    : TOOL_IDS;
   return {
     id: PACK,
     version: VERSION,
+    ...(options.credentials === true ? { credentialKeys: ['agent.apiKey'] } : {}),
     code: { [CODE_FILE]: options.code },
     modules: [
       {
@@ -148,7 +173,14 @@ function packSpec(options: {
         ...(options.network === true
           ? { network: [{ host: 'api.example.com', purpose: '后台预算' }] }
           : {}),
-        tools: TOOL_IDS.map((id) => ({ id, implementation: PACK_IMPLEMENTATION, permissions: [] })),
+        ...(options.credentials === true ? { credentials: ['agent.apiKey'] } : {}),
+        tools: toolIds.map((id) => ({
+          id,
+          implementation: PACK_IMPLEMENTATION,
+          // 凭据绑定模块的每个工具都要 credential.read（壳按 binding.permissions 判
+          // credentialAllowed，缺权限的工具一律 preflight 拒绝）。
+          permissions: options.credentials === true ? ['credential.read.agent'] : [],
+        })),
       },
     ],
   };
@@ -167,6 +199,7 @@ interface ResOptions {
   readonly packCodeTimeoutMs?: number;
   readonly clock?: ManualClock;
   readonly network?: boolean;
+  readonly credentials?: boolean;
   readonly fetch?: FetchPort;
   readonly resolveHost?: (host: string) => Promise<readonly string[]>;
 }
@@ -195,6 +228,7 @@ async function resHarness(t: TestContext, options: ResOptions = {}): Promise<Res
       code: options.code ?? RESIDENT_CODE,
       ...(options.run === undefined ? {} : { run: options.run }),
       ...(options.network === true ? { network: true } : {}),
+      ...(options.credentials === true ? { credentials: true } : {}),
     }),
   );
   h.world.refresh();
@@ -211,7 +245,7 @@ async function resHarness(t: TestContext, options: ResOptions = {}): Promise<Res
 }
 
 let opSeq = 0;
-function callTool(h: PackHarness, toolId: string, args: Record<string, unknown> = {}) {
+function callTool(h: PackHarness, toolId: string, args: Record<string, unknown> = {}, session = SESSION_A) {
   opSeq += 1;
   return callExec(
     h.world,
@@ -222,7 +256,7 @@ function callTool(h: PackHarness, toolId: string, args: Record<string, unknown> 
       toolId,
       args: { ...args, nonce: opSeq },
     },
-    SESSION_A,
+    session,
   );
 }
 
@@ -238,10 +272,30 @@ async function confirmPending(h: PackHarness, toolId: string): Promise<void> {
 }
 
 async function runTool(h: PackHarness, toolId: string, args: Record<string, unknown> = {}): Promise<string> {
-  const first = await callTool(h, toolId, args);
-  if (!isFailed(first)) return textOf(first);
-  await confirmPending(h, toolId);
-  return textOf(await callTool(h, toolId, args));
+  return runToolAs(h, SESSION_A, toolId, args);
+}
+
+/** 指定会话调用（B+C 级可能都要确认）：确认失败才走面板；超时/崩溃等执行失败直接回文本。 */
+async function runToolAs(
+  h: PackHarness,
+  session: string,
+  toolId: string,
+  args: Record<string, unknown> = {},
+): Promise<string> {
+  for (let i = 0; i <= 3; i++) {
+    const result = await callTool(h, toolId, args, session);
+    if (!isFailed(result)) return textOf(result);
+    const pending = (await invokePanel(h, 'pending')) as Array<{
+      id: string;
+      tool: { toolId: string };
+      status: string;
+    }>;
+    const request = pending.find((item) => item.tool.toolId === toolId && item.status === 'pending');
+    // 没有待确认请求 = 不是授权问题（超时 / 崩溃 / 确定失败）：原样返回失败回执。
+    if (request === undefined) return textOf(result);
+    await invokePanel(h, 'confirm', [request.id]);
+  }
+  assert.fail(`确认次数超出预期：${toolId}`);
 }
 
 function parseJson(text: string): Record<string, unknown> {
@@ -468,6 +522,54 @@ test('常驻实例超时 → 销毁实例与计时器；之后工具调用按确
   assert.equal(restarted['counter'], 1);
 });
 
+test('stop() 期间在途工具调用：实例销毁但计时器台账保留，重启按台账重建', async (t) => {
+  const h = await resHarness(t, { run: 'resident', code: RESIDENT_CODE });
+  await runTool(h, 'set_timer', { id: 'plan', everyMs: 60_000 });
+  assert.equal(readLedger(h)?.packs[PACK]?.modules[MODULE]?.timers.length, 1);
+
+  // sleep 首次调用完成 C 级确认（令牌一次性）；为在途调用单独再确认一轮。
+  await runTool(h, 'sleep', { ms: 30 });
+  assert.match(await callTool(h, 'sleep', { ms: 2000 }).then((r) => JSON.stringify(r)), /需要 C 级确认/);
+  await confirmPending(h, 'sleep');
+  // 在途调用进入包代码后 stop()：destroy 以结果未知收尾在途调用，但台账不是本次调用的责任。
+  const inFlight = callTool(h, 'sleep', { ms: 2000 });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await h.world.stop();
+  await inFlight;
+
+  const timers = readLedger(h)?.packs[PACK]?.modules[MODULE]?.timers;
+  assert.equal(timers?.length, 1, 'stop 期间在途工具调用不得清掉计时器台账');
+  assert.equal(timers?.[0]?.id, 'plan');
+
+  // 重启按台账重建：实例是新的（counter=1），计时器 plan 仍在。
+  await h.world.start(h.host);
+  const restarted = parseJson(await runTool(h, 'info'));
+  assert.equal(restarted['counter'], 1);
+  assert.equal(readLedger(h)?.packs[PACK]?.modules[MODULE]?.timers[0]?.id, 'plan');
+});
+
+test('常驻内存跨会话共享 + 凭据回显脱敏（#159 P1）', async (t) => {
+  const h = await resHarness(t, { run: 'resident', code: CRED_RESIDENT_CODE, credentials: true });
+  await invokePanel(h, 'setCredential', [{ key: 'agent.apiKey', value: 'sk-resident-secret' }]);
+
+  // SESSION_A：授权（B + C 两级确认）后调用，凭据留在模块级变量；bump 留下计数。
+  const remembered = await runToolAs(h, SESSION_A, 'remember_cred');
+  assert.equal(parseJson(remembered)['remembered'], true, 'SESSION_A 获准交付凭据');
+  await runToolAs(h, SESSION_A, 'bump');
+
+  // SESSION_B：对同一常驻实例调用——共享内存（mem=2 是 SESSION_A 留下的状态）；
+  // 模块把留存的凭据回进输出，壳必须按包脱敏（不因会话不同而漏）。
+  const seen = await runToolAs(h, 'sess-b', 'echo_all');
+  assert.match(seen, /mem=2/, `SESSION_B 读到 SESSION_A 留下的常驻内存：${seen}`);
+  assert.ok(!seen.includes('sk-resident-secret'), `凭据回显必须脱敏：${seen}`);
+  assert.match(seen, /凭据已隐藏/, seen);
+
+  // 换会话重读再核对一次（边界稳定）：同一实例、同一脱敏语义。
+  const again = await runToolAs(h, SESSION_A, 'echo_all');
+  assert.match(again, /mem=2/);
+  assert.ok(!again.includes('sk-resident-secret'));
+});
+
 test('停用即销毁常驻实例与计时器', async (t) => {
   const h = await resHarness(t, { run: 'resident', code: RESIDENT_CODE });
   await runTool(h, 'set_timer', { id: 'plan', everyMs: 60_000 });
@@ -523,10 +625,55 @@ test('常驻台账：constructor 模块 id 不走原型链；写权被拒时不�
   assert.throws(() => guarded.setTimer('p', 'h', 'agent', 'new', 60_000, 1000), /常驻台账写入被拒：基线异常/);
   assert.equal(store.listTimers('p', 'h', 'agent').some((timer) => timer.id === 'new'), false);
 
+  // snapshotTimers 全量枚举（#159 P1-3 面板可见性）：跨包 / 模块列出全部计时器。
+  const listed = new ResidentStore(dir, { integrity });
+  listed.setTimer('p2', 'h2', 'm1', 'a', 60_000, 1000);
+  listed.setTimer('p2', 'h2', 'm2', 'b', 120_000, 1000);
+  const snap = listed.snapshotTimers().filter((row) => row.packId === 'p2');
+  assert.equal(snap.length, 2, JSON.stringify(listed.snapshotTimers()));
+  assert.deepEqual(
+    snap.map((row) => [row.moduleId, row.timers[0]?.id]).sort(),
+    [['m1', 'a'], ['m2', 'b']],
+  );
+
   // 缺签名 / 篡改的台账按空表（fail-closed）。
   writeFileSync(store.path, JSON.stringify({ version: 1, packs: { p: { hash: 'h', modules: {} } } }));
   assert.equal(store.isResident('p', 'h', 'agent'), false);
   assert.deepEqual(store.listTimers('p', 'h', 'agent'), []);
+  assert.deepEqual(store.snapshotTimers(), []);
+
+  // 已签名但内容被篡改：验签不过 → 整仓按空表（fail-closed），面板枚举同样为空。
+  store.setTimer('p', 'h', 'agent', 'plan', 60_000, 1000);
+  assert.equal(store.listTimers('p', 'h', 'agent').length, 1);
+  const raw = JSON.parse(readFileSync(store.path, 'utf8')) as {
+    packs: Record<string, { modules: Record<string, { timers: Array<{ everyMs: number }> }> }>;
+  };
+  raw['packs']['p'].modules['agent'].timers[0].everyMs = 1;
+  writeFileSync(store.path, JSON.stringify(raw));
+  assert.equal(store.isResident('p', 'h', 'agent'), false, '篡改后验签不过');
+  assert.deepEqual(store.listTimers('p', 'h', 'agent'), []);
+  assert.deepEqual(store.snapshotTimers(), []);
+});
+
+test('面板可见性：residentTimers 列出全部计时器，clearResidentTimer 一键清除（#159 P1-3）', async (t) => {
+  const h = await resHarness(t, { run: 'resident', code: RESIDENT_CODE });
+  await runTool(h, 'set_timer', { id: 'plan', everyMs: 60_000 });
+  const snapshot = (await invokePanel(h, 'residentTimers', [])) as {
+    timers: Array<{ packId: string; moduleId: string; timers: Array<{ id: string; everyMs: number; nextAt: number }> }>;
+  };
+  const row = snapshot.timers.find((item) => item.packId === PACK && item.moduleId === MODULE);
+  assert.ok(row !== undefined, JSON.stringify(snapshot));
+  assert.equal(row.timers[0]?.id, 'plan');
+  assert.equal(row.timers[0]?.everyMs, 60_000);
+
+  const cleared = (await invokePanel(h, 'clearResidentTimer', [
+    { packId: PACK, moduleId: MODULE, id: 'plan' },
+  ])) as { removed: boolean };
+  assert.equal(cleared.removed, true);
+  assert.equal(readLedger(h)?.packs[PACK]?.modules[MODULE]?.timers.length, 0, '清除后到点不再触发');
+
+  const after = (await invokePanel(h, 'residentTimers', [])) as typeof snapshot;
+  assert.equal(after.timers.length, 0, '清空后面板为空');
 });
 
 test('计时器回调里改同一计时器：本次触发不覆盖新周期', async (t) => {

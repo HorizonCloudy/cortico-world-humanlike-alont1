@@ -78,6 +78,7 @@ import {
   CAPABILITY_LIMITS,
   MODEL_CAPABILITY_NOTICE,
   NETWORK_CAPABILITY_NOTICE,
+  entryReferencesTimers,
   mergeBlocklist,
 } from 'humanlike-playbook-schema';
 import type {
@@ -3731,6 +3732,8 @@ export class HumanlikeRemakeWorld implements World {
       if (method === 'setIsolation') return this.setIsolationRpc(args);
       if (method === 'capabilities') return this.capabilitySnapshotRpc();
       if (method === 'setCapabilities') return this.setCapabilitiesRpc(args);
+      if (method === 'residentTimers') return this.residentTimersRpc();
+      if (method === 'clearResidentTimer') return this.clearResidentTimerRpc(args);
       throw new Error(`未知的面板方法：${method}`);
     }
     return this.authorization.invoke(
@@ -5591,8 +5594,8 @@ export class HumanlikeRemakeWorld implements World {
     if (module.code === undefined) return false;
     const source = pack.files.get(module.code);
     if (source === undefined) return false;
-    // 只要求入口代码提到 timers（含解构 / 别名引用）；误报只会让模块按常驻处理，漏报由显式 run: resident 兜底。
-    return /\btimers\b/.test(source);
+    // 判定的单一来源在 schema（安装预览的常驻警告与这里共用同一条正则）。
+    return entryReferencesTimers(source);
   }
 
   private runModeOf(pack: LoadedPack, module: ModuleManifest, hash: string): 'once' | 'resident' {
@@ -5613,7 +5616,6 @@ export class HumanlikeRemakeWorld implements World {
     hash: string,
     options: {
       readonly timers: boolean;
-      readonly onTimerUse?: () => void;
       readonly noteNetwork?: () => string | undefined;
     },
   ): CapabilityPortRuntime | undefined {
@@ -5645,7 +5647,6 @@ export class HumanlikeRemakeWorld implements World {
           cancel: async (id: string): Promise<unknown> =>
             this.residentStore.cancelTimer(packId, hash, module.id, id),
           list: async (): Promise<unknown> => this.residentStore.listTimers(packId, hash, module.id),
-          ...(options.onTimerUse === undefined ? {} : { onUse: options.onTimerUse }),
         }
       : undefined;
     if (network === undefined && model === undefined && timers === undefined) return undefined;
@@ -5677,7 +5678,7 @@ export class HumanlikeRemakeWorld implements World {
 
   /**
    * 建立常驻实例并调用一次 run({panel}) 作为启用检查：
-   * - declared `run: resident`、入口引用常驻端口、启用检查里用了计时器端口，或台账已有常驻记录 → 保留实例；
+   * - declared `run: resident`、入口引用常驻端口、或台账已有常驻记录 → 保留实例；
    * - 否则销毁（按一次性模块处理，工具调用每次新建执行环境）。
    * 实例在停用 / 换包 / 崩溃 / 超时 / 取消时销毁并清掉该模块的计时器（重启重新来）。
    */
@@ -5695,15 +5696,11 @@ export class HumanlikeRemakeWorld implements World {
     this.disposeResident(this.residentKey(packId, hash, moduleId));
     const notice = isolationNotice(level);
     if (level === 'block') {
-      this.residentStore.clearModule(packId, hash, moduleId);
+      this.tryClearResidentModule(packId, hash, moduleId);
       return { ran: false, reason: '隔离级别为阻断：不加载常驻实例', notice };
     }
-    let usedTimer = false;
     const runtime = this.buildPortRuntime(pack, module, hash, {
       timers: true,
-      onTimerUse: () => {
-        usedTimer = true;
-      },
       // 后台启用的联网与工具调用同样有每次 8 次上限；用独立预算，不重置在途工具调用的计数。
       noteNetwork: this.backgroundNetworkBudget(),
     });
@@ -5741,7 +5738,7 @@ export class HumanlikeRemakeWorld implements World {
     const declaredResident = module.run === 'resident';
     const referenced = module.run === undefined && this.moduleReferencesTimers(pack, module);
     const previouslyResident = this.residentStore.isResident(packId, hash, moduleId);
-    const keep = declaredResident || referenced || usedTimer || previouslyResident;
+    const keep = declaredResident || referenced || previouslyResident;
     if (!keep) {
       sandbox.destroy();
       this.tryClearResidentModule(packId, hash, moduleId);
@@ -5794,7 +5791,11 @@ export class HumanlikeRemakeWorld implements World {
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
-    if (!handle.alive) this.destroyResidentModule(packId, hash, module.id);
+    // 只有本次调用自己导致实例销毁（超时 / 取消 / 超限 / 崩溃：map 中仍登记着该实例）时才清台账；
+    // stop() 与重建销毁的实例同样会 alive=false，但那是外部销毁——计时器台账跨重启保留（#159 P1）。
+    if (!handle.alive && this.residents.get(key) === handle) {
+      this.destroyResidentModule(packId, hash, module.id);
+    }
     return result;
   }
 
@@ -6047,6 +6048,14 @@ export class HumanlikeRemakeWorld implements World {
             read: () =>
               Object.fromEntries(
                 credentialKeys
+                  .map((key) => [key, this.credentialStore.get(pack.playbook.id, key)] as const)
+                  .filter((entry): entry is [string, string] => entry[1] !== undefined),
+              ),
+            // 回执脱敏用该包全部已配置凭据（#159 P1）：不只本次获准的键——撤销授权后
+            // 模块内存里留存的旧值回显时也要被脱敏。
+            redactValues: () =>
+              Object.fromEntries(
+                Object.keys(this.credentialStore.configuredKeys(pack.playbook.id))
                   .map((key) => [key, this.credentialStore.get(pack.playbook.id, key)] as const)
                   .filter((entry): entry is [string, string] => entry[1] !== undefined),
               ),
@@ -6378,6 +6387,36 @@ export class HumanlikeRemakeWorld implements World {
 
   private hasPackCode(pack: LoadedPack): boolean {
     return [...pack.files].some(([path, text]) => ['code', 'script'].includes(classifyFile(path, text)));
+  }
+
+  /**
+   * 常驻计时器面板可见性（#159 P1-3）：列出全部常驻计时器（包 / 模块 / id / 周期 / 下次到点）。
+   * 只读；后台自动运行的计划在这里全部可见，不依赖包当前是否挂载。
+   */
+  private residentTimersRpc() {
+    return { timers: this.residentStore.snapshotTimers() };
+  }
+
+  /**
+   * 一键清除常驻计时器（#159 P1-3）：面板删除指定包 / 模块 / id 的计时器。
+   * 台账有签名与写权闸保护；清除后到点不再触发，常驻实例本身不受影响。
+   */
+  private clearResidentTimerRpc(args: unknown[]): unknown {
+    const input = args[0];
+    if (!isRecord(input)) throw new Error('clearResidentTimer 只接受一个对象参数');
+    const packId = input['packId'];
+    const moduleId = input['moduleId'];
+    const id = input['id'];
+    if (typeof packId !== 'string' || typeof moduleId !== 'string' || typeof id !== 'string') {
+      throw new Error('clearResidentTimer 需要 { packId, moduleId, id } 三个字符串');
+    }
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    if (pack === undefined || pack.playbook.id !== packId) {
+      throw new Error(`包未挂载或不匹配：${packId}`);
+    }
+    const hash = this.packContentHash(pack);
+    const removed = this.residentStore.cancelTimer(packId, hash, moduleId, id);
+    return { packId, moduleId, id, removed };
   }
 
   /**

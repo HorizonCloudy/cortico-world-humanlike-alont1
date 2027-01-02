@@ -32,6 +32,9 @@ export const PRESET_PANEL_METHOD_NAMES = [
   // 模型与联网能力（#124）：只读声明与用量 + 用户显式允许（按包 id + 内容哈希保存）。
   'capabilities',
   'setCapabilities',
+  // 常驻计时器可见性（#159 P1-3）：只读全量枚举 + 一键清除。
+  'residentTimers',
+  'clearResidentTimer',
 ] as const;
 
 /** 旧配置与旧档导入的三个方法名。分派表在 world.ts，键按这个联合类型穷尽。 */

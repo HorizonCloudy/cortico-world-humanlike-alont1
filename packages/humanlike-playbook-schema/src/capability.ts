@@ -192,16 +192,21 @@ export const FIXED_RISK_NOTICES = {
   proactive: '主动联系（proactive.*）：相关工具可登记主动联系意图，发送由壳的调度、额度与开关控制。',
   delete: '删除（delete.* / data.delete.* / collection.delete.*）：删除类操作属 C 级，每次调用都要你单独确认。',
   outbound: '对外发送（outbound.* / other_party.* / cross_session.*）：相关工具会把内容发到其它会话、其它方或外部，属 C 级。',
+  resident:
+    '常驻后台运行（#159）：这个包含常驻模块——选择非阻断隔离即允许它在后台按计时器自动运行 run(context)，到点无需每次确认。',
+  residentMemory:
+    '常驻内存共享（#159）：常驻模块的模块级内存跨所有会话与人物共享——上一次调用留下的内容（含凭据）任何一次调用都可能读到；模块不得把调用上下文留在模块级变量里。',
 } as const
 
 export interface RiskWarningInput {
   /** 包内工具声明的权限并集。 */
   readonly permissions: readonly string[]
-  /** 各模块的能力声明（只读取 network 与 model）。 */
+  /** 各模块的能力声明（只读取 network 与 model）；resident 由调用方按 run 声明与入口源码判定后传入。 */
   readonly modules: readonly {
     readonly id: string
     readonly network?: readonly NetworkHostDeclaration[]
     readonly model?: boolean
+    readonly resident?: boolean
   }[]
   /** 包里是否有代码或脚本文件（有就要提示隔离边界）。 */
   readonly hasRunnableCode: boolean
@@ -242,6 +247,16 @@ export function riskWarnings(input: RiskWarningInput): RiskWarning[] {
     for (const module of modelModules) {
       push(`model-module:${module.id}`, `模块 ${module.id} 声明使用模型代理。`)
     }
+  }
+
+  // 常驻模块（#159 P1-3）：后台自动运行与跨会话共享内存，两条壳固定警告都要醒目列出。
+  const residentModules = input.modules.filter((module) => module.resident === true)
+  if (residentModules.length > 0) {
+    push('resident', FIXED_RISK_NOTICES.resident)
+    for (const module of residentModules) {
+      push(`resident-module:${module.id}`, `模块 ${module.id} 是常驻模块（后台按计时器自动运行）。`)
+    }
+    push('resident-memory', FIXED_RISK_NOTICES.residentMemory)
   }
 
   if (has('local.file')) push('localFile', FIXED_RISK_NOTICES.localFile)
