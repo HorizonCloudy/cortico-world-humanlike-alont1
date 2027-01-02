@@ -8,6 +8,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import {
   MAX_BUNDLE_BYTES,
   classifyFile,
+  isPackFileKind,
   isRecord,
   packContentHash,
   validatePack,
@@ -132,7 +133,7 @@ function validHistory(value: unknown): value is History {
   if (before === undefined) return true
   return isRecord(before) && validMapping(before.mapping) && Array.isArray(before.files) &&
     before.files.every(file => isRecord(file) && typeof file.path === 'string' && typeof file.text === 'string' &&
-      classifyFile(file.path, file.text) === 'data') &&
+      isPackFileKind(classifyFile(file.path, file.text))) &&
     before.digest === mixDigest(before.files) && before.digest !== value.digest
 }
 
@@ -268,9 +269,12 @@ function save(current: Loaded, next: readonly PackFile[], history: History): Mix
   // 未通过校验的原稿不能留下一个无法恢复的快照。新稿由 commitDraft 正式校验。
   const check = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS })
   if (!check.ok) return failure('原稿未通过校验，请先修复后再混搭。')
-  if (check.playbook.derived || readDerivationRecord(next).kind !== 'absent' ||
-      [...files, ...next].some(file => classifyFile(file.path, file.text) !== 'data')) {
-    return failure('混搭只支持没有派生记录的纯数据包。')
+  if (check.playbook.derived || readDerivationRecord(next).kind !== 'absent') {
+    return failure('混搭只支持没有派生记录的普通包。')
+  }
+  // 撤销快照允许含代码 / 脚本 / 界面文件的草稿；二进制与未知类型仍不能进快照，撤销才不丢字节。
+  if (![...files, ...next].every(file => isPackFileKind(classifyFile(file.path, file.text)))) {
+    return failure('混搭只能保存文本文件；草稿含二进制或未知类型的文件。')
   }
   // 先保存撤销资料，防止记录写不进时草稿已经改过。新记录只对合并后的摘要生效。
   if (!validHistory(history)) return failure('混搭记录不完整，无法保存。')

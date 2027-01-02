@@ -1,7 +1,8 @@
 /** 只读工坊草稿。已导入的包与手写草稿共用父包候选的正式校验和来源摘要。 */
 import { parse } from 'yaml'
 import {
-  MAX_BUNDLE_BYTES, MAX_FILE_BYTES, PACK_ID_PATTERN, classifyFile, isRecord, packContentHash, panelEntries,
+  MAX_BUNDLE_BYTES, MAX_FILE_BYTES, PACK_ID_PATTERN, PACK_IMPLEMENTATION,
+  classifyFile, isPackFileKind, isRecord, packContentHash, panelEntries,
   type ModuleManifest,
 } from 'humanlike-playbook-schema'
 import type { WorkshopPaths } from './config.ts'
@@ -52,12 +53,19 @@ export function mixReader(paths: WorkshopPaths) {
 
 export function mixSourceInfo(draft: MixDraft) {
   const { name, hash, id, version, digest, panelKeys, playbook } = draft
+  // 根清单里不挂在任何模块上的 code / ui 不随混搭走：选源页的「跳过」要和实际带入口径一致。
+  const attached = new Set(
+    draft.modules.flatMap(m => [m.code, m.uiScript, m.ui].filter((path): path is string => path !== undefined)),
+  )
+  const unattached = (paths: readonly string[] | undefined) => (paths ?? []).some(path => !attached.has(path))
   return {
     ok: true, name, hash, id, version, sourceDigest: digest, panelKeys, license: draft.meta.license,
     excluded: [
       ...(playbook.always ? ['全局提示'] : []),
       ...(playbook.style ? ['基础语感'] : []),
       ...(playbook.scripts?.length ? ['脚本'] : []),
+      ...(unattached(playbook.code) ? ['未挂模块的代码'] : []),
+      ...(unattached(playbook.ui) ? ['未挂模块的界面'] : []),
     ],
     modules: draft.modules.map(m => ({
       id: m.id, requires: m.requires ?? [], usesIfActive: m.usesIfActive ?? [], credentials: m.credentials ?? [],
@@ -65,6 +73,8 @@ export function mixSourceInfo(draft: MixDraft) {
       resources: [m.prompt, m.code, m.ui, m.uiScript].filter(Boolean),
       conflictGroup: m.conflictGroup, priority: m.priority,
       timed: Boolean(m.timeRules?.length),
+      hasCode: Boolean(m.code || m.ui || m.uiScript ||
+        m.tools.some(t => 'implementation' in t && t.implementation === PACK_IMPLEMENTATION)),
     })),
   }
 }
@@ -72,8 +82,9 @@ export function mixSourceInfo(draft: MixDraft) {
 export function requireDataDraft(draft: MixDraft, expected: unknown): void {
   if (expected !== draft.hash) throw new Error('目标草稿已变化，请刷新后重新预览。')
   if (draft.playbook.derived) throw new Error('请选择普通单包作为目标。派生草稿请先用展开功能另存为独立包。')
-  if (draft.files.some(f => classifyFile(f.path, f.text) !== 'data')) {
-    throw new Error('目标草稿含代码、脚本或界面文件。这里只合并和导出纯数据草稿。')
+  // 目标可以是含代码 / 脚本 / 界面文件的普通草稿（带出去走签名打包）；binary 与 unknown 仍拒。
+  if (draft.files.some(f => !isPackFileKind(classifyFile(f.path, f.text)))) {
+    throw new Error('目标草稿含二进制或未知类型的文件，不能在这里合并。')
   }
 }
 

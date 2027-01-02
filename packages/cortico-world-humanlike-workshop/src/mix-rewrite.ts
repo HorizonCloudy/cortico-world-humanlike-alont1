@@ -1,6 +1,7 @@
 /** 从一个已校验来源生成模块文件。保持原文，只通过共享源码编辑器改写结构化引用。 */
+import { isAbsolute } from 'node:path'
 import {
-  applySourceEdits, classifyFile, isRecord, normalizePath, PACK_ID_PATTERN, PACK_IMPLEMENTATION,
+  applySourceEdits, classifyFile, isRecord, normalizePath, PACK_ID_PATTERN,
   panelEntries, parseSourceDocument, permissionCovered, renderPanelTemplate, ruleActionPermission,
   runStateWritePermission, switchKeyOf,
   type ModuleManifest, type PackFile, type Playbook, type SourceEdit, type UiNode,
@@ -20,12 +21,254 @@ export interface MixRewriteInput {
 
 export interface MixRewriteResult {
   readonly files: PackFile[]
+  /** 随模块带入的代码 / 界面文件：产物路径与类别（code 与 uiScript 都是 code 类）。 */
+  readonly declaredFiles: Array<{ path: string; kind: 'code' | 'ui' }>
   readonly modulePaths: string[]
   readonly panel: Record<string, unknown>
   readonly changes: string[]
   readonly manual: string[]
   readonly blockers: string[]
   readonly notes: string[]
+}
+
+/* ── 静态说明符的词法扫描（口径同运行壳 reviewed/entry.ts 的本地实现，不依赖壳） ── */
+
+/** 词法记号：只区分标识符、字符串与标点；字符串的值不含引号。 */
+interface SourceToken {
+  readonly kind: 'ident' | 'string' | 'punct'
+  readonly value: string
+}
+
+/** 正则字面量前的上一个记号：这些情况下 `/` 是正则开头，不是除号。 */
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'else', 'do', 'yield', 'await',
+])
+
+const REGEX_PRECEDING_PUNCT = new Set(['(', ',', '=', ':', '[', '!', '&', '|', '?', '{', '}', ';', '=>'])
+
+/**
+ * 源码词法扫描：先剥注释与字符串，再做 import 匹配。
+ * - 行注释、块注释跳过；
+ * - '…' 与 "…" 只留内容；模板字面量的文本跳过，`${…}` 里的代码照常扫描；
+ * - 正则字面量按前一个记号判定（启发式），整段跳过，避免里面的引号/花括号打乱状态。
+ * 这是守卫，不是解析器：认不出的写法宁可少收说明符，也不把注释/字符串里的字样当成 import。
+ */
+function tokensOf(source: string): SourceToken[] {
+  const tokens: SourceToken[] = []
+  const modes: Array<'code' | 'template'> = ['code']
+  let braceDepth = 0
+  let i = 0
+  const n = source.length
+  const lastSignificant = (): SourceToken | undefined => tokens[tokens.length - 1]
+  const regexAllowed = (): boolean => {
+    const previous = lastSignificant()
+    if (previous === undefined) return true
+    if (previous.kind === 'ident') return REGEX_PRECEDING_KEYWORDS.has(previous.value)
+    return previous.kind === 'punct' && REGEX_PRECEDING_PUNCT.has(previous.value)
+  }
+  while (i < n) {
+    const mode = modes[modes.length - 1]
+    const ch = source[i] as string
+    if (mode === 'template') {
+      if (ch === '\\') i += 2
+      else if (ch === '`') {
+        modes.pop()
+        i += 1
+      } else if (ch === '$' && source[i + 1] === '{') {
+        modes.push('code')
+        braceDepth = 0
+        i += 2
+      } else i += 1
+      continue
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      const end = source.indexOf('\n', i)
+      i = end < 0 ? n : end + 1
+      continue
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      const end = source.indexOf('*/', i + 2)
+      i = end < 0 ? n : end + 2
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch
+      let value = ''
+      i += 1
+      while (i < n) {
+        const current = source[i] as string
+        if (current === '\\') {
+          value += source[i + 1] ?? ''
+          i += 2
+          continue
+        }
+        if (current === quote) {
+          i += 1
+          break
+        }
+        value += current
+        i += 1
+      }
+      tokens.push({ kind: 'string', value })
+      continue
+    }
+    if (ch === '`') {
+      modes.push('template')
+      i += 1
+      continue
+    }
+    if (ch === '/' && regexAllowed()) {
+      // 正则字面量：跳过字符类里的 /，再跳过 flags。
+      i += 1
+      let inClass = false
+      while (i < n) {
+        const current = source[i] as string
+        if (current === '\\') {
+          i += 2
+          continue
+        }
+        if (current === '[') inClass = true
+        else if (current === ']') inClass = false
+        else if (current === '/' && !inClass) {
+          i += 1
+          break
+        } else if (current === '\n') break
+        i += 1
+      }
+      while (i < n && /[a-z]/i.test(source[i] as string)) i += 1
+      tokens.push({ kind: 'punct', value: 'regex' })
+      continue
+    }
+    if (ch === '{') {
+      braceDepth += 1
+      tokens.push({ kind: 'punct', value: ch })
+      i += 1
+      continue
+    }
+    if (ch === '}') {
+      if (braceDepth === 0 && modes.length > 1) {
+        modes.pop()
+        i += 1
+        continue
+      }
+      braceDepth = Math.max(0, braceDepth - 1)
+      tokens.push({ kind: 'punct', value: ch })
+      i += 1
+      continue
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let word = ''
+      while (i < n && /[A-Za-z0-9_$]/.test(source[i] as string)) {
+        word += source[i]
+        i += 1
+      }
+      tokens.push({ kind: 'ident', value: word })
+      continue
+    }
+    if (/\s/.test(ch)) {
+      i += 1
+      continue
+    }
+    tokens.push({ kind: 'punct', value: ch })
+    i += 1
+  }
+  return tokens
+}
+
+/**
+ * 静态模块说明符：from '…'、import('…')、require('…')、副作用 import '…'。
+ * 先做词法扫描（剥注释与字符串内容），所以 import 与说明符之间夹着注释也收得到，
+ * 而注释或普通字符串里的 from '…' 不会被误当成 import。
+ */
+function importSpecifiersOf(source: string): string[] {
+  const tokens = tokensOf(source)
+  const specs: string[] = []
+  const add = (spec: string): void => {
+    if (!specs.includes(spec)) specs.push(spec)
+  }
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index] as SourceToken
+    if (token.kind !== 'ident') continue
+    const next = tokens[index + 1]
+    if (token.value === 'from') {
+      if (next?.kind === 'string') add(next.value)
+      continue
+    }
+    if (token.value !== 'import' && token.value !== 'require') continue
+    if (next?.kind === 'string' && token.value === 'import') {
+      add(next.value) // 副作用 import '…'
+      continue
+    }
+    if (
+      next?.kind === 'punct' &&
+      next.value === '(' &&
+      tokens[index + 2]?.kind === 'string' &&
+      tokens[index + 3]?.kind === 'punct' &&
+      tokens[index + 3]?.value === ')'
+    ) {
+      add((tokens[index + 2] as SourceToken).value)
+    }
+  }
+  return specs
+}
+
+/** 模块声明的代码 / 界面文件按角色定名：同模块三个文件不可能撞车。 */
+const DECLARED_FILE_FIELDS = [
+  { field: 'code', kind: 'code', role: 'code' },
+  { field: 'uiScript', kind: 'code', role: 'ui-script' },
+  { field: 'ui', kind: 'ui', role: 'ui' },
+] as const
+
+interface CarriedFile {
+  readonly field: 'code' | 'uiScript' | 'ui'
+  readonly file: PackFile
+  readonly path: string
+  readonly kind: 'code' | 'ui'
+}
+
+/**
+ * 模块声明的代码 / 界面文件：定位、核对类别，代码再按壳加载时的口径词法扫描静态说明符。
+ * 多文件模块（入口 import 其它包内文件）在产物里解析不到，带出去就是装得上、跑不了；
+ * 裸包名与 URL 协议运行壳一律拒绝。命中任一条就拦下整个模块。
+ */
+function collectDeclaredFiles(
+  input: MixRewriteInput, from: string, to: string, module: ModuleManifest, result: MixRewriteResult,
+): readonly CarriedFile[] | undefined {
+  const carried: CarriedFile[] = []
+  for (const { field, kind, role } of DECLARED_FILE_FIELDS) {
+    const declared = module[field]
+    if (declared === undefined) continue
+    const file = findFile(input.files, declared)
+    if (!file) {
+      result.blockers.push(`模块 ${from} 声明的 ${field} 文件不存在`)
+      return undefined
+    }
+    if (classifyFile(file.path, file.text) !== kind) {
+      result.blockers.push(`模块 ${from} 声明的 ${field} 不是${kind === 'code' ? '代码' : '界面'}文件：${declared}`)
+      return undefined
+    }
+    // 只扫 code；uiScript 内联进 srcdoc，不查。
+    if (field === 'code') {
+      for (const spec of importSpecifiersOf(file.text)) {
+        if (spec.startsWith('node:')) continue
+        if (spec.startsWith('./') || spec.startsWith('../') || isAbsolute(spec)) {
+          result.blockers.push(
+            `模块 ${from} 的代码 ${declared} 引用了包内其它文件 ${spec}：混搭只带入模块声明的文件，` +
+              '这个引用在产物里解析不到。请先把该模块改成单文件，或到开发者模式手工合并。',
+          )
+          return undefined
+        }
+        // 其余按壳的正则分成 URL 协议与裸包名，运行壳对两者都拒绝。
+        result.blockers.push(
+          `模块 ${from} 的代码 ${declared} 引用了运行壳不允许的说明符 ${spec}（只允许包内相对路径与 node: 内建）。`,
+        )
+        return undefined
+      }
+    }
+    const extension = declared.slice(declared.lastIndexOf('.'))
+    carried.push({ field, file, path: `modules/${to}/${role}${extension}`, kind })
+  }
+  return carried
 }
 
 type Rename = (name: string) => string
@@ -79,7 +322,9 @@ function collectPanel(input: MixRewriteInput, wanted: Set<string>, rename: Renam
 }
 
 /** 先按声明建立精确映射。模块 id 自身可以带点，不能从事件名的第一段猜归属。 */
-function moduleReferences(modules: readonly ModuleManifest[], rename: Rename, blockers: string[]) {
+function moduleReferences(
+  modules: readonly ModuleManifest[], rename: Rename, blockers: string[], manual: string[],
+) {
   const events = new Map<string, string>()
   const permissions = new Map<string, string>()
   // 只在同一模块同时需要动作权限与固定实现权限时拆分两者。
@@ -111,6 +356,14 @@ function moduleReferences(modules: readonly ModuleManifest[], rename: Rename, bl
       if (action.type === 'emit') set([...path, 'event'], action.event, eventName(action.event))
     })
     module.tools.forEach((tool, i) => {
+      // 字面嵌旧模块 id 的权限（如 credential.read.<旧 id>）不在结构化改写范围，列出人工核对。
+      if (module.id !== rename(module.id)) {
+        for (const permission of tool.permissions) {
+          if (permission.includes(module.id) && !permissions.has(permission)) {
+            manual.push(`工具 ${tool.id} 的权限 ${permission} 含旧模块名，混搭不改写`)
+          }
+        }
+      }
       // 内置实现要求的固定权限可能正好与动作同名，例如 state.write.affinity。
       const fixed = 'implementation' in tool ? WORKSHOP_IMPLEMENTATIONS.get(tool.implementation)?.permissions : undefined
       const projected = tool.permissions.map((permission, j) => {
@@ -196,7 +449,7 @@ function editPrompt(prompt: PackFile, module: ModuleManifest, rename: Rename, re
 
 export function rewriteMixSource(input: MixRewriteInput): MixRewriteResult {
   const result: MixRewriteResult = {
-    files: [], modulePaths: [], panel: {}, changes: [], manual: [], blockers: [], notes: [],
+    files: [], declaredFiles: [], modulePaths: [], panel: {}, changes: [], manual: [], blockers: [], notes: [],
   }
   const names = new Map(input.selections.map(s => [s.from, s.to]))
   const available = new Set(input.availableIds)
@@ -211,7 +464,7 @@ export function rewriteMixSource(input: MixRewriteInput): MixRewriteResult {
   }
   const rename = (id: string) => names.get(id) ?? id
   const selected = input.modules.filter(m => names.has(m.id))
-  const editReferences = moduleReferences(selected, rename, result.blockers)
+  const editReferences = moduleReferences(selected, rename, result.blockers, result.manual)
   // 壳按路径去重提示词。保留共享关系，不能按文本相等合并两份独立提示。
   const prompts = new Map<string, PackFile>()
   for (const { from, to, conflictGroup } of input.selections) {
@@ -239,10 +492,8 @@ export function rewriteMixSource(input: MixRewriteInput): MixRewriteResult {
       result.blockers.push(`找不到模块 ${from} 的清单或提示词`)
       continue
     }
-    if (module.code || module.ui || module.uiScript ||
-      module.tools.some(t => 'implementation' in t && t.implementation === PACK_IMPLEMENTATION) ||
-      classifyFile(source.path) !== 'data' || classifyFile(prompt.path) !== 'data') {
-      result.blockers.push(`模块 ${from} 依赖代码或界面文件，请先剔除它再生成纯数据包`)
+    if (classifyFile(source.path) !== 'data' || classifyFile(prompt.path) !== 'data') {
+      result.blockers.push(`模块 ${from} 的清单或提示词不是数据文件，请先在来源里改正后再混搭`)
       continue
     }
     const path = `modules/${to}/module.yaml`
@@ -253,6 +504,9 @@ export function rewriteMixSource(input: MixRewriteInput): MixRewriteResult {
       continue
     }
     destinations.add(to)
+    // 代码 / 界面文件随模块带入：先定位、核对类别并扫描说明符，命中问题的模块整体拦下。
+    const carried = collectDeclaredFiles(input, from, to, module, result)
+    if (carried === undefined) continue
 
     const edits: SourceEdit[] = []
     const set: Change = (key, before, after, insert) => {
@@ -263,6 +517,12 @@ export function rewriteMixSource(input: MixRewriteInput): MixRewriteResult {
     if (source.path !== path) result.changes.push(`${source.path} → ${path}`)
     set(['id'], from, to)
     set(['prompt'], module.prompt, promptPath)
+    for (const item of carried) {
+      set([item.field], item.file.path, item.path)
+      result.changes.push(
+        `带入${item.kind === 'code' ? '代码' : '界面'}文件 ${item.file.path} → ${item.path}`,
+      )
+    }
     if (conflictGroup !== undefined) set(['conflictGroup'], module.conflictGroup, conflictGroup)
     const dependency = (field: 'requires' | 'usesIfActive', id: string) => {
       if (!names.has(id) && available.has(id)) {
@@ -291,13 +551,18 @@ export function rewriteMixSource(input: MixRewriteInput): MixRewriteResult {
       result.notes.push(`${from} 的定时任务不会带入：${module.timeRules.map(rule => rule.id).join('、')}`)
     }
     if (module.timeLimits !== undefined) edits.push({ op: 'remove', file: source.path, path: ['timeLimits'] })
-    // 凭据绑定不带入（#125）：混搭只收纯数据模块，运行期没有读取方；在预览里说明，需要时到目标包重新声明。
+    // 凭据绑定不带入（#125）：混搭不带入凭据绑定，运行期没有读取方；在预览里说明，需要时到目标包重新声明。
     if (module.credentials?.length) {
       edits.push({ op: 'remove', file: source.path, path: ['credentials'] })
       result.notes.push(
-        `${from} 的凭据绑定不会带入：${module.credentials.join('、')}（混搭只带纯数据模块，没有读取方；日后有代码模块要读取时再在目标包里声明）`,
+        `${from} 的凭据绑定不会带入：${module.credentials.join('、')}（混搭不带入凭据绑定；需要时到目标包重新声明）`,
       )
     }
+    // 声明随模块保留，但授权在运行壳按目标包重新核对：联网与模型默认阻断。
+    if (module.network?.length) {
+      result.notes.push(`带入联网声明：${module.network.map(host => host.host).join('、')}；到运行壳仍须授权（默认阻断）`)
+    }
+    if (module.model) result.notes.push('带入模型声明；到运行壳仍须授权')
     editReferences(module, set)
     if (module.enabledBy !== undefined) {
       wanted.add(module.enabledBy)
@@ -324,6 +589,11 @@ export function rewriteMixSource(input: MixRewriteInput): MixRewriteResult {
     }
     result.modulePaths.push(path)
     result.files.push({ path, text: rewritten.files[0].text })
+    // 清单改写成功后才带入文件：模块在前面任何一步被拦下时，结果里不留半套文件。
+    for (const item of carried) {
+      result.files.push({ path: item.path, text: item.file.text })
+      result.declaredFiles.push({ path: item.path, kind: item.kind })
+    }
     if (!existingPrompt) {
       const copy = { path: promptPath, text: rewrittenPrompt }
       prompts.set(prompt.path, copy)

@@ -1,9 +1,11 @@
 /** 混搭从 editor RPC 走到实际草稿和分发文件。只使用临时目录，不启动真实宿主。 */
 import assert from 'node:assert/strict'
-import { appendFileSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { bundleFiles, packContentHash, parseBundle } from 'humanlike-playbook-schema'
+import type { PackFile } from 'humanlike-playbook-schema'
+import { parse } from 'yaml'
 import { templateFiles } from '../src/index.ts'
 import { filesIn, modulesOf, rpc } from './helpers/common.ts'
 import { writeDraft } from './helpers/draft.ts'
@@ -514,4 +516,120 @@ test('凭据绑定写成块序列时同样整对移除，不留残行', async t 
   const yaml = filesIn(target).find(file => file.path === 'modules/gloss/module.yaml')?.text ?? ''
   assert.doesNotMatch(yaml, /credentials|lookup\.apiKey/, yaml)
   assert.equal(modulesOf(filesIn(target)).find(m => m.id === 'gloss')?.enabledBy, 'gloss.enabled', '其余字段照常改写')
+})
+
+/* ── #126：代码 / 界面模块随混搭带入，含代码目标与无签名导出的闸 ── */
+
+/** 来源：单模块 grow 声明 code / uiScript / ui 与 pack.run 工具，能过正式校验。 */
+function codeSourceFiles(): PackFile[] {
+  return [
+    {
+      path: 'playbook.yaml',
+      text: "id: code-src\nversion: '0.1.0'\nschemaVersion: 2\nhostApi: 6\nmodules: [modules/grow/module.yaml]\ncode: [grow.mjs, view.js]\nui: [grow.html]\n",
+    },
+    {
+      path: 'modules/grow/module.yaml',
+      text: 'id: grow\nwhen: [always]\nunless: []\ninject: [static_prefix]\nprompt: modules/grow/prompt.md\ncode: grow.mjs\nuiScript: view.js\nui: grow.html\ntools:\n  - id: grow_run\n    implementation: pack.run\n    permissions: []\n',
+    },
+    { path: 'modules/grow/prompt.md', text: '原文。\n' },
+    { path: 'grow.mjs', text: "export function run() { return 'grown' }\n" },
+    { path: 'view.js', text: 'export const view = 1\n' },
+    { path: 'grow.html', text: '<p>grow</p>\n' },
+  ]
+}
+
+async function codeMixSetup(t: TestContext, target: string, files: readonly PackFile[]) {
+  const h = await harness(t)
+  writeDraft(h.draftsRoot, 'src', codeSourceFiles())
+  const dir = writeDraft(h.draftsRoot, target, files)
+  const call = rpc(h.world, 'editor')
+  const mix = (method: string, payload: object) => call(method, [payload]) as Promise<Record<string, any>>
+  const source = await mix('mixSource', { name: 'src' })
+  assert.equal(source.ok, true, source.reason)
+  const op = (expectedHash: string) => ({
+    name: target, expectedHash,
+    sources: [{ name: 'src', hash: source.hash, kind: 'module', selections: [{ from: 'grow', to: 'bloom' }] }],
+  })
+  return { h, dir, mix, op, source }
+}
+
+test('混搭把带入文件追加进根清单：目标没有该键时整键写入，已有时插在原有项之后', async t => {
+  const { h, mix, source } = await codeMixSetup(t, 'desk', templateFiles('family'))
+  assert.equal(source.modules[0].hasCode, true, '选源页标出含代码的模块')
+  const request = (target: string, dir: string) => ({
+    name: target, expectedHash: packContentHash(filesIn(dir)),
+    sources: [{ name: 'src', hash: source.hash, kind: 'module', selections: [{ from: 'grow', to: 'bloom' }] }],
+  })
+  // 目标没有 code / ui 键：根清单整键 set，产物根 code 恰两项、ui 一项。
+  const dir = join(h.draftsRoot, 'desk')
+  const first = request('desk', dir)
+  const preview = await mix('mixPreview', first)
+  assert.equal(preview.ok, true, preview.reason)
+  assert.deepEqual(preview.blockers, [], JSON.stringify(preview.blockers))
+  const applied = await mix('mixApply', { ...first, previewId: preview.previewId, reviewed: true })
+  assert.equal(applied.ok, true, applied.reason)
+  const root = parse(filesIn(dir).find(file => file.path === 'playbook.yaml')!.text) as Record<string, any>
+  assert.deepEqual(root.code, ['modules/bloom/code.mjs', 'modules/bloom/ui-script.js'])
+  assert.deepEqual(root.ui, ['modules/bloom/ui.html'])
+  assert.equal(filesIn(dir).find(file => file.path === 'modules/bloom/code.mjs')?.text,
+    "export function run() { return 'grown' }\n")
+
+  // 目标已有 code: [extra.mjs]：逐条 insert，原有项在前。
+  const withCode = templateFiles('family').map(file => file.path === 'playbook.yaml'
+    ? { ...file, text: `${file.text}code: [extra.mjs]\n` } : file)
+  const dir2 = writeDraft(h.draftsRoot, 'desk2', [...withCode, { path: 'extra.mjs', text: 'export const extra = 1\n' }])
+  const second = request('desk2', dir2)
+  const next = await mix('mixPreview', second)
+  assert.equal(next.ok, true, next.reason)
+  assert.deepEqual(next.blockers, [], JSON.stringify(next.blockers))
+  const applied2 = await mix('mixApply', { ...second, previewId: next.previewId, reviewed: true })
+  assert.equal(applied2.ok, true, applied2.reason)
+  const root2 = parse(filesIn(dir2).find(file => file.path === 'playbook.yaml')!.text) as Record<string, any>
+  assert.deepEqual(root2.code, ['extra.mjs', 'modules/bloom/code.mjs', 'modules/bloom/ui-script.js'])
+})
+
+test('目标草稿原本含代码也能预览、确认、撤销，快照逐字节还原，且可再合并一次', async t => {
+  const coded = templateFiles('family').map(file => file.path === 'playbook.yaml'
+    ? { ...file, text: `${file.text}code: [extra.mjs]\n` } : file)
+  const { dir, mix, op } = await codeMixSetup(t, 'desk', [...coded, { path: 'extra.mjs', text: 'export const extra = 1\n' }])
+  const before = filesIn(dir)
+  const request = op(packContentHash(before))
+  const preview = await mix('mixPreview', request)
+  assert.equal(preview.ok, true, preview.reason)
+  assert.deepEqual(preview.blockers, [], JSON.stringify(preview.blockers))
+  const applied = await mix('mixApply', { ...request, previewId: preview.previewId, reviewed: true })
+  assert.equal(applied.ok, true, applied.reason)
+  const merged = filesIn(dir)
+  assert.equal(merged.find(file => file.path === 'extra.mjs')?.text, 'export const extra = 1\n', '目标自己的代码文件保留')
+  assert.ok(merged.some(file => file.path === 'modules/bloom/code.mjs'))
+  const undone = await mix('mixUndo', { name: 'desk', expectedHash: applied.digest })
+  assert.equal(undone.ok, true, undone.reason)
+  assert.deepEqual(filesIn(dir), before, '撤销后逐字节还原（快照含代码文件）')
+  const again = await mix('mixPreview', { ...request, expectedHash: packContentHash(before) })
+  assert.equal(again.ok, true, again.reason)
+  assert.deepEqual(again.blockers, [], JSON.stringify(again.blockers))
+  const reapplied = await mix('mixApply', { ...request, expectedHash: packContentHash(before), previewId: again.previewId, reviewed: true })
+  assert.equal(reapplied.ok, true, reapplied.reason)
+})
+
+test('含代码或只有界面文件的草稿都拒绝无签名导出，导出目录不新增文件', async t => {
+  const h = await harness(t)
+  const call = rpc(h.world, 'editor')
+  const mix = (method: string, payload: object) => call(method, [payload]) as Promise<Record<string, any>>
+  const coded = templateFiles('family').map(file => file.path === 'playbook.yaml'
+    ? { ...file, text: `${file.text}code: [extra.mjs]\n` } : file)
+  const codeDir = writeDraft(h.draftsRoot, 'coded', [...coded, { path: 'extra.mjs', text: 'export const extra = 1\n' }])
+  const uiOnly = templateFiles('family').map(file => file.path === 'playbook.yaml'
+    ? { ...file, text: `${file.text}ui: [card.html]\n` } : file)
+  const uiDir = writeDraft(h.draftsRoot, 'uionly', [...uiOnly, { path: 'card.html', text: '<p>card</p>\n' }])
+  const exports = join(h.dataDir, 'humanlike-workshop', 'exports')
+  const listExports = () => (existsSync(exports) ? readdirSync(exports) : [])
+  assert.deepEqual(listExports(), [])
+  for (const [name, dir] of [['coded', codeDir], ['uionly', uiDir]] as const) {
+    const refused = await mix('mixExport', { name, expectedHash: packContentHash(filesIn(dir)) })
+    assert.equal(refused.ok, false, name)
+    assert.match(refused.reason, /签名并打包/)
+    assert.match(refused.reason, /开发者模式/)
+  }
+  assert.deepEqual(listExports(), [], '拒绝时不写导出目录')
 })

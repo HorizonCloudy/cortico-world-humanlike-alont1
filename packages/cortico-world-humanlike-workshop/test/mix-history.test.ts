@@ -150,14 +150,25 @@ test('工作区快照损坏时不撤销、不覆写现有草稿，找回原快�
   assert.ok(undo().ok)
   assert.deepEqual(read(), before)
 })
-test('纯数据混搭拒绝写入已声明的包代码，保留原稿', (t) => {
-  const { mix, read } = work(t)
+test('含代码的草稿也能混搭写入并整次撤销，快照逐字节还原；带派生记录的仍被拒', (t) => {
+  const { paths, draft, mix, read } = work(t)
   const original = read()
   const files = example('rose', 'sun', 'rain')
   files[0] = { ...files[0], text: files[0].text + 'code: [run.mjs]\n' }
   files.push({ path: 'run.mjs', text: 'export function run() { return 1 }\n' })
   const result = commitMix({ ...mix, files })
-  assert.equal(result.ok, false)
+  assert.ok(result.ok, result.ok ? '' : result.reason)
+  assert.equal(result.digest, mixDigest(read()))
+  assert.deepEqual(read(), [...files].sort((a, b) => a.path < b.path ? -1 : 1), 'run.mjs 随合并落盘')
+  const undo = undoMix({ paths, draft, expectedDigest: result.digest })
+  assert.ok(undo.ok, undo.ok ? '' : undo.reason)
+  assert.deepEqual(read(), original, '撤销快照保留代码文件原文，逐字节还原')
+
+  const derived = example('rose', 'sun', 'rain')
+  derived[0] = { ...derived[0], text: derived[0].text + 'derived: {parent: {id: elsewhere, version: \'0.1.0\'}}\n' }
+  const refused = commitMix({ ...mix, files: derived })
+  assert.equal(refused.ok, false)
+  assert.match(refused.ok ? '' : refused.reason, /派生记录/)
   assert.deepEqual(read(), original)
 })
 test('含工作区内部目录链接的原稿不静默改成普通目录', (t) => {

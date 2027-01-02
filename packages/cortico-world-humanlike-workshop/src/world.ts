@@ -93,6 +93,7 @@ import {
   type DeveloperSecrets,
 } from './developer.ts';
 import { CANCELLED_MESSAGE } from './errors.ts';
+import { unsignedExportRefusal } from './bundle-pipeline.ts';
 import { exportPack, exportVerbatimPack } from './export.ts';
 import {
   AUTHOR_SOURCE_LABELS,
@@ -1291,6 +1292,9 @@ export class HumanlikeWorkshopWorld implements World {
     const parsed = this.bundleArgs(args, ctx, { tool: TOOL_PACK, outRequired: false });
     if (!parsed.ok) return parsed.outcome;
 
+    const packRefusal = unsignedExportRefusal(parsed.files);
+    if (packRefusal !== undefined) return failed(`[E_BUNDLE_UNSUPPORTED] ${packRefusal}`);
+
     const result = packBundle({
       files: parsed.files,
       outDir: parsed.out,
@@ -1346,6 +1350,10 @@ export class HumanlikeWorkshopWorld implements World {
         ),
       );
     }
+
+    // verbatim 只读备份豁免；普通导出是无签名分发出口，含代码 / 脚本 / 界面文件的草稿拒绝。
+    const exportRefusal = unsignedExportRefusal(parsed.files);
+    if (exportRefusal !== undefined) return failed(`[E_BUNDLE_UNSUPPORTED] ${exportRefusal}`);
 
     const result = exportPack({
       files: parsed.files,
