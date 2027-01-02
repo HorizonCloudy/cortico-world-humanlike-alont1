@@ -272,6 +272,25 @@ test('基线：isolation.json 被改 → 下次启动异常（不再静默重新
   );
 });
 
+test('基线：flow-consent.json 被改 → 下次启动异常', async (t) => {
+  const s = space(t);
+  const first = await mount(t, s);
+  await first.stop();
+
+  const path = join(s.dataDir, 'humanlike-remake', 'flow-consent.json');
+  writeFileSync(
+    path,
+    JSON.stringify({ 'test-pack': { hash: 'h1', grantedAt: '2027-01-01T00:00:00.000Z' } }),
+  );
+
+  const second = await mount(t, s);
+  const snapshot = (await invoke(second, 'baseline')) as Record<string, any>;
+  assert.equal(snapshot.snapshot.state, 'anomaly');
+  assert.ok(
+    snapshot.snapshot.differences.some((diff: { item: string }) => diff.item === 'flowConsent'),
+  );
+});
+
 test('基线：proactive.json 被改 → 下次启动异常', async (t) => {
   const s = space(t);
   const first = await mount(t, s);

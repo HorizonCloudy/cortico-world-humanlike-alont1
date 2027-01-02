@@ -41,6 +41,7 @@ import {
   SKIP_REASON_TEXT,
   BYTES_PER_TOKEN,
   DEFAULT_ISOLATION_LEVEL,
+  FLOW_PACK_RUN_CONSENT_COPY,
   ISOLATION_OPTIONS,
   PACK_ID_PATTERN,
   PACK_IMPLEMENTATION,
@@ -135,6 +136,7 @@ import { AuthorizationService, type AuthorizationTarget } from './authorization/
 import { GrantMigrationTracker, type GrantMigrationPreview } from './authorization/migration.ts';
 import { summarizePack } from './packs/diff.ts';
 import { IsolationStore } from './reviewed/isolation.ts';
+import { FLOW_CONSENT_FILE, FlowConsentStore } from './reviewed/flow-consent.ts';
 import { TrustStore } from './reviewed/trust.ts';
 import { runReviewed } from './reviewed/isolation.ts';
 import { resolveReviewedEntry, reviewedContext } from './reviewed/entry.ts';
@@ -938,6 +940,8 @@ export class HumanlikeRemakeWorld implements World {
         return fileDigest(join(dir, 'guard.json'));
       case 'isolation':
         return fileDigest(join(dir, 'isolation.json'));
+      case 'flowConsent':
+        return fileDigest(join(dir, FLOW_CONSENT_FILE));
       case 'trust':
         return fileDigest(join(dir, 'reviewed-trust.json'));
       case 'proactive':
@@ -993,6 +997,7 @@ export class HumanlikeRemakeWorld implements World {
       'receipts.json',
       'guard.json',
       'isolation.json',
+      'flow-consent.json',
       'reviewed-trust.json',
       'proactive.json',
       'suppression.json',
@@ -2051,6 +2056,14 @@ export class HumanlikeRemakeWorld implements World {
     return new IsolationStore(this.opts.dataDir, {
       integrity: this.integrity,
       onWrite: () => this.baseline.noteWrite(['isolation']),
+    });
+  }
+
+  /** 自动流程运行包代码的事前明示表：同样签名保护并同步进基线。 */
+  private flowConsentStore(): FlowConsentStore {
+    return new FlowConsentStore(this.opts.dataDir, {
+      integrity: this.integrity,
+      onWrite: () => this.baseline.noteWrite(['flowConsent']),
     });
   }
 
@@ -3671,6 +3684,8 @@ export class HumanlikeRemakeWorld implements World {
       if (method === 'acceptBaseline') return this.acceptBaselineRpc();
       if (method === 'isolation') return this.isolationSnapshotRpc();
       if (method === 'setIsolation') return this.setIsolationRpc(args);
+      if (method === 'flowConsent') return this.flowConsentSnapshotRpc();
+      if (method === 'setFlowConsent') return this.setFlowConsentRpc(args);
       throw new Error(`未知的面板方法：${method}`);
     }
     return this.authorization.invoke(
@@ -5828,6 +5843,107 @@ export class HumanlikeRemakeWorld implements World {
       throw new Error('包或选择已变化，请重新读取隔离级别');
     }
     return { ...current, saved: true };
+  }
+
+  /* ── 自动流程运行包代码的事前明示（#122） ──────────────────────── */
+
+  /**
+   * 事前明示面板快照：当前包身份与内容哈希、隔离选择、已保存的明示、
+   * pack.run 工具与权限、固定警示/免责文案（壳下发，作者不能改写）。
+   * 只读；没有任何包时 pack 为 null。文案与判定都来自共享包同一份。
+   */
+  private flowConsentSnapshotRpc() {
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    const copy = FLOW_PACK_RUN_CONSENT_COPY;
+    if (pack === undefined) {
+      return {
+        pack: null,
+        runnable: false,
+        isolation: null,
+        consent: { granted: false, stale: false },
+        canGrant: false,
+        blockers: ['没有启用的包。'],
+        tools: [],
+        copy,
+      };
+    }
+    const hash = this.packContentHash(pack);
+    const runnable = this.hasPackCode(pack);
+    const isolation = this.isolationStore().lookup(pack.playbook.id, hash);
+    const consent = this.flowConsentStore().lookup(pack.playbook.id, hash);
+    const authorValue = pack.playbook.author;
+    const author = Array.isArray(authorValue) ? authorValue.join('、') : authorValue;
+    const tools = pack.modules.flatMap((module) =>
+      module.tools
+        .filter((tool) => isToolBinding(tool) && tool.implementation === PACK_IMPLEMENTATION)
+        .map((tool) => ({
+          moduleId: module.id,
+          toolId: tool.id,
+          callers: [...tool.callers],
+          flowCallable: toolCallableBy(tool, 'flow'),
+          permissions: [...tool.permissions],
+        })),
+    );
+    const blockers: string[] = [];
+    if (!runnable) blockers.push('这个包没有代码或脚本，不需要事前明示。');
+    const hasFlowTool = tools.some((tool) => tool.flowCallable);
+    if (runnable && !hasFlowTool) {
+      blockers.push('没有 callers 含 flow 的 pack.run 工具：自动流程不会调用这个包的代码。');
+    }
+    if (hasFlowTool) {
+      if (isolation.level === 'worker') {
+        blockers.push('隔离级别是 worker：自动流程禁用 worker 档，请先在「隔离级别」改选「子进程 + Node 权限模型」。');
+      } else if (isolation.level === 'block' || isolation.needsPrompt) {
+        blockers.push('隔离级别不是子进程档：自动流程只允许「子进程 + Node 权限模型」，请先在「隔离级别」选择并保存。');
+      }
+    }
+    return {
+      pack: {
+        id: pack.playbook.id,
+        version: pack.playbook.version,
+        hash,
+        ...(author === undefined || author === '' ? {} : { author }),
+      },
+      runnable,
+      isolation: { level: isolation.level, needsPrompt: isolation.needsPrompt, changed: isolation.changed },
+      consent,
+      /** 当前能否做事前明示：有代码、有 callers 含 flow 的 pack.run、隔离档为子进程。 */
+      canGrant: blockers.length === 0,
+      blockers,
+      tools,
+      copy,
+    };
+  }
+
+  /**
+   * 保存或撤销自动流程运行包代码的事前明示（按包 id + 内容哈希）。
+   * - granted=true：核对当前包与面板显示一致、前置条件满足后保存当前内容哈希；
+   * - granted=false：随时可撤销（不要求前置条件仍满足）。
+   * 写操作过写权闸；返回最新快照。事前明示不改变隔离级别，也不影响模型逐次确认。
+   */
+  private setFlowConsentRpc(args: unknown[]): unknown {
+    const input = args[0];
+    if (!isRecord(input)) throw new Error('setFlowConsent 只接受一个对象参数');
+    const granted = input['granted'];
+    if (typeof granted !== 'boolean') throw new Error('granted 必须是布尔值');
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    if (pack === undefined) throw new Error('没有启用的包，无法保存事前明示');
+    if (!this.hasPackCode(pack)) throw new Error('这个包没有代码或脚本，不需要事前明示');
+    const blocked = this.writerBlocked('panel');
+    if (blocked !== undefined) throw new Error(`事前明示保存被拒：${blocked}`);
+    const hash = this.packContentHash(pack);
+    if (input['packId'] !== pack.playbook.id || input['hash'] !== hash) {
+      throw new Error('无法确认当前包与面板显示的内容一致，请重新读取事前明示后再保存');
+    }
+    const store = this.flowConsentStore();
+    if (granted) {
+      const snapshot = this.flowConsentSnapshotRpc();
+      if (!snapshot.canGrant) throw new Error(snapshot.blockers.join('；'));
+      store.grant(pack.playbook.id, hash, this.clock.wallNow().toISOString());
+    } else {
+      store.revoke(pack.playbook.id);
+    }
+    return { ...this.flowConsentSnapshotRpc(), saved: true };
   }
 
 
