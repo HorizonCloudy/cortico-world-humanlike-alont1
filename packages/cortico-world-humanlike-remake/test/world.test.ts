@@ -825,13 +825,22 @@ const dueThreadFixture = (): unknown => ({
   nextId: 2,
 });
 
-test('当轮附注：到期待续话头随轮提示一次，台账记已提示，下一轮与换人都不再提（#129）', async (t) => {
+test('当轮附注：换发言人先来也看不到；到期待续话头对原发言人随轮提示一次，台账记已提示，下一轮不再提（#129）', async (t) => {
   const h = await harness(t, {
     modules: [
       defaultModule({ id: 'together', inject: ['static_prefix'], tools: [], prompt: 'together 正文。' }),
     ],
   });
   writeThreads(h.dataDir, dueThreadFixture());
+
+  // 换发言人：作用域隔离，u-2 的档里没有这条话头，不借别人的约定。
+  // 这一轮必须放在 u-1 领取之前：u-1 已标已提示之后再来测换人就测不出回归了。
+  const other = await ask(h.host, '我也在', { sessionKey: 'sess-1', meta: { senderId: 'u-2' } });
+  assert.doesNotMatch(other ?? '', /待续话头/);
+  assert.doesNotMatch(other ?? '', /周四一起去市场/);
+  const before = readThreads(h.dataDir).byScope[JSON.stringify(['sess-1', 'u-1'])]!;
+  assert.equal(before.threads[0]!.offeredVersion, undefined, '别人的轮次不标记 A 的话头');
+  assert.equal(before.threads[0]!.claim, undefined, '别人的轮次不占 A 的领取位');
 
   const first = await ask(h.host, '在吗？', { sessionKey: 'sess-1', meta: { senderId: 'u-1' } });
   assert.match(first ?? '', /待续话头/);
@@ -846,26 +855,140 @@ test('当轮附注：到期待续话头随轮提示一次，台账记已提示�
   const second = await ask(h.host, '接着聊', { sessionKey: 'sess-1', meta: { senderId: 'u-1' } });
   assert.doesNotMatch(second ?? '', /待续话头/);
 
-  // 换发言人：作用域隔离，u-2 的档里没有这条话头，不借别人的约定。
-  const other = await ask(h.host, '我也在', { sessionKey: 'sess-1', meta: { senderId: 'u-2' } });
-  assert.doesNotMatch(other ?? '', /周四一起去市场/);
+  // 换发言人再来一轮也不提：A 的台账不因换人转移或清空。
+  const after = await ask(h.host, '再问一次', { sessionKey: 'sess-1', meta: { senderId: 'u-2' } });
+  assert.doesNotMatch(after ?? '', /周四一起去市场/);
 });
 
-test('当轮附注：外部闸拒绝的话头不提示也不标记，闸解除后还能提（#129）', async (t) => {
+test('当轮附注：工作场景来信不领取私下约定（与回忆同一作用域授权），普通轮次再投（#129）', async (t) => {
   const h = await harness(t, {
     modules: [
       defaultModule({ id: 'together', inject: ['static_prefix'], tools: [], prompt: 'together 正文。' }),
     ],
-    dueThreadGate: () => '宿主暂停中',
   });
   writeThreads(h.dataDir, dueThreadFixture());
 
-  const note = await ask(h.host, '在吗？', { sessionKey: 'sess-1', meta: { senderId: 'u-1' } });
-  assert.doesNotMatch(note ?? '', /待续话头/);
-  // 未提示也未标记：占位没有落盘，闸解除后同一话头还能领。
+  // 工作/技术求助来信：当轮 triggers 带 scene_work → 作用域授权拒绝按人数据。
+  const work = await ask(h.host, '帮我看一下这个报错堆栈', { sessionKey: 'sess-1', meta: { senderId: 'u-1' } });
+  assert.doesNotMatch(work ?? '', /待续话头/);
+  assert.doesNotMatch(work ?? '', /周四一起去市场/);
   const scope = readThreads(h.dataDir).byScope[JSON.stringify(['sess-1', 'u-1'])]!;
-  assert.equal(scope.threads[0]!.offeredVersion, undefined);
-  assert.equal(scope.threads[0]!.claim, undefined);
+  assert.equal(scope.threads[0]!.offeredVersion, undefined, '被拒不标记');
+  assert.equal(scope.threads[0]!.claim, undefined, '被拒不占位');
+
+  // 符合条件的下一轮（普通来信）照常投出这一次。
+  const normal = await ask(h.host, '在吗？', { sessionKey: 'sess-1', meta: { senderId: 'u-1' } });
+  assert.match(normal ?? '', /待续话头/);
+  assert.match(normal ?? '', /周四一起去市场/);
+  assert.equal(
+    readThreads(h.dataDir).byScope[JSON.stringify(['sess-1', 'u-1'])]!.threads[0]!.offeredVersion,
+    1,
+  );
+});
+
+test('当轮附注：两类暂停互不混淆——暂停挡、闸拒挡、闸开仍暂停仍不提、恢复后闸开放行（#129）', async (t) => {
+  let gateReason: string | undefined = '宿主暂停中';
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'together', inject: ['static_prefix'], tools: [], prompt: 'together 正文。' }),
+    ],
+    dueThreadGate: () => gateReason,
+  });
+  const key = JSON.stringify(['sess-1', 'u-1']);
+  const pausedFixture = {
+    version: 4,
+    byScope: {
+      [key]: {
+        moments: [],
+        threads: [
+          { id: 't1', text: '周四一起去市场', followAfter: '2020-01-01T00:00:00.000Z', version: 1 },
+        ],
+        pauses: [{ topic: '市场', at: '2020-01-01T00:00:00.000Z' }],
+      },
+    },
+    nextId: 2,
+  };
+  writeThreads(h.dataDir, pausedFixture);
+  const threadOf = () => readThreads(h.dataDir).byScope[key]!.threads[0]!;
+  const askU1 = (text: string) => ask(h.host, text, { sessionKey: 'sess-1', meta: { senderId: 'u-1' } });
+
+  // 1. 话题暂停 + 宿主闸拒绝 → 不提示不标记不占位。
+  const both = await askU1('在吗？');
+  assert.doesNotMatch(both ?? '', /待续话头/);
+  assert.equal(threadOf().offeredVersion, undefined);
+  assert.equal(threadOf().claim, undefined);
+
+  // 2. 闸打开、话题仍暂停 → 仍然不提（解除宿主暂停不清除话题暂停）。
+  gateReason = undefined;
+  const gateOpen = await askU1('闸开了吗？');
+  assert.doesNotMatch(gateOpen ?? '', /待续话头/);
+  assert.equal(threadOf().offeredVersion, undefined, '闸开仍暂停：不标记');
+  assert.equal(threadOf().claim, undefined, '闸开仍暂停：不占位');
+
+  // 3. 恢复话题但宿主闸再次拒绝 → 仍然不提（恢复话题不绕过宿主暂停）。
+  writeThreads(h.dataDir, {
+    ...pausedFixture,
+    byScope: {
+      [key]: {
+        ...pausedFixture.byScope[key],
+        pauses: [{ topic: '市场', at: '2020-01-01T00:00:00.000Z', released: true }],
+      },
+    },
+  });
+  gateReason = '宿主暂停中';
+  const hostPaused = await askU1('恢复了吗？');
+  assert.doesNotMatch(hostPaused ?? '', /待续话头/);
+  assert.equal(threadOf().offeredVersion, undefined, '宿主闸仍拒：不标记');
+
+  // 4. 两类暂停都解除 → 提示这一次并落已提示。
+  gateReason = undefined;
+  const open = await askU1('在吗？');
+  assert.match(open ?? '', /待续话头/);
+  assert.match(open ?? '', /周四一起去市场/);
+  assert.equal(threadOf().offeredVersion, 1);
+  assert.equal(threadOf().claim, undefined);
+});
+
+test('当轮附注：标记写盘失败（失去写权）就不投；恢复写权且占位过期后可复领（#129）', async (t) => {
+  let armed = false;
+  let writeGuards = 0;
+  const h = await harness(t, {
+    modules: [
+      defaultModule({ id: 'together', inject: ['static_prefix'], tools: [], prompt: 'together 正文。' }),
+    ],
+    readLegacyGate: (botDir, phase) => {
+      if (armed && phase === 'implementation-write') {
+        writeGuards += 1;
+        // 第 1 次是领取占位写；第 2 次是标记已提示写：此刻失去写权 → 标记写盘失败。
+        if (writeGuards === 2) writeLegacyEnabled(botDir, true);
+      }
+      return readLegacyEnableGate(botDir);
+    },
+  });
+  writeThreads(h.dataDir, dueThreadFixture());
+  const key = JSON.stringify(['sess-1', 'u-1']);
+  const threadOf = () => readThreads(h.dataDir).byScope[key]!.threads[0]!;
+
+  armed = true;
+  const blocked = await ask(h.host, '在吗？', { sessionKey: 'sess-1', meta: { senderId: 'u-1' } });
+  armed = false;
+  assert.doesNotMatch(blocked ?? '', /待续话头/, '标记失败就不投递');
+  assert.ok(threadOf().claim, '领取占位已落盘（第 1 次写成功）');
+  assert.equal(threadOf().offeredVersion, undefined, '已提示没有落盘');
+
+  // 恢复写权；把占位时刻改成早已过期，模拟崩溃窗口后复领。
+  writeLegacyEnabled(h.botDir, false);
+  h.world.refresh();
+  const recovered = JSON.parse(JSON.stringify(readThreads(h.dataDir))) as ReturnType<typeof readThreads>;
+  (recovered.byScope[key]!.threads[0] as unknown as { claim?: { at: string } }).claim = {
+    at: '2020-01-01T00:00:00.000Z',
+  };
+  writeThreads(h.dataDir, recovered);
+
+  const again = await ask(h.host, '在吗？', { sessionKey: 'sess-1', meta: { senderId: 'u-1' } });
+  assert.match(again ?? '', /待续话头/, '占位过期且写权恢复后可复领并投出');
+  assert.equal(threadOf().offeredVersion, 1, '这次标记成功');
+  assert.equal(threadOf().claim, undefined, '占位已清');
 });
 
 test('当轮附注：together 模块未挂载时不扫描话头（#129）', async (t) => {

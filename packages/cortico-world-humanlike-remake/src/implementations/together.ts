@@ -20,8 +20,9 @@
  *
  * 旧档：
  * - 版本 2 一次性导入（每条作用域补 `pauses: []`）；
- * - 版本 3 一次性迁移成版本 4（每条话头补默认约定版本 1；迁移不标已提示、不占领取位，
- *   即不批量重放旧约定），下次成功写盘时存成版本 4；
+ * - 版本 2/3 一次性迁移成版本 4：每条话头补默认约定版本 1；读入时已经到期的开着话头
+ *   补 `offeredVersion: 1`（不批量重放逾期旧约定），还没到期的照常到期提醒一次；
+ *   不占领取位；下次成功写盘时存成版本 4；
  * - 版本 1 与未知版本不迁移：工具明确失败并保留原档，不拿空档覆盖（文件本身不删）。
  * - 坏档（不是对象、读不出来）同样明确失败，不覆盖。
  *
@@ -246,7 +247,7 @@ function sessionRequestOf(scope: ModuleScope): ScopeDescriptor {
   };
 }
 
-function decideTogether(
+export function decideTogether(
   scope: ModuleScope,
   data: ScopeDescriptor,
   action: 'read' | 'write' | 'delete',
@@ -256,8 +257,9 @@ function decideTogether(
 }
 
 /**
- * 读档。版本 2 一次性导入成版本 3（pauses 为空）；版本 3 一次性迁移成版本 4
- * （每条话头补默认约定版本 1，迁移一次，保留不删，不批量重放——不标已提示、不占领取位）；
+ * 读档。版本 2/3 一次性迁移成版本 4：每条话头补默认约定版本 1（pauses 缺省补空表）；
+ * 读入时已经到期的开着话头补 `offeredVersion: 1`（迁移不重放逾期约定），还没到期的
+ * 照常到期提醒一次；迁移一次，保留不删，不占领取位。
  * 版本 1 与未知版本不迁移，明确失败并保留原档，不拿空档覆盖。坏档同样明确失败。
  */
 function load(ctx: ImplementationContext): LoadResult {
@@ -289,6 +291,21 @@ function load(ctx: ImplementationContext): LoadResult {
   for (const [scope, value] of Object.entries(recordOf(record['byScope']) ?? {})) {
     const item = scopeRecordOf(value);
     if (item !== undefined) byScope[scope] = item;
+  }
+  // 迁移口径（#129 维护者定 B）：v2/v3 旧档里读入时已经到期的开着话头盖已提示，
+  // 升级不重放逾期约定；还没到期的照常到期提醒一次（不因旧档出身吞掉未来的约定）。
+  if (version === 2 || version === 3) {
+    const nowMs = ctx.now instanceof Date && Number.isFinite(ctx.now.getTime())
+      ? ctx.now.getTime()
+      : Date.now();
+    for (const item of Object.values(byScope)) {
+      for (const thread of item.threads) {
+        if (thread.resolvedAt !== undefined || thread.offeredVersion !== undefined) continue;
+        if (thread.followAfter === undefined) continue;
+        const dueMs = Date.parse(thread.followAfter);
+        if (Number.isFinite(dueMs) && dueMs <= nowMs) thread.offeredVersion = thread.version;
+      }
+    }
   }
   const nextId = record['nextId'];
   return {

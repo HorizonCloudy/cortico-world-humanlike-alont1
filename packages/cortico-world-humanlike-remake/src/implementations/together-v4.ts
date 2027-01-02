@@ -12,13 +12,13 @@
  *   （渲染成功必同步标记已提示），可证明还没发出，允许复领；
  * - 已提示标记（offeredVersion）在投递成功时落盘：同一约定版本最多主动提一次；
  * - 定向唤醒只带身份 + 版本：版本与当前档不符（revise 后旧定时器到点）直接丢弃；
- * - 复核项：未取消未结束、已到期、同版本未提示、占位不新鲜、话题未暂停、
- *   flows 仍有效（可选复核接口，#119 未落地时缺省＝恒有效）、外部闸放行
- *   （宿主暂停 / 投递闸门由调用方注入；两类暂停互不混淆、互不清除）。
+ * - 复核项：作用域授权（与回忆路径同一 decideTogether 判定）、未取消未结束、已到期、
+ *   同版本未提示、占位不新鲜、话题未暂停、flows 仍有效（可选复核接口，#119 未落地时
+ *   缺省＝恒有效）、外部闸放行（宿主暂停 / 投递闸门由调用方注入；两类暂停互不混淆、互不清除）。
  */
 import type { ImplementationContext } from '../registry.ts';
-import { loadThreads, pausedTopicOf, saveThreads } from './together.ts';
-import { DEFAULT_MODULE_PACK } from './scope-bridge.ts';
+import { decideTogether, loadThreads, pausedTopicOf, recordScopeOf, saveThreads } from './together.ts';
+import { DEFAULT_MODULE_PACK, moduleScopeFromContext } from './scope-bridge.ts';
 
 /** 一次成功领取：投递方拿它去渲染提示，并在成功后调用 markThreadOffered。 */
 export interface DuePick {
@@ -33,7 +33,7 @@ export interface DuePick {
 }
 
 export interface DueThreadOptions {
-  /** 默认 ctx.now。测试与定时器回调可注入当前时刻。 */
+  /** 默认 ctx.now。测试与定时器回调可注入当前时刻（迁移盖章与到期判断共用这一刻）。 */
   readonly now?: Date;
   /** 定向唤醒（Persona 定时器回调）：只带身份 + 版本，不符即丢弃。 */
   readonly thread?: { readonly id: string; readonly version: number };
@@ -69,17 +69,25 @@ export function claimDueThread(
   ctx: ImplementationContext,
   options: DueThreadOptions = {},
 ): ClaimResult {
-  const loaded = loadThreads(ctx);
+  // 生效时刻：options.now 覆盖 ctx.now，迁移盖章与到期判断用同一刻，不各取各的时钟。
+  const now = options.now ?? ctx.now ?? new Date();
+  const nowMs = now.getTime();
+  const effectiveCtx = options.now === undefined ? ctx : { ...ctx, now: options.now };
+  const loaded = loadThreads(effectiveCtx);
   if (!loaded.ok) return { ok: false, text: loaded.text };
   const data = loaded.data;
-  const now = options.now ?? ctx.now;
-  const nowMs = (now ?? new Date()).getTime();
   // 发言人无法唯一确定时不猜作用域：没有可领取的（fail-closed，不跨作用域扫）。
   if (ctx.speakerIds.size !== 1) return { ok: true, pick: undefined };
   const speaker = [...ctx.speakerIds][0]!;
   const scopeKey = JSON.stringify([ctx.sessionId, speaker]);
   const record = data.byScope[scopeKey];
   if (record === undefined) return { ok: true, pick: undefined };
+  // 作用域授权：与回忆路径（together.ts 的 TOGETHER_RECALL）同一份 decideTogether 判定。
+  // 工作场景不读按人数据：被拒的话头保持未领取、未标记，等符合条件的那一轮再投。
+  const module = moduleScopeFromContext(effectiveCtx);
+  if (!decideTogether(module, recordScopeOf(record, scopeKey, module.pack), 'read')) {
+    return { ok: true, pick: undefined };
+  }
 
   const staleMs = options.staleMs ?? CLAIM_STALE_MS;
   for (const thread of record.threads) {
@@ -112,7 +120,7 @@ export function claimDueThread(
 
     // 原子领取：先把占位落盘，再返回给投递方。
     thread.claim = { at: new Date(nowMs).toISOString() };
-    const saved = saveThreads(ctx, data);
+    const saved = saveThreads(effectiveCtx, data);
     if (!saved.ok) return { ok: false, text: saved.text };
     return {
       ok: true,
@@ -133,12 +141,7 @@ export function claimDueThread(
  * 投递成功（提示已随轮渲染出去）后标记：记录已提示版本并清掉领取占位。
  * 版本已变（投递期间被 revise）则不标记——旧版本的结果对新约定没有意义。
  */
-export function markThreadOffered(
-  ctx: ImplementationContext,
-  pick: DuePick,
-  options: { readonly now?: Date } = {},
-): boolean {
-  void options;
+export function markThreadOffered(ctx: ImplementationContext, pick: DuePick): boolean {
   const loaded = loadThreads(ctx);
   if (!loaded.ok) return false;
   const data = loaded.data;

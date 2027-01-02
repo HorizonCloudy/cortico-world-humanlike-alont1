@@ -229,6 +229,7 @@ import {
   TURN_NOTE_MODULE_PROVIDERS,
   TURN_NOTE_PROVIDERS,
   type FetchPort,
+  type ImplementationContext,
   type PanelPort,
   type PersonProfile,
   type RegisteredImplementation,
@@ -2271,7 +2272,15 @@ export class HumanlikeRemakeWorld implements World {
       // 不把 A 的正文投进 B 的上下文。
       const current = contexts.get(lastKey);
       if (current === undefined) continue;
-      const rendered = this.renderTurnNote(host, pack, current, incoming);
+      let rendered: string | null;
+      try {
+        rendered = this.renderTurnNote(host, pack, current, incoming);
+      } catch (error) {
+        // 多包同挂时逐包隔离：一包的附注渲染出错不拖垮别的包，
+        // 也不让前一包已经标记已提示的到期话头提示随整条附注一起丢失。
+        host.log.warn(`人味·重制：包 ${packId} 的当轮附注渲染失败，已跳过：${messageOf(error)}`);
+        continue;
+      }
       if (rendered !== null) sections.push(rendered);
     }
     return sections.length === 0 ? null : sections.join('\n\n');
@@ -2288,7 +2297,7 @@ export class HumanlikeRemakeWorld implements World {
     // 按本批来信所属会话规划：挂载与动态附注的授权判据一致，不借别的会话的授权。
     const { plan } = this.planFor(pack, current.evaluable, current.triggers, current.sessionKey);
     const sections = this.noteSections(host, pack, plan, current, incoming);
-    const due = this.dueThreadSection(pack, plan, current);
+    const due = this.dueThreadSection(host, pack, plan, current);
     if (due !== null) sections.push(due);
     return sections.length === 0 ? null : sections.join('\n\n');
   }
@@ -2298,15 +2307,19 @@ export class HumanlikeRemakeWorld implements World {
    * 通过复核的话头，作为提示段随本轮附注投递。重启不补发：开机后等下一次
    * 符合条件的投递轮；旧 Persona 定时器回调（revise 前的版本）在领取处直接丢弃。
    *
-   * 领取 = 先落盘占位再返回（原子领取，同会话并发投递最多一条）；本函数一旦
-   * 返回文本，该文本必然随本轮附注交宿主渲染（sections 非空 → join 非空），
-   * 因此同步标记已提示——投递与台账在同一渲染 tick 内完成，与 proactive
-   * 「先落盘再推」的至多一次同口径。标记失败（写失败）就不投，占位过期后
-   * 下次复领，绝不出现「投出去了但台账没记」的重复投递。
+   * 领取前按当轮作用域事实过 decideTogether（与回忆路径同一判定）：工作场景等
+   * 不读按人数据的轮次里，被拒的话头保持未领取、未标记，等符合条件的那一轮再投。
+   *
+   * 领取 = 先落盘占位再返回（原子领取，同会话并发投递最多一条）；本包附注一旦
+   * 返回文本，同一渲染 tick 内同步标记已提示再交给宿主——这是「先标后交、至多一次、
+   * 无回执」口径（与 proactive 的先落盘再推同构；多包逐包隔离，一包失败不拖垮别的包）。
+   * 标记失败（写失败）就不投，占位过期后下次复领，绝不出现「投出去了但台账没记」的重复投递。
+   * 宿主接收后的投递结果没有回执，交给宿主却未发出时可能漏掉这一次，不自动重发。
    *
    * together 模块不在本轮挂载面就不扫描：能力不在挂载面里就不主动提。
    */
   private dueThreadSection(
+    host: WorldHost,
     pack: LoadedPack,
     plan: TurnPlan,
     current: TurnContext,
@@ -2319,21 +2332,26 @@ export class HumanlikeRemakeWorld implements World {
       'together',
       () => this.writerBlocked('implementation-write'),
     );
-    const ctx = {
+    // 与当轮附注同一份作用域事实与数据面：claimDueThread 的作用域授权据此判定
+    // （工作场景不读按人数据），不拿空事实放行。
+    const facts = toolScope(pack.playbook.id, current.sessionKey, current);
+    const ctx: ImplementationContext = {
+      store: host.store,
       sessionId: current.sessionKey,
       senderKeys: current.senderKeys,
       speakerIds: current.speakerIds,
       triggers: current.triggers,
       state,
       now: this.clock.wallNow(),
+      dataPlane: this.dataPlaneFor(facts, facts.scope.subject ?? 'system'),
     };
-    const claimed = claimDueThread(ctx as never, {
+    const claimed = claimDueThread(ctx, {
       moduleId: 'together',
       packId: pack.playbook.id,
       gate: this.opts.dueThreadGate,
     });
     if (!claimed.ok || claimed.pick === undefined) return null;
-    if (!markThreadOffered(ctx as never, claimed.pick)) return null;
+    if (!markThreadOffered(ctx, claimed.pick)) return null;
     const pick = claimed.pick;
     return [
       `【待续话头】${pick.text}`,

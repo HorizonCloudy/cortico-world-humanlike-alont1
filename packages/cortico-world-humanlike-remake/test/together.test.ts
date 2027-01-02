@@ -156,7 +156,7 @@ test('together：版本 2 旧档一次性导入，下次写盘链式升到版本
   assert.equal(scope.moments.length, 2, '旧经历保留');
   assert.equal(scope.threads.length, 1, '旧话头保留');
   assert.equal(scope.threads[0]!.version, 1, '旧话头补默认约定版本（迁移一次）');
-  assert.equal(scope.threads[0]!.offeredVersion, undefined, '迁移不标已提示：不批量重放');
+  assert.equal(scope.threads[0]!.offeredVersion, undefined, '没有约定时间的旧话头不盖已提示');
   assert.equal(scope.threads[0]!.claim, undefined, '迁移不占领取位');
   assert.deepEqual(scope.pauses, [], '迁移补空暂停表');
 });
