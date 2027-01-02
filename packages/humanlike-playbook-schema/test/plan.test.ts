@@ -151,6 +151,22 @@ test('只有仅流程工具的模块按纯提示词模块处理：相同提示�
   assert.deepEqual(plan.skipped, [{ id: 'low', reason: 'duplicate_prompt' }])
 })
 
+test('提示词去重摘掉被依赖模块后，依赖它的模块也摘除（requires_unmet）', () => {
+  const plan = planTurn(
+    [
+      mod('other', { prompt: 'shared.md', priority: 9 }),
+      mod('base', { prompt: 'shared.md', priority: 1, tools: [{ id: 'tb', implementation: 'builtin.x', permissions: [], callers: ['flow'] }] }),
+      mod('dependent', { requires: ['base'], tools: [{ id: 'td', implementation: 'builtin.x', permissions: [], callers: ['model'] }] }),
+    ],
+    facts(['direct_request']),
+  )
+  assert.deepEqual(plan.mounted.map((item) => item.id), ['other'])
+  assert.deepEqual(plan.skipped, [
+    { id: 'base', reason: 'duplicate_prompt' },
+    { id: 'dependent', reason: 'requires_unmet', missing: ['base'] },
+  ])
+})
+
 test('未知触发词（when 与 unless）让模块失败并记录', () => {
   assert.deepEqual(planTurn([mod('a', { when: ['invented'] })], facts(['invented'])).skipped, [
     { id: 'a', reason: 'unknown_trigger' },

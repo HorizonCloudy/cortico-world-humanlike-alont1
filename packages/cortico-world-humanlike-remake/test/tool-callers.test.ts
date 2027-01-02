@@ -11,7 +11,7 @@
  * flow 调同工具等独立流程执行器落地后再验（#119/#121）。
  */
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
@@ -274,4 +274,99 @@ test('授权面板列出仅流程工具并带 callers 标记；授权级别仍�
   assert.equal(byId.get('lookup_flow')?.level, 'A')
   assert.equal(byId.get('pet_both')?.level, 'B')
   assert.equal(byId.get('pet_flow')?.level, 'B')
+})
+
+test('未授权的仅流程 affinity 工具不提供人物档案端口：别的工具读不到已存档案', async (t) => {
+  const packId = 'profile-test'
+  const version = '0.1.0'
+  const h = await packHarness(t, {
+    dataDirPrefix: 'profile-port-',
+    botDirPrefix: 'profile-port-bot-',
+    cfg: { enabled: true, activePack: packId, packsRoot: '' },
+    writeSettings: () => {},
+  })
+  writePack(join(h.dataDir, 'humanlike-remake', 'packs'), {
+    id: packId,
+    version,
+    modules: [
+      {
+        id: 'affinity',
+        when: ['always'],
+        inject: ['tool_receipt'],
+        prompt: '交情模块正文。\n',
+        tools: [
+          {
+            id: 'affinity_lookup',
+            implementation: 'builtin.affinity_lookup',
+            permissions: ['session.read.affinity'],
+            callers: ['flow'],
+          },
+        ],
+      },
+      {
+        id: 'learn',
+        when: ['always'],
+        inject: ['tool_receipt'],
+        prompt: '学习模块正文。\n',
+        tools: [
+          {
+            id: 'learn_note',
+            implementation: 'builtin.learn_note',
+            permissions: ['state.write.learn'],
+            callers: ['model'],
+          },
+        ],
+      },
+    ],
+  })
+  // 预置一份已存的 affinity 人物档案（例如上一次授权期间写入，之后授权被撤销）。
+  const affinityDir = join(h.stateRoot, packId, 'affinity')
+  mkdirSync(affinityDir, { recursive: true })
+  writeFileSync(
+    join(affinityDir, 'bonds.json'),
+    JSON.stringify({
+      version: 1,
+      people: {
+        'u-a': {
+          score: 50,
+          callAs: '小 A',
+          avoid: '别提加班',
+          tags: ['熟人'],
+          firstAt: '2027-01-01T00:00:00.000Z',
+          lastAt: '2027-01-01T00:00:00.000Z',
+          scope: { location: { kind: 'private', id: 'u-a' } },
+        },
+      },
+      groups: {},
+    }),
+  )
+  h.world.refresh()
+  await askPrivate(h, '开场')
+
+  // affinity 模块只有仅流程工具：没有授权也按纯提示词模块挂载。
+  const listed = textOf(await callList(h.world, SESSION))
+  assert.match(listed, /- affinity：模块/)
+
+  // learn_note（有授权）走真实确认流程：没有 affinity 的可用授权，档案端口不该提供。
+  const args = { kind: 'person', key: 'u-a', meaning: '最近在学吉他' }
+  const first = await callExec(
+    h.world,
+    { operationId: 'op-learn-ask', packVersion: version, moduleId: 'learn', toolId: 'learn_note', args },
+    SESSION,
+  )
+  assert.ok(isFailed(first), textOf(first))
+  const pending = (await invokePanel(h, 'pending')) as Array<{ id: string; tool: { toolId: string } }>
+  const request = pending.find((item) => item.tool.toolId === 'learn_note')
+  assert.ok(request !== undefined, 'learn_note 应登记待确认请求')
+  await invokePanel(h, 'confirm', [request.id])
+
+  const outcome = await callExec(
+    h.world,
+    { operationId: 'op-learn', packVersion: version, moduleId: 'learn', toolId: 'learn_note', args },
+    SESSION,
+  )
+  assert.equal(isFailed(outcome), false, textOf(outcome))
+  assert.match(textOf(outcome), /记住了：\[人\] u-a/)
+  assert.doesNotMatch(textOf(outcome), /人物档案正本/)
+  assert.doesNotMatch(textOf(outcome), /小 A/)
 })

@@ -264,6 +264,31 @@ function resolveGroup(
 }
 
 /**
+ * 依赖摘除：drafts 里缺了任一 requires 的模块整份摘掉并记 requires_unmet；
+ * 迭代到稳定，传递依赖也摘除。
+ */
+function pruneUnmetRequires(
+  drafts: DraftMount[],
+  byId: ReadonlyMap<string, ModuleManifest>,
+  skipped: SkippedModule[],
+): void {
+  for (let changed = true; changed; ) {
+    changed = false
+    const present = new Set(drafts.map((draft) => draft.id))
+    for (let index = drafts.length - 1; index >= 0; index -= 1) {
+      const draft = drafts[index]
+      if (draft === undefined) continue
+      const module = byId.get(draft.id)
+      const missing = (module?.requires ?? []).filter((dependency) => !present.has(dependency))
+      if (missing.length === 0) continue
+      drafts.splice(index, 1)
+      skipped.push({ id: draft.id, reason: 'requires_unmet', missing })
+      changed = true
+    }
+  }
+}
+
+/**
  * 规划一轮的挂载集合。
  * 结果确定：mounted 按优先级降序、同优先级按 id 码点；skipped 按模块声明顺序；conflicts 按冲突组名。
  */
@@ -321,21 +346,11 @@ export function planTurn(modules: readonly ModuleManifest[], facts: TurnFacts): 
   // requires：依赖必须真的挂载。冲突组里落选的依赖、被停用/未授权/触发不满足的依赖
   // 都会让依赖它的模块一起摘除；迭代到稳定，传递依赖也一样。
   // 放在冲突组之后：先知道谁真的挂上了，再摘依赖者。
-  for (let changed = true; changed; ) {
-    changed = false
-    for (const id of [...mountedById.keys()]) {
-      const module = byId.get(id)
-      const requires = module?.requires ?? []
-      const missing = requires.filter((dependency) => !mountedById.has(dependency))
-      if (missing.length === 0) continue
-      mountedById.delete(id)
-      skipped.push({ id, reason: 'requires_unmet', missing })
-      changed = true
-    }
-  }
+  const mountedDrafts = [...mountedById.values()]
+  pruneUnmetRequires(mountedDrafts, byId, skipped)
 
   // 先去重前排序：同一提示词只留优先级最高的那份，通道合并进保留者。
-  const ordered = [...mountedById.values()].sort((a, b) => {
+  const ordered = mountedDrafts.sort((a, b) => {
     const priorityA = a.priority ?? Number.NEGATIVE_INFINITY
     const priorityB = b.priority ?? Number.NEGATIVE_INFINITY
     return priorityB - priorityA || compareId(a.id, b.id)
@@ -360,6 +375,10 @@ export function planTurn(modules: readonly ModuleManifest[], facts: TurnFacts): 
     }
     skipped.push({ id: draft.id, reason: 'duplicate_prompt' })
   }
+
+  // 去重后再核一次 requires：提示词去重可能摘掉被依赖的纯提示词模块
+  // （含只有仅流程工具的模块），依赖它的模块不能继续挂着。
+  pruneUnmetRequires(kept, byId, skipped)
 
   skipped.sort((a, b) => (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0))
 

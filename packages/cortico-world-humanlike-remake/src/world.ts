@@ -2057,12 +2057,16 @@ export class HumanlikeRemakeWorld implements World {
   /**
    * 同包人物档案只读端口：affinity 模块的档案在它自己的命名空间里，
    * 这里只把「按 personId 查一份简报」交给实现，不暴露目录，也不给写入口。
-   * 包内没有绑定 affinity 实现的模块、或它本轮未挂载时不提供端口（实现按没有档案处理）。
+   * 包内没有绑定 affinity 实现的模块、它本轮未挂载、预设拦下它，
+   * 或本会话对 affinity 工具没有可用授权时不提供端口（实现按没有档案处理）。
+   * 授权不看 callers：模块按纯提示词挂载不代表它的档案可被别的工具读取。
    */
   private personProfilePort(
     pack: LoadedPack,
     mounted: ReadonlySet<string>,
+    sessionId: string,
   ): ((person: string) => PersonProfile | null) | undefined {
+    const preset = this.presetOf(pack);
     const module = pack.modules.find(
       (item) =>
         mounted.has(item.id) &&
@@ -2070,7 +2074,9 @@ export class HumanlikeRemakeWorld implements World {
           (tool) =>
             isToolBinding(tool) &&
             (tool.implementation === 'builtin.affinity_lookup' ||
-              tool.implementation === 'builtin.affinity_update'),
+              tool.implementation === 'builtin.affinity_update') &&
+            this.presetBlockReason(pack, tool, preset) === undefined &&
+            this.toolUsable(pack, item, tool, sessionId),
         ),
     );
     if (module === undefined) return undefined;
@@ -2788,10 +2794,12 @@ export class HumanlikeRemakeWorld implements World {
     const detail = availability.module.inject.includes('tool_receipt')
       ? modulePromptText(availability.module, pack.files, (item) => this.panelReadsOf(pack, item))
       : undefined;
-    // 同包人物档案端口：只读、按 personId 归一化查询；包内没有 affinity 或它本轮未挂载时为 undefined。
+    // 同包人物档案端口：只读、按 personId 归一化查询；没有已授权且未被预设拦下的
+    // affinity 工具、或它本轮未挂载时为 undefined。
     const personProfile = this.personProfilePort(
       pack,
       new Set(plan.mounted.map((item) => item.id)),
+      session.id,
     );
 
     const dataPlane = this.dataPlaneFor(scopeFacts, scopeFacts.scope.subject ?? 'system');
