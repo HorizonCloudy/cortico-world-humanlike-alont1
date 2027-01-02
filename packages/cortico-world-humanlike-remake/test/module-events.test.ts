@@ -287,6 +287,7 @@ const carrierOf = (id: string, permissions: readonly string[]): ModuleManifest['
   id: `${id}_carrier`,
   implementation: 'builtin.local_dictionary',
   permissions,
+  callers: ['model'],
 })
 
 test('总线：跨包 / 跨会话 / 跨人不投递，同范围才投递', (t) => {

@@ -2,6 +2,7 @@
  * 预设切换的只读预览：工具、数据留存、网络与后台行为的增减。
  * 不写设置，也不改任何开关；令牌由壳在 RPC 层补上。
  */
+import { toolCallableBy } from 'humanlike-playbook-schema';
 import { HUMANIZER_MODULE_ID } from './implementations/humanizer.ts';
 import {
   presetExemptOf,
@@ -41,7 +42,8 @@ const toolsOf = (pack: PreviewPack, modules: Readonly<Record<string, boolean>>, 
   for (const module of pack.modules) {
     if (modules[module.id] !== true) continue;
     for (const tool of module.tools) {
-      if (toolBlockedByPreset(preset, tool) === undefined) tools.set(tool.id, tool);
+      // 工具面按模型视角预览：仅流程工具对模型不可见，不列进增减。
+      if (toolCallableBy(tool, 'model') && toolBlockedByPreset(preset, tool) === undefined) tools.set(tool.id, tool);
     }
   }
   return tools;

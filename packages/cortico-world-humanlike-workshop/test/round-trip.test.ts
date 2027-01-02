@@ -358,7 +358,7 @@ test('多类坏包：工坊导入与壳 plan 给出同一组共享错误码', as
   }
 });
 
-test('第 2 版未开放的 flows 与 callers，工坊导入和壳安装预览都按未知字段拒绝', async (t) => {
+test('第 2 版未开放的 flows 工坊导入和壳安装预览都按未知字段拒绝；callers 已开放', async (t) => {
   const shellApi = await loadShell(t);
   if (shellApi === undefined) return;
   const outside = tempDir('workshop-v2-extension-');
@@ -371,7 +371,7 @@ test('第 2 版未开放的 flows 与 callers，工坊导入和壳安装预览�
       return {
         ...file,
         text: file.text
-          .replace('    implementation:', '    callers: [flow]\n    implementation:')
+          .replace('    implementation:', '    callers: [model, flow]\n    implementation:')
           + 'flows: null\n',
       };
     }
@@ -381,16 +381,16 @@ test('第 2 版未开放的 flows 与 callers，工坊导入和壳安装预览�
   const moduleText = files.find((file) => file.path === 'modules/lookup/module.yaml')?.text ?? '';
   assert.match(rootText, /^flows: \[\]$/m, 'flows 应插进根清单');
   assert.match(moduleText, /^flows: null$/m, 'flows 应插进模块清单');
-  assert.match(moduleText, /^    callers: \[flow\]$/m, 'callers 应插进工具条目');
+  assert.match(moduleText, /^    callers: \[model, flow\]$/m, 'callers 应插进工具条目');
   const bundlePath = join(outside, 'v2-extension.bundle.json');
   writeFileSync(bundlePath, JSON.stringify(buildBundle(files, PACK)), 'utf8');
   const imported = await call(shop.world, TOOL_IMPORT, { bundle: bundlePath, name: 'v2-extension' });
   assert.equal(isFailed(imported), true, textOf(imported));
-  assert.deepEqual(sharedCodes(textOf(imported)), Array(3).fill('E_UNKNOWN_FIELD'));
+  assert.deepEqual(sharedCodes(textOf(imported)), Array(2).fill('E_UNKNOWN_FIELD'));
   assert.doesNotMatch(textOf(imported), /第 1 版/);
   const plan = shell.manager.plan(writeDraft(shell.sourceRoot, 'v2-extension', files));
   assert.ok(!plan.ok);
-  assert.deepEqual(plan.issues?.map(issue => issue.field), ['flows', 'flows', 'tools[0].callers']);
+  assert.deepEqual(plan.issues?.map(issue => issue.field), ['flows', 'flows']);
 });
 
 /* ── 跨包往返：带模块事件的包 ───────────────────────────────────── */

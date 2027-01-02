@@ -2,6 +2,7 @@
  * 授权面板的对外契约：面板 id、工具清单、面板环境与导出包形状。
  * 方法分派在 AuthorizationService.invoke 里；这里只放面板两端共用的类型与常量。
  */
+import type { ToolCaller } from 'humanlike-playbook-schema';
 import type { AuthLevel } from './levels.ts';
 import type { PackIdentity } from '../identity.ts';
 
@@ -47,6 +48,11 @@ export interface PanelTool {
   readonly level: AuthLevel;
   readonly description: string;
   readonly permissions: readonly string[];
+  /**
+   * 工具的调用方（显式归一化数组）。授权面板不过滤仅流程工具：
+   * 它们照样列出并可授权，界面按这里标注「仅流程」。
+   */
+  readonly callers: readonly ToolCaller[];
 }
 
 /** 面板方法能看到的宿主事实；写方法前必须过 assertWritable。 */

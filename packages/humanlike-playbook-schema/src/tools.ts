@@ -33,9 +33,92 @@ import type {
   DeclarativeTool,
   ModuleTool,
   ToolBinding,
+  ToolCaller,
   ToolInputField,
   ToolInputSchema,
 } from './types.ts'
+
+/* ── 工具调用方 ────────────────────────────────────────────────── */
+
+/** 工具调用方封闭词表（#74、ADR 0008）：模型经 humanlike_exec 调用，或自动流程步骤调用。 */
+export const TOOL_CALLERS = ['model', 'flow'] as const
+
+/** 缺省调用方：只为模型开放。包升到第 2 版后缺字段的行为不变。 */
+export const DEFAULT_TOOL_CALLERS: readonly ToolCaller[] = ['model']
+
+export type ToolCallersResult = {
+  /** 合法时给出归一化后的显式数组（未声明时是 ['model']）。 */
+  readonly callers?: readonly ToolCaller[]
+  readonly problems: ToolProblem[]
+}
+
+/**
+ * 校验并归一化工具的 callers。
+ * 非空去重数组，词表只有 model | flow；非数组、空数组、未知值、重复值都报 E_TOOL_SHAPE。
+ */
+export function readToolCallers(raw: unknown, field: string): ToolCallersResult {
+  if (raw === undefined) return { callers: [...DEFAULT_TOOL_CALLERS], problems: [] }
+  const vocabulary = TOOL_CALLERS.join('、')
+  if (!Array.isArray(raw)) {
+    return {
+      problems: [
+        {
+          code: ERROR_CODES.TOOL_SHAPE,
+          message: `callers 必须是数组（可用：${vocabulary}；省略时只对模型开放）`,
+          field,
+        },
+      ],
+    }
+  }
+  if (raw.length === 0) {
+    return {
+      problems: [
+        {
+          code: ERROR_CODES.TOOL_SHAPE,
+          message: `callers 不能是空数组（可用：${vocabulary}；省略时只对模型开放）`,
+          field,
+        },
+      ],
+    }
+  }
+  const callers: ToolCaller[] = []
+  const problems: ToolProblem[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || !(TOOL_CALLERS as readonly string[]).includes(item)) {
+      problems.push({
+        code: ERROR_CODES.TOOL_SHAPE,
+        message: `callers 含未知调用方：${JSON.stringify(item)}（可用：${vocabulary}）`,
+        field,
+      })
+    } else if (callers.includes(item as ToolCaller)) {
+      problems.push({
+        code: ERROR_CODES.TOOL_SHAPE,
+        message: `callers 里有重复项：${item}`,
+        field,
+      })
+    } else {
+      callers.push(item as ToolCaller)
+    }
+  }
+  return problems.length === 0 ? { callers, problems } : { problems }
+}
+
+/**
+ * 带调用方参数的纯谓词：工具是否对该调用方开放。
+ * 未带 callers 的对象（旧夹具或手写对象）按缺省 ['model'] 判定。
+ */
+export function toolCallableBy(
+  tool: { readonly callers?: readonly ToolCaller[] },
+  caller: ToolCaller,
+): boolean {
+  const callers = tool.callers ?? DEFAULT_TOOL_CALLERS
+  return callers.includes(caller)
+}
+
+/** 工具是否只对流程开放（模型视角下等于不存在）。 */
+export function isFlowOnlyTool(tool: { readonly callers?: readonly ToolCaller[] }): boolean {
+  return !toolCallableBy(tool, 'model')
+}
 
 /* ── 工具 id ────────────────────────────────────────────────────── */
 
@@ -608,6 +691,7 @@ const DECLARATIVE_TOOL_KEYS: readonly string[] = [
   'id',
   'description',
   'permissions',
+  'callers',
   'input',
   'actions',
   'result',
@@ -715,6 +799,8 @@ export function readDeclarativeTool(
 
   const input = readToolInput(raw['input'], `${field}.input`, limits)
 
+  const callers = readToolCallers(raw['callers'], `${field}.callers`)
+
   const inputNames = new Set(Object.keys(input.input?.properties ?? {}))
   const actions = readRuleActions(
     raw['actions'],
@@ -740,7 +826,7 @@ export function readDeclarativeTool(
   }
 
   const result = readToolResult(raw['result'], declarations, input.input, `${field}.result`, limits)
-  problems.push(...input.problems, ...actions.problems, ...result.problems)
+  problems.push(...input.problems, ...callers.problems, ...actions.problems, ...result.problems)
 
   if (
     problems.length > 0 ||
@@ -755,6 +841,7 @@ export function readDeclarativeTool(
       id,
       description: description.trim(),
       permissions,
+      callers: callers.callers ?? [...DEFAULT_TOOL_CALLERS],
       ...(input.input === undefined ? {} : { input: input.input }),
       actions: actions.actions,
       ...(result.result === undefined ? {} : { result: result.result }),

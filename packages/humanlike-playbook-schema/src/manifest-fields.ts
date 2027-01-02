@@ -20,7 +20,7 @@ const MODULE_KEYS = [
 ] satisfies (keyof ModuleManifest)[]
 
 const BINDING_KEYS = [
-  'id', 'implementation', 'permissions', 'input', 'output', 'runState',
+  'id', 'implementation', 'permissions', 'callers', 'input', 'output', 'runState',
 ] satisfies (keyof ToolBinding)[]
 
 const PANEL_FIELD_KEYS = [

@@ -14,10 +14,12 @@
  *   一份确定的判定顺序，不会因为反复重排而振荡；需要那个能力时，用户应启用依赖或停用
  *   依赖它的模块（list 与面板按 requires_unmet 给出同样的提示）。
  * - 冲突组就是互斥声明：优先级缺失或最高优先级并列 → 整组停止挂载并记录。
- * - 挂载后，无工具的只读模块若提示词相同，合并通道只保留优先级最高的那一份。
+ * - 挂载后，无模型可见工具的只读模块若提示词相同，合并通道只保留优先级最高的那一份。
+ *   只有仅流程工具的模块在模型视角下按纯提示词模块处理。
  */
 import { INJECTION_CHANNELS, isTriggerToken } from './constants.ts'
 import type { InjectionChannel } from './constants.ts'
+import { toolCallableBy } from './tools.ts'
 import type { ModuleManifest, WhenNode, WhenOperand } from './types.ts'
 
 /** 一轮里由壳归一化出来的事实集合，如 direct_request、quoted_only、scene_group。 */
@@ -343,7 +345,7 @@ export function planTurn(modules: readonly ModuleManifest[], facts: TurnFacts): 
   for (const draft of ordered) {
     const module = byId.get(draft.id)
     if (module === undefined) continue
-    if (module.tools.length > 0) {
+    if (module.tools.some((tool) => toolCallableBy(tool, 'model'))) {
       kept.push(draft)
       continue
     }

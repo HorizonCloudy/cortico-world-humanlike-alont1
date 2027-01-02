@@ -1431,7 +1431,11 @@ interface PanelStub {
   inputs: ((value: string) => void)[];
   inputByPlaceholder: Map<string, (value: string) => void>;
   checkboxes: { el: unknown; checked: boolean; setChecked(value: boolean): void }[];
-  selects: { value?: string; onChange?: (value: string) => void }[];
+  selects: {
+    value?: string;
+    options?: { value?: string; label?: string }[];
+    onChange?: (value: string) => void;
+  }[];
   fail: Record<string, string>;
   calls: Array<{ method: string; args: unknown[] }>;
   status: {
@@ -1448,7 +1452,11 @@ function panelStub(responses: Record<string, unknown> = {}, fail: Record<string,
   const inputs: ((value: string) => void)[] = [];
   const inputByPlaceholder = new Map<string, (value: string) => void>();
   const checkboxes: { el: unknown; checked: boolean; setChecked(value: boolean): void }[] = [];
-  const selects: { value?: string; onChange?: (value: string) => void }[] = [];
+  const selects: {
+    value?: string;
+    options?: { value?: string; label?: string }[];
+    onChange?: (value: string) => void;
+  }[] = [];
   const calls: Array<{ method: string; args: unknown[] }> = [];
   const attributes: Record<string, string> = {};
   const status = {
@@ -2155,4 +2163,43 @@ test('保存隔离级别期间重新选档，旧响应不抹掉未保存提示�
   await Promise.all([second, last]);
   assert.match(stub.status.textContent, /已保存.*worker/);
   assert.equal(stub.selects.at(-1)?.value, 'worker');
+});
+
+test('授权面板：工具下拉不过滤仅流程工具，并标注「仅流程」', async () => {
+  const pack = { id: 'p', version: '0.1.0' };
+  const stub = panelStub({
+    state: { pack, enablement: 'e', clock: 'now', ledgerError: null, pendingError: null },
+    panel: {
+      pack,
+      preset: 'custom',
+      presets: [],
+      presetEditable: false,
+      rpBoostOptions: [],
+      resetKeys: [],
+      panelDefaults: {},
+      modules: [],
+      effective: [],
+      cost: null,
+      undoAvailable: false,
+    },
+    tools: [
+      { pack, moduleId: 'm1', toolId: 'pet_both', level: 'A', description: '双调', permissions: ['session.read.m1'], callers: ['model', 'flow'] },
+      { pack, moduleId: 'm1', toolId: 'pet_flow', level: 'A', description: '仅流程', permissions: ['session.read.m1'], callers: ['flow'] },
+    ],
+  });
+  await client.panels[AUTHORIZATION_PANEL]?.mount(stub.ctx);
+  await flush();
+  const grantSelect = stub.selects.find((select) =>
+    (select.options ?? []).some((option) => String(option.value).includes('pet_flow')),
+  );
+  assert.ok(grantSelect, '授权下拉应列出仅流程工具');
+  const labels = (grantSelect.options ?? []).map((option) => String(option.label));
+  assert.ok(
+    labels.some((label) => label.includes('pet_flow') && label.includes('（仅流程）')),
+    JSON.stringify(labels),
+  );
+  assert.ok(
+    !labels.some((label) => label.includes('pet_both') && label.includes('仅流程')),
+    JSON.stringify(labels),
+  );
 });

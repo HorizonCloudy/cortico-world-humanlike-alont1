@@ -129,13 +129,26 @@ test('无工具的相同提示词按优先级保留高者并合并通道', () =>
 test('绑定了工具的相同提示词不去重', () => {
   const plan = planTurn(
     [
-      mod('a', { prompt: 'shared.md', tools: [{ id: 'ta', implementation: 'builtin.x', permissions: [] }] }),
-      mod('b', { prompt: 'shared.md', tools: [{ id: 'tb', implementation: 'builtin.x', permissions: [] }] }),
+      mod('a', { prompt: 'shared.md', tools: [{ id: 'ta', implementation: 'builtin.x', permissions: [], callers: ['model'] }] }),
+      mod('b', { prompt: 'shared.md', tools: [{ id: 'tb', implementation: 'builtin.x', permissions: [], callers: ['model'] }] }),
     ],
     facts(['direct_request']),
   )
   assert.deepEqual(plan.mounted.map((item) => item.id).sort(), ['a', 'b'])
   assert.deepEqual(plan.skipped, [])
+})
+
+test('只有仅流程工具的模块按纯提示词模块处理：相同提示词仍按优先级去重', () => {
+  const plan = planTurn(
+    [
+      mod('low', { conflictGroup: 'g1', priority: 1, prompt: 'shared.md', tools: [{ id: 'ta', implementation: 'builtin.x', permissions: [], callers: ['flow'] }] }),
+      mod('high', { conflictGroup: 'g2', priority: 9, prompt: 'shared.md', tools: [{ id: 'tb', implementation: 'builtin.x', permissions: [], callers: ['flow'] }] }),
+    ],
+    facts(['direct_request']),
+  )
+  // 两个模块在模型视角下都没有可见工具：按纯提示词模块去重，只留优先级高的一份。
+  assert.deepEqual(plan.mounted.map((item) => item.id), ['high'])
+  assert.deepEqual(plan.skipped, [{ id: 'low', reason: 'duplicate_prompt' }])
 })
 
 test('未知触发词（when 与 unless）让模块失败并记录', () => {

@@ -55,7 +55,9 @@ import {
   triggerTokensOf,
   utf8Length,
   manifestEntriesOf,
+  isFlowOnlyTool,
   isToolBinding,
+  toolCallableBy,
   effectiveEventLimits,
   formatScope,
   machineStateName,
@@ -1822,8 +1824,10 @@ export class HumanlikeRemakeWorld implements World {
       }
       // 预设策略拦下的工具不算可用能力：全部被拦时整个模块按停用处理，
       // 不登记待确认请求（它不是「没授权」，而是这个预设不提供）。
-      const allowed = module.tools.filter((tool) => toolBlockedByPreset(preset, tool) === undefined);
-      if (module.tools.length > 0 && allowed.length === 0) {
+      // 模型视角下仅流程工具等于不存在：只有它们时模块按纯提示词模块处理。
+      const modelTools = module.tools.filter((tool) => toolCallableBy(tool, 'model'));
+      const allowed = modelTools.filter((tool) => toolBlockedByPreset(preset, tool) === undefined);
+      if (modelTools.length > 0 && allowed.length === 0) {
         disabledModules.add(module.id);
         continue;
       }
@@ -2198,24 +2202,26 @@ export class HumanlikeRemakeWorld implements World {
     const noteDataPlane = this.dataPlaneFor(noteFacts, noteFacts.scope.subject ?? 'system');
     const sections: string[] = [];
     for (const module of mountedModulesOfChannel(pack.modules, plan, 'turn_event')) {
+      // 模型视角下仅流程工具等于不存在：只有它们的模块按纯提示词模块处理。
+      const modelTools = module.tools.filter((tool) => toolCallableBy(tool, 'model'));
       // 提供者也是读取：按本批来信所属的会话判定授权，不借用别的会话的常驻授权。
-      const binding = module.tools.find(
+      const binding = modelTools.find(
         (tool) =>
           isToolBinding(tool) &&
           TURN_NOTE_PROVIDERS.has(tool.implementation) &&
           this.toolUsable(pack, module, tool, current.sessionKey),
       );
       // 纯提示词模块没有工具绑定：按「包/模块」找它的附注实现（加载期已对账）。
-      // 只在模块没有任何工具时回退：有工具但都不可用时附注同样不注入（fail-closed）。
+      // 只在模块没有模型可见工具时回退：有工具但都不可用时附注同样不注入（fail-closed）。
       const providerId =
         (binding !== undefined && isToolBinding(binding) ? binding.implementation : undefined) ??
-        (module.tools.length === 0
+        (modelTools.length === 0
           ? TURN_NOTE_MODULE_PROVIDERS.get(`${pack.playbook.id}/${module.id}`)
           : undefined);
       // 仅有其他工具的授权时也要裁剪静态说明。读场景键不授予读取档案的权限。
       const panel = this.modulePanelPort(pack, module);
       const sceneKey = providerId === undefined
-        ? module.tools.map((tool) => isToolBinding(tool) ? TOOL_NOTE_SCENE_KEYS.get(tool.implementation) : undefined)
+        ? modelTools.map((tool) => isToolBinding(tool) ? TOOL_NOTE_SCENE_KEYS.get(tool.implementation) : undefined)
             .find((key) => key !== undefined)
         : TOOL_NOTE_SCENE_KEYS.get(providerId);
       // 场景按最后来信，读取范围仍由整组 senderKeys 和数据面共同约束。
@@ -2312,6 +2318,11 @@ export class HumanlikeRemakeWorld implements World {
     if (binding === undefined) return { ok: false, reason: `模块 ${moduleId} 没有工具 ${toolId}` };
     const toolProblem = toolIdProblem(binding.id);
     if (toolProblem !== undefined) return { ok: false, reason: toolProblem };
+    // 调用方谓词先于授权：模型视角下仅流程工具等于不存在，直接确定失败，
+    // 不登记待确认请求，也不落授权、回执或事件。
+    if (!toolCallableBy(binding, 'model')) {
+      return { ok: false, reason: `工具 ${moduleId}/${toolId} 仅流程可调，模型不能调用` };
+    }
     // 预设策略先于授权：这个预设不提供的能力，不登记待确认请求，也不读数据。
     const presetBlocked = this.presetBlockReason(pack, binding);
     if (presetBlocked !== undefined) return { ok: false, reason: presetBlocked };
@@ -2483,6 +2494,8 @@ export class HumanlikeRemakeWorld implements World {
       // 纯提示词模块没有工具，也要列出来。
       available.push(moduleLineOf(module));
       for (const binding of module.tools) {
+        // 模型视角下仅流程工具等于不存在：清单不列、不进待授权段。
+        if (isFlowOnlyTool(binding)) continue;
         // 预设策略拦下的工具不列、不登记：它不是「待授权」，而是这个预设不提供。
         if (this.presetBlockReason(pack, binding) !== undefined) continue;
         const ref = this.toolRefOf(pack, binding, module);
@@ -2504,6 +2517,8 @@ export class HumanlikeRemakeWorld implements World {
         continue;
       }
       for (const binding of module.tools) {
+        // 模型视角下仅流程工具等于不存在：不进待授权段。
+        if (isFlowOnlyTool(binding)) continue;
         if (this.presetBlockReason(pack, binding) !== undefined) continue;
         const ref = this.toolRefOf(pack, binding, module);
         requestable.push(toolLine(module, binding, false, this.nextModelLevel(binding, ref, sessionId)));
@@ -5051,7 +5066,9 @@ export class HumanlikeRemakeWorld implements World {
         modulePromptText(module, pack.files, (item) => this.panelReadsOf(pack, item)) ?? '';
       const promptBytes = utf8Length(prompt);
       const promptTokens = Math.round(promptBytes / BYTES_PER_TOKEN);
-      const tools = module.tools.filter((tool) => toolBlockedByPreset(settings.preset, tool) === undefined);
+      const tools = module.tools.filter(
+        (tool) => toolCallableBy(tool, 'model') && toolBlockedByPreset(settings.preset, tool) === undefined,
+      );
       const toolText = tools
         .map((tool) =>
           JSON.stringify({
@@ -5926,6 +5943,7 @@ export class HumanlikeRemakeWorld implements World {
                 : this.implementations.get(binding.implementation)?.description ?? '实现未登记'
               : binding.description,
             permissions: binding.permissions,
+            callers: [...binding.callers],
           });
         }
       }
