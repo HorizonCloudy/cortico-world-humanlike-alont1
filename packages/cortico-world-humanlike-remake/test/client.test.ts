@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
-import { ISOLATION_OPTIONS, type IsolationLevel } from 'humanlike-playbook-schema';
+import { FLOW_PACK_RUN_CONSENT_COPY, ISOLATION_OPTIONS, type IsolationLevel } from 'humanlike-playbook-schema';
 import {
   SANDBOX_FORBIDDEN_ACTIONS,
   SANDBOX_FORBIDDEN_TOKENS,
@@ -1427,7 +1427,7 @@ test('包管理面板：挂载先列包，且只经面板 RPC', async () => {
 interface PanelStub {
   ctx: Record<string, unknown>;
   texts: string[];
-  buttons: Map<string, { onClick?: () => Promise<void> }>;
+  buttons: Map<string, { onClick?: () => Promise<void>; node?: { disabled?: boolean } }>;
   inputs: ((value: string) => void)[];
   inputByPlaceholder: Map<string, (value: string) => void>;
   checkboxes: { el: unknown; checked: boolean; setChecked(value: boolean): void }[];
@@ -1448,7 +1448,7 @@ interface PanelStub {
 /** 通用面板桩：记下 placeholder 文本、按钮 onClick、输入 onInput 与每次 RPC。 */
 function panelStub(responses: Record<string, unknown> = {}, fail: Record<string, string> = {}): PanelStub {
   const texts: string[] = [];
-  const buttons = new Map<string, { onClick?: () => Promise<void> }>();
+  const buttons = new Map<string, { onClick?: () => Promise<void>; node?: { disabled?: boolean } }>();
   const inputs: ((value: string) => void)[] = [];
   const inputByPlaceholder = new Map<string, (value: string) => void>();
   const checkboxes: { el: unknown; checked: boolean; setChecked(value: boolean): void }[] = [];
@@ -1473,8 +1473,9 @@ function panelStub(responses: Record<string, unknown> = {}, fail: Record<string,
     section: () => taggedNode(),
     rowbar: () => taggedNode(),
     button: (label: string, options?: { onClick?: () => Promise<void> }) => {
-      buttons.set(label, options ?? {});
-      return taggedNode();
+      const node = taggedNode() as TaggedNode & { disabled?: boolean };
+      buttons.set(label, { ...(options ?? {}), node });
+      return node;
     },
     msgline: () => status,
     pill: () => taggedNode(),
@@ -1497,12 +1498,16 @@ function panelStub(responses: Record<string, unknown> = {}, fail: Record<string,
       selects.push(options);
       return taggedNode();
     },
-    checkbox: () => {
+    checkbox: (
+      _label?: string,
+      options: { checked?: boolean; onChange?: () => void } = {},
+    ) => {
       const box = {
         el: taggedNode(),
-        checked: false,
+        checked: options.checked === true,
         setChecked(value: boolean) {
           box.checked = value;
+          options.onChange?.();
         },
       };
       checkboxes.push(box);
@@ -2202,4 +2207,105 @@ test('授权面板：工具下拉不过滤仅流程工具，并标注「仅流�
     !labels.some((label) => label.includes('pet_both') && label.includes('仅流程')),
     JSON.stringify(labels),
   );
+});
+
+test('授权面板：事前明示段由壳下发固定文案，二次确认后才可提交，可撤销', async () => {
+  const copy = FLOW_PACK_RUN_CONSENT_COPY;
+  const pack = { id: 'p', version: '1.0.0', hash: 'a'.repeat(64), author: '作者甲' };
+  const baseSnapshot = {
+    pack,
+    runnable: true,
+    isolation: { level: 'block', needsPrompt: true, changed: false },
+    consent: { granted: false, stale: false },
+    canGrant: false,
+    blockers: ['隔离级别不是子进程档：自动流程只允许「子进程 + Node 权限模型」，请先在「隔离级别」选择并保存。'],
+    tools: [
+      {
+        moduleId: 'calc',
+        toolId: 'double',
+        callers: ['model', 'flow'],
+        flowCallable: true,
+        permissions: ['state.write.calc'],
+      },
+    ],
+    copy,
+  };
+  const responses: Record<string, unknown> = { flowConsent: baseSnapshot };
+  const stub = panelStub(responses);
+  await client.panels[AUTHORIZATION_PANEL]?.mount(stub.ctx);
+  await flush();
+  await stub.buttons.get('读取事前明示')?.onClick?.();
+  await flush();
+
+  const text = stub.texts.join('\n');
+  assert.match(text, /高风险 · 自动运行包代码/);
+  assert.ok(text.includes(copy.warning), text);
+  assert.ok(text.includes(copy.disclaimer), text);
+  assert.match(text, /p@1\.0\.0/);
+  assert.match(text, /内容哈希 aaaaaaaaaaaa…/);
+  assert.match(text, /前置条件：隔离级别不是子进程档/);
+  // 前置条件不满足：勾选后肯定按钮仍禁用，点击不发生写入。
+  assert.equal(stub.buttons.get(copy.allowLabel)?.node?.disabled, true);
+  stub.checkboxes[0]?.setChecked(true);
+  assert.equal(stub.buttons.get(copy.allowLabel)?.node?.disabled, true);
+  await stub.buttons.get(copy.allowLabel)?.onClick?.();
+  assert.equal(stub.calls.some((call) => call.method === 'setFlowConsent'), false);
+
+  // 前置条件满足：未勾选前禁用，勾选后可用并提交 granted=true。
+  const canGrantSnapshot = {
+    ...baseSnapshot,
+    isolation: { level: 'subprocess', needsPrompt: false, changed: false },
+    canGrant: true,
+    blockers: [],
+  };
+  responses.flowConsent = canGrantSnapshot;
+  responses.setFlowConsent = {
+    ...canGrantSnapshot,
+    consent: { granted: true, stale: false, grantedAt: '2027-01-02T00:00:00.000Z' },
+    saved: true,
+  };
+  await stub.buttons.get('读取事前明示')?.onClick?.();
+  await flush();
+  assert.equal(stub.buttons.get(copy.allowLabel)?.node?.disabled, true, '未勾选前禁用');
+  stub.checkboxes.at(-1)?.setChecked(true);
+  assert.equal(stub.buttons.get(copy.allowLabel)?.node?.disabled, false, '勾选后可提交');
+  await stub.buttons.get(copy.allowLabel)?.onClick?.();
+  await flush();
+  const grantCall = stub.calls.find((call) => call.method === 'setFlowConsent');
+  assert.deepEqual(grantCall?.args, [{ packId: 'p', hash: pack.hash, granted: true }]);
+  assert.ok(stub.texts.some((item) => item.includes('已允许此版本在自动流程中运行')));
+
+  // 已允许时可撤销：按钮调 granted=false。
+  responses.setFlowConsent = {
+    ...canGrantSnapshot,
+    consent: { granted: false, stale: false },
+    saved: true,
+  };
+  await stub.buttons.get(copy.revokeLabel)?.onClick?.();
+  await flush();
+  const revokeCall = stub.calls.filter((call) => call.method === 'setFlowConsent').at(-1);
+  assert.deepEqual(revokeCall?.args, [{ packId: 'p', hash: pack.hash, granted: false }]);
+  assert.ok(stub.texts.some((item) => item.includes('保持阻断')));
+
+  // 旧记录仍在（stale）或包改成纯数据：撤销入口仍显示，可清掉旧记录。
+  const noCodeStale = {
+    ...baseSnapshot,
+    runnable: false,
+    consent: { granted: false, stale: true, grantedAt: '2027-01-01T00:00:00.000Z' },
+    canGrant: false,
+    blockers: ['这个包没有代码或脚本，不需要事前明示。'],
+  };
+  responses.flowConsent = noCodeStale;
+  responses.setFlowConsent = {
+    ...noCodeStale,
+    consent: { granted: false, stale: false },
+    saved: true,
+  };
+  await stub.buttons.get('读取事前明示')?.onClick?.();
+  await flush();
+  assert.ok(stub.texts.some((item) => item.includes('旧的自动运行许可记录仍在')));
+  await stub.buttons.get(copy.revokeLabel)?.onClick?.();
+  await flush();
+  const staleRevoke = stub.calls.filter((call) => call.method === 'setFlowConsent').at(-1);
+  assert.deepEqual(staleRevoke?.args, [{ packId: 'p', hash: pack.hash, granted: false }]);
 });

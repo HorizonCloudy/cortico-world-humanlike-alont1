@@ -260,6 +260,16 @@ function mount(ctx) {
   const isolationKit = panelKit(ctx, isolationStatus);
   isolationSection.append(isolationBody, isolationStatus);
 
+  // #122：自动流程运行包代码的事前明示。固定警示与免责由壳下发，作者不能改写或隐藏。
+  const flowConsentSection = ui.section(
+    '自动流程中的包代码（事前明示）',
+    '自动流程默认不能运行包自带代码；只有你明确同意当前包版本，且隔离级别为子进程档时才可能放行。',
+  );
+  const flowConsentBody = ui.h('div');
+  const flowConsentStatus = ui.msgline();
+  const flowConsentKit = panelKit(ctx, flowConsentStatus);
+  flowConsentSection.append(flowConsentBody, flowConsentStatus);
+
   const grantSection = ui.section('授予 A 级授权', 'A 级只覆盖一个会话；TTL 按 A 级上限封顶。');
   const grantForm = ui.h('div');
   grantSection.append(grantForm);
@@ -271,6 +281,7 @@ function mount(ctx) {
     scenesSection,
     legacySection,
     isolationSection,
+    flowConsentSection,
     modulesSection,
     grantSection,
   );
@@ -410,6 +421,149 @@ function mount(ctx) {
     if (selected !== undefined) isolationBody.append(ui.placeholder(selected.notice));
   }
   renderIsolation();
+
+  let flowConsentState = null;
+  let flowConsentRequest = 0;
+
+  function saveFlowConsent(button, granted) {
+    const snapshot = flowConsentState;
+    if (snapshot?.pack == null) return Promise.resolve();
+    const request = ++flowConsentRequest;
+    return flowConsentKit.act(button, async () => {
+      try {
+        const result = await call('setFlowConsent', [{
+          packId: snapshot.pack.id,
+          hash: snapshot.pack.hash,
+          granted,
+        }]);
+        if (request !== flowConsentRequest) return;
+        flowConsentState = result;
+        flowConsentKit.showOk(
+          granted ? '已保存事前明示：只对当前包与当前内容有效。' : '已撤销自动运行许可。',
+        );
+        renderFlowConsent();
+      } catch (error) {
+        if (request === flowConsentRequest) throw error;
+      }
+    });
+  }
+
+  /**
+   * 事前明示：懒加载，不打扰首屏。
+   * 固定标签、警示与说明由壳下发（copy），浏览器端不另抄一份，也不从包里读。
+   */
+  function renderFlowConsent() {
+    flowConsentBody.replaceChildren();
+    const loadButton = ui.button('读取事前明示', {
+      size: 'sm',
+      onClick: () => {
+        const request = ++flowConsentRequest;
+        void flowConsentKit.act(loadButton, async () => {
+          try {
+            const result = await call('flowConsent', []);
+            if (request === flowConsentRequest) {
+              flowConsentState = result;
+              renderFlowConsent();
+            }
+          } catch (error) {
+            if (request === flowConsentRequest) throw error;
+          }
+        });
+      },
+    });
+    flowConsentBody.append(loadButton);
+    if (flowConsentState === null) return;
+    const snapshot = flowConsentState;
+    const copy = snapshot.copy;
+    if (snapshot.pack == null) {
+      flowConsentBody.append(ui.placeholder('没有启用的包。'));
+      return;
+    }
+    const hasRecord = snapshot.consent?.granted === true || snapshot.consent?.stale === true;
+    const revokeControl = () => {
+      const revoke = ui.button(copy.revokeLabel, {
+        size: 'sm',
+        variant: 'danger',
+        onClick: () => saveFlowConsent(revoke, false),
+      });
+      return revoke;
+    };
+    if (snapshot.runnable === false) {
+      flowConsentBody.append(ui.placeholder(`包 ${snapshot.pack.id} 没有代码或脚本，不需要事前明示。`));
+      if (hasRecord) {
+        flowConsentBody.append(
+          ui.placeholder(
+            `旧的自动运行许可记录仍在（${snapshot.consent?.grantedAt ?? '时间未记录'}）` +
+              (snapshot.consent?.stale === true ? '，已因内容变化失效' : '') +
+              '；可撤销。',
+          ),
+          revokeControl(),
+        );
+      }
+      return;
+    }
+    flowConsentBody.append(
+      ui.placeholder(
+        `包 ${snapshot.pack.id}@${snapshot.pack.version}；作者 ${snapshot.pack.author ?? '未注明'}；` +
+          `内容哈希 ${snapshot.pack.hash.slice(0, 12)}…；隔离级别 ${snapshot.isolation?.level ?? 'block'}`,
+      ),
+    );
+    const tools = Array.isArray(snapshot.tools) ? snapshot.tools : [];
+    if (tools.length === 0) flowConsentBody.append(ui.placeholder('这个包没有 pack.run 工具。'));
+    for (const tool of tools) {
+      flowConsentBody.append(
+        ui.placeholder(
+          `工具 ${tool.moduleId}/${tool.toolId}：${
+            tool.flowCallable ? '可被自动流程调用' : '不可被自动流程调用（callers 不含 flow）'
+          }；权限 ${tool.permissions.length === 0 ? '无' : tool.permissions.join('、')}`,
+        ),
+      );
+    }
+    flowConsentBody.append(ui.placeholder(copy.label));
+    const details = ui.h('details');
+    details.append(
+      ui.h('summary', null, '展开风险警示与说明'),
+      ui.placeholder(copy.warning),
+      ui.placeholder(copy.disclaimer),
+    );
+    flowConsentBody.append(details);
+    if (snapshot.consent?.granted === true) {
+      flowConsentBody.append(
+        ui.placeholder(`当前：已允许此版本在自动流程中运行（${snapshot.consent.grantedAt ?? '时间未记录'}）。`),
+        revokeControl(),
+      );
+      return;
+    }
+    flowConsentBody.append(ui.placeholder(`当前：${copy.keepBlockedLabel}（未允许自动流程运行包代码）。`));
+    if (snapshot.consent?.stale === true) {
+      flowConsentBody.append(
+        ui.placeholder(
+          `旧的自动运行许可记录仍在（${snapshot.consent?.grantedAt ?? '时间未记录'}），已因内容变化失效；可撤销。`,
+        ),
+        revokeControl(),
+      );
+    }
+    for (const blocker of Array.isArray(snapshot.blockers) ? snapshot.blockers : []) {
+      flowConsentBody.append(ui.placeholder(`前置条件：${blocker}`));
+    }
+    const allow = ui.button(copy.allowLabel, {
+      size: 'sm',
+      variant: 'danger',
+      onClick: () => {
+        if (allow.disabled) return;
+        return saveFlowConsent(allow, true);
+      },
+    });
+    const consent = ui.checkbox('我已阅读以上警示与说明，并确认信任这个包的作者', {
+      checked: false,
+      onChange: () => {
+        allow.disabled = !snapshot.canGrant || !consent.checked;
+      },
+    });
+    allow.disabled = !snapshot.canGrant || !consent.checked;
+    flowConsentBody.append(consent.el, allow);
+  }
+  renderFlowConsent();
 
   function renderPending(list) {
     pendingList.replaceChildren();

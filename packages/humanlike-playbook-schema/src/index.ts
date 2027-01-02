@@ -718,6 +718,22 @@ export {
 } from './isolation.ts'
 export type { IsolationBook, IsolationLevel, IsolationLookup } from './isolation.ts'
 export {
+  FLOW_PACK_RUN_CONSENT_COPY,
+  decideFlowPackRun,
+  flowPackRunConsentFor,
+  parseFlowPackRunConsentBook,
+  recordFlowPackRunConsent,
+  revokeFlowPackRunConsent,
+} from './flow-pack-run.ts'
+export type {
+  FlowPackRunCheck,
+  FlowPackRunConsentBook,
+  FlowPackRunConsentLookup,
+  FlowPackRunConsentRecord,
+  FlowPackRunDecision,
+  FlowPackRunDenyCode,
+} from './flow-pack-run.ts'
+export {
   COMPOSITION_CONFLICT_KINDS,
   COMPOSITION_CONFLICT_POLICIES,
   COMPOSITION_FORMAT_VERSION,
