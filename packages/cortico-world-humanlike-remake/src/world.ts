@@ -4561,6 +4561,25 @@ export class HumanlikeRemakeWorld implements World {
     };
   }
 
+  /** 凭据落盘后再销毁可能记住旧值的实例（#159）。保留计时器，不自动重跑包代码。 */
+  private writeCredential(packId: string, key: string, value: string | null): { removed: boolean; notice: string } {
+    const retired = value === null
+      ? this.credentialStore.clear(packId, key)
+      : this.credentialStore.set(packId, key, value);
+    let paused = false;
+    if (retired) {
+      for (const id of this.residents.keys()) {
+        if (!id.startsWith(`${packId}\u0000`)) continue;
+        this.disposeResident(id);
+        paused = true;
+      }
+    }
+    return {
+      removed: value === null && retired,
+      notice: paused ? '本包常驻实例已停止，计时器已保留。重新保存隔离级别或重启后恢复。' : '',
+    };
+  }
+
   /**
    * 面板值的唯一写入口（家族面板 setPanel 共用）：凭据字段（#124）改写凭据仓
    * （加密落盘，绝不进 settings.json 明文段），其余字段照旧走面板设置段。
@@ -4569,13 +4588,13 @@ export class HumanlikeRemakeWorld implements World {
     if (this.panelDocumentOf(pack).specs[key]?.type === 'credential') {
       // 空串 / null = 清空（恢复未配置）；其余必须是非空字符串。
       if (value === null || value === '') {
-        this.credentialStore.clear(pack.playbook.id, key);
+        this.writeCredential(pack.playbook.id, key, null);
         return;
       }
       if (typeof value !== 'string' || value.trim() === '') {
         throw new Error('凭据必须是非空字符串');
       }
-      this.credentialStore.set(pack.playbook.id, key, value);
+      this.writeCredential(pack.playbook.id, key, value);
       return;
     }
     this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
@@ -5377,8 +5396,8 @@ export class HumanlikeRemakeWorld implements World {
       if (typeof value !== 'string' || value.trim() === '') {
         throw new Error('凭据必须是非空字符串');
       }
-      this.credentialStore.set(pack.playbook.id, key, value);
-      return { key, configured: true, saved: true, text: '凭据已保存（不回显）。' };
+      const { notice } = this.writeCredential(pack.playbook.id, key, value);
+      return { key, configured: true, saved: true, text: `凭据已保存（不回显）。${notice}` };
     });
   }
 
@@ -5390,8 +5409,8 @@ export class HumanlikeRemakeWorld implements World {
       if (typeof key !== 'string' || this.panelDocumentOf(pack).specs[key]?.type !== 'credential') {
         throw new Error(`未声明的凭据键：${JSON.stringify(key)}`);
       }
-      const removed = this.credentialStore.clear(pack.playbook.id, key);
-      return { key, configured: false, removed, text: '凭据已清除。' };
+      const { removed, notice } = this.writeCredential(pack.playbook.id, key, null);
+      return { key, configured: false, removed, text: `凭据已清除。${notice}` };
     });
   }
 
@@ -5810,7 +5829,7 @@ export class HumanlikeRemakeWorld implements World {
       if (handle !== undefined) this.destroyResidentModule(packId, hash, module.id);
       return {
         ran: false,
-        reason: '常驻实例未建立或已销毁（崩溃 / 超时 / 取消）：等待下一次启动或保存隔离级别时重新建立',
+        reason: '常驻实例未建立或已销毁：等待下一次启动或保存隔离级别时重新建立',
         notice: isolationNotice(options.level),
         notStarted: true,
       };
@@ -6019,8 +6038,8 @@ export class HumanlikeRemakeWorld implements World {
         } catch (error) {
           result = { ran: false, reason: `常驻计时器调用失败：${messageOf(error)}`, notice: isolationNotice(handle.level) };
         }
-        // 求值期间世界已停止：实例随 stop 销毁，但计时器台账保留（跨重启），不再清理也不再推进。
-        if (this.host === undefined) return;
+        // 等待期间可能已停止世界、替换凭据或重建实例。旧回调不能清理或推进保留的计时器。
+        if (this.host === undefined || this.residents.get(key) !== handle) return;
         if (!handle.alive) {
           this.destroyResidentModule(packId, hash, module.id);
           this.host?.log.warn(

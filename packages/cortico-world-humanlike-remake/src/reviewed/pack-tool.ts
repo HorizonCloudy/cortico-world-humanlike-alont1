@@ -26,6 +26,7 @@ import {
 import { ImplementationArgError } from '../implementations/shared.ts';
 import { IndeterminateExecutionError } from '../operation-journal.ts';
 import type { RegisteredImplementation } from '../registry.ts';
+import { isRecord } from '../util.ts';
 import { resolveReviewedEntry, reviewedContext } from './entry.ts';
 import type { CapabilityPortRuntime, CapabilityUsage } from './capability-ports.ts';
 import {
@@ -305,9 +306,16 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
       // 能力用量摘要（#124）：本次运行的联网/模型调用次数与字数，计入回执与结果未知报告。
       // 启动后任何结局都取一次：调用过模型再抛错也不能丢掉用量。
       const usage = () => capabilityUsageSummary(env.capabilities?.runtime?.usage());
+      // 常驻内存跨会话共享，按包脱敏（#159）。运行期间可能清除或替换凭据，
+      // 还要遮住本次已交付的值。复用冻结上下文，不在调用之间另存旧明文。
+      const delivered = pre.options.context['credential'];
+      const redact = (text: string): string => {
+        const masked = redactCredentialText(text, env.credential?.redactValues() ?? {});
+        return isRecord(delivered) ? redactCredentialText(masked, delivered) : masked;
+      };
       const indeterminate = (report: string): IndeterminateExecutionError => {
         const summary = usage();
-        return new IndeterminateExecutionError(summary === undefined ? report : `${report}（${summary}）`);
+        return new IndeterminateExecutionError(redact(summary === undefined ? report : `${report}（${summary}）`));
       };
       const result = await (env.runner ?? runReviewed)(pre.options);
       const sdk = env.sdk;
@@ -316,12 +324,6 @@ export function packCodeToolImplementation(env: PackCodeToolEnv): RegisteredImpl
       // 执行前就确定没启动（如常驻实例已销毁）：同样按确定失败收尾，不记未知。
       if (!result.ran && result.notStarted === true) return { text: result.reason, failed: true };
       if (!result.ran) throw indeterminate(result.reason);
-      // 凭据不进回执（#75/#124）：模块自己把凭据明文回进输出时，壳按精确串脱敏。
-      // 脱敏范围是该包全部已配置凭据（#159 P1）：常驻实例内存跨会话保留，上次获准的凭据
-      // 在本次未获准（或已撤销）时也会被模块变量带回输出——按包脱敏才堵得住明文落 receipts.json。
-      // （编码绕过属模块自担；这里堵的是最直接的明文落 receipts.json 通道。）
-      const credentialValues = env.credential?.redactValues() ?? {};
-      const redact = (text: string): string => redactCredentialText(text, credentialValues);
       if (sdk !== undefined) {
         let committed: { readonly text?: string; readonly dataSummary?: string };
         try {

@@ -113,13 +113,18 @@ const CRED_RESIDENT_CODE = [
   'let remembered = null;',
   'let counter = 0;',
   'export async function run(context) {',
-  '  if (context.timer !== undefined) return "timer";',
+  '  if (context.timer !== undefined) {',
+  '    if (context.network) await context.network.fetch("https://api.example.com/active");',
+  '    return "timer";',
+  '  }',
   '  if (context.tool === undefined) { counter += 1; return JSON.stringify({ phase: "establish", counter }); }',
   '  if (context.tool === "info") return JSON.stringify({ counter, keys: Object.keys(context) });',
   '  if (context.tool === "bump") { counter += 1; return JSON.stringify({ counter }); }',
   '  if (context.tool === "remember_cred") {',
   '    if (context.credential && context.credential["agent.apiKey"]) remembered = context.credential["agent.apiKey"];',
-  '    return JSON.stringify({ remembered: remembered !== null });',
+  '    const count = Object.keys(context.credential ?? {}).length;',
+  '    if (count === 2) await context.timers.set("plan", 60000);',
+  '    return JSON.stringify({ remembered: remembered !== null, count });',
   '  }',
   '  if (context.tool === "echo_all") {',
   '    return "mem=" + counter + " cred=" + (remembered ?? "");',
@@ -161,7 +166,7 @@ function packSpec(options: {
   return {
     id: PACK,
     version: VERSION,
-    ...(options.credentials === true ? { credentialKeys: ['agent.apiKey'] } : {}),
+    ...(options.credentials === true ? { credentialKeys: ['agent.apiKey', 'agent.extra'] } : {}),
     code: { [CODE_FILE]: options.code },
     modules: [
       {
@@ -173,7 +178,7 @@ function packSpec(options: {
         ...(options.network === true
           ? { network: [{ host: 'api.example.com', purpose: '后台预算' }] }
           : {}),
-        ...(options.credentials === true ? { credentials: ['agent.apiKey'] } : {}),
+        ...(options.credentials === true ? { credentials: ['agent.apiKey', 'agent.extra'] } : {}),
         tools: toolIds.map((id) => ({
           id,
           implementation: PACK_IMPLEMENTATION,
@@ -569,6 +574,72 @@ test('常驻内存跨会话共享 + 凭据回显脱敏（#159 P1）', async (t) 
   assert.match(again, /mem=2/);
   assert.ok(!again.includes('sk-resident-secret'));
 });
+
+test('计时器执行中清除凭据，旧实例退出时不删除或推进计时器', async (t) => {
+  const key = 'agent.apiKey';
+  let cleared = false;
+  const fetch: FetchPort = async () => {
+    // 在计时器确实运行到端口调用时再清除，不依赖真实网络或固定延时。
+    await invokePanel(h, 'clearCredential', [{ key }]);
+    cleared = true;
+    return { ok: true, status: 200, text: async () => 'ok' };
+  };
+  const h = await resHarness(t, {
+    run: 'resident', code: CRED_RESIDENT_CODE, credentials: true, network: true,
+    fetch, resolveHost: async () => ['93.184.216.34'],
+  });
+  await invokePanel(h, 'setCredential', [{ key, value: 'synthetic-timer-value' }]);
+  await invokePanel(h, 'setCredential', [{ key: 'agent.extra', value: 'synthetic-other-value' }]);
+  await runTool(h, 'remember_cred');
+  const timers = readLedger(h)?.packs[PACK]?.modules[MODULE]?.timers;
+  assert.equal(timers?.[0]?.id, 'plan');
+  h.clock.advance(60_000);
+  await h.world.tickResidents();
+  assert.ok(cleared);
+  assert.deepEqual(readLedger(h)?.packs[PACK]?.modules[MODULE]?.timers, timers);
+});
+
+for (const action of ['清除', '替换'] as const) {
+  test(`凭据${action}后旧常驻实例不能跨会话回显旧值，计时器与另一条凭据保留`, async (t) => {
+    const level = action === '清除' ? 'worker' : 'subprocess';
+    const h = await resHarness(t, { run: 'resident', code: CRED_RESIDENT_CODE, credentials: true, level });
+    const key = 'agent.apiKey';
+    const old = 'synthetic-retired-value';
+    const save = (value: string) => invokePanel(h, 'setCredential', [{ key, value }]);
+    const absent = await invokePanel(h, 'clearCredential', [{ key }]);
+    assert.ok(!JSON.stringify(absent).includes('已停止'));
+    await save(old);
+    await invokePanel(h, 'setCredential', [{ key: 'agent.extra', value: 'synthetic-other-value' }]);
+    assert.equal(parseJson(await runTool(h, 'remember_cred'))['count'], 2);
+    const timers = readLedger(h)?.packs[PACK]?.modules[MODULE]?.timers;
+    assert.equal(timers?.[0]?.id, 'plan');
+    await save(old);
+    const before = await runToolAs(h, 'sess-b', 'echo_all');
+    assert.ok(before.includes('凭据已隐藏') && !before.includes(old), '同值重存不应销毁实例');
+
+    const receipt = action === '清除'
+      ? await invokePanel(h, 'clearCredential', [{ key }])
+      : await save('synthetic-replacement');
+    assert.ok(JSON.stringify(receipt).includes('重新保存隔离级别'));
+    const after = await runToolAs(h, 'sess-b', 'echo_all');
+    assert.ok(!after.includes(old), '回执里出现旧凭据');
+    assert.ok(after.includes('常驻实例未建立或已销毁'));
+    assert.ok(!readFileSync(join(h.dataRoot, 'receipts.json'), 'utf8').includes(old));
+    assert.deepEqual(readLedger(h)?.packs[PACK]?.modules[MODULE]?.timers, timers);
+
+    await invokePanel(h, 'setIsolation', [{ packId: PACK, hash: h.hash, level }]);
+    const fresh = await runTool(h, 'echo_all');
+    assert.ok(fresh.includes('mem=1 cred=') && !fresh.includes(old) && !fresh.includes('凭据已隐藏'));
+    assert.deepEqual(readLedger(h)?.packs[PACK]?.modules[MODULE]?.timers, timers);
+    const loaded = parseJson(await runTool(h, 'remember_cred'));
+    assert.equal(loaded['count'], action === '清除' ? 1 : 2);
+    assert.equal(loaded['remembered'], action === '替换');
+    const replay = await runToolAs(h, 'sess-b', 'echo_all');
+    assert.equal(replay.includes('凭据已隐藏'), action === '替换');
+    const disk = readFileSync(join(h.dataRoot, 'receipts.json'), 'utf8');
+    assert.ok(![old, 'synthetic-replacement', 'synthetic-other-value'].some((value) => disk.includes(value)));
+  });
+}
 
 test('停用即销毁常驻实例与计时器', async (t) => {
   const h = await resHarness(t, { run: 'resident', code: RESIDENT_CODE });

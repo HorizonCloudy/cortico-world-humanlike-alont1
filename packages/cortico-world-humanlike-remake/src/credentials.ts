@@ -182,12 +182,15 @@ export class CredentialStore {
 
   /* ── 对外 ─────────────────────────────────────────────────────── */
 
-  /** 写入/覆盖一条凭据。主密钥缺失或文件损坏时抛错（面板据此如实回执）。 */
-  set(packId: string, key: string, plain: string): void {
+  /** 写入成功后，只有替换了旧值才返回 true。主密钥缺失或文件损坏时抛错。 */
+  set(packId: string, key: string, plain: string): boolean {
     const file = this.readFile();
     if (file.problem !== undefined) throw new Error(file.problem);
+    const previous = file.credentials[packId]?.[key];
+    const replaced = previous !== undefined && this.decrypt(previous) !== plain;
     const perPack = { ...(file.credentials[packId] ?? {}), [key]: this.encrypt(plain) };
     this.writeFile({ ...file.credentials, [packId]: perPack });
+    return replaced;
   }
 
   /** 删除一条凭据（恢复「未配置」）；本来就没有时不落盘。 */
