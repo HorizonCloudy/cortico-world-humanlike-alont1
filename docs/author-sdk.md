@@ -1,8 +1,27 @@
 # 作者 SDK 参考 · 第 2 版设计
 
-**维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。其中**受控状态替换（`runState`）与每包 data 空间（`context.data`）已按 [#123](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/123) 落地，可在第 2 版 `pack.run` 包中声明使用**；凭据、超时计入宿主剩余时间、模型与联网、常驻模式仍属 [#124](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/124)，尚未实现。规格见 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。
+**维护者已在 [#75 的裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/75#issuecomment-8124369634)中确定能力范围。** 下表整理这份裁决。其中**受控状态替换（`runState`）与每包 data 空间（`context.data`）已按 [#123](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/123) 落地，凭据面板字段、超时/取消、壳生成审计、模型/联网与一次/常驻模式已按 [#124](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/124) 落地**。规格见 [#113](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/113)。
 
-写现行包请看[共享 SDK](../packages/humanlike-playbook-schema/src/sdk.ts)。启用检查只拿到 `panel`；工具调用有 `tool` 和 `args`，并在执行环境中挂载 `context.data` 端口（绑定 `runState` 的工具另有 `state` 键）。工具运行时完整键见 `reviewedSdk().toolRuntimeKeys` 与 `runStateToolKeys`。现行执行器默认限时 10 秒，尚未计入宿主剩余时间。[隔离默认阻断](adr/0010-isolation-default-to-block.md)已生效。
+写现行包请看[共享 SDK](../packages/humanlike-playbook-schema/src/sdk.ts)。启用检查只拿到 `panel`；工具调用有 `tool` 和 `args`，并在执行环境中挂载 `context.data` 端口（绑定 `runState` 的工具另有 `state` 键）。工具运行时完整键见 `reviewedSdk().toolRuntimeKeys` 与 `runStateToolKeys`。现行执行器时限取 `min(宿主剩余, 用户设置（默认 10 秒）, 作者推荐值)`：用户设置在壳配置 `packCodeTimeoutMs`（100–60000 毫秒），作者在模块清单写 `recommendedTimeoutMs`（100–10000，只能缩短，安装预览展示不强制），宿主剩余由 `HumanlikeRemakeOptions.hostRemainingMs` 注入（未提供视为不限；≤0 视为无剩余、不启动）。cortico 现有 `ToolCallContext` 只提供中止信号：`ctx.signal` 中止即取消，启动前中止不启动且不消费令牌，运行中中止则终止执行器、丢弃迟到结果并按结果未知收尾；`context` 不携带 `AbortSignal`、进程或计时器句柄。[隔离默认阻断](adr/0010-isolation-default-to-block.md)已生效。
+
+**模型与联网（#124 slice 4，#75 §2）现行实现：**
+- 模块清单可选声明：`network: [{ host, purpose }]`（主机允许清单 + 每主机用途；每模块最多 16 个主机、用途不超过 200 字）与 `model: true`。只有带 `code` 的模块可声明；不声明就是不使用。
+- 两项均为可选能力、**默认阻断**：声明了联网或模型代理的模块在用户显式允许前不加载代码、`pack.run` 预检确定失败（不启动、不写任何台账）；授权面板新增「模型与联网能力」区（RPC `capabilities` 只读快照、`setCapabilities` 保存），壳列出声明主机与用途、固定说明和上限，用户逐项允许或撤销。
+- 允许按「包 id + 内容哈希」存入 `capabilities.json`（签名保护，纳入启动基线）；包内容一变旧允许作废。未声明能力的模块，`context` 中没有 `network` / `model` 键；只有声明且获准时才挂载 `context.network.fetch(url, options?)` 与 `context.model.complete(prompt)`。
+- 联网只经壳的 `guardedText`：只允许 https；主机必须在模块声明清单（精确匹配）；命中阻止名单一律拒绝（壳内置 `NETWORK_BLOCKLIST_BUILTIN`，宿主/用户可经配置 `networkBlocklist` 追加，逗号或空白分隔、子域一并命中）；拒绝私网与回环地址（DNS 解析前后各核一次）；单次超时 10 秒、响应最多 64 KiB、请求体最多 8 KiB、请求头最多 16 项（禁改 Host/Content-Length 等）；禁重定向、不重试；只支持 GET/POST，返回 `{ status, ok, text }`。
+- 模型只走宿主配置的模型端口（`WorldHost.cognition`，经 `context.model.complete(prompt)` 转为 `cognition.request({ brief: prompt })`），不用作者地址或密钥；每次运行最多 3 次调用、累计请求 4000 字、累计返回 8000 字（单次超限直接拒绝，返回超限丢弃并报错）；失败不重试。宿主未提供 `cognition` 时，允许可以保存但 `pack.run` 预检确定失败（不启动）。取消或超时只让沙箱不再等待结果：`CognitionHost.request` 目前不收取消信号，已派发的宿主模型调用可能继续跑完（不回滚、不重试）。
+- 撤销即时生效：每次联网/模型调用在宿主派发前重读当前允许，运行中途撤销后后续调用直接拒绝（不计数、不发请求）；已发出的请求不回收。
+- 用量计入回执摘要（如「联网 1 次」「模型调用 1 次（发送 2 字，返回 5 字）」），并累计进本地用量台账 `capability-usage.json`（只记次数与字数，不记提示词与返回正文、不是安全台账）。
+- 两个端口在 worker 与 subprocess 两档都可用：宿主经受控消息通道逐项复核参数，沙箱侧校验只作提早报错，不是信任边界。
+
+**一次与常驻（#124 slice 5，#75 §3；#159 P1 修订）现行实现：**
+- 模块清单可选声明 `run: once | resident`（只允许带 `code` 的模块）：`once` 每次调用新建执行环境；`resident` 是常驻实例——壳在 `start` / 保存隔离级别或能力时建立一个并保留，`pack.run` 工具调用复用同一实例（模块级内存跨调用保留）。停用、换包 / 内容哈希变化、崩溃、超时或取消即销毁；`stop` 销毁实例但保留计时器台账，重启按台账重新建立（仍需满足隔离与授权）。
+- **常驻模块的模块级内存跨所有会话与人物共享**：上一次调用（无论来自哪个会话或哪次计时器触发）留在模块变量里的内容——包括凭据、`panel` 值与 `args`——之后的任何一次调用都可能读到并作为输出返回。模块不得把调用上下文留在模块级变量里；凭据回显由壳按「该包全部已配置凭据」脱敏（不只本次获准的键），其余内容的隔离靠模块自律。安装预览会就这两点给出壳固定警告。
+- 未声明 `run` 时壳自动判定：模块入口源码提到 `timers` 字样（含注释与字符串里的出现；如 `context.timers.set`、解构 / 别名引用）即按常驻处理；否则按一次性处理（启用检查上下文仍只有 `panel`，工具调用无 `timers` 键）。判定按源码文本进行，想表达「不是常驻」就别在入口文件任何位置写出 `timers`。
+- 常驻能力是受控的计时器端口 `context.timers`（只在常驻模块的上下文出现；`run: once` 模块没有该键）：`set(id, everyMs)` 登记 / 更新周期计时器、`cancel(id)` 取消并返回布尔、`list()` 返回 `{ id, everyMs, nextAt }` 数组；三者都是异步方法，需要 `await` 并处理 reject。`id` 以字母或数字开头，之后 0–31 个字母数字下划线连字符；`everyMs` 为 1000–604800000 毫秒的整数；每模块最多 8 个。计时器存 `resident-timers.json`（签名保护，按包 id + 内容哈希 + 模块记录）；换包或停用即清除；写权不在本世界时拒绝写入。
+- 计时器由壳的周期性刷新驱动（5 秒一次，由壳时钟计算到点）：到点时壳体以 `{ panel, timer: { id }, timers }` 再调用 `run(context)`（模块声明且获准的 `network` / `model` 端口也会一并挂载——即「工具调用时可用」的允许延伸到了后台触发；没有 `data`、凭据或 `state`），那次运行的返回值不交付为回执，也不进 `pack-audit.json`（审计只覆盖工具调用路径）；同一模块的触发与工具调用在常驻实例里串行。错过多个周期只补一次后对齐未来。触发前与排队真正开始前都复核隔离级别、能力允许、模块启用与写权；任一不满足即销毁实例与计时器（写权不在时不触发、不写台账，实例保留待写权恢复）。回调里改了同一个计时器（`set` 新周期）时，本次触发不再覆盖新周期。
+- **选择非阻断隔离即允许该包后台运行**：计时器到点自动执行 `run(context)`，无需每次确认。预算按次计：每次后台启用检查与每次计时器触发各有独立的 8 次联网 / 3 次模型上限，且不与工具调用共享计数——预算没有跨周期总量，最小周期 1 秒 × 每模块 8 个计时器意味着持续的后台流量是可能的。用户可在授权面板「常驻计时器」区查看全部已登记的计时器（id / 周期 / 下次到点）并一键清除。
+- `once` 的启用检查与工具调用行为不变（启用检查只给 `{ panel }`）；常驻实例的启用检查给 `{ panel, timers }`（可选 `network` / `model`），工具调用在原有键之外多 `timers`（计时器触发那次多 `timer` 与 `timers`，可选 `network` / `model`）。常驻不额外授予数据、凭据、模型或网络权限：`context.data`、凭据、`network`、`model` 仍按各自规则与授权出现。
 
 ## 已定的能力与限制
 
@@ -15,7 +34,7 @@
 | 一次性或常驻执行 | 入口仍为 `run(context)`。作者可声明 `once` 或 `resident`，未声明时按是否使用常驻能力判断。常驻计时器由壳管理，可跨重启 | 停用、换包或崩溃时销毁常驻实例。重启后重新建立，仍须满足隔离与授权条件 |
 | 超时与取消 | 默认取宿主剩余时间和 10 秒中的较短者。用户可调，安装时显示作者推荐值。包只能缩短自身时限。壳管理取消，不向包传递取消或计时器句柄 | 启动前已取消就不调用。超时、取消、停用或撤销时终止执行，丢弃迟到结果 |
 
-壳为上述所有能力记录审计信息，包括结果码、耗时、包与工具标识和必要的回执引用。记录只供本地审计和用户面板查看，SDK 不提供 `context.log`。
+壳为上述所有能力记录审计信息，包括结果码、耗时、包与工具标识和必要的回执引用。记录只供本地审计和用户面板查看，SDK 不提供 `context.log`。现行实现：到达执行日志（`OperationJournal.execute`）的 `pack.run` 调用结束时由壳在 `pack-audit.json`（`<dataDir>/humanlike-remake/`，签名保护、保留最近 500 条）追加一条，结果码 `succeeded` / `refused`（执行前被拒）/ `unknown`（启动后失败，或回执没写成——回执缺失时一律记 `unknown`，即使执行并未开始）；不记参数、输出或凭据。**授权待确认、授权被拒、参数不合法等在进入执行日志之前就返回的路径不产生审计条目**，所以没有审计记录不等于没有调用过。面板可在「回执」抽屉点「受审代码审计」（RPC `receipts.packAudit`）查看。
 
 壳在安装预览和授权面板列出全部风险操作，作者不能改写警示。类型限制不能充当沙箱。没有可靠隔离时只允许静态预览。按 [#74](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74#issuecomment-8086104982) 的分档规则，聊天时用户主动选 worker，仍按 worker 运行，模型调用仍须逐次确认。
 
@@ -23,7 +42,7 @@
 
 按 [#122](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/122)，自动流程运行包代码须有用户的[事前明示](adr/0009-pack-code-in-flows-prior-consent.md)，且只有子进程档能运行包代码。选 worker 时，即使用户已明示允许，流程也会跳过运行包代码的那一步，给出回执说明原因，不挂起等待确认。选阻断时不加载包代码。
 
-执行前被拒为确定失败，改正条件后可重新调用。启动后抛错、超时、中止或输出非法，结果未知，先人工核对，不自动重试。字段名、推荐超时上限、模型配额和阻止名单的来源与更新方式留给规范阶段。
+执行前被拒为确定失败，改正条件后可重新调用。启动后抛错、超时、中止或输出非法，结果未知，先人工核对，不自动重试。字段名与上限按 #124 实现（见上文与共享 SDK 的 `CAPABILITY_LIMITS`）；联网阻止名单内置一份示例名单，宿主/用户只能经 `networkBlocklist` 追加、不能移除内置条目。
 
 按 [#77](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/77#issuecomment-8133525476)，模块仍是可独立启停的行为单元。多个模块可以共用同一工具实现。[#131](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/pull/131) 已在[词表](../GLOSSARY.md)中保留「模块」并补入「实现」。
 
@@ -35,7 +54,7 @@
 
 作者希望在本人私聊时把本模块的好感值加 2。模块先声明 `bond` 为 0 到 100 的数字，按私聊位置和本人保存。工具只绑定这个状态。壳确认这次调用确实属于这个人、这个包、这个模块，读取快照交给包。包返回新值，壳再次核对后保存。即便作者把字段也叫 `bond`，它也没有修改内置交情档案的权限。
 
-以下是第 2 版 `runState` 清单的局部示例（该字段已可用）。它假定包本身已具备合法的元数据、版本、文件清单和模块入口（`callers` 字段属后续工单，现行包先不写）。
+以下是第 2 版 `runState` 清单的局部示例（该字段已可用）。它假定包本身已具备合法的元数据、版本、文件清单和模块入口（`callers` 已随 #120 可用，省略时归一化为只对模型开放，示例从简不写）。
 
 ```yaml
 id: garden
@@ -97,11 +116,11 @@ export async function run(context) {
 
 `Scalar` 仅包含布尔值、有限数字和字符串。所有输入均为与宿主脱离的 JSON 副本。接收端在结构化克隆或 JSON 解析**之后**递归冻结，再交给 `run`。只读类型和冻结只能防误改，无法承担进程隔离。保留工具参数硬上限 4,096 字节、回执 8,192 字符、执行输出合计 1 MiB。
 
-基线和当前执行器都默认限时 10 秒（`DEFAULT_TIMEOUT_MS`），未计入宿主剩余时间。第 2 版拟取宿主剩余时间与 10 秒中较短者。包只可缩小限额。先完整解析和校验结构化结果，再按文本回执上限处理展示，不从截断的 JSON 中提取写入建议。
+基线和当前执行器都默认限时 10 秒（`DEFAULT_TIMEOUT_MS`）。第 2 版已按 #124 落地：取宿主剩余时间、用户设置（壳配置 `packCodeTimeoutMs`，默认 10 秒）与作者推荐值（`recommendedTimeoutMs`，只能缩短）三者中的最小值。先完整解析和校验结构化结果，再按文本回执上限处理展示，不从截断的 JSON 中提取写入建议。
 
 ## 写入与重放
 
-以下为候选步骤。调用方判定按 #74 的决定编写，尚未实现。隔离检查与流程事前明示的先后顺序仍属提案。
+以下为候选步骤。工具调用方判定（`callers`）的模型视角可见性分层已随 #120 落地；事前明示的壳侧台账、授权面板与共享判定已随 #122 落地，流程执行器的步骤跳过接线仍待 #119/#121。隔离检查与流程事前明示的先后顺序仍属提案。
 
 1. **先校验声明和身份。** `callers` 缺省仅模型，流程必须显式列出。模型不可见的工具不能通过 `humanlike_exec` 绕过目录，拒绝前不登记授权、回执或事件。入口不接受作者传来的身份。壳或 Persona 从可信来源绑定包、模块、调用方、操作号和当前上下文。
 2. **先过隔离和受审代码检查。** 检查人工审核、签名与首次信任记录、清单、内容哈希、用户隔离选择和可执行环境。对同一份经核对的包再核授权。模型仍需 C 级逐次确认。流程的事前明示只解决代码能否执行，状态读写分别核对对应作用域内覆盖 A、B 的有效授权。没有合法的授权载体就跳过，不能以代码确认代替数据许可。
@@ -113,7 +132,7 @@ export async function run(context) {
 
 ### 已有裁决
 
-[流程事前明示](adr/0009-pack-code-in-flows-prior-consent.md)与[默认阻断](adr/0010-isolation-default-to-block.md)规定了以下边界。下文的默认阻断已在安装与授权面板生效，自动流程尚未实现。
+[流程事前明示](adr/0009-pack-code-in-flows-prior-consent.md)与[默认阻断](adr/0010-isolation-default-to-block.md)规定了以下边界。默认阻断已在安装与授权面板生效；事前明示的授权面板、签名保护台账与共享判定函数已随 #122 落地壳侧，自动流程执行器尚未实现。
 
 - 按 [#74 的默认档裁决](https://github.com/HorizonCloudy/cortico-world-humanlike-alont1/issues/74#issuecomment-8086104982)，默认和推荐均改为阻断。没选过或包内容已变时阻断，旧选择只在同包同哈希时适用。
 - 聊天时，用户主动选了 worker 的包仍按 worker 运行，模型调用仍需逐次确认。worker 只提供有限的故障隔离，不隔离文件、网络或密钥。
@@ -124,7 +143,7 @@ export async function run(context) {
 
 ### 面板与检查顺序的候选方案
 
-以下面板入口、具体文案、检查顺序及是否增设作者填写的通用风险说明字段仍是候选方案。联网时必须声明主机与用途，不能靠包说明代替。
+以下面板入口的固定文案与检查顺序已在 #122 的壳侧落地：授权面板「自动流程中的包代码（事前明示）」段按壳下发文案展示，展开说明并勾选二次确认；前置条件不满足时说明原因并禁用肯定按钮；已允许或旧记录仍在（含内容变化后失效的 stale 记录、包改为纯数据后的旧记录）时都在当前包该段内提供撤销按钮；共享判定为 `decideFlowPackRun`。候选里的独立「记录 → 已授权」撤销入口与授权 / 撤销 / 失败的用户可见历史仍延后。是否增设作者填写的通用风险说明字段及自动流程执行器接线亦待后续。联网时必须声明主机与用途，不能靠包说明代替。
 
 **风险说明**　建议不在清单新增风险说明字段。作者可在包说明里补充背景。壳的警示仍由壳提供，作者不能改写或隐藏。
 

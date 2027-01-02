@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
-import { ISOLATION_OPTIONS, type IsolationLevel } from 'humanlike-playbook-schema';
+import { FLOW_PACK_RUN_CONSENT_COPY, ISOLATION_OPTIONS, type IsolationLevel } from 'humanlike-playbook-schema';
 import {
   SANDBOX_FORBIDDEN_ACTIONS,
   SANDBOX_FORBIDDEN_TOKENS,
@@ -173,6 +173,184 @@ test('回执面板：挂载列出最近回执；get 的结果正文与错误可�
   await queryButton?.onClick?.();
   assert.ok(calls.includes('get'), '查询按 operationId 调 get');
   assert.equal(details.length, 3, '摘要、结果正文与错误各一个可展开块：行上只留时间、做了什么、成没成');
+});
+
+test('回执面板：受审代码审计按钮调 packAudit，展示结果码、耗时与回执引用', async () => {
+  interface CapturedNode {
+    children: CapturedNode[];
+    textContent: string;
+    classList: { add(): void; remove(): void };
+    append(...items: unknown[]): void;
+    replaceChildren(...items: unknown[]): void;
+  }
+  const asNode = (value: unknown): CapturedNode =>
+    typeof value === 'string'
+      ? { children: [], textContent: value, classList: { add: () => {}, remove: () => {} }, append: () => {}, replaceChildren: () => {} }
+      : (value as CapturedNode);
+  const flat = (value: unknown): string => {
+    const node = asNode(value);
+    return [node.textContent, ...node.children.map(flat)].filter((part) => part !== '').join(' ');
+  };
+  const make = (): CapturedNode => ({
+    children: [],
+    textContent: '',
+    classList: { add: () => {}, remove: () => {} },
+    append(this: CapturedNode, ...items: unknown[]) {
+      this.children.push(...items.map(asNode));
+    },
+    replaceChildren(this: CapturedNode, ...items: unknown[]) {
+      this.children = items.map(asNode);
+    },
+  });
+  const handlers = new Map<string, () => Promise<void>>();
+  const ui = {
+    // 与宿主 ui.h(tag, cls, text) 同契约：第三个参数是文本，多余参数被忽略。
+    // 故意不把节点对象当子节点收集——传错会渲染成 [object Object]，让断言变红。
+    h: (_tag: string, _cls?: string | null, text?: unknown) => {
+      const node = make();
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    },
+    sheet: () => {
+      const el = make();
+      const body = make();
+      el.children.push(body);
+      return { el, body, note: make(), desc: null };
+    },
+    msgline: () => make(),
+    rowbar: () => make(),
+    pill: () => make(),
+    placeholder: () => make(),
+    input: () => make(),
+    button: (label: string, options?: { onClick?: () => Promise<void> }) => {
+      if (options?.onClick !== undefined) handlers.set(label, options.onClick);
+      return make();
+    },
+    disable: () => ({ dispose: () => {} }),
+  };
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+  const ctx = {
+    ui,
+    root: make(),
+    invoke: async (method: string, args: unknown[] = []) => {
+      calls.push({ method, args });
+      if (method === 'state') return { error: null, capacity: null };
+      if (method === 'packAudit') {
+        return [
+          {
+            at: '2027-01-01T08:00:00.000Z', packId: 'p', packVersion: '0.1.0', moduleId: 'calc',
+            toolId: 'ok', outcome: 'succeeded', durationMs: 12, sessionId: 's1', operationId: 'op-9',
+          },
+        ];
+      }
+      return [];
+    },
+  };
+  const panel = client.panels['receipts'];
+  assert.ok(panel, '客户端必须提供回执面板');
+  await panel.mount(ctx);
+  await flush();
+  const onClick = handlers.get('受审代码审计');
+  assert.ok(onClick, '回执面板必须有「受审代码审计」按钮');
+  await onClick();
+  await flush();
+  const auditCall = calls.find((item) => item.method === 'packAudit');
+  assert.ok(auditCall, '按钮应调用 packAudit');
+  assert.deepEqual(auditCall.args, [50]);
+  const text = flat(ctx.root);
+  assert.match(text, /p@0\.1\.0 · calc\/ok/);
+  assert.match(text, /成功/);
+  assert.match(text, /12 ms/);
+  assert.match(text, /op-9/);
+  assert.match(text, /s1/);
+});
+
+test('回执面板：回执台账不可读时，受审代码审计照常显示（不丢结果、不显示容量）', async () => {
+  interface CapturedNode {
+    children: CapturedNode[];
+    textContent: string;
+    classList: { add(): void; remove(): void };
+    append(...items: unknown[]): void;
+    replaceChildren(...items: unknown[]): void;
+  }
+  const asNode = (value: unknown): CapturedNode =>
+    typeof value === 'string'
+      ? { children: [], textContent: value, classList: { add: () => {}, remove: () => {} }, append: () => {}, replaceChildren: () => {} }
+      : (value as CapturedNode);
+  const flat = (value: unknown): string => {
+    const node = asNode(value);
+    return [node.textContent, ...node.children.map(flat)].filter((part) => part !== '').join(' ');
+  };
+  const make = (): CapturedNode => ({
+    children: [],
+    textContent: '',
+    classList: { add: () => {}, remove: () => {} },
+    append(this: CapturedNode, ...items: unknown[]) {
+      this.children.push(...items.map(asNode));
+    },
+    replaceChildren(this: CapturedNode, ...items: unknown[]) {
+      this.children = items.map(asNode);
+    },
+  });
+  const handlers = new Map<string, () => Promise<void>>();
+  const ui = {
+    h: (_tag: string, _cls?: string | null, text?: unknown) => {
+      const node = make();
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    },
+    sheet: () => {
+      const el = make();
+      const body = make();
+      el.children.push(body);
+      return { el, body, note: make(), desc: null };
+    },
+    msgline: () => make(),
+    rowbar: () => make(),
+    pill: () => make(),
+    placeholder: () => make(),
+    input: () => make(),
+    button: (label: string, options?: { onClick?: () => Promise<void> }) => {
+      if (options?.onClick !== undefined) handlers.set(label, options.onClick);
+      return make();
+    },
+    disable: () => ({ dispose: () => {} }),
+  };
+  const ctx = {
+    ui,
+    root: make(),
+    invoke: async (method: string) => {
+      if (method === 'state') {
+        return { error: '回执台账损坏：签名不符', capacity: { full: 1, compact: 0, scale: 1, pending: { used: 0, limit: 256, remaining: 256 }, writes: { used: 0, limit: 10000, remaining: 10000 }, fullBytes: { used: 0, limit: 1, remaining: 1 }, compactBytes: { used: 0, limit: 1, remaining: 1 } } };
+      }
+      if (method === 'packAudit') {
+        return [
+          {
+            at: '2027-01-01T08:00:00.000Z', packId: 'p', packVersion: '0.1.0', moduleId: 'calc',
+            toolId: 'ok', outcome: 'refused', durationMs: 0, sessionId: 's1', operationId: 'op-1',
+          },
+        ];
+      }
+      return [];
+    },
+  };
+  const panel = client.panels['receipts'];
+  assert.ok(panel, '客户端必须提供回执面板');
+  await panel.mount(ctx);
+  await flush();
+  const onClick = handlers.get('受审代码审计');
+  assert.ok(onClick, '回执面板必须有「受审代码审计」按钮');
+  await onClick();
+  await flush();
+  const text = flat(ctx.root);
+  // 审计结果照常展示：条目、结果码与回执引用都在。
+  assert.match(text, /p@0\.1\.0 · calc\/ok/, text);
+  assert.match(text, /确定失败/, text);
+  assert.match(text, /op-1/, text);
+  // 回执台账错误单独提示，容量区不渲染。
+  assert.match(text, /回执台账暂不可读/, text);
+  assert.match(text, /回执台账损坏：签名不符/, text);
+  assert.doesNotMatch(text, /完整终态|容量明细/, text);
 });
 
 interface TaggedNode {
@@ -461,7 +639,7 @@ test('记忆维护面板：挂载先读 status，再拉人物/关系/待审核',
       calls.push(method);
       if (method === 'status') {
         return {
-          pack: { id: 'humanlike-memory', version: '0.1.0', moduleId: 'memory', mounted: true },
+          pack: { id: 'humanlike-default', version: '0.1.0', moduleId: 'memory', mounted: true },
           backend: { modelId: 'hash-v2-384', dim: 384, embedding: 'hash', network: false, model: false },
           counts: {
             records: 2,
@@ -1249,11 +1427,15 @@ test('包管理面板：挂载先列包，且只经面板 RPC', async () => {
 interface PanelStub {
   ctx: Record<string, unknown>;
   texts: string[];
-  buttons: Map<string, { onClick?: () => Promise<void> }>;
+  buttons: Map<string, { onClick?: () => Promise<void>; node?: { disabled?: boolean } }>;
   inputs: ((value: string) => void)[];
   inputByPlaceholder: Map<string, (value: string) => void>;
   checkboxes: { el: unknown; checked: boolean; setChecked(value: boolean): void }[];
-  selects: { value?: string; onChange?: (value: string) => void }[];
+  selects: {
+    value?: string;
+    options?: { value?: string; label?: string }[];
+    onChange?: (value: string) => void;
+  }[];
   fail: Record<string, string>;
   calls: Array<{ method: string; args: unknown[] }>;
   status: {
@@ -1266,11 +1448,15 @@ interface PanelStub {
 /** 通用面板桩：记下 placeholder 文本、按钮 onClick、输入 onInput 与每次 RPC。 */
 function panelStub(responses: Record<string, unknown> = {}, fail: Record<string, string> = {}): PanelStub {
   const texts: string[] = [];
-  const buttons = new Map<string, { onClick?: () => Promise<void> }>();
+  const buttons = new Map<string, { onClick?: () => Promise<void>; node?: { disabled?: boolean } }>();
   const inputs: ((value: string) => void)[] = [];
   const inputByPlaceholder = new Map<string, (value: string) => void>();
   const checkboxes: { el: unknown; checked: boolean; setChecked(value: boolean): void }[] = [];
-  const selects: { value?: string; onChange?: (value: string) => void }[] = [];
+  const selects: {
+    value?: string;
+    options?: { value?: string; label?: string }[];
+    onChange?: (value: string) => void;
+  }[] = [];
   const calls: Array<{ method: string; args: unknown[] }> = [];
   const attributes: Record<string, string> = {};
   const status = {
@@ -1287,8 +1473,9 @@ function panelStub(responses: Record<string, unknown> = {}, fail: Record<string,
     section: () => taggedNode(),
     rowbar: () => taggedNode(),
     button: (label: string, options?: { onClick?: () => Promise<void> }) => {
-      buttons.set(label, options ?? {});
-      return taggedNode();
+      const node = taggedNode() as TaggedNode & { disabled?: boolean };
+      buttons.set(label, { ...(options ?? {}), node });
+      return node;
     },
     msgline: () => status,
     pill: () => taggedNode(),
@@ -1311,12 +1498,16 @@ function panelStub(responses: Record<string, unknown> = {}, fail: Record<string,
       selects.push(options);
       return taggedNode();
     },
-    checkbox: () => {
+    checkbox: (
+      _label?: string,
+      options: { checked?: boolean; onChange?: () => void } = {},
+    ) => {
       const box = {
         el: taggedNode(),
-        checked: false,
+        checked: options.checked === true,
         setChecked(value: boolean) {
           box.checked = value;
+          options.onChange?.();
         },
       };
       checkboxes.push(box);
@@ -1417,7 +1608,7 @@ test('预览卸载抛错时旧令牌作废：确认卸载不会删掉上一个�
 });
 
 const memoryStatus = {
-  pack: { id: 'humanlike-memory', version: '0.1.0', moduleId: 'memory', mounted: true },
+  pack: { id: 'humanlike-default', version: '0.1.0', moduleId: 'memory', mounted: true },
   backend: { modelId: 'hash-v2-384', dim: 384, embedding: 'hash', network: false, model: false },
   counts: {
     records: 2,
@@ -1540,6 +1731,62 @@ test('隔离级别保存后渲染壳回报的 codeRuns：没跑要说没跑（�
   const text = stub.texts.join('\n');
   assert.match(text, /已执行已审代码/, text);
   assert.match(text, /跑了 1 段/, text);
+});
+
+test('模型与联网能力：读取声明、壳文案与显式允许/撤销（#124）', async () => {
+  const snap = {
+    pack: { id: 'cap-pack', version: '1.0.0', hash: 'a'.repeat(64) },
+    declarations: [
+      {
+        moduleId: 'agent',
+        network: [{ host: 'api.example.com', purpose: '查询示例数据' }],
+        model: true,
+      },
+    ],
+    choice: { network: false, model: false, needsPrompt: true, changed: false },
+    notices: { network: '壳固定联网说明', model: '壳固定模型说明' },
+    limits: {
+      networkTimeoutMs: 10000,
+      networkMaxResponseBytes: 65536,
+      networkMaxRequestBytes: 8192,
+      modelMaxCallsPerRun: 3,
+      modelMaxRequestCharsPerRun: 4000,
+      modelMaxResponseCharsPerRun: 8000,
+    },
+    usage: { networkCalls: 0, modelCalls: 0, modelRequestChars: 0, modelResponseChars: 0 },
+    modelAvailable: true,
+  };
+  const stub = panelStub({
+    capabilities: snap,
+    setCapabilities: {
+      ...snap,
+      choice: { network: true, model: false, needsPrompt: false, changed: false },
+      usage: { networkCalls: 2, modelCalls: 0, modelRequestChars: 0, modelResponseChars: 0 },
+      saved: true,
+    },
+  });
+  await client.panels[AUTHORIZATION_PANEL]?.mount(stub.ctx);
+  await flush();
+  assert.equal(stub.calls.some((call) => call.method === 'capabilities'), false, '首屏懒加载，不主动读');
+  await stub.buttons.get('读取能力声明')?.onClick?.();
+  await flush();
+  const text = stub.texts.join('\n');
+  assert.match(text, /包 cap-pack@1\.0\.0；内容哈希 aaaaaaaaaaaa…；当前默认阻断/);
+  assert.match(text, /壳固定联网说明/);
+  assert.match(text, /壳固定模型说明/);
+  assert.match(text, /联网数值上限：单次超时 10 秒；响应最多 64 KiB；请求正文最多 8 KiB。/);
+  assert.match(text, /模型数值上限：每次运行最多 3 次调用；请求累计最多 4000 字；返回累计最多 8000 字。/);
+  assert.match(text, /已累计：尚无调用/);
+  assert.ok(stub.buttons.has('允许联网'));
+  assert.ok(stub.buttons.has('允许模型代理'));
+
+  await stub.buttons.get('允许联网')?.onClick?.();
+  await flush();
+  assert.deepEqual(stub.calls.find((call) => call.method === 'setCapabilities')?.args, [
+    { packId: 'cap-pack', hash: 'a'.repeat(64), allow: { network: true } },
+  ]);
+  assert.ok(stub.buttons.has('撤销联网允许'), '保存后按新选择重绘');
+  assert.match(stub.texts.join('\n'), /已累计：联网 2 次/);
 });
 
 test('表单枚举不改选择也提交默认值：单选枚举不再永远缺字段（审查 M75）', async () => {
@@ -1977,4 +2224,144 @@ test('保存隔离级别期间重新选档，旧响应不抹掉未保存提示�
   await Promise.all([second, last]);
   assert.match(stub.status.textContent, /已保存.*worker/);
   assert.equal(stub.selects.at(-1)?.value, 'worker');
+});
+
+test('授权面板：工具下拉不过滤仅流程工具，并标注「仅流程」', async () => {
+  const pack = { id: 'p', version: '0.1.0' };
+  const stub = panelStub({
+    state: { pack, enablement: 'e', clock: 'now', ledgerError: null, pendingError: null },
+    panel: {
+      pack,
+      preset: 'custom',
+      presets: [],
+      presetEditable: false,
+      rpBoostOptions: [],
+      resetKeys: [],
+      panelDefaults: {},
+      modules: [],
+      effective: [],
+      cost: null,
+      undoAvailable: false,
+    },
+    tools: [
+      { pack, moduleId: 'm1', toolId: 'pet_both', level: 'A', description: '双调', permissions: ['session.read.m1'], callers: ['model', 'flow'] },
+      { pack, moduleId: 'm1', toolId: 'pet_flow', level: 'A', description: '仅流程', permissions: ['session.read.m1'], callers: ['flow'] },
+    ],
+  });
+  await client.panels[AUTHORIZATION_PANEL]?.mount(stub.ctx);
+  await flush();
+  const grantSelect = stub.selects.find((select) =>
+    (select.options ?? []).some((option) => String(option.value).includes('pet_flow')),
+  );
+  assert.ok(grantSelect, '授权下拉应列出仅流程工具');
+  const labels = (grantSelect.options ?? []).map((option) => String(option.label));
+  assert.ok(
+    labels.some((label) => label.includes('pet_flow') && label.includes('（仅流程）')),
+    JSON.stringify(labels),
+  );
+  assert.ok(
+    !labels.some((label) => label.includes('pet_both') && label.includes('仅流程')),
+    JSON.stringify(labels),
+  );
+});
+
+test('授权面板：事前明示段由壳下发固定文案，二次确认后才可提交，可撤销', async () => {
+  const copy = FLOW_PACK_RUN_CONSENT_COPY;
+  const pack = { id: 'p', version: '1.0.0', hash: 'a'.repeat(64), author: '作者甲' };
+  const baseSnapshot = {
+    pack,
+    runnable: true,
+    isolation: { level: 'block', needsPrompt: true, changed: false },
+    consent: { granted: false, stale: false },
+    canGrant: false,
+    blockers: ['隔离级别不是子进程档：自动流程只允许「子进程 + Node 权限模型」，请先在「隔离级别」选择并保存。'],
+    tools: [
+      {
+        moduleId: 'calc',
+        toolId: 'double',
+        callers: ['model', 'flow'],
+        flowCallable: true,
+        permissions: ['state.write.calc'],
+      },
+    ],
+    copy,
+  };
+  const responses: Record<string, unknown> = { flowConsent: baseSnapshot };
+  const stub = panelStub(responses);
+  await client.panels[AUTHORIZATION_PANEL]?.mount(stub.ctx);
+  await flush();
+  await stub.buttons.get('读取事前明示')?.onClick?.();
+  await flush();
+
+  const text = stub.texts.join('\n');
+  assert.match(text, /高风险 · 自动运行包代码/);
+  assert.ok(text.includes(copy.warning), text);
+  assert.ok(text.includes(copy.disclaimer), text);
+  assert.match(text, /p@1\.0\.0/);
+  assert.match(text, /内容哈希 aaaaaaaaaaaa…/);
+  assert.match(text, /前置条件：隔离级别不是子进程档/);
+  // 前置条件不满足：勾选后肯定按钮仍禁用，点击不发生写入。
+  assert.equal(stub.buttons.get(copy.allowLabel)?.node?.disabled, true);
+  stub.checkboxes[0]?.setChecked(true);
+  assert.equal(stub.buttons.get(copy.allowLabel)?.node?.disabled, true);
+  await stub.buttons.get(copy.allowLabel)?.onClick?.();
+  assert.equal(stub.calls.some((call) => call.method === 'setFlowConsent'), false);
+
+  // 前置条件满足：未勾选前禁用，勾选后可用并提交 granted=true。
+  const canGrantSnapshot = {
+    ...baseSnapshot,
+    isolation: { level: 'subprocess', needsPrompt: false, changed: false },
+    canGrant: true,
+    blockers: [],
+  };
+  responses.flowConsent = canGrantSnapshot;
+  responses.setFlowConsent = {
+    ...canGrantSnapshot,
+    consent: { granted: true, stale: false, grantedAt: '2027-01-02T00:00:00.000Z' },
+    saved: true,
+  };
+  await stub.buttons.get('读取事前明示')?.onClick?.();
+  await flush();
+  assert.equal(stub.buttons.get(copy.allowLabel)?.node?.disabled, true, '未勾选前禁用');
+  stub.checkboxes.at(-1)?.setChecked(true);
+  assert.equal(stub.buttons.get(copy.allowLabel)?.node?.disabled, false, '勾选后可提交');
+  await stub.buttons.get(copy.allowLabel)?.onClick?.();
+  await flush();
+  const grantCall = stub.calls.find((call) => call.method === 'setFlowConsent');
+  assert.deepEqual(grantCall?.args, [{ packId: 'p', hash: pack.hash, granted: true }]);
+  assert.ok(stub.texts.some((item) => item.includes('已允许此版本在自动流程中运行')));
+
+  // 已允许时可撤销：按钮调 granted=false。
+  responses.setFlowConsent = {
+    ...canGrantSnapshot,
+    consent: { granted: false, stale: false },
+    saved: true,
+  };
+  await stub.buttons.get(copy.revokeLabel)?.onClick?.();
+  await flush();
+  const revokeCall = stub.calls.filter((call) => call.method === 'setFlowConsent').at(-1);
+  assert.deepEqual(revokeCall?.args, [{ packId: 'p', hash: pack.hash, granted: false }]);
+  assert.ok(stub.texts.some((item) => item.includes('保持阻断')));
+
+  // 旧记录仍在（stale）或包改成纯数据：撤销入口仍显示，可清掉旧记录。
+  const noCodeStale = {
+    ...baseSnapshot,
+    runnable: false,
+    consent: { granted: false, stale: true, grantedAt: '2027-01-01T00:00:00.000Z' },
+    canGrant: false,
+    blockers: ['这个包没有代码或脚本，不需要事前明示。'],
+  };
+  responses.flowConsent = noCodeStale;
+  responses.setFlowConsent = {
+    ...noCodeStale,
+    consent: { granted: false, stale: false },
+    saved: true,
+  };
+  await stub.buttons.get('读取事前明示')?.onClick?.();
+  await flush();
+  assert.ok(stub.texts.some((item) => item.includes('旧的自动运行许可记录仍在')));
+  await stub.buttons.get(copy.revokeLabel)?.onClick?.();
+  await flush();
+  const staleRevoke = stub.calls.filter((call) => call.method === 'setFlowConsent').at(-1);
+  assert.deepEqual(staleRevoke?.args, [{ packId: 'p', hash: pack.hash, granted: false }]);
 });

@@ -50,6 +50,8 @@ export interface SettingsView {
   readonly effectiveValue: unknown
   readonly source: 'user' | 'default'
   readonly editable: boolean
+  /** 仅 credential 字段（#124）：是否已配置。值永不回显。 */
+  readonly credentialConfigured?: boolean
 }
 
 export type StartupReason =
@@ -150,6 +152,8 @@ export interface SettingsViewsInput {
   readonly explicitModules?: Readonly<Record<string, boolean | undefined>>
   readonly effectiveModules?: Readonly<Record<string, boolean | undefined>>
   readonly editable?: boolean
+  /** credential 面板键 → 是否已配置（#124）：视图只渲染配置状态，不回显值。 */
+  readonly credentialConfigured?: Readonly<Record<string, boolean>>
 }
 
 /** 码点比较，不用 localeCompare（与 plan.ts 同一约定：Node 与浏览器顺序一致）。 */
@@ -963,6 +967,20 @@ export function settingsViewsOf(input: SettingsViewsInput): SettingsView[] {
     const defaultValue = lookup(input.defaults, key) ?? spec.default
     let source: 'user' | 'default'
     let effectiveValue: unknown
+    // 凭据字段（#124）：视图只给「是否已配置」，永不回显值。
+    if (spec.type === 'credential') {
+      const configured = input.credentialConfigured?.[key] === true
+      out.push({
+        fieldRef: `${input.packId}/${key}`,
+        fieldSchema: { ...spec },
+        defaultValue: null,
+        effectiveValue: null,
+        source: configured ? 'user' : 'default',
+        editable: input.editable ?? true,
+        credentialConfigured: configured,
+      })
+      continue
+    }
     if (
       (input.explicitModules !== undefined && Object.hasOwn(input.explicitModules, key)) ||
       (input.effectiveModules !== undefined && Object.hasOwn(input.effectiveModules, key))

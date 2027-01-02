@@ -8,6 +8,8 @@ export interface ToolFixture {
   /** 有它就是实现绑定；没有就是声明式工具（#54）。 */
   readonly implementation?: string;
   readonly permissions?: readonly string[];
+  /** 调用方（#120）：缺省不写，由校验器归一化为 ['model']。 */
+  readonly callers?: readonly string[];
   readonly input?: Record<string, unknown>;
   /** pack.run 的受控状态替换绑定（#123）：原样写进实现绑定。 */
   readonly runState?: Record<string, unknown>;
@@ -30,6 +32,8 @@ export interface ModuleFixture {
   readonly enabledBy?: string;
   /** 模块读取的面板键：工具 ctx.panel 与 {{panel.key}} 都只认这些。 */
   readonly reads?: readonly string[];
+  /** 凭据绑定（#124）：模块要读的凭据面板键，经 context.credential 交付。 */
+  readonly credentials?: readonly string[];
   /** 模块依赖：这些模块必须先挂载。 */
   readonly requires?: readonly string[];
   /** 模块的受审代码入口（相对包根）；对应文件写在 PackFixture.code 里。 */
@@ -44,6 +48,14 @@ export interface ModuleFixture {
   /** 数据集合（#60）：原样写进模块清单。 */
   readonly collections?: readonly Record<string, unknown>[];
   readonly toolLimits?: Readonly<Record<string, number>>;
+  /** 作者推荐的运行时限（#124，毫秒）：只可缩短默认 10 秒。 */
+  readonly recommendedTimeoutMs?: number;
+  /** 联网能力（#124）：主机允许清单 + 每主机用途；原样写进模块清单。 */
+  readonly network?: readonly { readonly host: string; readonly purpose: string }[];
+  /** 模型代理能力（#124）：写 `model: true` 声明。 */
+  readonly model?: boolean;
+  /** 运行模式（#124）：写 `run: once | resident`。 */
+  readonly run?: 'once' | 'resident';
   readonly rules?: readonly Record<string, unknown>[];
   /** 模块事件（#57）与事件上限：原样写进模块清单。 */
   readonly events?: Readonly<Record<string, unknown>>;
@@ -67,6 +79,8 @@ export interface PackFixture {
   readonly always?: string;
   /** 面板键：写一个最小合法面板文件，供模块的 enabledBy 引用。 */
   readonly panelKeys?: readonly string[];
+  /** 凭据字段（#124）：写一个 type=credential 的面板字段（无 default）。 */
+  readonly credentialKeys?: readonly string[];
   /** 受审代码文件：路径 → 正文；每个路径都写进根清单 code。 */
   readonly code?: Readonly<Record<string, string>>;
   /** 沙箱 UI 文件：路径 → 正文；每个路径都写进根清单 ui。 */
@@ -107,6 +121,7 @@ function toolYaml(tool: ToolFixture): string[] {
     `  - id: ${tool.id}`,
     `    permissions: [${(tool.permissions ?? ['dictionary.read_current_session']).join(', ')}]`,
   ];
+  if (tool.callers !== undefined) lines.push(`    callers: [${tool.callers.join(', ')}]`);
   // 有 actions 才是声明式工具；否则仍是实现绑定（缺省绑本地词典，保持旧夹具语义）。
   if (tool.actions !== undefined) {
     lines.push(`    description: ${JSON.stringify(tool.description ?? `工具 ${tool.id}`)}`);
@@ -131,6 +146,7 @@ function moduleYaml(module: ModuleFixture): string {
     ...(module.priority === undefined ? [] : [`priority: ${module.priority}`]),
     ...(module.enabledBy === undefined ? [] : [`enabledBy: ${module.enabledBy}`]),
     ...(module.reads === undefined ? [] : [`reads: [${module.reads.join(', ')}]`]),
+    ...(module.credentials === undefined ? [] : [`credentials: [${module.credentials.join(', ')}]`]),
     ...(module.requires === undefined ? [] : [`requires: [${module.requires.join(', ')}]`]),
     ...(module.code === undefined ? [] : [`code: ${module.code}`]),
     ...(module.ui === undefined ? [] : [`ui: ${module.ui}`]),
@@ -141,6 +157,10 @@ function moduleYaml(module: ModuleFixture): string {
     ...(module.events === undefined ? [] : [`events: ${JSON.stringify(module.events)}`]),
     ...(module.eventLimits === undefined ? [] : [`eventLimits: ${JSON.stringify(module.eventLimits)}`]),
     ...(module.toolLimits === undefined ? [] : [`toolLimits: ${JSON.stringify(module.toolLimits)}`]),
+    ...(module.recommendedTimeoutMs === undefined ? [] : [`recommendedTimeoutMs: ${module.recommendedTimeoutMs}`]),
+    ...(module.network === undefined ? [] : [`network: ${JSON.stringify(module.network)}`]),
+    ...(module.model === true ? ['model: true'] : []),
+    ...(module.run === undefined ? [] : [`run: ${module.run}`]),
     ...(module.uiView === undefined ? [] : [`uiView: ${JSON.stringify(module.uiView)}`]),
     ...(module.uiLimits === undefined ? [] : [`uiLimits: ${JSON.stringify(module.uiLimits)}`]),
     ...(module.machine === undefined ? [] : [`machine: ${JSON.stringify(module.machine)}`]),
@@ -193,8 +213,8 @@ export function writePack(root: string, fixture: PackFixture = {}): string {
   if (fixture.always !== undefined) {
     writeFileSync(join(dir, 'always.md'), fixture.always, 'utf8');
   }
-  if (fixture.panelKeys !== undefined) {
-    const lines = fixture.panelKeys.flatMap((key) => [
+  if (fixture.panelKeys !== undefined || fixture.credentialKeys !== undefined) {
+    const lines = (fixture.panelKeys ?? []).flatMap((key) => [
       `${key}:`,
       '  type: boolean',
       '  default: true',
@@ -204,6 +224,18 @@ export function writePack(root: string, fixture: PackFixture = {}): string {
       '  privacy: 不读取聊天以外的数据',
       '  recover: 在面板里重新打开即可',
     ]);
+    // 凭据字段（#124）：type=credential，没有 default/min/max/values。
+    for (const key of fixture.credentialKeys ?? []) {
+      lines.push(
+        `${key}:`,
+        '  type: credential',
+        '  label: 测试凭据',
+        '  description: 测试用的凭据字段',
+        '  storage: 宿主密钥存储',
+        '  privacy: 不回显、不进提示词与回执',
+        '  recover: 在面板里重新填写即可',
+      );
+    }
     mkdirSync(join(dir, 'panel'), { recursive: true });
     writeFileSync(join(dir, 'panel', 'fields.yaml'), `${lines.join('\n')}\n`, 'utf8');
   }
@@ -218,7 +250,9 @@ export function writePack(root: string, fixture: PackFixture = {}): string {
       ...(codeFiles.length === 0 ? [] : [`code: [${codeFiles.join(', ')}]`]),
       ...(uiFiles.length === 0 ? [] : [`ui: [${uiFiles.join(', ')}]`]),
       ...(fixture.always === undefined ? [] : ['always: always.md']),
-      ...(fixture.panelKeys === undefined ? [] : ['panel: panel/fields.yaml']),
+      ...(fixture.panelKeys === undefined && fixture.credentialKeys === undefined
+        ? []
+        : ['panel: panel/fields.yaml']),
       '',
     ].join('\n'),
     'utf8',

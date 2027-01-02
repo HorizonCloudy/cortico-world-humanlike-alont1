@@ -11,7 +11,13 @@ import {
   type TestCaseSyntax,
 } from './cases.ts'
 import { isNonEmptyString, isRecord, isStringArray, isUnsafePanelKey } from './guards.ts'
+import {
+  CAPABILITY_LIMITS,
+  normalizeDeclaredHost,
+  type NetworkHostDeclaration,
+} from './capability.ts'
 import { PACK_IMPLEMENTATION } from './implementations.ts'
+import type { ModuleRunMode } from './types.ts'
 import { checkFields, checkNotes, unknownField } from './manifest-fields.ts'
 import { readDerivation, type DerivationRecord } from './derivation.ts'
 import {
@@ -59,9 +65,11 @@ import type { CollectionDeclaration } from './collections.ts'
 import { UI_HARD_LIMITS, readUiLimits, readUiView } from './ui.ts'
 import type { UiLimits } from './ui.ts'
 import {
+  DEFAULT_TOOL_CALLERS,
   TOOL_HARD_LIMITS,
   isDeclarativeTool,
   readDeclarativeTool,
+  readToolCallers,
   readToolLimits,
   toolIdProblem,
   type ToolLimits,
@@ -83,6 +91,7 @@ import {
   PANEL_FIELD_TYPES,
   PANEL_KEY_PATTERN,
   ROOT_FILE,
+  RUN_TIMEOUT_MS,
   SCHEMA_VERSION,
   SEMVER_PATTERN,
   SUPPORTED_HOST_APIS,
@@ -129,6 +138,8 @@ interface RootInfo {
   playbook: Playbook
   modulePaths: string[]
   panelKeys: Set<string>
+  /** 面板键 → 字段 type：credentials 绑定与 reads 交叉核对用。 */
+  panelTypes: ReadonlyMap<string, string>
   panelPath: string | undefined
   panelDefaultsMap: ReadonlyMap<string, unknown>
   codeFiles: Set<string>
@@ -452,6 +463,24 @@ function validatePanelField(field: JsonObject, file: string, key: string, ctx: C
       ctx.add(ERROR_CODES.PANEL_FIELD, `必须写 ${required}`, file, key)
     }
   }
+  if (field.dependsOn !== undefined && !isStringArray(field.dependsOn)) {
+    ctx.add(ERROR_CODES.PANEL_FIELD, 'dependsOn 必须是字符串数组', file, key)
+  }
+  // credential（#124）：值由用户在面板填写并存宿主密钥，清单里不能有共享默认值或取值表。
+  // dependsOn 的共享形状检查在上面已跑完：凭据分支提前返回也要保持同一契约。
+  if (type === 'credential') {
+    for (const banned of ['default', 'min', 'max', 'values'] as const) {
+      if (field[banned] !== undefined) {
+        ctx.add(
+          ERROR_CODES.PANEL_FIELD,
+          `credential 字段不能声明 ${banned}（凭据值由用户填写并存宿主密钥，不进清单）`,
+          file,
+          `${key}.${banned}`,
+        )
+      }
+    }
+    return
+  }
   if (!('default' in field)) {
     ctx.add(ERROR_CODES.PANEL_FIELD, '必须写 default', file, key)
     return
@@ -480,17 +509,15 @@ function validatePanelField(field: JsonObject, file: string, key: string, ctx: C
       ctx.add(ERROR_CODES.PANEL_FIELD, 'enum 的 default 必须是 values 里的字符串', file, key)
     }
   }
-  if (field.dependsOn !== undefined && !isStringArray(field.dependsOn)) {
-    ctx.add(ERROR_CODES.PANEL_FIELD, 'dependsOn 必须是字符串数组', file, key)
-  }
 }
 
-function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): Set<string> {
+function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): { keys: Set<string>; types: Map<string, string> } {
   const keys = new Set<string>()
+  const types = new Map<string, string>()
   const entries = panelEntries(readYaml(files, path, ctx)?.value)
   if (entries === undefined) {
     ctx.add(ERROR_CODES.PANEL_SHAPE, '面板必须是「键 → 字段声明」的对象', path)
-    return keys
+    return { keys, types }
   }
   for (const { key, field } of entries) {
     if (isUnsafePanelKey(key)) {
@@ -507,6 +534,7 @@ function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): Set<
       continue
     }
     validatePanelField(field, path, key, ctx)
+    if (typeof field.type === 'string') types.set(key, field.type)
   }
   // dependsOn 的引用检查：键集合已知后统一做，不假设字段声明本身一定合法。
   for (const { key, field } of entries) {
@@ -517,7 +545,7 @@ function validatePanel(files: Map<string, string>, path: string, ctx: Ctx): Set<
       }
     }
   }
-  return keys
+  return { keys, types }
 }
 
 /**
@@ -736,6 +764,11 @@ function validateTools(
         }
       }
 
+      const callersResult = readToolCallers(raw.callers, `tools[${index}].callers`)
+      for (const problem of callersResult.problems) {
+        ctx.add(problem.code, problem.message, file, problem.field ?? 'tools')
+      }
+
       const runState = validateRunState(
         raw,
         permissions,
@@ -751,6 +784,7 @@ function validateTools(
         id,
         implementation,
         permissions,
+        callers: callersResult.callers ?? [...DEFAULT_TOOL_CALLERS],
         ...(isRecord(raw.input) ? { input: raw.input } : {}),
         ...(isRecord(raw.output) ? { output: raw.output } : {}),
         ...(runState === undefined ? {} : { runState }),
@@ -778,11 +812,13 @@ function validateModules(
   implementations: ReadonlyMap<string, ImplementationInfo>,
   ctx: Ctx,
 ): ModuleManifest[] {
-  const { modulePaths: paths, panelKeys, codeFiles, uiFiles } = root
+  const { modulePaths: paths, panelKeys, panelTypes, codeFiles, uiFiles } = root
   const modules: ModuleManifest[] = []
   const moduleIds = new Set<string>()
   const moduleFiles: Record<string, string> = {}
   const toolIds = new Set<string>()
+  // 凭据绑定跨模块唯一（#124）：一个 credential 面板键只能被一个模块绑定。
+  const credentialOwners = new Map<string, string>()
   // 事件名跨模块唯一：同一包里任何一个模块声明过就不再允许重复。
   const eventNames = new Set<string>()
   // uiView 在全部模块读完后统一校验：跨模块 / 歧义名需要全包的命名空间。
@@ -835,6 +871,32 @@ function validateModules(
     }
 
     const reads = validateReads(doc.reads, path, panelKeys, ctx)
+    // 凭据不进 reads（#75：凭据另走「凭据」字段，不混进 context.panel）。
+    for (const key of reads) {
+      if (panelTypes.get(key) === 'credential') {
+        ctx.add(
+          ERROR_CODES.READS_KEY,
+          `reads 不能包含凭据键 ${key}：凭据经 context.credential 交付，请在模块清单用 credentials 声明`,
+          path,
+          'reads',
+        )
+      }
+    }
+    // 凭据绑定（#124）：每个键必须是面板里 type=credential 的字段；一个键只给一个模块。
+    const credentials = validateCredentials(doc.credentials, path, panelKeys, panelTypes, ctx)
+    for (const key of credentials) {
+      const owner = credentialOwners.get(key)
+      if (owner !== undefined) {
+        ctx.add(
+          ERROR_CODES.MODULE_FIELD,
+          `credential 面板键 ${key} 已被模块 ${owner} 绑定：一个凭据只给声明它的那一个模块`,
+          path,
+          'credentials',
+        )
+      } else {
+        credentialOwners.set(key, moduleId)
+      }
+    }
     validatePanelPlaceholders(files, prompt, reads, path, ctx)
 
     const authorState = validateState(doc.state, path, ctx)
@@ -966,6 +1028,81 @@ function validateModules(
 
     const toolLimits = validateToolLimits(doc.toolLimits, path, ctx)
     const limits = toolLimits ?? TOOL_HARD_LIMITS
+    // 推荐运行时限（#124）：作者建议值，安装预览展示；只可缩短默认 10 秒（100–10000 毫秒）。
+    let recommendedTimeoutMs: number | undefined
+    if (doc.recommendedTimeoutMs !== undefined) {
+      const value = doc.recommendedTimeoutMs
+      if (
+        typeof value !== 'number' ||
+        !Number.isInteger(value) ||
+        value < RUN_TIMEOUT_MS.minRecommendedMs ||
+        value > RUN_TIMEOUT_MS.maxRecommendedMs
+      ) {
+        ctx.add(
+          ERROR_CODES.MODULE_FIELD,
+          `recommendedTimeoutMs 必须是 ${RUN_TIMEOUT_MS.minRecommendedMs}–${RUN_TIMEOUT_MS.maxRecommendedMs} 的整数（毫秒）：作者推荐值只能缩短默认 ${RUN_TIMEOUT_MS.defaultMs} 毫秒时限，不能放宽`,
+          path,
+          'recommendedTimeoutMs',
+        )
+      } else {
+        recommendedTimeoutMs = value
+      }
+    }
+    // 运行模式（#124 / #75 §3）：once | resident；只允许带 code 的模块声明（没有代码就没有可运行的模式）。
+    let run: ModuleRunMode | undefined
+    if (doc.run !== undefined) {
+      if (doc.run !== 'once' && doc.run !== 'resident') {
+        ctx.add(
+          ERROR_CODES.MODULE_FIELD,
+          'run 只能是 once 或 resident：不写时按启用检查里是否使用常驻能力自动判定',
+          path,
+          'run',
+        )
+      } else if (moduleCode === undefined) {
+        ctx.add(
+          ERROR_CODES.MODULE_FIELD,
+          'run 只能声明在带 code 的模块上：没有包内代码就没有运行模式',
+          path,
+          'run',
+        )
+      } else {
+        run = doc.run
+      }
+    }
+    // 模型与联网（#124 / #75）：可选能力、默认阻断。只允许带 code 的模块声明；
+    // 联网必须逐主机写用途（给用户看，决定是否同意），模型只写 true。
+    const network = validateNetworkDeclarations(doc.network, path, ctx)
+    let model: true | undefined
+    if (doc.model !== undefined) {
+      if (doc.model !== true) {
+        ctx.add(
+          ERROR_CODES.MODULE_FIELD,
+          'model 只能写 true：不声明就是不使用模型代理',
+          path,
+          'model',
+        )
+      } else {
+        model = true
+      }
+    }
+    if (moduleCode === undefined) {
+      if (doc.network !== undefined) {
+        ctx.add(
+          ERROR_CODES.MODULE_FIELD,
+          'network 只能声明在带 code 的模块上：没有包内代码就没有可受守卫的联网调用',
+          path,
+          'network',
+        )
+      }
+      if (doc.model !== undefined) {
+        ctx.add(
+          ERROR_CODES.MODULE_FIELD,
+          'model 只能声明在带 code 的模块上：没有包内代码就没有可受约束的模型调用',
+          path,
+          'model',
+        )
+      }
+    }
     const tools = validateTools(
       doc.tools,
       path,
@@ -1034,6 +1171,7 @@ function validateModules(
       prompt,
       ...(enabledBy === undefined ? {} : { enabledBy }),
       ...(reads.length === 0 ? {} : { reads }),
+      ...(credentials.length === 0 ? {} : { credentials }),
       ...(requires.length === 0 ? {} : { requires }),
       ...(usesIfActive.length === 0 ? {} : { usesIfActive }),
       ...(startup === undefined ? {} : { startup }),
@@ -1054,6 +1192,10 @@ function validateModules(
       ...(timeRules === undefined ? {} : { timeRules }),
       ...(timeLimits === undefined ? {} : { timeLimits }),
       ...(toolLimits === undefined ? {} : { toolLimits }),
+      ...(recommendedTimeoutMs === undefined ? {} : { recommendedTimeoutMs }),
+      ...(run === undefined ? {} : { run }),
+      ...(network.length === 0 ? {} : { network }),
+      ...(model === undefined ? {} : { model }),
       ...(uiLimits === undefined ? {} : { uiLimits }),
       tools,
     })
@@ -1122,10 +1264,10 @@ function validateModules(
   return modules
 }
 
-/** 可选字符串 id 列表（reads / requires / usesIfActive 共用）：去重、非空、报形状错误。 */
+/** 可选字符串 id 列表（reads / credentials / requires / usesIfActive 共用）：去重、非空、报形状错误。 */
 function validateIdList(
   value: unknown,
-  field: 'reads' | 'requires' | 'usesIfActive',
+  field: 'reads' | 'credentials' | 'requires' | 'usesIfActive',
   file: string,
   shapeCode: ErrorCode,
   ctx: Ctx,
@@ -1232,6 +1374,109 @@ function validateReads(
     }
   }
   return reads
+}
+
+/** credentials（#124）：每个键都必须存在，且必须是面板里 type=credential 的字段。 */
+function validateCredentials(
+  value: unknown,
+  file: string,
+  panelKeys: ReadonlySet<string>,
+  panelTypes: ReadonlyMap<string, string>,
+  ctx: Ctx,
+): string[] {
+  const credentials = validateIdList(value, 'credentials', file, ERROR_CODES.MODULE_FIELD, ctx)
+  for (const key of credentials) {
+    if (!PANEL_KEY_PATTERN.test(key)) {
+      ctx.add(ERROR_CODES.PANEL_KEY, `credentials 的键不是合法面板键：${key}`, file, 'credentials')
+    } else if (!panelKeys.has(key) || panelTypes.get(key) !== 'credential') {
+      ctx.add(
+        ERROR_CODES.PANEL_KEY,
+        `credentials 指向的面板键不存在或不是 credential 类型：${key}`,
+        file,
+        'credentials',
+      )
+    }
+  }
+  return credentials
+}
+
+/**
+ * network（#124 / #75）：主机允许清单 + 每主机用途。
+ * 只接受小写 DNS 主机名（不含协议、端口、路径、通配符或 IP）；每项只允许 host 与 purpose 两键；
+ * 至少一个主机、最多 CAPABILITY_LIMITS.maxHostsPerModule 个、主机不得重复、用途非空且不超长。
+ */
+function validateNetworkDeclarations(
+  value: unknown,
+  file: string,
+  ctx: Ctx,
+): NetworkHostDeclaration[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) {
+    ctx.add(ERROR_CODES.MODULE_FIELD, 'network 必须是主机声明列表：[{ host, purpose }]', file, 'network')
+    return []
+  }
+  if (value.length === 0) {
+    ctx.add(ERROR_CODES.MODULE_FIELD, 'network 至少要声明一个主机；不用联网就不要写 network', file, 'network')
+    return []
+  }
+  if (value.length > CAPABILITY_LIMITS.maxHostsPerModule) {
+    ctx.add(
+      ERROR_CODES.MODULE_FIELD,
+      `network 最多声明 ${CAPABILITY_LIMITS.maxHostsPerModule} 个主机，现在有 ${value.length} 个`,
+      file,
+      'network',
+    )
+    return []
+  }
+  const out: NetworkHostDeclaration[] = []
+  const seen = new Set<string>()
+  for (const raw of value) {
+    if (!isRecord(raw)) {
+      ctx.add(ERROR_CODES.MODULE_FIELD, 'network 的每一项必须是 { host, purpose } 对象', file, 'network')
+      continue
+    }
+    const extra = Object.keys(raw).filter((key) => key !== 'host' && key !== 'purpose')
+    if (extra.length > 0) {
+      ctx.add(
+        ERROR_CODES.MODULE_FIELD,
+        `network 的每一项只允许 host 与 purpose：多出 ${extra.join('、')}`,
+        file,
+        'network',
+      )
+    }
+    const host = normalizeDeclaredHost(raw['host'])
+    if (host === undefined) {
+      // 非字符串值（如 YAML 对象 / 负数）不做字符串化：固定占位，避免诊断格式化本身抛错。
+      const shown = typeof raw['host'] === 'string' ? raw['host'] : '（不是字符串）'
+      ctx.add(
+        ERROR_CODES.MODULE_FIELD,
+        `network 的 host 不合法：${shown}（只接受 DNS 主机名，不含协议、端口、路径、通配符或 IP）`,
+        file,
+        'network',
+      )
+    } else if (seen.has(host)) {
+      ctx.add(ERROR_CODES.MODULE_FIELD, `network 的主机重复：${host}`, file, 'network')
+    } else {
+      seen.add(host)
+    }
+    const purpose = raw['purpose']
+    if (typeof purpose !== 'string' || purpose.trim() === '') {
+      ctx.add(ERROR_CODES.MODULE_FIELD, 'network 的每个主机都要写 purpose（用途）', file, 'network')
+      continue
+    }
+    const trimmed = purpose.trim()
+    if (trimmed.length > CAPABILITY_LIMITS.maxPurposeChars) {
+      ctx.add(
+        ERROR_CODES.MODULE_FIELD,
+        `network 的 purpose 最多 ${CAPABILITY_LIMITS.maxPurposeChars} 字，现在有 ${trimmed.length} 字`,
+        file,
+        'network',
+      )
+      continue
+    }
+    if (host !== undefined) out.push({ host, purpose: trimmed })
+  }
+  return out
 }
 
 /**
@@ -1988,11 +2233,14 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
   }
 
   const panelKeys = new Set<string>()
+  const panelTypes = new Map<string, string>()
   let panelPath: string | undefined
   if (root.panel !== undefined) {
     panelPath = resolveRef(root.panel, files, ctx, ROOT_FILE, 'panel', ERROR_CODES.ROOT_FIELD)
     if (panelPath !== undefined) {
-      for (const key of validatePanel(files, panelPath, ctx)) panelKeys.add(key)
+      const panel = validatePanel(files, panelPath, ctx)
+      for (const key of panel.keys) panelKeys.add(key)
+      for (const [key, type] of panel.types) panelTypes.set(key, type)
     }
   }
 
@@ -2066,6 +2314,7 @@ function validateRoot(files: Map<string, string>, ctx: Ctx): RootInfo | undefine
     playbook,
     modulePaths,
     panelKeys,
+    panelTypes,
     panelPath,
     panelDefaultsMap: panelDefaults(files, panelPath),
     codeFiles,

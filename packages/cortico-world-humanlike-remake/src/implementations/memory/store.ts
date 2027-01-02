@@ -262,7 +262,7 @@ export function allocateMemoryId(
       next += 1;
       continue;
     }
-    if (!suppression?.isSuppressed({ id, scope })) {
+    if (!suppression?.isSuppressed({ id, scope, module: 'memory' })) {
       data.nextId = next + 1;
       return id;
     }

@@ -1,4 +1,5 @@
 /** 公共入口：壳与工坊只从这里取东西，不深引内部文件。 */
+export * from './resident.ts'
 export {
   ERROR_CODES,
   FILE_KINDS,
@@ -7,6 +8,7 @@ export {
   MAX_FILE_BYTES,
   PACK_ID_PATTERN,
   PANEL_FIELD_TYPES,
+  RUN_TIMEOUT_MS,
   SCHEMA_VERSION,
   SEMVER_PATTERN,
   SUPPORTED_HOST_APIS,
@@ -124,6 +126,7 @@ export type {
   RunStateAccess,
   RunStateBinding,
   ToolBinding,
+  ToolCaller,
   ToolInputField,
   ToolInputSchema,
   ValidationIssue,
@@ -342,6 +345,7 @@ export type {
   SourceProblem,
 } from './source.ts'
 export {
+  REVIEWED_CAPABILITY_RUNTIME_KEYS,
   REVIEWED_CONTEXT_KEYS,
   REVIEWED_CONTEXT_UNAVAILABLE,
   REVIEWED_DATA_METHODS,
@@ -358,6 +362,7 @@ export {
   reviewedSdk,
   runStateReadPermission,
   runStateWritePermission,
+  credentialReadPermission,
 } from './sdk.ts'
 export type {
   ReviewedContext,
@@ -610,8 +615,10 @@ export type {
   RuleStop,
 } from './rules.ts'
 export {
+  DEFAULT_TOOL_CALLERS,
   RESERVED_TOOL_IDS,
   RESERVED_TOOL_PREFIX,
+  TOOL_CALLERS,
   TOOL_DESCRIPTION_MAX,
   TOOL_HARD_LIMITS,
   TOOL_ID_PATTERN,
@@ -622,22 +629,31 @@ export {
   argsBytesProblem,
   checkToolArgs,
   isDeclarativeTool,
+  isFlowOnlyTool,
   isToolBinding,
   jsonBytes,
   permissionProblem,
   readDeclarativeTool,
   readInputType,
+  readToolCallers,
   readToolInput,
   readToolLimits,
   readToolResult,
   renderToolResult,
   toolActionsAsRule,
+  toolCallableBy,
   toolIdProblem,
   toolLimitsOf,
   toolResultRefs,
   truncateText,
 } from './tools.ts'
-export type { ToolInputType, ToolLimitKey, ToolLimits, ToolProblem } from './tools.ts'
+export type {
+  ToolCallersResult,
+  ToolInputType,
+  ToolLimitKey,
+  ToolLimits,
+  ToolProblem,
+} from './tools.ts'
 export {
   UI_BADGE_TONES,
   UI_BINDING_SOURCES,
@@ -703,6 +719,48 @@ export {
   recordIsolation,
 } from './isolation.ts'
 export type { IsolationBook, IsolationLevel, IsolationLookup } from './isolation.ts'
+export {
+  CAPABILITY_LIMITS,
+  FIXED_RISK_NOTICES,
+  MODEL_CAPABILITY_NOTICE,
+  NETWORK_BLOCKLIST_BUILTIN,
+  NETWORK_CAPABILITY_NOTICE,
+  NETWORK_PERMISSION_NOTICE,
+  PACK_CAPABILITIES,
+  capabilitiesFor,
+  isHostBlocked,
+  mergeBlocklist,
+  normalizeDeclaredHost,
+  parseBlocklist,
+  parseCapabilityBook,
+  recordCapabilities,
+  riskWarnings,
+} from './capability.ts'
+export type {
+  CapabilityBook,
+  CapabilityLookup,
+  CapabilityRecord,
+  NetworkHostDeclaration,
+  PackCapability,
+  RiskWarning,
+  RiskWarningInput,
+} from './capability.ts'
+export {
+  FLOW_PACK_RUN_CONSENT_COPY,
+  decideFlowPackRun,
+  flowPackRunConsentFor,
+  parseFlowPackRunConsentBook,
+  recordFlowPackRunConsent,
+  revokeFlowPackRunConsent,
+} from './flow-pack-run.ts'
+export type {
+  FlowPackRunCheck,
+  FlowPackRunConsentBook,
+  FlowPackRunConsentLookup,
+  FlowPackRunConsentRecord,
+  FlowPackRunDecision,
+  FlowPackRunDenyCode,
+} from './flow-pack-run.ts'
 export {
   COMPOSITION_CONFLICT_KINDS,
   COMPOSITION_CONFLICT_POLICIES,

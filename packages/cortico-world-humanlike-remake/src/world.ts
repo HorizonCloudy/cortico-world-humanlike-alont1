@@ -41,6 +41,7 @@ import {
   SKIP_REASON_TEXT,
   BYTES_PER_TOKEN,
   DEFAULT_ISOLATION_LEVEL,
+  FLOW_PACK_RUN_CONSENT_COPY,
   ISOLATION_OPTIONS,
   PACK_ID_PATTERN,
   PACK_IMPLEMENTATION,
@@ -55,7 +56,9 @@ import {
   triggerTokensOf,
   utf8Length,
   manifestEntriesOf,
+  isFlowOnlyTool,
   isToolBinding,
+  toolCallableBy,
   effectiveEventLimits,
   formatScope,
   machineStateName,
@@ -65,14 +68,21 @@ import {
   previewStartupChange,
   settingsViewsOf,
   TOOL_HARD_LIMITS,
+  RUN_TIMEOUT_MS,
   SDK_DATA_LIMITS,
   coerceStateValue,
   permissionCovered,
   runStateReadPermission,
   runStateWritePermission,
+  credentialReadPermission,
   dataReadPermission,
   dataWritePermission,
   dataDeletePermission,
+  CAPABILITY_LIMITS,
+  MODEL_CAPABILITY_NOTICE,
+  NETWORK_CAPABILITY_NOTICE,
+  entryReferencesTimers,
+  mergeBlocklist,
 } from 'humanlike-playbook-schema';
 import type {
   DeclarativeTool,
@@ -131,10 +141,18 @@ import { AuthorizationService, type AuthorizationTarget } from './authorization/
 import { GrantMigrationTracker, type GrantMigrationPreview } from './authorization/migration.ts';
 import { summarizePack } from './packs/diff.ts';
 import { IsolationStore } from './reviewed/isolation.ts';
+import { CapabilityStore, CapabilityUsageStore } from './capability-store.ts';
+import { ResidentStore } from './resident-store.ts';
+import { COMPOSITION_LIMITS } from 'humanlike-playbook-schema';
+import { createCapabilityPortRuntime, type CapabilityPortRuntime } from './reviewed/capability-ports.ts';
+import type { ResolvedEntry } from './reviewed/entry.ts';
+import type { FileManifestEntry } from 'humanlike-playbook-schema';
+import { startResidentSandbox, type ResidentSandboxHandle } from './reviewed/resident-sandbox.ts';
+import { FLOW_CONSENT_FILE, FlowConsentStore } from './reviewed/flow-consent.ts';
 import { TrustStore } from './reviewed/trust.ts';
-import { runReviewed } from './reviewed/isolation.ts';
+import { runReviewed, type ReviewedPorts, type RunReviewedOptions, type RunReviewedResult } from './reviewed/isolation.ts';
 import { resolveReviewedEntry, reviewedContext } from './reviewed/entry.ts';
-import { packCodeToolImplementation, type PackCodeSdkPorts } from './reviewed/pack-tool.ts';
+import { effectivePackTimeoutMs, packCodeToolImplementation, type PackCodeSdkPorts } from './reviewed/pack-tool.ts';
 import { PackDataSpaceStore, DATA_SPACE_DIR_NAME } from './reviewed/data-space.ts';
 import { parseDataOps, parseRunStateProposal, readRunStateSnapshot } from './reviewed/run-state.ts';
 import { contentHashOf } from './reviewed/manifest.ts';
@@ -228,14 +246,22 @@ import {
   maintainHumanizerProfile,
   retentionDaysOf as humanizerRetentionDaysOf,
 } from './implementations/humanizer.ts';
-import { ModuleStateStore, type StateWriteGuard } from './state.ts';
+import {
+  ModuleStateStore,
+  migrateLegacyFamilyState,
+  type ModuleStateRoot,
+  type StateWriteGuard,
+} from './state.ts';
+import { legacyRecoveryFor } from './legacy-family-recovery.ts';
 import { conversationScopeFacts, type ScopeFacts } from './scope.ts';
 import { SUPPRESSION_FILE, TombstoneLedger, deriveTombstoneKey } from './tombstones.ts';
 import { DeletionCascade } from './deletion.ts';
 import { ExportAuditStore } from './export-audit.ts';
+import { PackAuditStore } from './pack-audit.ts';
 import type { DataPlanePort, SuppressionPort } from './data-plane.ts';
 import { decideScope } from 'humanlike-playbook-schema';
 import { RecordIntegrity, resolveIntegrityKey } from './integrity.ts';
+import { CredentialStore, deriveCredentialKey } from './credentials.ts';
 import { INTEGRITY_KEY_FILE } from './integrity.ts';
 import { fingerprintFiles } from './packs/fingerprint.ts';
 import { GuardCanary } from './guard.ts';
@@ -382,6 +408,8 @@ export interface ModuleCodeRun {
   readonly reason?: string;
   readonly notice: string;
   readonly output?: unknown;
+  /** 该模块本次的运行模式（#124）：once 一次调用一个执行环境；resident 常驻实例。 */
+  readonly runMode?: 'once' | 'resident';
 }
 
 export interface HumanlikeRemakeOptions {
@@ -428,6 +456,12 @@ export interface HumanlikeRemakeOptions {
    */
   readonly secret?: (name: string) => string;
   /**
+   * 宿主剩余时间（毫秒，#124）：每次工具调用前现问；未提供或返回 undefined 视为不限，
+   * 返回 ≤0 表示宿主已无剩余时间（不启动包代码）。
+   * 实际时限 = min(宿主剩余, 用户设置 packCodeTimeoutMs, 作者推荐 recommendedTimeoutMs)。
+   */
+  readonly hostRemainingMs?: () => number | undefined;
+  /**
    * 宿主密钥写入（WorldContext.storeSecret）：FFA 配对只在用户显式确认后调用。
    * 缺省时配对面板明确拒绝保存，不假装成功。
    */
@@ -458,6 +492,8 @@ interface PackCodeCall {
   readonly toolRef: ToolRef;
   readonly token?: AuthorizationGrant;
   readonly signal?: AbortSignal;
+  /** 本次调用期预算的联网计数（与普通实现同一份 noteNetwork）：超过本包上限返回拒绝原因。 */
+  readonly noteNetwork?: () => string | undefined;
 }
 
 function toolScope(pack: string, sessionId: string, turn: TurnContext | undefined): ScopeFacts {
@@ -539,6 +575,18 @@ export class HumanlikeRemakeWorld implements World {
   private readonly enablement = new EnablementState();
   /** 记录完整性：台账、队列、回执、计数与基线共用一套密钥。 */
   private readonly integrity: RecordIntegrity;
+  /** 凭据仓（#124）：凭据字段值加密落盘，不进 settings.json。 */
+  private readonly credentialStore: CredentialStore;
+  /** 模型与联网用量台账（#124）：调用次数与字数，不记提示词与返回正文。 */
+  private readonly capabilityUsage: CapabilityUsageStore;
+  /** 常驻实例台账（#124 / #75 §3）：常驻模式记录与壳管理的计时器（可跨重启）。 */
+  private readonly residentStore: ResidentStore;
+  /** 本次启用期存活的常驻实例：键 = 包 id + 内容哈希 + 模块 id。 */
+  private readonly residents = new Map<string, ResidentSandboxHandle>();
+  /** 正在做启用检查、尚未决定是否保留的常驻实例：stop / 新启动也能销毁它们。 */
+  private readonly startingResidents = new Set<ResidentSandboxHandle>();
+  /** 进行中的常驻计时器求值；refresh 串行触发，不重入。 */
+  private residentTickRunning: Promise<void> | undefined;
   /** 密钥来源告警（不含密钥）；start 时写日志，面板也显示。 */
   private readonly integrityWarning: string | undefined;
   /** [WL-GUARD] canary：只观测与计数，不拦任何操作。 */
@@ -561,6 +609,8 @@ export class HumanlikeRemakeWorld implements World {
   private readonly tombstones: TombstoneLedger;
   /** 导出审计：谁、何时、按什么范围导出了什么（不含正文）。 */
   private readonly exportAudit: ExportAuditStore;
+  /** 受审代码工具调用审计（#124）：壳统一生成的结果码、耗时、包与工具标识、回执引用。 */
+  private readonly packAudit: PackAuditStore;
   /** 删除级联：墓碑 + 回执/主动联系历史脱敏。 */
   private readonly deletionCascade: DeletionCascade;
   private readonly implementations: ReadonlyMap<string, RegisteredImplementation>;
@@ -677,6 +727,20 @@ export class HumanlikeRemakeWorld implements World {
     this.integrity = integrity;
     this.receiptDedupeKey = deriveReceiptDedupeKey(resolvedKey.key);
     this.integrityWarning = resolvedKey.warning;
+    // 凭据仓（#124）：子密钥与台账同源派生，域分离；无主密钥时 fail-closed。
+    this.credentialStore = new CredentialStore({
+      dataDir: opts.dataDir,
+      key: deriveCredentialKey(resolvedKey.key, resolvedKey.source),
+      integrity,
+    });
+    this.capabilityUsage = new CapabilityUsageStore(opts.dataDir, {
+      integrity,
+      now: () => this.clock.wallNow(),
+    });
+    this.residentStore = new ResidentStore(opts.dataDir, {
+      integrity,
+      writeGuard: () => this.writerBlocked('resident'),
+    });
     this.guard = new GuardCanary(join(dir, 'guard.json'), {
       integrity,
       now: () => this.clock.wallNow(),
@@ -785,10 +849,17 @@ export class HumanlikeRemakeWorld implements World {
       integrity,
       onWrite: () => this.baseline.noteWrite(['receipts']),
     });
+    // 受审代码审计（#124）：壳统一生成的调用审计，不进基线监测项（每次调用都会改它）。
+    this.packAudit = new PackAuditStore({
+      path: join(dir, 'pack-audit.json'),
+      integrity,
+      now: () => this.clock.wallNow(),
+    });
     this.journal = new OperationJournal({
       receipts: this.receipts,
       clock: this.clock,
       write: (what, phase, body) => this.writeThrough(what, phase, body),
+      packAudit: this.packAudit,
     });
     this.proactive = new ProactiveScheduler({
       ledgerPath: join(dir, 'proactive.json'),
@@ -903,6 +974,10 @@ export class HumanlikeRemakeWorld implements World {
         return fileDigest(join(dir, 'guard.json'));
       case 'isolation':
         return fileDigest(join(dir, 'isolation.json'));
+      case 'capabilities':
+        return fileDigest(join(dir, 'capabilities.json'));
+      case 'flowConsent':
+        return fileDigest(join(dir, FLOW_CONSENT_FILE));
       case 'trust':
         return fileDigest(join(dir, 'reviewed-trust.json'));
       case 'proactive':
@@ -958,10 +1033,14 @@ export class HumanlikeRemakeWorld implements World {
       'receipts.json',
       'guard.json',
       'isolation.json',
+      'capabilities.json',
+      'resident-timers.json',
+      'flow-consent.json',
       'reviewed-trust.json',
       'proactive.json',
       'suppression.json',
       'export-audit.json',
+      'pack-audit.json',
     ];
     for (const name of managed) {
       const read = readJsonFile(join(dir, name));
@@ -1001,6 +1080,36 @@ export class HumanlikeRemakeWorld implements World {
     // 异常期间不把可疑内容签成合法。
     if (snapshot.state !== 'ok') return;
     this.sealLegacyStores(host);
+    // #117：旧家族包状态只在基线已确认（或首次无先前状态）后迁移；异常期间绝不迁移。
+    this.runLegacyFamilyStateMigration(host);
+  }
+
+  /**
+   * #117：把旧家族包状态复制进默认包新键（旧档保留）。
+   * 只在基线已确认处调用（启动时基线正常，或面板确认基线之后）；
+   * 每个写点都复读壳的写权守卫，写权被拒时立即停手且不写完成标记；
+   * 失败只记日志不抛出，不更新 config 或基线，下次启动/确认重试。
+   */
+  private runLegacyFamilyStateMigration(host?: WorldHost): void {
+    try {
+      const result = migrateLegacyFamilyState(this.stateRoot(), this.clock.wallNow(), () =>
+        this.writerBlocked('panel'),
+      );
+      if (result.alreadyMigrated) return;
+      if (result.blocked !== undefined) {
+        host?.log.warn(
+          `人味·重制：旧家族包状态迁移被写权复核中止（已迁移 ${result.migrated.length} 份，不写完成标记，下次重试）：${result.blocked}`,
+        );
+        return;
+      }
+      if (result.migrated.length > 0) {
+        host?.log.info(
+          `人味·重制：旧家族包状态已迁移 ${result.migrated.length} 份到默认包新键（旧档保留）`,
+        );
+      }
+    } catch (error) {
+      host?.log.warn(`人味·重制：旧家族包状态迁移失败（下次启动或确认基线时重试）：${messageOf(error)}`);
+    }
   }
 
   /** 旧的无签名文件：一次性导入并签名；失败只告警，不掩盖原始内容。 */
@@ -1039,6 +1148,8 @@ export class HumanlikeRemakeWorld implements World {
     // 磁盘把 compositionFile 指到有效旧档也要迁移（只有启用扩展的旧档由迁移提示手选）；
     // 已迁移或旧档不存在时 migrateSelection 自己早退，不写盘。
     if (this.host) this.migrateSelection(this.host);
+    // #117：确认基线之后再迁移旧家族包状态（新键缺值时兜底读旧键）；失败只记日志。
+    this.runLegacyFamilyStateMigration(this.host);
     // 接受基线后再读一次磁盘：人工确认后内存、挂载与磁盘必须一致（135-06 / 135-08）。
     // 读不回时不能假装已同步；暂停挂载，等宿主配置可读后再确认。
     const afterAccept = this.syncSelectionFromDisk();
@@ -1322,6 +1433,8 @@ export class HumanlikeRemakeWorld implements World {
     } catch (error) {
       this.host?.log.warn(`人味·重制：时间规则求值失败：${messageOf(error)}`);
     }
+    // 常驻实例的周期计时器（#124 / #75 §3）：到点的计时器调用常驻模块的 run；非阻塞、串行。
+    void this.tickResidents();
     // 每次刷新都让调度器看一眼：有意图、且静默/间隔/额度都允许时才发送。
     this.pumpProactiveInBackground();
     // 附注入队失败或被宿主静默丢弃时，只靠 start 补挂会一直哑到下次重挂：这里补一次。
@@ -1756,8 +1869,10 @@ export class HumanlikeRemakeWorld implements World {
       }
       // 预设策略拦下的工具不算可用能力：全部被拦时整个模块按停用处理，
       // 不登记待确认请求（它不是「没授权」，而是这个预设不提供）。
-      const allowed = module.tools.filter((tool) => toolBlockedByPreset(preset, tool) === undefined);
-      if (module.tools.length > 0 && allowed.length === 0) {
+      // 模型视角下仅流程工具等于不存在：只有它们时模块按纯提示词模块处理。
+      const modelTools = module.tools.filter((tool) => toolCallableBy(tool, 'model'));
+      const allowed = modelTools.filter((tool) => toolBlockedByPreset(preset, tool) === undefined);
+      if (modelTools.length > 0 && allowed.length === 0) {
         disabledModules.add(module.id);
         continue;
       }
@@ -1860,8 +1975,20 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /** 模块状态的根目录：附注渲染与工具执行共用同一处，不各拼一次路径。 */
-  private stateRoot(): string {
-    return join(this.opts.dataDir, DATA_NAMESPACE, 'state');
+  private stateRoot(): ModuleStateRoot {
+    return {
+      directory: join(this.opts.dataDir, DATA_NAMESPACE, 'state'),
+      // 规则(c)：与迁移同一条件，基线已确认（含 acceptBaseline 后）才允许旧档读兜底。
+      allowLegacyRead: () => this.baseline.snapshot().state === 'ok',
+      recoveryFor: (moduleId, name) =>
+        legacyRecoveryFor(
+          moduleId,
+          name,
+          this.tombstones,
+          this.clock.wallNow().getTime(),
+          () => this.baseline.matchesVerifiedItem('suppression'),
+        ),
+    };
   }
 
   /** 数据集合的根目录：与状态分开命名空间，文件名仍以 World id 开头。 */
@@ -1972,15 +2099,68 @@ export class HumanlikeRemakeWorld implements World {
     });
   }
 
+  /** 模型与联网能力允许表（#124）：默认阻断，按「包 id + 哈希」保存；自己的写入同步进基线。 */
+  private capabilityStore(): CapabilityStore {
+    return new CapabilityStore(this.opts.dataDir, {
+      integrity: this.integrity,
+      onWrite: () => this.baseline.noteWrite(['capabilities']),
+    });
+  }
+
+  /**
+   * 模块声明的模型/联网能力与当前允许状态（#124 / #75 §2）。
+   * 声明了但用户未显式允许 → blockedReason 非空，包代码不启动；哈希变化后旧允许自动失效。
+   */
+  private capabilityConsentFor(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    hash: string,
+  ): {
+    readonly declaredNetwork: boolean;
+    readonly declaredModel: boolean;
+    readonly allowedNetwork: boolean;
+    readonly allowedModel: boolean;
+    readonly blockedReason?: string;
+  } {
+    const choice = this.capabilityStore().lookup(pack.playbook.id, hash);
+    const declaredNetwork = (module.network?.length ?? 0) > 0;
+    const declaredModel = module.model === true;
+    const blockedReason =
+      declaredNetwork && !choice.network
+        ? '模块声明了联网能力：默认阻断，需用户在授权面板显式允许'
+        : declaredModel && !choice.model
+          ? '模块声明了模型代理能力：默认阻断，需用户在授权面板显式允许'
+          : undefined;
+    return {
+      declaredNetwork,
+      declaredModel,
+      allowedNetwork: choice.network,
+      allowedModel: choice.model,
+      ...(blockedReason === undefined ? {} : { blockedReason }),
+    };
+  }
+
+  /** 自动流程运行包代码的事前明示表：同样签名保护并同步进基线。 */
+  private flowConsentStore(): FlowConsentStore {
+    return new FlowConsentStore(this.opts.dataDir, {
+      integrity: this.integrity,
+      onWrite: () => this.baseline.noteWrite(['flowConsent']),
+    });
+  }
+
   /**
    * 同包人物档案只读端口：affinity 模块的档案在它自己的命名空间里，
    * 这里只把「按 personId 查一份简报」交给实现，不暴露目录，也不给写入口。
-   * 包内没有绑定 affinity 实现的模块、或它本轮未挂载时不提供端口（实现按没有档案处理）。
+   * 包内没有绑定 affinity 实现的模块、它本轮未挂载、预设拦下它，
+   * 或本会话对 affinity 工具没有可用授权时不提供端口（实现按没有档案处理）。
+   * 授权不看 callers：模块按纯提示词挂载不代表它的档案可被别的工具读取。
    */
   private personProfilePort(
     pack: LoadedPack,
     mounted: ReadonlySet<string>,
+    sessionId: string,
   ): ((person: string) => PersonProfile | null) | undefined {
+    const preset = this.presetOf(pack);
     const module = pack.modules.find(
       (item) =>
         mounted.has(item.id) &&
@@ -1988,7 +2168,9 @@ export class HumanlikeRemakeWorld implements World {
           (tool) =>
             isToolBinding(tool) &&
             (tool.implementation === 'builtin.affinity_lookup' ||
-              tool.implementation === 'builtin.affinity_update'),
+              tool.implementation === 'builtin.affinity_update') &&
+            this.presetBlockReason(pack, tool, preset) === undefined &&
+            this.toolUsable(pack, item, tool, sessionId),
         ),
     );
     if (module === undefined) return undefined;
@@ -2120,24 +2302,26 @@ export class HumanlikeRemakeWorld implements World {
     const noteDataPlane = this.dataPlaneFor(noteFacts, noteFacts.scope.subject ?? 'system');
     const sections: string[] = [];
     for (const module of mountedModulesOfChannel(pack.modules, plan, 'turn_event')) {
+      // 模型视角下仅流程工具等于不存在：只有它们的模块按纯提示词模块处理。
+      const modelTools = module.tools.filter((tool) => toolCallableBy(tool, 'model'));
       // 提供者也是读取：按本批来信所属的会话判定授权，不借用别的会话的常驻授权。
-      const binding = module.tools.find(
+      const binding = modelTools.find(
         (tool) =>
           isToolBinding(tool) &&
           TURN_NOTE_PROVIDERS.has(tool.implementation) &&
           this.toolUsable(pack, module, tool, current.sessionKey),
       );
       // 纯提示词模块没有工具绑定：按「包/模块」找它的附注实现（加载期已对账）。
-      // 只在模块没有任何工具时回退：有工具但都不可用时附注同样不注入（fail-closed）。
+      // 只在模块没有模型可见工具时回退：有工具但都不可用时附注同样不注入（fail-closed）。
       const providerId =
         (binding !== undefined && isToolBinding(binding) ? binding.implementation : undefined) ??
-        (module.tools.length === 0
+        (modelTools.length === 0
           ? TURN_NOTE_MODULE_PROVIDERS.get(`${pack.playbook.id}/${module.id}`)
           : undefined);
       // 仅有其他工具的授权时也要裁剪静态说明。读场景键不授予读取档案的权限。
       const panel = this.modulePanelPort(pack, module);
       const sceneKey = providerId === undefined
-        ? module.tools.map((tool) => isToolBinding(tool) ? TOOL_NOTE_SCENE_KEYS.get(tool.implementation) : undefined)
+        ? modelTools.map((tool) => isToolBinding(tool) ? TOOL_NOTE_SCENE_KEYS.get(tool.implementation) : undefined)
             .find((key) => key !== undefined)
         : TOOL_NOTE_SCENE_KEYS.get(providerId);
       // 场景按最后来信，读取范围仍由整组 senderKeys 和数据面共同约束。
@@ -2234,6 +2418,11 @@ export class HumanlikeRemakeWorld implements World {
     if (binding === undefined) return { ok: false, reason: `模块 ${moduleId} 没有工具 ${toolId}` };
     const toolProblem = toolIdProblem(binding.id);
     if (toolProblem !== undefined) return { ok: false, reason: toolProblem };
+    // 调用方谓词先于授权：模型视角下仅流程工具等于不存在，直接确定失败，
+    // 不登记待确认请求，也不落授权、回执或事件。
+    if (!toolCallableBy(binding, 'model')) {
+      return { ok: false, reason: `工具 ${moduleId}/${toolId} 仅流程可调，模型不能调用` };
+    }
     // 预设策略先于授权：这个预设不提供的能力，不登记待确认请求，也不读数据。
     const presetBlocked = this.presetBlockReason(pack, binding);
     if (presetBlocked !== undefined) return { ok: false, reason: presetBlocked };
@@ -2405,6 +2594,8 @@ export class HumanlikeRemakeWorld implements World {
       // 纯提示词模块没有工具，也要列出来。
       available.push(moduleLineOf(module));
       for (const binding of module.tools) {
+        // 模型视角下仅流程工具等于不存在：清单不列、不进待授权段。
+        if (isFlowOnlyTool(binding)) continue;
         // 预设策略拦下的工具不列、不登记：它不是「待授权」，而是这个预设不提供。
         if (this.presetBlockReason(pack, binding) !== undefined) continue;
         const ref = this.toolRefOf(pack, binding, module);
@@ -2426,6 +2617,8 @@ export class HumanlikeRemakeWorld implements World {
         continue;
       }
       for (const binding of module.tools) {
+        // 模型视角下仅流程工具等于不存在：不进待授权段。
+        if (isFlowOnlyTool(binding)) continue;
         if (this.presetBlockReason(pack, binding) !== undefined) continue;
         const ref = this.toolRefOf(pack, binding, module);
         requestable.push(toolLine(module, binding, false, this.nextModelLevel(binding, ref, sessionId)));
@@ -2695,10 +2888,12 @@ export class HumanlikeRemakeWorld implements World {
     const detail = availability.module.inject.includes('tool_receipt')
       ? modulePromptText(availability.module, pack.files, (item) => this.panelReadsOf(pack, item))
       : undefined;
-    // 同包人物档案端口：只读、按 personId 归一化查询；包内没有 affinity 或它本轮未挂载时为 undefined。
+    // 同包人物档案端口：只读、按 personId 归一化查询；没有已授权且未被预设拦下的
+    // affinity 工具、或它本轮未挂载时为 undefined。
     const personProfile = this.personProfilePort(
       pack,
       new Set(plan.mounted.map((item) => item.id)),
+      session.id,
     );
 
     const dataPlane = this.dataPlaneFor(scopeFacts, scopeFacts.scope.subject ?? 'system');
@@ -2736,6 +2931,7 @@ export class HumanlikeRemakeWorld implements World {
               toolRef: this.toolRefOf(pack, availability.binding, availability.module),
               ...(token === undefined ? {} : { token }),
               ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+              ...(budget === undefined ? {} : { noteNetwork: () => budget.noteNetwork() }),
             }) ?? availability.implementation
           : availability.implementation;
       if (base === undefined) {
@@ -3467,6 +3663,8 @@ export class HumanlikeRemakeWorld implements World {
     // 装订台抽屉：只读文案与快照，加一个转发。转发原样交回本方法，
     // 所以 ledger.refresh 与下面每一道闸都照跑，没有旁路。
     if (isDeskPanel(panel)) return this.invokeDesk(method, args);
+    // 受审代码审计（#124）：只读查看壳生成的 pack.run 调用审计（结果码、耗时、标识、回执引用）。
+    if (panel === RECEIPTS_PANEL && method === 'packAudit') return this.packAuditRpc(args);
     if (panel === RECEIPTS_PANEL) return invokeReceipts(this.receipts, method, args, this.receiptPanel);
     if (panel === PROACTIVE_PANEL) {
       return invokeProactive(
@@ -3546,6 +3744,11 @@ export class HumanlikeRemakeWorld implements World {
       if (entry.refreshAfter) this.refresh();
       return result;
     }
+    // 凭据字段（#124）：面板填写/清除凭据，只回配置状态，值永不回显。
+    if (panel === AUTHORIZATION_PANEL && (method === 'setCredential' || method === 'clearCredential')) {
+      if (method === 'setCredential') return this.setCredentialRpc(args);
+      return this.clearCredentialRpc(args);
+    }
     // 预设与面板偏好由壳自己处理（读写设置文件的 panel 段），不经过授权服务。
     if (panel === AUTHORIZATION_PANEL && PRESET_PANEL_METHODS.has(method)) {
       if (method === 'panel') return this.panelSnapshot();
@@ -3563,6 +3766,12 @@ export class HumanlikeRemakeWorld implements World {
       if (method === 'acceptBaseline') return this.acceptBaselineRpc();
       if (method === 'isolation') return this.isolationSnapshotRpc();
       if (method === 'setIsolation') return this.setIsolationRpc(args);
+      if (method === 'capabilities') return this.capabilitySnapshotRpc();
+      if (method === 'setCapabilities') return this.setCapabilitiesRpc(args);
+      if (method === 'residentTimers') return this.residentTimersRpc();
+      if (method === 'clearResidentTimer') return this.clearResidentTimerRpc(args);
+      if (method === 'flowConsent') return this.flowConsentSnapshotRpc();
+      if (method === 'setFlowConsent') return this.setFlowConsentRpc(args);
       throw new Error(`未知的面板方法：${method}`);
     }
     return this.authorization.invoke(
@@ -4154,7 +4363,7 @@ export class HumanlikeRemakeWorld implements World {
             throw new Error(`模块开关请走授权面板的 setModule：${key}`);
           }
           if (!defaults.has(key)) throw new Error(`未声明的社交面板键：${key}`);
-          this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
+          this.writePanelField(pack, key, value);
           this.refresh();
         },
       },
@@ -4192,7 +4401,7 @@ export class HumanlikeRemakeWorld implements World {
             throw new Error(`模块开关请走授权面板的 setModule：${key}`);
           }
           if (!defaults.has(key)) throw new Error(`未声明的情绪面板键：${key}`);
-          this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
+          this.writePanelField(pack, key, value);
           this.refresh();
         },
       },
@@ -4219,7 +4428,7 @@ export class HumanlikeRemakeWorld implements World {
             throw new Error(`模块开关请走授权面板的 setModule：${key}`);
           }
           if (!defaults.has(key)) throw new Error(`未声明的语料面板键：${key}`);
-          this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
+          this.writePanelField(pack, key, value);
           this.refresh();
         },
       },
@@ -4244,7 +4453,7 @@ export class HumanlikeRemakeWorld implements World {
             throw new Error(`模块开关请走授权面板的 setModule：${key}`);
           }
           if (!defaults.has(key)) throw new Error(`未声明的口风面板键：${key}`);
-          this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
+          this.writePanelField(pack, key, value);
           this.refresh();
         },
       },
@@ -4350,6 +4559,26 @@ export class HumanlikeRemakeWorld implements World {
       const values = this.ledger.panelValues(pack.playbook.id);
       return Object.hasOwn(values, key) ? values[key] : defaults.get(key);
     };
+  }
+
+  /**
+   * 面板值的唯一写入口（家族面板 setPanel 共用）：凭据字段（#124）改写凭据仓
+   * （加密落盘，绝不进 settings.json 明文段），其余字段照旧走面板设置段。
+   */
+  private writePanelField(pack: LoadedPack, key: string, value: unknown): void {
+    if (this.panelDocumentOf(pack).specs[key]?.type === 'credential') {
+      // 空串 / null = 清空（恢复未配置）；其余必须是非空字符串。
+      if (value === null || value === '') {
+        this.credentialStore.clear(pack.playbook.id, key);
+        return;
+      }
+      if (typeof value !== 'string' || value.trim() === '') {
+        throw new Error('凭据必须是非空字符串');
+      }
+      this.credentialStore.set(pack.playbook.id, key, value);
+      return;
+    }
+    this.ledger.setPanelValues(pack.playbook.id, { [key]: value }, this.clock.wallNow());
   }
 
   /**
@@ -4471,6 +4700,20 @@ export class HumanlikeRemakeWorld implements World {
     });
   }
 
+  /** 受审代码审计（#124）：面板只读查看最近条目，新的在前。 */
+  private packAuditRpc(args: unknown[]): unknown {
+    if (args.length > 1) throw new Error('packAudit 只接受一个可选参数 limit');
+    let limit = 20;
+    if (args.length === 1) {
+      const value = args[0];
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 100) {
+        throw new Error('packAudit 的 limit 必须是 1–100 的整数');
+      }
+      limit = value;
+    }
+    return this.packAudit.recent(limit);
+  }
+
   /** 只读 SettingsView 列表：面板字段的 user / default 来源与壳实际有效值。 */
   private settingsViewsRpc(): SettingsView[] {
     const pack = this.requirePack();
@@ -4494,6 +4737,8 @@ export class HumanlikeRemakeWorld implements World {
       explicitModules,
       effectiveModules,
       editable: this.ledger.error() === undefined,
+      // 凭据字段（#124）：只渲染配置状态，值永不回显。
+      credentialConfigured: this.credentialStore.configuredKeys(pack.playbook.id),
     });
   }
 
@@ -4930,7 +5175,9 @@ export class HumanlikeRemakeWorld implements World {
         modulePromptText(module, pack.files, (item) => this.panelReadsOf(pack, item)) ?? '';
       const promptBytes = utf8Length(prompt);
       const promptTokens = Math.round(promptBytes / BYTES_PER_TOKEN);
-      const tools = module.tools.filter((tool) => toolBlockedByPreset(settings.preset, tool) === undefined);
+      const tools = module.tools.filter(
+        (tool) => toolCallableBy(tool, 'model') && toolBlockedByPreset(settings.preset, tool) === undefined,
+      );
       const toolText = tools
         .map((tool) =>
           JSON.stringify({
@@ -5114,6 +5361,40 @@ export class HumanlikeRemakeWorld implements World {
     });
   }
 
+  /**
+   * 凭据字段（#124）：面板填写/清除。接受声明过的 credential 键与非空字符串；
+   * 回执只含配置状态，值永不回显。声明模块凭 B 级授权经 context.credential 读取。
+   */
+  private setCredentialRpc(args: unknown[]): unknown {
+    return this.writePanel((pack) => {
+      const input = args[0];
+      if (!isRecord(input)) throw new Error('setCredential 只接受一个对象参数');
+      const key = input['key'];
+      if (typeof key !== 'string' || this.panelDocumentOf(pack).specs[key]?.type !== 'credential') {
+        throw new Error(`未声明的凭据键：${JSON.stringify(key)}`);
+      }
+      const value = input['value'];
+      if (typeof value !== 'string' || value.trim() === '') {
+        throw new Error('凭据必须是非空字符串');
+      }
+      this.credentialStore.set(pack.playbook.id, key, value);
+      return { key, configured: true, saved: true, text: '凭据已保存（不回显）。' };
+    });
+  }
+
+  /** 清除一条凭据（恢复未配置）。 */
+  private clearCredentialRpc(args: unknown[]): unknown {
+    return this.writePanel((pack) => {
+      const input = args[0];
+      const key = isRecord(input) ? input['key'] : args[0];
+      if (typeof key !== 'string' || this.panelDocumentOf(pack).specs[key]?.type !== 'credential') {
+        throw new Error(`未声明的凭据键：${JSON.stringify(key)}`);
+      }
+      const removed = this.credentialStore.clear(pack.playbook.id, key);
+      return { key, configured: false, removed, text: '凭据已清除。' };
+    });
+  }
+
   /** 面板偏好写入：只接受声明的键与合法值；保存后立即重算前缀与挂载。 */
   private setPanelValueRpc(args: unknown[]): unknown {
     return this.writePanel((pack) => {
@@ -5199,10 +5480,21 @@ export class HumanlikeRemakeWorld implements World {
   private async runPackModuleCode(): Promise<void> {
     this.codeBatch = undefined;
     const pack = this.packState.ok ? this.packState.pack : undefined;
-    if (pack === undefined) return;
+    if (pack === undefined) {
+      // 没有挂载的包：按换包 / 停用处理，销毁全部常驻实例并清掉台账（写权不在时跳过写盘）。
+      this.tryClearAllResidents();
+      this.disposeAllResidents();
+      return;
+    }
     const withCode = pack.modules.filter((module) => module.code !== undefined);
-    if (withCode.length === 0) return;
+    if (withCode.length === 0) {
+      // 没有带代码的模块：常驻台账与实例一并清空（换包 / 停用即销毁）。
+      this.tryClearAllResidents();
+      this.disposeAllResidents();
+      return;
+    }
 
+    const packId = pack.playbook.id;
     const hash = this.packContentHash(pack);
     const batch = { hash, runs: [] as ModuleCodeRun[] };
     this.codeBatch = batch;
@@ -5210,15 +5502,45 @@ export class HumanlikeRemakeWorld implements World {
     const files = manifestEntriesOf([...pack.files].map(([path, text]) => ({ path, text })));
     const defaults = panelDefaults(pack.files, pack.playbook.panel);
     const preset = this.presetOf(pack);
+    // 换包或包内容变化：其余包的常驻记录、计时器与实例全部销毁（换包即销毁）。
+    try {
+      this.residentStore.retainOnly(packId, hash);
+    } catch {
+      // 写权不在本世界：不写台账；照常按当前包继续（实例建立时会再核写权）。
+    }
+    for (const [key, handle] of [...this.residents]) {
+      if (!key.startsWith(`${packId}\u0000${hash}\u0000`)) {
+        handle.destroy();
+        this.residents.delete(key);
+      }
+    }
     const runs: ModuleCodeRun[] = [];
     for (const module of withCode) {
       // 上一次 await 期间用户可能已经换包、停用或重选级别。旧批次不再启动下一个模块。
       if (batch !== this.codeBatch) return;
-      const lookup = store.lookup(pack.playbook.id, hash);
+      const lookup = store.lookup(packId, hash);
       const file = module.code ?? '';
+      const dropResident = (): void => {
+        this.destroyResidentModule(packId, hash, module.id);
+      };
+      // 模型与联网（#124）：声明了能力但用户尚未显式允许 → 默认阻断，不加载代码。
+      const consent = this.capabilityConsentFor(pack, module, hash);
+      if (consent.blockedReason !== undefined) {
+        dropResident();
+        runs.push({
+          moduleId: module.id,
+          file,
+          level: lookup.level,
+          ran: false,
+          reason: `${consent.blockedReason}：不加载代码（在授权面板显式允许后，下一次 start 或保存隔离级别/能力时再运行）`,
+          notice: isolationNotice(lookup.level),
+        });
+        continue;
+      }
       // 与挂载计划同一个启用判据：停用（或台账不可读）就不进入加载流程。
       const disabled = this.moduleDisabledReason(pack, module, defaults, preset);
       if (disabled !== undefined) {
+        dropResident();
         runs.push({
           moduleId: module.id,
           file,
@@ -5230,6 +5552,7 @@ export class HumanlikeRemakeWorld implements World {
         continue;
       }
       if (lookup.needsPrompt) {
+        dropResident();
         runs.push({
           moduleId: module.id,
           file,
@@ -5242,6 +5565,7 @@ export class HumanlikeRemakeWorld implements World {
       }
       const resolved = resolveReviewedEntry(pack.dir, file, { kind: 'code' });
       if (!resolved.ok) {
+        dropResident();
         runs.push({
           moduleId: module.id,
           file,
@@ -5252,24 +5576,480 @@ export class HumanlikeRemakeWorld implements World {
         });
         continue;
       }
-      const result = await runReviewed({
-        level: lookup.level,
-        entry: resolved.entry,
-        packDir: pack.dir,
-        files,
-        context: reviewedContext(this.panelReadsOf(pack, module) ?? {}),
-      });
-      runs.push({
-        moduleId: module.id,
-        file,
-        level: lookup.level,
-        ran: result.ran,
-        ...(result.ran ? {} : { reason: result.reason }),
-        notice: result.notice,
-        ...(result.ran ? { output: result.output } : {}),
-      });
+      const runMode = this.runModeOf(pack, module, hash);
+      if (runMode === 'resident') {
+        const result = await this.establishResident(
+          pack,
+          module,
+          hash,
+          lookup.level,
+          resolved.entry,
+          files,
+          batch,
+        );
+        if (batch !== this.codeBatch) return;
+        runs.push({
+          moduleId: module.id,
+          file,
+          level: lookup.level,
+          ran: result.ran,
+          ...(result.ran ? {} : { reason: result.reason }),
+          notice: result.notice,
+          ...(result.ran ? { output: result.output } : {}),
+          runMode: 'resident',
+        });
+      } else {
+        this.destroyResidentModule(packId, hash, module.id);
+        const result = await runReviewed({
+          level: lookup.level,
+          entry: resolved.entry,
+          packDir: pack.dir,
+          files,
+          context: reviewedContext(this.panelReadsOf(pack, module) ?? {}),
+        });
+        if (batch !== this.codeBatch) return;
+        runs.push({
+          moduleId: module.id,
+          file,
+          level: lookup.level,
+          ran: result.ran,
+          ...(result.ran ? {} : { reason: result.reason }),
+          notice: result.notice,
+          ...(result.ran ? { output: result.output } : {}),
+          runMode: 'once',
+        });
+      }
     }
     batch.runs = runs;
+  }
+
+  /* ── 常驻实例与常驻计时器（#124 / #75 §3） ─────────────────────── */
+
+  private residentKey(packId: string, hash: string, moduleId: string): string {
+    return `${packId}\u0000${hash}\u0000${moduleId}`;
+  }
+
+  /** 未声明 run 时按入口代码是否引用常驻计时器端口判定（用了按常驻，否则一次性）。 */
+  private moduleReferencesTimers(pack: LoadedPack, module: ModuleManifest): boolean {
+    if (module.code === undefined) return false;
+    const source = pack.files.get(module.code);
+    if (source === undefined) return false;
+    // 判定的单一来源在 schema（安装预览的常驻警告与这里共用同一条正则）。
+    return entryReferencesTimers(source);
+  }
+
+  private runModeOf(pack: LoadedPack, module: ModuleManifest, hash: string): 'once' | 'resident' {
+    if (module.run === 'once') return 'once';
+    if (module.run === 'resident') return 'resident';
+    if (module.code === undefined) return 'once';
+    if (this.residentStore.isResident(pack.playbook.id, hash, module.id)) return 'resident';
+    return this.moduleReferencesTimers(pack, module) ? 'resident' : 'once';
+  }
+
+  /**
+   * 组装一次调用 / 常驻实例可用的端口运行时：联网 / 模型只在声明且获准时挂载；
+   * 常驻计时器只给常驻模式（options.timers）。计量写入用量台账。
+   */
+  private buildPortRuntime(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    hash: string,
+    options: {
+      readonly timers: boolean;
+      readonly noteNetwork?: () => string | undefined;
+    },
+  ): CapabilityPortRuntime | undefined {
+    const packId = pack.playbook.id;
+    const consent = this.capabilityConsentFor(pack, module, hash);
+    const noteNetwork = options.noteNetwork;
+    const capabilityFetch: FetchPort = (url, init) => {
+      const over = noteNetwork?.();
+      if (over !== undefined) throw new Error(over);
+      return this.fetchPort(url, init);
+    };
+    const network =
+      consent.declaredNetwork && consent.allowedNetwork
+        ? {
+            hosts: module.network ?? [],
+            fetch: capabilityFetch,
+            ...(this.opts.resolveHost === undefined ? {} : { resolve: this.opts.resolveHost }),
+            blocklist: mergeBlocklist(this.opts.cfg.networkBlocklist),
+          }
+        : undefined;
+    const model =
+      consent.declaredModel && consent.allowedModel
+        ? { cognition: () => this.host?.cognition }
+        : undefined;
+    const timers = options.timers
+      ? {
+          set: async (id: string, everyMs: number): Promise<unknown> =>
+            this.residentStore.setTimer(packId, hash, module.id, id, everyMs, this.clock.wallNow().getTime()),
+          cancel: async (id: string): Promise<unknown> =>
+            this.residentStore.cancelTimer(packId, hash, module.id, id),
+          list: async (): Promise<unknown> => this.residentStore.listTimers(packId, hash, module.id),
+        }
+      : undefined;
+    if (network === undefined && model === undefined && timers === undefined) return undefined;
+    return createCapabilityPortRuntime({
+      ...(network === undefined ? {} : { network }),
+      ...(model === undefined ? {} : { model }),
+      ...(timers === undefined ? {} : { timers }),
+      // 每次派发前重读当前允许：运行中途撤销后，后续调用不得再发出。
+      consent: (port) => {
+        const latest = this.capabilityStore().lookup(packId, hash);
+        return port === 'network' ? latest.network : latest.model;
+      },
+      onUsage: (delta) => {
+        try {
+          this.capabilityUsage.add(packId, delta);
+        } catch {
+          // 用量台账写失败不影响工具结果。
+        }
+      },
+    });
+  }
+
+  private portsOfRuntime(runtime: CapabilityPortRuntime | undefined): ReviewedPorts | undefined {
+    if (runtime === undefined) return undefined;
+    const { network, model, timers } = runtime.spec;
+    if (!network && !model && !timers) return undefined;
+    return { network, model, timers, call: runtime.call };
+  }
+
+  /**
+   * 建立常驻实例并调用一次 run({panel}) 作为启用检查：
+   * - declared `run: resident`、入口引用常驻端口、或台账已有常驻记录 → 保留实例；
+   * - 否则销毁（按一次性模块处理，工具调用每次新建执行环境）。
+   * 实例在停用 / 换包 / 崩溃 / 超时 / 取消时销毁并清掉该模块的计时器（重启重新来）。
+   */
+  private async establishResident(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    hash: string,
+    level: 'worker' | 'subprocess' | 'block',
+    entry: ResolvedEntry,
+    files: readonly FileManifestEntry[],
+    batchRef: { readonly hash: string; readonly runs: ModuleCodeRun[] },
+  ): Promise<RunReviewedResult> {
+    const packId = pack.playbook.id;
+    const moduleId = module.id;
+    this.disposeResident(this.residentKey(packId, hash, moduleId));
+    const notice = isolationNotice(level);
+    if (level === 'block') {
+      this.tryClearResidentModule(packId, hash, moduleId);
+      return { ran: false, reason: '隔离级别为阻断：不加载常驻实例', notice };
+    }
+    const runtime = this.buildPortRuntime(pack, module, hash, {
+      timers: true,
+      // 后台启用的联网与工具调用同样有每次 8 次上限；用独立预算，不重置在途工具调用的计数。
+      noteNetwork: this.backgroundNetworkBudget(),
+    });
+    const ports = this.portsOfRuntime(runtime);
+    const started = startResidentSandbox({ level, entry, packDir: pack.dir, files });
+    if (!started.ok) {
+      this.tryClearResidentModule(packId, hash, moduleId);
+      return { ran: false, reason: started.reason, notice: started.notice };
+    }
+    const sandbox = started.sandbox;
+    this.startingResidents.add(sandbox);
+    let result: RunReviewedResult;
+    try {
+      result = await sandbox.invoke({
+        context: reviewedContext(this.panelReadsOf(pack, module) ?? {}),
+        ...(ports === undefined ? {} : { ports }),
+      });
+    } catch (error) {
+      sandbox.destroy();
+      this.tryClearResidentModule(packId, hash, moduleId);
+      return { ran: false, reason: `常驻实例调用失败：${messageOf(error)}`, notice };
+    } finally {
+      this.startingResidents.delete(sandbox);
+    }
+    if (this.codeBatch !== batchRef) {
+      // 被更新的启动取代或世界已 stop：旧启动不得清理共享台账（新启动或跨重启还要用）。
+      sandbox.destroy();
+      return result;
+    }
+    if (!sandbox.alive) {
+      sandbox.destroy();
+      this.tryClearResidentModule(packId, hash, moduleId);
+      return result;
+    }
+    const declaredResident = module.run === 'resident';
+    const referenced = module.run === undefined && this.moduleReferencesTimers(pack, module);
+    const previouslyResident = this.residentStore.isResident(packId, hash, moduleId);
+    const keep = declaredResident || referenced || previouslyResident;
+    if (!keep) {
+      sandbox.destroy();
+      this.tryClearResidentModule(packId, hash, moduleId);
+      return result;
+    }
+    if (!previouslyResident) {
+      try {
+        this.residentStore.markResident(packId, hash, moduleId);
+      } catch (error) {
+        sandbox.destroy();
+        return { ran: false, reason: `常驻台账写入被拒：${messageOf(error)}`, notice };
+      }
+    }
+    this.residents.set(this.residentKey(packId, hash, moduleId), sandbox);
+    return result;
+  }
+
+  /** 工具调用走常驻实例：同一实例复用模块级内存；实例缺失 / 已销毁按执行前确定失败。 */
+  private async invokeResident(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    options: RunReviewedOptions,
+  ): Promise<RunReviewedResult> {
+    const packId = pack.playbook.id;
+    const hash = this.packContentHash(pack);
+    const key = this.residentKey(packId, hash, module.id);
+    const handle = this.residents.get(key);
+    if (handle === undefined || !handle.alive) {
+      if (handle !== undefined) this.destroyResidentModule(packId, hash, module.id);
+      return {
+        ran: false,
+        reason: '常驻实例未建立或已销毁（崩溃 / 超时 / 取消）：等待下一次启动或保存隔离级别时重新建立',
+        notice: isolationNotice(options.level),
+        notStarted: true,
+      };
+    }
+    if (handle.level !== options.level) {
+      this.destroyResidentModule(packId, hash, module.id);
+      return {
+        ran: false,
+        reason: '隔离级别已变化：常驻实例已销毁，等待下一次启动或保存隔离级别时重新建立',
+        notice: isolationNotice(options.level),
+        notStarted: true,
+      };
+    }
+    const result = await handle.invoke({
+      context: options.context,
+      ...(options.dataPort === undefined ? {} : { dataPort: options.dataPort }),
+      ...(options.ports === undefined ? {} : { ports: options.ports }),
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+    // 只有本次调用自己导致实例销毁（超时 / 取消 / 超限 / 崩溃：map 中仍登记着该实例）时才清台账；
+    // stop() 与重建销毁的实例同样会 alive=false，但那是外部销毁——计时器台账跨重启保留（#159 P1）。
+    if (!handle.alive && this.residents.get(key) === handle) {
+      this.destroyResidentModule(packId, hash, module.id);
+    }
+    return result;
+  }
+
+  private disposeResident(key: string): void {
+    const handle = this.residents.get(key);
+    if (handle === undefined) return;
+    handle.destroy();
+    this.residents.delete(key);
+  }
+
+  private disposeAllResidents(): void {
+    for (const handle of this.residents.values()) handle.destroy();
+    this.residents.clear();
+    for (const handle of this.startingResidents) handle.destroy();
+    this.startingResidents.clear();
+  }
+
+  /** 后台一次调用（启用检查 / 单次计时器触发）的联网预算：与工具调用同上限，互不重置计数。 */
+  private backgroundNetworkBudget(): () => string | undefined {
+    let count = 0;
+    return () => {
+      count += 1;
+      return count > COMPOSITION_LIMITS.maxNetworkCalls
+        ? `常驻后台联网次数超过壳上限 ${COMPOSITION_LIMITS.maxNetworkCalls}`
+        : undefined;
+    };
+  }
+
+  private tryClearResidentModule(packId: string, hash: string, moduleId: string): void {
+    try {
+      this.residentStore.clearModule(packId, hash, moduleId);
+    } catch {
+      // 写权不在本世界：后台清理不得抛出，也不覆盖台账。
+    }
+  }
+
+  private tryClearAllResidents(): void {
+    try {
+      this.residentStore.clearAll();
+    } catch {
+      // 写权不在本世界：后台清理不得抛出。
+    }
+  }
+
+  private destroyResidentModule(packId: string, hash: string, moduleId: string): void {
+    this.disposeResident(this.residentKey(packId, hash, moduleId));
+    this.tryClearResidentModule(packId, hash, moduleId);
+  }
+
+  /**
+   * 触发到期的常驻计时器（由 refresh 的非阻塞调用驱动；也可直接 await 用于测试）。
+   * 串行不重入；每轮触发一个到期计时器并推进其 nextAt（错过多次只补一次）。
+   */
+  tickResidents(): Promise<void> {
+    if (this.residentTickRunning !== undefined) return this.residentTickRunning;
+    const running = this.processDueResidentTimers()
+      .catch((error) => {
+        this.host?.log.warn(`人味·重制：常驻计时器求值失败：${messageOf(error)}`);
+      })
+      .finally(() => {
+        if (this.residentTickRunning === running) this.residentTickRunning = undefined;
+      });
+    this.residentTickRunning = running;
+    return running;
+  }
+
+  private residentFireBlockedReason(
+    pack: LoadedPack,
+    module: ModuleManifest,
+    hash: string,
+    handle: ResidentSandboxHandle,
+    defaults: ReadonlyMap<string, unknown>,
+    preset: PresetName,
+  ): string | undefined {
+    if (!this.packState.ok || this.packContentHash(this.packState.pack) !== hash) return '包或内容已变化';
+    const lookup = this.isolationStore().lookup(pack.playbook.id, hash);
+    if (lookup.level === 'block' || lookup.needsPrompt) return '当前隔离级别为阻断或未确认';
+    if (lookup.level !== handle.level) return '隔离级别已变化';
+    const consent = this.capabilityConsentFor(pack, module, hash);
+    if (consent.blockedReason !== undefined) return consent.blockedReason;
+    const disabled = this.moduleDisabledReason(pack, module, defaults, preset);
+    if (disabled !== undefined) return disabled;
+    return undefined;
+  }
+
+  private async processDueResidentTimers(): Promise<void> {
+    for (;;) {
+      // 写权不在本世界：后台不触发计时器、不写台账，等写权恢复后再继续。
+      if (this.writerBlocked('resident') !== undefined) return;
+      const pack = this.packState.ok ? this.packState.pack : undefined;
+      if (pack === undefined) {
+        // 没有挂载的包：按换包 / 停用处理，销毁全部常驻实例并清掉台账。
+        this.tryClearAllResidents();
+        this.disposeAllResidents();
+        return;
+      }
+      const packId = pack.playbook.id;
+      const hash = this.packContentHash(pack);
+      try {
+        this.residentStore.retainOnly(packId, hash);
+      } catch {
+        return;
+      }
+      for (const [key, handle] of [...this.residents]) {
+        if (!key.startsWith(`${packId}\u0000${hash}\u0000`)) {
+          handle.destroy();
+          this.residents.delete(key);
+        }
+      }
+      const nowMs = this.clock.wallNow().getTime();
+      const defaults = panelDefaults(pack.files, pack.playbook.panel);
+      const preset = this.presetOf(pack);
+      let fired = false;
+      // 先核对每个常驻实例的现行资格：停用、撤销能力 / 隔离或打包变化即销毁实例与计时器。
+      for (const module of pack.modules) {
+        if (module.code === undefined) continue;
+        const key = this.residentKey(packId, hash, module.id);
+        const handle = this.residents.get(key);
+        if (handle === undefined) continue;
+        const blocked = this.residentFireBlockedReason(pack, module, hash, handle, defaults, preset);
+        if (blocked !== undefined) {
+          this.destroyResidentModule(packId, hash, module.id);
+          this.host?.log.warn(`人味·重制：常驻模块 ${module.id} 已销毁（${blocked}），计时器一并清除`);
+          fired = true;
+        }
+      }
+      if (fired) continue;
+      for (const module of pack.modules) {
+        if (module.code === undefined) continue;
+        const key = this.residentKey(packId, hash, module.id);
+        const handle = this.residents.get(key);
+        if (handle === undefined) continue;
+        const due = this.residentStore
+          .listTimers(packId, hash, module.id)
+          .filter((timer) => timer.nextAt <= nowMs)
+          .sort((a, b) => a.nextAt - b.nextAt || a.id.localeCompare(b.id))[0];
+        if (due === undefined) continue;
+        const blocked = this.residentFireBlockedReason(pack, module, hash, handle, defaults, preset);
+        if (blocked !== undefined) {
+          this.destroyResidentModule(packId, hash, module.id);
+          this.host?.log.warn(
+            `人味·重制：常驻模块 ${module.id} 的计时器 ${due.id} 未触发（${blocked}），常驻实例与计时器已销毁`,
+          );
+          fired = true;
+          break;
+        }
+        const runtime = this.buildPortRuntime(pack, module, hash, {
+          timers: true,
+          noteNetwork: this.backgroundNetworkBudget(),
+        });
+        const ports = this.portsOfRuntime(runtime);
+        const timeoutMs = effectivePackTimeoutMs({
+          userMs: this.packCodeTimeoutMs(),
+          ...(module.recommendedTimeoutMs === undefined
+            ? {}
+            : { recommendedMs: module.recommendedTimeoutMs }),
+        });
+        let result: RunReviewedResult;
+        try {
+          const base = reviewedContext(this.panelReadsOf(pack, module) ?? {});
+          result = await handle.invoke({
+            context: { ...base, timer: { id: due.id } },
+            ...(ports === undefined ? {} : { ports }),
+            timeoutMs,
+            // 排队轮到真正开始前再核一次资格与写权（可能在队列里等过一段）。
+            beforeStart: () => {
+              const blockedNow = this.residentFireBlockedReason(
+                pack,
+                module,
+                hash,
+                handle,
+                panelDefaults(pack.files, pack.playbook.panel),
+                this.presetOf(pack),
+              );
+              if (blockedNow !== undefined) return `常驻计时器未启动：${blockedNow}`;
+              const gate = this.writerBlocked('resident');
+              if (gate !== undefined) return `常驻计时器未启动：写权不在本世界（${gate}）`;
+              return undefined;
+            },
+          });
+        } catch (error) {
+          result = { ran: false, reason: `常驻计时器调用失败：${messageOf(error)}`, notice: isolationNotice(handle.level) };
+        }
+        // 求值期间世界已停止：实例随 stop 销毁，但计时器台账保留（跨重启），不再清理也不再推进。
+        if (this.host === undefined) return;
+        if (!handle.alive) {
+          this.destroyResidentModule(packId, hash, module.id);
+          this.host?.log.warn(
+            `人味·重制：常驻模块 ${module.id} 在计时器 ${due.id} 运行时被销毁${result.ran ? '' : `：${result.reason}`}`,
+          );
+          fired = true;
+          break;
+        }
+        if (!result.ran) {
+          this.host?.log.warn(`人味·重制：常驻模块 ${module.id} 的计时器 ${due.id} 运行失败：${result.reason}`);
+        }
+        // 回调可能已经改了同一个计时器（set 新周期）或取消它：只推进仍然是触发时那一条的登记。
+        const current = this.residentStore
+          .listTimers(packId, hash, module.id)
+          .find((timer) => timer.id === due.id);
+        if (current !== undefined && current.everyMs === due.everyMs && current.nextAt === due.nextAt) {
+          const afterMs = this.clock.wallNow().getTime();
+          const steps = Math.max(1, Math.floor((afterMs - due.nextAt) / due.everyMs) + 1);
+          try {
+            this.residentStore.advanceTimer(packId, hash, module.id, due.id, due.nextAt + steps * due.everyMs);
+          } catch {
+            return;
+          }
+        }
+        fired = true;
+        break;
+      }
+      if (!fired) return;
+    }
   }
 
   /**
@@ -5290,6 +6070,47 @@ export class HumanlikeRemakeWorld implements World {
     if (codeFile === undefined) return undefined;
     const described = binding.input?.['description'];
     const sdk = runtime === undefined ? undefined : this.packCodeSdkPorts(pack, module, binding, runtime);
+    // 凭据交付（#124/#75）：读取需 B 级授权（credential.read.<模块>），由调用级别与
+    // 工具声明核对；未授权时 preflight 确定失败，凭据不进上下文。
+    const credentialKeys = module.credentials ?? [];
+    const credentialAllowed =
+      credentialKeys.length === 0 ||
+      (runtime !== undefined &&
+        permissionCovered(binding.permissions, credentialReadPermission(module.id)) &&
+        LEVEL_POLICY[runtime.level].rank >= LEVEL_POLICY.B.rank);
+    const credentialSupply =
+      credentialKeys.length === 0
+        ? undefined
+        : {
+            keys: credentialKeys,
+            allowed: credentialAllowed,
+            reason: `未授权：凭据读取需要 ${credentialReadPermission(module.id)}（B 级，授权面板确认一次，启用期内有效）`,
+            read: () =>
+              Object.fromEntries(
+                credentialKeys
+                  .map((key) => [key, this.credentialStore.get(pack.playbook.id, key)] as const)
+                  .filter((entry): entry is [string, string] => entry[1] !== undefined),
+              ),
+            // 回执脱敏用该包全部已配置凭据（#159 P1）：不只本次获准的键——撤销授权后
+            // 模块内存里留存的旧值回显时也要被脱敏。
+            redactValues: () =>
+              Object.fromEntries(
+                Object.keys(this.credentialStore.configuredKeys(pack.playbook.id))
+                  .map((key) => [key, this.credentialStore.get(pack.playbook.id, key)] as const)
+                  .filter((entry): entry is [string, string] => entry[1] !== undefined),
+              ),
+          };
+    // 模型与联网（#124 / #75 §2）与常驻计时器（§3）：默认阻断；声明且允许 / 常驻时才挂载对应端口。
+    const packId = pack.playbook.id;
+    const contentHash = this.packContentHash(pack);
+    const consent = this.capabilityConsentFor(pack, module, contentHash);
+    const modelAvailable = this.host?.cognition !== undefined;
+    const runMode = this.runModeOf(pack, module, contentHash);
+    // 能力端口的联网请求与普通实现共用同一份调用期预算（每包最多 8 次），超限拒绝。
+    const runtimePorts = this.buildPortRuntime(pack, module, contentHash, {
+      timers: runMode === 'resident',
+      ...(runtime?.noteNetwork === undefined ? {} : { noteNetwork: runtime.noteNetwork }),
+    });
     return packCodeToolImplementation({
       toolId: binding.id,
       description:
@@ -5300,11 +6121,42 @@ export class HumanlikeRemakeWorld implements World {
       codeFile,
       files: manifestEntriesOf([...pack.files].map(([path, text]) => ({ path, text }))),
       panel: this.panelReadsOf(pack, module) ?? {},
+      ...(credentialSupply === undefined ? {} : { credential: credentialSupply }),
+      capabilities: {
+        declaredNetwork: consent.declaredNetwork,
+        declaredModel: consent.declaredModel,
+        allowedNetwork: consent.allowedNetwork,
+        allowedModel: consent.allowedModel,
+        modelAvailable,
+        ...(runtimePorts === undefined ? {} : { runtime: runtimePorts }),
+      },
       limits: toolLimitsOf(module.toolLimits),
       isolation: () =>
         this.isolationStore().lookup(pack.playbook.id, this.packContentHash(pack)),
+      timeout: {
+        userMs: this.packCodeTimeoutMs(),
+        ...(module.recommendedTimeoutMs === undefined
+          ? {}
+          : { recommendedMs: module.recommendedTimeoutMs }),
+        ...(this.opts.hostRemainingMs === undefined
+          ? {}
+          : { hostRemainingMs: this.opts.hostRemainingMs }),
+      },
+      ...(runtime?.signal === undefined ? {} : { signal: runtime.signal }),
       ...(sdk === undefined ? {} : { sdk }),
+      // 常驻模块（#124 / #75 §3）：工具调用交给同一常驻实例复用；一次性模块走 runReviewed。
+      ...(runMode === 'resident'
+        ? { runner: (options: RunReviewedOptions) => this.invokeResident(pack, module, options) }
+        : {}),
     });
+  }
+
+  /** 用户设置的 pack.run 运行时限（毫秒，壳配置即时读取）；非法值退回默认 10 秒。 */
+  private packCodeTimeoutMs(): number {
+    const configured = this.opts.cfg.packCodeTimeoutMs;
+    return typeof configured === 'number' && Number.isFinite(configured) && configured > 0
+      ? Math.min(60_000, Math.max(100, Math.floor(configured)))
+      : RUN_TIMEOUT_MS.defaultMs;
   }
 
   /**
@@ -5578,6 +6430,117 @@ export class HumanlikeRemakeWorld implements World {
   }
 
   /**
+   * 常驻计时器面板可见性（#159 P1-3）：列出全部常驻计时器（包 / 模块 / id / 周期 / 下次到点）。
+   * 只读；后台自动运行的计划在这里全部可见，不依赖包当前是否挂载。
+   */
+  private residentTimersRpc() {
+    return { timers: this.residentStore.snapshotTimers() };
+  }
+
+  /**
+   * 一键清除常驻计时器（#159 P1-3）：面板删除指定包 / 模块 / id 的计时器。
+   * 台账有签名与写权闸保护；清除后到点不再触发，常驻实例本身不受影响。
+   */
+  private clearResidentTimerRpc(args: unknown[]): unknown {
+    const input = args[0];
+    if (!isRecord(input)) throw new Error('clearResidentTimer 只接受一个对象参数');
+    const packId = input['packId'];
+    const moduleId = input['moduleId'];
+    const id = input['id'];
+    if (typeof packId !== 'string' || typeof moduleId !== 'string' || typeof id !== 'string') {
+      throw new Error('clearResidentTimer 需要 { packId, moduleId, id } 三个字符串');
+    }
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    if (pack === undefined || pack.playbook.id !== packId) {
+      throw new Error(`包未挂载或不匹配：${packId}`);
+    }
+    const hash = this.packContentHash(pack);
+    const removed = this.residentStore.cancelTimer(packId, hash, moduleId, id);
+    return { packId, moduleId, id, removed };
+  }
+
+  /**
+   * 模型与联网能力（#124 / #75 §2）：当前包的能力声明、用户允许状态、壳固定说明与上限。
+   * 只读；没有任何包时 pack 为 null。声明了能力的模块默认阻断，显式允许后才生效。
+   */
+  private capabilitySnapshotRpc() {
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    const notices = { network: NETWORK_CAPABILITY_NOTICE, model: MODEL_CAPABILITY_NOTICE };
+    const limits = {
+      networkTimeoutMs: CAPABILITY_LIMITS.networkTimeoutMs,
+      networkMaxResponseBytes: CAPABILITY_LIMITS.networkMaxResponseBytes,
+      networkMaxRequestBytes: CAPABILITY_LIMITS.networkMaxRequestBytes,
+      modelMaxCallsPerRun: CAPABILITY_LIMITS.modelMaxCallsPerRun,
+      modelMaxRequestCharsPerRun: CAPABILITY_LIMITS.modelMaxRequestCharsPerRun,
+      modelMaxResponseCharsPerRun: CAPABILITY_LIMITS.modelMaxResponseCharsPerRun,
+    };
+    if (pack === undefined) {
+      return { pack: null, declarations: [], choice: null, notices, limits, usage: null, modelAvailable: false };
+    }
+    const hash = this.packContentHash(pack);
+    const declarations = pack.modules
+      .filter((module) => (module.network?.length ?? 0) > 0 || module.model === true)
+      .map((module) => ({
+        moduleId: module.id,
+        ...(module.network === undefined || module.network.length === 0 ? {} : { network: module.network }),
+        ...(module.model === true ? { model: true } : {}),
+      }));
+    const usage = this.capabilityUsage.get(pack.playbook.id) ?? {
+      networkCalls: 0,
+      modelCalls: 0,
+      modelRequestChars: 0,
+      modelResponseChars: 0,
+    };
+    return {
+      pack: { id: pack.playbook.id, version: pack.playbook.version, hash },
+      declarations,
+      choice: this.capabilityStore().lookup(pack.playbook.id, hash),
+      notices,
+      limits,
+      usage,
+      modelAvailable: this.host?.cognition !== undefined,
+    };
+  }
+
+  /**
+   * 用户显式允许/撤销联网或模型能力：按「包 id + 内容哈希」保存，旧允许随哈希变化失效。
+   * 保存后重跑一次模块代码检查（仍只给 panel，不挂载能力端口），并返回最新快照。
+   */
+  private async setCapabilitiesRpc(args: unknown[]): Promise<unknown> {
+    const input = args[0];
+    if (!isRecord(input)) throw new Error('setCapabilities 只接受一个对象参数');
+    const allowRaw = input['allow'];
+    if (!isRecord(allowRaw)) {
+      throw new Error('setCapabilities 需要 allow 对象：{ network?: boolean, model?: boolean }');
+    }
+    const keys = Object.keys(allowRaw);
+    if (keys.length === 0 || keys.some((key) => key !== 'network' && key !== 'model')) {
+      throw new Error('allow 只接受 network 与 model 两个布尔开关');
+    }
+    const allow: { network?: boolean; model?: boolean } = {};
+    for (const key of keys) {
+      const value = allowRaw[key];
+      if (typeof value !== 'boolean') throw new Error(`allow.${key} 必须是布尔值`);
+      if (key === 'network') allow.network = value;
+      else allow.model = value;
+    }
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    if (pack === undefined) throw new Error('没有启用的包，无法保存能力允许');
+    const hash = this.packContentHash(pack);
+    // 保存可能改变模块加载与能力挂载，必须确认用户看到的就是这一份包。
+    if (input['packId'] !== pack.playbook.id || input['hash'] !== hash) {
+      throw new Error('无法确认当前包与面板显示的内容一致，请重新读取能力声明后再保存');
+    }
+    const blocked = this.writerBlocked('panel');
+    if (blocked !== undefined) throw new Error(`能力允许保存被拒：${blocked}`);
+    this.capabilityStore().choose(pack.playbook.id, hash, allow);
+    await this.runPackModuleCode();
+    const current = this.capabilitySnapshotRpc();
+    if (current.pack?.hash !== hash) throw new Error('包或允许状态已变化，请重新读取能力声明');
+    return { ...current, saved: true };
+  }
+
+  /**
    * 用户选择隔离级别：按包 id + 内容哈希保存。
    * 包内容一变，旧选择不再匹配，下次打开会重新询问（不继承旧确认）。
    * 保存后立即按新级别运行一次模块代码（这是用户的显式选择，不是后台自动执行）。
@@ -5607,6 +6570,108 @@ export class HumanlikeRemakeWorld implements World {
       throw new Error('包或选择已变化，请重新读取隔离级别');
     }
     return { ...current, saved: true };
+  }
+
+  /* ── 自动流程运行包代码的事前明示（#122） ──────────────────────── */
+
+  /**
+   * 事前明示面板快照：当前包身份与内容哈希、隔离选择、已保存的明示、
+   * pack.run 工具与权限、固定警示/免责文案（壳下发，作者不能改写）。
+   * 只读；没有任何包时 pack 为 null。文案与判定都来自共享包同一份。
+   */
+  private flowConsentSnapshotRpc() {
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    const copy = FLOW_PACK_RUN_CONSENT_COPY;
+    if (pack === undefined) {
+      return {
+        pack: null,
+        runnable: false,
+        isolation: null,
+        consent: { granted: false, stale: false },
+        canGrant: false,
+        blockers: ['没有启用的包。'],
+        tools: [],
+        copy,
+      };
+    }
+    const hash = this.packContentHash(pack);
+    const runnable = this.hasPackCode(pack);
+    const isolation = this.isolationStore().lookup(pack.playbook.id, hash);
+    const consent = this.flowConsentStore().lookup(pack.playbook.id, hash);
+    const authorValue = pack.playbook.author;
+    const author = Array.isArray(authorValue) ? authorValue.join('、') : authorValue;
+    const tools = pack.modules.flatMap((module) =>
+      module.tools
+        .filter((tool) => isToolBinding(tool) && tool.implementation === PACK_IMPLEMENTATION)
+        .map((tool) => ({
+          moduleId: module.id,
+          toolId: tool.id,
+          callers: [...tool.callers],
+          flowCallable: toolCallableBy(tool, 'flow'),
+          permissions: [...tool.permissions],
+        })),
+    );
+    const blockers: string[] = [];
+    if (!runnable) blockers.push('这个包没有代码或脚本，不需要事前明示。');
+    const hasFlowTool = tools.some((tool) => tool.flowCallable);
+    if (runnable && !hasFlowTool) {
+      blockers.push('没有 callers 含 flow 的 pack.run 工具：自动流程不会调用这个包的代码。');
+    }
+    if (hasFlowTool) {
+      if (isolation.level === 'worker') {
+        blockers.push('隔离级别是 worker：自动流程禁用 worker 档，请先在「隔离级别」改选「子进程 + Node 权限模型」。');
+      } else if (isolation.level === 'block' || isolation.needsPrompt) {
+        blockers.push('隔离级别不是子进程档：自动流程只允许「子进程 + Node 权限模型」，请先在「隔离级别」选择并保存。');
+      }
+    }
+    return {
+      pack: {
+        id: pack.playbook.id,
+        version: pack.playbook.version,
+        hash,
+        ...(author === undefined || author === '' ? {} : { author }),
+      },
+      runnable,
+      isolation: { level: isolation.level, needsPrompt: isolation.needsPrompt, changed: isolation.changed },
+      consent,
+      /** 当前能否做事前明示：有代码、有 callers 含 flow 的 pack.run、隔离档为子进程。 */
+      canGrant: blockers.length === 0,
+      blockers,
+      tools,
+      copy,
+    };
+  }
+
+  /**
+   * 保存或撤销自动流程运行包代码的事前明示（按包 id + 内容哈希）。
+   * - granted=true：核对当前包与面板显示一致、前置条件满足后保存当前内容哈希；
+   * - granted=false：随时可撤销（不要求前置条件仍满足）。
+   * 写操作过写权闸；返回最新快照。事前明示不改变隔离级别，也不影响模型逐次确认。
+   */
+  private setFlowConsentRpc(args: unknown[]): unknown {
+    const input = args[0];
+    if (!isRecord(input)) throw new Error('setFlowConsent 只接受一个对象参数');
+    const granted = input['granted'];
+    if (typeof granted !== 'boolean') throw new Error('granted 必须是布尔值');
+    const pack = this.packState.ok ? this.packState.pack : undefined;
+    if (pack === undefined) throw new Error('没有启用的包，无法保存事前明示');
+    const blocked = this.writerBlocked('panel');
+    if (blocked !== undefined) throw new Error(`事前明示保存被拒：${blocked}`);
+    const hash = this.packContentHash(pack);
+    if (input['packId'] !== pack.playbook.id || input['hash'] !== hash) {
+      throw new Error('无法确认当前包与面板显示的内容一致，请重新读取事前明示后再保存');
+    }
+    const store = this.flowConsentStore();
+    if (granted) {
+      if (!this.hasPackCode(pack)) throw new Error('这个包没有代码或脚本，不需要事前明示');
+      const snapshot = this.flowConsentSnapshotRpc();
+      if (!snapshot.canGrant) throw new Error(snapshot.blockers.join('；'));
+      store.grant(pack.playbook.id, hash, this.clock.wallNow().toISOString());
+    } else {
+      // 撤销不要求当前包仍有代码或满足前置条件：包改成纯数据后旧记录仍要能清掉。
+      store.revoke(pack.playbook.id);
+    }
+    return { ...this.flowConsentSnapshotRpc(), saved: true };
   }
 
 
@@ -5730,6 +6795,7 @@ export class HumanlikeRemakeWorld implements World {
                 : this.implementations.get(binding.implementation)?.description ?? '实现未登记'
               : binding.description,
             permissions: binding.permissions,
+            callers: [...binding.callers],
           });
         }
       }
@@ -5877,6 +6943,8 @@ export class HumanlikeRemakeWorld implements World {
     this.startGeneration += 1;
     this.codeBatch = undefined;
     this.ticker.stop();
+    // 常驻实例随启用期结束销毁；计时器台账保留，跨重启由启动时的 runPackModuleCode 重新建立。
+    this.disposeAllResidents();
     // 配对的中止与内存清理不依赖宿主：先做，避免在途请求带着凭据继续。
     this.pairing.stop();
     // 先收回发送权，再断开宿主：在途 pump 的下一次检查不会再推送。

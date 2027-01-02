@@ -331,7 +331,9 @@ test('随壳分发的包都声明了作者与致谢，且能被校验器读回',
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  assert.ok(ids.length >= 7, `应至少读到七个包，实际 ${ids.join('、')}`);
+  // #117：五个家族包并入默认包后，随壳分发的包只剩默认包与 idiom-session。
+  assert.ok(ids.includes('humanlike-default'), `应读到默认包，实际 ${ids.join('、')}`);
+  assert.ok(ids.length >= 2, `应至少读到两个包，实际 ${ids.join('、')}`);
   for (const id of ids) {
     const files = readPackDirectory(join(packsRoot, id));
     const validation = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });
@@ -485,6 +487,63 @@ test('代码包：未签名拒绝；新键默认拒绝；显式确认后安装�
   const again = await h.manager.planImport({ kind: 'paste', text });
   assert.equal(again.ok, false);
   if (!again.ok) assert.equal(again.code, 'unchanged');
+});
+
+
+test('代码包预览：联网与模型声明列进固定风险警告（主机 + 用途，作者无法隐藏）', async (t) => {
+  const h = harness(t);
+  const { text } = signedCodePack(t, 'cap-code', '0.1.0', {
+    network: [{ host: 'api.example.com', purpose: '查询示例数据' }],
+    model: true,
+  });
+  const plan = await h.manager.planImport({ kind: 'paste', text }, { acceptNewKey: true });
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  const previewText = plan.proposal.review?.previewText ?? '';
+  assert.match(previewText, /联网（可选能力，默认阻断）/);
+  assert.match(previewText, /模块 lookup 声明联网主机 api\.example\.com：用途「查询示例数据」。/);
+  assert.match(previewText, /模型代理（可选能力，默认阻断）/);
+  assert.match(previewText, /模块 lookup 声明使用模型代理。/);
+  // 可见摘要（proposal.lines，不折叠）同样列出能力警告：不只藏在折叠的预览全文里。
+  const visible = plan.proposal.lines.join('\n');
+  assert.match(visible, /注意：.*联网（可选能力，默认阻断）/);
+  assert.match(visible, /注意：.*模块 lookup 声明联网主机 api\.example\.com：用途「查询示例数据」。/);
+  assert.match(visible, /注意：.*模型代理（可选能力，默认阻断）/);
+  assert.match(visible, /注意：.*模块 lookup 声明使用模型代理。/);
+});
+
+test('代码包预览：常驻模块列进固定风险警告（后台运行 + 跨会话内存，#159 P1-3）', async (t) => {
+  const h = harness(t);
+  const { text } = signedCodePack(t, 'resident-code', '0.1.0', { run: 'resident' });
+  const plan = await h.manager.planImport({ kind: 'paste', text }, { acceptNewKey: true });
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  const previewText = plan.proposal.review?.previewText ?? '';
+  assert.match(previewText, /常驻后台运行（#159）/);
+  assert.match(previewText, /常驻内存共享（#159）/);
+  assert.match(previewText, /模块 lookup 是常驻模块（后台按计时器自动运行）。/);
+  // 可见摘要同样列出：不只藏在折叠的预览全文里。
+  const visible = plan.proposal.lines.join('\n');
+  assert.match(visible, /注意：.*常驻后台运行（#159）/);
+  assert.match(visible, /注意：.*模块 lookup 是常驻模块（后台按计时器自动运行）。/);
+  assert.match(visible, /注意：.*常驻内存共享（#159）/);
+});
+
+test('代码包预览：未声明 run 但入口源码提到 timers 的模块也按常驻警告（与壳侧判定同源，#159 P1-3）', async (t) => {
+  const h = harness(t);
+  const { text } = signedCodePack(
+    t,
+    'auto-resident',
+    '0.1.0',
+    {},
+    'export function run(context) { context.timers.set({ id: "t", everyMs: 60000 }); return 1 }\n',
+  );
+  const plan = await h.manager.planImport({ kind: 'paste', text }, { acceptNewKey: true });
+  assert.equal(plan.ok, true, plan.ok ? '' : plan.reason);
+  if (!plan.ok) return;
+  const previewText = plan.proposal.review?.previewText ?? '';
+  assert.match(previewText, /模块 lookup 是常驻模块（后台按计时器自动运行）。/);
+  assert.match(previewText, /常驻后台运行（#159）/);
 });
 
 test('本地目录也查未被清单引用的文件：多一个 settings.json 就拒（审查 L8）', (t) => {

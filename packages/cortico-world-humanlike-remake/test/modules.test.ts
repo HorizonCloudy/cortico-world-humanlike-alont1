@@ -20,7 +20,6 @@ import {
 import { MEMORY_IMPLEMENTATIONS, MEMORY_PANEL, MEMORY_TURN_NOTE } from '../src/implementations/memory.ts';
 import { readPackDirectory } from '../src/loader.ts';
 import { DEFAULT_PACK_DIR } from './helpers/default-pack.ts';
-import { MEMORY_PACK_DIR } from './helpers/memory-pack.ts';
 
 /** 最小模块清单：查询只看 id/reads/requires，其余字段给合法占位。 */
 const manifest = (id: string, extra: Partial<ModuleManifest> = {}): ModuleManifest => ({
@@ -34,7 +33,7 @@ const manifest = (id: string, extra: Partial<ModuleManifest> = {}): ModuleManife
 });
 
 test('注册表查询：按模块 id 取实现、附注、面板键与 reads/requires 视图', () => {
-  assert.equal(MODULE_REGISTRY.keyOf('memory'), moduleKeyOf('humanlike-memory', 'memory'));
+  assert.equal(MODULE_REGISTRY.keyOf('memory'), moduleKeyOf('humanlike-default', 'memory'));
   assert.equal(MODULE_REGISTRY.get('learn')?.packId, 'humanlike-default');
   assert.deepEqual(
     MODULE_REGISTRY.implementationIdsOf('memory'),
@@ -54,13 +53,13 @@ test('注册表查询：按模块 id 取实现、附注、面板键与 reads/req
   assert.equal(MODULE_REGISTRY.moduleOfPanelKey('memory.enabled')?.moduleId, 'memory');
 
   const view = MODULE_REGISTRY.viewOf(
-    'humanlike-memory',
+    'humanlike-default',
     manifest('memory', { reads: ['memory.enabled'], requires: ['affinity'] }),
   );
   assert.ok(view);
   assert.deepEqual(view.reads, ['memory.enabled']);
   assert.deepEqual(view.requires, ['affinity']);
-  assert.equal(view.key, 'humanlike-memory/memory');
+  assert.equal(view.key, 'humanlike-default/memory');
 
   // 同名模块在别的包里不借用身份：视图为空，reads/requires 退回 manifest 原值。
   assert.equal(MODULE_REGISTRY.viewOf('other-pack', manifest('memory')), undefined);
@@ -155,7 +154,7 @@ test('加载期对账：模块附注提供者的权限必须与共享附注表�
 
 test('迁移等价：包清单的工具、开关与面板声明与注册表逐项一致', () => {
   const cases = [
-    { dir: MEMORY_PACK_DIR, moduleId: 'memory', switchKey: 'memory.enabled' },
+    { dir: DEFAULT_PACK_DIR, moduleId: 'memory', switchKey: 'memory.enabled' },
     { dir: DEFAULT_PACK_DIR, moduleId: 'learn', switchKey: 'learn.enabled' },
   ] as const;
   for (const item of cases) {

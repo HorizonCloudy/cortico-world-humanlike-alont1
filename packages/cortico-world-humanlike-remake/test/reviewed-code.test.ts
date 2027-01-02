@@ -440,3 +440,70 @@ test('installPreview：列出代码文件、权限、作者与隔离选项，wor
   // 包内容变了：旧的隔离确认作废，必须重新选择。
   assert.ok(preview.warnings.some((warning) => warning.includes('上次的隔离级别不再适用')));
 });
+
+test('installPreview：声明联网/模型能力的模块给出壳固定风险警告（含主机与用途）', async () => {
+  const { installPreview } = await import('../src/reviewed/install.ts');
+  const { NETWORK_CAPABILITY_NOTICE, MODEL_CAPABILITY_NOTICE } = await import('humanlike-playbook-schema');
+  const preview = installPreview({
+    packId: 'cap-pack',
+    version: '1.0.0',
+    files: [{ path: 'modules/agent/run.mjs', kind: 'code', sha256: 'a'.repeat(64), size: 10 }],
+    permissions: [],
+    signature: 'not_required',
+    trust: 'not_required',
+    isolation: { level: 'block', needsPrompt: true, changed: false },
+    capabilities: [
+      {
+        moduleId: 'agent',
+        network: [{ host: 'api.example.com', purpose: '查询示例数据' }],
+        model: true,
+      },
+    ],
+  });
+  assert.ok(preview.warnings.includes(NETWORK_CAPABILITY_NOTICE));
+  assert.ok(preview.warnings.includes(MODEL_CAPABILITY_NOTICE));
+  assert.ok(
+    preview.warnings.some((warning) =>
+      warning.includes('模块 agent 声明联网主机 api.example.com：用途「查询示例数据」。'),
+    ),
+  );
+  assert.ok(preview.warnings.some((warning) => warning.includes('模块 agent 声明使用模型代理。')));
+  assert.match(preview.text, /联网（可选能力，默认阻断）/);
+});
+
+test('installPreview：常驻模块给出后台运行与跨会话内存共享两条固定警告（#159 P1-3）', async () => {
+  const { installPreview } = await import('../src/reviewed/install.ts');
+  const { FIXED_RISK_NOTICES } = await import('humanlike-playbook-schema');
+  const preview = installPreview({
+    packId: 'resident-pack',
+    version: '1.0.0',
+    files: [{ path: 'modules/daemon/run.mjs', kind: 'code', sha256: 'a'.repeat(64), size: 10 }],
+    permissions: [],
+    signature: 'not_required',
+    trust: 'not_required',
+    isolation: { level: 'worker', needsPrompt: false, changed: false },
+    capabilities: [{ moduleId: 'daemon', resident: true }],
+  });
+  assert.ok(preview.warnings.includes(FIXED_RISK_NOTICES.resident));
+  assert.ok(preview.warnings.includes(FIXED_RISK_NOTICES.residentMemory));
+  assert.ok(preview.warnings.some((warning) => warning.includes('模块 daemon 是常驻模块（后台按计时器自动运行）。')));
+  assert.match(preview.text, /后台按计时器自动运行/);
+});
+
+test('installPreview：展示作者推荐运行时限（不强制，只能缩短）', async () => {
+  const { installPreview } = await import('../src/reviewed/install.ts');
+  const preview = installPreview({
+    packId: 'pack-a',
+    version: '1.2.0',
+    files: [],
+    permissions: [],
+    signature: 'not_required',
+    trust: 'not_required',
+    isolation: { level: 'block', needsPrompt: false, changed: false },
+    recommendedTimeouts: [{ moduleId: 'calc', timeoutMs: 250 }],
+  });
+  assert.deepEqual(preview.recommendedTimeouts, [{ moduleId: 'calc', timeoutMs: 250 }]);
+  assert.match(preview.text, /作者建议的运行时限：calc 250 毫秒/);
+  assert.match(preview.text, /不强制/);
+  assert.match(preview.text, /只能缩短/);
+});

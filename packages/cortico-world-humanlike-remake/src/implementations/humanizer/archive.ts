@@ -2,7 +2,7 @@
  * 口风档案的形状、读写、保留期、容量与删除。
  *
  * 数据只写本模块命名空间
- * （<dataDir>/humanlike-remake/state/humanlike-humanizer/humanizer/profile.json）。
+ * （<dataDir>/humanlike-remake/state/humanlike-default/humanizer/profile.json；旧键 humanlike-humanizer/humanizer 由壳兜底）。
  * - 采样只来自自己发出的回复（由壳在维护时过滤），他人的来信从不进入统计；
  * - 档案按「谈话 × 模型家族」分键，键里的两段用 \u0000 分隔，不会互相串；
  * - 坏档 fail-closed：整档不可用时只给原因，不当成空档静默清掉；

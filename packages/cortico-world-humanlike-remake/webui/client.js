@@ -9,6 +9,8 @@
  * state / pending / grants / tools / confirm / deny / revoke / grant / export /
  * modules / setModule。modules 列出当前包声明过的模块开关，setModule 逐项停用或启用；
  * 开关按包保存，换包不沿用上一包的停用状态。
+ * 模型与联网能力（#124，由壳的 invoke 提供）：capabilities / setCapabilities。
+ * 声明了联网或模型代理的模块默认阻断，用户在这里显式允许后才生效。
  * 预设与面板偏好（由壳的 invoke 提供）：panel / previewPreset / applyPreset /
  * undoPreset / setPanelValue / resetPanelValue。预设切换必须预览后带令牌确认，可撤销。
  * 下拉选项、可恢复键与默认值都由 panel 下发，浏览器端不另抄一份。
@@ -251,6 +253,26 @@ function mount(ctx) {
   legacySection.append(legacyBody);
 
   // #36：脚本包隔离级别。读取与保存都显式点击；按「包 id + 内容哈希」保存。
+  // #124：模型与联网能力默认阻断；用户显式允许后才生效，且只对当前包与当前内容有效。
+  const capabilitySection = ui.section(
+    '模型与联网能力（默认阻断）',
+    '声明了联网或模型代理的模块默认阻断加载；在这里显式允许后才生效。允许只对当前包与当前内容有效，内容一变旧允许作废。',
+  );
+  const capabilityBody = ui.h('div');
+  const capabilityStatus = ui.msgline();
+  const capabilityKit = panelKit(ctx, capabilityStatus);
+  capabilitySection.append(capabilityBody, capabilityStatus);
+
+  // #159：常驻计时器可见性。后台自动运行的计划全部列出，可一键清除；清除后到点不再触发。
+  const residentSection = ui.section(
+    '常驻计时器（后台自动运行）',
+    '常驻模块登记的计时器由壳持久化、到点自动运行包代码（无需每次确认）。这里列出全部计划；清除某条后它到点不再触发，常驻实例本身不受影响。',
+  );
+  const residentBody = ui.h('div');
+  const residentStatus = ui.msgline();
+  const residentKit = panelKit(ctx, residentStatus);
+  residentSection.append(residentBody, residentStatus);
+
   const isolationSection = ui.section(
     '隔离级别（脚本包）',
     'worker 不是安全边界：不隔离文件、网络、密钥。子进程权限模型只挡它实际挡住的，不挡网络。',
@@ -259,6 +281,16 @@ function mount(ctx) {
   const isolationStatus = ui.msgline();
   const isolationKit = panelKit(ctx, isolationStatus);
   isolationSection.append(isolationBody, isolationStatus);
+
+  // #122：自动流程运行包代码的事前明示。固定警示与免责由壳下发，作者不能改写或隐藏。
+  const flowConsentSection = ui.section(
+    '自动流程中的包代码（事前明示）',
+    '自动流程默认不能运行包自带代码；只有你明确同意当前包版本，且隔离级别为子进程档时才可能放行。',
+  );
+  const flowConsentBody = ui.h('div');
+  const flowConsentStatus = ui.msgline();
+  const flowConsentKit = panelKit(ctx, flowConsentStatus);
+  flowConsentSection.append(flowConsentBody, flowConsentStatus);
 
   const grantSection = ui.section('授予 A 级授权', 'A 级只覆盖一个会话；TTL 按 A 级上限封顶。');
   const grantForm = ui.h('div');
@@ -271,6 +303,9 @@ function mount(ctx) {
     scenesSection,
     legacySection,
     isolationSection,
+    capabilitySection,
+    residentSection,
+    flowConsentSection,
     modulesSection,
     grantSection,
   );
@@ -410,6 +445,362 @@ function mount(ctx) {
     if (selected !== undefined) isolationBody.append(ui.placeholder(selected.notice));
   }
   renderIsolation();
+
+  let capabilityState = null;
+  let capabilityRequest = 0;
+
+  // 读取与保存都使旧响应失效：旧成功/旧错误都不能覆盖新状态。
+  function capabilityCall(button, method, args, render) {
+    const request = ++capabilityRequest;
+    return capabilityKit.act(button, async () => {
+      try {
+        const result = await call(method, args);
+        if (request === capabilityRequest) render(result);
+      } catch (error) {
+        if (request === capabilityRequest) throw error;
+      }
+    });
+  }
+
+  let flowConsentState = null;
+  let flowConsentRequest = 0;
+
+  function saveFlowConsent(button, granted) {
+    const snapshot = flowConsentState;
+    if (snapshot?.pack == null) return Promise.resolve();
+    const request = ++flowConsentRequest;
+    return flowConsentKit.act(button, async () => {
+      try {
+        const result = await call('setFlowConsent', [{
+          packId: snapshot.pack.id,
+          hash: snapshot.pack.hash,
+          granted,
+        }]);
+        if (request !== flowConsentRequest) return;
+        flowConsentState = result;
+        flowConsentKit.showOk(
+          granted ? '已保存事前明示：只对当前包与当前内容有效。' : '已撤销自动运行许可。',
+        );
+        renderFlowConsent();
+      } catch (error) {
+        if (request === flowConsentRequest) throw error;
+      }
+    });
+  }
+
+  /**
+   * 模型与联网能力声明与显式允许：懒加载，不打扰首屏。
+   * 主机、用途与壳固定说明都由壳下发，浏览器端不另抄一份文案。
+   */
+  function renderCapabilities() {
+    capabilityBody.replaceChildren();
+    const loadButton = ui.button('读取能力声明', {
+      size: 'sm',
+      onClick: () =>
+        capabilityCall(loadButton, 'capabilities', [], (result) => {
+          capabilityKit.showOk('');
+          capabilityState = result;
+          renderCapabilities();
+        }),
+    });
+    capabilityBody.append(loadButton);
+    if (capabilityState === null) return;
+    if (capabilityState.pack == null) {
+      capabilityBody.append(ui.placeholder('没有启用的包。'));
+      return;
+    }
+    const declarations = Array.isArray(capabilityState.declarations) ? capabilityState.declarations : [];
+    if (declarations.length === 0) {
+      capabilityBody.append(
+        ui.placeholder(`包 ${capabilityState.pack.id} 没有模块声明联网或模型能力。`),
+      );
+      return;
+    }
+    const snapshot = capabilityState;
+    const choice = snapshot.choice ?? { network: false, model: false, needsPrompt: true, changed: false };
+    capabilityBody.append(
+      ui.placeholder(
+        `包 ${snapshot.pack.id}@${snapshot.pack.version}；内容哈希 ${snapshot.pack.hash.slice(0, 12)}…；` +
+          `${choice.needsPrompt ? '当前默认阻断' : '已保存选择'}${choice.changed ? '（包内容变了，旧允许作废）' : ''}`,
+      ),
+    );
+    let declaresNetwork = false;
+    let declaresModel = false;
+    for (const decl of declarations) {
+      if (Array.isArray(decl.network) && decl.network.length > 0) {
+        declaresNetwork = true;
+        for (const item of decl.network) {
+          capabilityBody.append(
+            ui.h('div', null, `模块 ${decl.moduleId} 联网主机 ${item.host}：用途「${item.purpose}」`),
+          );
+        }
+      }
+      if (decl.model === true) {
+        declaresModel = true;
+        capabilityBody.append(ui.h('div', null, `模块 ${decl.moduleId} 申请模型代理`));
+      }
+    }
+    if (declaresNetwork && snapshot.notices?.network) {
+      capabilityBody.append(ui.placeholder(snapshot.notices.network));
+    }
+    if (declaresNetwork && snapshot.limits != null) {
+      const limits = snapshot.limits;
+      const kib = (bytes) => `${Math.round(Number(bytes) / 1024)} KiB`;
+      const seconds = (ms) => `${Math.round(Number(ms) / 100) / 10} 秒`;
+      capabilityBody.append(
+        ui.placeholder(
+          `联网数值上限：单次超时 ${seconds(limits.networkTimeoutMs)}；响应最多 ${kib(limits.networkMaxResponseBytes)}；` +
+            `请求正文最多 ${kib(limits.networkMaxRequestBytes)}。`,
+        ),
+      );
+    }
+    if (declaresModel && snapshot.notices?.model) {
+      capabilityBody.append(ui.placeholder(snapshot.notices.model));
+    }
+    if (declaresModel && snapshot.limits != null) {
+      const limits = snapshot.limits;
+      capabilityBody.append(
+        ui.placeholder(
+          `模型数值上限：每次运行最多 ${limits.modelMaxCallsPerRun} 次调用；` +
+            `请求累计最多 ${limits.modelMaxRequestCharsPerRun} 字；返回累计最多 ${limits.modelMaxResponseCharsPerRun} 字。`,
+        ),
+      );
+    }
+    const row = ui.rowbar();
+    const applyChoice = (allow) => (result) => {
+      capabilityState = {
+        ...snapshot,
+        ...result,
+        choice: result.choice,
+        declarations: result.declarations ?? snapshot.declarations,
+        usage: result.usage ?? snapshot.usage,
+      };
+      capabilityKit.showOk(result.saved === true ? '能力允许已保存' : '');
+      renderCapabilities();
+    };
+    if (declaresNetwork) {
+      const on = choice.network === true;
+      const toggle = ui.button(on ? '撤销联网允许' : '允许联网', {
+        size: 'sm',
+        variant: on ? undefined : 'danger',
+        onClick: () =>
+          capabilityCall(toggle, 'setCapabilities', [{
+            packId: snapshot.pack.id,
+            hash: snapshot.pack.hash,
+            allow: { network: !on },
+          }], applyChoice()),
+      });
+      row.append(toggle);
+    }
+    if (declaresModel) {
+      const on = choice.model === true;
+      const toggle = ui.button(on ? '撤销模型代理允许' : '允许模型代理', {
+        size: 'sm',
+        variant: on ? undefined : 'danger',
+        onClick: () =>
+          capabilityCall(toggle, 'setCapabilities', [{
+            packId: snapshot.pack.id,
+            hash: snapshot.pack.hash,
+            allow: { model: !on },
+          }], applyChoice()),
+      });
+      row.append(toggle);
+    }
+    capabilityBody.append(row);
+    const usage = snapshot.usage;
+    if (usage !== undefined && usage !== null) {
+      const parts = [];
+      if (usage.networkCalls > 0) parts.push(`联网 ${usage.networkCalls} 次`);
+      if (usage.modelCalls > 0) {
+        parts.push(
+          `模型调用 ${usage.modelCalls} 次（发送 ${usage.modelRequestChars} 字，返回 ${usage.modelResponseChars} 字）`,
+        );
+      }
+      capabilityBody.append(ui.placeholder(`已累计：${parts.length === 0 ? '尚无调用' : parts.join('；')}`));
+    }
+  }
+  renderCapabilities();
+
+  let residentState = null;
+  let residentRequest = 0;
+
+  // 读取与清除共用：动作成功后自动重拉列表；旧响应不能覆盖新状态。
+  function residentCall(button, method, args) {
+    const request = ++residentRequest;
+    return residentKit.act(button, async () => {
+      try {
+        if (method !== 'residentTimers') await call(method, args);
+        if (request !== residentRequest) return;
+        residentState = await call('residentTimers', []);
+        renderResident();
+        residentKit.showOk(method === 'residentTimers' ? '' : '计时器已清除。');
+      } catch (error) {
+        if (request === residentRequest) throw error;
+      }
+    });
+  }
+
+  /**
+   * 常驻计时器列表与一键清除（#159）：懒加载，不打扰首屏。
+   * 计划数据全部由壳下发（residentTimers），浏览器端只做展示与清除动作，不另抄文案。
+   */
+  function renderResident() {
+    residentBody.replaceChildren();
+    const loadButton = ui.button('读取常驻计时器', {
+      size: 'sm',
+      onClick: () => residentCall(loadButton, 'residentTimers', []),
+    });
+    residentBody.append(loadButton);
+    if (residentState === null) return;
+    const rows = Array.isArray(residentState.timers) ? residentState.timers : [];
+    if (rows.length === 0) {
+      residentBody.append(ui.placeholder('没有常驻计时器。'));
+      return;
+    }
+    for (const row of rows) {
+      for (const timer of Array.isArray(row.timers) ? row.timers : []) {
+        const when = new Date(Number(timer.nextAt));
+        residentBody.append(
+          ui.h(
+            'div',
+            null,
+            `${row.packId} / ${row.moduleId} · ${timer.id} · 每 ${timer.everyMs} 毫秒 · 下次到点 ${
+              Number.isNaN(when.getTime()) ? timer.nextAt : when.toLocaleString()
+            }`,
+          ),
+        );
+        const rowBar = ui.rowbar();
+        const clearButton = ui.button('清除这条计时器', {
+          size: 'sm',
+          variant: 'danger',
+          onClick: () =>
+            residentCall(clearButton, 'clearResidentTimer', [
+              { packId: row.packId, moduleId: row.moduleId, id: timer.id },
+            ]),
+        });
+        rowBar.append(clearButton);
+        residentBody.append(rowBar);
+      }
+    }
+  }
+  renderResident();
+
+  /**
+   * 事前明示：懒加载，不打扰首屏。
+   * 固定标签、警示与说明由壳下发（copy），浏览器端不另抄一份，也不从包里读。
+   */
+  function renderFlowConsent() {
+    flowConsentBody.replaceChildren();
+    const loadButton = ui.button('读取事前明示', {
+      size: 'sm',
+      onClick: () => {
+        const request = ++flowConsentRequest;
+        void flowConsentKit.act(loadButton, async () => {
+          try {
+            const result = await call('flowConsent', []);
+            if (request === flowConsentRequest) {
+              flowConsentState = result;
+              renderFlowConsent();
+            }
+          } catch (error) {
+            if (request === flowConsentRequest) throw error;
+          }
+        });
+      },
+    });
+    flowConsentBody.append(loadButton);
+    if (flowConsentState === null) return;
+    const snapshot = flowConsentState;
+    const copy = snapshot.copy;
+    if (snapshot.pack == null) {
+      flowConsentBody.append(ui.placeholder('没有启用的包。'));
+      return;
+    }
+    const hasRecord = snapshot.consent?.granted === true || snapshot.consent?.stale === true;
+    const revokeControl = () => {
+      const revoke = ui.button(copy.revokeLabel, {
+        size: 'sm',
+        variant: 'danger',
+        onClick: () => saveFlowConsent(revoke, false),
+      });
+      return revoke;
+    };
+    if (snapshot.runnable === false) {
+      flowConsentBody.append(ui.placeholder(`包 ${snapshot.pack.id} 没有代码或脚本，不需要事前明示。`));
+      if (hasRecord) {
+        flowConsentBody.append(
+          ui.placeholder(
+            `旧的自动运行许可记录仍在（${snapshot.consent?.grantedAt ?? '时间未记录'}）` +
+              (snapshot.consent?.stale === true ? '，已因内容变化失效' : '') +
+              '；可撤销。',
+          ),
+          revokeControl(),
+        );
+      }
+      return;
+    }
+    flowConsentBody.append(
+      ui.placeholder(
+        `包 ${snapshot.pack.id}@${snapshot.pack.version}；作者 ${snapshot.pack.author ?? '未注明'}；` +
+          `内容哈希 ${snapshot.pack.hash.slice(0, 12)}…；隔离级别 ${snapshot.isolation?.level ?? 'block'}`,
+      ),
+    );
+    const tools = Array.isArray(snapshot.tools) ? snapshot.tools : [];
+    if (tools.length === 0) flowConsentBody.append(ui.placeholder('这个包没有 pack.run 工具。'));
+    for (const tool of tools) {
+      flowConsentBody.append(
+        ui.placeholder(
+          `工具 ${tool.moduleId}/${tool.toolId}：${
+            tool.flowCallable ? '可被自动流程调用' : '不可被自动流程调用（callers 不含 flow）'
+          }；权限 ${tool.permissions.length === 0 ? '无' : tool.permissions.join('、')}`,
+        ),
+      );
+    }
+    flowConsentBody.append(ui.placeholder(copy.label));
+    const details = ui.h('details');
+    details.append(
+      ui.h('summary', null, '展开风险警示与说明'),
+      ui.placeholder(copy.warning),
+      ui.placeholder(copy.disclaimer),
+    );
+    flowConsentBody.append(details);
+    if (snapshot.consent?.granted === true) {
+      flowConsentBody.append(
+        ui.placeholder(`当前：已允许此版本在自动流程中运行（${snapshot.consent.grantedAt ?? '时间未记录'}）。`),
+        revokeControl(),
+      );
+      return;
+    }
+    flowConsentBody.append(ui.placeholder(`当前：${copy.keepBlockedLabel}（未允许自动流程运行包代码）。`));
+    if (snapshot.consent?.stale === true) {
+      flowConsentBody.append(
+        ui.placeholder(
+          `旧的自动运行许可记录仍在（${snapshot.consent?.grantedAt ?? '时间未记录'}），已因内容变化失效；可撤销。`,
+        ),
+        revokeControl(),
+      );
+    }
+    for (const blocker of Array.isArray(snapshot.blockers) ? snapshot.blockers : []) {
+      flowConsentBody.append(ui.placeholder(`前置条件：${blocker}`));
+    }
+    const allow = ui.button(copy.allowLabel, {
+      size: 'sm',
+      variant: 'danger',
+      onClick: () => {
+        if (allow.disabled) return;
+        return saveFlowConsent(allow, true);
+      },
+    });
+    const consent = ui.checkbox('我已阅读以上警示与说明，并确认信任这个包的作者', {
+      checked: false,
+      onChange: () => {
+        allow.disabled = !snapshot.canGrant || !consent.checked;
+      },
+    });
+    allow.disabled = !snapshot.canGrant || !consent.checked;
+    flowConsentBody.append(consent.el, allow);
+  }
+  renderFlowConsent();
 
   function renderPending(list) {
     pendingList.replaceChildren();
@@ -1011,7 +1402,9 @@ function mount(ctx) {
       value: JSON.stringify([formState.packId, formState.toolId]),
       options: aTools.map((tool) => ({
         value: optionValue(tool),
-        label: `${tool.pack?.id === undefined ? '' : `${tool.pack.id}/`}${tool.moduleId}/${tool.toolId}`,
+        label: `${tool.pack?.id === undefined ? '' : `${tool.pack.id}/`}${tool.moduleId}/${tool.toolId}${
+          Array.isArray(tool.callers) && !tool.callers.includes('model') ? '（仅流程）' : ''
+        }`,
       })),
       onChange: (value) => {
         const [packId, toolId] = JSON.parse(value);
@@ -1365,6 +1758,44 @@ function mountReceipts(ctx) {
     }
   }
 
+  async function loadPackAudit() {
+    const current = ++generation;
+    try {
+      const [state, rows] = await Promise.all([call('state'), call('packAudit', [50])]);
+      if (current !== generation || ctx.signal?.aborted) return;
+      list.replaceChildren();
+      if (state?.error) {
+        // 审计与回执台账相互独立：回执读不出来只单独提示，不丢已拿到的审计结果。
+        capacity.replaceChildren();
+        showError(`回执台账暂不可读：${state.error}。以下只显示受审代码审计。`);
+      } else {
+        renderCapacity(state?.capacity);
+        showOk(`受审代码审计 ${rows.length} 条。`);
+      }
+      if (!rows.length) {
+        list.append(ui.placeholder('还没有受审代码调用记录。'));
+        return;
+      }
+      const outcomeText = { succeeded: '成功', refused: '确定失败', unknown: '结果未知' };
+      const items = ui.h('div');
+      for (const row of rows) {
+        const item = ui.h('div', 'bd-receipt');
+        item.append(
+          ui.h('div', 'bd-receipt-title', `${row.packId}@${row.packVersion} · ${[row.moduleId, row.toolId].filter(Boolean).join('/')}`),
+          ui.h('div', 'bd-receipt-sub', `${time(row.at)} · ${outcomeText[row.outcome] ?? row.outcome} · ${row.durationMs} ms · 会话 ${row.sessionId} · 操作号 ${row.operationId}`),
+        );
+        items.append(item);
+      }
+      list.append(items,
+        ui.h('p', 'bd-receipt-sub', '由壳统一生成：只记结果码、耗时、包与工具标识与回执引用；不记参数、输出或凭据。'));
+    } catch (error) {
+      if (current !== generation || ctx.signal?.aborted) return;
+      capacity.replaceChildren();
+      list.replaceChildren();
+      showError(error);
+    }
+  }
+
   const recent = () => load('recent', [20]);
   const input = ui.input({
     value: '', placeholder: 'operationId', onInput: (value) => { operationId = value; },
@@ -1376,7 +1807,8 @@ function mountReceipts(ctx) {
   const actions = ui.rowbar();
   actions.append(input, query, ui.button('最近 20 条', { size: 'sm', onClick: recent }),
     ui.button('待核对', { size: 'sm', onClick: () => load('pending', []) }),
-    ui.button('核对记录', { size: 'sm', onClick: () => load('reviews', []) }));
+    ui.button('核对记录', { size: 'sm', onClick: () => load('reviews', []) }),
+    ui.button('受审代码审计', { size: 'sm', onClick: () => loadPackAudit() }));
   sheet.body.append(capacity, actions, status, list);
   void recent();
 }

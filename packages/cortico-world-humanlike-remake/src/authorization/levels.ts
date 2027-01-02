@@ -91,6 +91,9 @@ const PERMISSION_LEVELS: ReadonlyArray<readonly [string, AuthLevel]> = [
   ['dictionary.', 'A'],
   ['session.read', 'A'],
   ['state.write', 'B'],
+  // 凭据读取（#124）：凭据交给声明模块的受审代码属敏感读，按「写自身状态」定 B
+  // （授权面板确认一次，启用期内有效，撤销即失效）。
+  ['credential.read', 'B'],
   // 数据集合（#60）：读当前范围是 A；写本模块的表是 B；删行 / 清空走最严 C。
   ['collection.read', 'A'],
   ['collection.write', 'B'],

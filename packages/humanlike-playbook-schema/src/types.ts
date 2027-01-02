@@ -1,5 +1,6 @@
 /** 共享类型：清单、模块、面板、测试用例与校验结果。 */
 import type { ErrorCode, InjectionChannel } from './constants.ts'
+import type { NetworkHostDeclaration } from './capability.ts'
 import type { CollectionDeclaration } from './collections.ts'
 import type { DerivationRecord } from './derivation.ts'
 import type { EventLimits, ModuleEvents } from './events.ts'
@@ -91,10 +92,15 @@ export interface RunStateBinding {
   readonly access: RunStateAccess
 }
 
+/** 工具调用方：模型经 humanlike_exec 调用，或自动流程的步骤调用（#74、ADR 0008）。 */
+export type ToolCaller = 'model' | 'flow'
+
 export interface ToolBinding {
   id: string
   implementation: string
   permissions: readonly string[]
+  /** 解析后始终是显式数组：未声明时归一化为 ['model']。 */
+  callers: readonly ToolCaller[]
   input?: JsonObject
   output?: JsonObject
   /** 仅 pack.run 绑定：每次调用最多绑定并替换本模块这一个声明式状态。 */
@@ -129,6 +135,8 @@ export interface DeclarativeTool {
   readonly id: string
   readonly description: string
   readonly permissions: readonly string[]
+  /** 解析后始终是显式数组：未声明时归一化为 ['model']。 */
+  readonly callers: readonly ToolCaller[]
   readonly input?: ToolInputSchema
   readonly actions: readonly RuleAction[]
   readonly result?: string
@@ -136,6 +144,9 @@ export interface DeclarativeTool {
 
 /** 模块里的一个工具条目：实现绑定或声明式工具，二选一。 */
 export type ModuleTool = ToolBinding | DeclarativeTool
+
+/** 模块运行模式（#124）：一次性或常驻。 */
+export type ModuleRunMode = 'once' | 'resident'
 
 export interface ModuleManifest {
   id: string
@@ -154,6 +165,14 @@ export interface ModuleManifest {
    * 提示词模板与工具只读参数 ctx.panel。
    */
   reads?: readonly string[]
+  /**
+   * 凭据绑定（#124）：模块声明它要读的「凭据」面板字段键。
+   * 值由用户在面板填写，存宿主密钥、不回显、不进提示词/回执/日志/导出；
+   * 运行期经 context.credential 交付（另走独立键，不混进 panel），
+   * 读取需 B 级授权（credential.read.<模块>）。校验期要求：键必须是
+   * 面板里 type=credential 的字段、一个键只能被一个模块绑定、reads 不得含凭据键。
+   */
+  credentials?: readonly string[]
   /**
    * 模块依赖：这些模块必须先挂载。缺失或因冲突未挂载时本模块不加载；
    * 依赖成环是校验错误。
@@ -220,6 +239,29 @@ export interface ModuleManifest {
   timeLimits?: Partial<TimeLimits>
   /** 工具资源上限（#54）：只能低于壳的硬常量（校验器拒绝更大的值）。 */
   toolLimits?: ToolLimits
+  /**
+   * 作者推荐的 pack.run 运行时限（#124，毫秒）：安装预览展示，不强制。
+   * 只能缩短自身时限：范围 100–10000，实际执行取它与用户设置、宿主剩余时间中的最小值。
+   */
+  recommendedTimeoutMs?: number
+  /**
+   * 运行模式（#124 / #75 §3）：`once` 一次调用一个执行环境；`resident` 常驻实例
+   * （壳启动时建立并保留，停用 / 换包 / 崩溃即销毁，重启重新来）。不声明时壳按启用检查里
+   * 是否使用常驻能力（如 `context.timers.set` 注册常驻计时器）自动判定。
+   */
+  run?: ModuleRunMode
+  /**
+   * 联网能力（#124 / #75）：可选能力、默认阻断，用户在授权面板显式允许后才生效。
+   * 列出允许连接的主机与每台主机的用途；清单外一律拒绝，命中阻止名单也拒绝。
+   * 只允许声明在带 code 的模块上；运行期经 context.network.fetch 走壳的网络守卫。
+   */
+  network?: readonly NetworkHostDeclaration[]
+  /**
+   * 模型代理（#124 / #75）：可选能力、默认阻断，用户在授权面板显式允许后才生效。
+   * 只写 true；运行期经 context.model.complete 走宿主的模型端口，受次数与字数上限约束。
+   * 只允许声明在带 code 的模块上。
+   */
+  model?: true
   /**
    * 声明式 UI（#55）：组件树。组件类型封闭，绑定只引用本模块已声明的
    * 面板 reads 键、状态名与规则 id；壳渲染成只含文本节点的面板。

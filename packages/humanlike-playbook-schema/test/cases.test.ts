@@ -228,7 +228,7 @@ test('validatePack：封闭语法下共享最小样例通过', () => {
   if (result.ok) assert.equal(result.playbook.testsSyntax, 'closed')
 })
 
-test('六个家族包的 cases.yaml 全部通过封闭语法，并被分类为静态或运行时', () => {
+test('内置包的 cases.yaml 全部通过封闭语法，并被分类为静态或运行时', () => {
   const packsDir = join(
     fileURLToPath(new URL('.', import.meta.url)),
     '..',
@@ -239,7 +239,9 @@ test('六个家族包的 cases.yaml 全部通过封闭语法，并被分类为�
   const packNames = readdirSync(packsDir).filter((name) =>
     readdirSync(join(packsDir, name)).includes('tests'),
   )
-  assert.ok(packNames.length >= 6, `家族包应至少六个，实际 ${packNames.join('、')}`)
+  // #117：五个家族包并入默认包后，随壳分发且自带用例的包只剩 humanlike-default。
+  assert.ok(packNames.includes('humanlike-default'), `默认包应带用例，实际 ${packNames.join('、')}`)
+  assert.ok(packNames.length >= 1, `应至少有一个带用例的内置包，实际 ${packNames.join('、')}`)
 
   for (const name of packNames) {
     const text = readFileSync(join(packsDir, name, 'tests', 'cases.yaml'), 'utf8')

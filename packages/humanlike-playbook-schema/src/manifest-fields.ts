@@ -13,14 +13,14 @@ const ROOT_KEYS = [
 
 const MODULE_KEYS = [
   'id', 'when', 'unless', 'inject', 'priority', 'conflictGroup', 'prompt', 'enabledBy',
-  'reads', 'requires', 'startup', 'group', 'usesIfActive',
+  'reads', 'credentials', 'requires', 'startup', 'group', 'usesIfActive',
   'code', 'ui', 'uiScript', 'state', 'collections', 'rules', 'ruleLimits',
   'machine', 'machineLimits', 'events', 'eventLimits', 'timeRules', 'timeLimits', 'tools',
-  'toolLimits', 'uiView', 'uiLimits',
+  'toolLimits', 'recommendedTimeoutMs', 'run', 'network', 'model', 'uiView', 'uiLimits',
 ] satisfies (keyof ModuleManifest)[]
 
 const BINDING_KEYS = [
-  'id', 'implementation', 'permissions', 'input', 'output', 'runState',
+  'id', 'implementation', 'permissions', 'callers', 'input', 'output', 'runState',
 ] satisfies (keyof ToolBinding)[]
 
 const PANEL_FIELD_KEYS = [

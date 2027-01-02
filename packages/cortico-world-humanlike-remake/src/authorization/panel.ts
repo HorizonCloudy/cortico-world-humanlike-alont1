@@ -2,6 +2,7 @@
  * 授权面板的对外契约：面板 id、工具清单、面板环境与导出包形状。
  * 方法分派在 AuthorizationService.invoke 里；这里只放面板两端共用的类型与常量。
  */
+import type { ToolCaller } from 'humanlike-playbook-schema';
 import type { AuthLevel } from './levels.ts';
 import type { PackIdentity } from '../identity.ts';
 
@@ -9,7 +10,7 @@ import type { PackIdentity } from '../identity.ts';
 export const AUTHORIZATION_PANEL = 'authorization';
 
 /**
- * 由壳自己处理的授权面板方法（预设、面板偏好、安全、隔离）。
+ * 由壳自己处理的授权面板方法（预设、面板偏好、安全、隔离与流程事前明示）。
  * 名单只此一份：world.ts 的分派集合与装订台的转发允许表都从这里取。
  */
 export const PRESET_PANEL_METHOD_NAMES = [
@@ -29,6 +30,15 @@ export const PRESET_PANEL_METHOD_NAMES = [
   // 脚本包隔离级别：只读查询 + 用户显式选择（按包 id + 内容哈希保存）。
   'isolation',
   'setIsolation',
+  // 模型与联网能力（#124）：只读声明与用量 + 用户显式允许（按包 id + 内容哈希保存）。
+  'capabilities',
+  'setCapabilities',
+  // 常驻计时器可见性（#159 P1-3）：只读全量枚举 + 一键清除。
+  'residentTimers',
+  'clearResidentTimer',
+  // 自动流程运行包代码的事前明示（#122）：只读查询 + 用户显式确认 / 撤销。
+  'flowConsent',
+  'setFlowConsent',
 ] as const;
 
 /** 旧配置与旧档导入的三个方法名。分派表在 world.ts，键按这个联合类型穷尽。 */
@@ -47,6 +57,11 @@ export interface PanelTool {
   readonly level: AuthLevel;
   readonly description: string;
   readonly permissions: readonly string[];
+  /**
+   * 工具的调用方（显式归一化数组）。授权面板不过滤仅流程工具：
+   * 它们照样列出并可授权，界面按这里标注「仅流程」。
+   */
+  readonly callers: readonly ToolCaller[];
 }
 
 /** 面板方法能看到的宿主事实；写方法前必须过 assertWritable。 */

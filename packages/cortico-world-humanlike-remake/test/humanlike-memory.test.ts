@@ -50,7 +50,7 @@ const seedState = (h: MemoryHarness, value: unknown): void => {
   writeFileSync(statePath(h), JSON.stringify(value));
 };
 
-test('记忆家族包通过共享校验器：一个模块、面板可停用、五个工具', () => {
+test('记忆模块（默认包内）通过共享校验器：面板可停用、五个工具', () => {
   const files = readPackDirectory(MEMORY_PACK_DIR);
   const result = validatePack({ files }, { implementations: IMPLEMENTATION_INFOS });
   assert.equal(
@@ -62,8 +62,8 @@ test('记忆家族包通过共享校验器：一个模块、面板可停用、�
   assert.equal(result.playbook.id, MEMORY_PACK_ID);
   assert.equal(result.playbook.panel, 'panel/fields.yaml');
   assert.equal(result.playbook.tests, 'tests/cases.yaml');
-  assert.deepEqual(result.modules.map((module) => module.id), ['memory']);
-  const module = result.modules[0]!;
+  const module = result.modules.find((entry) => entry.id === 'memory');
+  assert.ok(module, 'memory 模块在默认包里');
   assert.equal(module.enabledBy, 'memory.enabled');
   assert.deepEqual([...module.inject].sort(), ['tool_receipt', 'turn_event']);
   assert.deepEqual(

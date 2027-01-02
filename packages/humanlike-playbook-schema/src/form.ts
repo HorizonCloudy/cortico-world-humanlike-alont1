@@ -332,6 +332,10 @@ const MODULE_ADVANCED_FIELDS: readonly FormFieldSpec[] = [
   field({ key: 'timeRules', label: '时间规则', description: '每天 / 每周 / 间隔 / 冷却。', type: 'textarea', covered: false }),
   field({ key: 'timeLimits', label: '时间规则上限', description: '只能低于壳的硬上限。', type: 'textarea', covered: false }),
   field({ key: 'toolLimits', label: '工具上限', description: '只能低于壳的硬上限。', type: 'textarea', covered: false }),
+  field({ key: 'recommendedTimeoutMs', label: '推荐运行时限（毫秒）', description: '作者建议的 pack.run 运行时限，只能缩短默认 10 秒；安装预览展示，不强制。', type: 'number', integer: true, covered: false }),
+  field({ key: 'run', label: '运行模式', description: 'once = 一次调用一个执行环境；resident = 常驻实例（壳启动时建立并保留，停用/换包/崩溃即销毁，重启重新来）。不写时按启用检查里是否使用常驻能力（如注册计时器等）自动判定。', type: 'enum', enumValues: ['once', 'resident'], covered: false }),
+  field({ key: 'network', label: '联网声明', description: '可选能力，默认阻断：主机允许清单与每主机用途（[{host, purpose}]）。需用户在授权面板显式允许。', type: 'textarea', covered: false }),
+  field({ key: 'model', label: '模型代理', description: '可选能力，默认阻断：写 true 表示要经宿主模型端口调用；需用户在授权面板显式允许。', type: 'boolean', covered: false }),
   field({ key: 'tools', label: '工具条目', description: '实现绑定与声明式工具。', type: 'textarea', covered: false }),
   field({ key: 'uiView', label: '声明式 UI', description: '组件树。', type: 'textarea', covered: false }),
   field({ key: 'uiLimits', label: 'UI 上限', description: '只能低于壳的硬上限。', type: 'textarea', covered: false }),
@@ -369,6 +373,7 @@ export const MODULE_FORM_SECTION: FormSectionSpec = {
       label: '依赖与文件',
       fields: [
         field({ key: 'reads', label: '读取的面板键', description: '模块读取的面板字段键，每行一个。', type: 'list', itemPattern: PANEL_KEY_PATTERN.source }),
+        field({ key: 'credentials', label: '凭据字段', description: '模块要读的凭据面板键（type=credential），每行一个；一个键只给一个模块。', type: 'list', itemPattern: PANEL_KEY_PATTERN.source }),
         field({ key: 'requires', label: '依赖模块', description: '必须先挂载的模块 id，每行一个。', type: 'list', itemPattern: PACK_ID_PATTERN.source }),
         field({ key: 'usesIfActive', label: '弱关联模块', description: '对方本轮已挂载时配合使用；不在时本模块照常挂载、不自动拉起，每行一个模块 id。', type: 'list', itemPattern: PACK_ID_PATTERN.source }),
         field({ key: 'code', label: '代码入口', description: '包内 .js/.mjs，必须在根清单 code 里声明。', type: 'text', path: true }),

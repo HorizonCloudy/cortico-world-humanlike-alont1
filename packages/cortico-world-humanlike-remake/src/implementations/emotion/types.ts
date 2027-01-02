@@ -1,5 +1,5 @@
 /**
- * humanlike-emotion 的数据模型、上限与场景预设。
+ * 默认包 emotion 模块的数据模型、上限与场景预设（原 humanlike-emotion 家族包）。
  *
  * 八轴规格与衰减算法来自中立的共享层 implementations/axes.ts（默认包的 feeling 用同一份）：
  * 规格只有一张表，状态仍各存各的。每轴有基线与半衰期，超过基线的部分按半衰期消退；

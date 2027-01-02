@@ -17,10 +17,15 @@
  */
 
 /** 预设矩阵属于随壳分发的默认包；别的包一律按 custom（独立开关）判定。 */
+import { toolCallableBy } from 'humanlike-playbook-schema';
+import type { ToolCaller } from 'humanlike-playbook-schema';
+
 export const DEFAULT_PACK_ID = 'humanlike-default';
 
 /**
- * 默认包里进预设矩阵的模块 id（与 packs/humanlike-default 的模块目录一致）。
+ * 默认包里进预设矩阵的模块 id（#117 并入的 memory/social/emotion/corpus/humanizer
+ * 不在矩阵内：custom 按各自面板默认与独立开关判定，非 custom 预设不选中；
+ * 零工具的 humanizer 走现有豁免逻辑，面板默认关）。
  * 零工具的 group 不在其中：它不占预设名额，由 presetExemptOf 单独判定；
  * 面板开关键 group.enabled 仍由模块清单的 enabledBy 声明。
  */
@@ -116,10 +121,10 @@ function presetModules(preset: PresetName): ReadonlySet<string> | null {
 
 export type ModuleSelection = Readonly<Record<string, boolean>>;
 
-/** 判定豁免所需的最小模块形状：id 与工具数。 */
+/** 判定豁免所需的最小模块形状：id 与工具调用方。 */
 interface ModuleToolsShape {
   readonly id: string;
-  readonly tools: readonly unknown[];
+  readonly tools: readonly { readonly callers?: readonly ToolCaller[] }[];
 }
 
 /**
@@ -127,10 +132,15 @@ interface ModuleToolsShape {
  *
  * 规则写死一条：没有工具 = 只提供正文/附注，选中与否只影响一小段文字，
  * 不该被每个预设静默裁掉；有工具的模块仍按矩阵判定。
+ * 只有仅流程工具的模块在模型视角下等于没有工具，按纯提示词模块处理。
  * 这是对「零工具」的显式规则，不是「看起来像提示模块」的猜测。
  */
 export function zeroToolModuleIdsOf(modules: readonly ModuleToolsShape[]): ReadonlySet<string> {
-  return new Set(modules.filter((module) => module.tools.length === 0).map((module) => module.id));
+  return new Set(
+    modules
+      .filter((module) => !module.tools.some((tool) => toolCallableBy(tool, 'model')))
+      .map((module) => module.id),
+  );
 }
 
 /** selectModules 的 exemptOf：零工具模块不占预设名额；模块表取自调用方的当前包。 */
@@ -223,10 +233,11 @@ export function presetPolicy(preset: PresetName): PresetPolicy {
   return PRESET_POLICIES[preset];
 }
 
-/** 绑定声明里与策略相关的最小形状：工具 id 与权限。 */
+/** 绑定声明里与策略相关的最小形状：工具 id、权限与调用方（判定纯提示词模块豁免用）。 */
 export interface PolicyTool {
   readonly id: string;
   readonly permissions: readonly string[];
+  readonly callers?: readonly ToolCaller[];
 }
 
 /**

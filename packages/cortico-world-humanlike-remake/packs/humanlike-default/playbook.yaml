@@ -16,6 +16,11 @@ modules:
   - modules/clock/module.yaml
   - modules/learn/module.yaml
   - modules/real/module.yaml
+  - modules/memory/module.yaml
+  - modules/social/module.yaml
+  - modules/emotion/module.yaml
+  - modules/corpus/module.yaml
+  - modules/humanizer/module.yaml
 panel: panel/fields.yaml
 tests: tests/cases.yaml
 always: always.md

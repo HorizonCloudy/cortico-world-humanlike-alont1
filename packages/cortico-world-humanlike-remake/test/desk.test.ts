@@ -113,11 +113,11 @@ test('转发不绕过闸：写方法经 call 与直调一样被写权闸拒', as
 test('允许表与真实分派一致：表里每个方法都能分派，表外的方法被拒', async (t) => {
   // 家族面板要它自己的包挂上才可达；按包分组，每组一个真实壳。
   const homePack: Record<string, string> = {
-    [MEMORY_PANEL]: 'humanlike-memory',
-    [SOCIAL_PANEL]: 'humanlike-social',
-    emotion: 'humanlike-emotion',
-    corpus: 'humanlike-corpus',
-    humanizer: 'humanlike-humanizer',
+    [MEMORY_PANEL]: 'humanlike-default',
+    [SOCIAL_PANEL]: 'humanlike-default',
+    emotion: 'humanlike-default',
+    corpus: 'humanlike-default',
+    humanizer: 'humanlike-default',
   };
   const groups = new Map<string, string[]>();
   for (const panel of Object.keys(DESK_FORWARD_TABLE)) {

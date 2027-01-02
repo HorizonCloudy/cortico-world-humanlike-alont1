@@ -47,6 +47,8 @@ export interface PackHarnessOptions {
   readonly storeSecret?: (name: string, value: string) => void;
   /** 宿主替身：默认 makeFakeHost()。 */
   readonly host?: FakeHost;
+  /** 宿主剩余时间（毫秒，#124）：不传视为不限。 */
+  readonly hostRemainingMs?: () => number | undefined;
   readonly start?: boolean;
   /** 测试替身实现目录；缺省用壳的预审实现。 */
   readonly implementations?: ReadonlyMap<string, RegisteredImplementation>;
@@ -91,6 +93,7 @@ export async function packHarness(t: TestContext, options: PackHarnessOptions): 
     ...(options.secret === undefined ? {} : { secret: options.secret }),
     ...(options.storeSecret === undefined ? {} : { storeSecret: options.storeSecret }),
     ...(options.implementations === undefined ? {} : { implementations: options.implementations }),
+    ...(options.hostRemainingMs === undefined ? {} : { hostRemainingMs: options.hostRemainingMs }),
   });
   t.after(async () => {
     await world.stop();
@@ -110,6 +113,42 @@ export async function packHarness(t: TestContext, options: PackHarnessOptions): 
 }
 
 /* ── 家族包通用夹具：emotion / social 只填差异，不各抄一套 ──────── */
+
+/**
+ * 默认包 humanlike-default 的全部模块 id（#117 并入五个家族模块后共 16 个）。
+ * 家族夹具用它隔离不相关模块：只留下被测模块，保持原单模块包的断言口径。
+ */
+export const DEFAULT_PACK_MODULE_IDS = [
+  'affinity',
+  'life',
+  'together',
+  'mind',
+  'pulse',
+  'voice',
+  'feeling',
+  'clock',
+  'learn',
+  'real',
+  'group',
+  'memory',
+  'social',
+  'emotion',
+  'corpus',
+  'humanizer',
+] as const;
+
+/** 家族夹具的隔离开关：关闭默认包内其它模块；被测模块由自身默认/显式开关判定。 */
+export function isolatedFamilyModules(
+  moduleId: string,
+  overrides?: Readonly<Record<string, boolean>>,
+): Readonly<Record<string, boolean>> {
+  const base: Record<string, boolean> = {};
+  for (const id of DEFAULT_PACK_MODULE_IDS) {
+    if (id === moduleId) continue;
+    base[`${id}.enabled`] = false;
+  }
+  return { ...base, ...(overrides ?? {}) };
+}
 
 export interface FamilySettingsOptions {
   readonly modules?: Readonly<Record<string, boolean>>;
@@ -382,6 +421,7 @@ export function createFamilyFixture(spec: FamilyFixtureSpec): FamilyFixture {
       fetchError: spec.fetchError,
       modelError: spec.modelError,
       ...options,
+      modules: isolatedFamilyModules(spec.moduleId, options.modules),
     });
   const ask = (h: FamilyHarness, text: string, options: FamilyAskOptions): Promise<string | null> =>
     familyAsk(h, text, options);

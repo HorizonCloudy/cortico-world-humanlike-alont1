@@ -1,5 +1,6 @@
 /**
- * 壳内模块登记：目前先迁 memory 家族包与默认包的 learn，其余模块保持旧路径。
+ * 壳内模块登记：目前先迁 memory 与默认包的 learn，其余模块保持旧路径。
+ * #117 起 memory 已并回默认包 humanlike-default，模块身份仍只在注册表登记一处。
  *
  * 登记只描述身份：实现绑定、附注提供者、面板键。包清单仍是数据，
  * 不在这里复制 when/prompt/tools 声明；两者在 RegisteredModule 里按运行期视图合并。
@@ -11,8 +12,8 @@ import { DEFAULT_PACK_ID } from '../presets.ts';
 import type { RegisteredImplementation } from '../registry.ts';
 import type { ModuleRegistration } from './types.ts';
 
-/** humanlike-memory 家族包的模块身份。 */
-export const MEMORY_PACK_ID = 'humanlike-memory';
+/** 默认包 humanlike-default 的 memory 模块身份（原 humanlike-memory 家族包已并入，#117）。 */
+export const MEMORY_PACK_ID = DEFAULT_PACK_ID;
 export const MEMORY_MODULE_ID = 'memory';
 const MEMORY_MODULE_SWITCH_KEY = 'memory.enabled';
 
@@ -33,7 +34,7 @@ export const MODULE_IMPLEMENTATIONS: readonly RegisteredImplementation[] = [
 ];
 
 /**
- * humanlike-memory/memory：五个记忆工具，附注挂在标志性工具 memory_recall 上
+ * humanlike-default/memory：五个记忆工具，附注挂在标志性工具 memory_recall 上
  * （与检索管线同源，不按单个工具各写一份）；维护面板 id 与模块开关键也在这里。
  */
 const MEMORY_MODULE_REGISTRATION: ModuleRegistration = {

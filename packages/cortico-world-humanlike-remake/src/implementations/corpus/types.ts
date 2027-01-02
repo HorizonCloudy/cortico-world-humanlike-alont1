@@ -1,8 +1,8 @@
 /**
- * humanlike-corpus 的数据形状、上限与来源类型。
+ * 默认包 corpus 模块的数据形状、上限与来源类型（原 humanlike-corpus 家族包）。
  *
  * 原文只存在本模块的状态档里
- * （<dataDir>/humanlike-remake/state/humanlike-corpus/corpus/index.json），
+ * （<dataDir>/humanlike-remake/state/humanlike-default/corpus/index.json；旧键 humanlike-corpus/corpus 由壳兜底），
  * 绝不写进安装目录（packageDir）；统计只返回派生值，召回只返回片段。
  * 语料是用户显式导入的资料库：召回对同包共享，但每条来源记着导入者的
  * 会话/人物，导出与删除只作用于自己导入的部分（见 store.ts）。
