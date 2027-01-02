@@ -595,19 +595,19 @@ test('拼错 implementation 时即使走到声明式工具分支，也给出具�
   assert.match(typo?.remedy ?? '', /拼写/)
 })
 
-test('未开放的流程和调用方声明也按当前字段表报错，不再报第 1 版错误', () => {
+test('未开放的流程声明仍按当前字段表报错；工具的 callers 已开放，不再报未知字段', () => {
   for (const value of ['[]', 'null', '[{id: nightly}]']) {
     const root = edit(base(), 'playbook.yaml', 'id:', 'flows: ' + value + '\nid:')
     const module = edit(root, 'modules/lookup/module.yaml', 'id:', 'flows: ' + value + '\nid:')
-    const files = edit(module, 'modules/lookup/module.yaml', '    implementation:', '    callers: [flow]\n    implementation:')
+    const files = edit(module, 'modules/lookup/module.yaml', '    implementation:', '    callers: [model, flow]\n    implementation:')
     const rootText = files.find((file) => file.path === 'playbook.yaml')?.text ?? ''
     const moduleText = files.find((file) => file.path === 'modules/lookup/module.yaml')?.text ?? ''
     assert.ok(rootText.includes(`flows: ${value}\n`), `根清单应插进 flows：${value}`)
     assert.ok(moduleText.includes(`flows: ${value}\n`), `模块清单应插进 flows：${value}`)
-    assert.ok(moduleText.includes('    callers: [flow]\n    implementation:'), `工具条目应插进 callers：${value}`)
+    assert.ok(moduleText.includes('    callers: [model, flow]\n    implementation:'), `工具条目应插进 callers：${value}`)
     const result = run(files)
     assert.ok(!result.ok)
-    assert.deepEqual(result.issues.map((issue) => issue.field), ['flows', 'flows', 'tools[0].callers'])
+    assert.deepEqual(result.issues.map((issue) => issue.field), ['flows', 'flows'])
     for (const issue of result.issues) assert.doesNotMatch(issue.message, /第 1 版/)
   }
 })

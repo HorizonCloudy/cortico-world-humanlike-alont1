@@ -5,13 +5,16 @@ import {
   TOOL_HARD_LIMITS,
   argsBytesProblem,
   checkToolArgs,
+  isFlowOnlyTool,
   permissionProblem,
   readDeclarativeTool,
   readStateDeclaration,
+  readToolCallers,
   readToolInput,
   readToolLimits,
   readToolResult,
   renderToolResult,
+  toolCallableBy,
   toolIdProblem,
   validatePack,
 } from '../src/index.ts'
@@ -332,47 +335,140 @@ const declarativeLines = [
   "    result: '精力 {{state.energy}} / {{input.amount}}'",
 ]
 
-test('第 2 版两类工具都拒绝未开放的 callers，不再按第 1 版特判', () => {
+test('callers：缺省归一化为显式 [model]，合法词表 model / flow 按原样归一化', () => {
+  assert.deepEqual(readToolCallers(undefined, 'callers'), { callers: ['model'], problems: [] })
+  for (const [raw, expected] of [
+    [['model'], ['model']],
+    [['flow'], ['flow']],
+    [['model', 'flow'], ['model', 'flow']],
+    [['flow', 'model'], ['flow', 'model']],
+  ] as const) {
+    const result = readToolCallers([...raw], 'callers')
+    assert.deepEqual(result.problems, [])
+    assert.deepEqual(result.callers, expected)
+  }
+})
+
+test('callers：非数组、空数组、未知值、重复值都报 E_TOOL_SHAPE', () => {
+  for (const bad of ['flow', null, 1, {}, [], [1], [null], ['tool'], ['model', 'model'], ['flow', 'flow'], ['model', 'flow', 'model']]) {
+    const result = readToolCallers(bad, 'tools[0].callers')
+    assert.ok(result.callers === undefined, JSON.stringify(bad))
+    assert.ok(
+      result.problems.some((problem) => problem.code === ERROR_CODES.TOOL_SHAPE),
+      `${JSON.stringify(bad)} → ${JSON.stringify(result.problems)}`,
+    )
+    assert.equal(result.problems[0]?.field, 'tools[0].callers')
+  }
+})
+
+test('toolCallableBy：带调用方参数的纯谓词，未声明 callers 按只对模型开放', () => {
+  assert.equal(toolCallableBy({}, 'model'), true)
+  assert.equal(toolCallableBy({}, 'flow'), false)
+  assert.equal(toolCallableBy({ callers: ['model'] }, 'model'), true)
+  assert.equal(toolCallableBy({ callers: ['model'] }, 'flow'), false)
+  assert.equal(toolCallableBy({ callers: ['flow'] }, 'model'), false)
+  assert.equal(toolCallableBy({ callers: ['flow'] }, 'flow'), true)
+  assert.equal(toolCallableBy({ callers: ['model', 'flow'] }, 'model'), true)
+  assert.equal(toolCallableBy({ callers: ['model', 'flow'] }, 'flow'), true)
+  assert.equal(isFlowOnlyTool({ callers: ['flow'] }), true)
+  assert.equal(isFlowOnlyTool({ callers: ['model', 'flow'] }), false)
+  assert.equal(isFlowOnlyTool({}), false)
+})
+
+test('声明式工具：callers 缺省归一化为 [model]，显式声明保留', () => {
+  const defaults = readTool(validTool())
+  assert.deepEqual(defaults.problems, [])
+  assert.deepEqual(defaults.tool?.callers, ['model'])
+
+  const flowOnly = readTool(validTool({ callers: ['flow'] }))
+  assert.deepEqual(flowOnly.problems, [])
+  assert.deepEqual(flowOnly.tool?.callers, ['flow'])
+
+  const both = readTool(validTool({ callers: ['model', 'flow'] }))
+  assert.deepEqual(both.problems, [])
+  assert.deepEqual(both.tool?.callers, ['model', 'flow'])
+})
+
+test('声明式工具：callers 形状错误报 E_TOOL_SHAPE 且不产出工具', () => {
+  for (const value of ['flow', [], ['tool'], ['model', 'model']]) {
+    const result = readTool(validTool({ callers: value }))
+    assert.equal(result.tool, undefined, JSON.stringify(value))
+    assert.ok(
+      result.problems.some((problem) => problem.code === ERROR_CODES.TOOL_SHAPE),
+      JSON.stringify(result.problems),
+    )
+  }
+})
+
+const bindingLines = (callers?: string): string[] => [
+  'tools:',
+  '  - id: lookup_local',
+  '    implementation: builtin.local_dictionary',
+  '    permissions: []',
+  ...(callers === undefined ? [] : ['    callers: ' + callers]),
+]
+
+test('包校验：两类工具的 callers 都归一化为显式数组，形状错误报 E_TOOL_SHAPE', () => {
   const implementations = new Map([['builtin.local_dictionary', { permissions: [] }]])
-  for (const value of ['[flow]', '[model]', '[]', 'null']) {
-    const binding = validatePack(
+
+  // 缺省：两类工具都归一化为 ['model']。
+  const defaults = validatePack(
+    {
+      files: packWith([
+        ...declarativeLines,
+        '  - id: lookup_local',
+        '    implementation: builtin.local_dictionary',
+        '    permissions: []',
+      ]),
+    },
+    { implementations },
+  )
+  assert.equal(defaults.ok, true, defaults.ok ? '' : JSON.stringify(defaults.issues))
+  if (!defaults.ok) return
+  assert.deepEqual(defaults.modules[0]?.tools.map((tool) => tool.callers), [['model'], ['model']])
+
+  // 显式：声明式与实现绑定都保留声明的调用方。
+  for (const callers of [['flow'], ['model', 'flow']] as const) {
+    const result = validatePack(
       {
         files: packWith([
-          'tools:',
+          ...declarativeLines,
+          '    callers: ' + JSON.stringify(callers),
           '  - id: lookup_local',
           '    implementation: builtin.local_dictionary',
           '    permissions: []',
-          '    callers: ' + value,
+          '    callers: ' + JSON.stringify(callers),
         ]),
       },
       { implementations },
     )
-    assert.ok(!binding.ok)
-    assert.deepEqual(binding.issues.map(item => item.field), ['tools[0].callers'])
-    assert.match(binding.issues[0]!.remedy ?? '', /删除/)
+    assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result.issues))
+    if (!result.ok) continue
+    assert.deepEqual(result.modules[0]?.tools.map((tool) => tool.callers), [callers, callers])
+  }
 
-    const files = packWith([
-      ...declarativeLines,
-      '    callers: ' + value,
-      '  - id: lookup_local',
-      '    implementation: builtin.local_dictionary',
-      '    permissions: []',
-      '    callers: ' + value,
-    ])
-    const result = validatePack({ files }, { implementations })
-    assert.equal(result.ok, false)
-    if (result.ok) continue
-    // 声明式工具仍由封闭键表拒绝 callers；第 1 版特判的报错文案已退场。
-    assert.equal(result.issues.length, 2)
-    assert.equal(result.issues[1]!.field, 'tools[1].callers')
-    const issue = result.issues[0]!
-    assert.equal(issue.code, ERROR_CODES.TOOL_SHAPE)
-    assert.equal(issue.file, 'modules/m1/module.yaml')
-    assert.equal(issue.field, 'tools[0].callers')
-    assert.deepEqual(issue.fieldPath, ['tools', 0, 'callers'])
-    assert.match(issue.remedy ?? '', /删除/)
-    assert.ok(issue.message.includes('声明式工具不支持字段 callers'), issue.message)
-    assert.ok(!issue.message.includes('第 1 版'), issue.message)
+  // 形状错误：实现绑定与声明式都报 E_TOOL_SHAPE。
+  for (const value of ['[flow, flow]', '[]', '[tool]', 'flow', '[model, model]']) {
+    const binding = validatePack({ files: packWith(bindingLines(value)) }, { implementations })
+    assert.equal(binding.ok, false, `绑定 ${value}`)
+    if (!binding.ok) {
+      assert.ok(
+        binding.issues.some((issue) => issue.code === ERROR_CODES.TOOL_SHAPE && issue.field === 'tools[0].callers'),
+        JSON.stringify(binding.issues),
+      )
+    }
+
+    const declarative = validatePack(
+      { files: packWith([...declarativeLines, '    callers: ' + value]) },
+      { implementations },
+    )
+    assert.equal(declarative.ok, false, `声明式 ${value}`)
+    if (!declarative.ok) {
+      assert.ok(
+        declarative.issues.some((issue) => issue.code === ERROR_CODES.TOOL_SHAPE && (issue.field ?? '').endsWith('callers')),
+        JSON.stringify(declarative.issues),
+      )
+    }
   }
 })
 

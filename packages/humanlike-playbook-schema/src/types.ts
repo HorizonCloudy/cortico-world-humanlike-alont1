@@ -91,10 +91,15 @@ export interface RunStateBinding {
   readonly access: RunStateAccess
 }
 
+/** 工具调用方：模型经 humanlike_exec 调用，或自动流程的步骤调用（#74、ADR 0008）。 */
+export type ToolCaller = 'model' | 'flow'
+
 export interface ToolBinding {
   id: string
   implementation: string
   permissions: readonly string[]
+  /** 解析后始终是显式数组：未声明时归一化为 ['model']。 */
+  callers: readonly ToolCaller[]
   input?: JsonObject
   output?: JsonObject
   /** 仅 pack.run 绑定：每次调用最多绑定并替换本模块这一个声明式状态。 */
@@ -129,6 +134,8 @@ export interface DeclarativeTool {
   readonly id: string
   readonly description: string
   readonly permissions: readonly string[]
+  /** 解析后始终是显式数组：未声明时归一化为 ['model']。 */
+  readonly callers: readonly ToolCaller[]
   readonly input?: ToolInputSchema
   readonly actions: readonly RuleAction[]
   readonly result?: string

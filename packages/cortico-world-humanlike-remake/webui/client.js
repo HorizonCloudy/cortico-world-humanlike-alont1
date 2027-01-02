@@ -1011,7 +1011,9 @@ function mount(ctx) {
       value: JSON.stringify([formState.packId, formState.toolId]),
       options: aTools.map((tool) => ({
         value: optionValue(tool),
-        label: `${tool.pack?.id === undefined ? '' : `${tool.pack.id}/`}${tool.moduleId}/${tool.toolId}`,
+        label: `${tool.pack?.id === undefined ? '' : `${tool.pack.id}/`}${tool.moduleId}/${tool.toolId}${
+          Array.isArray(tool.callers) && !tool.callers.includes('model') ? '（仅流程）' : ''
+        }`,
       })),
       onChange: (value) => {
         const [packId, toolId] = JSON.parse(value);

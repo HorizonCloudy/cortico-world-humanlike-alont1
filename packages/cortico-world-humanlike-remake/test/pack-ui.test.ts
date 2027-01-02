@@ -419,7 +419,7 @@ test('packUiRulePlan：所需权限、级别与授权载体', () => {
   const module: ModuleManifest = {
     ...viewModule,
     tools: [
-      { id: 'pet', implementation: 'builtin.pet', permissions: ['prompt.inject.card'] },
+      { id: 'pet', implementation: 'builtin.pet', permissions: ['prompt.inject.card'], callers: ['model'] },
     ],
   };
   const plan = packUiRulePlan(module, 'boost');
