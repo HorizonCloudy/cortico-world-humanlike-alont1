@@ -19,7 +19,10 @@
  * 互斥，混在一起直接是参数错误，不静默忽略其中一半。
  *
  * 旧档：
- * - 版本 2 一次性导入（每条作用域补 `pauses: []`），下次成功写盘时存成版本 3；
+ * - 版本 2 一次性导入（每条作用域补 `pauses: []`）；
+ * - 版本 2/3 一次性迁移成版本 4：每条话头补默认约定版本 1；读入时已经到期的开着话头
+ *   补 `offeredVersion: 1`（不批量重放逾期旧约定），还没到期的照常到期提醒一次；
+ *   不占领取位；下次成功写盘时存成版本 4；
  * - 版本 1 与未知版本不迁移：工具明确失败并保留原档，不拿空档覆盖（文件本身不删）。
  * - 坏档（不是对象、读不出来）同样明确失败，不覆盖。
  *
@@ -49,8 +52,8 @@ import {
 } from './shared.ts';
 
 const STATE_NAME = 'threads';
-/** 3：新增按作用域保存的暂停话题；版本 2 档一次性导入。 */
-const STATE_VERSION = 3;
+/** 4：每个话头持久约定版本 + 已提示版本 + 领取占位（#129）；版本 2/3 档一次性迁移。 */
+const STATE_VERSION = 4;
 const MOMENT_CAP = 50;
 const THREAD_CAP = 30;
 const PAUSE_CAP = 50;
@@ -85,6 +88,16 @@ interface Thread {
   followAfter?: string;
   resolvedAt?: string;
   outcome?: string;
+  /**
+   * 约定版本（#129）：持久递增。新建 =1；revise 修订（内容或时间）+1（改回原时间也 +1，
+   * 不能靠改回旧时间重置版本）；暂停/恢复/结案/重启不换版本。旧定时器回调记得的是
+   * 旧版本，到点复核不符即丢弃。旧档没有 → 读入迁移时补默认 1。
+   */
+  version: number;
+  /** 已提示到哪个约定版本（#129）：同一版本最多主动提一次；revise +1 后自然可再提。 */
+  offeredVersion?: number;
+  /** 领取占位（#129）：壳原子领取时先落盘，投递成功后由 markThreadOffered 清除。 */
+  claim?: { at: string };
 }
 
 /**
@@ -113,7 +126,7 @@ interface ScopeRecord {
 }
 
 interface TogetherData {
-  version: 3;
+  version: 4;
   byScope: Record<string, ScopeRecord>;
   nextId: number;
 }
@@ -142,6 +155,16 @@ function threadOf(value: unknown): Thread | undefined {
   const followAfter = stringField(item, 'followAfter');
   const resolvedAt = stringField(item, 'resolvedAt');
   const outcome = stringField(item, 'outcome');
+  // 约定版本缺省由 load 的迁移层补 1（版本 2/3 档没有这个字段）；
+  // 这里只认显式的坏值防御：负数或非整数视同缺省，交给迁移层。
+  const rawVersion = item['version'];
+  const version =
+    typeof rawVersion === 'number' && Number.isInteger(rawVersion) && rawVersion > 0
+      ? rawVersion
+      : 1;
+  const offeredRaw = item['offeredVersion'];
+  const claimRaw = recordOf(item['claim']);
+  const claimAt = claimRaw === undefined ? undefined : stringField(claimRaw, 'at');
   return {
     id,
     text,
@@ -149,6 +172,11 @@ function threadOf(value: unknown): Thread | undefined {
     ...(followAfter === undefined ? {} : { followAfter }),
     ...(resolvedAt === undefined ? {} : { resolvedAt }),
     ...(outcome === undefined ? {} : { outcome }),
+    version,
+    ...(typeof offeredRaw === 'number' && Number.isInteger(offeredRaw) && offeredRaw > 0
+      ? { offeredVersion: offeredRaw }
+      : {}),
+    ...(claimAt === undefined ? {} : { claim: { at: claimAt } }),
   };
 }
 
@@ -166,7 +194,12 @@ function pauseOf(value: unknown): TopicPause | undefined {
  * 拒绝时不返回任何数据，调用方既不读也不写，原档保留。
  */
 type LoadResult =
-  | { readonly ok: true; readonly data: TogetherData }
+  | {
+      readonly ok: true;
+      readonly data: TogetherData;
+      /** 本次读入的是 v2/v3 旧档（已按迁移口径在内存里补好，等待一次成功写盘落成 v4）。 */
+      readonly migrated?: boolean;
+    }
   | { readonly ok: false; readonly text: string };
 
 function scopeRecordOf(value: unknown): ScopeRecord | undefined {
@@ -219,7 +252,7 @@ function sessionRequestOf(scope: ModuleScope): ScopeDescriptor {
   };
 }
 
-function decideTogether(
+export function decideTogether(
   scope: ModuleScope,
   data: ScopeDescriptor,
   action: 'read' | 'write' | 'delete',
@@ -229,8 +262,12 @@ function decideTogether(
 }
 
 /**
- * 读档。版本 2 一次性导入成版本 3（pauses 为空）；版本 1 与未知版本不迁移，
- * 明确失败并保留原档，不拿空档覆盖。坏档（读不出来、不是对象）同样明确失败。
+ * 读档。版本 2/3 一次性迁移成版本 4：每条话头补默认约定版本 1（pauses 缺省补空表）；
+ * 读入时已经到期的开着话头补 `offeredVersion: 1`（迁移不重放逾期约定），还没到期的
+ * 照常到期提醒一次；迁移一次，保留不删，不占领取位。
+ * 领取入口（together-v4 的 claimDueThread）读到旧档会先落盘升 v4（哪怕本轮没领到），
+ * 让「读入时已到期」的盖章只在首次迁移时决定一次；回忆路径保持只读，不改原档。
+ * 版本 1 与未知版本不迁移，明确失败并保留原档，不拿空档覆盖。坏档同样明确失败。
  */
 function load(ctx: ImplementationContext): LoadResult {
   let raw: unknown;
@@ -249,7 +286,7 @@ function load(ctx: ImplementationContext): LoadResult {
     return { ok: false, text: '共同经历档案不是对象：没有读取，也没有覆盖它。' };
   }
   const version = record['version'];
-  if (version !== 2 && version !== 3) {
+  if (version !== 2 && version !== 3 && version !== 4) {
     return {
       ok: false,
       text:
@@ -262,6 +299,21 @@ function load(ctx: ImplementationContext): LoadResult {
     const item = scopeRecordOf(value);
     if (item !== undefined) byScope[scope] = item;
   }
+  // 迁移口径（#129 维护者定 B）：v2/v3 旧档里读入时已经到期的开着话头盖已提示，
+  // 升级不重放逾期约定；还没到期的照常到期提醒一次（不因旧档出身吞掉未来的约定）。
+  if (version === 2 || version === 3) {
+    const nowMs = ctx.now instanceof Date && Number.isFinite(ctx.now.getTime())
+      ? ctx.now.getTime()
+      : Date.now();
+    for (const item of Object.values(byScope)) {
+      for (const thread of item.threads) {
+        if (thread.resolvedAt !== undefined || thread.offeredVersion !== undefined) continue;
+        if (thread.followAfter === undefined) continue;
+        const dueMs = Date.parse(thread.followAfter);
+        if (Number.isFinite(dueMs) && dueMs <= nowMs) thread.offeredVersion = thread.version;
+      }
+    }
+  }
   const nextId = record['nextId'];
   return {
     ok: true,
@@ -270,7 +322,24 @@ function load(ctx: ImplementationContext): LoadResult {
       byScope,
       nextId: typeof nextId === 'number' && nextId > 0 ? nextId : 1,
     },
+    ...(version === 2 || version === 3 ? { migrated: true } : {}),
   };
+}
+
+/** together-v4 的领取/标记共用同一份档：读写入口从这里导出。 */
+export const loadThreads = load;
+
+/** 落盘（带声明门禁与去重的 saveState 封装）。v4 领取占位与已提示标记也走这里。 */
+export function saveThreads(ctx: ImplementationContext, data: TogetherData): LoadResult {
+  try {
+    saveState(ctx, STATE_NAME, data);
+    return { ok: true, data };
+  } catch (error) {
+    return {
+      ok: false,
+      text: `共同经历档案写不进去（${messageOf(error)}）：领取占位没有落盘，这次不投递。`,
+    };
+  }
 }
 
 /** 话题匹配的最短长度：归一化后短于两个字（「好」「的」）不参与包含匹配，不猜。 */
@@ -311,7 +380,7 @@ function bestTopicOf(
 }
 
 /** 这条正文命中的暂停话题（只在同一作用域记录里找）；没有就是 undefined。 */
-function pausedTopicOf(record: ScopeRecord, text: string): string | undefined {
+export function pausedTopicOf(record: ScopeRecord, text: string): string | undefined {
   const active = record.pauses
     .filter((pause) => pause.released !== true)
     .map((pause) => pause.topic);
@@ -680,9 +749,15 @@ export const TOGETHER_NOTE: RegisteredImplementation = {
         if (followIso === '') delete thread.followAfter;
         else thread.followAfter = followIso;
       }
+      // 约定版本 +1（#129）：revise 是一次新约定——内容或时间变了，旧定时器回调
+      // 记的是旧版本，到点复核不符即丢弃；改回原时间也 +1，不能靠它重置版本。
+      // 旧领取占位作废（新版本还没有投递在途）；已提示标记保留旧值即可：
+      // offeredVersion < version 自然表示新版本还没提过。
+      thread.version += 1;
+      delete thread.claim;
       saveState(ctx, STATE_NAME, data);
       return {
-        text: `改好了话头 [${thread.id}]：${thread.text}${
+        text: `改好了话头 [${thread.id}]（约定版本 ${thread.version}）：${thread.text}${
           thread.followAfter === undefined ? '' : `（${thread.followAfter} 之后可以接）`
         }`,
       };
@@ -699,6 +774,7 @@ export const TOGETHER_NOTE: RegisteredImplementation = {
         text: clean,
         ...(kind === undefined ? {} : { kind }),
         ...(followIso === '' ? {} : { followAfter: followIso }),
+        version: 1,
       });
       record.threads = record.threads.slice(-THREAD_CAP);
       saveState(ctx, STATE_NAME, data);

@@ -122,7 +122,7 @@ test('together：跨会话隔离——同一个人的另一个会话读不到记
   assert.deepEqual(Object.keys(data.byScope).sort(), [scopeKey('sess-a'), scopeKey('sess-b')].sort());
 });
 
-test('together：版本 2 旧档一次性导入，下次写盘升到版本 3 且旧内容不丢', async () => {
+test('together：版本 2 旧档一次性导入，下次写盘链式升到版本 4 且旧内容不丢', async () => {
   const { ctx, files } = fixture();
   files.set('threads', {
     version: 2,
@@ -144,13 +144,20 @@ test('together：版本 2 旧档一次性导入，下次写盘升到版本 3 且
   const saved = files.get('threads') as {
     version: number;
     nextId: number;
-    byScope: Record<string, { moments: unknown[]; threads: unknown[]; pauses: unknown[] }>;
+    byScope: Record<string, {
+      moments: unknown[];
+      threads: Array<{ version?: number; offeredVersion?: number; claim?: unknown }>;
+      pauses: unknown[];
+    }>;
   };
-  assert.equal(saved.version, 3);
+  assert.equal(saved.version, 4, '版本 2/3 档链式迁移到当前版本 4（#129）');
   assert.equal(saved.nextId, 8);
   const scope = saved.byScope[scopeKey('sess-a')]!;
   assert.equal(scope.moments.length, 2, '旧经历保留');
   assert.equal(scope.threads.length, 1, '旧话头保留');
+  assert.equal(scope.threads[0]!.version, 1, '旧话头补默认约定版本（迁移一次）');
+  assert.equal(scope.threads[0]!.offeredVersion, undefined, '没有约定时间的旧话头不盖已提示');
+  assert.equal(scope.threads[0]!.claim, undefined, '迁移不占领取位');
   assert.deepEqual(scope.pauses, [], '迁移补空暂停表');
 });
 

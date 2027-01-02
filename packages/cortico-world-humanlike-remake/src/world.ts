@@ -211,6 +211,7 @@ import type {
   PackImportAuthorizationRequest,
 } from './packs/import.ts';
 import { channelOfSenderKey, conversationKeyOf, privateLeakOf, sceneMatchOf, sceneOf } from './implementations/shared.ts';
+import { claimDueThread, markThreadOffered } from './implementations/together-v4.ts';
 import type { ResolveHost } from './implementations/corpus/url.ts';
 import {
   RECEIPTS_PANEL,
@@ -228,6 +229,7 @@ import {
   TURN_NOTE_MODULE_PROVIDERS,
   TURN_NOTE_PROVIDERS,
   type FetchPort,
+  type ImplementationContext,
   type PanelPort,
   type PersonProfile,
   type RegisteredImplementation,
@@ -466,6 +468,15 @@ export interface HumanlikeRemakeOptions {
    * 缺省时配对面板明确拒绝保存，不假装成功。
    */
   readonly storeSecret?: (name: string, value: string) => void;
+  /**
+   * 话头投递的外部闸（#129，测试缝与未来 Persona 接缝）：返回拒绝原因则跳过该话头。
+   * 宿主暂停 / 投递闸门由调用方注入；话题暂停（pauses）不经过它，两类暂停互不混淆，
+   * 解除宿主暂停也绝不解除话题暂停。缺省不设闸：壳侧目前没有宿主暂停信号源
+   * （#81 已核：WorldHost 没有 deliveryGate）。
+   */
+  readonly dueThreadGate?: (input: { readonly threadId: string; readonly version: number }) =>
+    | string
+    | undefined;
 }
 
 /* ── 小工具 ───────────────────────────────────────────────────────── */
@@ -2261,13 +2272,21 @@ export class HumanlikeRemakeWorld implements World {
       // 不把 A 的正文投进 B 的上下文。
       const current = contexts.get(lastKey);
       if (current === undefined) continue;
-      const rendered = this.renderTurnNote(host, pack, current, incoming);
+      let rendered: string | null;
+      try {
+        rendered = this.renderTurnNote(host, pack, current, incoming);
+      } catch (error) {
+        // 多包同挂时逐包隔离：一包的附注渲染出错不拖垮别的包，
+        // 也不让前一包已经标记已提示的到期话头提示随整条附注一起丢失。
+        host.log.warn(`人味·重制：包 ${packId} 的当轮附注渲染失败，已跳过：${messageOf(error)}`);
+        continue;
+      }
       if (rendered !== null) sections.push(rendered);
     }
     return sections.length === 0 ? null : sections.join('\n\n');
   }
 
-  /** 一个包的附注：模块静态正文 + 各实现的动态补充。 */
+  /** 一个包的附注：模块静态正文 + 各实现的动态补充 + 到期待续话头（#129）。 */
   private renderTurnNote(
     host: WorldHost,
     pack: LoadedPack,
@@ -2278,7 +2297,66 @@ export class HumanlikeRemakeWorld implements World {
     // 按本批来信所属会话规划：挂载与动态附注的授权判据一致，不借别的会话的授权。
     const { plan } = this.planFor(pack, current.evaluable, current.triggers, current.sessionKey);
     const sections = this.noteSections(host, pack, plan, current, incoming);
+    const due = this.dueThreadSection(host, pack, plan, current);
+    if (due !== null) sections.push(due);
     return sections.length === 0 ? null : sections.join('\n\n');
+  }
+
+  /**
+   * 到期待续话头（#129）：扫描当前会话+发言人的 threads 档，领取一条到点且
+   * 通过复核的话头，作为提示段随本轮附注投递。重启不补发：开机后等下一次
+   * 符合条件的投递轮；旧 Persona 定时器回调（revise 前的版本）在领取处直接丢弃。
+   *
+   * 领取前按当轮作用域事实过 decideTogether（与回忆路径同一判定）：工作场景等
+   * 不读按人数据的轮次里，被拒的话头保持未领取、未标记，等符合条件的那一轮再投。
+   *
+   * 领取 = 先落盘占位再返回（原子领取，同会话并发投递最多一条）；本包附注一旦
+   * 返回文本，同一渲染 tick 内同步标记已提示再交给宿主——这是「先标后交、至多一次、
+   * 无回执」口径（与 proactive 的先落盘再推同构；多包逐包隔离，一包失败不拖垮别的包）。
+   * 标记失败（写失败）就不投，占位过期后下次复领，绝不出现「投出去了但台账没记」的重复投递。
+   * 宿主接收后的投递结果没有回执，交给宿主却未发出时可能漏掉这一次，不自动重发。
+   *
+   * together 模块不在本轮挂载面就不扫描：能力不在挂载面里就不主动提。
+   */
+  private dueThreadSection(
+    host: WorldHost,
+    pack: LoadedPack,
+    plan: TurnPlan,
+    current: TurnContext,
+  ): string | null {
+    if (!plan.mounted.some((item) => item.id === 'together')) return null;
+    // 与工具调用同一份状态命名空间（<包>/<together>）与写权判据；读路径只读自己的档。
+    const state = new ModuleStateStore(
+      this.stateRoot(),
+      pack.playbook.id,
+      'together',
+      () => this.writerBlocked('implementation-write'),
+    );
+    // 与当轮附注同一份作用域事实与数据面：claimDueThread 的作用域授权据此判定
+    // （工作场景不读按人数据），不拿空事实放行。
+    const facts = toolScope(pack.playbook.id, current.sessionKey, current);
+    const ctx: ImplementationContext = {
+      store: host.store,
+      sessionId: current.sessionKey,
+      senderKeys: current.senderKeys,
+      speakerIds: current.speakerIds,
+      triggers: current.triggers,
+      state,
+      now: this.clock.wallNow(),
+      dataPlane: this.dataPlaneFor(facts, facts.scope.subject ?? 'system'),
+    };
+    const claimed = claimDueThread(ctx, {
+      moduleId: 'together',
+      packId: pack.playbook.id,
+      gate: this.opts.dueThreadGate,
+    });
+    if (!claimed.ok || claimed.pick === undefined) return null;
+    if (!markThreadOffered(ctx, claimed.pick)) return null;
+    const pick = claimed.pick;
+    return [
+      `【待续话头】${pick.text}`,
+      `（${pick.followAfter} 之后的约定；自然接上即可，取消说一声就好。）`,
+    ].join('\n');
   }
 
   /**
