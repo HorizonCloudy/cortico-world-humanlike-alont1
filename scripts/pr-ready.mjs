@@ -194,7 +194,13 @@ export function runPrReady(options, runGh = gh) {
     args.push('--json', VIEW_FIELDS)
     pr = runGh(args, { json: true })
   } catch (error) {
-    console.log(`blocked PR: gh pr view 失败：${oneLine(error.message)}`)
+    const message = oneLine(error.message)
+    console.log(`blocked PR: gh pr view 失败：${message}`)
+    if (/Could not resolve to a PullRequest/i.test(message)) {
+      console.log(
+        '提示：新 worktree / 克隆可能还没设默认仓（解析到了上游父仓）；先执行 gh repo set-default HorizonCloudy/cortico-world-humanlike-alont1，再重跑 pnpm pr:ready。',
+      )
+    }
     return 1
   }
 

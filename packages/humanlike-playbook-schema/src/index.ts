@@ -126,6 +126,7 @@ export type {
   RunStateAccess,
   RunStateBinding,
   ToolBinding,
+  ToolCaller,
   ToolInputField,
   ToolInputSchema,
   ValidationIssue,
@@ -614,8 +615,10 @@ export type {
   RuleStop,
 } from './rules.ts'
 export {
+  DEFAULT_TOOL_CALLERS,
   RESERVED_TOOL_IDS,
   RESERVED_TOOL_PREFIX,
+  TOOL_CALLERS,
   TOOL_DESCRIPTION_MAX,
   TOOL_HARD_LIMITS,
   TOOL_ID_PATTERN,
@@ -626,22 +629,31 @@ export {
   argsBytesProblem,
   checkToolArgs,
   isDeclarativeTool,
+  isFlowOnlyTool,
   isToolBinding,
   jsonBytes,
   permissionProblem,
   readDeclarativeTool,
   readInputType,
+  readToolCallers,
   readToolInput,
   readToolLimits,
   readToolResult,
   renderToolResult,
   toolActionsAsRule,
+  toolCallableBy,
   toolIdProblem,
   toolLimitsOf,
   toolResultRefs,
   truncateText,
 } from './tools.ts'
-export type { ToolInputType, ToolLimitKey, ToolLimits, ToolProblem } from './tools.ts'
+export type {
+  ToolCallersResult,
+  ToolInputType,
+  ToolLimitKey,
+  ToolLimits,
+  ToolProblem,
+} from './tools.ts'
 export {
   UI_BADGE_TONES,
   UI_BINDING_SOURCES,
@@ -733,6 +745,22 @@ export type {
   RiskWarning,
   RiskWarningInput,
 } from './capability.ts'
+export {
+  FLOW_PACK_RUN_CONSENT_COPY,
+  decideFlowPackRun,
+  flowPackRunConsentFor,
+  parseFlowPackRunConsentBook,
+  recordFlowPackRunConsent,
+  revokeFlowPackRunConsent,
+} from './flow-pack-run.ts'
+export type {
+  FlowPackRunCheck,
+  FlowPackRunConsentBook,
+  FlowPackRunConsentLookup,
+  FlowPackRunConsentRecord,
+  FlowPackRunDecision,
+  FlowPackRunDenyCode,
+} from './flow-pack-run.ts'
 export {
   COMPOSITION_CONFLICT_KINDS,
   COMPOSITION_CONFLICT_POLICIES,

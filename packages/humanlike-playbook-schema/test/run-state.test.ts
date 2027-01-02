@@ -255,7 +255,7 @@ test('CR-8 声明式工具基线本身合法（无 runState 通过），仅加�
   }
 })
 
-test('CR-1 文档 author-sdk.md 现行 runState 示例不含校验器尚未放行的 callers 字段', async () => {
+test('CR-1 文档 author-sdk.md 现行 runState 示例保持最小，不写可省略的 callers 字段', async () => {
   const { readFileSync } = await import('node:fs')
   const md = readFileSync(new URL('../../../docs/author-sdk.md', import.meta.url), 'utf8')
   const section = md.split('## 一个例子')[1]?.split('```js')[0] ?? ''
@@ -263,5 +263,5 @@ test('CR-1 文档 author-sdk.md 现行 runState 示例不含校验器尚未放�
   assert.ok(m !== null, '示例应含 yaml 代码块')
   const doc = parse(m![1]!) as { tools?: Array<Record<string, unknown>> }
   assert.ok(doc.tools && doc.tools.length > 0)
-  assert.equal(Object.hasOwn(doc.tools![0]!, 'callers'), false, '示例里的工具不应写现行校验器会拒绝的 callers')
+  assert.equal(Object.hasOwn(doc.tools![0]!, 'callers'), false, '示例是 runState 的最小例子，省略 callers（缺省归一化为只对模型开放）')
 })

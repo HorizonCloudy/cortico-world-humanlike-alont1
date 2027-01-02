@@ -65,7 +65,7 @@ const moduleWith = (implementation: string): ModuleManifest => ({
   unless: [],
   inject: ['turn_event'],
   prompt: 'modules/memory/prompt.md',
-  tools: [{ id: 'recall', implementation, permissions: [] }],
+  tools: [{ id: 'recall', implementation, permissions: [], callers: ['model'] }],
 })
 
 test('packFileName：固定命名 <id>-<version>.humanlike.json', () => {
