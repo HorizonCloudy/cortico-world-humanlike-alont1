@@ -178,6 +178,42 @@ test('混搭面板先显示冲突，取消不写入，确认后重开仍能一�
   assert.equal(reopened.button('撤销整次混搭'), undefined)
 })
 
+test('混搭面板按四步手工融合。返回保留引导，取消和生成都不改原稿', async t => {
+  const { h, target, before } = await setup(t)
+  const ctx = makePanelContext({ invoke: rpc(h.world, 'editor') })
+  const { click, input, button } = await openEditor(ctx)
+  await click('混搭')
+  const picker = input('选择来源草稿')
+  picker.value = 'memories'
+  await click('添加整包')
+  input('memories 的 memory 目标编号').onInput?.('notes')
+  picker.value = 'terms'
+  await click('添加整包')
+  await click('辅助融合')
+  assert.equal(button('开始融合'), undefined)
+  assert.equal(button('同意范围和费用，调用模型比较'), undefined)
+  await click('取消融合')
+  assert.deepEqual(filesIn(target), before)
+  await click('辅助融合')
+  await click('确认范围，手工比较')
+  assert.match(ctx.root.text, /静态证据/)
+  input('融合引导').value = '保留原格式'
+  await click('锁定并检查方案')
+  assert.equal(button('确认采纳'), undefined)
+  await click('开始融合')
+  assert.match(ctx.root.text, /隔离候选/)
+  assert.deepEqual(filesIn(target), before)
+  await click('返回调整')
+  assert.equal(input('融合引导').value, '保留原格式')
+  await click('锁定并检查方案')
+  await click('开始融合')
+  if (button('确认采纳')?.disabled) {
+    ctx.checkboxes.filter(c => c.el.text.includes('已核对人工清单')).at(-1)?.input.onChange?.('')
+  }
+  await click('确认采纳')
+  assert.deepEqual(modulesOf(filesIn(target)).map(m => m.id), ['memory', 'notes'])
+})
+
 test('解决模块和面板的重名后即使工具仍有冲突，也不能继续报旧名重复', async t => {
   const h = await harness(t)
   const files = templateFiles('minimal')

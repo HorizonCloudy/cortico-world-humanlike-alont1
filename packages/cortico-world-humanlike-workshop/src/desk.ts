@@ -53,6 +53,7 @@ export const EDITOR_PANEL_METHODS = [
   'preview',
   'save',
   'mixSource',
+  'mixFusion',
   'mixHistory',
   'mixArchiveHistory',
   'mixPreview',

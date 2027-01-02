@@ -38,7 +38,6 @@ import type {
   ToolDef,
   ToolOutcome,
   World,
-  WorldHost,
   WorldWebUiDecl,
 } from 'cortico/core/types.ts';
 import type { WorldDefinition } from 'cortico/world.ts';
@@ -74,6 +73,8 @@ import {
   saveDraftForm,
 } from './editor.ts'
 import { mixInvoke } from './mix.ts'
+import { FusionSessions } from './fusion.ts'
+import type { FusionHost } from './fusion-model.ts'
 import {
   DEVELOPER_ERROR_CODES,
   logEntry,
@@ -476,6 +477,7 @@ export class HumanlikeWorkshopWorld implements World {
 
   private readonly opts: HumanlikeWorkshopOptions;
   private readonly login: LoginManager;
+  private fusion?: FusionSessions;
   /** 开发者模式自己的运行记录：只有操作、结果码与文件数，环形缓冲。 */
   private readonly developerLog: DeveloperLogEntry[] = [];
 
@@ -1592,6 +1594,9 @@ export class HumanlikeWorkshopWorld implements World {
     switch (method) {
       case 'drafts':
         return listDrafts(paths);
+      case 'mixFusion':
+        return this.fusion?.invoke(paths, argRecord(args[0]))
+          ?? { ok: false, code: 'E_FUSION', reason: '请先启动工坊。' };
       case 'mixSource':
       case 'mixHistory':
       case 'mixArchiveHistory':
@@ -1782,11 +1787,14 @@ export class HumanlikeWorkshopWorld implements World {
     };
   }
 
-  /* ── 生命周期：本票不连平台、不推事件、不调模型；stop 只中止登录请求 ── */
-
-  async start(_host: WorldHost): Promise<void> {}
+  async start(host: FusionHost): Promise<void> {
+    this.fusion?.clear();
+    this.fusion = new FusionSessions(host);
+  }
 
   async stop(): Promise<void> {
+    this.fusion?.clear();
+    this.fusion = undefined;
     this.login.stop();
   }
 }
