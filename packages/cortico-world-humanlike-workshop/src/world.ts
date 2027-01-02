@@ -1594,6 +1594,7 @@ export class HumanlikeWorkshopWorld implements World {
         return listDrafts(paths);
       case 'mixSource':
       case 'mixHistory':
+      case 'mixArchiveHistory':
       case 'mixPreview':
       case 'mixApply':
       case 'mixUndo':

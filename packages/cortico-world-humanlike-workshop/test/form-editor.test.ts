@@ -251,8 +251,8 @@ test('表单删除列表首键、数字键与空键：未编辑的长编号、�
   assert.equal((await call('read', [{ name }]) as { issues: unknown[] }).issues.length, 0)
 })
 
-async function openEditor(h: Harness) {
-  const ctx = makePanelContext({ invoke: rpc(h.world, 'editor') })
+async function openEditor(h: Harness, invoke = rpc(h.world, 'editor')) {
+  const ctx = makePanelContext({ invoke })
   const click = async (label: string) => {
     const button = ctx.root.find(el => el.tag === 'button' && (el.textContent || el.label) === label)
     assert.ok(button, label)
@@ -263,6 +263,27 @@ async function openEditor(h: Harness) {
   await flush()
   return { ctx, click }
 }
+
+test('切入混搭后，迟到的表单预览不能在混搭页显示', async t => {
+  const h = await seeded(t)
+  const call = rpc(h.world, 'editor')
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const { ctx, click } = await openEditor(h, async (method, args) => {
+    if (method === 'preview') await pending
+    return call(method, args)
+  })
+  await click('预览（不落盘）')
+  assert.match(ctx.root.text, /预览中/)
+  await click('混搭')
+  assert.match(ctx.root.text, /合入草稿「alpha」/)
+  release()
+  await flush()
+  assert.doesNotMatch(ctx.root.text, /预览中|预览：/)
+  await click('表单视图')
+  await click('预览（不落盘）')
+  assert.match(ctx.root.text, /预览：校验通过/)
+})
 
 test('普通表单保留启动冲突的定位和建议，只能标记删除同名的含点未知键', async t => {
   const h = await harness(t)

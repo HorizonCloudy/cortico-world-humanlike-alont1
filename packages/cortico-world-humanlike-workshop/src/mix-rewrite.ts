@@ -79,7 +79,7 @@ function collectPanel(input: MixRewriteInput, wanted: Set<string>, rename: Renam
 }
 
 /** 先按声明建立精确映射。模块 id 自身可以带点，不能从事件名的第一段猜归属。 */
-function moduleReferences(modules: readonly ModuleManifest[], rename: Rename) {
+function moduleReferences(modules: readonly ModuleManifest[], rename: Rename, blockers: string[]) {
   const events = new Map<string, string>()
   const permissions = new Map<string, string>()
   // 只在同一模块同时需要动作权限与固定实现权限时拆分两者。
@@ -123,7 +123,12 @@ function moduleReferences(modules: readonly ModuleManifest[], rename: Rename) {
       const own = 'actions' in tool ? tool.actions.map(a => ruleActionPermission(a, module.id)) : []
       for (const [permission, target] of permissions) {
         if (actionOwner.get(permission) !== module.id && !own.includes(permission)) continue
-        if (permissionCovered(tool.permissions, permission) && !permissionCovered(projected, target)) {
+        const hadAccess = permissionCovered(tool.permissions, permission)
+        const hasAccess = permissionCovered(projected, target)
+        if (!hadAccess && hasAccess) {
+          blockers.push(`模块 ${module.id} 改名后，工具 ${tool.id} 的权限会额外覆盖 ${target}。请换一个目标编号。`)
+        }
+        if (hadAccess && !hasAccess) {
           set(['tools', i, 'permissions', projected.length], undefined, target, true)
           projected.push(target)
         }
@@ -206,7 +211,7 @@ export function rewriteMixSource(input: MixRewriteInput): MixRewriteResult {
   }
   const rename = (id: string) => names.get(id) ?? id
   const selected = input.modules.filter(m => names.has(m.id))
-  const editReferences = moduleReferences(selected, rename)
+  const editReferences = moduleReferences(selected, rename, result.blockers)
   // 壳按路径去重提示词。保留共享关系，不能按文本相等合并两份独立提示。
   const prompts = new Map<string, PackFile>()
   for (const { from, to, conflictGroup } of input.selections) {

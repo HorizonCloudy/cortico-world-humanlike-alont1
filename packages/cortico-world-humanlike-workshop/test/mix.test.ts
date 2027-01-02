@@ -1,6 +1,6 @@
 /** 混搭从 editor RPC 走到实际草稿和分发文件。只使用临时目录，不启动真实宿主。 */
 import assert from 'node:assert/strict'
-import { appendFileSync, readFileSync, rmSync } from 'node:fs'
+import { appendFileSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { bundleFiles, packContentHash, parseBundle } from 'humanlike-playbook-schema'
@@ -244,7 +244,7 @@ test('能显式设置清单允许的长冲突组名', async t => {
   assert.ok(preview.changes.some((line: string) => line.includes(name)))
 })
 
-test('两份来源已有同名冲突组也要确认主动联系取舍，不能自动采纳', async t => {
+async function contactDrafts(t: TestContext) {
   const h = await harness(t)
   const add = (module: string, priority: number) => {
     const files = templateFiles('family').map(file => {
@@ -262,14 +262,162 @@ test('两份来源已有同名冲突组也要确认主动联系取舍，不能�
     name: 'desk', expectedHash: add('desk', 2),
     sources: [{ name: 'later', hash: add('later', 1), kind: 'pack', selections: [{ from: 'memory', to: 'later' }] }],
   }
+  return { h, op }
+}
+
+test('混搭面板分开核对原文和主动联系，取消及改名后都要重新选择', async t => {
+  const { h } = await contactDrafts(t)
+  const ctx = makePanelContext({ invoke: rpc(h.world, 'editor') })
+  const { button, click, input } = await openEditor(ctx)
+  await click('混搭')
+  input('选择来源草稿').value = 'later'
+  await click('添加整包')
+  input('later 的 memory 目标编号').onInput?.('later')
+  const verify = (name = 'later') => {
+    const text = ctx.checkboxes.filter(c => c.el.text.includes('已核对人工清单')).at(-1)
+    const choice = ctx.checkboxes.filter(c => c.el.text.includes('按冲突组互斥')).at(-1)
+    assert.ok(text && choice)
+    assert.ok(choice.el.text.includes(`保留 memory、${name}，`))
+    assert.equal(button('确认合并')?.disabled, true)
+    text.input.onChange?.('')
+    assert.equal(button('确认合并')?.disabled, true)
+    choice.input.onChange?.('')
+    assert.equal(button('确认合并')?.disabled, false)
+    text.input.onChange?.('')
+    assert.equal(button('确认合并')?.disabled, true)
+    text.input.onChange?.('')
+    return choice
+  }
+  await click('预览混搭')
+  verify()
+  await click('取消预览')
+  assert.equal(button('确认合并'), undefined)
+  await click('预览混搭')
+  const old = verify()
+  input('later 的 memory 目标编号').onInput?.('later2')
+  assert.equal(button('确认合并'), undefined)
+  await click('预览混搭')
+  old.input.onChange?.('')
+  const choice = verify('later2')
+  choice.input.onChange?.('')
+  assert.equal(button('确认合并')?.disabled, true)
+  choice.input.onChange?.('')
+  await click('确认合并')
+  assert.deepEqual(modulesOf(filesIn(join(h.draftsRoot, 'desk'))).map(m => m.id), ['memory', 'later2'])
+})
+
+test('混搭记录损坏后须确认备份，过期确认不移动文件；重开可继续混搭和撤销', async t => {
+  const { h, mix, target, before, request } = await setup(t)
+  const preview = await mix('mixPreview', request)
+  const apply = () => mix('mixApply', { ...request, previewId: preview.previewId, reviewed: true })
+  const saved = await apply()
+  assert.ok(saved.ok)
+  assert.equal((await mix('mixUndo', { name: 'desk', expectedHash: saved.digest })).ok, true)
+  const dir = join(h.dataDir, 'humanlike-workshop', 'mix-history')
+  const file = join(dir, readdirSync(dir)[0])
+  const valid = readFileSync(file)
+  const destination = { name: 'desk', expectedHash: request.expectedHash }
+  const history = () => mix('mixHistory', destination)
+  const damage = Buffer.from([0x7b, 0xff, 0x22])
+  writeFileSync(file, damage)
+  const bad = await history()
+  assert.equal(bad.ok, false)
+  assert.ok(bad.archiveId)
+  assert.equal((await apply()).ok, false)
+  assert.equal((await mix('mixUndo', destination)).ok, false)
+  const archive = (archiveId: unknown) => mix('mixArchiveHistory', { ...destination, archiveId })
+  assert.equal((await archive(undefined)).ok, false)
+  assert.equal((await archive('wrong')).ok, false)
+  assert.deepEqual(readFileSync(file), damage)
+  writeFileSync(file, '{}')
+  assert.equal((await archive(bad.archiveId)).ok, false)
+  assert.equal(readFileSync(file, 'utf8'), '{}')
+  const next = await history()
+  writeFileSync(file, valid)
+  assert.equal((await archive(next.archiveId)).ok, false)
+  assert.deepEqual(readFileSync(file), valid)
+  writeFileSync(file, damage)
+  const { archiveId } = await history()
+  const call = rpc(h.world, 'desk')
+  const result = await call('call', ['editor', 'mixArchiveHistory', [{ ...destination, archiveId }]]) as Record<string, any>
+  assert.ok(result.ok, result.reason)
+  assert.deepEqual(readdirSync(dir), [result.backup])
+  assert.deepEqual(readFileSync(join(dir, result.backup)), damage)
+  assert.deepEqual(filesIn(target), before)
+  assert.equal((await archive(archiveId)).ok, false)
+  assert.deepEqual(await history(), { ok: true, canUndo: false, mapping: [] })
+  const again = await apply()
+  assert.ok(again.ok, again.reason)
+  assert.equal((await history()).canUndo, true)
+  assert.equal((await mix('mixUndo', { name: 'desk', expectedHash: again.digest })).ok, true)
+  assert.deepEqual(filesIn(target), before)
+  assert.deepEqual(readFileSync(join(dir, result.backup)), damage)
+})
+
+test('面板备份损坏的混搭记录时可以取消，确认后保留草稿，重开能合并和撤销', async t => {
+  const { h, target, before, mix, request } = await setup(t)
+  const preview = await mix('mixPreview', request)
+  const saved = await mix('mixApply', { ...request, previewId: preview.previewId, reviewed: true })
+  assert.equal((await mix('mixUndo', { name: 'desk', expectedHash: saved.digest })).ok, true)
+  const dir = join(h.dataDir, 'humanlike-workshop', 'mix-history')
+  const file = join(dir, readdirSync(dir)[0])
+  writeFileSync(file, '{')
+  const panel = () => makePanelContext({ invoke: rpc(h.world, 'editor') })
+  const ctx = panel()
+  const { button, click } = await openEditor(ctx)
+  await click('混搭')
+  assert.match(ctx.root.text, /混搭记录损坏/)
+  assert.equal(button('撤销整次混搭'), undefined)
+  await click('备份损坏记录')
+  assert.match(ctx.root.text, /草稿内容不变/)
+  await click('取消备份')
+  assert.equal(readFileSync(file, 'utf8'), '{')
+  await click('备份损坏记录')
+  await click('确认备份并重新记录')
+  assert.equal(button('备份损坏记录'), undefined)
+  assert.equal(readdirSync(dir).length, 1)
+  const backup = readdirSync(dir)[0]
+  assert.ok(backup.endsWith('.bak'))
+  assert.equal(readFileSync(join(dir, backup), 'utf8'), '{')
+  assert.match(ctx.root.text, /已备份/)
+  assert.deepEqual(filesIn(target), before)
+  const reopened = panel()
+  const view = await openEditor(reopened)
+  await view.click('混搭')
+  view.input('选择来源草稿').value = 'memories'
+  await view.click('添加整包')
+  view.input('memories 的 memory 目标编号').onInput?.('notes')
+  await view.click('预览混搭')
+  reopened.checkboxes.find(c => c.el.text.includes('已核对人工清单'))!.input.onChange?.('')
+  await view.click('确认合并')
+  await view.click('撤销整次混搭')
+  await view.click('确认撤销')
+  assert.deepEqual(filesIn(target), before)
+  assert.equal(readFileSync(join(dir, backup), 'utf8'), '{')
+})
+
+test('核对人工清单不能代替主动联系的取舍，只有本次预览中的整组模块才有效', async t => {
+  const { h, op } = await contactDrafts(t)
   const call = rpc(h.world, 'desk')
   const mix = (method: string, payload: object) =>
     call('call', ['editor', method, [payload]]) as Promise<Record<string, any>>
   const preview = await mix('mixPreview', op)
   assert.equal(preview.ok, true, preview.reason)
   assert.deepEqual(preview.blockers, [])
-  assert.ok(preview.manual.some((line: string) => line.includes('hello') && line.includes('主动联系')))
   const request = { ...op, previewId: preview.previewId }
-  assert.equal((await mix('mixApply', request)).ok, false)
-  assert.equal((await mix('mixApply', { ...request, reviewed: true })).ok, true)
+  const dir = join(h.draftsRoot, 'desk')
+  const original = filesIn(dir)
+  for (const keepExclusive of [undefined, true, [], [['memory']], [['memory', 'other']], [['memory', 'later'], ['later']]]) {
+    const result = await mix('mixApply', { ...request, reviewed: true, keepExclusive })
+    assert.equal(result.ok, false, '勾选人工清单不等于明确选择保留哪组模块')
+    assert.match(result.reason, /主动联系/)
+    assert.deepEqual(filesIn(dir), original)
+  }
+  assert.ok(preview.findings.some((item: any) => item.needsReview && item.evidence.includes('hello')))
+  assert.ok(!preview.manual.some((line: string) => line.includes('主动联系')))
+  const keepExclusive = [['memory', 'later']]
+  assert.equal((await mix('mixApply', { ...request, keepExclusive })).ok, false, '还须核对改名涉及的原文')
+  const saved = await mix('mixApply', { ...request, reviewed: true, keepExclusive })
+  assert.equal(saved.ok, true, saved.reason)
+  assert.deepEqual(modulesOf(filesIn(dir)).map(m => m.id), ['memory', 'later'])
 })
