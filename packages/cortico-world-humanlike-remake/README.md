@@ -311,6 +311,7 @@ World 内置一条 FFA 安装配对客户端（`src/ffa-pairing/`），凭据存
 
 - **声明**：面板字段里写 `type: credential`（不允许 `default` / `min` / `max` / `values`——凭据没有共享默认值，值由用户填写）；模块清单用 `credentials: [<面板键>]` 绑定，校验期要求键存在且类型是 credential、一个键只给一个模块、`reads` 不得包含凭据键（凭据另走独立键，不混进 `context.panel`，也从不进 `{{panel.*}}` 提示词模板）。
 - **填写**：用户在授权面板 `setCredential` / `clearCredential` 填写或清除；值经 AES-256-GCM 加密落 `<dataDir>/humanlike-remake/credentials.json`（子密钥从完整性主密钥域分离派生，文件整体 HMAC 签名），绝不进 settings.json、回执、日志或导出；主密钥缺失时 fail-closed 拒绝读写。设置视图只显示「是否已配置」，值永不回显。
+- 成功清除凭据或换成不同值后，本包所有常驻实例立即停止，旧内存随之丢弃。计时器登记保留，暂停触发。重新保存隔离级别或重启后，在授权仍有效时恢复。首次填写、原值重存、清除未配置的键和写入失败都不会停止实例。
 - **读取**：`pack.run` 调用经 `context.credential`（键 → 明文，深冻结，未配置的键省略）交付给绑定它的那个模块；读取需 B 级授权 `credential.read.<模块>`（工具绑定 `permissions` 声明覆盖 + 调用级别 ≥ B；授权面板确认一次，启用期内有效，撤销即失效）。未授权时按**确定失败**拒绝（未启动，无副作用）；未配置或未授权时上下文没有 `credential` 键。
 
 ## 写权（#7）

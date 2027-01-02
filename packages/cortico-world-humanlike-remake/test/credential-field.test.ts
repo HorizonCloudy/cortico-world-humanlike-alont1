@@ -147,7 +147,10 @@ test('凭据仓：往返加解密、篡改拒读、清除、整仓签名', (t) =
   assert.equal(store.configured('p1', CRED_KEY), false, '初始未配置');
   assert.equal(store.get('p1', CRED_KEY), undefined);
 
-  store.set('p1', CRED_KEY, SECRET);
+  assert.equal(store.set('p1', CRED_KEY, SECRET), false, '首次配置没有旧值');
+  assert.equal(store.set('p1', CRED_KEY, SECRET), false, '同值重存没有替换旧值');
+  assert.equal(store.set('p1', CRED_KEY, 'synthetic-replacement'), true);
+  assert.equal(store.set('p1', CRED_KEY, SECRET), true);
   assert.equal(store.get('p1', CRED_KEY), SECRET);
   assert.equal(store.configured('p1', CRED_KEY), true);
   assert.deepEqual(store.configuredKeys('p1'), { [CRED_KEY]: true });
@@ -288,6 +291,9 @@ test('常驻凭据脱敏范围（#159 P1）：回执脱敏用该包全部已配�
   if (!resolved.ok) throw new Error(resolved.reason);
 
   const OTHER_SECRET = 'sk-other-key-999';
+  const replacement = 'synthetic-next-value';
+  let current = SECRET;
+  let fail = false;
   const impl = packCodeToolImplementation({
     toolId: 'echo',
     description: '单元测试',
@@ -301,22 +307,38 @@ test('常驻凭据脱敏范围（#159 P1）：回执脱敏用该包全部已配�
       allowed: true,
       reason: '',
       read: () => ({ [CRED_KEY]: SECRET }),
-      redactValues: () => ({ [CRED_KEY]: SECRET, 'agent.other': OTHER_SECRET }),
+      redactValues: () => ({ [CRED_KEY]: current, 'agent.other': OTHER_SECRET }),
     },
     limits: { ...TOOL_HARD_LIMITS },
     timeout: { userMs: 10_000 },
     isolation: () => ({ level: 'worker', needsPrompt: false, changed: false }),
-    runner: async () => ({ ran: true, output: `a=${SECRET} b=${OTHER_SECRET}`, notice: '' }),
+    runner: async () => {
+      // 调用启动后、结果返回前换值。输出中的旧值、新值和另一个键都必须隐藏。
+      current = replacement;
+      const output = `a=${SECRET} b=${OTHER_SECRET} c=${current}`;
+      return fail ? { ran: false, reason: output, notice: '' } : { ran: true, output, notice: '' };
+    },
   });
-  const result = await impl.run({}, {
+  const run = () => impl.run({}, {
     store: undefined as never,
     sessionId: 'unit-test',
     senderKeys: new Set<string>(),
     speakerIds: new Set<string>(),
     triggers: new Set<string>(),
   });
+  const result = await run();
   const text = typeof result === 'string' ? result : JSON.stringify(result);
-  assert.ok(!text.includes(OTHER_SECRET), `非获准凭据也要被脱敏：${text}`);
+  assert.ok(!text.includes(OTHER_SECRET), '非获准凭据也要被脱敏');
   assert.match(text, /凭据已隐藏/);
-  assert.ok(!text.includes(SECRET), '获准凭据回显同样脱敏');
+  assert.ok(!text.includes(SECRET), '运行期间被替换的凭据仍要脱敏');
+  assert.ok(!text.includes(replacement), '回执生成时仍配置的凭据也要脱敏');
+
+  current = SECRET;
+  fail = true;
+  await assert.rejects(run, (error: unknown) => {
+    assert.ok(error instanceof Error && error.name === 'IndeterminateExecutionError');
+    assert.ok(![SECRET, OTHER_SECRET, replacement].some((value) => error.message.includes(value)));
+    assert.ok(error.message.includes('凭据已隐藏'));
+    return true;
+  });
 });

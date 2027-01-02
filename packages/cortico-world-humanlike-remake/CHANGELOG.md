@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- #159 后续修复。清除凭据或换成不同值后，立即停止该包的常驻实例，保留计时器登记。重新保存隔离级别或重启可恢复。运行中的工具返回时，回执也会隐藏本次已交付的旧值。
 - #159 评审修复三件：① 常驻实例销毁来源区分——只有本次调用自己导致销毁（超时 / 取消 / 超限 / 崩溃，台账中仍登记该实例）才清计时器台账，`stop()` 与重建销毁属外部销毁，台账保留、重启按台账重建计时器；② 常驻实例内存跨会话共享写入 `docs/author-sdk.md` 与安装预览警告，包代码输出脱敏范围从「本次获准凭据」扩到该包全部已配置凭据（`credential.redactValues`），新增两会话用例钉住「A 会话写入、B 会话可读且凭据已隐藏」；③ 后台定时运行加安装警告（固定风险说明新增「常驻模块可能在后台定时运行」「常驻实例内存跨会话共享」两条），面板新增 `residentTimers` / `clearResidentTimer`（列出全部计时器与一键清除，浏览器端常驻节同步），作者文档写明「选择非阻断隔离即允许该包后台运行」。
 - #159 同批清理：删 `establishResident` 的 `usedTimer` 死逻辑与 `RESIDENT_TIMER_METHODS` 死常量；计时器判定文案统一为「入口源码提到 timers 字样（含注释与字符串）」，判定收敛到 `humanlike-playbook-schema` 的 `entryReferencesTimers` 单一来源（world 与安装预览共用）；`establishResident` 阻断分支的裸 `clearModule` 改 try 版；新增已签名计时器台账篡改 fail-closed 用例；作者文档补「计时器触发不进 pack-audit」与「后台联网预算按包每进程限速、无跨周期总量」说明。
 - #123 作者 SDK 状态两路：第 2 版 `pack.run` 工具可用 `runState: { name, access: "read" | "update" }` 绑定本模块一个已声明状态；包代码返回 `{op:"keep", text?}` 或 `{op:"replace", value}`，壳复核授权、范围、写权与旧值版本（CAS）后走原声明式状态写入路径保存，重复投递与重启重投不重复写。`context.data`（get / set / list / delete）提供每包互通的文本/JSON 档案空间，按当前谈话面五词作用域自动隔离、记录写入模块，读需 `session.read.<模块>`（A）、写需 `state.write.<模块>`（B）、删需 `data.delete.<模块>`（C 每次确认），受条数与字节硬上限约束；启动后写失败按结果未知处理、不重试。
