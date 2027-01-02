@@ -93,6 +93,7 @@ import {
   type DeveloperSecrets,
 } from './developer.ts';
 import { CANCELLED_MESSAGE } from './errors.ts';
+import { unsignedExportRefusal } from './bundle-pipeline.ts';
 import { exportPack, exportVerbatimPack } from './export.ts';
 import {
   AUTHOR_SOURCE_LABELS,
@@ -226,10 +227,10 @@ export const EXPAND_TOOL_DESCRIPTION =
   '把派生包展开成独立可安装的成品单文件包：删掉派生记录、确认包 id 与父包不同、重新校验后按导出管线落盘（默认导出目录下的 <id>-<version>.humanlike.json）。成品运行时不读父包，provenance 留在 credits。展开只产出未签名的纯数据包，不读取签名密钥。即使开发者模式已配置密钥，也拒绝含 code / scripts / ui 的派生包。开发者模式的「签名并打包」会保留派生记录。'
 
 export const PACK_TOOL_DESCRIPTION =
-  '先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。';
+  '先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。草稿含 code / scripts / ui 文件时拒绝，不产无签名包；请走开发者模式的签名并打包。';
 
 export const EXPORT_TOOL_DESCRIPTION =
-  '把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，把制作者身份写进包根 author、把致谢归一为 credits（HorizonCloudy、ALonT1 在前，再叠加源包声明的作者）；author 为空时明确提示填写，不编造。不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。verbatim=true 时只用于清单格式版本不受支持的包（第 1 版已退役或版本高于当前支持）：不写署名、不重签，把输入原文按原字节原样另存为只读备份 bundle（不能安装）；当前版本请用普通导出。';
+  '把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，把制作者身份写进包根 author、把致谢归一为 credits（HorizonCloudy、ALonT1 在前，再叠加源包声明的作者）；author 为空时明确提示填写，不编造。不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。草稿含 code / scripts / ui 文件时拒绝，不产无签名包；请走开发者模式的签名并打包。verbatim=true 时只用于清单格式版本不受支持的包（第 1 版已退役或版本高于当前支持）：不写署名、不重签，把输入原文按原字节原样另存为只读备份 bundle（不能安装）；当前版本请用普通导出。verbatim 的只读备份不受无签名导出的限制。';
 
 export const IMPORT_TOOL_DESCRIPTION =
   '读入一个单文件包并写入草稿目录（不直接写壳的 packs/）：来源是本地文件、粘贴文本、FFA 内容包信封或网址（网址在共享守卫落地前明确返回「尚未支持」，不发请求）。核验格式版本、清单哈希、包内容与包元信息，并显示包作者与许可。目标草稿已存在时必须显式确认覆盖；包外路径一律拒绝。';
@@ -1291,6 +1292,9 @@ export class HumanlikeWorkshopWorld implements World {
     const parsed = this.bundleArgs(args, ctx, { tool: TOOL_PACK, outRequired: false });
     if (!parsed.ok) return parsed.outcome;
 
+    const packRefusal = unsignedExportRefusal(parsed.files);
+    if (packRefusal !== undefined) return failed(`[E_BUNDLE_UNSUPPORTED] ${packRefusal}`);
+
     const result = packBundle({
       files: parsed.files,
       outDir: parsed.out,
@@ -1346,6 +1350,10 @@ export class HumanlikeWorkshopWorld implements World {
         ),
       );
     }
+
+    // verbatim 只读备份豁免；普通导出是无签名分发出口，含代码 / 脚本 / 界面文件的草稿拒绝。
+    const exportRefusal = unsignedExportRefusal(parsed.files);
+    if (exportRefusal !== undefined) return failed(`[E_BUNDLE_UNSUPPORTED] ${exportRefusal}`);
 
     const result = exportPack({
       files: parsed.files,

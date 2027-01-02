@@ -1021,3 +1021,22 @@ test('文件与目录输出都先检查原始 UNC / 设备路径，不创建目�
   }
   assert.deepEqual(walkTree(dataDir), { files: [], dirs: [] });
 });
+
+test('导出：含界面文件的草稿拒绝无签名导出；verbatim 只读备份不走这道闸', async (t) => {
+  const h = await harness(t);
+  const uiOnly = templateFiles('family').map((file) => file.path === 'playbook.yaml'
+    ? { ...file, text: `${file.text}ui: [card.html]\n` } : file);
+  writeDraft(h.draftsRoot, 'ui-only', [...uiOnly, { path: 'card.html', text: '<p>card</p>\n' }]);
+  const out = join(h.dataDir, 'ui-only.json');
+  const refused = await call(h.world, TOOL_EXPORT, { draft: 'ui-only', out });
+  assert.ok(isFailed(refused));
+  assert.match(textOf(refused), /\[E_BUNDLE_UNSUPPORTED\]/);
+  assert.match(textOf(refused), /签名并打包/);
+  assert.equal(existsSync(out), false);
+
+  // verbatim 是豁免的只读出口：拒绝原因走它自己的版本检查，不是无签名导出的闸。
+  const verbatim = await call(h.world, TOOL_EXPORT, { draft: 'ui-only', out, verbatim: true, overwrite: true });
+  assert.ok(isFailed(verbatim));
+  assert.doesNotMatch(textOf(verbatim), /签名并打包/);
+  assert.equal(existsSync(out), false);
+});

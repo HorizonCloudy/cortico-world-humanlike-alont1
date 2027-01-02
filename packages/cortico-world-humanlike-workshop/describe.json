@@ -597,7 +597,7 @@
     },
     {
       "name": "workshop_pack",
-      "description": "先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。",
+      "description": "先跑共享校验器，再把包打成固定命名的分发文件 <id>-<version>.humanlike.json（默认写工坊导出目录），返回清单 sha256、字节数与未绑定能力清单（实现不在共享表、附注提供者被当工具、面板键没有读取方）。与 workshop_export 的区别：export 写调用方给的任意路径，pack 只写分发命名并给未绑定清单。目标已存在时必须显式覆盖。草稿含 code / scripts / ui 文件时拒绝，不产无签名包；请走开发者模式的签名并打包。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -645,7 +645,7 @@
     },
     {
       "name": "workshop_export",
-      "description": "把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，把制作者身份写进包根 author、把致谢归一为 credits（HorizonCloudy、ALonT1 在前，再叠加源包声明的作者）；author 为空时明确提示填写，不编造。不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。verbatim=true 时只用于清单格式版本不受支持的包（第 1 版已退役或版本高于当前支持）：不写署名、不重签，把输入原文按原字节原样另存为只读备份 bundle（不能安装）；当前版本请用普通导出。",
+      "description": "把一组包文件或草稿导出成一个可分发的单文件（JSON bundle，带格式版本与清单 sha256）。导出前重跑共享校验器，把制作者身份写进包根 author、把致谢归一为 credits（HorizonCloudy、ALonT1 在前，再叠加源包声明的作者）；author 为空时明确提示填写，不编造。不通过就不写；只写目标文件，不写运行时数据与密钥。目标已存在时必须显式覆盖。草稿含 code / scripts / ui 文件时拒绝，不产无签名包；请走开发者模式的签名并打包。verbatim=true 时只用于清单格式版本不受支持的包（第 1 版已退役或版本高于当前支持）：不写署名、不重签，把输入原文按原字节原样另存为只读备份 bundle（不能安装）；当前版本请用普通导出。verbatim 的只读备份不受无签名导出的限制。",
       "parameters": {
         "type": "object",
         "properties": {

@@ -10,7 +10,7 @@
  * 只写目标文件；不写设置、台账、待确认队列等运行时数据，也不写密钥。
  */
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { utf8Length, validatePack } from 'humanlike-playbook-schema'
+import { classifyFile, utf8Length, validatePack } from 'humanlike-playbook-schema'
 import type { ModuleManifest, PackFile, Playbook } from 'humanlike-playbook-schema'
 import {
   BUNDLE_ERROR_CODES,
@@ -35,6 +35,23 @@ import {
 import { WORKSHOP_IMPLEMENTATIONS } from './implementations.ts'
 import { isUncOrDevicePath } from './paths.ts'
 import { mergeCredits, readPackMeta, writePackMeta, type PackMeta } from './pack-meta.ts'
+
+/* ── 无签名出口的闸 ─────────────────────────────────────────────── */
+
+/** 混搭导出与 workshop_pack / workshop_export 共用的拒绝文案。 */
+export const UNSIGNED_EXPORT_REFUSAL =
+  '草稿含代码、脚本或界面文件，不能无签名导出。请到「开发者模式 → 签名」用「签名并打包」导出；还没配置签名密钥的，先在该页配置。'
+
+/**
+ * 无签名出口的判定：任一文件是 code / script / ui 类就拒绝。
+ * binary / unknown 不归这道闸管（文案不该说它们「含代码」），交给校验器按 E_FILE_TYPE 拒。
+ * verbatim 只读备份是豁免的只读出口，不走这里。
+ */
+export function unsignedExportRefusal(files: readonly PackFile[]): string | undefined {
+  const reviewed: readonly string[] = ['code', 'script', 'ui']
+  const hasReviewedFile = files.some((file) => reviewed.includes(classifyFile(file.path, file.text)))
+  return hasReviewedFile ? UNSIGNED_EXPORT_REFUSAL : undefined
+}
 
 /* ── 包处理 ─────────────────────────────────────────────────────── */
 

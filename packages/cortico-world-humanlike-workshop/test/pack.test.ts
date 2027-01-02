@@ -20,7 +20,7 @@ import {
   type UnboundCapability,
 } from '../src/index.ts'
 import { call, harness, isFailed, textOf } from './helpers/harness.ts'
-import { tempDir } from './helpers/draft.ts'
+import { tempDir, writeDraft } from './helpers/draft.ts'
 import { exportsDir } from './helpers/bundle.ts'
 
 const ORPHAN_PANEL = [
@@ -254,4 +254,16 @@ test('面板键只被 module.reads 读：不算没有读取方', () => {
   const book: Playbook = { ...playbook(), panel: 'panel/fields.yaml' }
   const items = unboundCapabilities(book, [module], files)
   assert.deepEqual(items.filter((item) => item.kind === 'panel_key'), [], JSON.stringify(items))
+})
+
+test('打包：只含界面文件的草稿拒绝无签名导出，并指向签名并打包；不写分发文件', async (t) => {
+  const h = await harness(t)
+  const uiOnly = templateFiles('family').map((file) => file.path === 'playbook.yaml'
+    ? { ...file, text: `${file.text}ui: [card.html]\n` } : file)
+  writeDraft(h.draftsRoot, 'ui-only', [...uiOnly, { path: 'card.html', text: '<p>card</p>\n' }])
+  const outcome = await call(h.world, TOOL_PACK, { draft: 'ui-only' })
+  assert.ok(isFailed(outcome))
+  assert.match(textOf(outcome), /\[E_BUNDLE_UNSUPPORTED\]/)
+  assert.match(textOf(outcome), /签名并打包/)
+  assert.equal(existsSync(join(exportsDir(h.dataDir), 'family-module-0.1.0.humanlike.json')), false)
 })

@@ -32,6 +32,18 @@ function assemble(target: MixDraft, parts: readonly MixRewriteResult[], blockers
     }
     files.push(...part.files)
   }
+  // 带入的代码 / 界面文件追加到根清单：键不存在一条整键 set，存在只 insert；同一键不混用两种写法。
+  for (const kind of ['code', 'ui'] as const) {
+    const paths = parts.flatMap(part => part.declaredFiles.filter(file => file.kind === kind).map(file => file.path))
+    if (paths.length === 0) continue
+    const base = target.playbook[kind]?.length ?? 0
+    if (base === 0) {
+      edits.push({ file: ROOT_FILE_PATH, path: [kind], op: 'set', value: [...paths] })
+    } else {
+      paths.forEach((path, k) =>
+        edits.push({ file: ROOT_FILE_PATH, path: [kind, base + k], op: 'insert', value: path }))
+    }
+  }
   if (panel.size > 0 && target.playbook.panel === undefined) {
     files.push({ path: panelPath, text: stringify(Object.fromEntries(panel)) })
     edits.push({ file: ROOT_FILE_PATH, path: ['panel'], op: 'set', value: panelPath })

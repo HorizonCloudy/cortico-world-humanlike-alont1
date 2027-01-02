@@ -5,6 +5,7 @@ import { parse, stringify } from 'yaml'
 import { validatePack, type PackFile } from 'humanlike-playbook-schema'
 import { WORKSHOP_IMPLEMENTATIONS } from '../src/implementations.ts'
 import { rewriteMixSource, type MixRewriteResult } from '../src/mix-rewrite.ts'
+import { importSpecifiersOf as shellImportSpecifiersOf } from '../../cortico-world-humanlike-remake/src/reviewed/entry.ts'
 
 function check(files: readonly PackFile[]) {
   const result = validatePack({ files }, { implementations: WORKSHOP_IMPLEMENTATIONS })
@@ -196,7 +197,7 @@ timeLimits: {}
   assert.ok(result.notes.some(s => s.includes('early')))
 })
 
-test('源码和脚本仅列出待人工确认的引用，剔除受审模块后可混搭纯数据部分', () => {
+test('带代码 / 界面 / UI 脚本与 pack.run 的模块随混搭带入，文件按角色定名且原文不变', () => {
   const pack = source({
     codeflower: `code: run.mjs
 ui: panel.html
@@ -216,8 +217,26 @@ tools:
   const code = rewriteMixSource({
     ...pack, panelNames: {}, availableIds: ['lotus'], selections: [{ from: 'codeflower', to: 'lotus' }],
   })
-  assert.ok(code.blockers.some(s => s.includes('codeflower')))
-  assert.deepEqual(code.files, [])
+  assert.deepEqual(code.blockers, [])
+  // 根清单（playbook.code / ui）由 assemble 追加，这层只断言 declaredFiles。
+  assert.deepEqual(code.declaredFiles, [
+    { path: 'modules/lotus/code.mjs', kind: 'code' },
+    { path: 'modules/lotus/ui-script.js', kind: 'code' },
+    { path: 'modules/lotus/ui.html', kind: 'ui' },
+  ])
+  const textOf = (path: string) => code.files.find(file => file.path === path)?.text
+  assert.equal(textOf('modules/lotus/code.mjs'), "export function run() { return 'codeflower' }", '代码原文不变')
+  assert.equal(textOf('modules/lotus/ui-script.js'), "const name = 'codeflower'")
+  assert.equal(textOf('modules/lotus/ui.html'), '<div>codeflower</div>')
+  assert.ok(!code.files.some(file => file.path.includes('check.py')), '未挂模块的脚本不带入')
+  assert.ok(!code.declaredFiles.some(file => file.path.endsWith('.py')), 'scripts 类别不进 declaredFiles')
+  const manifest = parse(code.files.find(file => file.path === 'modules/lotus/module.yaml')!.text)
+  assert.equal(manifest.code, 'modules/lotus/code.mjs')
+  assert.equal(manifest.uiScript, 'modules/lotus/ui-script.js')
+  assert.equal(manifest.ui, 'modules/lotus/ui.html')
+  assert.equal(manifest.tools[0].implementation, 'pack.run', 'pack.run 工具随模块保留')
+  assert.ok(code.changes.some(s => s.includes('带入代码文件 run.mjs') && s.includes('modules/lotus/code.mjs')))
+  assert.ok(code.changes.some(s => s.includes('带入界面文件 panel.html') && s.includes('modules/lotus/ui.html')))
   for (const file of ['run.mjs', 'view.js', 'panel.html', 'check.py', 'pieces/codeflower.md']) {
     assert.ok(code.manual.some(s => s.includes(file) && s.includes('codeflower')), file)
   }
@@ -227,6 +246,150 @@ tools:
   assert.equal(standalone(clean).modules.length, 1)
   assert.equal(clean.files.length, 2)
 })
+
+/** 单文件代码模块走一遍混搭：只看词法闸的决定（拦下 = blockers 非空）。 */
+function scannedModule(code: string): MixRewriteResult {
+  return rewriteMixSource({
+    ...source({
+      codeflower: 'code: run.mjs\ntools:\n  - id: grow\n    implementation: pack.run\n    permissions: []',
+    }, [{ path: 'run.mjs', text: code }], { code: ['run.mjs'] }),
+    panelNames: {}, availableIds: ['lotus'], selections: [{ from: 'codeflower', to: 'lotus' }],
+  })
+}
+
+test('带入的代码先按壳的口径扫描说明符：包内相对引用与包外说明符都拦下', () => {
+  const make = scannedModule
+  const relative = make("import { x } from './util.mjs'\nexport const run = () => x")
+  assert.ok(relative.blockers.some(s => s.includes('util.mjs') && s.includes('包内其它文件')), relative.blockers.join(' '))
+  assert.deepEqual(relative.files, [])
+  const bare = make("import 'lodash'\nexport const run = () => 1")
+  assert.ok(bare.blockers.some(s => s.includes('lodash') && s.includes('运行壳不允许')), bare.blockers.join(' '))
+  const builtin = make("import { randomBytes } from 'node:crypto'\nexport const run = () => randomBytes(4)")
+  assert.deepEqual(builtin.blockers, [])
+  assert.deepEqual(builtin.declaredFiles, [{ path: 'modules/lotus/code.mjs', kind: 'code' }])
+  // 注释与普通字符串里的 import 字样不算说明符，不误报。
+  const comments = make([
+    "// import { x } from './ghost.mjs'",
+    '/* require("./also-ghost.mjs") */',
+    "export const note = \"from './in-string.mjs'\"",
+    'export const run = () => 1',
+  ].join('\n'))
+  assert.deepEqual(comments.blockers, [])
+  assert.deepEqual(comments.declaredFiles, [{ path: 'modules/lotus/code.mjs', kind: 'code' }])
+})
+
+test('已知边界（与壳同口径）：动态拼路径的写法不在词法闸内，带进成品也要到运行时才暴露', () => {
+  // 工坊的扫描只认静态字面量说明符，壳 reviewed/entry.ts 同样收不到下面四种写法；
+  // 这不是混搭独有：壳对任何代码包都按同一口径漏掉它们。记在这里，任一侧改口径时同步更新。
+  const dynamicForms = [
+    "export const lazy = () => import(`./util.mjs`)",
+    "export const lazy = () => import('./' + 'util.mjs')",
+    "export const url = new URL('./util.mjs', import.meta.url)",
+    "export const resolved = import.meta.resolve('./util.mjs')",
+  ]
+  for (const code of dynamicForms) {
+    const result = scannedModule(code)
+    assert.deepEqual(result.blockers, [], code)
+    assert.deepEqual(result.declaredFiles, [{ path: 'modules/lotus/code.mjs', kind: 'code' }], code)
+  }
+})
+
+test('扫描口径与运行壳对齐：同一批写法，壳的 importSpecifiersOf 收到什么，工坊就按同一份说明符决定拦不拦', () => {
+  // 工坊这份 tokensOf / importSpecifiersOf 是壳 reviewed/entry.ts 的本地副本，两边不共享代码；
+  // 任一侧改口径，这条先红。壳只放行 node:，其余说明符工坊一律拦。
+  const corpus = [
+    "import { x } from './util.mjs'",
+    "import x from '../shared/util.mjs'",
+    "import x from '/abs/util.mjs'",
+    "import fs from 'node:fs'",
+    "import { randomBytes } from 'node:crypto'",
+    "import 'lodash'",
+    "import x from 'https://example.com/x.mjs'",
+    "export * as ns from 'node:util'",
+    "const load = () => import('./lazy.mjs')",
+    "const fs = require('node:fs')",
+    "const cjs = require('./cjs.cjs')",
+    "// import { x } from './ghost.mjs'",
+    '/* require("./also-ghost.mjs") */',
+    "export const note = \"from './in-string.mjs'\"",
+    'export const tpl = `import(\'./tpl.mjs\')`',
+    "export const lazy = () => import(`./util.mjs`)",
+    "export const lazy = () => import('./' + 'util.mjs')",
+    "export const url = new URL('./util.mjs', import.meta.url)",
+    "export const resolved = import.meta.resolve('./util.mjs')",
+    "const re = /import '.\\/x.mjs'/",
+    'export const run = () => 1',
+  ]
+  for (const code of corpus) {
+    const shell = shellImportSpecifiersOf(code)
+    const expectBlocked = shell.some(spec => !spec.startsWith('node:'))
+    const result = scannedModule(code)
+    assert.equal(result.blockers.length > 0, expectBlocked, `${JSON.stringify(code)} 壳收到 ${JSON.stringify(shell)}`)
+    for (const spec of shell) {
+      if (spec.startsWith('node:')) continue
+      assert.ok(result.blockers.some(s => s.includes(spec)), `${JSON.stringify(code)} 应拦 ${spec}`)
+    }
+  }
+})
+
+test('code 与 uiScript 同名的多文件按角色定名，不再撞车', () => {
+  const result = rewriteMixSource({
+    ...source({
+      codeflower: 'code: a/index.js\nuiScript: b/index.js\ntools:\n  - id: grow\n    implementation: pack.run\n    permissions: []',
+    }, [
+      { path: 'a/index.js', text: 'export const run = () => 1' },
+      { path: 'b/index.js', text: 'export const view = 2' },
+    ], { code: ['a/index.js', 'b/index.js'] }),
+    panelNames: {}, availableIds: ['lotus'], selections: [{ from: 'codeflower', to: 'lotus' }],
+  })
+  assert.deepEqual(result.blockers, [])
+  assert.deepEqual(result.declaredFiles, [
+    { path: 'modules/lotus/code.js', kind: 'code' },
+    { path: 'modules/lotus/ui-script.js', kind: 'code' },
+  ])
+  assert.equal(result.files.find(file => file.path === 'modules/lotus/code.js')?.text, 'export const run = () => 1')
+  assert.equal(result.files.find(file => file.path === 'modules/lotus/ui-script.js')?.text, 'export const view = 2')
+})
+
+test('带入文件缺失要拦下；改名不改代码原文，字面旧权限与联网 / 模型声明列入提示', () => {
+  const base = () => source({
+    codeflower: `code: run.mjs
+uiScript: view.js
+network: [{host: api.example.com, purpose: 查询}]
+model: true
+tools:
+  - id: grow
+    implementation: pack.run
+    permissions: [credential.read.codeflower]
+`,
+  }, [
+    { path: 'run.mjs', text: "import { randomBytes } from 'node:crypto'\nexport const run = () => randomBytes(4)" },
+    { path: 'view.js', text: 'export const view = 1' },
+  ], { code: ['run.mjs', 'view.js'] })
+  const pack = base()
+  const missing = rewriteMixSource({
+    ...pack, panelNames: {}, availableIds: ['lotus'], selections: [{ from: 'codeflower', to: 'lotus' }],
+    files: pack.files.filter(file => file.path !== 'view.js'),
+  })
+  assert.ok(missing.blockers.some(s => s.includes('codeflower') && s.includes('uiScript')), missing.blockers.join(' '))
+  assert.deepEqual(missing.files, [])
+  assert.deepEqual(missing.declaredFiles, [])
+  const renamed = rewriteMixSource({
+    ...pack, panelNames: {}, availableIds: ['lotus'], selections: [{ from: 'codeflower', to: 'lotus' }],
+  })
+  assert.deepEqual(renamed.blockers, [])
+  assert.deepEqual(renamed.declaredFiles.map(file => file.path), ['modules/lotus/code.mjs', 'modules/lotus/ui-script.js'])
+  assert.equal(
+    renamed.files.find(file => file.path === 'modules/lotus/code.mjs')?.text,
+    "import { randomBytes } from 'node:crypto'\nexport const run = () => randomBytes(4)",
+    '改名只改结构化字段，代码文件原文逐字节不变',
+  )
+  assert.ok(renamed.manual.some(s => s.includes('grow') && s.includes('credential.read.codeflower')), renamed.manual.join(' '))
+  assert.ok(!renamed.changes.some(s => s.includes('credential.read.lotus')), '字面权限不做改写')
+  assert.ok(renamed.notes.some(s => s.includes('api.example.com') && s.includes('仍须授权')), renamed.notes.join(' '))
+  assert.ok(renamed.notes.some(s => s.includes('模型声明') && s.includes('仍须授权')))
+})
+
 test('强依赖可由目标已有模块满足，缺依赖或缺文件必须阻止', () => {
   const input = {
     ...source({ mist: 'tools: []', rain: 'requires: [mist]\ntools: []' }),

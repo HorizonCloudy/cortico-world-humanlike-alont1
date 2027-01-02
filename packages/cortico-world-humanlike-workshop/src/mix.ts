@@ -1,6 +1,7 @@
 /** 工坊手工混搭。预览和确认都从经校验的草稿重建候选，面板不传文件正文。 */
 import { isDeepStrictEqual } from 'node:util'
 import type { WorkshopPaths } from './config.ts'
+import { unsignedExportRefusal } from './bundle-pipeline.ts'
 import { messageOf } from './errors.ts'
 import { mixReader, mixSourceInfo, readChoices, requireDataDraft } from './mix-source.ts'
 import { archiveMixHistory, commitMix, readMixHistory, undoMix } from './mix-history.ts'
@@ -26,6 +27,9 @@ export function mixInvoke(
     if (method === 'mixArchiveHistory') return archiveMixHistory(paths, draft.name, arg.archiveId)
     if (method === 'mixUndo') return undoMix({ ...ref, expectedDigest: draft.hash })
     if (method === 'mixExport') {
+      // 含代码 / 脚本 / 界面文件的草稿只能经开发者模式签名打包出去；这里不读密钥、不写文件。
+      const refusal = unsignedExportRefusal(draft.files)
+      if (refusal !== undefined) return { ok: false, code: 'E_MIX', reason: refusal }
       return packBundle({ files: draft.files, author: author(), outDir: '', dataDir: paths.dataDir, overwrite: false })
     }
     const { preview, files } = planMix(draft, readChoices(arg.sources, read))
