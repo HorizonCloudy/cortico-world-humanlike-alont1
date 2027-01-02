@@ -11,11 +11,11 @@
  */
 import assert from 'node:assert/strict';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import type { PackFile, ScopeDescriptor } from 'humanlike-playbook-schema';
-import { validatePack } from 'humanlike-playbook-schema';
+import { packContentHash, planTurn, validatePack } from 'humanlike-playbook-schema';
 import { parse } from 'yaml';
 import {
   TOOL_EXPORT,
@@ -29,6 +29,7 @@ import { simulateEventChain } from '../src/events.ts';
 import { call, harness, isFailed, textOf } from './helpers/harness.ts';
 import { tempDir, writeDraft } from './helpers/draft.ts';
 import { exportsDir, sortFiles } from './helpers/bundle.ts';
+import { filesIn, modulesOf, rpc } from './helpers/common.ts';
 
 /* ── 壳的最小类型 ────────────────────────────────────────────────
  * 壳包正在被并行任务修改：这里用非字面量的动态 import，不让工坊的 typecheck
@@ -512,4 +513,51 @@ test('跨包往返：带模块事件的包经工坊导出、壳安装后仍能�
   assert.equal(chain.emitted, 1);
   assert.equal(chain.handled, 1, chain.text);
   assert.equal(chain.values['m2']?.['seen'], 'got');
+});
+
+test('两份来源整包和模块混搭，移走所有原稿后从无签名分发文件干净回装、挂载', async (t) => {
+  const api = await loadShell(t);
+  if (!api) return;
+  const shop = await harness(t);
+  const shell = shellHarness(t, api);
+  const desk = rpc(shop.world, 'desk');
+  const invoke = async (method: string, payload: object) => {
+    const result = await desk('call', ['editor', method, [payload]]) as Record<string, any>;
+    assert.ok(result.ok, result.reason);
+    return result;
+  };
+  const target = writeDraft(shop.draftsRoot, 'desk', templateFiles('family'));
+  const terms = writeDraft(shop.draftsRoot, 'terms', templateFiles('minimal'));
+  const extra = writeDraft(shop.draftsRoot, 'extra', templateFiles('family'));
+  const op = {
+    name: 'desk',
+    expectedHash: packContentHash(filesIn(target)),
+    sources: [
+      { name: 'terms', hash: packContentHash(filesIn(terms)), kind: 'pack',
+        selections: [{ from: 'lookup', to: 'gloss' }], panelNames: { 'lookup.enabled': 'gloss.enabled' } },
+      { name: 'extra', hash: packContentHash(filesIn(extra)), kind: 'module',
+        selections: [{ from: 'memory', to: 'notes' }] },
+    ],
+  };
+  const preview = await invoke('mixPreview', op);
+  assert.deepEqual(preview.blockers, []);
+  const saved = await invoke('mixApply', { ...op, previewId: preview.previewId, reviewed: true });
+  rmSync(terms, { recursive: true });
+  rmSync(extra, { recursive: true });
+  const output = await invoke('mixExport', { name: 'desk', expectedHash: saved.digest });
+  rmSync(target, { recursive: true });
+  const bundle = JSON.parse(readFileSync(output.file, 'utf8'));
+  assert.equal(bundle.manifest.signature, undefined);
+  const imported = await call(shop.world, TOOL_IMPORT, { bundle: basename(output.file), name: 'clean' });
+  assert.equal(isFailed(imported), false, textOf(imported));
+  const plan = shell.manager.plan(join(shop.draftsRoot, 'clean'));
+  if (!plan.ok) assert.fail(plan.reason);
+  const applied = shell.manager.apply(plan.proposal, plan.proposal.confirmToken);
+  assert.ok(applied.ok, applied.reason);
+  const installed = api.readPackDirectory(join(shell.userRoot, plan.proposal.incoming.id));
+  assert.deepEqual(sortFiles(installed), sortFiles(bundle.files));
+  const modules = modulesOf(installed);
+  const mounted = planTurn(modules, { triggers: new Set(['always', 'direct_request']) }).mounted;
+  assert.deepEqual(mounted.map((m) => m.id).sort(), ['gloss', 'memory', 'notes']);
+  assert.equal(modules.find((m) => m.id === 'gloss')?.enabledBy, 'gloss.enabled');
 });

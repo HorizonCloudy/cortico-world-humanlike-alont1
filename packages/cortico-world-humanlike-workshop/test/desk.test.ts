@@ -27,6 +27,9 @@ import {
 } from '../src/desk.ts';
 import client from '../webui/client.js';
 import { harness } from './helpers/harness.ts';
+import { templateFiles } from '../src/index.ts';
+import { filesIn, modulesOf, rpc } from './helpers/common.ts';
+import { writeDraft } from './helpers/draft.ts';
 
 const PACKAGE_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -314,4 +317,44 @@ test('装订台按原件摆：把手带图标、亮位一张纸卡、右栏解�
   assert.match(note.querySelector('.bd-note-q')?.textContent ?? '', /./);
   controller.abort();
   dom.window.close();
+});
+
+test('从宿主实际声明的装订台进入混搭，按模块选择、预览、确认、导出并整次撤销', async (t) => {
+  const h = await harness(t);
+  const dir = writeDraft(h.draftsRoot, 'desk', templateFiles('family'));
+  const before = filesIn(dir);
+  writeDraft(h.draftsRoot, 'terms', templateFiles('minimal'));
+  const { ctx, dom, controller, root } = deskCtx(deskSnapshot(CALM));
+  t.after(() => { controller.abort(); dom.window.close(); });
+  const click = async (label: string) => {
+    const button = [...root.querySelectorAll('button')].find((node) => node.textContent === label);
+    assert.ok(button, label + ' · ' + root.textContent?.slice(-240));
+    assert.ok(!button.disabled, label);
+    button.click();
+    await settle();
+  };
+  await client.panels.desk?.mount({ ...ctx, invoke: rpc(h.world, 'desk') } as never);
+  await settle();
+  const content = DESK_HANDLE_SPECS.find((handle) => handle.id === 'content')!;
+  await openDrawer(root, content.title);
+  await click('混搭');
+  assert.match(root.textContent ?? '', /合入草稿「desk」/);
+  await click('选择模块');
+  const select = root.querySelector<HTMLInputElement>('.mix-module input[type="checkbox"]');
+  assert.ok(select, root.textContent?.slice(-320));
+  assert.equal(select.checked, false);
+  select.click();
+  await settle();
+  await click('预览混搭');
+  assert.match(root.textContent ?? '', /新增权限.*dictionary.read_current_session/);
+  assert.deepEqual(filesIn(dir), before);
+  const review = [...root.querySelectorAll('label')].find((el) => el.textContent?.includes('已核对人工清单'));
+  review?.querySelector('input')?.click();
+  await click('确认合并');
+  assert.deepEqual(modulesOf(filesIn(dir)).map((m) => m.id), ['memory', 'lookup']);
+  await click('导出当前纯数据包');
+  assert.match(root.textContent ?? '', /已导出.*未签名/);
+  await click('撤销整次混搭');
+  await click('确认撤销');
+  assert.deepEqual(filesIn(dir), before);
 });
